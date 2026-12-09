@@ -78,6 +78,9 @@ enum Command {
         /// Working directory (default: current directory).
         #[arg(short = 'C', long = "dir")]
         dir: Option<std::path::PathBuf>,
+        /// Which AI coding agent to start (default: [sessions] default_agent, or claude).
+        #[arg(short = 'a', long = "agent", value_enum)]
+        agent: Option<AgentArg>,
         /// Do not attach to the new session.
         #[arg(long)]
         detach: bool,
@@ -90,13 +93,13 @@ enum Command {
         /// Normal mode this time: no bypass, not even one added in the config's default_args.
         #[arg(long)]
         safe: bool,
-        /// Extra arguments for claude, e.g. `--model opus`; `--` is optional.
+        /// Extra arguments for the agent, e.g. `--model opus`; `--` is optional.
         #[arg(last = true)]
         claude_args: Vec<String>,
     },
-    /// Install the Claude Code hooks that register sessions with cc-moss.
+    /// Install the hooks that register sessions with cc-moss.
     ///
-    /// Shows the change to settings.json as a diff and asks before writing;
+    /// Shows the change to settings as a diff and asks before writing;
     /// a timestamped backup is kept next to the file.
     Setup {
         /// Show the diff only; write nothing.
@@ -108,19 +111,28 @@ enum Command {
         /// Remove the cc-moss hooks and the `t` alias; everything else stays.
         #[arg(long)]
         uninstall: bool,
+        /// Which agent's hooks to manage: all (default), claude, or agy.
+        #[arg(long, value_enum, default_value_t = cmd::setup::SetupAgent::All)]
+        agent: cmd::setup::SetupAgent,
         /// Settings file to edit [default: ~/.claude/settings.json].
         #[arg(long, value_name = "PATH")]
         settings: Option<std::path::PathBuf>,
         /// zsh startup file to take the old `t` function out of [default: ~/.zshrc].
         #[arg(long, value_name = "PATH")]
         zshrc: Option<std::path::PathBuf>,
+        /// Skip installing or removing the bundled `cc-moss-toolkit` skill.
+        #[arg(long, conflicts_with = "skills_only")]
+        no_skills: bool,
+        /// Only install/update (or with --uninstall, remove) the bundled `cc-moss-toolkit` skill.
+        #[arg(long, conflicts_with_all = ["settings", "zshrc"])]
+        skills_only: bool,
     },
-    /// Set up the terminal: hooks, tmux, starship and shell blocks, then the tools they need (and the menubar app on macOS).
+    /// Set up the terminal: hooks, skills, tmux, starship and shell blocks, then the tools they need (and the menubar app on macOS).
     Install {
         /// Also install an optional part: aliases.
         #[arg(long, value_enum, value_name = "PART", hide_possible_values = true)]
         with: Vec<cmd::install::Part>,
-        /// Leave a part out: hooks, tmux, starship, shell, app or aliases.
+        /// Leave a part out: hooks, skills, tmux, starship, shell, app or aliases.
         #[arg(long, value_enum, value_name = "PART", hide_possible_values = true)]
         skip: Vec<cmd::install::Part>,
         /// Replace an existing starship config with cc-moss's.
@@ -147,8 +159,8 @@ enum Command {
         /// Facts about every session and the install, for Moss's checkup.
         #[arg(long, conflicts_with = "fix")]
         sessions: bool,
-        /// Machine-readable output (schema 1); with --sessions.
-        #[arg(long, requires = "sessions")]
+        /// Machine-readable output (schema 1).
+        #[arg(long, conflicts_with = "fix")]
         json: bool,
     },
     /// Your own names for cc-moss commands, usable in any shell (`t` is one).
@@ -164,10 +176,22 @@ enum Command {
     /// Look for a new version of cc-moss and install it.
     Update {
         /// Only look; change nothing.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "schedule", group = "update_json_mode")]
         check: bool,
-        /// With --check: print the answer as JSON (for the menubar app).
-        #[arg(long, requires = "check")]
+        /// Schedule a drained restart-sentinel upgrade handoff instead of upgrading inline.
+        #[arg(long, conflicts_with_all = ["check", "yes"], group = "update_json_mode")]
+        schedule: bool,
+        /// With --schedule: Slack channel or DM ID for the post-upgrade receipt.
+        #[arg(long, requires = "schedule")]
+        channel: Option<String>,
+        /// With --schedule: Slack parent thread timestamp (`thread_ts`) for the receipt.
+        #[arg(long, requires = "schedule")]
+        thread: Option<String>,
+        /// With --schedule: short reason recorded on the upgrade sentinel.
+        #[arg(long, requires = "schedule")]
+        reason: Option<String>,
+        /// With --check or --schedule: print the answer as JSON.
+        #[arg(long, requires = "update_json_mode")]
         json: bool,
         /// Update without asking.
         #[arg(long)]
@@ -221,6 +245,18 @@ enum Command {
         /// Session names (Claude name, tmux name or id prefix).
         #[arg(required = true)]
         names: Vec<String>,
+    },
+    /// Cleanly stop running sessions without triggering false "session stopped" alerts.
+    End {
+        /// Session names (session name, tmux name or id prefix).
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Also move the ended sessions to the archive.
+        #[arg(long)]
+        archive: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
     },
     /// Put away sessions that aren't running: off the list, but you can bring them back.
     Archive {
@@ -348,13 +384,42 @@ enum Command {
         #[command(subcommand)]
         action: AskCommand,
     },
-    /// Entry point for Claude Code hooks. Always exits 0.
+    /// Connect cc-moss to Slack via Socket Mode and manage its credentials.
+    Slack {
+        #[command(subcommand)]
+        action: SlackCommand,
+    },
+    /// Always-on Host Mac readiness checks and recommended power tuning (read-only).
+    Host {
+        #[command(subcommand)]
+        action: HostCommand,
+    },
+    /// Entry point for agent hooks. Always exits 0.
     #[command(hide = true)]
     Hook {
-        /// session-start | user-prompt-submit | stop | session-end | notification | post-tool-use
-        /// | pre-tool-use | permission-request
+        /// Agent emitting this hook: claude (default) or agy.
+        #[arg(long, value_enum)]
+        agent: Option<AgentArg>,
+        /// session-start | user-prompt-submit | pre-invocation | post-invocation
+        /// | stop | session-end | notification | post-tool-use | pre-tool-use
+        /// | permission-request
         event: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum AgentArg {
+    Claude,
+    Agy,
+}
+
+impl From<AgentArg> for moss_core::agent::AgentKind {
+    fn from(arg: AgentArg) -> Self {
+        match arg {
+            AgentArg::Claude => moss_core::agent::AgentKind::Claude,
+            AgentArg::Agy => moss_core::agent::AgentKind::Agy,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -397,6 +462,48 @@ enum AskCommand {
         /// Your name: a-z, 0-9, - and _.
         #[arg(long)]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SlackCommand {
+    /// Show Slack bridge connection status, workspace, Owner, and Keychain state.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the pre-filled Slack App Manifest JSON for api.slack.com/apps.
+    Manifest,
+    /// Save Slack Bot & App tokens in Keychain and verify connectivity (tokens read from stdin JSON only).
+    Connect {
+        /// Read {"bot_token","app_token","owner_user_id"} JSON from standard input.
+        #[arg(long)]
+        stdin_json: bool,
+    },
+    /// Remove saved Slack tokens from Keychain and disable the Slack bridge.
+    Disconnect,
+    /// Verify stored Slack tokens against auth.test, apps.connections.open, and Owner users.info.
+    Test {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Read-only check of always-on Host Mac readiness (power, keep-awake, LaunchAgent, FileVault, TCC, agents).
+    Check {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the recommended `sudo pmset` command for an always-on Host Mac (never runs sudo).
+    Tune {
+        /// Print the recommended command and flag explanations without making any changes.
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -478,6 +585,27 @@ enum MossCommand {
     Start,
     /// Switch Moss off and end it; it stays off until `start`.
     Stop,
+    /// Stop Moss (if running), lay out its home for the configured backend, and start it again.
+    Restart {
+        /// Hand off a drained Moss-only restart to the daemon via restart-sentinel.
+        #[arg(long)]
+        handoff: bool,
+        /// With --handoff: Slack channel or DM ID for the post-restart receipt.
+        #[arg(long, requires = "handoff")]
+        channel: Option<String>,
+        /// With --handoff: Slack parent thread timestamp (`thread_ts`) for the receipt.
+        #[arg(long, requires = "handoff")]
+        thread: Option<String>,
+        /// With --handoff: short reason recorded on the restart sentinel.
+        #[arg(long, requires = "handoff")]
+        reason: Option<String>,
+        /// With --handoff: seconds to wait for an in-flight turn to drain before restarting.
+        #[arg(long, requires = "handoff")]
+        drain_secs: Option<u64>,
+        /// With --handoff: machine-readable output (schema 1).
+        #[arg(long, requires = "handoff")]
+        json: bool,
+    },
     /// Open Moss's own window (its tmux session) in this terminal, to see
     /// what it shows or answer what it asks.
     Attach,
@@ -487,15 +615,46 @@ enum MossCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Sanitized read-only diagnosis of a session (status, recent events, redacted tmux tail and hook errors).
+    Inspect {
+        /// Session name, slot id, or id prefix.
+        session: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+        /// Number of tmux pane lines to include (default 30, 1..=80).
+        #[arg(long, default_value_t = moss_core::moss::inspect::DEFAULT_LINES)]
+        lines: usize,
+    },
     /// What Moss asks the daemon to do for it (its sandbox can't reach your
-    /// sessions); `restore`, `forget`, `end` and `purge` need your go-ahead.
+    /// sessions); `restore`, `forget`, `end`, `archive`, `purge`, `restart`,
+    /// `adopt`, `send` and `new` need your go-ahead in Steward mode.
     #[command(hide = true)]
     Act {
         /// setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle
-        /// | restore | forget | end | purge | purge-archived
+        /// | unarchive | note | inspect | restart-cancel | restore | forget | end
+        /// | restart | adopt | send | new | purge | purge-archived | find
         action: String,
-        /// The session, and for `name` the new name.
+        /// The session/directory and any action arguments.
         args: Vec<String>,
+        /// For `new`: which agent backend to launch (`claude` or `agy`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// For `new`: session name.
+        #[arg(long)]
+        name: Option<String>,
+        /// For `inspect`: number of tmux pane lines to include (1..=80).
+        #[arg(long)]
+        lines: Option<usize>,
+        /// For `new`/`send`/`restore`: originating Slack channel ID for completion callback.
+        #[arg(long)]
+        origin_channel: Option<String>,
+        /// For `new`/`send`/`restore`: originating Slack thread timestamp (`thread_ts`).
+        #[arg(long)]
+        origin_thread: Option<String>,
+        /// For `new`/`send`/`restore`: concise delegated task summary.
+        #[arg(long)]
+        summary: Option<String>,
         /// The id of your message that said yes.
         #[arg(long)]
         because: Option<String>,
@@ -534,6 +693,592 @@ enum MossCommand {
         /// Read the new text from this file instead of standard input.
         #[arg(long)]
         from: Option<std::path::PathBuf>,
+    },
+    /// Moss's 4-pillar brain: persona/roles, scoped FTS5 memory, knowledge base, and contacts.
+    Brain {
+        #[command(subcommand)]
+        action: BrainCommand,
+    },
+    /// Deliver a document, report, chart, or interactive HTML file to Slack via the smart router.
+    Deliver {
+        /// Path to the local artifact file to deliver.
+        file: std::path::PathBuf,
+        /// Target Slack channel or DM ID (`C...`, `G...`, `D...`).
+        #[arg(long)]
+        channel: String,
+        /// Optional Slack parent thread timestamp (`thread_ts`).
+        #[arg(long)]
+        thread: Option<String>,
+        /// Optional 1–3 line plain-language takeaway posted alongside the artifact.
+        #[arg(long)]
+        teaser: Option<String>,
+        /// Optional display title for the Canvas or uploaded file.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional raster preview image (`.png`/`.jpg`/`.webp`) paired with an `.html` artifact.
+        #[arg(long)]
+        preview: Option<std::path::PathBuf>,
+        /// Wait up to 30s for the daemon Slack bridge to settle the outbox delivery receipt.
+        #[arg(long)]
+        wait: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish an agent-authored native Slack loading status (`--status`) or natural mid-turn update (`--say`).
+    Progress {
+        /// Short natural status text rendered in Slack's native loading bar (no chat message).
+        #[arg(long)]
+        status: Option<String>,
+        /// Genuine mid-turn update posted in your own voice to the active Slack thread.
+        #[arg(long)]
+        say: Option<String>,
+        /// Optional explicit Slack channel/DM ID (`C...`/`G...`/`D...`); defaults to the active turn.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Optional explicit Slack parent thread timestamp (`thread_ts`); defaults to the active turn.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage Moss's persistent user skills (`skills-user/`), proposals, approvals, and rollbacks.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
+    },
+    /// Manage isolated Cron jobs (`cron/jobs.json`) for scheduled probes and agent turns.
+    Cron {
+        #[command(subcommand)]
+        action: CronCommand,
+    },
+    /// Inspect deterministic 0-Token background patrol status, pending notices, and delegations.
+    Patrol {
+        #[command(subcommand)]
+        action: PatrolCommand,
+    },
+    /// List and revoke ephemeral per-session capability grants (Owner terminal only).
+    Grant {
+        #[command(subcommand)]
+        action: GrantCommand,
+    },
+    /// Manage Moss's 4-column Digital Employee Todos Kanban board (backlog/doing/review/done).
+    Todo {
+        #[command(subcommand)]
+        action: TodoCommand,
+    },
+    /// Open or serve the embedded localhost Web Console (`127.0.0.1`).
+    Web {
+        /// Print the authenticated localhost URL without opening a browser.
+        #[arg(long)]
+        print_url: bool,
+        /// Do not open a browser; print the authenticated localhost URL instead.
+        #[arg(long)]
+        no_open: bool,
+        /// Rotate `<state>/daemon/web-token` before opening or printing the URL.
+        #[arg(long)]
+        rotate_token: bool,
+        /// Override the loopback port (`1024..=65535`, or `0` with `--serve` for an ephemeral port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Run the embedded Web Console HTTP/SSE server in the foreground until signaled.
+        #[arg(long)]
+        serve: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TodoCommand {
+    /// List todos on the 4-column Kanban board, optionally filtered by column.
+    List {
+        /// Filter to one column: backlog | doing | review | done.
+        #[arg(long)]
+        column: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a new todo item to the Kanban board.
+    Add {
+        /// Short single-line task title (max 240 chars).
+        title: String,
+        /// Optional multi-line description.
+        #[arg(long)]
+        desc: Option<String>,
+        /// Priority: P0 | P1 (default) | P2.
+        #[arg(long)]
+        prio: Option<String>,
+        /// Initial column: backlog (default) | doing | review | done.
+        #[arg(long)]
+        column: Option<String>,
+        /// Source label (e.g. "Owner DM", "0-Token Patrol", "Owner CLI").
+        #[arg(long)]
+        source: Option<String>,
+        /// Tag(s) attached to this todo (repeatable or comma-separated).
+        #[arg(long = "tag")]
+        tag: Vec<String>,
+        /// Checklist step(s) attached to this todo (repeatable).
+        #[arg(long = "step")]
+        step: Vec<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a todo to another column (or reorder within a column).
+    Move {
+        /// Todo ID (e.g. TD-001).
+        id: String,
+        /// Target column: backlog | doing | review | done.
+        column: String,
+        /// Optional 0-based position inside the target column.
+        #[arg(long)]
+        order: Option<u32>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Edit fields, link an agent/slot or outbox artifact, or toggle a checklist step.
+    Edit {
+        /// Todo ID (e.g. TD-001).
+        id: String,
+        /// Replace the task title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Replace the task description.
+        #[arg(long)]
+        desc: Option<String>,
+        /// Change priority: P0 | P1 | P2.
+        #[arg(long)]
+        prio: Option<String>,
+        /// Link or clear agent backend (`agy`, `claude`, or `none`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Link or clear active session slot (`<slot>` or `none`).
+        #[arg(long)]
+        slot: Option<String>,
+        /// Append a safe relative `outbox/` artifact path (repeatable).
+        #[arg(long = "artifact")]
+        artifact: Vec<String>,
+        /// Toggle done state on 0-based checklist step index.
+        #[arg(long)]
+        toggle_step: Option<usize>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a todo done (moves it into the `done` column and stamps `completed_at`).
+    Done {
+        /// Todo ID (e.g. TD-001).
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a todo permanently by ID.
+    Rm {
+        /// Todo ID (e.g. TD-001).
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CronCommand {
+    /// List configured isolated Cron jobs from `cron/jobs.json`.
+    List {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an isolated Cron job (`--prompt` for an Agent turn, or `--no-agent` for a zero-token probe).
+    Add {
+        /// Human-readable job name.
+        #[arg(long)]
+        name: String,
+        /// Standard 5-field Cron expression (`minute hour dom month dow`).
+        #[arg(long)]
+        schedule: String,
+        /// Isolated agent turn prompt (mutually exclusive with --no-agent).
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "no_agent")]
+        prompt: Option<String>,
+        /// Zero-token argv command tokens executed directly without a shell (Owner terminal only).
+        #[arg(long, num_args = 1.., conflicts_with = "prompt")]
+        no_agent: Vec<String>,
+        /// Optional target Slack channel ID (`C...`/`G...`/`D...`); defaults to home_channel_id.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Suppress delivery when a `--no-agent` command produces empty output.
+        #[arg(long)]
+        silent_if_empty: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a Cron job by ID (Owner terminal only).
+    Remove {
+        /// Cron job ID from `cc-moss moss cron list`.
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a Cron job by ID (Owner terminal only).
+    Enable {
+        /// Cron job ID from `cc-moss moss cron list`.
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a Cron job by ID (Owner terminal only).
+    Disable {
+        /// Cron job ID from `cc-moss moss cron list`.
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a Cron job immediately once for verification.
+    Run {
+        /// Cron job ID from `cc-moss moss cron list`.
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PatrolCommand {
+    /// Show deterministic 0-Token patrol configuration, pending notices, delegations, and Cron counts.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GrantCommand {
+    /// List active ephemeral capability grants (Owner terminal only).
+    List {
+        /// Optional session slot ID to filter grants.
+        #[arg(long)]
+        slot: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke one grant (`--grant-id`) or all grants (`--all`) for a session slot (Owner terminal only).
+    Revoke {
+        /// Session slot ID whose grant(s) to revoke.
+        slot: String,
+        /// Specific grant ID to revoke (mutually exclusive with --all).
+        #[arg(long, conflicts_with = "all")]
+        grant_id: Option<String>,
+        /// Revoke all active grants for this slot (mutually exclusive with --grant-id).
+        #[arg(long, conflicts_with = "grant_id")]
+        all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommand {
+    /// Propose a new or updated persistent user skill (runs skills_guard & linter; waits for Owner approval).
+    #[command(group(clap::ArgGroup::new("propose_source").required(true).args(["body", "from"])))]
+    Propose {
+        /// Skill slug (`[a-z0-9][a-z0-9-]{0,62}`).
+        name: String,
+        /// Short summary explaining what this skill does and why it is needed.
+        #[arg(long)]
+        summary: String,
+        /// Inline Markdown body of SKILL.md (mutually exclusive with --from).
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+        /// Read SKILL.md body from a local file (mutually exclusive with --body).
+        #[arg(long, value_name = "PATH")]
+        from: Option<std::path::PathBuf>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose a patch to an existing live skill in `skills-user/` (waits for Owner approval).
+    #[command(group(clap::ArgGroup::new("patch_source").required(true).args(["body", "from"])))]
+    Patch {
+        /// Existing skill slug to update.
+        name: String,
+        /// Short summary explaining the change.
+        #[arg(long)]
+        summary: String,
+        /// Inline replacement Markdown body of SKILL.md (mutually exclusive with --from).
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+        /// Read replacement SKILL.md body from a local file (mutually exclusive with --body).
+        #[arg(long, value_name = "PATH")]
+        from: Option<std::path::PathBuf>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List live skills in `skills-user/` and pending proposals (or print compact L0 index with --index).
+    List {
+        /// Print the compact 1-line-per-skill L0 index for prompt injection.
+        #[arg(long)]
+        index: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a live skill's L1 SKILL.md body or one of its L2 references/ files.
+    Show {
+        /// Skill slug.
+        name: String,
+        /// Optional relative path under `references/` to read (L2 disclosure).
+        #[arg(long, value_name = "REL_PATH")]
+        reference: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a pending skill proposal and activate it (Owner terminal only; blocked inside agent shells).
+    Approve {
+        /// Proposal ID from `cc-moss moss skill list` or Slack card.
+        proposal_id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject a pending skill proposal without touching the live skill (Owner terminal only).
+    Reject {
+        /// Proposal ID to reject.
+        proposal_id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a live skill from its newest backup snapshot in `.snapshots/` (Owner terminal only).
+    Rollback {
+        /// Skill slug to roll back.
+        name: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrainCommand {
+    /// Initialize brain directories, index files, and brain.db (never overwrites existing edits).
+    Init {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show brain pillar document counts and brain.db index health.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Incrementally refresh the brain.db SQLite FTS5 index from Markdown files.
+    Reindex {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search Moss's brain with strict scope isolation (owner or channel:<id>).
+    Recall {
+        /// Query words to search for.
+        query: String,
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Maximum number of ranked hits to return.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=100))]
+        limit: u64,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage Moss's contacts directory (merges safely and redacts Private Notes in channels).
+    Contact {
+        #[command(subcommand)]
+        action: BrainContactCommand,
+    },
+    /// Manage Moss's knowledge base articles under knowledge/.
+    Kb {
+        #[command(subcommand)]
+        action: BrainKbCommand,
+    },
+    /// Record a structured memory, decision, journal, thread, or channel role entry.
+    Record {
+        /// Entry kind: memory, decision, journal, thread, or role.
+        #[arg(long, value_enum)]
+        kind: cmd::brain::RecordKind,
+        /// Topic slug (required for --kind memory).
+        #[arg(long)]
+        topic: Option<String>,
+        /// Scope for memory entries: owner-private (default), shared, or channel:<id>.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Optional title for memory entries.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional comma-separated tags for memory entries.
+        #[arg(long)]
+        tags: Vec<String>,
+        /// Month YYYY-MM for --kind decision (defaults to current UTC month).
+        #[arg(long)]
+        month: Option<String>,
+        /// Date YYYY-MM-DD for --kind journal (defaults to current UTC date).
+        #[arg(long)]
+        date: Option<String>,
+        /// Slack channel ID (required for --kind thread or --kind role).
+        #[arg(long)]
+        channel: Option<String>,
+        /// Slack thread root timestamp (required for --kind thread).
+        #[arg(long)]
+        thread_ts: Option<String>,
+        /// Optional author ID or handle for --kind thread.
+        #[arg(long)]
+        author: Option<String>,
+        /// Markdown content to record.
+        #[arg(long)]
+        body: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a 3-tier prompt-cache-stable brain snapshot for the specified caller scope.
+    Snapshot {
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a bounded curated memory file (`MEMORY.md` or `USER.md`) for Tier 1 prompt caching.
+    Curated {
+        /// Target curated file: `memory` (`MEMORY.md`) or `user` (`USER.md`).
+        #[arg(long)]
+        target: String,
+        /// Markdown body to persist (within the curated character budget).
+        #[arg(long, allow_hyphen_values = true)]
+        body: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrainContactCommand {
+    /// Create or merge a contact card without overwriting existing human-curated fields.
+    Upsert {
+        /// Slack user ID (e.g. U0123456789).
+        #[arg(long)]
+        user_id: String,
+        /// Slack username handle (with or without leading @).
+        #[arg(long)]
+        username: Option<String>,
+        /// Display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Person's role or title.
+        #[arg(long)]
+        role: Option<String>,
+        /// Timezone (e.g. Asia/Tokyo).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Communication preferences.
+        #[arg(long)]
+        preferences: Option<String>,
+        /// Last seen timestamp (RFC 3339; defaults to now).
+        #[arg(long)]
+        last_seen_at: Option<String>,
+        /// Public notes (visible in shared scope).
+        #[arg(long)]
+        note: Option<String>,
+        /// Owner-only private notes (stripped in channel scope).
+        #[arg(long)]
+        private_note: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one contact card under the specified caller scope.
+    Get {
+        /// Slack user ID (e.g. U0123456789).
+        user_id: String,
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List contact cards visible under the specified caller scope.
+    List {
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrainKbCommand {
+    /// Add or update a knowledge base article and refresh knowledge/INDEX.md.
+    Add {
+        /// URL-safe article slug (e.g. deploy-guide).
+        slug: String,
+        /// Article title.
+        #[arg(long)]
+        title: String,
+        /// Article scope: shared (default), owner-private, or channel:<id>.
+        #[arg(long, default_value = "shared")]
+        scope: String,
+        /// Optional comma-separated tags.
+        #[arg(long)]
+        tags: Vec<String>,
+        /// Optional source reference.
+        #[arg(long)]
+        source: Option<String>,
+        /// Article Markdown body.
+        #[arg(long)]
+        body: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a knowledge base article under the specified caller scope.
+    Get {
+        /// Article slug.
+        slug: String,
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List knowledge base articles visible under the specified caller scope.
+    List {
+        /// Caller scope: owner (default) or channel:<id>.
+        #[arg(long, default_value = "owner")]
+        scope: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -617,14 +1362,12 @@ fn main() -> std::process::ExitCode {
     }
     // Hooks never go through clap: a usage error exits 2, which Claude Code
     // treats as a blocking error on UserPromptSubmit. Arguments a newer
-    // cc-moss might add are ignored; the event is the first non-flag word.
-    // An alias can never expand to `hook`.
+    // cc-moss might add are ignored; the event is the first non-flag word
+    // (apart from the value of `--agent`). An alias can never expand to `hook`.
     let mut args = argv.iter().skip(1);
     if args.next().is_some_and(|a| a == "hook") {
-        let event = args
-            .map(|a| a.to_string_lossy().into_owned())
-            .find(|a| !a.starts_with('-'))
-            .unwrap_or_default();
+        let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+        let (agent, event) = parse_hook_args(&rest);
         // Moss's fence decides, and fails closed; not a session event.
         if event == cmd::moss::GUARD_EVENT {
             return cmd::moss::guard_hook(&argv);
@@ -633,7 +1376,9 @@ fn main() -> std::process::ExitCode {
         if event == cmd::moss::STOP_EVENT {
             return cmd::moss::stop_hook(&argv);
         }
-        cmd::hook::run(&event);
+        if let Some(agent) = agent {
+            cmd::hook::run_for(agent, &event);
+        }
         return std::process::ExitCode::SUCCESS;
     }
     let cli = match Cli::try_parse_from(&argv) {
@@ -649,13 +1394,14 @@ fn main() -> std::process::ExitCode {
     };
     match command {
         // Handled before parsing; kept in `Command` for the help text.
-        Command::Hook { event } => {
-            cmd::hook::run(&event);
+        Command::Hook { agent, event } => {
+            cmd::hook::run_for(agent.map(Into::into).unwrap_or_default(), &event);
             std::process::ExitCode::SUCCESS
         }
         Command::New {
             name,
             dir,
+            agent,
             detach,
             json,
             yes,
@@ -665,6 +1411,7 @@ fn main() -> std::process::ExitCode {
             let args = cmd::new::NewArgs {
                 name,
                 dir,
+                agent: agent.map(Into::into),
                 detach,
                 yes,
                 safe,
@@ -747,16 +1494,29 @@ fn main() -> std::process::ExitCode {
             ..
         } => report(cmd::checkup::print_sessions_json()),
         Command::Doctor { sessions: true, .. } => report(cmd::checkup::print_sessions_table()),
+        Command::Doctor { json: true, .. } => match cmd::doctor::run_json() {
+            Ok(true) => std::process::ExitCode::SUCCESS,
+            Ok(false) => std::process::ExitCode::FAILURE,
+            Err(e) => report(Err(e)),
+        },
         Command::Doctor { fix, .. } => match cmd::doctor::run(fix) {
             Ok(true) => std::process::ExitCode::SUCCESS,
             Ok(false) => std::process::ExitCode::FAILURE,
             Err(e) => report(Err(e)),
         },
-        Command::Update { check, json, yes } => report(cmd::update::run(cmd::update::UpdateArgs {
+        Command::Update {
             check,
+            schedule,
+            channel,
+            thread,
+            reason,
             json,
             yes,
-        })),
+        } => report(if schedule {
+            cmd::update::schedule_upgrade(channel, thread, reason, json)
+        } else {
+            cmd::update::run(cmd::update::UpdateArgs { check, json, yes })
+        }),
         Command::Restore {
             provider_default,
             config_source,
@@ -790,6 +1550,15 @@ fn main() -> std::process::ExitCode {
         }
         Command::Attach { name } => report(cmd::attach::run(&name)),
         Command::Close { names } => report(cmd::close::run(&names)),
+        Command::End {
+            names,
+            archive,
+            json,
+        } => match cmd::end::run(&names, archive, json) {
+            Ok(true) => std::process::ExitCode::SUCCESS,
+            Ok(false) => std::process::ExitCode::FAILURE,
+            Err(e) => report(Err(e)),
+        },
         Command::Send { name, text } => report(cmd::send::run(&name, &text.join(" "))),
         Command::Find { words, limit, json } => report(cmd::find::run(&words, limit, json)),
         Command::Suggest { name, json } => report(cmd::suggest::run(&name, json)),
@@ -819,23 +1588,378 @@ fn main() -> std::process::ExitCode {
             action:
                 MossCommand::Act {
                     action,
-                    args,
+                    mut args,
+                    agent,
+                    name,
+                    lines,
+                    origin_channel,
+                    origin_thread,
+                    summary,
                     because,
                     wait,
                 },
-        } => match cmd::act::run(&action, &args, because.as_deref(), wait) {
-            Ok(true) => std::process::ExitCode::SUCCESS,
-            Ok(false) => std::process::ExitCode::FAILURE,
-            Err(e) => report(Err(e)),
-        },
+        } => {
+            if let Some(a) = agent {
+                args.push("--agent".into());
+                args.push(a);
+            }
+            if let Some(n) = name {
+                args.push("--name".into());
+                args.push(n);
+            }
+            if let Some(l) = lines {
+                args.push("--lines".into());
+                args.push(l.to_string());
+            }
+            if let Some(ch) = origin_channel {
+                args.push("--origin-channel".into());
+                args.push(ch);
+            }
+            if let Some(ts) = origin_thread {
+                args.push("--origin-thread".into());
+                args.push(ts);
+            }
+            if let Some(s) = summary {
+                args.push("--summary".into());
+                args.push(s);
+            }
+            match cmd::act::run(&action, &args, because.as_deref(), wait) {
+                Ok(true) => std::process::ExitCode::SUCCESS,
+                Ok(false) => std::process::ExitCode::FAILURE,
+                Err(e) => report(Err(e)),
+            }
+        }
         Command::Moss { action } => report(match action {
             MossCommand::Start => cmd::moss::start(),
             MossCommand::Stop => cmd::moss::stop(),
+            MossCommand::Restart {
+                handoff,
+                channel,
+                thread,
+                reason,
+                drain_secs,
+                json,
+            } => {
+                if handoff {
+                    cmd::moss::restart_handoff(channel, thread, reason, drain_secs, json)
+                } else {
+                    cmd::moss::restart()
+                }
+            }
             MossCommand::Attach => cmd::moss::attach(),
             MossCommand::Status { json } => cmd::moss::print_status(json),
+            MossCommand::Inspect {
+                session,
+                json,
+                lines,
+            } => cmd::moss::inspect(&session, json, lines),
             MossCommand::Say { json, text } => cmd::moss::say(json, &text.join(" ")),
             MossCommand::Chat { json, limit } => cmd::moss::chat(json, limit),
             MossCommand::Profile { name, from } => cmd::moss::profile(&name, from.as_deref()),
+            MossCommand::Brain { action } => cmd::brain::run(match action {
+                BrainCommand::Init { json } => cmd::brain::Action::Init { json },
+                BrainCommand::Status { json } => cmd::brain::Action::Status { json },
+                BrainCommand::Reindex { json } => cmd::brain::Action::Reindex { json },
+                BrainCommand::Recall {
+                    query,
+                    scope,
+                    limit,
+                    json,
+                } => cmd::brain::Action::Recall {
+                    query,
+                    scope,
+                    limit: usize::try_from(limit).unwrap_or(10),
+                    json,
+                },
+                BrainCommand::Contact { action } => cmd::brain::Action::Contact(match action {
+                    BrainContactCommand::Upsert {
+                        user_id,
+                        username,
+                        display_name,
+                        role,
+                        timezone,
+                        preferences,
+                        last_seen_at,
+                        note,
+                        private_note,
+                        json,
+                    } => cmd::brain::ContactAction::Upsert {
+                        user_id,
+                        username,
+                        display_name,
+                        role,
+                        timezone,
+                        preferences,
+                        last_seen_at,
+                        note,
+                        private_note,
+                        json,
+                    },
+                    BrainContactCommand::Get {
+                        user_id,
+                        scope,
+                        json,
+                    } => cmd::brain::ContactAction::Get {
+                        user_id,
+                        scope,
+                        json,
+                    },
+                    BrainContactCommand::List { scope, json } => {
+                        cmd::brain::ContactAction::List { scope, json }
+                    }
+                }),
+                BrainCommand::Kb { action } => cmd::brain::Action::Kb(match action {
+                    BrainKbCommand::Add {
+                        slug,
+                        title,
+                        scope,
+                        tags,
+                        source,
+                        body,
+                        json,
+                    } => cmd::brain::KbAction::Add {
+                        slug,
+                        title,
+                        scope,
+                        tags,
+                        source,
+                        body,
+                        json,
+                    },
+                    BrainKbCommand::Get { slug, scope, json } => {
+                        cmd::brain::KbAction::Get { slug, scope, json }
+                    }
+                    BrainKbCommand::List { scope, json } => {
+                        cmd::brain::KbAction::List { scope, json }
+                    }
+                }),
+                BrainCommand::Record {
+                    kind,
+                    topic,
+                    scope,
+                    title,
+                    tags,
+                    month,
+                    date,
+                    channel,
+                    thread_ts,
+                    author,
+                    body,
+                    json,
+                } => cmd::brain::Action::Record(cmd::brain::RecordArgs {
+                    kind,
+                    topic,
+                    scope,
+                    title,
+                    tags,
+                    month,
+                    date,
+                    channel,
+                    thread_ts,
+                    author,
+                    body,
+                    json,
+                }),
+                BrainCommand::Snapshot { scope, json } => {
+                    cmd::brain::Action::Snapshot { scope, json }
+                }
+                BrainCommand::Curated { target, body, json } => {
+                    cmd::brain::Action::Curated { target, body, json }
+                }
+            }),
+            MossCommand::Deliver {
+                file,
+                channel,
+                thread,
+                teaser,
+                title,
+                preview,
+                wait,
+                json,
+            } => cmd::deliver::run(cmd::deliver::DeliverArgs {
+                file,
+                channel,
+                thread,
+                teaser,
+                title,
+                preview,
+                wait,
+                json,
+            }),
+            MossCommand::Progress {
+                status,
+                say,
+                channel,
+                thread,
+                json,
+            } => cmd::progress::run(cmd::progress::ProgressArgs {
+                status,
+                say,
+                channel,
+                thread,
+                json,
+            }),
+            MossCommand::Skill { action } => cmd::skill::run(match action {
+                SkillCommand::Propose {
+                    name,
+                    summary,
+                    body,
+                    from,
+                    json,
+                } => cmd::skill::SkillAction::Propose {
+                    name,
+                    summary,
+                    body,
+                    from,
+                    json,
+                },
+                SkillCommand::Patch {
+                    name,
+                    summary,
+                    body,
+                    from,
+                    json,
+                } => cmd::skill::SkillAction::Patch {
+                    name,
+                    summary,
+                    body,
+                    from,
+                    json,
+                },
+                SkillCommand::List { index, json } => cmd::skill::SkillAction::List { index, json },
+                SkillCommand::Show {
+                    name,
+                    reference,
+                    json,
+                } => cmd::skill::SkillAction::Show {
+                    name,
+                    reference,
+                    json,
+                },
+                SkillCommand::Approve { proposal_id, json } => {
+                    cmd::skill::SkillAction::Approve { proposal_id, json }
+                }
+                SkillCommand::Reject { proposal_id, json } => {
+                    cmd::skill::SkillAction::Reject { proposal_id, json }
+                }
+                SkillCommand::Rollback { name, json } => {
+                    cmd::skill::SkillAction::Rollback { name, json }
+                }
+            }),
+            MossCommand::Cron { action } => cmd::proactive::run_cron(match action {
+                CronCommand::List { json } => cmd::proactive::CronAction::List { json },
+                CronCommand::Add {
+                    name,
+                    schedule,
+                    prompt,
+                    no_agent,
+                    channel,
+                    silent_if_empty,
+                    json,
+                } => cmd::proactive::CronAction::Add {
+                    name,
+                    schedule,
+                    prompt,
+                    no_agent_cmd: no_agent,
+                    channel,
+                    silent_if_empty,
+                    json,
+                },
+                CronCommand::Remove { id, json } => cmd::proactive::CronAction::Remove { id, json },
+                CronCommand::Enable { id, json } => cmd::proactive::CronAction::Enable { id, json },
+                CronCommand::Disable { id, json } => {
+                    cmd::proactive::CronAction::Disable { id, json }
+                }
+                CronCommand::Run { id, json } => cmd::proactive::CronAction::Run { id, json },
+            }),
+            MossCommand::Patrol { action } => cmd::proactive::run_patrol(match action {
+                PatrolCommand::Status { json } => cmd::proactive::PatrolAction::Status { json },
+            }),
+            MossCommand::Grant { action } => cmd::proactive::run_grant(match action {
+                GrantCommand::List { slot, json } => {
+                    cmd::proactive::GrantAction::List { slot, json }
+                }
+                GrantCommand::Revoke {
+                    slot,
+                    grant_id,
+                    all,
+                    json,
+                } => cmd::proactive::GrantAction::Revoke {
+                    slot,
+                    grant_id,
+                    all,
+                    json,
+                },
+            }),
+            MossCommand::Todo { action } => cmd::todo::run(match action {
+                TodoCommand::List { column, json } => cmd::todo::TodoAction::List { column, json },
+                TodoCommand::Add {
+                    title,
+                    desc,
+                    prio,
+                    column,
+                    source,
+                    tag,
+                    step,
+                    json,
+                } => cmd::todo::TodoAction::Add {
+                    title,
+                    desc,
+                    prio,
+                    column,
+                    source,
+                    tags: tag,
+                    steps: step,
+                    json,
+                },
+                TodoCommand::Move {
+                    id,
+                    column,
+                    order,
+                    json,
+                } => cmd::todo::TodoAction::Move {
+                    id,
+                    column,
+                    order,
+                    json,
+                },
+                TodoCommand::Edit {
+                    id,
+                    title,
+                    desc,
+                    prio,
+                    agent,
+                    slot,
+                    artifact,
+                    toggle_step,
+                    json,
+                } => cmd::todo::TodoAction::Edit {
+                    id,
+                    title,
+                    desc,
+                    prio,
+                    agent,
+                    slot,
+                    artifacts: artifact,
+                    toggle_step,
+                    json,
+                },
+                TodoCommand::Done { id, json } => cmd::todo::TodoAction::Done { id, json },
+                TodoCommand::Rm { id, json } => cmd::todo::TodoAction::Rm { id, json },
+            }),
+            MossCommand::Web {
+                print_url,
+                no_open,
+                rotate_token,
+                port,
+                serve,
+            } => cmd::web::run_cli(cmd::web::WebCliArgs {
+                print_url,
+                no_open,
+                rotate_token,
+                port,
+                serve,
+            }),
             // Taken above.
             MossCommand::Act { .. } | MossCommand::ProviderKey => Ok(()),
         }),
@@ -862,6 +1986,17 @@ fn main() -> std::process::ExitCode {
             },
             AskCommand::Take { name } => cmd::ask::Action::Take { name },
         })),
+        Command::Slack { action } => cmd::slack::run(match action {
+            SlackCommand::Status { json } => cmd::slack::Action::Status { json },
+            SlackCommand::Manifest => cmd::slack::Action::Manifest,
+            SlackCommand::Connect { stdin_json } => cmd::slack::Action::Connect { stdin_json },
+            SlackCommand::Disconnect => cmd::slack::Action::Disconnect,
+            SlackCommand::Test { json } => cmd::slack::Action::Test { json },
+        }),
+        Command::Host { action } => report(match action {
+            HostCommand::Check { json } => cmd::host::check(json),
+            HostCommand::Tune { print } => cmd::host::tune(print),
+        }),
         Command::Note {
             name,
             goal,
@@ -900,17 +2035,49 @@ fn main() -> std::process::ExitCode {
             dry_run,
             yes,
             uninstall,
+            agent,
             settings,
             zshrc,
+            no_skills,
+            skills_only,
         } => report(cmd::setup::run(cmd::setup::Options {
             dry_run,
             yes,
             uninstall,
+            agent,
             settings,
             zshrc,
+            no_skills,
+            skills_only,
             quiet: false,
         })),
     }
+}
+
+/// Pre-clap argument parser for `cc-moss hook [--agent <claude|agy>] <event>`.
+/// Accepts `--agent` before or after `<event>`, in `--agent <v>` or
+/// `--agent=<v>` form, and ignores unknown flags so hooks never exit 2.
+fn parse_hook_args(args: &[String]) -> (Option<moss_core::agent::AgentKind>, String) {
+    let mut agent = Some(moss_core::agent::AgentKind::Claude);
+    let mut event = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--agent" {
+            if let Some(value) = args.get(i) {
+                i += 1;
+                agent = moss_core::agent::AgentKind::parse(value);
+            } else {
+                agent = None;
+            }
+        } else if let Some(value) = arg.strip_prefix("--agent=") {
+            agent = moss_core::agent::AgentKind::parse(value);
+        } else if !arg.starts_with('-') && event.is_empty() {
+            event = arg.clone();
+        }
+    }
+    (agent, event)
 }
 
 /// Help, version and usage errors, in the reader's language. Only reached

@@ -9,7 +9,8 @@ import Testing
         let flow = WelcomeFlow()
         #expect(flow.step == .welcome)
         #expect(!flow.canGoBack)
-        #expect(flow.progress == (1, WelcomeFlow.Step.allCases.count))
+        #expect(WelcomeFlow.Step.allCases == [.welcome, .tools, .assistant, .workspace, .shortcut, .startup, .mo, .done])
+        #expect(flow.progress == (1, 8))
     }
 
     @Test func nextAndBack() {
@@ -17,6 +18,11 @@ import Testing
         flow.next()
         #expect(flow.step == .tools)
         #expect(flow.canGoBack)
+        flow.next()
+        #expect(flow.step == .assistant)
+        #expect(flow.progress == (3, 8))
+        flow.back()
+        #expect(flow.step == .tools)
         flow.back()
         #expect(flow.step == .welcome)
         flow.back()
@@ -27,7 +33,7 @@ import Testing
         var flow = WelcomeFlow()
         flow.next()
         flow.skipStep()
-        #expect(flow.step == .workspace)
+        #expect(flow.step == .assistant)
         #expect(flow.state(of: .tools) == .skipped)
     }
 

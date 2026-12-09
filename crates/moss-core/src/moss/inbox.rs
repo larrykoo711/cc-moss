@@ -52,6 +52,19 @@ pub struct Message {
     /// ([`put_news`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<Told>,
+    /// Untrusted provenance sources attached when enqueued so the daemon
+    /// activates per-plane turn taint strictly at dispatch time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_sources: Option<Vec<String>>,
+    /// Optional Slack destination channel for proactive (`heartbeat` / `cron` / `delegation`) replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_channel: Option<String>,
+    /// Optional Slack destination thread timestamp for proactive replies (e.g. delegation callbacks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_thread_ts: Option<String>,
+    /// Optional title for proactive (`heartbeat` / `cron`) reply notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive_title: Option<String>,
 }
 
 /// One change a news line tells: `<slot id>/<kind>`, and its words
@@ -65,6 +78,19 @@ pub struct Told {
 /// [`Message::kind`] of the daily checkup request.
 pub const KIND_CHECKUP: &str = "checkup";
 
+/// [`Message::kind`] of a silent pre-compaction / watermark memory flush turn.
+pub const KIND_MEMORY_FLUSH: &str = "memory-flush";
+
+/// [`Message::kind`] of a periodic `HEARTBEAT.md` proactive turn.
+pub const KIND_HEARTBEAT: &str = "heartbeat";
+
+/// [`Message::kind`] of an isolated Cron agent turn (`cron/jobs.json`).
+pub const KIND_CRON: &str = "cron";
+
+/// [`Message::kind`] of a delegated teammate completion handoff routed back to Moss
+/// so Moss summarizes and replies to the original Slack thread in its own human voice.
+pub const KIND_DELEGATION: &str = "delegation";
+
 /// Session news older than this is not told any more (F60).
 pub const NEWS_STALE_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -72,6 +98,88 @@ pub const NEWS_STALE_MS: i64 = 6 * 60 * 60 * 1000;
 pub const NEWS_AGE_SHOWN_MS: i64 = 15 * 60 * 1000;
 
 impl Message {
+    /// Construct a `KIND_HEARTBEAT` request message for Moss's inbox.
+    pub fn heartbeat(
+        id: impl Into<String>,
+        at: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema: 1,
+            id: id.into(),
+            at: at.into(),
+            from: "events".into(),
+            text: text.into(),
+            kind: Some(KIND_HEARTBEAT.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Construct a `KIND_CRON` isolated agent turn message for Moss's inbox.
+    pub fn cron(id: impl Into<String>, at: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            schema: 1,
+            id: id.into(),
+            at: at.into(),
+            from: "events".into(),
+            text: text.into(),
+            kind: Some(KIND_CRON.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Construct a `KIND_DELEGATION` handoff message so Moss reports a colleague's
+    /// finished work back to the original Slack thread in natural human speech.
+    pub fn delegation(
+        id: impl Into<String>,
+        at: impl Into<String>,
+        text: impl Into<String>,
+        target_channel: impl Into<String>,
+        target_thread_ts: Option<String>,
+    ) -> Self {
+        Self {
+            schema: 1,
+            id: id.into(),
+            at: at.into(),
+            from: "events".into(),
+            text: text.into(),
+            kind: Some(KIND_DELEGATION.into()),
+            target_channel: Some(target_channel.into()),
+            target_thread_ts,
+            proactive_title: None,
+            ..Self::default()
+        }
+    }
+
+    /// Attach untrusted taint provenance sources to activate at dispatch time.
+    pub fn with_taint_sources(mut self, sources: Vec<String>) -> Self {
+        self.taint_sources = (!sources.is_empty()).then_some(sources);
+        self
+    }
+
+    /// Attach Slack delivery metadata for a proactive (`heartbeat` / `cron`) turn.
+    pub fn with_proactive_target(
+        mut self,
+        target_channel: Option<String>,
+        proactive_title: Option<String>,
+    ) -> Self {
+        self.target_channel = target_channel;
+        self.proactive_title = proactive_title;
+        self
+    }
+
+    /// Attach Slack reply target metadata (`channel_id`, optional `thread_ts`) so
+    /// `moss_talk` / `moss_worker` write `active-slack-target.json` strictly on dispatch.
+    pub fn with_slack_target(
+        mut self,
+        target_channel: Option<String>,
+        target_thread_ts: Option<String>,
+    ) -> Self {
+        self.target_channel = target_channel;
+        self.target_thread_ts = target_thread_ts;
+        self
+    }
+
     /// Session news: from `events`, not a request of cc-moss's own.
     pub fn is_news(&self) -> bool {
         self.from == "events" && self.kind.is_none()
@@ -202,14 +310,19 @@ pub fn put_whole(path: &Path, text: &str) -> io::Result<()> {
     linked
 }
 
-/// What waits, in the order it goes in: yours (anything but `events`)
-/// first, oldest first, then cc-moss's news and requests, oldest first
-/// (F60). A file that does not read as a message comes with `None` among
-/// the first, so it can be put aside rather than block the rest.
+/// What waits, in the order it goes in: silent memory-flush turns first
+/// (so pre-compaction flushes always finish before a waiting `/compact`),
+/// then yours (anything but `events`), oldest first, then cc-moss's news and
+/// requests, oldest first (F60). A file that does not read as a message comes
+/// with `None` among yours, so it can be put aside rather than block the rest.
 pub fn waiting(home: &Path) -> Vec<(PathBuf, Option<Message>)> {
     let mut all = in_time_order(home);
     // Stable: each group keeps its time order.
-    all.sort_by_key(|(_, m)| m.as_ref().is_some_and(|m| m.from == "events"));
+    all.sort_by_key(|(_, m)| match m {
+        Some(m) if m.kind.as_deref() == Some(KIND_MEMORY_FLUSH) => 0u8,
+        Some(m) if m.from == "events" => 2u8,
+        _ => 1u8,
+    });
     all
 }
 
@@ -235,12 +348,22 @@ pub fn count(home: &Path) -> usize {
     waiting(home).len()
 }
 
-/// How many of your messages wait (`moss status`'s `queued`).
+/// How many of your (or Slack human) messages wait (`moss status`'s `queued`).
 pub fn count_yours(home: &Path) -> usize {
     waiting(home)
         .iter()
-        .filter(|(_, m)| m.as_ref().is_some_and(|m| m.from == "you"))
+        .filter(|(_, m)| {
+            m.as_ref()
+                .is_some_and(|m| super::chat::is_human_sender(&m.from))
+        })
         .count()
+}
+
+/// Zero-based queue position of `msg_id` among waiting inbox messages, if still queued.
+pub fn queue_position(home: &Path, msg_id: &str) -> Option<usize> {
+    waiting(home)
+        .iter()
+        .position(|(_, m)| m.as_ref().is_some_and(|m| m.id == msg_id))
 }
 
 // ---------------------------------------------------------------- the terminal
@@ -280,8 +403,12 @@ pub trait Pane {
 pub const COLUMNS: u32 = 100;
 pub const ROWS: u32 = 50;
 
-/// Claude Code's prompt mark, in front of the input line.
-const PROMPT: char = '❯';
+/// Prompt marks in front of the input line: Claude Code (`❯`) and Antigravity (`>`).
+const PROMPTS: [char; 2] = ['❯', '>'];
+
+fn is_prompt(c: char) -> bool {
+    PROMPTS.contains(&c)
+}
 
 /// Claude Code shows a long paste as this instead of its text.
 const PASTED: &str = "[Pastedtext";
@@ -293,12 +420,47 @@ fn border(c: char) -> bool {
 }
 
 /// Whether `plain_line` is a prompt line: its first character that is not
-/// a blank or a border is the prompt mark.
+/// a blank or a border is a prompt mark (`❯` or `>`).
 pub(crate) fn prompt_line(plain_line: &str) -> bool {
-    plain_line
-        .chars()
-        .find(|c| !c.is_whitespace() && !border(*c))
-        == Some(PROMPT)
+    strip_prompt_after(plain_line).is_some()
+}
+
+/// The plain text immediately after the first non-blank, non-border prompt
+/// mark (`❯` or `>`) on `plain_line`.
+pub(crate) fn strip_prompt_after(plain_line: &str) -> Option<&str> {
+    for (idx, c) in plain_line.char_indices() {
+        if c.is_whitespace() || border(c) {
+            continue;
+        }
+        return is_prompt(c).then(|| &plain_line[idx + c.len_utf8()..]);
+    }
+    None
+}
+
+/// The styled tail right after the first visible non-blank, non-border prompt
+/// mark on `styled`, skipping ANSI escape sequences.
+fn after_prompt(styled: &str) -> Option<&str> {
+    let mut chars = styled.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek().is_some_and(|(_, next)| *next == '[') {
+                chars.next();
+                for (_, p) in chars.by_ref() {
+                    if p.is_ascii_alphabetic() || p == '~' {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+            continue;
+        }
+        if c.is_whitespace() || border(c) {
+            continue;
+        }
+        return is_prompt(c).then(|| &styled[idx + c.len_utf8()..]);
+    }
+    None
 }
 
 /// A rule of the input box: only borders (and blanks), with at least one
@@ -360,14 +522,18 @@ pub fn input_has_text(screen: &str) -> bool {
 fn input(screen: &str) -> Option<bool> {
     let styled: Vec<&str> = screen.lines().collect();
     let lines: Vec<String> = styled.iter().map(|l| plain(l)).collect();
-    let i = (0..lines.len()).rev().find(|i| prompt_line(&lines[*i]))?;
-    let boxed = i > 0 && rule_line(&lines[i - 1]) && lines[i + 1..].iter().any(|l| rule_line(l));
-    if !boxed {
+    let i = input_start(&lines)?;
+    if i == 0 || !rule_line(&lines[i - 1]) {
         return None;
     }
-    let line = styled[i];
-    let after = &line[line.find(PROMPT).unwrap_or(0) + PROMPT.len_utf8()..];
-    Some(typed(after))
+    let end = (i + 1..lines.len()).find(|k| rule_line(&lines[*k]))?;
+    for (k, line) in styled[i..end].iter().enumerate() {
+        let segment = if k == 0 { after_prompt(line)? } else { line };
+        if typed(segment) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Claude Code's dim suggestion for the next prompt, from a screen with its
@@ -384,18 +550,14 @@ pub fn suggestion(screen: &str) -> Option<String> {
     {
         return None;
     }
-    let i = (0..lines.len()).rev().find(|i| prompt_line(&lines[*i]))?;
+    let i = input_start(&lines)?;
     if i == 0 || !rule_line(&lines[i - 1]) {
         return None;
     }
     let end = (i + 1..lines.len()).find(|k| rule_line(&lines[*k]))?;
     let mut parts: Vec<String> = Vec::new();
     for (k, line) in styled[i..end].iter().enumerate() {
-        let segment = if k == 0 {
-            &line[line.find(PROMPT)? + PROMPT.len_utf8()..]
-        } else {
-            line
-        };
+        let segment = if k == 0 { after_prompt(line)? } else { line };
         if typed(segment) {
             return None;
         }
@@ -568,7 +730,7 @@ pub fn type_exactly(pane: &mut dyn Pane, text: &str) -> Typed {
         .screen()
         .ok()
         .and_then(|s| input_text(&s))
-        .is_some_and(|t| t.trim_start_matches(PROMPT) == squeeze(text));
+        .is_some_and(|t| t.trim_start_matches(is_prompt) == squeeze(text));
     if !holds {
         return clear_after_failure(
             pane,
@@ -645,7 +807,7 @@ fn clear_after_failure(pane: &mut dyn Pane, error: String) -> Typed {
 // ---------------------------------------------------------------- the queue
 
 /// A message typed in whose reply is not in yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InFlight {
     pub id: String,
     pub from: String,
@@ -653,6 +815,16 @@ pub struct InFlight {
     pub tail: String,
     /// When it was pasted, Unix milliseconds.
     pub at_ms: i64,
+    /// Request kind (`checkup`, `memory-flush`, `heartbeat`, `cron`), if any.
+    pub kind: Option<String>,
+    /// Untrusted provenance sources carried by this message, if any.
+    pub taint_sources: Option<Vec<String>>,
+    /// Optional Slack destination channel for proactive (`heartbeat` / `cron` / `delegation`) replies.
+    pub target_channel: Option<String>,
+    /// Optional Slack destination thread timestamp for proactive replies (e.g. delegation callbacks).
+    pub target_thread_ts: Option<String>,
+    /// Optional title for proactive (`heartbeat` / `cron`) reply notices.
+    pub proactive_title: Option<String>,
 }
 
 /// What became of one message.
@@ -795,6 +967,27 @@ impl Courier {
         turn_open: Option<bool>,
         now_ms: i64,
     ) -> Vec<Outcome> {
+        self.step_with_hook(home, pane, turn_open, now_ms, |_| Ok(()))
+    }
+
+    /// Like [`Self::step`], but runs `before_send(&message)` strictly BEFORE
+    /// pasting into `pane` (`type_in`) and BEFORE taking the file out of
+    /// `inbox/`.
+    ///
+    /// If `before_send` returns `Err(error)`, the message is taken out of the
+    /// inbox and reported as [`Outcome::Failed`] WITHOUT ever pasting or
+    /// submitting it (fail-closed, zero busy-loop).
+    pub fn step_with_hook<F>(
+        &mut self,
+        home: &Path,
+        pane: &mut dyn Pane,
+        turn_open: Option<bool>,
+        now_ms: i64,
+        mut before_send: F,
+    ) -> Vec<Outcome>
+    where
+        F: FnMut(&Message) -> Result<(), String>,
+    {
         let mut out = Vec::new();
         if self.in_flight.is_some() || turn_open == Some(true) {
             return out;
@@ -838,6 +1031,15 @@ impl Courier {
                 // its prompt: the next tick looks again.
                 Input::Wait => break,
             }
+            if let Err(error) = before_send(&message) {
+                let _ = take(home, &path);
+                out.push(Outcome::Failed {
+                    id: message.id,
+                    from: message.from,
+                    error,
+                });
+                break;
+            }
             // Claude Code runs any input starting with `/` as a command: a
             // message that only looks like one goes in after a space.
             let clean = printable(&told_text(&message, now_ms));
@@ -855,6 +1057,11 @@ impl Courier {
                         from: message.from,
                         tail: tail(&printable(&message.text)),
                         at_ms: now_ms,
+                        kind: message.kind,
+                        taint_sources: message.taint_sources,
+                        target_channel: message.target_channel,
+                        target_thread_ts: message.target_thread_ts,
+                        proactive_title: message.proactive_title,
                     };
                     self.in_flight = Some(sent.clone());
                     out.push(Outcome::Sent(sent));
@@ -1717,5 +1924,139 @@ mod tests {
             &t
         ));
         assert!(shows("❯ [Pasted text #1 +40 lines]\n", &t));
+    }
+
+    #[test]
+    fn agy_prompt_and_placeholder_are_recognized_as_empty_and_typed() {
+        let rule = "\x1b[38;5;23m".to_string() + &"─".repeat(80);
+        let idle = format!(
+            "{rule}\n\x1b[38;5;32m>\x1b[39m \x1b[38;5;246mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m\n{rule}\n"
+        );
+        assert!(input_empty(&idle));
+        assert!(!input_has_text(&idle));
+        let typed_cmd = format!("{rule}\n\x1b[38;5;32m>\x1b[39m /usage\n{rule}\n");
+        assert!(!input_empty(&typed_cmd));
+        assert!(input_has_text(&typed_cmd));
+        assert!(shows(&typed_cmd, &tail("/usage")));
+
+        // Pasted multiline text with a Markdown `> quote` line still resolves
+        // to the real input box start and reports `input_has_text == true`.
+        let quoted = format!("{rule}\n❯ check this\n> quoted markdown line\n{rule}\n");
+        assert!(input_has_text(&quoted));
+        assert!(!input_empty(&quoted));
+    }
+
+    #[test]
+    fn heartbeat_and_cron_kinds_are_not_news_and_yield_to_user_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+
+        let hb = Message::heartbeat("0000000000001-aaaaaa", "t", "check heartbeat")
+            .with_proactive_target(Some("C0OPS123456".into()), Some("Heartbeat".into()));
+        let cron = Message::cron("0000000000002-bbbbbb", "t", "run cron prompt")
+            .with_taint_sources(vec!["external_slack".into()]);
+        assert!(!hb.is_news());
+        assert!(!cron.is_news());
+        assert_eq!(hb.kind.as_deref(), Some(KIND_HEARTBEAT));
+        assert_eq!(cron.kind.as_deref(), Some(KIND_CRON));
+        assert_eq!(hb.target_channel.as_deref(), Some("C0OPS123456"));
+        assert_eq!(hb.proactive_title.as_deref(), Some("Heartbeat"));
+        assert_eq!(hb.taint_sources, None);
+        assert_eq!(
+            cron.taint_sources.as_deref(),
+            Some(&["external_slack".to_string()][..])
+        );
+        assert_eq!(
+            Message::cron("0000000000009-dddddd", "t", "clean")
+                .with_taint_sources(Vec::new())
+                .taint_sources,
+            None
+        );
+
+        put(h, &hb).unwrap();
+        put(h, &cron).unwrap();
+        say(h, "0000000000003-cccccc", "user message");
+
+        let waited = waiting(h);
+        let ordered: Vec<String> = waited
+            .iter()
+            .filter_map(|(_, m)| m.as_ref().map(|m| m.id.clone()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "0000000000003-cccccc",
+                "0000000000001-aaaaaa",
+                "0000000000002-bbbbbb",
+            ]
+        );
+        let hb_loaded = waited[1].1.as_ref().unwrap();
+        assert_eq!(hb_loaded.target_channel.as_deref(), Some("C0OPS123456"));
+        assert_eq!(hb_loaded.proactive_title.as_deref(), Some("Heartbeat"));
+        let cron_loaded = waited[2].1.as_ref().unwrap();
+        assert_eq!(
+            cron_loaded.taint_sources.as_deref(),
+            Some(&["external_slack".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn step_with_hook_runs_before_paste_fails_closed_and_populates_in_flight_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+
+        let tainted = Message::cron("0000000000001-aaaaaa", "t", "untrusted prompt")
+            .with_taint_sources(vec!["external_slack".into()])
+            .with_proactive_target(Some("C0OPS123456".into()), Some("Cron Alert".into()));
+        put(h, &tainted).unwrap();
+
+        // Fail-closed: if before_send fails, NEVER paste or press Enter, and take file to avoid retry loop.
+        let mut pane = FakePane::default();
+        let mut courier = Courier::default();
+        let out = courier.step_with_hook(h, &mut pane, Some(false), 10, |msg| {
+            assert_eq!(msg.id, "0000000000001-aaaaaa");
+            Err("taint persistence failed".into())
+        });
+        assert_eq!(
+            out,
+            vec![Outcome::Failed {
+                id: "0000000000001-aaaaaa".into(),
+                from: "events".into(),
+                error: "taint persistence failed".into(),
+            }]
+        );
+        assert!(
+            pane.calls.is_empty() && pane.submitted.is_empty(),
+            "fail-closed hook error must never paste or submit: {:?}",
+            pane.calls
+        );
+        assert!(courier.in_flight().is_none());
+        assert_eq!(
+            count(h),
+            0,
+            "failed inbox file must be removed to avoid infinite retries"
+        );
+
+        // Success: before_send runs strictly before paste, and InFlight carries all metadata.
+        put(h, &tainted).unwrap();
+        let mut hook_saw_before_paste = false;
+        let out2 = courier.step_with_hook(h, &mut pane, Some(false), 20, |msg| {
+            assert_eq!(msg.id, "0000000000001-aaaaaa");
+            hook_saw_before_paste = true;
+            Ok(())
+        });
+        assert!(hook_saw_before_paste);
+        assert_eq!(pane.submitted, ["untrusted prompt"]);
+        let sent = match &out2[..] {
+            [Outcome::Sent(s)] => s,
+            other => panic!("expected single Sent outcome, got {other:?}"),
+        };
+        assert_eq!(sent.kind.as_deref(), Some(KIND_CRON));
+        assert_eq!(
+            sent.taint_sources.as_deref(),
+            Some(&["external_slack".to_string()][..])
+        );
+        assert_eq!(sent.target_channel.as_deref(), Some("C0OPS123456"));
+        assert_eq!(sent.proactive_title.as_deref(), Some("Cron Alert"));
     }
 }

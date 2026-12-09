@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
+use moss_core::agent::AgentKind;
 use moss_core::config::{Config, PermissionMode};
 use moss_core::launch_args::{sets_permissions, without_permissions};
 use moss_core::registry::Registry;
@@ -16,6 +17,7 @@ use serde_json::json;
 pub struct NewArgs {
     pub name: Option<String>,
     pub dir: Option<PathBuf>,
+    pub agent: Option<AgentKind>,
     pub detach: bool,
     /// 兼容旧命令；新建不再把此参数解释为恢复已有会话。
     pub yes: bool,
@@ -52,10 +54,22 @@ fn occupied_names() -> Result<HashSet<String>> {
 
 fn create(args: NewArgs, json_out: bool) -> Result<()> {
     let config = Config::load()?;
-    if !moss_core::launch_args::fresh_arguments(&args.claude_args)
-        || !moss_core::launch_args::fresh_arguments(&config.claude.default_args)
-    {
-        bail!("new requires fresh-session arguments; use native claude for explicit resume/continue and pass the new name as a positional argument");
+    let agent = args.agent.unwrap_or(config.sessions.default_agent);
+    match agent {
+        AgentKind::Claude => {
+            if !moss_core::launch_args::fresh_arguments(&args.claude_args)
+                || !moss_core::launch_args::fresh_arguments(&config.claude.default_args)
+            {
+                bail!("new requires fresh-session arguments; use native claude for explicit resume/continue and pass the new name as a positional argument");
+            }
+        }
+        AgentKind::Agy => {
+            if has_agy_resume_flag(&args.claude_args)
+                || has_agy_resume_flag(&config.agy.default_args)
+            {
+                bail!("new --agent agy requires fresh-session arguments; use `cc-moss restore` or `agy --conversation` to resume");
+            }
+        }
     }
     let current = std::env::current_dir()?;
     let requested = args.dir.clone().unwrap_or_else(|| current.clone());
@@ -64,15 +78,42 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
     } else {
         current.join(requested)
     };
-    let validated = moss_core::working_directory::check(
-        &requested,
-        &super::working_directory::current_context()?,
-    )?;
+    let wd_context = match agent {
+        AgentKind::Claude => super::working_directory::current_context()?,
+        AgentKind::Agy => super::working_directory::agy_context()?,
+    };
+    let validated = moss_core::working_directory::check(&requested, &wd_context)?;
     let cwd = validated.canonical().to_path_buf();
-    let launch_source =
-        moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
-    let mut launch_env = launch_source.env_argv().map_err(anyhow::Error::msg)?;
-    launch_env.push(format!("HOME={}", validated.target_home().display()));
+    let launch_env = match agent {
+        AgentKind::Claude => {
+            let launch_source =
+                moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
+            let mut env = launch_source.env_argv().map_err(anyhow::Error::msg)?;
+            env.push(format!("HOME={}", validated.target_home().display()));
+            env
+        }
+        AgentKind::Agy => {
+            // Strip SSH session variables so `agy` does not misdetect a remote
+            // headless shell and fall back to degraded TUI rendering.
+            let mut env = vec![
+                "env".to_string(),
+                "-u".to_string(),
+                "SSH_CONNECTION".to_string(),
+                "-u".to_string(),
+                "SSH_CLIENT".to_string(),
+                "-u".to_string(),
+                "SSH_TTY".to_string(),
+            ];
+            if let Some(dir) = std::env::var_os("GEMINI_CONFIG_DIR").filter(|v| !v.is_empty()) {
+                let s = dir.to_string_lossy();
+                if !s.chars().any(char::is_control) {
+                    env.push(format!("GEMINI_CONFIG_DIR={s}"));
+                }
+            }
+            env.push(format!("HOME={}", validated.target_home().display()));
+            env
+        }
+    };
     super::launch::require_tmux()?;
     let seed = args.name.clone().unwrap_or_else(|| {
         cwd.file_name()
@@ -97,8 +138,11 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         .host_prefix
         .then(naming::host_prefix)
         .flatten();
-    let claude = super::launch::claude_bin()?;
-    let bypass = wants_bypass(&config, args.safe, &args.claude_args);
+    let bin = super::launch::agent_bin(agent)?;
+    let bypass = match agent {
+        AgentKind::Claude => wants_bypass(&config, args.safe, &args.claude_args),
+        AgentKind::Agy => wants_agy_bypass(&config, args.safe, &args.claude_args),
+    };
     let mut occupied = occupied_names()?;
     let mut tmux_taken: HashSet<String> = tmux.session_names()?.into_iter().collect();
     let mut ordinal = 1usize;
@@ -112,21 +156,38 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             }
         };
         let mut argv = launch_env.clone();
-        argv.extend([
-            claude.clone(),
-            format!("--name={name}"),
-            "--session-id".into(),
-            session_id.clone(),
-        ]);
-        if bypass {
-            argv.push(BYPASS_FLAG.into());
+        match agent {
+            AgentKind::Claude => {
+                argv.extend([
+                    bin.clone(),
+                    format!("--name={name}"),
+                    "--session-id".into(),
+                    session_id.clone(),
+                ]);
+                if bypass {
+                    argv.push(BYPASS_FLAG.into());
+                }
+                if args.safe {
+                    argv.extend(without_permissions(&config.claude.default_args));
+                } else {
+                    argv.extend(config.claude.default_args.iter().cloned());
+                }
+                argv.extend(args.claude_args.iter().cloned());
+            }
+            AgentKind::Agy => {
+                argv.push(format!("CC_MOSS_SESSION_NAME={name}"));
+                argv.push(bin.clone());
+                if bypass {
+                    argv.push(BYPASS_FLAG.into());
+                }
+                if args.safe {
+                    argv.extend(without_permissions(&config.agy.default_args));
+                } else {
+                    argv.extend(config.agy.default_args.iter().cloned());
+                }
+                argv.extend(args.claude_args.iter().cloned());
+            }
         }
-        if args.safe {
-            argv.extend(without_permissions(&config.claude.default_args));
-        } else {
-            argv.extend(config.claude.default_args.iter().cloned());
-        }
-        argv.extend(args.claude_args.iter().cloned());
         moss_core::working_directory::recheck(&validated)?;
         moss_core::tmux::ensure_access(&tmux, &cwd.to_string_lossy())?;
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -148,7 +209,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
                 if json_out {
                     println!(
                         "{}",
-                        json!({"schema":1,"result":"unconfirmed","session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,"tmux":null})
+                        json!({"schema":1,"result":"unconfirmed","agent":agent.as_str(),"session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,"tmux":null})
                     );
                     return Ok(());
                 }
@@ -157,9 +218,10 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             Err(error) => return Err(error).context("start tmux session"),
         };
         if super::launch::exited_at_start(&tmux, &pane) {
-            bail!(super::launch::exited_message(
+            bail!(super::launch::exited_message_for(
+                agent,
                 &name,
-                &claude,
+                &bin,
                 &cwd.to_string_lossy()
             ));
         }
@@ -168,7 +230,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         if json_out {
             println!(
                 "{}",
-                json!({"schema":1,"result":"starting","session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,
+                json!({"schema":1,"result":"starting","agent":agent.as_str(),"session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,
                 "tmux":{"session_id":pane.session_id,"pane_id":pane.pane_id,"socket":tmux.socket_path()}})
             );
         } else {
@@ -201,4 +263,18 @@ fn wants_bypass(config: &Config, safe: bool, claude_args: &[String]) -> bool {
         && !sets_permissions(&config.claude.default_args)
         && !sets_permissions(claude_args)
         && super::setup::bypass_blocked_by().is_none()
+}
+
+fn wants_agy_bypass(config: &Config, safe: bool, extra_args: &[String]) -> bool {
+    !safe
+        && config.agy.permission_mode == PermissionMode::Bypass
+        && !sets_permissions(&config.agy.default_args)
+        && !sets_permissions(extra_args)
+}
+
+fn has_agy_resume_flag(args: &[String]) -> bool {
+    args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+        matches!(flag, "--conversation" | "-r" | "--resume")
+    })
 }

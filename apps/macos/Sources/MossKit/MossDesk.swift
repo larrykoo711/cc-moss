@@ -84,6 +84,19 @@ public final class MossDesk {
     /// Moss can take a message now. Unknown status: let cc-moss decide.
     public var canTalk: Bool { status?.activity.canTalk ?? true }
 
+    /// True when the user sent a message from the panel that has not yet
+    /// settled (still in-flight locally, or logged and waiting for Moss's reply).
+    public var hasPendingPanelReplies: Bool {
+        hasPendingPanelReplies(at: Date())
+    }
+
+    public func hasPendingPanelReplies(at now: Date) -> Bool {
+        pending.contains {
+            $0.delivery != .failed
+                && ($0.at.map { now.timeIntervalSince($0) < MossReplyWatch.awaitingTTL } ?? false)
+        } || watch.hasAwaiting(at: now)
+    }
+
     /// An answer from Moss you haven't seen on the page.
     public var unread: Bool {
         guard let last = chat.last(where: { $0.from == .moss })?.id else { return false }
@@ -103,28 +116,47 @@ public final class MossDesk {
     /// you sent from the panel (for the alert); the first read returns none
     /// and counts as read.
     @discardableResult
-    public func update(chat new: MossChat) -> [MossMessage] {
+    public func update(chat new: MossChat, limit: Int? = nil, at now: Date = Date()) -> [MossMessage] {
         let first = !loaded
         loaded = true
         if new.messages != chat { chat = new.messages }
         if new.pin != pin { pin = new.pin }
         let logged = Set(chat.map(\.id))
-        if pending.contains(where: { logged.contains($0.id) }) { pending.removeAll { logged.contains($0.id) } }
+        let pageLimit = limit ?? MossPaging.page
+        let evictedBefore: Date? = chat.count >= pageLimit ? chat.first?.at : nil
+        let shouldPrune: (MossMessage) -> Bool = { message in
+            if logged.contains(message.id) { return true }
+            if message.delivery != .failed,
+               let at = message.at,
+               now.timeIntervalSince(at) >= MossReplyWatch.awaitingTTL {
+                return true
+            }
+            if message.delivery != .sending && message.delivery != .failed,
+               let evictedBefore,
+               let at = message.at,
+               at < evictedBefore {
+                return true
+            }
+            return false
+        }
+        if pending.contains(where: shouldPrune) {
+            pending.removeAll(where: shouldPrune)
+        }
         if first { markRead() }
-        return watch.arrived(chat)
+        return watch.arrived(chat, limit: limit, at: now)
     }
 
     /// Send `text` to Moss. It shows at once as "sending"; cc-moss's answer
     /// turns it into "queued", or "failed" with cc-moss's reason.
-    public func send(_ text: String) async {
+    public func send(_ text: String, at now: Date = Date()) async {
         let text = MossMarkdown.normalised(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         serial += 1
         let local = "local-\(serial)"
-        pending.append(MossMessage(id: local, at: Date(), from: .you, text: text, delivery: .sending))
+        pending.append(MossMessage(id: local, at: now, from: .you, text: text, delivery: .sending))
         do {
             let id = try await say(text)
-            watch.sent(id)
+            watch.sent(id, at: now)
             replace(local) { $0.id = id; $0.delivery = .queued }
         } catch {
             replace(local) { $0.delivery = .failed; $0.error = Self.describe(error) }

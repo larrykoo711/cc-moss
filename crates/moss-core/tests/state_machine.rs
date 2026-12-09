@@ -1,5 +1,5 @@
 //! Slot state machine, driven by the event sequences recorded in
-//! `.sdd/001-cli/notes/hook-probe.md` (Claude Code 2.1.300).
+//! `.sdd/archive/20261016-001-cli/notes/hook-probe.md` (Claude Code 2.1.300).
 
 use moss_core::agent::claude::ClaudeAgent;
 use moss_core::agent::{Agent, HookKind};
@@ -1436,4 +1436,29 @@ fn a_failed_tmux_lookup_keeps_the_known_session_of_the_same_pane() {
     assert_eq!(tmux.pane_id, "%5");
     assert_eq!(tmux.session_id, None);
     assert_eq!(tmux.session_name, None);
+}
+
+#[test]
+fn mark_role_stopping_suppresses_interrupted_event_on_session_end() {
+    let mut reg = Registry::open_in_memory().unwrap();
+    let mut c = ctx(100, 1_000);
+    c.tmux.as_mut().unwrap().socket = "/tmp/tmux-501/cc-moss-moss".into();
+    reg.apply(&start(StartSource::Startup, "M1", None), &c)
+        .unwrap();
+    let slot_id = only_slot(&reg).slot_id;
+    reg.set_role(&slot_id, moss_core::moss::ROLE).unwrap();
+    assert_eq!(
+        reg.mark_role_stopping(moss_core::moss::ROLE, "cc-moss-moss", 2_000)
+            .unwrap(),
+        1
+    );
+    // Intentional teardown kills tmux; SessionEnd(other) arrives right after.
+    let mut end_ctx = ctx(100, 2_200);
+    end_ctx.tmux.as_mut().unwrap().socket = "/tmp/tmux-501/cc-moss-moss".into();
+    reg.apply(&end("M1", "other"), &end_ctx).unwrap();
+    assert!(
+        !kinds(&reg).iter().any(|k| k == "interrupted"),
+        "intentional Moss stop must not emit an interrupted alert: {:?}",
+        kinds(&reg)
+    );
 }

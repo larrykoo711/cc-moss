@@ -88,10 +88,19 @@ struct MossUsageView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
+            if usage.account != nil || !usage.limits.isEmpty {
+                metaHeader
+            }
             if !usage.limits.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(usage.limits.enumerated()), id: \.offset) { _, limit in limitRow(limit) }
+                if isGrouped {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(groupedLimits.enumerated()), id: \.offset) { _, bucket in
+                            groupSection(bucket)
+                        }
+                    }
+                } else {
+                    quotaGrid(usage.limits)
                 }
             }
             // The "Session" block is Moss's own Claude Code session, not your
@@ -102,7 +111,7 @@ struct MossUsageView: View {
             }
             if !usage.tables.isEmpty {
                 Hairline()
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(usage.tables.enumerated()), id: \.offset) { _, table in tableView(table) }
                 }
             }
@@ -111,46 +120,243 @@ struct MossUsageView: View {
                 loops
             }
         }
-        .padding(12)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
     }
 
-    // Limits
+    // Meta bar: account on the left (when present) and quota direction tag on the right.
 
-    private func color(_ level: MossUsage.Limit.Level) -> Color {
-        switch level {
-        case .calm: Theme.brand.opacity(0.75)
+    private var metaHeader: some View {
+        HStack(spacing: 6) {
+            if let account = usage.account {
+                HStack(spacing: 4) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    Text(account)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 6)
+            if !usage.limits.isEmpty {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(usage.isRemainingMode ? calmRemainingColor : Theme.brand)
+                        .frame(width: 5, height: 5)
+                    Text(usage.isRemainingMode
+                         ? L.t("Remaining quota", "剩余配额")
+                         : L.t("Used quota", "已用配额"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    // Limits (unified compact 2-column KPI grid for both Antigravity and Claude Code)
+
+    private var isGrouped: Bool {
+        groupedLimits.count > 1 || groupedLimits.first?.group != nil
+    }
+
+    private var groupedLimits: [(group: String?, limits: [MossUsage.Limit])] {
+        var result: [(group: String?, limits: [MossUsage.Limit])] = []
+        for limit in usage.limits {
+            if let idx = result.firstIndex(where: { $0.group == limit.group }) {
+                result[idx].limits.append(limit)
+            } else {
+                result.append((group: limit.group, limits: [limit]))
+            }
+        }
+        // Order short rolling window (5h) on the left, weekly on the right.
+        return result.map { bucket in
+            let ordered = bucket.limits.sorted { lhs, rhs in
+                lhs.isShortWindow && !rhs.isShortWindow
+            }
+            return (group: bucket.group, limits: ordered)
+        }
+    }
+
+    private func groupSection(_ bucket: (group: String?, limits: [MossUsage.Limit])) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let group = bucket.group {
+                let upper = group.uppercased()
+                HStack(spacing: 5) {
+                    if upper.contains("CLAUDE") {
+                        BrandGlyphMark(glyph: .claude, size: 10.5)
+                            .foregroundStyle(.secondary)
+                    } else if upper.contains("GEMINI") || upper.contains("ANTIGRAVITY") {
+                        BrandGlyphMark(glyph: .agy, size: 10.5)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(MossUsage.Limit.groupShortTitle(group))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                    if let compact = usage.compactGroupModels(group) {
+                        Text("·")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.quaternary)
+                        Text(compact)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .tip(usage.groupModels[group] ?? compact)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            quotaGrid(bucket.limits)
+        }
+    }
+
+    private func quotaGrid(_ limits: [MossUsage.Limit]) -> some View {
+        let pairCount = limits.count / 2
+        let hasOddTail = limits.count % 2 == 1
+        return VStack(alignment: .leading, spacing: 7) {
+            ForEach(0..<pairCount, id: \.self) { row in
+                HStack(alignment: .top, spacing: 7) {
+                    quotaTile(limits[row * 2])
+                    quotaTile(limits[row * 2 + 1])
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if hasOddTail, let last = limits.last {
+                if limits.count == 1 {
+                    quotaTile(last)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    compactTrailingTile(last)
+                }
+            }
+        }
+    }
+
+    private var calmRemainingColor: Color {
+        scheme == .dark
+            ? Color(red: 0.26, green: 0.80, blue: 0.52)
+            : Color(red: 0.16, green: 0.70, blue: 0.42)
+    }
+
+    private var tileFill: Color {
+        Color.primary.opacity(scheme == .dark ? 0.05 : 0.028)
+    }
+
+    private func barColor(_ limit: MossUsage.Limit) -> Color {
+        switch limit.level {
+        case .calm:
+            limit.remaining ? calmRemainingColor : Theme.brand
         case .warm: Theme.amber
         case .hot: Theme.red
         }
     }
 
-    private func limitRow(_ limit: MossUsage.Limit) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(limit.title())
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1)
-                    if let resets = limit.resets {
-                        Text(L.t("Resets \(resets)", "\(resets) 重置"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
+    private func valueColor(_ limit: MossUsage.Limit) -> AnyShapeStyle {
+        switch limit.level {
+        case .calm: AnyShapeStyle(.primary)
+        case .warm: AnyShapeStyle(Theme.amberText(scheme))
+        case .hot: AnyShapeStyle(Theme.red)
+        }
+    }
+
+    private func limitSubtitle(_ limit: MossUsage.Limit) -> String? {
+        if limit.remaining {
+            if let resets = limit.resets {
+                return L.t("Refreshes in \(resets)", "\(resets) 后刷新")
+            }
+            return L.t("Quota available", "额度充足")
+        }
+        return limit.resets.map { L.t("Resets \($0)", "\($0) 重置") }
+    }
+
+    private func limitAccessibilityValue(_ limit: MossUsage.Limit) -> String {
+        let pct = limit.percentText ?? "\(limit.percent)"
+        return limit.remaining
+            ? L.t("\(pct)% remaining", "剩余 \(pct)%")
+            : L.t("\(pct)% used", "已用 \(pct)%")
+    }
+
+    private func quotaTile(_ limit: MossUsage.Limit) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(limit.compactTitle())
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(limit.percent)")
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    Text(limit.percentText ?? "\(limit.percent)")
+                        .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                     Text("%")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
                 }
                 .monospacedDigit()
-                .foregroundStyle(limit.level == .calm ? AnyShapeStyle(.primary) : AnyShapeStyle(color(limit.level)))
+                .foregroundStyle(valueColor(limit))
+                .fixedSize()
             }
-            Meter(fraction: Double(limit.percent) / 100, color: color(limit.level), height: 7)
+            Meter(fraction: Double(limit.percent) / 100, color: barColor(limit), height: 4.5)
+            if let sub = limitSubtitle(limit) {
+                Text(sub)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         }
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
         .accessibilityElement(children: .combine)
+        .accessibilityValue(limitAccessibilityValue(limit))
+    }
+
+    /// Slim single-row tile for an odd trailing limit (e.g. Claude's 3rd Sonnet row).
+    private func compactTrailingTile(_ limit: MossUsage.Limit) -> some View {
+        HStack(spacing: 8) {
+            Text(limit.compactTitle())
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+            Meter(fraction: Double(limit.percent) / 100, color: barColor(limit), height: 4.5)
+                .frame(minWidth: 48)
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(limit.percentText ?? "\(limit.percent)")
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                Text("%")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+            .monospacedDigit()
+            .foregroundStyle(valueColor(limit))
+            .fixedSize()
+            if let sub = limitSubtitle(limit) {
+                Text(sub)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .tip(sub)
+            }
+        }
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(limitAccessibilityValue(limit))
     }
 
     // What's using it
@@ -218,19 +424,19 @@ struct MossUsageView: View {
         case "MCP servers": "puzzlepiece.extension"
         default: "list.bullet"
         }
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             SectionTitle(symbol: symbol, title: table.title())
             ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 8) {
                     Text(row.name)
-                        .font(.system(size: 11.5, design: row.name.hasPrefix("/") ? .monospaced : .default))
+                        .font(.system(size: 11, design: row.name.hasPrefix("/") ? .monospaced : .default))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(width: 118, alignment: .leading)
                         .tip(row.name)
-                    Meter(fraction: Double(row.percent) / Double(top), color: Theme.brand.opacity(0.55), height: 6)
+                    Meter(fraction: Double(row.percent) / Double(top), color: Theme.brand.opacity(0.65), height: 4.5)
                     Text("\(row.percent)%")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 34, alignment: .trailing)

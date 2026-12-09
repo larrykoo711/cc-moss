@@ -53,6 +53,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     ("new", "name", "会话名，默认用目录名"),
     ("new", "dir", "工作目录（默认当前目录）"),
+    ("new", "agent", "使用哪个代理：claude 或 agy（默认读取 config.toml 的 sessions.default_agent）"),
     ("new", "detach", "建好后先不进入"),
     ("new", "yes", "兼容旧命令；新建不会恢复已有同名会话"),
     ("new", "json", "返回本次新会话的结构化回执，需配合 --detach"),
@@ -74,6 +75,7 @@ const TEXT: &[(&str, &str, &str)] = &[
         "uninstall",
         "移除 cc-moss 钩子和 `t` 别名，其余原样保留",
     ),
+    ("setup", "agent", "要配置哪个代理的钩子：all（默认）、claude 或 agy"),
     (
         "setup",
         "settings",
@@ -84,16 +86,22 @@ const TEXT: &[(&str, &str, &str)] = &[
         "zshrc",
         "要移除旧版 `t` 函数的 zsh 启动文件 [默认：~/.zshrc]",
     ),
+    ("setup", "no_skills", "跳过安装或移除内置的 `cc-moss-toolkit` skill"),
+    (
+        "setup",
+        "skills_only",
+        "只同步（或配合 --uninstall 移除）内置的 `cc-moss-toolkit` skill",
+    ),
     (
         "install",
         "",
-        "一次装好终端：钩子、tmux、starship、shell 区块，以及它们需要的工具（macOS 上还有状态栏 App）",
+        "一次装好终端：钩子、skill、tmux、starship、shell 区块，以及它们需要的工具（macOS 上还有状态栏 App）",
     ),
     ("install", "with", "额外安装可选部分：aliases"),
     (
         "install",
         "skip",
-        "不装某一部分：hooks、tmux、starship、shell、app 或 aliases",
+        "不装某一部分：hooks、skills、tmux、starship、shell、app 或 aliases",
     ),
     (
         "install",
@@ -115,7 +123,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     ("doctor", "fix", "把缺失或失效的别名链接重新建好"),
     ("doctor", "sessions", "各会话和安装情况：一张简短的表（加 --json 是给 Moss 体检用的事实）"),
-    ("doctor", "json", "机器可读的输出（schema 1），配合 --sessions"),
+    ("doctor", "json", "机器可读的输出（schema 1）"),
     (
         "alias",
         "",
@@ -162,8 +170,28 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("update", "check", "只看看，不做任何改动"),
     (
         "update",
+        "schedule",
+        "安排守护进程在排空当前回合后通过 restart-sentinel 安全升级重启",
+    ),
+    (
+        "update",
+        "channel",
+        "配合 --schedule：升级后发送回执的 Slack 频道或 DM ID",
+    ),
+    (
+        "update",
+        "thread",
+        "配合 --schedule：升级后发送回执的 Slack 父线程时间戳（thread_ts）",
+    ),
+    (
+        "update",
+        "reason",
+        "配合 --schedule：记录在升级哨兵中的简短原因",
+    ),
+    (
+        "update",
         "json",
-        "配合 --check：把结果按 JSON 输出（给菜单栏 App 用）",
+        "配合 --check 或 --schedule：把结果按 JSON 输出",
     ),
     ("update", "yes", "不问直接升级"),
     ("pick", "", "选择会话、中断的会话或目录（就是 `t`）"),
@@ -195,6 +223,10 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("attach", "name", "会话名"),
     ("close", "", "不再提示恢复这些会话"),
     ("close", "names", "会话名"),
+    ("end", "", "安全结束正在运行的会话，不触发误报中断且清理残留进程"),
+    ("end", "names", "会话名（会话名、tmux 名或 id 前缀）"),
+    ("end", "archive", "结束的同时收进归档"),
+    ("end", "json", "机器可读的输出（schema 1）"),
     ("archive", "", "把没在运行的会话收进归档：不在列表里，随时能拿回来"),
     ("archive", "names", "会话名（Claude 名、tmux 名或 id 前缀）"),
     ("archive", "end", "还在运行的会话若闲着，先结束它再归档"),
@@ -233,6 +265,41 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("moss start", "", "打开 Moss；守护进程会把它拉起来并一直看着"),
     ("moss stop", "", "关掉 Moss 并结束它；在你再次 start 之前不会启动"),
     (
+        "moss restart",
+        "",
+        "停掉正在运行的 Moss，按当前配置的助手重新布置家目录并重启",
+    ),
+    (
+        "moss restart",
+        "handoff",
+        "通过 restart-sentinel 交由守护进程排空并只重启 Moss（不中断伴随会话）",
+    ),
+    (
+        "moss restart",
+        "channel",
+        "配合 --handoff：重启完成后发送回执的 Slack 频道或 DM ID",
+    ),
+    (
+        "moss restart",
+        "thread",
+        "配合 --handoff：重启完成后发送回执的 Slack 父线程时间戳（thread_ts）",
+    ),
+    (
+        "moss restart",
+        "reason",
+        "配合 --handoff：记录在重启哨兵中的简短原因",
+    ),
+    (
+        "moss restart",
+        "drain_secs",
+        "配合 --handoff：重启前等待在途回合排空的最大秒数",
+    ),
+    (
+        "moss restart",
+        "json",
+        "配合 --handoff：机器可读的输出（schema 1）",
+    ),
+    (
         "moss attach",
         "",
         "在这个终端里打开 Moss 自己的窗口（它的 tmux 会话），看它显示什么、回答它问的",
@@ -240,16 +307,46 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("moss status", "", "Moss 开没开、在不在运行、跑了多久、重启过几次"),
     ("moss status", "json", "机器可读的输出（schema 1）"),
     (
+        "moss inspect",
+        "",
+        "脱敏只读诊断一个会话（状态、近期事件、脱敏后的 tmux 屏显尾行与 hook 错误）",
+    ),
+    ("moss inspect", "session", "会话名、slot id 或 id 前缀"),
+    ("moss inspect", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss inspect",
+        "lines",
+        "附带多少行 tmux 屏显尾行（默认 30，范围 1..=80）",
+    ),
+    (
         "moss act",
         "",
-        "Moss 请守护进程替它做的事（它的沙箱碰不到你的会话）；restore、forget、end、purge 要你点头",
+        "Moss 请守护进程替它做的事（它的沙箱碰不到你的会话）；管家模式下受控动作要你点头",
     ),
     (
         "moss act",
         "action",
-        "setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle | restore | forget | end | purge | purge-archived",
+        "setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle | unarchive | note | inspect | restart-cancel | restore | forget | end | restart | adopt | send | new | purge | purge-archived | find",
     ),
-    ("moss act", "args", "会话；`name` 还要跟上新名字"),
+    ("moss act", "args", "会话或目录，以及该动作所需的参数"),
+    ("moss act", "agent", "供 `new` 使用：指定代理（claude 或 agy）"),
+    ("moss act", "name", "供 `new` 使用：新会话名"),
+    ("moss act", "lines", "供 `inspect` 使用：tmux 屏显尾行数（1..=80）"),
+    (
+        "moss act",
+        "origin_channel",
+        "供 `new`/`send`/`restore` 使用：任务完成后回传通知的来源 Slack 频道 ID",
+    ),
+    (
+        "moss act",
+        "origin_thread",
+        "供 `new`/`send`/`restore` 使用：来源 Slack 线程时间戳（thread_ts）",
+    ),
+    (
+        "moss act",
+        "summary",
+        "供 `new`/`send`/`restore` 使用：委托任务的简短摘要",
+    ),
     ("moss act", "because", "你那条点头的消息的 id"),
     ("moss act", "wait", "等结果回来，输出成 JSON"),
     ("adopt", "", "把在 tmux 外运行的会话移进 tmux（它先退出，再在 tmux 里接着来）"),
@@ -267,6 +364,16 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("moss say", "json", "把这条消息的 id 输出成 JSON（schema 1）"),
     ("moss say", "text", "要说的话；多行会整条送到"),
     (
+        "moss progress",
+        "",
+        "更新 Slack 原生加载状态栏（--status）或在当前线程发送真人中途进展（--say）",
+    ),
+    ("moss progress", "status", "展示在 Slack 原生加载状态栏里的简短进度文字（不发聊天气泡）"),
+    ("moss progress", "say", "以自然口吻发到当前 Slack 线程的阶段性发现"),
+    ("moss progress", "channel", "显式指定目标 Slack 频道或 DM ID（默认自动匹配当前回合）"),
+    ("moss progress", "thread", "显式指定目标 Slack 父线程时间戳 thread_ts（默认自动匹配当前回合）"),
+    ("moss progress", "json", "机器可读的输出（schema 1）"),
+    (
         "moss provider-key",
         "",
         "Moss 的 apiKeyHelper：从你的 Claude Code 设置里取出 API key，只给 Claude Code 用",
@@ -281,6 +388,312 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     ("moss profile", "name", "identity | soul | user"),
     ("moss profile", "from", "从这个文件读新文字，而不是标准输入"),
+    (
+        "moss brain",
+        "",
+        "Moss 四大支柱大脑：角色与决策档案、分层隔离 FTS5 记忆、知识库与通讯录",
+    ),
+    (
+        "moss brain init",
+        "",
+        "初始化大脑目录、索引文件与 brain.db（永不覆盖已有修改）",
+    ),
+    ("moss brain init", "json", "机器可读的输出（schema 1）"),
+    ("moss brain status", "", "查看大脑各支柱文档数与 brain.db 索引状态"),
+    ("moss brain status", "json", "机器可读的输出（schema 1）"),
+    ("moss brain reindex", "", "增量扫描 Markdown 文档并刷新 brain.db FTS5 索引"),
+    ("moss brain reindex", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss brain recall",
+        "",
+        "按作用域隔离检索大脑记忆（owner 或 channel:<id>）",
+    ),
+    ("moss brain recall", "query", "要检索的关键词"),
+    (
+        "moss brain recall",
+        "scope",
+        "调用方作用域：owner（默认）或 channel:<id>",
+    ),
+    ("moss brain recall", "limit", "最多返回多少条结果（1..=100）"),
+    ("moss brain recall", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss brain contact",
+        "",
+        "管理 Moss 通讯录（无损合并并在频道内自动剥离私有备注）",
+    ),
+    (
+        "moss brain contact upsert",
+        "",
+        "创建或无损更新联系人档案（不覆盖已手工整理的字段）",
+    ),
+    ("moss brain contact upsert", "user_id", "Slack 用户 ID（如 U0123456789）"),
+    ("moss brain contact upsert", "username", "Slack 用户名（可带或不带 @）"),
+    ("moss brain contact upsert", "display_name", "显示名称"),
+    ("moss brain contact upsert", "role", "角色或职位"),
+    ("moss brain contact upsert", "timezone", "时区（如 Asia/Tokyo）"),
+    ("moss brain contact upsert", "preferences", "沟通偏好"),
+    ("moss brain contact upsert", "last_seen_at", "最近活跃时间（RFC 3339，默认当前时间）"),
+    ("moss brain contact upsert", "note", "公开备注（shared 作用域可见）"),
+    ("moss brain contact upsert", "private_note", "仅 Owner 可见的私有备注（频道内自动剥离）"),
+    ("moss brain contact upsert", "json", "机器可读的输出（schema 1）"),
+    ("moss brain contact get", "", "按指定作用域查看单个联系人档案"),
+    ("moss brain contact get", "user_id", "Slack 用户 ID（如 U0123456789）"),
+    ("moss brain contact get", "scope", "调用方作用域：owner（默认）或 channel:<id>"),
+    ("moss brain contact get", "json", "机器可读的输出（schema 1）"),
+    ("moss brain contact list", "", "按指定作用域列出联系人"),
+    ("moss brain contact list", "scope", "调用方作用域：owner（默认）或 channel:<id>"),
+    ("moss brain contact list", "json", "机器可读的输出（schema 1）"),
+    ("moss brain kb", "", "管理 knowledge/ 下的专属知识库文档"),
+    ("moss brain kb add", "", "新增或更新知识库文档并刷新 knowledge/INDEX.md"),
+    ("moss brain kb add", "slug", "文档 slug（如 deploy-guide）"),
+    ("moss brain kb add", "title", "文档标题"),
+    ("moss brain kb add", "scope", "可见作用域：shared（默认）、owner-private 或 channel:<id>"),
+    ("moss brain kb add", "tags", "逗号分隔的标签"),
+    ("moss brain kb add", "source", "可选来源说明"),
+    ("moss brain kb add", "body", "Markdown 正文内容"),
+    ("moss brain kb add", "json", "机器可读的输出（schema 1）"),
+    ("moss brain kb get", "", "按指定作用域读取知识库文档"),
+    ("moss brain kb get", "slug", "文档 slug"),
+    ("moss brain kb get", "scope", "调用方作用域：owner（默认）或 channel:<id>"),
+    ("moss brain kb get", "json", "机器可读的输出（schema 1）"),
+    ("moss brain kb list", "", "按指定作用域列出知识库文档"),
+    ("moss brain kb list", "scope", "调用方作用域：owner（默认）或 channel:<id>"),
+    ("moss brain kb list", "json", "机器可读的输出（schema 1）"),
+    ("moss brain record", "", "结构化写入记忆、决策、日志、线程记录或频道角色并增量入索引"),
+    ("moss brain record", "kind", "记录类型：memory、decision、journal、thread 或 role"),
+    ("moss brain record", "topic", "主题 slug（--kind memory 必填）"),
+    ("moss brain record", "scope", "记忆作用域：owner-private（默认）、shared 或 channel:<id>"),
+    ("moss brain record", "title", "可选标题（用于 memory）"),
+    ("moss brain record", "tags", "可选逗号分隔标签（用于 memory）"),
+    ("moss brain record", "month", "月份 YYYY-MM（用于 decision，默认当前 UTC 月）"),
+    ("moss brain record", "date", "日期 YYYY-MM-DD（用于 journal，默认当前 UTC 日）"),
+    ("moss brain record", "channel", "Slack 频道 ID（--kind thread 或 role 必填）"),
+    ("moss brain record", "thread_ts", "Slack 线程根时间戳（--kind thread 必填）"),
+    ("moss brain record", "author", "可选发言人 ID 或用户名（用于 thread）"),
+    ("moss brain record", "body", "要记录的正文内容"),
+    ("moss brain record", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss brain snapshot",
+        "",
+        "按指定作用域生成三层缓存稳定的大脑上下文快照（Tier 1/2/3）",
+    ),
+    (
+        "moss brain snapshot",
+        "scope",
+        "调用方作用域：owner（默认）或 channel:<id>",
+    ),
+    ("moss brain snapshot", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss brain curated",
+        "",
+        "写入受字符预算约束的精选记忆文件（MEMORY.md 或 USER.md）供 Tier 1 缓存",
+    ),
+    (
+        "moss brain curated",
+        "target",
+        "目标文件：memory（MEMORY.md）或 user（USER.md）",
+    ),
+    ("moss brain curated", "body", "要写入的 Markdown 正文"),
+    ("moss brain curated", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss deliver",
+        "",
+        "通过智能路由将文档、报告、图表或交互式 HTML 产物交付到 Slack",
+    ),
+    ("moss deliver", "file", "要交付的本地产物文件路径"),
+    (
+        "moss deliver",
+        "channel",
+        "目标 Slack 频道或 DM ID（C...、G...、D...）",
+    ),
+    ("moss deliver", "thread", "可选 Slack 父线程时间戳（thread_ts）"),
+    (
+        "moss deliver",
+        "teaser",
+        "可选 1–3 行简明摘要，随产物一起发到线程",
+    ),
+    ("moss deliver", "title", "可选 Canvas 或上传文件的显示标题"),
+    (
+        "moss deliver",
+        "preview",
+        "可选配对预览图（.png/.jpg/.webp），用于 .html 产物",
+    ),
+    (
+        "moss deliver",
+        "wait",
+        "最多等待 30 秒，直到守护进程 Slack 桥接落盘交付回执",
+    ),
+    ("moss deliver", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill",
+        "",
+        "管理持久化用户技能库（skills-user/）的提案、安全扫描、审批与快照回滚",
+    ),
+    (
+        "moss skill propose",
+        "",
+        "提交新建或更新技能提案（经 skills_guard 与 linter 检查，等待 Owner 审批）",
+    ),
+    ("moss skill propose", "name", "技能标识 slug（[a-z0-9][a-z0-9-]{0,62}）"),
+    ("moss skill propose", "summary", "简短说明该技能的用途与变更理由"),
+    ("moss skill propose", "body", "内联 SKILL.md Markdown 正文（与 --from 二选一）"),
+    ("moss skill propose", "from", "从本地文件读取 SKILL.md 正文（与 --body 二选一）"),
+    ("moss skill propose", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill patch",
+        "",
+        "为 skills-user/ 中已存在的技能提交修改提案（等待 Owner 审批）",
+    ),
+    ("moss skill patch", "name", "要更新的已有技能 slug"),
+    ("moss skill patch", "summary", "简短说明本次修改的原因"),
+    ("moss skill patch", "body", "替换用的内联 SKILL.md 正文（与 --from 二选一）"),
+    ("moss skill patch", "from", "从本地文件读取替换正文（与 --body 二选一）"),
+    ("moss skill patch", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill list",
+        "",
+        "列出已生效技能与待审批提案（加 --index 输出紧凑 L0 索引）",
+    ),
+    ("moss skill list", "index", "输出每条一行的紧凑 L0 索引（供提示词注入）"),
+    ("moss skill list", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill show",
+        "",
+        "查看已生效技能的 L1 SKILL.md 正文或 L2 references/ 参考文件",
+    ),
+    ("moss skill show", "name", "技能 slug"),
+    ("moss skill show", "reference", "可选：要读取的 references/ 下相对路径（L2）"),
+    ("moss skill show", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill approve",
+        "",
+        "批准待审批技能提案并写入生效（仅限 Owner 本地终端，代理会话禁止自批）",
+    ),
+    ("moss skill approve", "proposal_id", "提案 ID（见 `moss skill list` 或 Slack 审批卡）"),
+    ("moss skill approve", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill reject",
+        "",
+        "拒绝待审批技能提案，不改动已生效技能（仅限 Owner 本地终端）",
+    ),
+    ("moss skill reject", "proposal_id", "要拒绝的提案 ID"),
+    ("moss skill reject", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss skill rollback",
+        "",
+        "从 .snapshots/ 恢复指定技能的最新历史快照（仅限 Owner 本地终端）",
+    ),
+    ("moss skill rollback", "name", "要回滚的技能 slug"),
+    ("moss skill rollback", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss cron",
+        "",
+        "管理隔离定时任务（cron/jobs.json），支持 0-Token 探针与隔离代理回合",
+    ),
+    ("moss cron list", "", "列出 cron/jobs.json 中已配置的定时任务"),
+    ("moss cron list", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss cron add",
+        "",
+        "新增一条隔离定时任务（--prompt 跑代理回合，--no-agent 跑 0-Token 命令探针）",
+    ),
+    ("moss cron add", "name", "任务名称"),
+    ("moss cron add", "schedule", "标准 5 字段 Cron 表达式（分 时 日 月 周）"),
+    ("moss cron add", "prompt", "隔离代理回合提示词（与 --no-agent 二选一）"),
+    (
+        "moss cron add",
+        "no_agent",
+        "直接执行的 0-Token 命令参数列表（无 shell，仅限 Owner 本地终端）",
+    ),
+    (
+        "moss cron add",
+        "channel",
+        "可选目标 Slack 频道 ID（C.../G.../D...）；默认回落到 home_channel_id",
+    ),
+    (
+        "moss cron add",
+        "silent_if_empty",
+        "当 --no-agent 命令输出为空时静默跳过推送",
+    ),
+    ("moss cron add", "json", "机器可读的输出（schema 1）"),
+    ("moss cron remove", "", "按 ID 删除定时任务（仅限 Owner 本地终端）"),
+    ("moss cron remove", "id", "定时任务 ID（见 `cc-moss moss cron list`）"),
+    ("moss cron remove", "json", "机器可读的输出（schema 1）"),
+    ("moss cron enable", "", "按 ID 启用定时任务（仅限 Owner 本地终端）"),
+    ("moss cron enable", "id", "定时任务 ID（见 `cc-moss moss cron list`）"),
+    ("moss cron enable", "json", "机器可读的输出（schema 1）"),
+    ("moss cron disable", "", "按 ID 停用定时任务（仅限 Owner 本地终端）"),
+    ("moss cron disable", "id", "定时任务 ID（见 `cc-moss moss cron list`）"),
+    ("moss cron disable", "json", "机器可读的输出（schema 1）"),
+    ("moss cron run", "", "立即手动执行一次指定定时任务用于验证"),
+    ("moss cron run", "id", "定时任务 ID（见 `cc-moss moss cron list`）"),
+    ("moss cron run", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss patrol",
+        "",
+        "查看 0-Token 后台巡检引擎配置、待发通知与活跃委托任务状态",
+    ),
+    (
+        "moss patrol status",
+        "",
+        "输出巡检阈值、专属汇报频道、安静时段、待发通知与委托/定时任务计数",
+    ),
+    ("moss patrol status", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss grant",
+        "",
+        "查看与吊销会话级临时能力授权（仅限 Owner 本地终端）",
+    ),
+    ("moss grant list", "", "列出当前生效的会话临时能力授权（仅限 Owner 本地终端）"),
+    ("moss grant list", "slot", "可选：只看指定会话 slot ID 的授权"),
+    ("moss grant list", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss grant revoke",
+        "",
+        "吊销指定会话的单条授权（--grant-id）或全部授权（--all）（仅限 Owner 本地终端）",
+    ),
+    ("moss grant revoke", "slot", "要吊销授权的会话 slot ID"),
+    ("moss grant revoke", "grant_id", "要吊销的单条授权 ID（与 --all 二选一）"),
+    ("moss grant revoke", "all", "吊销该会话的全部生效授权（与 --grant-id 二选一）"),
+    ("moss grant revoke", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss todo",
+        "",
+        "管理数字员工四列任务看板（backlog / doing / review / done）",
+    ),
+    ("moss todo list", "", "列出任务看板中的任务，可按列筛选"),
+    ("moss todo list", "column", "按列筛选：backlog | doing | review | done"),
+    ("moss todo list", "json", "机器可读的输出（schema 1）"),
+    ("moss todo add", "", "向任务看板新增一条任务"),
+    ("moss todo add", "title", "简明任务标题（最多 240 字）"),
+    ("moss todo add", "desc", "可选任务详细说明"),
+    ("moss todo add", "prio", "优先级：P0 | P1（默认）| P2"),
+    ("moss todo add", "column", "初始所在列：backlog（默认）| doing | review | done"),
+    ("moss todo add", "source", "任务来源标签（如 Owner DM、0-Token Patrol）"),
+    ("moss todo add", "tag", "任务标签（可多次传入或用逗号分隔）"),
+    ("moss todo add", "step", "任务检查项步骤（可多次传入）"),
+    ("moss todo add", "json", "机器可读的输出（schema 1）"),
+    ("moss todo move", "", "将任务移动到指定列（或调整同列排序）"),
+    ("moss todo move", "id", "任务 ID（如 TD-001）"),
+    ("moss todo move", "column", "目标列：backlog | doing | review | done"),
+    ("moss todo move", "order", "可选：目标列中的 0 起始排序位置"),
+    ("moss todo move", "json", "机器可读的输出（schema 1）"),
+    ("moss todo edit", "", "编辑任务字段、关联代理/会话槽位或产物，或切换步骤完成状态"),
+    ("moss todo edit", "id", "任务 ID（如 TD-001）"),
+    ("moss todo edit", "title", "更新任务标题"),
+    ("moss todo edit", "desc", "更新任务描述"),
+    ("moss todo edit", "prio", "修改优先级：P0 | P1 | P2"),
+    ("moss todo edit", "agent", "关联或清空代理引擎（agy、claude 或 none）"),
+    ("moss todo edit", "slot", "关联或清空活跃会话槽位（槽位名或 none）"),
+    ("moss todo edit", "artifact", "追加安全的 outbox/ 相对产物路径（可多次传入）"),
+    ("moss todo edit", "toggle_step", "切换指定 0 起始索引步骤的完成状态"),
+    ("moss todo edit", "json", "机器可读的输出（schema 1）"),
+    ("moss todo done", "", "将任务标记为已完成（移入 done 列并记录完成时间）"),
+    ("moss todo done", "id", "任务 ID（如 TD-001）"),
+    ("moss todo done", "json", "机器可读的输出（schema 1）"),
+    ("moss todo rm", "", "按 ID 永久删除一条任务"),
+    ("moss todo rm", "id", "任务 ID（如 TD-001）"),
+    ("moss todo rm", "json", "机器可读的输出（schema 1）"),
     ("ask", "", "会话在等你回答的问题：在这里看、在这里答"),
     ("ask list", "", "列出会话正在等你回答的问题"),
     ("ask list", "json", "机器可读的输出（schema 1）"),
@@ -307,6 +720,94 @@ const TEXT: &[(&str, &str, &str)] = &[
         "告诉会话你在，可以替它接问题，它就会等你一会儿（每次管 90 秒）",
     ),
     ("ask take", "name", "你的名字：只能用 a-z、0-9、- 和 _"),
+    (
+        "slack",
+        "",
+        "通过 Socket Mode 将 cc-moss 接入 Slack 并管理凭据",
+    ),
+    (
+        "slack status",
+        "",
+        "查看 Slack 连接状态、工作区、Owner 与钥匙串状态",
+    ),
+    ("slack status", "json", "机器可读的输出（schema 1）"),
+    (
+        "slack manifest",
+        "",
+        "输出预填好的 Slack App Manifest JSON，供粘贴到 api.slack.com/apps",
+    ),
+    (
+        "slack connect",
+        "",
+        "校验并将 Slack Bot 与 App Token 写入钥匙串（仅从标准输入读取 JSON）",
+    ),
+    (
+        "slack connect",
+        "stdin_json",
+        "从标准输入读取 {\"bot_token\",\"app_token\",\"owner_user_id\"} JSON",
+    ),
+    (
+        "slack disconnect",
+        "",
+        "从钥匙串移除 Slack 凭据并关闭 Slack 桥接",
+    ),
+    (
+        "slack test",
+        "",
+        "用已保存凭据验证 auth.test、apps.connections.open 与 Owner users.info",
+    ),
+    ("slack test", "json", "机器可读的输出（schema 1）"),
+    (
+        "host",
+        "",
+        "24/7 常驻主人模式 Mac 的就绪度体检与电源建议（只读，不执行 sudo）",
+    ),
+    (
+        "host check",
+        "",
+        "只读检查常驻主机就绪度（电源、防休眠、LaunchAgent、FileVault、TCC 与代理）",
+    ),
+    ("host check", "json", "机器可读的输出（schema 1）"),
+    (
+        "host tune",
+        "",
+        "输出推荐的 `sudo pmset` 电源配置命令与各参数说明（绝不自动执行 sudo）",
+    ),
+    (
+        "host tune",
+        "print",
+        "仅打印推荐命令与各参数说明，不修改系统设置",
+    ),
+    (
+        "moss web",
+        "",
+        "打开或运行小莫的本机 Web 控制台（仅监听 127.0.0.1）",
+    ),
+    (
+        "moss web",
+        "print_url",
+        "仅打印带本机令牌的控制台地址，不打开浏览器",
+    ),
+    (
+        "moss web",
+        "no_open",
+        "不自动打开浏览器，改为输出控制台地址",
+    ),
+    (
+        "moss web",
+        "rotate_token",
+        "轮换本机访问令牌（web-token）后再打开或输出地址",
+    ),
+    (
+        "moss web",
+        "port",
+        "覆盖本机监听端口（1024..=65535，配合 --serve 可填 0 分配临时端口）",
+    ),
+    (
+        "moss web",
+        "serve",
+        "在前台运行内嵌 Web 控制台 HTTP/SSE 服务，直到收到退出信号",
+    ),
 ];
 
 const ALIAS_ADD_LONG: &str = "添加别名，或者修改它要运行的命令。\n\n\
@@ -322,28 +823,43 @@ const CONFIG_SET_LONG: &str = "修改一项设置；文件里的注释和其他�
 const SETUP_LONG: &str = "安装 Claude Code 钩子，让会话自动登记到 cc-moss。\n\n\
 写入前会用 diff 展示对 settings.json 的改动并征求同意；原文件旁会留一份带时间戳的备份。";
 
-pub fn localize(cmd: Command) -> Command {
-    let mut cmd = translate(cmd, "")
-        .after_help(AFTER_HELP)
-        .mut_arg("version", |a| a.help("显示版本"));
+fn localize_recursive(cmd: Command, prefix: &str) -> Command {
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    let mut cmd = translate(cmd, prefix);
+    for name in names {
+        let key = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix} {name}")
+        };
+        cmd = cmd.mut_subcommand(&name, |sub| localize_recursive(sub, &key));
+    }
+    cmd
+}
+
+fn translate_help_subcommands(mut cmd: Command) -> Command {
+    const HELP: &str = "显示这份帮助，或某个命令的帮助";
     let names: Vec<String> = cmd
         .get_subcommands()
         .map(|c| c.get_name().to_string())
         .collect();
     for name in names {
-        cmd = cmd.mut_subcommand(&name, |c| {
-            let nested: Vec<String> = c
-                .get_subcommands()
-                .map(|s| s.get_name().to_string())
-                .collect();
-            let mut c = translate(c, &name);
-            for sub in nested {
-                let key = format!("{name} {sub}");
-                c = c.mut_subcommand(&sub, |s| translate(s, &key));
-            }
-            c
-        });
+        if name == "help" {
+            cmd = cmd.mut_subcommand("help", |h| h.about(HELP));
+        } else {
+            cmd = cmd.mut_subcommand(&name, translate_help_subcommands);
+        }
     }
+    cmd
+}
+
+pub fn localize(cmd: Command) -> Command {
+    let cmd = localize_recursive(cmd, "")
+        .after_help(AFTER_HELP)
+        .mut_arg("version", |a| a.help("显示版本"));
     let mut cmd = cmd
         .mut_subcommand("setup", |c| c.long_about(SETUP_LONG))
         .mut_subcommand("alias", |c| {
@@ -354,13 +870,7 @@ pub fn localize(cmd: Command) -> Command {
         });
     // clap adds its `help` command while building; translate it afterwards.
     cmd.build();
-    const HELP: &str = "显示这份帮助，或某个命令的帮助";
-    cmd.mut_subcommand("help", |c| c.about(HELP))
-        .mut_subcommand("alias", |c| c.mut_subcommand("help", |h| h.about(HELP)))
-        .mut_subcommand("config", |c| c.mut_subcommand("help", |h| h.about(HELP)))
-        .mut_subcommand("daemon", |c| c.mut_subcommand("help", |h| h.about(HELP)))
-        .mut_subcommand("moss", |c| c.mut_subcommand("help", |h| h.about(HELP)))
-        .mut_subcommand("ask", |c| c.mut_subcommand("help", |h| h.about(HELP)))
+    translate_help_subcommands(cmd)
 }
 
 /// One command's description, argument help, headings and help flag.
@@ -396,14 +906,27 @@ mod tests {
 
     #[test]
     fn every_command_and_argument_is_translated() {
-        let cmd = crate::Cli::command();
-        let mut commands: Vec<(String, &clap::Command)> = Vec::new();
-        for sub in cmd.get_subcommands().filter(|c| !c.is_hide_set()) {
-            commands.push((sub.get_name().to_string(), sub));
-            for nested in sub.get_subcommands() {
-                commands.push((format!("{} {}", sub.get_name(), nested.get_name()), nested));
+        fn collect<'a>(
+            cmd: &'a clap::Command,
+            prefix: &str,
+            out: &mut Vec<(String, &'a clap::Command)>,
+        ) {
+            for sub in cmd.get_subcommands() {
+                if prefix.is_empty() && sub.is_hide_set() {
+                    continue;
+                }
+                let name = if prefix.is_empty() {
+                    sub.get_name().to_string()
+                } else {
+                    format!("{prefix} {}", sub.get_name())
+                };
+                out.push((name.clone(), sub));
+                collect(sub, &name, out);
             }
         }
+        let cmd = crate::Cli::command();
+        let mut commands: Vec<(String, &clap::Command)> = Vec::new();
+        collect(&cmd, "", &mut commands);
         for (name, sub) in commands {
             assert!(
                 super::TEXT

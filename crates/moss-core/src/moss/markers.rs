@@ -1,7 +1,8 @@
 //! Control markers in Moss's replies. `[[silent]]` keeps a reply out of the
 //! panel and quiet; `[[buttons: yes | not now]]` turns into buttons that send
 //! that text back; `[[quick: /usage | stuck]]` pins up to three things on the
-//! panel's quick bar. All are taken out of the text people read.
+//! panel's quick bar; `[[react: eyes]]` asks Slack to attach emoji reactions
+//! to the triggering message. All are taken out of the text people read.
 
 /// A reply with its markers read and taken out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,6 +18,9 @@ pub struct Parsed {
     pub sessions: Vec<String>,
     /// What Moss asks the user to agree to (`[[confirm: restore api]]`).
     pub confirms: Vec<Confirm>,
+    /// Slack emoji reaction names (`[[react: white_check_mark]]`), normalized
+    /// lowercase shortcodes without colons, at most 5 unique per reply.
+    pub reactions: Vec<String>,
 }
 
 /// One action Moss asks the user to agree to: which session, and which of
@@ -145,6 +149,10 @@ pub const CONSENT_ACTIONS: &[&str] = &[
     "archive",
     "purge",
     "purge-archived",
+    "restart",
+    "adopt",
+    "send",
+    "new",
 ];
 
 /// The one consent action that names no session: it covers every archived
@@ -194,11 +202,19 @@ pub fn yes_label(action: &str, names: &[String], chinese: bool) -> String {
         ("end", true) => ("结束", "、"),
         ("purge", true) => ("删除", "、"),
         ("archive", true) => ("归档", "、"),
+        ("restart", true) => ("重开", "、"),
+        ("adopt", true) => ("移进 tmux", "、"),
+        ("send", true) => ("发送给", "、"),
+        ("new", true) => ("新建会话", "、"),
         ("restore", false) => ("Bring back", ", "),
         ("forget", false) => ("Stop offering", ", "),
         ("end", false) => ("End", ", "),
         ("purge", false) => ("Delete", ", "),
         ("archive", false) => ("Archive", ", "),
+        ("restart", false) => ("Restart", ", "),
+        ("adopt", false) => ("Move into tmux", ", "),
+        ("send", false) => ("Send to", ", "),
+        ("new", false) => ("Start session in", ", "),
         (other, _) => (other, ", "),
     };
     format!("{verb} {}", names.join(sep))
@@ -222,6 +238,32 @@ pub fn purge_archived_label(names: &[String], chinese: bool) -> String {
 
 /// At most this many pinned on the quick bar.
 const MAX_QUICK: usize = 3;
+
+/// At most this many unique emoji reactions per reply.
+pub const MAX_REACTIONS: usize = 5;
+
+/// Maximum length of a Slack emoji shortcode (without colons).
+const MAX_EMOJI_LEN: usize = 64;
+
+/// Normalize and validate a Slack emoji reaction shortcode.
+///
+/// Accepts optional matching surrounding colons (e.g. `:eyes:` or `eyes`),
+/// lowercases ASCII letters, and validates strictly against `[a-z0-9_+-]{1,64}`.
+pub fn normalize_emoji_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix(':')
+        .and_then(|s| s.strip_suffix(':'))
+        .unwrap_or(trimmed);
+    if inner.is_empty() || inner.len() > MAX_EMOJI_LEN {
+        return None;
+    }
+    let lower = inner.to_ascii_lowercase();
+    let valid = lower
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'-'));
+    valid.then_some(lower)
+}
 
 /// The panel's built-in actions (`MossAction` ids in the app).
 pub const ACTIONS: &[&str] = &["needs-you", "stuck", "today", "checkup", "tidy"];
@@ -312,6 +354,18 @@ pub fn parse(reply: &str) -> Parsed {
                     && !out.quick.iter().any(|q| q == item)
                 {
                     out.quick.push(item.to_string());
+                }
+            }
+            true
+        } else if let Some(list) = strip_prefix_ci(inner, "react:") {
+            for raw in list.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                if out.reactions.len() >= MAX_REACTIONS {
+                    break;
+                }
+                if let Some(emoji) = normalize_emoji_name(raw) {
+                    if !out.reactions.iter().any(|r| r == &emoji) {
+                        out.reactions.push(emoji);
+                    }
                 }
             }
             true
@@ -586,5 +640,49 @@ mod tests {
     fn reply_markers_plain_text_is_untouched() {
         let p = parse("line one\n\n```\ncode\n```");
         assert_eq!(p.text, "line one\n\n```\ncode\n```");
+    }
+
+    #[test]
+    fn reply_markers_react_parses_validates_dedups_and_strips() {
+        let p = parse("Done! [[react: eyes]]");
+        assert_eq!(p.text, "Done!");
+        assert_eq!(p.reactions, ["eyes"]);
+
+        // Accepts optional colons and normalizes ASCII uppercase; deduplicates and caps at 5.
+        let p = parse(
+            "Shipped.\n[[REACT: :White_Check_Mark: | rocket | :+1: | -1 | tada | fire | rocket]]",
+        );
+        assert_eq!(p.text, "Shipped.");
+        assert_eq!(
+            p.reactions,
+            ["white_check_mark", "rocket", "+1", "-1", "tada"]
+        );
+
+        // React-only reply strips cleanly to empty visible text.
+        let p = parse("[[react: :white_check_mark:]]");
+        assert!(p.text.is_empty());
+        assert_eq!(p.reactions, ["white_check_mark"]);
+
+        // Rejects invalid / injection tokens while ALWAYS stripping the marker from visible text.
+        let too_long = "a".repeat(65);
+        let input = format!(
+            "Clean reply [[react: ../etc/passwd | eyes?foo=bar | a b | ::eyes:: | :unclosed | 👀 | {too_long} | ok_hand]]"
+        );
+        let p = parse(&input);
+        assert_eq!(p.text, "Clean reply");
+        assert_eq!(p.reactions, ["ok_hand"]);
+
+        // Empty / all-invalid react marker still stripped.
+        let p = parse("Hello [[react:   | bad/name]] world");
+        assert_eq!(p.text, "Hello  world");
+        assert!(p.reactions.is_empty());
+
+        // Works alongside silent, buttons, quick, sessions.
+        let p = parse("[[silent]] [[react: eyes]] [[buttons: Retry]] [[quick: today]]");
+        assert!(p.silent);
+        assert_eq!(p.reactions, ["eyes"]);
+        assert_eq!(p.buttons, ["Retry"]);
+        assert_eq!(p.quick, ["today"]);
+        assert!(p.text.is_empty());
     }
 }

@@ -203,4 +203,22 @@ import Testing
             #expect(!notice.why.contains("tmux"))
         }
     }
+
+    @Test func closedUnarchivedSessionAllowsExplicitRestoreSourceChoice() throws {
+        let closed = sessions([sessionJSON(id: "CLOSED-1", name: "closed-job", status: "closed")])[0]
+        #expect(RestoreSourceFlow.canOffer(closed, reason: .configSourceUnknown))
+        var flow = RestoreSourceFlow()
+        flow.offer(closed, reason: .configSourceUnknown)
+        let ticket = try #require(flow[closed.id]?.ticket)
+        #expect(ticket.matches(closed))
+        let selected = flow.select(.defaultConfig, ticket: ticket, current: closed, reason: .configSourceUnknown)
+        #expect(selected)
+        let pending = flow.confirm(ticket, current: closed, reason: .configSourceUnknown)
+        let request = try #require(pending)
+        #expect(request.arguments == ["restore", "--yes", "--json", "--exact-slot-id", "CLOSED-1", "--require-unknown-config", "--config-source", "default", "--", closed.sessionId])
+
+        // Archived closed sessions still cannot open the restore source flow (they use Unarchive).
+        let archivedClosed = sessions([with(sessionJSON(id: "ARCH-1", name: "arch-job", status: "closed"), ["archived_at": "2026-10-01T00:00:00Z"])])[0]
+        #expect(!RestoreSourceFlow.canOffer(archivedClosed, reason: .configSourceUnknown))
+    }
 }

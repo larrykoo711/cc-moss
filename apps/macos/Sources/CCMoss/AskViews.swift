@@ -29,6 +29,7 @@ struct AskTile: View {
 struct AskCardBody: View {
     let card: AskCard
     let sessionTitle: String
+    var agent: AgentKind = .claude
     var inBubble = false
     let act: ((inout AskCard) -> AskReply?) -> Void
     @FocusState private var fieldFocused: Bool
@@ -161,7 +162,7 @@ struct AskCardBody: View {
     private var permission: some View {
         VStack(alignment: .leading, spacing: 8) {
             let tool = card.ask.tool ?? Ask.Tool(name: "", preview: "")
-            Text(L.t("Claude wants to use \(tool.name):", "Claude 想用 \(tool.name)："))
+            Text(L.t("\(agent.shortName) wants to use \(tool.name):", "\(agent.shortName) 想用 \(tool.name)："))
                 .font(.system(size: 13))
             if !tool.preview.isEmpty {
                 Text(tool.preview)
@@ -254,8 +255,7 @@ struct OptionButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
-        .handCursor()
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
         .accessibilityLabel(option.label)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -482,7 +482,7 @@ struct AskBubbleDetail: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }
-                AskCardBody(card: card, sessionTitle: model.askTitle(card.ask), inBubble: true) { body in
+                AskCardBody(card: card, sessionTitle: model.askTitle(card.ask), agent: model.askAgent(card.ask), inBubble: true) { body in
                     model.act(on: askId, body)
                 }
             }
@@ -599,7 +599,7 @@ private struct ReviewRow: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
         .tip(L.t("Change this answer", "改这一题的答案"))
     }
 }

@@ -1,4 +1,6 @@
+import AppKit
 import MossKit
+import QuartzCore
 import SwiftUI
 
 // The panel's "Moss" page (T2.3): how Moss is doing at a glance, then a
@@ -14,6 +16,10 @@ struct MossPage: View {
     @Environment(\.colorScheme) private var scheme
 
     private var desk: MossDesk { model.mossDesk }
+    private var hostStatus: MossStatus? {
+        guard let status = desk.status, status.mode == .host else { return nil }
+        return status
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,20 +30,26 @@ struct MossPage: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
             }
-            if desk.messages.isEmpty {
-                MossIntro(enabled: desk.canTalk, muted: desk.activity == .off) { model.doMoss($0) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .safeAreaInset(edge: .bottom, spacing: 0) { MossGuessInset(model: model) }
+            if let hostStatus {
+                // Host mode (`moss-kube`): no panel chat rendering; show the
+                // centered live status card and full-width terminal guide row.
+                MossHostWorkspace(model: model, status: hostStatus, settings: settings)
             } else {
-                MossConversation(model: model)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if desk.messages.isEmpty {
+                    MossIntro(enabled: desk.canTalk, muted: desk.activity == .off) { model.doMoss($0) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .safeAreaInset(edge: .bottom, spacing: 0) { MossGuessInset(model: model) }
+                } else {
+                    MossConversation(model: model)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                // Everything waiting on you, live, just above the field (F23).
+                MossWaitingCard(model: model)
+                MossInputBar(model: model, keys: keys)
             }
-            // Everything waiting on you, live, just above the field (F23).
-            MossWaitingCard(model: model)
-            MossInputBar(model: model, keys: keys)
         }
         .overlay(alignment: .bottomTrailing) {
-            if model.mossQuickOpen {
+            if hostStatus == nil && model.mossQuickOpen {
                 ZStack(alignment: .bottomTrailing) {
                     // A click anywhere else closes it, as a menu does.
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.mossQuickOpen = false }
@@ -48,9 +60,13 @@ struct MossPage: View {
                 .transition(.opacity)
             }
         }
-        .overlay { MentionHoverLayer(model: model) }
+        .coordinateSpace(name: MentionHoverLayer.space)
+        .overlay {
+            if hostStatus == nil { MentionHoverLayer(model: model) }
+        }
         .animation(.easeOut(duration: 0.12), value: model.mossQuickOpen)
         .animation(.easeOut(duration: 0.18), value: desk.messages.isEmpty)
+        .animation(.easeOut(duration: 0.18), value: hostStatus != nil)
         // The next message ends the "Handled N just now" line.
         .onChange(of: desk.messages.last?.id) { _, _ in model.waitingReceipt.messageArrived() }
         .task(id: model.panelShown) {
@@ -58,7 +74,7 @@ struct MossPage: View {
             // few seconds while the page is on screen.
             while !Task.isCancelled && model.mossOnScreen {
                 try? await Task.sleep(for: .seconds(3))
-                if model.mossOnScreen { await model.loadMoss() }
+                if model.mossOnScreen { await model.syncMoss() }
             }
         }
     }
@@ -107,20 +123,120 @@ struct MossDot: View {
     var breathing = false
     var size: CGFloat = 7
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelShown) private var panelShown
 
-    /// Breathing from the clock, not a repeating animation, which would also
-    /// carry the dot's position along when its row moves (as the working ring did).
+    /// Driven by Core Animation rather than SwiftUI's `TimelineView` so it
+    /// stops cleanly when the panel is hidden (`!panelShown`) and never
+    /// triggers panel-wide SwiftUI layout passes between frames.
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !breathing || reduceMotion)) { context in
-            let phase = breathing && !reduceMotion
-                ? (1 - cos(context.date.timeIntervalSinceReferenceDate / 1.1 * .pi)) / 2 : 0
-            Circle()
-                .fill(color)
-                .frame(width: size, height: size)
-                .opacity(1 - 0.7 * phase)
-                .scaleEffect(1 - 0.2 * phase)
-        }
+        BreathingDot(
+            color: color,
+            breathing: breathing && WorkingSpin.runs(panelShown: panelShown, reduceMotion: reduceMotion)
+        )
         .frame(width: size, height: size)
+    }
+}
+
+private struct BreathingDot: NSViewRepresentable {
+    var color: Color
+    var breathing: Bool
+
+    func makeNSView(context: Context) -> BreathingDotView { BreathingDotView() }
+
+    func updateNSView(_ view: BreathingDotView, context: Context) {
+        let next = NSColor(color)
+        if view.dotColor != next { view.dotColor = next }
+        view.breathing = breathing
+    }
+}
+
+final class BreathingDotView: NSView {
+    private let dot = CAShapeLayer()
+
+    var dotColor: NSColor = .secondaryLabelColor {
+        didSet { applyColor() }
+    }
+
+    var breathing = false {
+        didSet { if breathing != oldValue { applyBreathing() } }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        dot.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        layer?.addSublayer(dot)
+        applyColor()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.bounds = bounds
+        dot.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        dot.path = CGPath(ellipseIn: bounds, transform: nil)
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyBackingScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColor()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        applyBackingScale()
+    }
+
+    private func applyBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        guard dot.contentsScale != scale else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    private func applyColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let resolved = dotColor.cgColor
+            guard dot.fillColor != resolved else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            dot.fillColor = resolved
+        }
+    }
+
+    private func applyBreathing() {
+        if breathing {
+            guard dot.animation(forKey: "breathe") == nil else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1.0
+            fade.toValue = 0.3
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 1.0
+            scale.toValue = 0.8
+            let group = CAAnimationGroup()
+            group.animations = [fade, scale]
+            group.duration = 1.1
+            group.autoreverses = true
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            group.isRemovedOnCompletion = false
+            group.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30)
+            dot.add(group, forKey: "breathe")
+        } else {
+            dot.removeAnimation(forKey: "breathe")
+        }
     }
 }
 
@@ -135,8 +251,13 @@ private struct MossStatusBar: View {
         HStack(spacing: 10) {
             MossAvatar(size: 30, muted: status?.activity == .off)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Moss")
-                    .font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text("Moss")
+                        .font(.system(size: 14, weight: .semibold))
+                    if let status {
+                        MossIdentityPill(backend: status.backend, mode: status.mode)
+                    }
+                }
                 HStack(alignment: .top, spacing: 6) {
                     MossDot(color: status?.inputBusy == true && status?.activity.canTalk == true ? Theme.amber : MossTone.color(status?.activity),
                             breathing: status?.activity == .thinking && status?.inputBusy != true)
@@ -152,7 +273,11 @@ private struct MossStatusBar: View {
                 .tip(status?.activityLine() ?? "")
             }
             Spacer(minLength: 8)
-            if status?.activity == .off || (status?.activity == .offline && status?.daemonRunning == false) {
+            if status?.mode == .host {
+                // Host mode places the full-width Terminal guide below the card as
+                // the single primary action; keep Settings as a quiet header link.
+                QuietButton(title: L.t("Settings", "设置"), icon: Icons.settings, action: settings)
+            } else if status?.activity == .off || (status?.activity == .offline && (status?.daemonRunning == false || status?.lastError != nil)) {
                 QuietButton(title: L.t("Settings", "去设置"), icon: Icons.settings, action: settings)
             } else if model.canOpenMoss {
                 QuietButton(title: L.t("Open in Terminal", "在终端打开"), icon: "terminal") {
@@ -277,7 +402,7 @@ private struct MossActionRow: View {
         .focusable(false)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.5)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && enabled } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && enabled } }
         .tip(action.text())
     }
 }
@@ -297,12 +422,29 @@ private struct MossConversation: View {
     /// Moss's messages that came while you were scrolled up.
     @State private var newBelow = 0
     /// When the conversation last grew, to tell that apart from scrolling.
-    @State private var grewAt = Date.distantPast
+    @State private var grewAt = Date()
+    /// Keep snapping to the latest message while initial layout & post-open
+    /// hydration settle, so reopening Moss never lands at an older position.
+    @State private var openingUntil = Date()
+    @State private var bottomVisible = true
     @State private var loadingEarlier = false
+    @State private var settleTask: Task<Void, Never>?
+    @State private var scrollMonitor: Any?
+
+    /// Cap only logged chat messages to `mossLimit` and always keep unsent/pending
+    /// panel messages appended without truncating them or older visible history.
+    private func displayedMessages(from desk: MossDesk) -> [MossMessage] {
+        let visibleChat = MossDesk.visible(desk.chat)
+        let cappedChat = visibleChat.count > model.mossLimit
+            ? Array(visibleChat.suffix(model.mossLimit))
+            : visibleChat
+        let logged = Set(desk.chat.map(\.id))
+        return cappedChat + desk.pending.filter { !logged.contains($0.id) }
+    }
 
     var body: some View {
         let desk = model.mossDesk
-        let messages = desk.messages
+        let messages = displayedMessages(from: desk)
         let groups = MossThread.groups(messages)
         // Only the newest card of a session is live; older ones are receipts.
         let cardRoles = MossCardHistory.roles(groups, needsYouNow: { [model] id in
@@ -334,13 +476,20 @@ private struct MossConversation: View {
                     }
                     Color.clear.frame(height: 1).id(Self.bottom)
                         .onAppear {
+                            bottomVisible = true
                             guard model.demoNewBelow == nil else { return }
                             following = true
                             newBelow = 0
                         }
                         .onDisappear {
-                            // Out of view because something grew: still following.
-                            if Date().timeIntervalSince(grewAt) > 0.8 { following = false }
+                            bottomVisible = false
+                            // Out of view because something grew or initial layout settled: still following.
+                            let now = Date()
+                            if now.timeIntervalSince(grewAt) > 0.45 && now >= openingUntil {
+                                following = false
+                                settleTask?.cancel()
+                                settleTask = nil
+                            }
                         }
                 }
                 .padding(.horizontal, 14)
@@ -348,6 +497,10 @@ private struct MossConversation: View {
                 .padding(.bottom, 6)
             }
             .scrollIndicators(.never)
+            .modifier(MossScrollObserver(
+                onScrolledUp: { userScrolledUp() },
+                onReachedBottom: { reachedBottom() }
+            ))
             // Scrolled up: a way back to the newest, floating over the
             // conversation (above the guess), so nothing moves.
             .overlay(alignment: .bottom) {
@@ -370,20 +523,58 @@ private struct MossConversation: View {
             }
             .defaultScrollAnchor(model.mossStartAtTop ? .top : .bottom)
             .onAppear {
-                if !model.mossStartAtTop { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                if scrollMonitor == nil {
+                    scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                        if event.window is KeyPanel, event.scrollingDeltaY > 0.5 {
+                            settleTask?.cancel()
+                            settleTask = nil
+                            openingUntil = .distantPast
+                            grewAt = .distantPast
+                            if !bottomVisible {
+                                following = false
+                            }
+                        }
+                        return event
+                    }
+                }
                 // Screenshots: as if scrolled up while this many came in.
                 if let n = model.demoNewBelow {
                     following = false
                     newBelow = n
+                } else if !model.mossStartAtTop {
+                    snapToLatest(proxy)
                 }
             }
+            .onDisappear {
+                settleTask?.cancel()
+                settleTask = nil
+                if let monitor = scrollMonitor {
+                    NSEvent.removeMonitor(monitor)
+                    scrollMonitor = nil
+                }
+            }
+            .onChange(of: model.panelShown) { _, shown in
+                guard shown, !model.mossStartAtTop, model.demoNewBelow == nil else { return }
+                snapToLatest(proxy)
+            }
             .onChange(of: messages.last?.id) { _, _ in
-                // New at the end: follow it if you were following, or if it's yours.
+                // New at the end: follow it if you were following, if it's yours,
+                // or if fresh messages just hydrated while opening Moss.
+                if loadingEarlier {
+                    if messages.last?.from == .moss, !following || !bottomVisible {
+                        following = false
+                        newBelow += 1
+                    }
+                    return
+                }
                 grewAt = Date()
-                guard !loadingEarlier else { return }
-                if messages.last?.from == .you { following = true }
+                let opening = Date() < openingUntil
+                if messages.last?.from == .you || opening {
+                    following = true
+                    newBelow = 0
+                }
                 if following {
-                    toEnd(proxy)
+                    opening ? snapToLatest(proxy) : toEnd(proxy)
                 } else if messages.last?.from == .moss {
                     newBelow += 1
                 }
@@ -397,12 +588,56 @@ private struct MossConversation: View {
         .animation(.easeOut(duration: 0.18), value: thinking)
     }
 
+    private func userScrolledUp() {
+        settleTask?.cancel()
+        settleTask = nil
+        openingUntil = .distantPast
+        grewAt = .distantPast
+        following = false
+    }
+
+    private func reachedBottom() {
+        guard model.demoNewBelow == nil, !following else { return }
+        following = true
+        newBelow = 0
+    }
+
+    /// Snap straight to the bottom on open and re-anchor quietly as lazy rows
+    /// and folded bubbles finish measuring their real heights.
+    private func snapToLatest(_ proxy: ScrollViewProxy) {
+        following = true
+        newBelow = 0
+        let now = Date()
+        grewAt = now
+        openingUntil = now.addingTimeInterval(0.35)
+        proxy.scrollTo(Self.bottom, anchor: .bottom)
+        settleTask?.cancel()
+        settleTask = Task { @MainActor in
+            for delayMs in [60, 220] {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, following else { return }
+                proxy.scrollTo(Self.bottom, anchor: .bottom)
+            }
+        }
+    }
+
     /// To the end, once now and once more after a tall reply (a drawn card,
     /// a folded block) has finished laying out.
     private func toEnd(_ proxy: ScrollViewProxy) {
+        grewAt = Date()
         withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            grewAt = Date()
+        settleTask?.cancel()
+        settleTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, following else { return }
             withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
         }
     }
@@ -420,8 +655,9 @@ private struct MossConversation: View {
                 loadingEarlier = true
                 Task {
                     await model.loadEarlierMoss()
-                    // The message may now share a bubble with older ones: find its group.
-                    let groups = MossThread.groups(model.mossDesk.messages)
+                    // The message may now share a bubble with older ones: find its group
+                    // in the exact same displayed slice used by the conversation body.
+                    let groups = MossThread.groups(displayedMessages(from: model.mossDesk))
                     if let anchor, let target = groups.first(where: { $0.messages.contains { $0.id == anchor } })?.id {
                         proxy.scrollTo(target, anchor: .top)
                     }
@@ -469,6 +705,42 @@ private struct MossConversation: View {
         f.locale = Locale(identifier: L.lang == .zh ? "zh_CN" : "en_US")
         f.setLocalizedDateFormatFromTemplate(Calendar.current.isDate(at, inSameDayAs: L.clock()) ? "jmm" : "MMMdjmm")
         return f.string(from: at)
+    }
+}
+
+private struct MossScrollMetrics: Equatable {
+    let offsetY: CGFloat
+    let contentHeight: CGFloat
+    let distanceFromBottom: CGFloat
+}
+
+/// Detects upward user scroll (including scrollbar drags) on macOS 15+ without
+/// fighting content-height growth when a tall message arrives.
+private struct MossScrollObserver: ViewModifier {
+    let onScrolledUp: () -> Void
+    let onReachedBottom: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.onScrollGeometryChange(for: MossScrollMetrics.self) { geo in
+                let bottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
+                return MossScrollMetrics(
+                    offsetY: geo.contentOffset.y,
+                    contentHeight: geo.contentSize.height,
+                    distanceFromBottom: bottom
+                )
+            } action: { old, new in
+                if abs(new.contentHeight - old.contentHeight) < 1,
+                   new.offsetY < old.offsetY - 1,
+                   new.distanceFromBottom > 20 {
+                    onScrolledUp()
+                } else if new.distanceFromBottom <= 8 {
+                    onReachedBottom()
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -521,9 +793,6 @@ private struct MossMessageView: View {
                                              mentions: m.fallback ? [] : mentionNames, model: model)
                             }
                         }
-                        // A mention's card goes below (or above) all of these words,
-                        // never over a line that holds another mention.
-                        .mentionBlock()
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)
                     }
@@ -740,33 +1009,26 @@ private struct MossThinking: View {
     var waiting = MossWaiting()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelShown) private var panelShown
 
     var body: some View {
+        let animate = WorkingSpin.runs(panelShown: panelShown, reduceMotion: reduceMotion)
         HStack(alignment: .top, spacing: 8) {
             MossAvatar(size: 22)
-            TimelineView(.animation(minimumInterval: 1 / 20, paused: reduceMotion)) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
-                HStack(spacing: 8) {
-                    HStack(spacing: 4) {
-                        ForEach(0..<3) { i in
-                            Circle()
-                                .fill(Color.secondary)
-                                .frame(width: 5, height: 5)
-                                .opacity(reduceMotion ? 0.6 : 0.3 + 0.6 * max(0, sin((t * 2.2 - Double(i) * 0.35) * .pi)))
-                        }
-                    }
-                    if let label {
-                        label
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+            HStack(spacing: 8) {
+                ThinkingDots(animating: animate)
+                    .frame(width: 23, height: 5)
+                if let label {
+                    label
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(ChatBubble(mine: false).fill(Theme.raised(scheme)))
-                .overlay(ChatBubble(mine: false).stroke(Theme.hairline(scheme), lineWidth: 1))
             }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(ChatBubble(mine: false).fill(Theme.raised(scheme)))
+            .overlay(ChatBubble(mine: false).stroke(Theme.hairline(scheme), lineWidth: 1))
             Spacer()
         }
         .accessibilityLabel(L.t("Moss is thinking", "Moss 正在想"))
@@ -782,6 +1044,120 @@ private struct MossThinking: View {
         }
         guard let name else { return nil }
         return L.lang == .zh ? Text("正在运行 ") + name + Text("…") : Text("Running ") + name + Text("…")
+    }
+}
+
+/// Three pulsing dots rendered via Core Animation so Moss's thinking bubble
+/// pauses cleanly off-screen (`!panelShown`) and avoids 20fps SwiftUI layout passes.
+private struct ThinkingDots: NSViewRepresentable {
+    var animating: Bool
+
+    func makeNSView(context: Context) -> ThinkingDotsView { ThinkingDotsView() }
+
+    func updateNSView(_ view: ThinkingDotsView, context: Context) {
+        view.animating = animating
+    }
+}
+
+final class ThinkingDotsView: NSView {
+    private static let dotSize: CGFloat = 5
+    private static let spacing: CGFloat = 4
+    private let dots = (0..<3).map { _ in CAShapeLayer() }
+
+    var animating = false {
+        didSet { if animating != oldValue { applyAnimating() } }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        for dot in dots {
+            dot.contentsScale = scale
+            dot.opacity = 0.6
+            layer?.addSublayer(dot)
+        }
+        applyAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let d = Self.dotSize
+        let midY = bounds.midY
+        for (i, dot) in dots.enumerated() {
+            let x = CGFloat(i) * (d + Self.spacing)
+            let rect = CGRect(x: 0, y: 0, width: d, height: d)
+            dot.bounds = rect
+            dot.position = CGPoint(x: x + d / 2, y: midY)
+            dot.path = CGPath(ellipseIn: rect, transform: nil)
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyBackingScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        applyBackingScale()
+    }
+
+    private func applyBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        guard dots.contains(where: { $0.contentsScale != scale }) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for dot in dots { dot.contentsScale = scale }
+        CATransaction.commit()
+    }
+
+    private func applyAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = NSColor.secondaryLabelColor.cgColor
+            guard dots.contains(where: { $0.fillColor != fill }) else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            for dot in dots { dot.fillColor = fill }
+        }
+    }
+
+    private func applyAnimating() {
+        if animating {
+            for (i, dot) in dots.enumerated() {
+                guard dot.animation(forKey: "pulse") == nil else { continue }
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 0.3
+                pulse.toValue = 0.9
+                pulse.duration = 0.45
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timeOffset = Double(2 - i) * 0.16
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                pulse.isRemovedOnCompletion = false
+                pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 20, preferred: 20)
+                dot.add(pulse, forKey: "pulse")
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for dot in dots {
+                dot.removeAnimation(forKey: "pulse")
+                dot.opacity = 0.6
+            }
+            CATransaction.commit()
+        }
     }
 }
 
@@ -868,6 +1244,7 @@ private struct MossChip: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PressStyle())
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .focusable(false)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
@@ -882,7 +1259,7 @@ private struct MossChip: View {
                     .allowsHitTesting(false)
             }
         }
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && enabled } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && enabled } }
     }
 
     /// The chip's width as drawn (for fitting a row without guessing).
@@ -935,6 +1312,7 @@ private struct MossQuickRow: View {
         .onChange(of: shown) { _, _ in publish() }
         .onChange(of: ranked) { _, _ in publish() }
         .onChange(of: model.mossDesk.status?.account) { _, _ in rank() }
+        .onChange(of: model.mossDesk.status?.backend) { _, _ in rank() }
     }
 
     private var more: some View {
@@ -949,6 +1327,7 @@ private struct MossQuickRow: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(PressStyle())
+        .contentShape(Capsule())
         .focusable(false)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
@@ -1054,7 +1433,7 @@ private struct MossQuickMenuRow: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .tip(item.text())
     }
 }
@@ -1117,6 +1496,12 @@ struct MossTerminalCard: View {
         return out
     }
 
+    private static func badgeGlyph(_ badge: String) -> BrandGlyph? {
+        if badge == "Antigravity" { return .agy }
+        if badge.hasPrefix("Claude") { return .claude }
+        return nil
+    }
+
     private var header: some View {
         HStack(spacing: 6) {
             HStack(spacing: 5) {
@@ -1130,12 +1515,17 @@ struct MossTerminalCard: View {
             .frame(height: 20)
             .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)))
             if let badge = graphic?.badge {
-                Text(badge)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .frame(height: 20)
-                    .overlay(Capsule().strokeBorder(Theme.hairline(scheme)))
+                HStack(spacing: 4) {
+                    if let glyph = Self.badgeGlyph(badge) {
+                        BrandGlyphMark(glyph: glyph, size: 10)
+                    }
+                    Text(badge)
+                }
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .overlay(Capsule().strokeBorder(Theme.hairline(scheme)))
             }
             Spacer(minLength: 6)
             if graphic != nil {
@@ -1382,7 +1772,9 @@ private struct MossInputBar: View {
 
     /// Commands matching what's typed: a slash and no space yet.
     private var commands: [MossCommand] {
-        MossCommand.suggestions(for: text, account: desk.status?.account ?? .unknown)
+        MossCommand.suggestions(for: text,
+                                account: desk.status?.account ?? .unknown,
+                                backend: desk.status?.backend ?? .claude)
     }
 
     private var typing: some View {
@@ -1527,7 +1919,7 @@ private struct MossIconButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
         .tip(tip)
         .accessibilityLabel(tip)
     }
@@ -1610,8 +2002,7 @@ private struct JumpToLatest: View {
             }
             .buttonStyle(PressStyle())
             .focusable(false)
-            .handCursor()
-            .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+            .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
             .padding(.top, 10)
         }
         .frame(height: 40)
@@ -1662,7 +2053,7 @@ private struct MossGuessBadge: View {
         .background(Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.035)))
         .frame(maxWidth: 360, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
         .tip(L.t("Moss's guess at your reply. Click to use it.", "Moss 猜你想说的话，点一下就用它。"))
     }
 }

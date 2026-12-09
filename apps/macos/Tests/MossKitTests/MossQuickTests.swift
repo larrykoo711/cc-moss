@@ -14,6 +14,11 @@ import Testing
         ])
         #expect(!ids(MossQuick.items(account: .api)).contains("cmd:/usage"))
         #expect(ids(MossQuick.items(account: .api)).contains("cmd:/cost"))
+        for account in [MossAccount.api, .cloud, .subscription, .unknown] {
+            let agy = ids(MossQuick.items(account: account, backend: .agy))
+            #expect(agy.contains("cmd:/usage"), "agy exposes /usage for \(account)")
+            #expect(!agy.contains("cmd:/cost"), "agy hides /cost for \(account)")
+        }
     }
 
     @Test func everyItemHasBothLanguagesAndUniqueIds() {

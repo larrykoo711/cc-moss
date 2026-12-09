@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result};
 use rusqlite::{named_params, params, Connection, OptionalExtension, TransactionBehavior};
 use ulid::Ulid;
 
+use crate::agent::AgentKind;
 use crate::event::{Context, EndReason, Event, StartSource, TmuxLoc};
 use crate::slot::{Notes, Slot, Status};
 
@@ -249,18 +250,18 @@ impl Registry {
         )?)
     }
 
-    /// Apply one event, treating every other recorded process as dead.
-    /// Convenient for tests; the hook uses [`Registry::apply_with`].
+    /// Apply one event for Claude Code, treating every other recorded process as dead.
+    /// Convenient for tests; the hook uses [`Registry::apply_with`] or [`Registry::apply_for_with`].
     pub fn apply(&mut self, event: &Event, ctx: &Context) -> Result<()> {
-        self.apply_with(event, ctx, &|_, _| false)
+        self.apply_for(AgentKind::Claude, event, ctx)
     }
 
-    /// Apply one event. Events for sessions we never saw are ignored.
+    /// Apply one event for Claude Code. Events for sessions we never saw are ignored.
     pub fn apply_with(&mut self, event: &Event, ctx: &Context, is_alive: IsAlive) -> Result<()> {
-        self.apply_observed(event, ctx, is_alive, None)
+        self.apply_for_with(AgentKind::Claude, event, ctx, is_alive)
     }
 
-    /// Only a freshly OS-verified hook may provide an explicit process origin.
+    /// Only a freshly OS-verified hook may provide an explicit process origin (Claude Code).
     pub fn apply_verified(
         &mut self,
         event: &Event,
@@ -268,11 +269,75 @@ impl Registry {
         is_alive: IsAlive,
         origin: &str,
     ) -> Result<()> {
-        self.apply_observed(event, ctx, is_alive, Some(origin))
+        self.apply_for_verified(AgentKind::Claude, event, ctx, is_alive, origin)
+    }
+
+    /// Apply one event for `agent`, treating every other recorded process as dead.
+    pub fn apply_for(&mut self, agent: AgentKind, event: &Event, ctx: &Context) -> Result<()> {
+        self.apply_for_with(agent, event, ctx, &|_, _| false)
+    }
+
+    /// Apply one event for `agent`. Events for sessions we never saw are ignored.
+    pub fn apply_for_with(
+        &mut self,
+        agent: AgentKind,
+        event: &Event,
+        ctx: &Context,
+        is_alive: IsAlive,
+    ) -> Result<()> {
+        self.apply_observed(agent, event, ctx, is_alive, None)
+    }
+
+    /// Only a freshly OS-verified hook may provide an explicit process origin.
+    pub fn apply_for_verified(
+        &mut self,
+        agent: AgentKind,
+        event: &Event,
+        ctx: &Context,
+        is_alive: IsAlive,
+        origin: &str,
+    ) -> Result<()> {
+        self.apply_observed(agent, event, ctx, is_alive, Some(origin))
+    }
+
+    /// Apply an `agy` `PreInvocation(invocationNum=0)` prompt, registering the
+    /// slot as a resumed `AgentKind::Agy` session first if it has not been seen
+    /// yet and `cwd` is known (`agy --conversation <id>` never emits
+    /// `SessionStart`).
+    pub fn apply_agy_prompt_or_resume(
+        &mut self,
+        session_id: &str,
+        cwd: Option<&str>,
+        transcript_path: Option<&str>,
+        prompt: Option<&str>,
+        ctx: &Context,
+        is_alive: IsAlive,
+    ) -> Result<()> {
+        self.write()?;
+        let has_slot = current_slot(&self.conn, session_id, ctx)?.is_some();
+        if !has_slot {
+            if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
+                let start = Event::Start {
+                    source: StartSource::Resume,
+                    session_id: session_id.to_string(),
+                    cwd: cwd.to_string(),
+                    title: None,
+                    transcript_path: transcript_path.filter(|p| !p.is_empty()).map(String::from),
+                };
+                self.apply_for_with(AgentKind::Agy, &start, ctx, is_alive)?;
+            }
+        }
+        let prompt_event = Event::Prompt {
+            session_id: session_id.to_string(),
+            title: None,
+            prompt: prompt.map(String::from),
+        };
+        self.apply_for_with(AgentKind::Agy, &prompt_event, ctx, is_alive)
     }
 
     fn apply_observed(
         &mut self,
+        agent: AgentKind,
         event: &Event,
         ctx: &Context,
         is_alive: IsAlive,
@@ -395,8 +460,16 @@ impl Registry {
                         tx.execute(
                             "INSERT INTO slots (slot_id, agent, session_id, cwd, pid, pid_start,
                                status, created_at, last_active_at)
-                             VALUES (?1, 'claude', ?2, ?3, ?4, ?5, 'running', ?6, ?6)",
-                            params![id, session_id, cwd, ctx.pid, ctx.pid_start, ctx.now_ms],
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?7)",
+                            params![
+                                id,
+                                agent.as_str(),
+                                session_id,
+                                cwd,
+                                ctx.pid,
+                                ctx.pid_start,
+                                ctx.now_ms
+                            ],
                         )?;
                         id
                     }
@@ -1064,6 +1137,36 @@ impl Registry {
         Ok(closed)
     }
 
+    /// Mark every open slot with `role` on `socket` as intentionally stopping
+    /// (`restore_started_at = now_ms`) so a `SessionEnd(other)` hook fired by
+    /// `tmux kill-session` / `SIGTERM` during an intentional stop or restart
+    /// does not emit a false `interrupted` alert.
+    pub fn mark_role_stopping(&self, role: &str, socket: &str, now_ms: i64) -> Result<usize> {
+        let conn = self.write()?;
+        let mut stmt = conn.prepare(
+            "SELECT slot_id, tmux_socket FROM slots
+             WHERE role = ?1 AND status <> 'closed'",
+        )?;
+        let open: Vec<(String, Option<String>)> = stmt
+            .query_map(params![role], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut marked = 0;
+        for (slot_id, tmux_socket) in open {
+            let on_socket = tmux_socket.as_deref().is_some_and(|path| {
+                std::path::Path::new(path).file_name() == Some(std::ffi::OsStr::new(socket))
+            });
+            if !on_socket {
+                continue;
+            }
+            marked += conn.execute(
+                "UPDATE slots SET restore_started_at = ?2
+                 WHERE slot_id = ?1 AND status <> 'closed'",
+                params![slot_id, now_ms],
+            )?;
+        }
+        Ok(marked)
+    }
+
     /// `cc-moss restore` launched this slot; SessionStart clears the mark.
     pub fn mark_restore_started(&self, slot_id: &str, now_ms: i64) -> Result<()> {
         self.write()?.execute(
@@ -1210,7 +1313,8 @@ impl Registry {
     /// Record the tmux session name after cc-moss renamed it.
     pub fn set_tmux_session_name(&self, slot_id: &str, name: &str) -> Result<()> {
         self.write()?.execute(
-            "UPDATE slots SET tmux_session_name = ?2 WHERE slot_id = ?1",
+            "UPDATE slots SET tmux_session_name = ?2 \
+             WHERE slot_id = ?1 AND COALESCE(tmux_session_name, '') <> ?2",
             params![slot_id, name],
         )?;
         Ok(())
@@ -1518,6 +1622,21 @@ impl Registry {
         Ok(recorded)
     }
 
+    /// Whether this slot has already been recorded as interrupted since it
+    /// last started or restored (`lost_reported_at IS NOT NULL`).
+    pub fn is_lost_reported(&self, slot_id: &str) -> Result<bool> {
+        let reported: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT lost_reported_at FROM slots WHERE slot_id = ?1",
+                [slot_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(reported.is_some())
+    }
+
     /// Close a stopped slot that never heard a word from the user (F62), as
     /// one an older cc-moss left interrupted. Recorded as `ended`, which is
     /// no news for Moss. Running, archived and Moss slots stay as they are;
@@ -1601,6 +1720,24 @@ impl Registry {
         )?;
         let rows = stmt.query_map(params![slot_id, from_ms, to_ms], read_event)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The latest `limit` events for `slot_id`, oldest first.
+    pub fn slot_events(&self, slot_id: &str, limit: usize) -> Result<Vec<SessionEvent>> {
+        if !has_events_table(&self.conn)? || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.seq, e.slot_id, s.name, e.kind, e.detail, e.at
+               FROM events e LEFT JOIN slots s ON s.slot_id = e.slot_id
+              WHERE e.slot_id = ?1 ORDER BY e.seq DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![slot_id, limit], read_event)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_by_key(|e| e.seq);
+        Ok(rows)
     }
 
     /// The highest sequence number ever handed out, 0 when there is none.
@@ -2345,10 +2482,13 @@ fn touch_and_repair(
     }
     conn.execute(
         "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', end_reason = NULL, ended_at = NULL,
-           lost_reported_at = NULL, archived_at_ms = NULL
+           restore_started_at = NULL, lost_reported_at = NULL, archived_at_ms = NULL
          WHERE slot_id = ?1",
         params![slot_id, pid, ctx.pid_start],
     )?;
+    if ctx.tmux.is_some() {
+        set_tmux(conn, slot_id, ctx.tmux.as_ref())?;
+    }
     Ok(())
 }
 

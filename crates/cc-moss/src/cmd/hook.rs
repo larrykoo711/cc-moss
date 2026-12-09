@@ -12,8 +12,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{anyhow, Result};
+use moss_core::agent::agy::{self, AgyAgent};
 use moss_core::agent::claude::ClaudeAgent;
-use moss_core::agent::{Agent, HookKind};
+use moss_core::agent::{Agent, AgentKind, HookKind};
 use moss_core::config::Config;
 use moss_core::event::{Context, Event, StartSource};
 use moss_core::registry::Registry;
@@ -23,19 +24,317 @@ use moss_core::{launch_args, moss, naming, proc, store_dir, tmux};
 
 const LOG_MAX_BYTES: u64 = 1 << 20;
 
+#[allow(dead_code)]
 pub fn run(event: &str) {
+    run_for(AgentKind::Claude, event);
+}
+
+pub fn run_for(agent: AgentKind, event: &str) {
     // Hooks run for Moss too and record it: they write the registry.
     moss_core::registry::as_hook();
-    // The default panic hook prints to stderr, which Claude Code may show.
+    // The default panic hook prints to stderr, which the agent may show.
     // The panic itself is logged below.
     std::panic::set_hook(Box::new(|_| {}));
     // Do not build with `panic = "abort"`: the hook relies on catch_unwind
     // to exit 0 whatever happens.
-    let outcome = std::panic::catch_unwind(|| handle(event));
+    let outcome = std::panic::catch_unwind(|| match agent {
+        AgentKind::Claude => handle(event),
+        AgentKind::Agy => handle_agy(event),
+    });
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(e)) => log(event, &format!("error: {e:#}")),
         Err(_) => log(event, "error: panic"),
+    }
+}
+
+fn handle_agy(event: &str) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if env("CC_MOSS_HOOK_PANIC").is_some() {
+        panic!("CC_MOSS_HOOK_PANIC is set");
+    }
+    let kind = HookKind::from_cli_name(event).ok_or_else(|| anyhow!("unknown hook event"))?;
+    let res = handle_agy_inner(kind);
+    // Security & protocol invariant (P1/P5 probe): PreToolUse MUST output 0 bytes
+    // (`""`) on passthrough; all other AGY observation hooks output `"{}\n"`.
+    let out = AgyAgent::hook_stdout(kind);
+    if !out.is_empty() {
+        let _ = std::io::stdout().write_all(out.as_bytes());
+        let _ = std::io::stdout().flush();
+    }
+    res
+}
+
+fn handle_agy_inner(kind: HookKind) -> Result<()> {
+    let mut payload = String::new();
+    std::io::stdin().read_to_string(&mut payload)?;
+
+    let fast = kind == HookKind::PostToolUse;
+    let pid = if fast { None } else { resolve_agy_pid() };
+    if let Some(pid) = pid {
+        if let Some(cmdline) = proc::command_args(pid) {
+            if is_headless_agy_cmdline(&cmdline) {
+                if !matches!(kind, HookKind::PreToolUse | HookKind::PostInvocation) {
+                    log(kind.cli_name(), "skipped: non-interactive agy session");
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let Some(parsed) = AgyAgent.parse_hook(kind, &payload)? else {
+        return Ok(());
+    };
+
+    let needs_session_meta = matches!(kind, HookKind::SessionStart | HookKind::PreInvocation);
+    let ctx = Context {
+        pid,
+        pid_start: if fast {
+            None
+        } else {
+            pid.and_then(proc::start_time)
+        },
+        tmux: if needs_session_meta {
+            tmux::locate(env("TMUX").as_deref(), env("TMUX_PANE").as_deref())
+        } else {
+            None
+        },
+        launch_args: if needs_session_meta {
+            pid.map(launch_args::agy_capture)
+        } else {
+            None
+        },
+        provider: None,
+        now_ms: now_ms(),
+    };
+
+    let mut registry = Registry::open(&store_dir::registry_path())?;
+    if let Some(found) = registry.newer_schema() {
+        log_once(
+            "newer-schema",
+            kind.cli_name(),
+            &format!(
+                "skipped: the registry was written by a newer cc-moss (schema {found}); upgrade cc-moss"
+            ),
+        );
+        return Ok(());
+    }
+
+    let agy_summary = agy::data_dir()
+        .map(|d| d.join("conversation_summaries.db"))
+        .and_then(|db| agy::read_summary_by_id(&db, parsed.session_id()));
+    if is_agy_subagent(&registry, parsed.session_id(), &ctx, agy_summary.as_ref()) {
+        log(kind.cli_name(), "skipped: agy subagent");
+        return Ok(());
+    }
+
+    if kind == HookKind::PreInvocation {
+        if let Event::Prompt {
+            session_id, prompt, ..
+        } = &parsed
+        {
+            let meta = AgyAgent::extract_resume_meta(&payload);
+            let (cwd, transcript) = match &meta {
+                Some((_, cwd, transcript)) => (Some(cwd.as_str()), transcript.as_deref()),
+                None => (None, None),
+            };
+            registry.apply_agy_prompt_or_resume(
+                session_id,
+                cwd,
+                transcript,
+                prompt.as_deref(),
+                &ctx,
+                &proc::is_alive,
+            )?;
+            if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
+                if !slot.is_moss() && is_moss_agy_session(&slot.cwd) {
+                    registry.set_role(&slot.slot_id, moss::ROLE)?;
+                }
+                if slot.restore_started_at_ms.is_some() {
+                    let _ = registry.clear_restore_started(&slot.slot_id);
+                }
+                sync_agy_slot_name(&registry, &slot, agy_summary.as_ref(), kind);
+            }
+            if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
+                log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
+            }
+        }
+        return Ok(());
+    }
+
+    registry.apply_for_with(AgentKind::Agy, &parsed, &ctx, &proc::is_alive)?;
+    if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
+        let session_id = parsed.session_id();
+        if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
+            if kind == HookKind::SessionStart && !slot.is_moss() && is_moss_agy_session(&slot.cwd) {
+                registry.set_role(&slot.slot_id, moss::ROLE)?;
+            }
+            sync_agy_slot_name(&registry, &slot, agy_summary.as_ref(), kind);
+        }
+        if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
+            log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
+        }
+    }
+    Ok(())
+}
+
+/// Detect AGY in-process subagents (e.g. `invoke_subagent`) which share the
+/// parent `antigravity` PID and `TMUX_PANE` but do NOT hold a `presence/<id>.lock`
+/// file (and/or carry `parent_conversation_id` / `nesting_depth > 0`).
+fn is_agy_subagent(
+    registry: &Registry,
+    session_id: &str,
+    ctx: &Context,
+    summary: Option<&agy::AgyConversationSummary>,
+) -> bool {
+    if summary.is_some_and(|s| s.is_subagent) {
+        return true;
+    }
+    let Some(data_dir) = agy::data_dir() else {
+        return false;
+    };
+    let presence_dir = data_dir.join("presence");
+    if !presence_dir.is_dir() {
+        return false;
+    }
+    // Top-level interactive conversations hold their own flock on presence/<id>.lock.
+    let own_lock = agy::presence_lock_path(&data_dir, session_id);
+    if agy::is_presence_locked(&own_lock) == Some(true) {
+        return false;
+    }
+    // If another running AGY slot on the same PID or tmux pane still holds its
+    // own presence lock (note: `/clear` releases the old lock before starting
+    // the new conversation), this unlocked conversation ID is a subagent.
+    let Ok(slots) = registry.slots() else {
+        return false;
+    };
+    slots.iter().any(|s| {
+        s.agent == "agy"
+            && s.status == moss_core::slot::Status::Running
+            && s.session_id != session_id
+            && (ctx.pid.is_some_and(|p| s.pid == Some(p))
+                || ctx.tmux.as_ref().is_some_and(|t| {
+                    s.tmux
+                        .as_ref()
+                        .is_some_and(|st| st.socket == t.socket && st.pane_id == t.pane_id)
+                }))
+            && agy::is_presence_locked(&agy::presence_lock_path(&data_dir, &s.session_id))
+                == Some(true)
+    })
+}
+
+/// Keep a non-Moss AGY slot's name in sync with AGY's authoritative `/rename`
+/// (`history.jsonl` + `annotations/<id>.pbtxt`), falling back to an auto-generated
+/// summary title or `CC_MOSS_SESSION_NAME` ONLY when the slot is still unnamed.
+/// Never overwrites a user-named slot with a stale/auto-generated summary title.
+fn sync_agy_slot_name(
+    registry: &Registry,
+    slot: &moss_core::slot::Slot,
+    summary: Option<&agy::AgyConversationSummary>,
+    kind: HookKind,
+) {
+    if slot.is_moss() {
+        return;
+    }
+    let has_name = slot.name.is_some();
+    let candidate: Option<String> = summary
+        .and_then(|s| s.effective_title(has_name).map(str::to_string))
+        .or_else(|| {
+            // Even before `conversation_summaries.db` has a row, an explicit
+            // `/rename` in `history.jsonl` or `annotations/<id>.pbtxt` applies.
+            let dir = agy::data_dir()?;
+            if let Some(renamed) = agy::read_explicit_rename_for(&dir, &slot.session_id) {
+                return Some(renamed);
+            }
+            if !has_name {
+                return agy::read_annotation_title(&dir, &slot.session_id);
+            }
+            None
+        });
+    if let Some(raw_title) = candidate.as_deref() {
+        let cleaned = naming::clean_name(raw_title);
+        if !cleaned.is_empty() {
+            let already_matches = slot
+                .name
+                .as_deref()
+                .is_some_and(|cur| crate::reconcile::matches_name_or_collision(cur, &cleaned));
+            if !already_matches {
+                if let Err(e) = registry.take_name(&slot.slot_id, &cleaned) {
+                    log(kind.cli_name(), &format!("take_name failed: {e:#}"));
+                }
+            }
+        }
+        return;
+    }
+    if slot.name.is_none() {
+        if let Some(session_name) = env("CC_MOSS_SESSION_NAME") {
+            if let Err(e) = registry.take_name(&slot.slot_id, &session_name) {
+                log(kind.cli_name(), &format!("take_name failed: {e:#}"));
+            }
+        }
+    }
+}
+
+/// Whether an AGY hook event belongs to the daemon's Moss session:
+/// `CC_MOSS_ROLE=moss`, `CC_MOSS_MOSS_BACKEND=agy`, and the session's working
+/// directory matches Moss's home directory (canonicalized).
+fn is_moss_agy_session(cwd: &str) -> bool {
+    if env(moss::ROLE_ENV).as_deref() != Some(moss::ROLE) {
+        return false;
+    }
+    if env(moss::BACKEND_ENV).as_deref() != Some(AgentKind::Agy.as_str()) {
+        return false;
+    }
+    let home = moss::home_dir(&store_dir::state_dir());
+    let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+    let cwd_path = std::path::Path::new(cwd);
+    let cwd_canon = std::fs::canonicalize(cwd_path).unwrap_or_else(|_| cwd_path.to_path_buf());
+    cwd_canon == home_canon
+}
+
+/// Locate the nearest owning `antigravity` / `agy` process PID (P2 probe):
+/// `CC_MOSS_AGY_PID` (deterministic override), else walk up to 5 ancestors
+/// from nearest to farthest, matching `ucomm == "antigravity" | "agy"` or
+/// command argv[0]/argv[1] basename so a nearer `agy -p` always wins over any
+/// outer `antigravity` ancestor.
+fn resolve_agy_pid() -> Option<u32> {
+    if let Some(pid) = env("CC_MOSS_AGY_PID").and_then(|p| p.parse::<u32>().ok()) {
+        return Some(pid);
+    }
+    let ppid = std::os::unix::process::parent_id();
+    for a in proc::ancestors(ppid, 5) {
+        if matches!(a.ucomm.as_str(), "antigravity" | "agy") {
+            return Some(a.pid);
+        }
+        if let Some(cmdline) = proc::command_args(a.pid) {
+            let mut words = cmdline.split_whitespace();
+            if let Some(first) = words.next() {
+                if is_agy_word(first)
+                    || words
+                        .next()
+                        .is_some_and(|w| !w.starts_with('-') && is_agy_word(w))
+                {
+                    return Some(a.pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_agy_word(word: &str) -> bool {
+    std::path::Path::new(word)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|base| matches!(base, "antigravity" | "agy"))
+}
+
+fn is_headless_agy_cmdline(cmdline: &str) -> bool {
+    let words: Vec<String> = cmdline.split_whitespace().map(String::from).collect();
+    if words.len() >= 2 && !is_agy_word(&words[0]) && is_agy_word(&words[1]) {
+        agy::is_headless_argv(&words[1..])
+    } else {
+        agy::is_headless_argv(&words)
     }
 }
 
@@ -208,6 +507,23 @@ fn handle(event: &str) -> Result<()> {
                 warn_if_name_taken(&registry, session_id, &ctx, name)?;
             }
         }
+        Event::End { session_id, .. } => {
+            let state = store_dir::state_dir();
+            if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
+                let _ =
+                    moss_core::moss::grants::GrantStore::revoke_all_for_slot(&state, &slot.slot_id);
+            } else if let Ok(slots) = registry.slots() {
+                for slot in slots
+                    .iter()
+                    .filter(|s| s.session_id == *session_id || s.session_ids.contains(session_id))
+                {
+                    let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                        &state,
+                        &slot.slot_id,
+                    );
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -282,7 +598,9 @@ fn sync_tmux_name(registry: &Registry, session_id: &str, ctx: &Context) -> Resul
 /// `/rename` from the transcript).
 pub(crate) fn sync_tmux_name_of(registry: &Registry, slot: &moss_core::slot::Slot) -> Result<()> {
     // Moss keeps the tmux name it was started with.
-    if slot.is_moss() || slot.effective_status(proc::is_alive) != moss_core::slot::Status::Running {
+    if slot.is_moss()
+        || crate::reconcile::slot_effective_status(slot) != moss_core::slot::Status::Running
+    {
         return Ok(());
     }
     let (Some(loc), Some(name)) = (slot.tmux.as_ref(), slot.name.as_deref()) else {
@@ -299,7 +617,7 @@ pub(crate) fn sync_tmux_name_of(registry: &Registry, slot: &moss_core::slot::Slo
         .into_iter()
         .filter(|s| {
             !s.is_moss()
-                && s.effective_status(proc::is_alive) == moss_core::slot::Status::Running
+                && crate::reconcile::slot_effective_status(s) == moss_core::slot::Status::Running
                 && s.tmux.as_ref().is_some_and(|t| {
                     t.socket == loc.socket && t.session_id.as_deref() == Some(tmux_id)
                 })

@@ -17,10 +17,10 @@
 
 The laptop reboots. The editor crashes. A terminal tab closes when you didn't mean it to.
 
-And the Claude Code sessions you had open are gone. Which one was fixing the login page? Which one was halfway
+And the Claude Code or Antigravity (`agy`) sessions you had open are gone. Which one was fixing the login page? Which one was halfway
 through a bug, waiting for your answer? You dig through transcripts and try to remember.
 
-**cc-moss is a small tool for exactly that moment.** It quietly keeps track of every Claude Code session you start.
+**cc-moss is a small tool for exactly that moment.** It quietly keeps track of every Claude Code and Google Antigravity (`agy`) session you start.
 When something goes wrong, one command brings them all back: same folder, same conversation, right where you left off.
 
 <p align="center">
@@ -29,12 +29,15 @@ When something goes wrong, one command brings them all back: same folder, same c
 
 ## What it does for you
 
-- **Nothing to remember.** Use Claude Code as you always do; cc-moss keeps the list for you.
+- **Nothing to remember.** Use Claude Code or Antigravity (`agy`) as you always do; cc-moss keeps the list for you.
 - **One command after a crash.** Run `cc-moss restore` after a crash or a reboot, and every session picks up where
   the conversation stopped.
-- **Every session at a glance.** Type `t` and they are all there, grouped by project: which one is working, which one
+- **Every session at a glance.** Type `t` and they are all there—both Claude Code and `agy` sessions, grouped by project: which one is working, which one
   is waiting for you, which one got cut off.
 - **A note for later.** Jot down what a session is for and where it stopped, so tomorrow you know where to start.
+- **Always-on Moss (Mac).** Runs on either Claude Code or Antigravity (`moss.backend`, mutually exclusive—switching restarts Moss automatically and keeps its memory intact). Default **Steward** mode watches your sessions and asks before anything risky; **Host** mode unlocks full remote control with audit logging. Its 4-pillar local brain (persona & roles, scoped memory with SQLite FTS5 `brain.db`, knowledge base, and contacts) strictly isolates `owner-private` notes from shared channels.
+- **Direct local Slack bridge (Mac, optional).** Connect your own Slack App over Socket Mode straight from your Mac—no relay server, tokens stored in macOS Keychain. Presence routing forwards alerts when you step away, and Host mode delivers session questions, Step-Up confirmations, and self-learned skill proposals as native Slack Block Kit cards for the Owner to approve.
+- **Embedded localhost Web Console (single binary, zero runtime Node).** The daemon serves a loopback-only (`127.0.0.1:17420`) Warm Moss observatory (`cc-moss moss web` or **Open Web Console** in the menubar gear menu) with six views: Overview, 4-column Todos Kanban & Deliverables, Knowledge Masonry (Memory Atlas with CallerScope perspective lens + Persona), Contacts & Channel Topics, read-only Audit, and machine-wide Global Skills management. All approvals remain Slack-Owner-only, and the `0600` auth token is isolated from agents.
 
 No shortcuts to learn: type to search, arrows to choose, Enter to go in. It speaks English and Chinese, following your
 system language.
@@ -59,11 +62,12 @@ opening a terminal.
   panel or in Mo's bubble, and the session carries on.
 - **Mo.** A little pebble on your desktop whose face tells you how your sessions are doing. Pick quiet, everyday or
   active, and if you like, it can chime or read the message out loud.
+- **Moss and Slack.** Chat with Moss in the panel, run checkups or read-only session diagnostics (`moss inspect`), switch between Claude Code and Antigravity backends or Steward and Host modes in Settings › Moss, and configure your Slack `Owner`, DM/channel allowlists, presence routing, and remote approvals in Settings › Slack.
 - **Calm after a restart.** Your Mac rebooted? The app tells you "3 sessions stopped" straight away, and one click
   brings them all back.
 
-Want the details? [The menubar app chapter](docs/guide.en.md#the-menubar-app) of the guide covers shortcuts and
-settings.
+Want the details? [The menubar app chapter](docs/guide.en.md#the-menubar-app) of the guide covers shortcuts, Moss, and
+Slack settings.
 
 ## Three steps to set up
 
@@ -82,18 +86,21 @@ On a Mac, `install` also offers to put the menubar app in your Applications fold
 menu bar. From then on, `cc-moss update` updates the command line and the app together. On Linux you get the terminal
 edition, with everything described above.
 
-You need a Mac or a Linux machine with [Claude Code](https://code.claude.com/docs). No Homebrew? You can also
+You need a Mac or a Linux machine with [Claude Code](https://code.claude.com/docs) or Google Antigravity (`agy`) (or both). No Homebrew? You can also
 [download a release or build from source](docs/guide.en.md#install).
 
 ## Everyday use
 
-Three things cover almost everything:
+A few commands cover almost everything:
 
 | You want to… | Do this |
 |---|---|
 | See all your sessions | type `t` |
-| Start a new one | `cc-moss new <name>`, for example `cc-moss new login-page` |
+| Start a new one | `cc-moss new <name>`, e.g. `cc-moss new login-page` (add `--agent agy` for Antigravity) |
 | Get everything back after a crash | `cc-moss restore` |
+| Install hooks for an agent | `cc-moss setup --agent all` (or `claude` / `agy`) |
+| Inspect or search Moss's brain | `cc-moss moss brain status` / `recall` / `record` / `kb` / `contact` |
+| Open the local Web Console / manage Todos | `cc-moss moss web` · `cc-moss moss todo list` / `add` / `move` |
 
 <table>
   <tr>
@@ -110,9 +117,9 @@ When a new version is out, the panel says so at the top; choose it and press Ent
 
 ## Your data
 
-Everything stays on your own machine: nothing is uploaded, and there is no tracking. The only time cc-moss goes
+Everything—including Moss's local brain and memory index—stays on your own machine: nothing is uploaded, and there is no tracking. By default, the only time cc-moss goes
 online is to ask GitHub, at most once a day, whether there is a new version. That request says nothing about you, and
-you can [turn it off](docs/guide.en.md#privacy).
+you can [turn it off](docs/guide.en.md#privacy). If you choose to connect your own Slack App, the daemon connects straight from your Mac to Slack over Socket Mode (no relay server, tokens kept in macOS Keychain).
 
 ## Changed your mind?
 
@@ -135,8 +142,8 @@ second removes the program itself.
 ## Why "MOSS"?
 
 MOSS is the AI in *The Wandering Earth* whose mission is to keep human civilization going. cc-moss has a much smaller
-mission: whatever happens to your computer, keep your conversations with Claude going.
+mission: whatever happens to your computer, keep your conversations with your coding agents going.
 
 ---
 
-<sub>Open source under [MIT](LICENSE). cc-moss is an independent project, not affiliated with Anthropic.</sub>
+<sub>Open source under [MIT](LICENSE). cc-moss is an independent project, not affiliated with Anthropic or Google.</sub>

@@ -64,7 +64,7 @@ public enum ProviderRecovery {
     }
 
     public static func state(_ session: Session, confirmations: ProviderConfirmations = .init()) -> State? {
-        guard session.status == "running", !session.isArchived, !session.isMoss else { return nil }
+        guard session.agentKind == .claude, session.status == "running", !session.isArchived, !session.isMoss else { return nil }
         if let failure = session.apiFailure {
             return failure.kind == "model_unavailable" ? .modelUnavailable : .apiFailure
         }
@@ -88,7 +88,7 @@ public enum ProviderRecovery {
     }
 
     public static func canKeepSelection(_ session: Session) -> Bool {
-        guard session.status == "running", !session.isMoss, !session.isArchived,
+        guard session.agentKind == .claude, session.status == "running", !session.isMoss, !session.isArchived,
               session.apiFailure == nil, !session.restartQueued,
               session.providerModel?.revision.isEmpty == false else { return false }
         return session.providerRestart == .model
@@ -101,6 +101,6 @@ public enum ProviderRecovery {
     }
 
     public static func canApply(_ session: Session) -> Bool {
-        Restart.allowed(session) && session.providerModel?.model?.isEmpty == false && !repeatsFailedModel(session)
+        session.agentKind == .claude && Restart.allowed(session) && session.providerModel?.model?.isEmpty == false && !repeatsFailedModel(session)
     }
 }

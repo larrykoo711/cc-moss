@@ -662,6 +662,7 @@ mod tests {
     fn slot(name: &str, dir: &str, at: i64) -> SlotRow {
         SlotRow {
             slot_id: format!("slot-{name}"),
+            agent: "claude".into(),
             session_id: format!("{name}-id"),
             name: Some(name.into()),
             note: None,

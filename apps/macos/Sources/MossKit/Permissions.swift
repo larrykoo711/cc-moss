@@ -70,11 +70,15 @@ public enum PermissionSummary {
     /// How many permissions need you: switched off while something uses them.
     /// Not asked yet doesn't count; macOS asks when it's first needed.
     public static func attention(accessibility: Grant, accessibilityNeeded: Bool,
-                                 notifications: NotificationAuth, automation: [Grant]) -> Int {
+                                 notifications: NotificationAuth, automation: [Grant],
+                                 fullDiskAccess: Grant = .unknown, fullDiskAccessNeeded: Bool = false,
+                                 documentsAccess: Bool? = nil) -> Int {
         var n = 0
         if accessibilityNeeded, accessibility != .allowed { n += 1 }
         if notifications == .denied { n += 1 }
         n += automation.filter { $0 == .denied }.count
+        if fullDiskAccessNeeded, fullDiskAccess == .denied { n += 1 }
+        if documentsAccess == false { n += 1 }
         return n
     }
 }

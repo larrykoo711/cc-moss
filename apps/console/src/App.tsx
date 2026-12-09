@@ -1,0 +1,779 @@
+import {
+  RiBookOpenLine,
+  RiContactsBook2Line,
+  RiDashboardLine,
+  RiEqualizerLine,
+  RiFolderOpenLine,
+  RiKanbanView2,
+  RiShieldCheckLine,
+  RiSparkling2Line,
+} from '@remixicon/react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { Toaster, toast } from 'sonner'
+import { CcMossIcon } from './components/CcMossIcon'
+import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotContext'
+import {
+  ConsoleShell,
+  DashboardRefreshProvider,
+  HeaderRefresh,
+  MossTooltip,
+  MossTooltipProvider,
+  runDirectionalViewTransition,
+  shouldAnimatePathChange,
+  useDashboardRefreshState,
+  type ConsoleNavGroup,
+  type MobileNavTab,
+  type NavTransitionDirection,
+} from './components/larry-ui'
+import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
+import { StatusCapsule } from './components/StatusCapsule'
+import { api, subscribeCsrfTokenChange } from './lib/api'
+import { useMossEvents, useMossEventStream } from './lib/sse'
+import { useTheme } from './lib/theme'
+import type {
+  AuditViewFilter,
+  IdentityInfo,
+  MossSseStatus,
+  OverviewResponse,
+} from './lib/types'
+import { AuditPage } from './pages/Audit/AuditPage'
+import { ContactsPage } from './pages/Contacts/ContactsPage'
+import { KnowledgePage } from './pages/Knowledge/KnowledgePage'
+import { OverviewPage } from './pages/Overview/OverviewPage'
+import { SkillsPage } from './pages/Skills/SkillsPage'
+import { TodosPage, type TodosSubView } from './pages/Todos/TodosPage'
+
+interface ParsedRoute {
+  path: '/' | '/todos' | '/knowledge' | '/contacts' | '/audit' | '/skills'
+  search: string
+}
+
+const VALID_PATHS = new Set<ParsedRoute['path']>([
+  '/',
+  '/todos',
+  '/knowledge',
+  '/contacts',
+  '/audit',
+  '/skills',
+])
+
+function parseLocationHref(raw: string): ParsedRoute {
+  const cleaned = raw.replace(/^#/, '') || '/'
+  const [rawPath = '/', rawSearch = ''] = cleaned.split('?')
+  const normalizedPath =
+    (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).replace(/\/+$/, '') || '/'
+  const path = VALID_PATHS.has(normalizedPath as ParsedRoute['path'])
+    ? (normalizedPath as ParsedRoute['path'])
+    : '/'
+  return { path, search: rawSearch ? `?${rawSearch}` : '' }
+}
+
+function readCurrentRoute(): ParsedRoute {
+  if (typeof window === 'undefined') return { path: '/', search: '' }
+  if (window.location.hash && window.location.hash !== '#') {
+    return parseLocationHref(window.location.hash)
+  }
+  return parseLocationHref(`${window.location.pathname}${window.location.search}`)
+}
+
+const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
+  '/': '概览',
+  '/todos': '任务',
+  '/knowledge': '知识',
+  '/contacts': '通讯',
+  '/audit': '审计',
+  '/skills': '技能',
+}
+
+const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
+  '/': '概览',
+  '/todos': '任务看板',
+  '/knowledge': '知识与记忆',
+  '/contacts': '通讯录',
+  '/audit': '安全审计',
+  '/skills': '技能库',
+}
+
+const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
+  '/': 0,
+  '/todos': 1,
+  '/knowledge': 2,
+  '/contacts': 3,
+  '/audit': 4,
+  '/skills': 5,
+}
+
+function ConsoleAppInner() {
+  const { theme } = useTheme()
+  const { status: sseStatus, reconnect: reconnectSse } = useMossEventStream()
+  const chrome = usePageChromeState()
+  const [route, setRoute] = useState<ParsedRoute>(readCurrentRoute)
+  const [navMotion, setNavMotion] = useState<{
+    seq: number
+    dir: NavTransitionDirection
+    fallback: boolean
+  }>({ seq: 0, dir: 'fade', fallback: false })
+  const [port, setPort] = useState<number>(17420)
+  const [identity, setIdentity] = useState<IdentityInfo>({
+    name: 'Moss',
+    avatar_url: '/api/v1/identity/avatar',
+    has_avatar: false,
+    synced_from_slack: false,
+    online: true,
+    slack_team: '',
+    bot_user_id: '',
+  })
+  const [avatarFailed, setAvatarFailed] = useState(false)
+
+  const [overview, setOverview] = useState<OverviewResponse | null>(null)
+  const [overviewLoading, setOverviewLoading] = useState(true)
+  const [overviewError, setOverviewError] = useState<string | null>(null)
+
+  const [activeTodosCount, setActiveTodosCount] = useState<number | null>(null)
+  const [skillsCount, setSkillsCount] = useState<number | null>(null)
+  const [slackPendingCount, setSlackPendingCount] = useState<number>(0)
+  const [stepUpSec, setStepUpSec] = useState<number | null>(null)
+  const [recoverySeq, setRecoverySeq] = useState<number>(0)
+  const [switchesOpen, setSwitchesOpen] = useState(false)
+
+  const prevPendingRef = useRef<number | null>(null)
+  const routePathRef = useRef(route.path)
+  routePathRef.current = route.path
+  const overviewTimerRef = useRef<number | null>(null)
+  const overviewAbortRef = useRef<AbortController | null>(null)
+  const todosCountTimerRef = useRef<number | null>(null)
+  const todosCountAbortRef = useRef<AbortController | null>(null)
+  const prevSseStatusRef = useRef<MossSseStatus>(sseStatus)
+  const hadSseConnectedRef = useRef(sseStatus === 'connected')
+
+  const botName = identity.name || 'Moss'
+  const customBotPersona =
+    identity.synced_from_slack &&
+    botName.trim() !== '' &&
+    !['moss', 'cc-moss'].includes(botName.trim().toLowerCase())
+      ? botName.trim()
+      : null
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      const pageLabel = DOCUMENT_TITLES[route.path]
+      document.title = customBotPersona
+        ? `cc-moss · ${pageLabel} (${customBotPersona})`
+        : `cc-moss · ${pageLabel}`
+    }
+  }, [customBotPersona, route.path])
+
+  const applyRouteTransition = useCallback((parsed: ParsedRoute) => {
+    const prevPath = routePathRef.current
+    if (!shouldAnimatePathChange(prevPath, parsed.path)) {
+      setRoute(parsed)
+      return
+    }
+    const prevIdx = ROUTE_ORDER[prevPath] ?? 0
+    const nextIdx = ROUTE_ORDER[parsed.path] ?? 0
+    const dir: NavTransitionDirection =
+      nextIdx > prevIdx ? 'forward' : nextIdx < prevIdx ? 'backward' : 'fade'
+    const supportsNativeVt =
+      typeof document !== 'undefined' &&
+      typeof (document as Document & { startViewTransition?: unknown }).startViewTransition ===
+        'function'
+
+    void runDirectionalViewTransition(dir, () => {
+      flushSync(() => {
+        setRoute(parsed)
+        setNavMotion((prev) => ({
+          seq: prev.seq + 1,
+          dir,
+          fallback: !supportsNativeVt,
+        }))
+      })
+      const mainEl = document.getElementById('console-main-content')
+      if (mainEl) {
+        mainEl.scrollTop = 0
+      }
+    })
+  }, [])
+
+  const navigate = useCallback(
+    (href: string) => {
+      const parsed = parseLocationHref(href)
+      if (typeof window !== 'undefined') {
+        const nextParams = new URLSearchParams(parsed.search)
+        if (
+          import.meta.env.DEV &&
+          new URLSearchParams(window.location.search).get('demo') === '1' &&
+          !nextParams.has('demo')
+        ) {
+          nextParams.set('demo', '1')
+        }
+        const nextQuery = nextParams.toString()
+        const normalizedPath = `${parsed.path}${nextQuery ? `?${nextQuery}` : ''}`
+        const currentUrl = `${window.location.pathname}${window.location.search}`
+        if (currentUrl !== normalizedPath || window.location.hash) {
+          window.history.pushState({}, '', normalizedPath)
+        }
+      }
+      applyRouteTransition(parsed)
+    },
+    [applyRouteTransition],
+  )
+
+  useEffect(() => {
+    const sync = () => applyRouteTransition(readCurrentRoute())
+    window.addEventListener('hashchange', sync)
+    window.addEventListener('popstate', sync)
+    return () => {
+      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', sync)
+    }
+  }, [applyRouteTransition])
+
+  const loadOverview = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false
+    overviewAbortRef.current?.abort()
+    const controller = new AbortController()
+    overviewAbortRef.current = controller
+
+    if (!silent) {
+      setOverviewLoading(true)
+      setOverviewError(null)
+    }
+    try {
+      const res = await api.getOverview(controller.signal)
+      if (controller.signal.aborted) return
+      setOverview(res)
+      setOverviewError(null)
+      const pending = res.kpis.slack_pending.value
+      setSlackPendingCount(pending)
+      setStepUpSec(res.kpis.slack_pending.earliest_step_up_sec)
+      prevPendingRef.current = pending
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (!silent) {
+        setOverviewError(err instanceof Error ? err.message : '加载概览失败')
+      }
+    } finally {
+      if (overviewAbortRef.current === controller) {
+        overviewAbortRef.current = null
+      }
+      if (!controller.signal.aborted && !silent) {
+        setOverviewLoading(false)
+      }
+    }
+  }, [])
+
+  const scheduleSilentOverviewRefresh = useCallback(() => {
+    if (typeof window === 'undefined') return
+    if (overviewTimerRef.current !== null) {
+      window.clearTimeout(overviewTimerRef.current)
+    }
+    overviewTimerRef.current = window.setTimeout(() => {
+      overviewTimerRef.current = null
+      void loadOverview({ silent: true })
+    }, 150)
+  }, [loadOverview])
+
+  const scheduleSilentTodosCountRefresh = useCallback(() => {
+    if (typeof window === 'undefined') return
+    if (todosCountTimerRef.current !== null) {
+      window.clearTimeout(todosCountTimerRef.current)
+    }
+    todosCountTimerRef.current = window.setTimeout(() => {
+      todosCountTimerRef.current = null
+      todosCountAbortRef.current?.abort()
+      const controller = new AbortController()
+      todosCountAbortRef.current = controller
+      api
+        .getTodos(controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setActiveTodosCount(res.items.filter((t) => t.column !== 'done').length)
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (todosCountAbortRef.current === controller) {
+            todosCountAbortRef.current = null
+          }
+        })
+    }, 150)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (overviewTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(overviewTimerRef.current)
+        overviewTimerRef.current = null
+      }
+      if (todosCountTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(todosCountTimerRef.current)
+        todosCountTimerRef.current = null
+      }
+      overviewAbortRef.current?.abort()
+      todosCountAbortRef.current?.abort()
+    }
+  }, [])
+
+  useEffect(() => {
+    return subscribeCsrfTokenChange((ev) => {
+      if (ev.source === 'rotate') {
+        reconnectSse()
+      }
+    })
+  }, [reconnectSse])
+
+  useEffect(() => {
+    const prev = prevSseStatusRef.current
+    prevSseStatusRef.current = sseStatus
+
+    if (sseStatus === 'connected') {
+      const wasDisconnected =
+        hadSseConnectedRef.current && (prev === 'reconnecting' || prev === 'offline')
+      hadSseConnectedRef.current = true
+      if (wasDisconnected) {
+        scheduleSilentOverviewRefresh()
+        setRecoverySeq((seq) => seq + 1)
+      }
+    }
+  }, [sseStatus, scheduleSilentOverviewRefresh])
+
+  useMossEvents((event) => {
+    const nextPending = event.slack_pending_total ?? event.step_up_pending
+    if (typeof nextPending === 'number') {
+      const prevPending = prevPendingRef.current
+      setSlackPendingCount(nextPending)
+      if (prevPending !== null && nextPending > prevPending) {
+        const delta = nextPending - prevPending
+        toast.warning(`新增 ${delta} 项待批动作，已推送至 Slack 等待 Owner 确认`, {
+          description: '审批仅在 Slack Owner 通道生效，控制台保持只读观察。',
+        })
+      }
+      prevPendingRef.current = nextPending
+      if (nextPending === 0 && event.earliest_step_up_sec === undefined) {
+        setStepUpSec(null)
+      }
+    }
+
+    if (event.earliest_step_up_sec !== undefined) {
+      setStepUpSec(event.earliest_step_up_sec)
+    }
+
+    if (event.kind === 'overview' || event.kind === 'step_up') {
+      scheduleSilentOverviewRefresh()
+    } else if (event.kind === 'audit') {
+      if (routePathRef.current === '/') {
+        scheduleSilentOverviewRefresh()
+      }
+    } else if (event.kind === 'todos') {
+      if (routePathRef.current === '/') {
+        scheduleSilentOverviewRefresh()
+      }
+      if (routePathRef.current !== '/todos') {
+        scheduleSilentTodosCountRefresh()
+      }
+    }
+  })
+
+  useEffect(() => {
+    let active = true
+    const controller = new AbortController()
+    const bootstrap = async () => {
+      try {
+        const session = await api.getAuthSession()
+        if (active && session.port) setPort(session.port)
+      } catch {
+        // Handled per-page
+      }
+
+      api
+        .getIdentity(controller.signal)
+        .then((id) => {
+          if (active && !controller.signal.aborted) {
+            setIdentity(id)
+            setAvatarFailed(false)
+          }
+        })
+        .catch(() => {})
+
+      api
+        .getTodos(controller.signal)
+        .then((res) => {
+          if (active && !controller.signal.aborted) {
+            setActiveTodosCount(res.items.filter((t) => t.column !== 'done').length)
+          }
+        })
+        .catch(() => {})
+
+      api
+        .getSkills({}, controller.signal)
+        .then((res) => {
+          if (active && !controller.signal.aborted) setSkillsCount(res.counts.all)
+        })
+        .catch(() => {})
+
+      if (active) {
+        await loadOverview()
+      }
+    }
+
+    void bootstrap()
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [loadOverview])
+
+  const hasLiveCountdown = slackPendingCount > 0 && stepUpSec !== null && stepUpSec > 0
+  useEffect(() => {
+    if (!hasLiveCountdown) return
+    const timer = window.setInterval(() => {
+      setStepUpSec((prev) => (prev !== null && prev > 0 ? prev - 1 : 0))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [hasLiveCountdown])
+
+  const navGroups: readonly ConsoleNavGroup[] = useMemo(
+    () => [
+      {
+        id: 'primary',
+        items: [
+          { id: 'overview', title: '概览', href: '/', icon: RiDashboardLine },
+          {
+            id: 'todos',
+            title: '任务',
+            href: '/todos',
+            icon: RiKanbanView2,
+            badge: activeTodosCount !== null && activeTodosCount > 0 ? activeTodosCount : undefined,
+            badgeTone: 'primary',
+          },
+          { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
+          { id: 'contacts', title: '通讯', href: '/contacts', icon: RiContactsBook2Line },
+          {
+            id: 'audit',
+            title: '审计',
+            href: '/audit',
+            icon: RiShieldCheckLine,
+            badge: slackPendingCount > 0 ? slackPendingCount : undefined,
+            badgeTone: 'amber',
+          },
+          {
+            id: 'skills',
+            title: '技能',
+            href: '/skills',
+            icon: RiSparkling2Line,
+            badge: skillsCount !== null && skillsCount > 0 ? skillsCount : undefined,
+            badgeTone: 'neutral',
+          },
+        ],
+      },
+    ],
+    [activeTodosCount, slackPendingCount, skillsCount],
+  )
+
+  const mobileTabs: readonly MobileNavTab[] = useMemo(
+    () => [
+      { id: 'overview', title: '概览', href: '/', icon: RiDashboardLine },
+      { id: 'todos', title: '任务', href: '/todos', icon: RiKanbanView2 },
+      { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
+      { id: 'audit', title: '审计', href: '/audit', icon: RiShieldCheckLine },
+    ],
+    [],
+  )
+
+  const routeParams = useMemo(() => new URLSearchParams(route.search), [route.search])
+  const todosInitialView = ((): TodosSubView => {
+    const v = routeParams.get('view')
+    if (v === 'gallery' || v === 'inbox') return v
+    return 'kanban'
+  })()
+  const auditInitialView = ((): AuditViewFilter => {
+    const v = routeParams.get('view')
+    if (
+      v === 'security' ||
+      v === 'isolation' ||
+      v === 'patrol' ||
+      v === 'delivery' ||
+      v === 'slack_pending'
+    ) {
+      return v
+    }
+    return 'all'
+  })()
+
+  const handleOpenHomeFinder = useCallback(async () => {
+    try {
+      await api.openKnowledgeFinder()
+      toast.success(`已在 Finder 中打开 ${botName} 家目录`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '打开 Finder 失败')
+    }
+  }, [botName])
+
+  const showAvatarImage = identity.has_avatar && !avatarFailed
+  const { refreshing: globalRefreshing, hasHandler: hasGlobalRefresh } = useDashboardRefreshState()
+
+  return (
+    <>
+      <ConsoleShell
+        variant="inset"
+        sidebarSize="compact"
+        layoutMode={chrome.layoutMode ?? 'scroll'}
+        contentMaxWidth={chrome.contentMaxWidth ?? 'full'}
+        contentPadding={chrome.contentPadding ?? 'comfortable'}
+        appName={botName}
+        pathname={route.path}
+        navGroups={navGroups}
+        mobileTabs={mobileTabs}
+        onNavigate={navigate}
+        loading={globalRefreshing || (route.path === '/' && overviewLoading)}
+        loadingVariant="beam"
+        loadingPreset="brand"
+        sidebarHeader={({ collapsed }) => {
+          const brandButton = (
+            <button
+              type="button"
+              data-slot="moss-brand-identity"
+              aria-label={`${botName}，返回概览`}
+              onClick={() => navigate('/')}
+              className={[
+                'group flex min-w-0 cursor-pointer items-center rounded-[var(--r-control-sm)] py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-brand-focus',
+                collapsed ? 'justify-center' : 'w-full gap-2',
+              ].join(' ')}
+            >
+              <div className="relative size-7 shrink-0">
+                {showAvatarImage ? (
+                  <img
+                    src={identity.avatar_url || '/api/v1/identity/avatar'}
+                    alt={botName}
+                    onError={() => setAvatarFailed(true)}
+                    className="size-7 rounded-[8px] border border-border/80 object-cover shadow-2xs transition-transform duration-150 group-hover:scale-[1.04]"
+                  />
+                ) : (
+                  <CcMossIcon className="block size-7 shrink-0 drop-shadow-[0_2px_6px_rgba(255,90,60,0.22)] transition-transform duration-150 group-hover:scale-[1.04]" />
+                )}
+                {identity.online && (
+                  <span
+                    aria-label="Slack App 在线"
+                    className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-[1.5px] border-sidebar bg-moss"
+                  />
+                )}
+              </div>
+              {!collapsed && (
+                <span className="truncate font-brand text-[15px] font-bold tracking-[-0.025em] text-sidebar-foreground">
+                  {botName}
+                </span>
+              )}
+            </button>
+          )
+          return collapsed ? (
+            <MossTooltip side="right" content={botName}>
+              {brandButton}
+            </MossTooltip>
+          ) : (
+            brandButton
+          )
+        }}
+        sidebarFooter={({ collapsed, isMobile }) =>
+          isMobile ? (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                data-slot="sidebar-switches-trigger"
+                onClick={() => setSwitchesOpen(true)}
+                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control"
+              >
+                <RiEqualizerLine className="size-4 text-muted-foreground" aria-hidden="true" />
+                <span>运行开关</span>
+              </button>
+              <button
+                type="button"
+                data-slot="sidebar-finder-trigger"
+                onClick={() => void handleOpenHomeFinder()}
+                className="inline-flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control"
+              >
+                <RiFolderOpenLine className="size-4 text-muted-foreground" aria-hidden="true" />
+                <span>家目录</span>
+              </button>
+            </div>
+          ) : collapsed ? (
+            <div className="flex flex-col items-center gap-1.5">
+              <MossTooltip side="right" content="运行开关">
+                <button
+                  type="button"
+                  data-slot="sidebar-switches-trigger"
+                  aria-label="运行开关"
+                  onClick={() => setSwitchesOpen(true)}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <RiEqualizerLine className="size-4" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+              <MossTooltip side="right" content="在 Finder 中打开家目录">
+                <button
+                  type="button"
+                  data-slot="sidebar-finder-trigger"
+                  aria-label="在 Finder 中打开家目录"
+                  onClick={() => void handleOpenHomeFinder()}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <RiFolderOpenLine className="size-4" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+            </div>
+          ) : (
+            <div
+              data-slot="sidebar-utility-dock"
+              className="grid grid-cols-2 gap-1 rounded-[var(--r-control)] border border-sidebar-border bg-surface-stage p-1"
+            >
+              <MossTooltip side="top" content="运行开关">
+                <button
+                  type="button"
+                  data-slot="sidebar-switches-trigger"
+                  aria-label="运行开关"
+                  onClick={() => setSwitchesOpen(true)}
+                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)]"
+                >
+                  <RiEqualizerLine className="size-4" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+              <MossTooltip side="top" content="在 Finder 中打开家目录">
+                <button
+                  type="button"
+                  data-slot="sidebar-finder-trigger"
+                  aria-label="在 Finder 中打开家目录"
+                  onClick={() => void handleOpenHomeFinder()}
+                  className="inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-card hover:text-foreground hover:shadow-[var(--shadow-sm)]"
+                >
+                  <RiFolderOpenLine className="size-4" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+            </div>
+          )
+        }
+        headerLeft={
+          <h1
+            key={navMotion.seq > 0 ? `${route.path}-${navMotion.seq}` : 'initial-title'}
+            className={[
+              'm-0 font-display text-[16px] font-semibold leading-tight tracking-[-0.02em] text-foreground',
+              navMotion.seq > 0
+                ? navMotion.dir === 'backward'
+                  ? 'larry-title-swap-backward'
+                  : 'larry-title-swap-forward'
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
+          >
+            {PAGE_TITLES[route.path]}
+          </h1>
+        }
+        headerCenter={
+          chrome.center ? (
+            <div
+              key={navMotion.seq > 0 ? `${route.path}-${navMotion.seq}` : 'initial-center'}
+              className={[
+                'flex min-w-0 flex-1 items-center',
+                navMotion.seq > 0 ? 'larry-chrome-fade' : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              {chrome.center}
+            </div>
+          ) : undefined
+        }
+        headerRight={
+          <>
+            {chrome.right}
+            {chrome.right && hasGlobalRefresh && (
+              <span className="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+            )}
+            <HeaderRefresh
+              intervals={[10, 30, 60, 300]}
+              defaultInterval={30}
+              defaultEnabled
+              storageKey="cc-moss:auto-refresh"
+            />
+            {(chrome.right || hasGlobalRefresh) && (
+              <span className="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+            )}
+            <StatusCapsule
+              botName={botName}
+              overview={overview}
+              sseStatus={sseStatus}
+              slackPendingCount={slackPendingCount}
+              stepUpSec={stepUpSec}
+              port={port}
+              loading={overviewLoading}
+              onRefresh={() => void loadOverview()}
+              onOpenSwitches={() => setSwitchesOpen(true)}
+              onNavigate={navigate}
+            />
+          </>
+        }
+      >
+        <div
+          key={navMotion.fallback ? `${route.path}-${navMotion.seq}` : 'active-route-canvas'}
+          className={[
+            chrome.layoutMode === 'fixed' ? 'flex min-h-0 flex-1 flex-col' : '',
+            navMotion.fallback && navMotion.seq > 0
+              ? navMotion.dir === 'backward'
+                ? 'larry-page-enter-backward'
+                : navMotion.dir === 'fade'
+                  ? 'larry-page-enter-fade'
+                  : 'larry-page-enter-forward'
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' ') || undefined}
+        >
+          {route.path === '/' && (
+            <OverviewPage
+              data={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              stepUpSec={stepUpSec}
+              livePendingCount={slackPendingCount}
+              onRefresh={() => loadOverview()}
+              onNavigate={navigate}
+            />
+          )}
+          {route.path === '/todos' && (
+            <TodosPage
+              botName={botName}
+              initialView={todosInitialView}
+              refreshSeq={recoverySeq}
+              onTodosCountChange={setActiveTodosCount}
+            />
+          )}
+          {route.path === '/knowledge' && <KnowledgePage botName={botName} />}
+          {route.path === '/contacts' && <ContactsPage botName={botName} />}
+          {route.path === '/audit' && (
+            <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
+          )}
+          {route.path === '/skills' && <SkillsPage onSkillsCountChange={setSkillsCount} />}
+        </div>
+      </ConsoleShell>
+
+      <RuntimeSwitchesSheet
+        botName={botName}
+        open={switchesOpen}
+        onOpenChange={setSwitchesOpen}
+      />
+      <Toaster position="bottom-center" theme={theme} richColors />
+    </>
+  )
+}
+
+export function App() {
+  return (
+    <MossTooltipProvider>
+      <DashboardRefreshProvider>
+        <PageChromeProvider>
+          <ConsoleAppInner />
+        </PageChromeProvider>
+      </DashboardRefreshProvider>
+    </MossTooltipProvider>
+  )
+}

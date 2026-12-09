@@ -33,6 +33,8 @@ pub fn event_name(kind: HookKind) -> &'static str {
     match kind {
         HookKind::SessionStart => "SessionStart",
         HookKind::UserPromptSubmit => "UserPromptSubmit",
+        HookKind::PreInvocation => "PreInvocation",
+        HookKind::PostInvocation => "PostInvocation",
         HookKind::Stop => "Stop",
         HookKind::SessionEnd => "SessionEnd",
         HookKind::Notification => "Notification",
@@ -103,7 +105,7 @@ fn parse_command(command: &str) -> Option<(String, HookKind)> {
     let guarded = command
         .strip_prefix("[ -x ")
         .and_then(|rest| rest.strip_suffix(" || true"));
-    HookKind::ALL.into_iter().find_map(|kind| {
+    HookKind::CLAUDE.into_iter().find_map(|kind| {
         let tail = format!(" hook {}", kind.cli_name());
         let word = match guarded {
             // `<P> ] && <P>`: the tested path and the run path must agree.
@@ -134,10 +136,10 @@ fn hook_binary(hook: &Value) -> Option<String> {
 }
 
 /// The hooks cc-moss registers that `doc` has no cc-moss entry for, in
-/// [`HookKind::ALL`] order. An install from an older version lacks the
+/// [`HookKind::CLAUDE`] order. An install from an older version lacks the
 /// newer ones (Notification and PostToolUse came after 0.1.1).
 pub fn missing_hooks(doc: &Value) -> Vec<HookKind> {
-    HookKind::ALL
+    HookKind::CLAUDE
         .into_iter()
         .filter(|&kind| {
             let present = doc
@@ -193,7 +195,7 @@ pub fn install(doc: &Value, exe: &str) -> Result<Value> {
     let hooks = hooks
         .as_object_mut()
         .context("settings.json: `hooks` is not an object")?;
-    for kind in HookKind::ALL {
+    for kind in HookKind::CLAUDE {
         let event = event_name(kind);
         let entry = json!([{
             "type": "command",

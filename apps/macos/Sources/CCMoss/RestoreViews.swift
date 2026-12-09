@@ -92,9 +92,9 @@ extension AppModel {
         }
     }
 
-    /// One session, from its row, the action pill or Return.
+    /// One session, from its row, the action pill, search (including closed) or Return.
     func restore(_ s: Session) {
-        guard let current = session(s.id), current.sessionId == s.sessionId, permitsExactRestore(current),
+        guard let current = restorableSession(s.id), current.sessionId == s.sessionId, permitsExactRestore(current),
               permitsLaunch(current, action: .restore) else { return }
         if let plan = current.restoreSource, !plan.isReady {
             if RestoreSourceFlow.canOffer(current, reason: plan.issue) {
@@ -117,23 +117,23 @@ extension AppModel {
     }
 
     func restoreSourceReason(_ id: String) -> RestoreReason? {
-        restoreSourceFlow[id]?.issue ?? restoreFlow.failures[id]?.reason ?? session(id)?.restoreSource?.issue
+        restoreSourceFlow[id]?.issue ?? restoreFlow.failures[id]?.reason ?? restorableSession(id)?.restoreSource?.issue
     }
 
     func chooseRestoreDefault(_ ticket: RestoreSourceTicket) {
-        _ = restoreSourceFlow.select(.defaultConfig, ticket: ticket, current: session(ticket.slotId),
+        _ = restoreSourceFlow.select(.defaultConfig, ticket: ticket, current: restorableSession(ticket.slotId),
                                      reason: restoreSourceReason(ticket.slotId))
     }
 
     func useCurrentRestoreSettings(_ ticket: RestoreSourceTicket) {
-        guard let current = session(ticket.slotId), let choice = restoreSourceFlow[current.id],
+        guard let current = restorableSession(ticket.slotId), let choice = restoreSourceFlow[current.id],
               choice.ticket == ticket, choice.offersDefaultProposal(for: current) else { return }
         guard restoreSourceFlow.select(.defaultConfig, ticket: ticket, current: current, reason: restoreSourceReason(current.id)) else { return }
         confirmRestoreSource(ticket)
     }
 
     func showRestoreSourceOptions(_ ticket: RestoreSourceTicket) {
-        restoreSourceFlow.showAdvanced(ticket, current: session(ticket.slotId), reason: restoreSourceReason(ticket.slotId))
+        restoreSourceFlow.showAdvanced(ticket, current: restorableSession(ticket.slotId), reason: restoreSourceReason(ticket.slotId))
     }
 
     func cancelRestoreSource(_ id: String) {
@@ -143,7 +143,7 @@ extension AppModel {
     }
 
     func chooseRestoreDirectory(_ id: String) {
-        guard restoreSourcePicker == nil, let current = session(id),
+        guard restoreSourcePicker == nil, let current = restorableSession(id),
               let ticket = restoreSourceFlow.beginPicker(current: current, reason: restoreSourceReason(id)) else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -163,7 +163,7 @@ extension AppModel {
                 guard let self else { return }
                 if self.restoreSourcePicker === panel { self.restoreSourcePicker = nil }
                 if response == .OK, let path = panel.url?.path {
-                    _ = self.restoreSourceFlow.receiveDirectory(path, ticket: ticket, current: self.session(id),
+                    _ = self.restoreSourceFlow.receiveDirectory(path, ticket: ticket, current: self.restorableSession(id),
                                                                reason: self.restoreSourceReason(id))
                 } else {
                     self.restoreSourceFlow.pickerCancelled(ticket)
@@ -173,7 +173,7 @@ extension AppModel {
     }
 
     func confirmRestoreSource(_ ticket: RestoreSourceTicket) {
-        guard client != nil, let current = session(ticket.slotId), !restoreFlow.isRunning(current.id),
+        guard client != nil, let current = restorableSession(ticket.slotId), !restoreFlow.isRunning(current.id),
               let choice = restoreSourceFlow[current.id], choice.ticket == ticket,
               permitsExactRestore(current), permitsLaunch(current, action: .restore) else { return }
         // The CLI distinguishes missing, unreadable and damaged settings before claim/launch.
@@ -189,8 +189,11 @@ extension AppModel {
         if source == nil { for s in names { cancelRestoreSource(s.id) } }
         let capabilities = cliCapabilities
         Task {
-            defer { refresh() }
-            if let source, !restoreSourceFlow.isCurrent(source.ticket, session: session(source.ticket.slotId)) {
+            defer {
+                refresh()
+                if searching { loadClosed() }
+            }
+            if let source, !restoreSourceFlow.isCurrent(source.ticket, session: restorableSession(source.ticket.slotId)) {
                 restoreFlow.finish(scope, report: RestoreReport(results: []))
                 return
             }
@@ -199,18 +202,18 @@ extension AppModel {
                 let report: RestoreReport
                 if let source { report = try await client.restore(source, capabilities: capabilities) }
                 else { report = try await client.restore(target, capabilities: capabilities) }
-                if let source, !restoreSourceFlow.isCurrent(source.ticket, session: session(source.ticket.slotId)) {
+                if let source, !restoreSourceFlow.isCurrent(source.ticket, session: restorableSession(source.ticket.slotId)) {
                     restoreFlow.finish(scope, report: RestoreReport(results: []))
                     return
                 }
                 if let source { restoreSourceFlow.cancel(source.ticket.slotId) }
-                let current = report.attributable(to: [target]) { self.session($0) }
+                let current = report.attributable(to: [target]) { self.restorableSession($0) }
                 restoreFlow.finish(scope, report: current)
                 // No line for the target already arrives as a not_found failure: never silent (F25).
                 if let notice = (current.restored.first ?? current.starting.first)?.recoveryNotice { say(notice) }
                 offerOrReport(report.failed, names: names, source: source)
             } catch {
-                if let source, !restoreSourceFlow.isCurrent(source.ticket, session: session(source.ticket.slotId)) {
+                if let source, !restoreSourceFlow.isCurrent(source.ticket, session: restorableSession(source.ticket.slotId)) {
                     restoreFlow.finish(scope, report: RestoreReport(results: []))
                     return
                 }
@@ -226,7 +229,7 @@ extension AppModel {
     private func offerOrReport(_ failures: [RestoreResult], names: [Session], source: RestoreSourceRequest?) {
         for failed in failures {
             let s = names.first { $0.id == failed.id }
-            if let s, let current = session(s.id), current.sessionId == s.sessionId,
+            if let s, let current = restorableSession(s.id), current.sessionId == s.sessionId,
                RestoreSourceFlow.canOffer(current, reason: failed.reason) {
                 let failedPath: String?
                 if case let .directory(path) = source?.source { failedPath = path }
@@ -282,7 +285,7 @@ extension AppModel {
 
     /// Why `s` did not come back last time, in words for its row.
     func restoreProblem(_ s: Session) -> String? {
-        guard s.state == .interrupted else { return nil }
+        guard s.state == .interrupted || s.state == .closed else { return nil }
         if let failure = restoreFlow.failures[s.id] {
             if let reason = failure.reason, reason != .other { return reason.explanation }
             return failure.message ?? RestoreReason.other.explanation
@@ -343,13 +346,8 @@ private struct RestoreQuietButton: View {
         .focused($focused)
         .focusEffectDisabled()
         .onKeyPress(.return) { feedback.activate(action) ? .handled : .ignored }
-        .onHover { hovering = $0 }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active: (feedback.isEnabled ? NSCursor.pointingHand : NSCursor.arrow).set()
-            case .ended: NSCursor.arrow.set()
-            }
-        }
+        .delayedHover { hovering = $0 }
+        .handCursor(enabled: feedback.isEnabled)
         .accessibilityLabel(title)
     }
 }
@@ -585,7 +583,7 @@ struct OlderGroupHeader: View {
                 }
                 .buttonStyle(PressStyle())
                 .focusable(false)
-                .onHover { hovering = $0 }
+                .delayedHover { hovering = $0 }
                 .tip(L.t("Sessions that stopped more than a week ago", "一周多以前断开的会话"))
                 .accessibilityLabel(L.t("Stopped earlier, \(shown.count)", "更早断开的 \(shown.count) 个"))
                 Spacer()
@@ -642,6 +640,6 @@ struct QuietButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
     }
 }

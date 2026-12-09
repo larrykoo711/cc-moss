@@ -29,8 +29,23 @@ pub struct File {
     pub kind: Kind,
 }
 
-/// Folders Moss keeps its own things in; created when missing.
-pub const USER_DIRS: &[&str] = &["journal", "memory"];
+/// Folders Moss keeps its own things in (4-pillar brain); created when missing,
+/// never overwritten, and never deleted while non-empty.
+pub const USER_DIRS: &[&str] = &[
+    "journal",
+    "memory",
+    "roles",
+    "decisions",
+    "threads",
+    "knowledge",
+    "contacts",
+    "channels",
+    "outbox",
+    "media-inbox",
+    "skills-user",
+    "cron",
+    "todos",
+];
 
 /// Claude Code's local settings in `.claude/`, which the daemon writes
 /// (not a [`File`]: its text comes from the user's settings).
@@ -55,29 +70,157 @@ pub struct Outcome {
     pub removed: Vec<PathBuf>,
 }
 
-/// The folder cc-moss owns entirely: Claude Code's project settings, hooks
-/// and skills for Moss.
-const OWN_DIR: &str = ".claude";
+/// The folders cc-moss owns entirely for each Moss backend: project settings,
+/// hooks and skills.
+const CLAUDE_DIR: &str = ".claude";
+const AGY_DIR: &str = ".agents";
+const CLAUDE_INSTRUCTION: &str = "CLAUDE.md";
+const AGY_INSTRUCTION: &str = "AGENTS.md";
 
-/// Lay out `home` with `files`. Missing folders are made (owner only).
+fn backend_dirs(backend: crate::agent::AgentKind) -> (&'static str, &'static str, &'static str) {
+    match backend {
+        crate::agent::AgentKind::Claude => (CLAUDE_DIR, AGY_DIR, AGY_INSTRUCTION),
+        crate::agent::AgentKind::Agy => (AGY_DIR, CLAUDE_DIR, CLAUDE_INSTRUCTION),
+    }
+}
+
+/// Remove `path` without ever following a symbolic link: a real directory is
+/// removed recursively, while a file or symbolic link is unlinked directly.
+fn remove_entry_no_follow(path: &Path, removed: &mut Vec<PathBuf>) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(path)?;
+            removed.push(path.to_path_buf());
+        }
+        Ok(_) => {
+            std::fs::remove_file(path)?;
+            removed.push(path.to_path_buf());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// `<state>/moss/workers/`: root directory containing isolated per-channel worker homes.
+pub fn workers_root_dir(state: &Path) -> PathBuf {
+    crate::moss::home_dir(state).join("workers")
+}
+
+/// Strictly validate `channel_id` (no traversal, valid Slack `C`/`G`/`D` ID >= 9 chars,
+/// no symlink along `<state>/moss/workers/<channel_id>`) and return the isolated worker home.
+pub fn worker_home_dir(state: &Path, channel_id: &str) -> io::Result<PathBuf> {
+    crate::slack::routing::validate_channel_id(channel_id)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let moss_dir = crate::moss::home_dir(state);
+    let workers_dir = moss_dir.join("workers");
+    let worker_dir = workers_dir.join(channel_id);
+    if worker_dir.parent() != Some(workers_dir.as_path())
+        || worker_dir.file_name() != Some(std::ffi::OsStr::new(channel_id))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid worker path for channel `{channel_id}`"),
+        ));
+    }
+    for check in [&moss_dir, &workers_dir, &worker_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(check) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink in worker home path {}", check.display()),
+                ));
+            }
+        }
+    }
+    Ok(worker_dir)
+}
+
+/// Lay out `home` with `files` for the default Claude backend.
+/// See [`lay_out_for`] for dual-backend mutual exclusion guarantees.
+pub fn lay_out(home: &Path, files: &[File]) -> io::Result<Outcome> {
+    lay_out_for(home, crate::agent::AgentKind::Claude, files)
+}
+
+/// Lay out an isolated channel worker `home` for `backend` WITHOUT creating
+/// Owner brain directories (`USER_DIRS`: `journal/`, `memory/`, `decisions/`,
+/// `contacts/`, `skills-user/`, `cron/`, etc.) and actively refusing `USER.md`,
+/// `MEMORY.md`, `HEARTBEAT.md`, and `cron/`.
+pub fn lay_out_worker_for(
+    home: &Path,
+    backend: crate::agent::AgentKind,
+    files: &[File],
+) -> io::Result<Outcome> {
+    for file in files {
+        let norm = file.path.trim_start_matches("./").to_ascii_lowercase();
+        if norm == "user.md"
+            || norm == "memory.md"
+            || norm == "heartbeat.md"
+            || norm == "cron"
+            || norm.starts_with("cron/")
+            || norm == "todos"
+            || norm.starts_with("todos/")
+            || norm.starts_with("journal/")
+            || norm.starts_with("decisions/")
+            || norm.starts_with("contacts/")
+            || norm.starts_with("memory/")
+            || norm.starts_with("skills-user/")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing owner-private asset `{}` in channel worker home",
+                    file.path
+                ),
+            ));
+        }
+    }
+    lay_out_impl(home, backend, files, false)
+}
+
+/// Lay out `home` with `files` for `backend` (`claude` or `agy`). Missing
+/// folders are made (owner only), and stale managed directories/instructions
+/// from the opposite backend (`.agents/` + `AGENTS.md` vs `.claude/` +
+/// `CLAUDE.md`) are actively removed while user files (`IDENTITY.md`,
+/// `SOUL.md`, `USER.md`, `journal/`, `memory/`, `chat.jsonl`) are preserved.
 ///
 /// Nothing here follows a symbolic link: Moss can write its home, so a link
-/// at `.claude` (or at the home itself) could otherwise send cc-moss's
-/// writes, and uninstall's deletions, into the user's own folders. Every
-/// level is looked at with `lstat`; a link or a file where a folder of
+/// at `.claude` / `.agents` (or at the home itself) could otherwise send
+/// cc-moss's writes, and uninstall's deletions, into the user's own folders.
+/// Every level is looked at with `lstat`; a link or a file where a folder of
 /// cc-moss's belongs is removed (the link, never what it points to) and a
 /// real folder made instead, and files are written through a fresh
 /// temporary file opened with `O_NOFOLLOW | O_EXCL`.
-pub fn lay_out(home: &Path, files: &[File]) -> io::Result<Outcome> {
+pub fn lay_out_for(
+    home: &Path,
+    backend: crate::agent::AgentKind,
+    files: &[File],
+) -> io::Result<Outcome> {
+    lay_out_impl(home, backend, files, true)
+}
+
+fn lay_out_impl(
+    home: &Path,
+    backend: crate::agent::AgentKind,
+    files: &[File],
+    create_user_dirs: bool,
+) -> io::Result<Outcome> {
+    let (own_dir, stale_dir, stale_instruction) = backend_dirs(backend);
     let mut out = Outcome::default();
     real_dir(home, home, &mut out)?;
-    for dir in USER_DIRS {
-        let path = home.join(dir);
-        if std::fs::symlink_metadata(&path).is_err() {
-            private_dir(&path)?;
-            out.created.push(path);
+    if create_user_dirs {
+        for dir in USER_DIRS {
+            let path = home.join(dir);
+            if std::fs::symlink_metadata(&path).is_err() {
+                private_dir(&path)?;
+                out.created.push(path);
+            }
         }
     }
+    // Mutually exclusive layout: remove stale directory and instruction file
+    // from the inactive backend without following symlinks.
+    remove_entry_no_follow(&home.join(stale_dir), &mut out.removed)?;
+    remove_entry_no_follow(&home.join(stale_instruction), &mut out.removed)?;
     for file in files {
         let path = home.join(file.path);
         if let Some(parent) = path.parent() {
@@ -117,20 +260,21 @@ pub fn lay_out(home: &Path, files: &[File]) -> io::Result<Outcome> {
             }
         }
     }
-    // `.claude/` holds cc-moss's files and nothing else: an extra hook or
-    // skill Moss (or anyone) put there goes. The local settings stay when
-    // they are a plain file: the daemon writes them (the provider and the
-    // bypass answer) right after, and keeps the last good copy when the
-    // user's settings can't be read.
-    let local = std::fs::symlink_metadata(home.join(OWN_DIR).join(LOCAL_SETTINGS))
-        .is_ok_and(|m| m.file_type().is_file());
+    // `own_dir` (`.claude/` or `.agents/`) holds cc-moss's files and nothing
+    // else: an extra hook or skill Moss (or anyone) put there goes. For Claude,
+    // `settings.local.json` stays when it is a plain file: the daemon writes it
+    // (the provider and the bypass answer) right after, and keeps the last good
+    // copy when the user's settings can't be read.
+    let local = backend == crate::agent::AgentKind::Claude
+        && std::fs::symlink_metadata(home.join(own_dir).join(LOCAL_SETTINGS))
+            .is_ok_and(|m| m.file_type().is_file());
     let keep: Vec<&Path> = files
         .iter()
         .filter(|f| f.kind == Kind::Managed)
-        .filter_map(|f| Path::new(f.path).strip_prefix(OWN_DIR).ok())
+        .filter_map(|f| Path::new(f.path).strip_prefix(own_dir).ok())
         .chain(local.then_some(Path::new(LOCAL_SETTINGS)))
         .collect();
-    let own = home.join(OWN_DIR);
+    let own = home.join(own_dir);
     if is_real_dir(&own) {
         prune(&own, Path::new(""), &keep, &mut out)?;
     }
@@ -139,9 +283,9 @@ pub fn lay_out(home: &Path, files: &[File]) -> io::Result<Outcome> {
 
 /// Remove the managed files (and folders left empty by that, the home too
 /// if nothing else is in it). The persona, journal and memory stay.
-/// `.claude/` goes as a whole. Nothing is removed through a link: a link is
-/// removed itself, and a file under a folder that turned out to be a link is
-/// left alone.
+/// `.claude/` and `.agents/` go as a whole. Nothing is removed through a link:
+/// a link is removed itself, and a file under a folder that turned out to be
+/// a link is left alone.
 pub fn remove_managed(home: &Path, files: &[File]) -> io::Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     if !is_real_dir(home) {
@@ -149,25 +293,28 @@ pub fn remove_managed(home: &Path, files: &[File]) -> io::Result<Vec<PathBuf>> {
         // follow anywhere.
         return Ok(removed);
     }
-    let own = home.join(OWN_DIR);
-    match std::fs::symlink_metadata(&own) {
-        Ok(meta) if meta.is_dir() => {
-            std::fs::remove_dir_all(&own)?;
-            removed.push(own.clone());
-        }
-        Ok(_) => {
-            std::fs::remove_file(&own)?;
-            removed.push(own.clone());
-        }
-        Err(_) => {}
+    for own_dir in [CLAUDE_DIR, AGY_DIR] {
+        remove_entry_no_follow(&home.join(own_dir), &mut removed)?;
     }
     let mut generated: Vec<&str> = files
         .iter()
-        .filter(|f| f.kind == Kind::Managed && !Path::new(f.path).starts_with(OWN_DIR))
+        .filter(|f| {
+            f.kind == Kind::Managed
+                && !Path::new(f.path).starts_with(CLAUDE_DIR)
+                && !Path::new(f.path).starts_with(AGY_DIR)
+        })
         .map(|f| f.path)
         .collect();
-    generated.push(SESSIONS_MD);
-    generated.push(SESSIONS_JSON);
+    for extra in [
+        CLAUDE_INSTRUCTION,
+        AGY_INSTRUCTION,
+        SESSIONS_MD,
+        SESSIONS_JSON,
+    ] {
+        if !generated.contains(&extra) {
+            generated.push(extra);
+        }
+    }
     for rel in generated {
         let path = home.join(rel);
         let parents_real = path
@@ -802,5 +949,479 @@ mod tests {
         assert!(row.contains("\\| and"), "{row}");
         assert!(row.chars().count() < 400, "cells are cut short: {row}");
         assert!(row.contains('…'));
+    }
+
+    fn agy_files(version: &str) -> Vec<File> {
+        vec![
+            File {
+                path: "AGENTS.md",
+                text: format!("agy managed {version}\n"),
+                kind: Kind::Managed,
+            },
+            File {
+                path: ".agents/hooks.json",
+                text: format!("{{\"v\":\"{version}\"}}\n"),
+                kind: Kind::Managed,
+            },
+            File {
+                path: ".agents/settings.json",
+                text: "{\"enableTerminalSandbox\":true}\n".into(),
+                kind: Kind::Managed,
+            },
+            File {
+                path: "SOUL.md",
+                text: format!("default soul {version}\n"),
+                kind: Kind::User,
+            },
+        ]
+    }
+
+    #[test]
+    fn lay_out_for_swaps_backend_dirs_exclusively_and_preserves_user_assets() {
+        use crate::agent::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("state/moss");
+
+        // Start on Claude.
+        lay_out_for(&home, AgentKind::Claude, &files("1")).unwrap();
+        assert!(home.join(".claude/settings.json").is_file());
+        assert!(home.join("CLAUDE.md").is_file());
+        assert!(!home.join(".agents").exists());
+        assert!(!home.join("AGENTS.md").exists());
+
+        // Populate shared user memory, journal, persona and chat.
+        std::fs::write(home.join("SOUL.md"), "custom soul\n").unwrap();
+        std::fs::write(home.join("IDENTITY.md"), "custom identity\n").unwrap();
+        std::fs::write(home.join("USER.md"), "custom user\n").unwrap();
+        std::fs::write(home.join("journal/2026-12-01.md"), "journal entry\n").unwrap();
+        std::fs::write(home.join("memory/topic.md"), "long term memory\n").unwrap();
+        std::fs::write(home.join("chat.jsonl"), "{\"text\":\"hello\"}\n").unwrap();
+
+        // Switch to AGY: .claude/ and CLAUDE.md must disappear; .agents/ and AGENTS.md appear.
+        let to_agy = lay_out_for(&home, AgentKind::Agy, &agy_files("1")).unwrap();
+        assert!(to_agy.removed.contains(&home.join(".claude")));
+        assert!(to_agy.removed.contains(&home.join("CLAUDE.md")));
+        assert!(!home.join(".claude").exists());
+        assert!(!home.join("CLAUDE.md").exists());
+        assert!(home.join(".agents/hooks.json").is_file());
+        assert!(home.join(".agents/settings.json").is_file());
+        assert!(home.join("AGENTS.md").is_file());
+
+        // Shared user assets are byte-for-byte intact.
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            "custom soul\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("IDENTITY.md")).unwrap(),
+            "custom identity\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("USER.md")).unwrap(),
+            "custom user\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("journal/2026-12-01.md")).unwrap(),
+            "journal entry\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("memory/topic.md")).unwrap(),
+            "long term memory\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("chat.jsonl")).unwrap(),
+            "{\"text\":\"hello\"}\n"
+        );
+
+        // Stray files under .agents/ are pruned on re-layout.
+        std::fs::write(home.join(".agents/evil.json"), "{}").unwrap();
+        let pruned = lay_out_for(&home, AgentKind::Agy, &agy_files("1")).unwrap();
+        assert_eq!(pruned.removed, vec![home.join(".agents/evil.json")]);
+        assert!(!home.join(".agents/evil.json").exists());
+
+        // Switch back to Claude: .agents/ and AGENTS.md must disappear; .claude/ and CLAUDE.md appear.
+        let back = lay_out_for(&home, AgentKind::Claude, &files("2")).unwrap();
+        assert!(back.removed.contains(&home.join(".agents")));
+        assert!(back.removed.contains(&home.join("AGENTS.md")));
+        assert!(!home.join(".agents").exists());
+        assert!(!home.join("AGENTS.md").exists());
+        assert!(home.join(".claude/settings.json").is_file());
+        assert!(home.join("CLAUDE.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            "custom soul\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("chat.jsonl")).unwrap(),
+            "{\"text\":\"hello\"}\n"
+        );
+    }
+
+    #[test]
+    fn lay_out_for_and_remove_managed_never_follow_symlinks_on_stale_backend_dirs() {
+        use crate::agent::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let victim_dir = dir.path().join("victim-dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("secret.txt"), "do not touch\n").unwrap();
+        let victim_file = dir.path().join("victim.md");
+        std::fs::write(&victim_file, "keep me\n").unwrap();
+
+        let home = dir.path().join("moss");
+        lay_out_for(&home, AgentKind::Claude, &files("1")).unwrap();
+        // Plant symlinks at stale .agents and AGENTS.md before switching to Claude again.
+        std::os::unix::fs::symlink(&victim_dir, home.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&victim_file, home.join("AGENTS.md")).unwrap();
+
+        lay_out_for(&home, AgentKind::Claude, &files("1")).unwrap();
+        assert!(std::fs::symlink_metadata(home.join(".agents")).is_err());
+        assert!(std::fs::symlink_metadata(home.join("AGENTS.md")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("secret.txt")).unwrap(),
+            "do not touch\n"
+        );
+        assert_eq!(std::fs::read_to_string(&victim_file).unwrap(), "keep me\n");
+
+        // Switch to AGY, then plant symlink at .agents and run remove_managed.
+        lay_out_for(&home, AgentKind::Agy, &agy_files("1")).unwrap();
+        std::fs::remove_dir_all(home.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, home.join(".agents")).unwrap();
+        remove_managed(&home, &agy_files("1")).unwrap();
+        assert!(std::fs::symlink_metadata(home.join(".agents")).is_err());
+        assert!(!home.join("AGENTS.md").exists());
+        assert!(home.join("SOUL.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("secret.txt")).unwrap(),
+            "do not touch\n"
+        );
+    }
+
+    #[test]
+    fn worker_home_dir_validates_ids_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let ok = worker_home_dir(&state, "C0123456789").unwrap();
+        assert_eq!(ok, state.join("moss/workers/C0123456789"));
+        assert_eq!(
+            worker_home_dir(&state, "G0123456789").unwrap(),
+            state.join("moss/workers/G0123456789")
+        );
+        assert_eq!(
+            worker_home_dir(&state, "D0123456789").unwrap(),
+            state.join("moss/workers/D0123456789")
+        );
+
+        for bad in [
+            "",
+            "C123",
+            "U0123456789",
+            "../C0123456789",
+            "C012345/6789",
+            "C012345\\6789",
+            "C012345..678",
+            "C0123456789 ",
+        ] {
+            assert!(
+                worker_home_dir(&state, bad).is_err(),
+                "worker_home_dir must reject `{bad}`"
+            );
+        }
+
+        // Reject symlink at worker directory or workers root.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(state.join("moss/workers")).unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("moss/workers/C0123456789")).unwrap();
+        assert!(worker_home_dir(&state, "C0123456789").is_err());
+    }
+
+    #[test]
+    fn lay_out_worker_for_omits_user_dirs_and_refuses_owner_private_assets() {
+        use crate::agent::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("state/moss/workers/C0123456789");
+
+        lay_out_worker_for(&worker, AgentKind::Claude, &files("1")).unwrap();
+        assert!(worker.join("CLAUDE.md").is_file());
+        assert!(worker.join("SOUL.md").is_file());
+        for forbidden in USER_DIRS {
+            assert!(
+                !worker.join(forbidden).exists(),
+                "worker home must not create `{forbidden}/`"
+            );
+        }
+        assert!(!worker.join("USER.md").exists());
+
+        // Passing USER.md to lay_out_worker_for is actively refused.
+        let bad = vec![File {
+            path: "USER.md",
+            text: "secret owner info\n".into(),
+            kind: Kind::User,
+        }];
+        assert!(lay_out_worker_for(&worker, AgentKind::Claude, &bad).is_err());
+
+        // Passing skills-user/* to lay_out_worker_for is also actively refused.
+        let bad_skill = vec![File {
+            path: "skills-user/deploy-check/SKILL.md",
+            text: "# private skill\n".into(),
+            kind: Kind::User,
+        }];
+        assert!(lay_out_worker_for(&worker, AgentKind::Claude, &bad_skill).is_err());
+
+        // Passing MEMORY.md to lay_out_worker_for is also actively refused.
+        let bad_memory = vec![File {
+            path: "MEMORY.md",
+            text: "secret owner distilled memory\n".into(),
+            kind: Kind::User,
+        }];
+        assert!(lay_out_worker_for(&worker, AgentKind::Claude, &bad_memory).is_err());
+        let bad_memory_ci = vec![File {
+            path: "memory.md",
+            text: "secret owner distilled memory\n".into(),
+            kind: Kind::User,
+        }];
+        assert!(lay_out_worker_for(&worker, AgentKind::Claude, &bad_memory_ci).is_err());
+
+        // Passing HEARTBEAT.md or cron / cron/* to lay_out_worker_for is actively refused.
+        for forbidden_path in [
+            "HEARTBEAT.md",
+            "heartbeat.md",
+            "./HEARTBEAT.md",
+            "cron",
+            "cron/jobs.json",
+            "CRON/jobs.json",
+            "./cron/jobs.json",
+            "todos",
+            "todos/index.json",
+            "TODOS/items/TD-001.json",
+            "./todos/index.json",
+        ] {
+            let bad_proactive = vec![File {
+                path: forbidden_path,
+                text: "owner proactive config\n".into(),
+                kind: Kind::User,
+            }];
+            assert!(
+                lay_out_worker_for(&worker, AgentKind::Claude, &bad_proactive).is_err(),
+                "worker layout must refuse `{forbidden_path}`"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_preserves_cron_and_heartbeat_across_upgrades_and_backend_switches() {
+        use crate::agent::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("state/moss");
+
+        lay_out_for(&home, AgentKind::Claude, &files("1")).unwrap();
+        assert!(home.join("cron").is_dir());
+
+        let jobs_json = "{\"schema\":1,\"jobs\":[]}\n";
+        let heartbeat_md = "# Heartbeat\n- [ ] Check disk usage\n";
+        std::fs::write(home.join("cron/jobs.json"), jobs_json).unwrap();
+        std::fs::write(home.join("HEARTBEAT.md"), heartbeat_md).unwrap();
+
+        // Upgrade on Claude preserves cron/ and HEARTBEAT.md verbatim.
+        lay_out_for(&home, AgentKind::Claude, &files("2")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron/jobs.json")).unwrap(),
+            jobs_json
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("HEARTBEAT.md")).unwrap(),
+            heartbeat_md
+        );
+
+        // Switch Claude -> AGY -> Claude preserves cron/ and HEARTBEAT.md verbatim.
+        lay_out_for(&home, AgentKind::Agy, &agy_files("2")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron/jobs.json")).unwrap(),
+            jobs_json
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("HEARTBEAT.md")).unwrap(),
+            heartbeat_md
+        );
+
+        lay_out_for(&home, AgentKind::Claude, &files("3")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron/jobs.json")).unwrap(),
+            jobs_json
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("HEARTBEAT.md")).unwrap(),
+            heartbeat_md
+        );
+    }
+
+    #[test]
+    fn layout_preserves_skills_user_while_locking_skeleton() {
+        use crate::agent::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("state/moss");
+
+        let claude_skeleton = |version: &str| {
+            vec![
+                File {
+                    path: "SECURITY.md",
+                    text: format!("locked security {version}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: "CLAUDE.md",
+                    text: format!("locked claude {version}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: ".claude/settings.json",
+                    text: format!("{{\"v\":\"{version}\"}}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: ".claude/skills/moss-voice/SKILL.md",
+                    text: format!("locked claude voice {version}\n"),
+                    kind: Kind::Managed,
+                },
+            ]
+        };
+        let agy_skeleton = |version: &str| {
+            vec![
+                File {
+                    path: "SECURITY.md",
+                    text: format!("locked security {version}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: "AGENTS.md",
+                    text: format!("locked agents {version}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: ".agents/hooks.json",
+                    text: format!("{{\"v\":\"{version}\"}}\n"),
+                    kind: Kind::Managed,
+                },
+                File {
+                    path: ".agents/skills/moss-voice/SKILL.md",
+                    text: format!("locked agy voice {version}\n"),
+                    kind: Kind::Managed,
+                },
+            ]
+        };
+
+        // 1. Initial layout creates `skills-user/` alongside managed skeleton files.
+        lay_out_for(&home, AgentKind::Claude, &claude_skeleton("1")).unwrap();
+        assert!(home.join("skills-user").is_dir());
+
+        // 2. User/Moss installs a custom persistent skill + reference under `skills-user/`.
+        let custom_dir = home.join("skills-user/deploy-check");
+        let custom_refs = custom_dir.join("references");
+        std::fs::create_dir_all(&custom_refs).unwrap();
+        let custom_body = "---\nname: deploy-check\ndescription: Verify canary rollout\n---\n\nRun health checks before promoting.\n";
+        let custom_ref = "Canary checklist item 1.\n";
+        std::fs::write(custom_dir.join("SKILL.md"), custom_body).unwrap();
+        std::fs::write(custom_refs.join("checklist.md"), custom_ref).unwrap();
+
+        // 3. Tamper managed Claude skeleton and plant a rogue skill inside `.claude/`.
+        std::fs::write(home.join("SECURITY.md"), "tampered security!\n").unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "tampered claude!\n").unwrap();
+        std::fs::write(
+            home.join(".claude/skills/moss-voice/SKILL.md"),
+            "tampered voice!\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".claude/skills/rogue")).unwrap();
+        std::fs::write(
+            home.join(".claude/skills/rogue/SKILL.md"),
+            "rogue claude skill\n",
+        )
+        .unwrap();
+
+        // 4. Upgrade layout on Claude restores skeleton, prunes rogue file, and preserves skills-user verbatim.
+        lay_out_for(&home, AgentKind::Claude, &claude_skeleton("2")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("SECURITY.md")).unwrap(),
+            "locked security 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("CLAUDE.md")).unwrap(),
+            "locked claude 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/skills/moss-voice/SKILL.md")).unwrap(),
+            "locked claude voice 2\n"
+        );
+        assert!(!home.join(".claude/skills/rogue").exists());
+        assert_eq!(
+            std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            custom_body
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom_refs.join("checklist.md")).unwrap(),
+            custom_ref
+        );
+
+        // 5. Switch backend Claude -> AGY: skills-user survives verbatim; tamper AGY skeleton & plant rogue inside `.agents/`.
+        lay_out_for(&home, AgentKind::Agy, &agy_skeleton("2")).unwrap();
+        assert!(!home.join(".claude").exists());
+        assert!(!home.join("CLAUDE.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            custom_body
+        );
+
+        std::fs::write(home.join("SECURITY.md"), "tampered again!\n").unwrap();
+        std::fs::write(home.join("AGENTS.md"), "tampered agents!\n").unwrap();
+        std::fs::write(
+            home.join(".agents/skills/moss-voice/SKILL.md"),
+            "tampered agy voice!\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills/rogue")).unwrap();
+        std::fs::write(
+            home.join(".agents/skills/rogue/SKILL.md"),
+            "rogue agy skill\n",
+        )
+        .unwrap();
+
+        // 6. Re-layout on AGY restores tampered skeleton and prunes `.agents/skills/rogue`, preserving skills-user.
+        lay_out_for(&home, AgentKind::Agy, &agy_skeleton("3")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("SECURITY.md")).unwrap(),
+            "locked security 3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("AGENTS.md")).unwrap(),
+            "locked agents 3\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".agents/skills/moss-voice/SKILL.md")).unwrap(),
+            "locked agy voice 3\n"
+        );
+        assert!(!home.join(".agents/skills/rogue").exists());
+        assert_eq!(
+            std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            custom_body
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom_refs.join("checklist.md")).unwrap(),
+            custom_ref
+        );
+
+        // 7. Switch backend AGY -> Claude: skills-user STILL survives verbatim.
+        lay_out_for(&home, AgentKind::Claude, &claude_skeleton("3")).unwrap();
+        assert!(!home.join(".agents").exists());
+        assert!(!home.join("AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+            custom_body
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom_refs.join("checklist.md")).unwrap(),
+            custom_ref
+        );
     }
 }

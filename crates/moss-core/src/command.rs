@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,8 @@ pub enum RunError {
     NotStarted(std::io::Error),
     /// It ran past the timeout and was killed.
     TimedOut,
+    /// Interrupted early by a caller-provided stop signal and killed.
+    Stopped,
 }
 
 impl RunError {
@@ -25,6 +28,27 @@ impl RunError {
 /// passes. Both streams are drained while the child runs, so output larger
 /// than a pipe buffer cannot block it.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, RunError> {
+    run_with_timeout_inner(cmd, timeout, None)
+}
+
+/// Like [`run_with_timeout`], but also checks `stop` while waiting and kills
+/// the child process promptly when `stop` becomes `true`.
+pub fn run_with_timeout_and_stop(
+    cmd: &mut Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Output, RunError> {
+    run_with_timeout_inner(cmd, timeout, Some(stop))
+}
+
+fn run_with_timeout_inner(
+    cmd: &mut Command,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Output, RunError> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err(RunError::Stopped);
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -35,6 +59,11 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, 
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let status = loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunError::Stopped);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),

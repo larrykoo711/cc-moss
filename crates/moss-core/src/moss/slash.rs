@@ -111,11 +111,15 @@ pub fn show(pane: &mut dyn Pane, command: &str, t: Timing) -> Result<String, Str
         }
         last = now;
     }
-    let whole = match mark {
-        Some(m) => pane.screen_since(m).unwrap_or_else(|_| last.clone()),
-        None => last.clone(),
+    let text = if is_overlay(&last) {
+        clean_overlay(&last)
+    } else {
+        let whole = match mark {
+            Some(m) => pane.screen_since(m).unwrap_or_else(|_| last.clone()),
+            None => last.clone(),
+        };
+        clean(&before, &whole, command)
     };
-    let text = clean(&before, &whole, command);
     for _ in 0..2 {
         if inbox::input_empty(&pane.screen().unwrap_or_default()) {
             break;
@@ -137,6 +141,52 @@ pub fn wait_ready(pane: &mut dyn Pane, t: Timing) -> bool {
         pane.wait(t.poll);
     }
     pane.screen().is_ok_and(|s| inbox::input_empty(&s))
+}
+
+/// Whether `screen` is a full-pane overlay modal (Antigravity `/usage` etc.)
+/// drawn from the top of the viewport above the previous cursor mark.
+fn is_overlay(screen: &str) -> bool {
+    let plain = inbox::plain(screen);
+    plain.contains("esc Close")
+        && (plain.contains("Models & Quota") || plain.contains("↑/↓ Scroll"))
+}
+
+/// Extract an Antigravity overlay modal cleanly from the full visible pane:
+/// start at its `└ <Title>` header (when present) and drop the bottom scroll
+/// hint & Powerline status bar.
+fn clean_overlay(screen: &str) -> String {
+    let lines: Vec<String> = inbox::plain(screen)
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    // Anchor from the bottom so earlier directory-tree `└─` output above the
+    // overlay is never captured into the modal body.
+    let start = lines
+        .iter()
+        .rposition(|l| {
+            let t = l.trim_start();
+            t.starts_with('└') && !t.starts_with("└─")
+        })
+        .or_else(|| lines.iter().rposition(|l| l.trim_start().starts_with('└')))
+        .unwrap_or(0);
+    let end = lines[start..]
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            t.contains("esc Close") || l.contains('\u{e0b0}')
+        })
+        .map_or(lines.len(), |i| start + i);
+    let kept = &lines[start..end];
+    let first = kept.iter().position(|l| !l.trim().is_empty());
+    let last = kept.iter().rposition(|l| !l.trim().is_empty());
+    match (first, last) {
+        (Some(a), Some(b)) => kept[a..=b]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// The panel `command` drew, as plain text: what came after the line that
@@ -331,5 +381,40 @@ mod tests {
             pane.calls
         );
         assert!(pane.showing.is_none(), "the panel is closed");
+    }
+
+    #[test]
+    fn slash_clean_overlay_keeps_full_agy_usage_even_when_cursor_was_low() {
+        let overlay = "\
+>
+────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: user@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon
+
+  Weekly Limit Remaining
+    [█████████████████████████████████████████████░░░░░] 90.77%
+    Refreshes in 6d 16h 6m
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+ ● \u{e0b0} ↑0 ↓0 \u{e0b0} 5h 93% · 7d 91% \u{e0b0} SBX \u{e0b0}
+";
+        assert!(is_overlay(overlay));
+        let cleaned = clean_overlay(overlay);
+        assert!(cleaned.starts_with("└ Models & Quota"), "{cleaned}");
+        assert!(cleaned.contains("GEMINI MODELS"), "{cleaned}");
+        assert!(cleaned.contains("CLAUDE AND GPT MODELS"), "{cleaned}");
+        assert!(!cleaned.contains("esc Close"), "{cleaned}");
+        assert!(!cleaned.contains('\u{e0b0}'), "{cleaned}");
     }
 }

@@ -3,15 +3,16 @@
 //! (started before `cc-moss setup`, or resumed without a name in the
 //! payload) still show up correctly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use moss_core::agent::agy::{self, AgyConversationSummary};
 use moss_core::agent::claude::{self, LiveSession};
 use moss_core::config::Config;
-use moss_core::event::{Context, Event, StartSource};
+use moss_core::event::{Context, Event, StartSource, TmuxLoc};
 use moss_core::registry::{Registry, EVENT_RETENTION_MS};
-use moss_core::slot::{now_ms, Status};
-use moss_core::tmux::{locate_in_panes, Socket, Tmux};
+use moss_core::slot::{now_ms, Slot, Status};
+use moss_core::tmux::{locate_in_panes, Runner, Socket, Tmux};
 use moss_core::{launch_args, proc, store_dir};
 
 /// Open the registry and repair what hooks could not record.
@@ -40,6 +41,8 @@ pub fn run() -> Result<Registry> {
             release_parked(&registry, &live)?;
         }
     }
+    adopt_agy_if_needed(&mut registry)?;
+    sync_agy_state(&registry)?;
     crate::cmd::api_failure::refresh(&registry, &store_dir::state_dir())?;
     let mut scanned = load_scanned();
     let before = scanned.clone();
@@ -65,18 +68,334 @@ pub fn run() -> Result<Registry> {
             }
         }
     }
-    registry.close_superseded_duplicates(&|s| s.effective_status(proc::is_alive), now_ms())?;
-    record_lost(&registry, &proc::is_alive, now_ms())?;
+    let state = store_dir::state_dir();
+    let superseded = registry.close_superseded_duplicates(&slot_effective_status, now_ms())?;
+    for slot_id in &superseded {
+        revoke_slot_grants(Some(&state), slot_id);
+    }
+    record_lost_in(&registry, Some(&state), &proc::is_alive, now_ms())?;
     sync_tmux_marks(&registry);
     registry.prune_events_batched(now_ms() - EVENT_RETENTION_MS, PRUNE_SLACK_MS)?;
     Ok(registry)
+}
+
+/// Agent-aware effective status: for `agy` slots, either a live PID or an
+/// OS-held `presence/<conversationId>.lock` proves the session is still running.
+pub(crate) fn slot_effective_status(slot: &Slot) -> Status {
+    slot_effective_status_with(slot, &proc::is_alive)
+}
+
+fn slot_effective_status_with(slot: &Slot, is_alive: &dyn Fn(u32, Option<&str>) -> bool) -> Status {
+    if slot.agent != "agy" {
+        return slot.effective_status(is_alive);
+    }
+    if slot.status == Status::Closed {
+        return Status::Closed;
+    }
+    if slot
+        .pid
+        .is_some_and(|pid| is_alive(pid, slot.pid_start.as_deref()))
+    {
+        return Status::Running;
+    }
+    match agy_lock_held(&slot.session_id) {
+        Some(true) => Status::Running,
+        Some(false) => Status::Interrupted,
+        None if slot.pid.is_none() => slot.status,
+        None => Status::Interrupted,
+    }
+}
+
+fn agy_lock_held(conversation_id: &str) -> Option<bool> {
+    let dir = agy::data_dir()?;
+    let lock = agy::presence_lock_path(&dir, conversation_id);
+    agy::is_presence_locked(&lock)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneDeath {
+    Alive,
+    CleanExit,
+    AbnormalExit,
+    Gone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TmuxPaneProbe {
+    pane_id: String,
+    dead: bool,
+    dead_status: String,
+    dead_signal: String,
+    session_id: String,
+    session_created_secs: Option<i64>,
+    server_start_secs: Option<i64>,
+    pane_pid: Option<u32>,
+    pane_pid_start_secs: Option<i64>,
+    pane_current_command: String,
+}
+
+fn slot_precedes_boot(slot: &Slot, boot_time_ms: Option<i64>) -> bool {
+    let Some(boot_ms) = boot_time_ms else {
+        return false;
+    };
+    if let Some(secs) = slot
+        .pid_start
+        .as_deref()
+        .and_then(proc::parse_start_time_secs)
+    {
+        return secs.saturating_mul(1000) < boot_ms;
+    }
+    slot.pid_start.is_none() && slot.last_active_at_ms < boot_ms
+}
+
+/// Classify a live `tmux display-message` response for a dead `agy` slot while
+/// rejecting pane IDs (`%0`, `%1`, …) reused after a reboot, a tmux server
+/// restart, or adoption by another running slot.
+fn classify_tmux_pane(
+    slot: &Slot,
+    loc: &TmuxLoc,
+    probe: &TmuxPaneProbe,
+    boot_time_ms: Option<i64>,
+    pane_owned_by_other_running: bool,
+) -> PaneDeath {
+    if pane_owned_by_other_running || slot_precedes_boot(slot, boot_time_ms) {
+        return PaneDeath::Gone;
+    }
+    if probe.pane_id != loc.pane_id {
+        return PaneDeath::Gone;
+    }
+    if loc
+        .session_id
+        .as_deref()
+        .is_some_and(|sid| !probe.session_id.is_empty() && probe.session_id != sid)
+    {
+        return PaneDeath::Gone;
+    }
+    let slot_start_secs = slot
+        .pid_start
+        .as_deref()
+        .and_then(proc::parse_start_time_secs);
+    if let Some(slot_start) = slot_start_secs {
+        // A tmux server or session created after `slot.pid` started cannot have
+        // hosted `slot.pid`: `%N` was recycled on a newer server.
+        if probe.server_start_secs.is_some_and(|t| t > slot_start + 1)
+            || probe
+                .session_created_secs
+                .is_some_and(|t| t > slot_start + 1)
+        {
+            return PaneDeath::Gone;
+        }
+    }
+    if !probe.dead {
+        // `slot.pid` is already known dead: if the pane root has the same PID,
+        // the OS recycled the PID after a reboot.
+        if slot.pid.is_some() && probe.pane_pid == slot.pid {
+            return PaneDeath::Gone;
+        }
+        // An interactive shell that `agy` returned to must have been alive
+        // before `agy` started.
+        if let (Some(slot_start), Some(pane_start)) = (slot_start_secs, probe.pane_pid_start_secs) {
+            if pane_start > slot_start + 1 {
+                return PaneDeath::Gone;
+            }
+        }
+        // Another live agent in the same pane ID is never a shell `agy` exited to.
+        if matches!(
+            probe.pane_current_command.as_str(),
+            "agy" | "antigravity" | "claude"
+        ) {
+            return PaneDeath::Gone;
+        }
+        return PaneDeath::Alive;
+    }
+    if !probe.dead_signal.is_empty() || (!probe.dead_status.is_empty() && probe.dead_status != "0")
+    {
+        PaneDeath::AbnormalExit
+    } else {
+        PaneDeath::CleanExit
+    }
+}
+
+fn tmux_pane_death(
+    slot: &Slot,
+    loc: &TmuxLoc,
+    running_panes: &HashSet<(String, String)>,
+) -> PaneDeath {
+    let boot_ms = proc::boot_time_ms();
+    let owned_by_other = running_panes.contains(&(loc.socket.clone(), loc.pane_id.clone()));
+    if owned_by_other || slot_precedes_boot(slot, boot_ms) {
+        return PaneDeath::Gone;
+    }
+    if !std::path::Path::new(&loc.socket).exists() {
+        return PaneDeath::Gone;
+    }
+    let tmux = Tmux::with_socket(Socket::Path(loc.socket.clone()));
+    let Ok(out) = tmux.runner().run(&[
+        "display-message".into(),
+        "-p".into(),
+        "-t".into(),
+        loc.pane_id.clone(),
+        "#{pane_id}|:|#{pane_dead}|:|#{pane_dead_status}|:|#{pane_dead_signal}|:|#{session_id}|:|#{session_created}|:|#{start_time}|:|#{pane_pid}|:|#{pane_current_command}".into(),
+    ]) else {
+        return PaneDeath::Gone;
+    };
+    let mut parts = out.trim_end().splitn(9, "|:|");
+    let Some(pane_id) = parts.next() else {
+        return PaneDeath::Gone;
+    };
+    let dead = parts.next().unwrap_or_default() == "1";
+    let dead_status = parts.next().unwrap_or_default().trim().to_string();
+    let dead_signal = parts.next().unwrap_or_default().trim().to_string();
+    let session_id = parts.next().unwrap_or_default().trim().to_string();
+    let session_created_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
+    let server_start_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
+    let pane_pid = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let pane_current_command = parts.next().unwrap_or_default().trim().to_string();
+    let pane_pid_start_secs = if !dead {
+        pane_pid
+            .and_then(proc::start_time)
+            .as_deref()
+            .and_then(proc::parse_start_time_secs)
+    } else {
+        None
+    };
+    let probe = TmuxPaneProbe {
+        pane_id: pane_id.to_string(),
+        dead,
+        dead_status,
+        dead_signal,
+        session_id,
+        session_created_secs,
+        server_start_secs,
+        pane_pid,
+        pane_pid_start_secs,
+        pane_current_command,
+    };
+    classify_tmux_pane(slot, loc, &probe, boot_ms, owned_by_other)
+}
+
+fn load_agy_summaries() -> HashMap<String, AgyConversationSummary> {
+    let Some(dir) = agy::data_dir() else {
+        return HashMap::new();
+    };
+    let db = dir.join("conversation_summaries.db");
+    agy::read_conversation_summaries(&db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.conversation_id.clone(), s))
+        .collect()
+}
+
+/// P4 probe classification for a dead & unlocked `agy` session:
+/// - Interrupted if `conversation_summaries.db` stayed RUNNING / not_fully_idle / killed.
+/// - Cleanly closed if the user's latest command in `history.jsonl` was `/exit` or `/quit`
+///   since this process started and the tmux pane did not exit abnormally (handles default
+///   `remain-on-exit off` where a clean `/exit` destroys the tmux pane).
+/// - Otherwise, in tmux: interrupted if the pane disappeared (or was recycled after a
+///   reboot/server restart) or exited abnormally;
+///   outside tmux: cleanly closed if `conversation_summaries.db` is IDLE & !not_fully_idle.
+fn is_agy_interrupted_in(
+    slot: &Slot,
+    summary: Option<&AgyConversationSummary>,
+    running_panes: &HashSet<(String, String)>,
+) -> bool {
+    let run_floor_ms = slot
+        .pid_start
+        .as_deref()
+        .and_then(proc::parse_start_time_secs)
+        .map(|s| s.saturating_mul(1000).saturating_sub(2_000))
+        .or(slot.restore_started_at_ms)
+        .or_else(|| Some(slot.created_at_ms.saturating_sub(2_000)));
+    let explicit_exit = agy::data_dir().is_some_and(|dir| {
+        agy::ended_with_explicit_exit_since(&dir, &slot.session_id, run_floor_ms)
+    });
+    let pane_death = slot
+        .tmux
+        .as_ref()
+        .map(|loc| tmux_pane_death(slot, loc, running_panes));
+    is_agy_interrupted_with(summary, explicit_exit, pane_death)
+}
+
+fn is_agy_interrupted_with(
+    summary: Option<&AgyConversationSummary>,
+    explicit_exit: bool,
+    pane_death: Option<PaneDeath>,
+) -> bool {
+    if let Some(s) = summary {
+        if s.status.as_deref() == Some("CASCADE_RUN_STATUS_RUNNING") || s.not_fully_idle || s.killed
+        {
+            return true;
+        }
+    }
+    if explicit_exit && pane_death != Some(PaneDeath::AbnormalExit) {
+        return false;
+    }
+    if let Some(death) = pane_death {
+        return matches!(death, PaneDeath::Gone | PaneDeath::AbnormalExit);
+    }
+    !matches!(
+        summary,
+        Some(s) if s.status.as_deref() == Some("CASCADE_RUN_STATUS_IDLE") && !s.not_fully_idle
+    )
+}
+
+fn revoke_slot_grants(state: Option<&std::path::Path>, slot_id: &str) {
+    if let Some(state_dir) = state {
+        let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(state_dir, slot_id);
+    }
+}
+
+/// Shared dead-slot settlement used by both `reconcile::record_lost_in` and
+/// `moss_talk` so the daemon never emits a false `interrupted` alert for a
+/// cleanly exited AGY session.
+///
+/// Once a slot is already settled as interrupted (`status == Interrupted` or
+/// `lost_reported_at IS NOT NULL` from an earlier `record_lost_of`), never
+/// re-probe tmux/history and flip it to `closed-by-user`: pane IDs (`%0`, `%1`, …)
+/// get recycled when a new tmux server starts or other sessions restore.
+pub(crate) fn settle_dead_agy_slot(
+    registry: &Registry,
+    state: Option<&std::path::Path>,
+    slot: &Slot,
+    summaries: &mut Option<HashMap<String, AgyConversationSummary>>,
+    now: i64,
+) -> Result<()> {
+    if slot
+        .restore_started_at_ms
+        .is_some_and(|t| now - t < moss_core::restore::PENDING_WINDOW_MS)
+    {
+        return Ok(());
+    }
+    if slot.status != Status::Running || registry.is_lost_reported(&slot.slot_id)? {
+        registry.close_silent(&slot.slot_id, now)?;
+        revoke_slot_grants(state, &slot.slot_id);
+        return Ok(());
+    }
+    let running_panes: HashSet<(String, String)> = registry
+        .slots()?
+        .into_iter()
+        .filter(|other| {
+            other.slot_id != slot.slot_id && slot_effective_status(other) == Status::Running
+        })
+        .filter_map(|other| other.tmux.map(|t| (t.socket, t.pane_id)))
+        .collect();
+    let map = summaries.get_or_insert_with(load_agy_summaries);
+    if is_agy_interrupted_in(slot, map.get(&slot.session_id), &running_panes) {
+        if registry.record_lost_of(&slot.slot_id, slot.pid, now)? {
+            revoke_slot_grants(state, &slot.slot_id);
+        }
+    } else {
+        registry.close_by_user(&slot.slot_id, now)?;
+        revoke_slot_grants(state, &slot.slot_id);
+    }
+    Ok(())
 }
 
 /// Whether `slot`'s recorded Claude process is still alive and actually lives
 /// inside the tmux session (`socket`, `session_id`) recorded on the slot.
 /// Guards against tmux session ids (`$0`, `$1`, …) reused after a server restart.
 fn slot_runs_in_recorded_tmux(slot: &moss_core::slot::Slot) -> bool {
-    if slot.is_moss() || slot.effective_status(proc::is_alive) != Status::Running {
+    if slot.is_moss() || slot_effective_status(slot) != Status::Running {
         return false;
     }
     let (Some(pid), Some(loc)) = (slot.pid, slot.tmux.as_ref()) else {
@@ -155,7 +474,7 @@ fn sync_tmux_marks(registry: &Registry) {
         // Verified live owner per session id: earliest (created_at_ms, slot_id).
         let mut owners: HashMap<&str, &moss_core::slot::Slot> = HashMap::new();
         for slot in &slots {
-            if slot.is_moss() || slot.effective_status(proc::is_alive) != Status::Running {
+            if slot.is_moss() || slot_effective_status(slot) != Status::Running {
                 continue;
             }
             let (Some(pid), Some(loc)) = (slot.pid, slot.tmux.as_ref()) else {
@@ -260,25 +579,46 @@ fn save_scanned(scanned: &HashMap<String, u64>) {
 /// (SIGKILL, power loss) as interrupted, once each. One that never heard a
 /// word from the user is closed instead, and so is a stopped one an older
 /// cc-moss left interrupted (F62).
+fn record_lost_in(
+    registry: &Registry,
+    state: Option<&std::path::Path>,
+    is_alive: &dyn Fn(u32, Option<&str>) -> bool,
+    now: i64,
+) -> Result<()> {
+    let mut agy_summaries: Option<HashMap<String, AgyConversationSummary>> = None;
+    for slot in registry.slots()? {
+        if slot.status == Status::Closed || slot.is_archived() {
+            continue;
+        }
+        if slot.agent == "agy" {
+            if slot_effective_status_with(&slot, is_alive) != Status::Interrupted {
+                continue;
+            }
+            settle_dead_agy_slot(registry, state, &slot, &mut agy_summaries, now)?;
+            continue;
+        }
+        if slot.effective_status(is_alive) != Status::Interrupted {
+            continue;
+        }
+        if slot.status == Status::Running {
+            if registry.record_lost_of(&slot.slot_id, slot.pid, now)? {
+                revoke_slot_grants(state, &slot.slot_id);
+            }
+        } else {
+            registry.close_silent(&slot.slot_id, now)?;
+            revoke_slot_grants(state, &slot.slot_id);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn record_lost(
     registry: &Registry,
     is_alive: &dyn Fn(u32, Option<&str>) -> bool,
     now: i64,
 ) -> Result<()> {
-    for slot in registry.slots()? {
-        if slot.status == Status::Closed
-            || slot.is_archived()
-            || slot.effective_status(is_alive) != Status::Interrupted
-        {
-            continue;
-        }
-        if slot.status == Status::Running {
-            registry.record_lost_of(&slot.slot_id, slot.pid, now)?;
-        } else {
-            registry.close_silent(&slot.slot_id, now)?;
-        }
-    }
-    Ok(())
+    record_lost_in(registry, None, is_alive, now)
 }
 
 /// Register running sessions the registry does not know (or knows under an
@@ -293,7 +633,7 @@ fn adopt(registry: &mut Registry, live: &[LiveSession]) -> Result<()> {
     for s in live {
         let tracked = known
             .iter()
-            .find(|k| k.session_id == s.session_id && k.pid == Some(s.pid));
+            .find(|k| k.agent == "claude" && k.session_id == s.session_id && k.pid == Some(s.pid));
         match tracked {
             // The hooks know this one: only correct a busy mark that no Stop
             // hook cleared (Claude Code sends none when the user hits Esc).
@@ -354,6 +694,314 @@ fn adopt(registry: &mut Registry, live: &[LiveSession]) -> Result<()> {
     Ok(())
 }
 
+/// Fast-path auto-adoption of live interactive AGY sessions whose OS-held
+/// `presence/<conversationId>.lock` is not yet tracked as a running slot in
+/// `registry.db` (e.g. sessions started before `cc-moss setup --agent agy`,
+/// or a parent session previously superseded by a subagent).
+///
+/// When every currently locked presence file is already tracked as a running
+/// AGY slot, this performs only non-blocking `flock` checks (<1ms) and spawns
+/// zero subprocesses.
+fn adopt_agy_if_needed(registry: &mut Registry) -> Result<()> {
+    let Some(data_dir) = agy::data_dir() else {
+        return Ok(());
+    };
+    let presence_dir = data_dir.join("presence");
+    let Ok(entries) = std::fs::read_dir(&presence_dir) else {
+        return Ok(());
+    };
+    let mut locked_ids: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+            continue;
+        }
+        if agy::is_presence_locked(&path) == Some(true) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                locked_ids.push(stem.to_string());
+            }
+        }
+    }
+    if locked_ids.is_empty() {
+        return Ok(());
+    }
+    let known = registry.slots()?;
+    let summaries = load_agy_summaries();
+    let moss_home = std::fs::canonicalize(moss_core::moss::home_dir(&store_dir::state_dir())).ok();
+    let is_moss_workspace = |ws: &str| {
+        moss_home.as_ref().is_some_and(|mh| {
+            let cwd_canon =
+                std::fs::canonicalize(ws).unwrap_or_else(|_| std::path::PathBuf::from(ws));
+            &cwd_canon == mh
+        })
+    };
+    let needs_adoption = locked_ids.iter().any(|cid| {
+        if let Some(s) = summaries.get(cid) {
+            if s.is_subagent || s.workspace.as_deref().is_some_and(is_moss_workspace) {
+                return false;
+            }
+        }
+        !known
+            .iter()
+            .any(|k| k.agent == "agy" && k.session_id == *cid && k.status == Status::Running)
+    });
+    if !needs_adoption {
+        return Ok(());
+    }
+
+    let raw_holders = agy::live_presence_holders(&data_dir);
+    if raw_holders.is_empty() {
+        return Ok(());
+    }
+    let socket = Socket::from_config(Config::load().ok().and_then(|c| c.tmux_socket()).as_deref());
+    let tmux = Tmux::with_socket(socket);
+    let panes = tmux.panes();
+    let socket_path = tmux.socket_path().unwrap_or_default();
+    let parents = proc::parents();
+
+    // Deduplicate holders per conversation ID: if a child process inherited the
+    // presence lock fd, prefer the non-headless `antigravity`/`agy` ancestor
+    // (smallest ancestry depth / lowest PID) so we never register duplicate slots.
+    let mut by_cid: HashMap<String, Vec<u32>> = HashMap::new();
+    for (pid, cid) in raw_holders {
+        by_cid.entry(cid).or_default().push(pid);
+    }
+    let mut holders: Vec<(u32, String)> = Vec::with_capacity(by_cid.len());
+    for (cid, mut pids) in by_cid {
+        pids.sort_unstable();
+        pids.dedup();
+        let chosen = pids
+            .iter()
+            .copied()
+            .filter(|&pid| {
+                proc::command_args(pid).is_none_or(|cmd| !agy::is_headless_cmdline(&cmd))
+            })
+            .min_by_key(|&pid| {
+                // Prefer a PID whose parent is NOT also in `pids` (i.e. the root holder).
+                let has_holder_parent = parents.get(&pid).is_some_and(|ppid| pids.contains(ppid));
+                let is_agy_bin = proc::command_args(pid).is_some_and(|cmd| {
+                    let first = cmd.split_whitespace().next().unwrap_or("");
+                    let base = first.rsplit('/').next().unwrap_or(first);
+                    matches!(base, "agy" | "antigravity")
+                });
+                (has_holder_parent, !is_agy_bin, pid)
+            });
+        if let Some(pid) = chosen {
+            holders.push((pid, cid));
+        }
+    }
+    let mut adopted_cids: HashSet<String> = HashSet::new();
+
+    for (pid, cid) in holders {
+        if !adopted_cids.insert(cid.clone()) {
+            continue;
+        }
+        let summary = summaries.get(&cid);
+        if summary.is_some_and(|s| s.is_subagent) {
+            continue;
+        }
+        let already_running = known
+            .iter()
+            .any(|k| k.agent == "agy" && k.session_id == cid && k.status == Status::Running);
+        if already_running {
+            continue;
+        }
+        let tmux_loc = locate_in_panes(pid, &parents, &panes, &socket_path);
+        let cwd = summary
+            .and_then(|s| s.workspace.clone())
+            .or_else(|| {
+                tmux_loc
+                    .as_ref()
+                    .and_then(|loc| pane_current_path(&loc.socket, &loc.pane_id))
+            })
+            .unwrap_or_default();
+        if cwd.is_empty() {
+            continue;
+        }
+        // Skip Moss's own home dir if Moss is managed on its dedicated socket.
+        if is_moss_workspace(&cwd) {
+            continue;
+        }
+        // Close any unlocked in-process subagent slot currently squatting on
+        // this SAME live process. Never close a dead pre-reboot slot that merely
+        // shared the recycled `%pane_id` on an earlier tmux server!
+        let live_pid_start = proc::start_time(pid);
+        for bogus in &known {
+            let same_live_process = bogus.pid == Some(pid) && bogus.pid_start == live_pid_start;
+            let bogus_still_alive = bogus
+                .pid
+                .is_some_and(|bpid| proc::is_alive(bpid, bogus.pid_start.as_deref()));
+            let same_live_pane = bogus_still_alive
+                && tmux_loc.as_ref().is_some_and(|t| {
+                    bogus
+                        .tmux
+                        .as_ref()
+                        .is_some_and(|bt| bt.socket == t.socket && bt.pane_id == t.pane_id)
+                });
+            if bogus.agent == "agy"
+                && bogus.status == Status::Running
+                && !bogus.is_moss()
+                && bogus.session_id != cid
+                && (same_live_process || same_live_pane)
+                && agy::is_presence_locked(&agy::presence_lock_path(&data_dir, &bogus.session_id))
+                    != Some(true)
+                && registry.close_by_user(&bogus.slot_id, now_ms()).is_ok()
+            {
+                revoke_slot_grants(Some(&store_dir::state_dir()), &bogus.slot_id);
+            }
+        }
+        let transcript =
+            agy::transcript_path_in(&data_dir, &cid).map(|p| p.to_string_lossy().into_owned());
+        let last_active = summary
+            .and_then(|s| s.last_modified_time)
+            .or_else(|| transcript.as_deref().and_then(modified_ms))
+            .unwrap_or_else(now_ms);
+        let ctx = Context {
+            pid: Some(pid),
+            pid_start: live_pid_start,
+            tmux: tmux_loc,
+            launch_args: None,
+            provider: None,
+            now_ms: last_active,
+        };
+        let event = Event::Start {
+            source: StartSource::Resume,
+            session_id: cid.clone(),
+            cwd,
+            title: summary.and_then(|s| s.title.clone()),
+            transcript_path: transcript,
+        };
+        registry.apply_for_with(
+            moss_core::agent::AgentKind::Agy,
+            &event,
+            &ctx,
+            &proc::is_alive,
+        )?;
+        if let Some(slot) = registry.slot_for_event(&cid, &ctx)? {
+            if let Some(s) = summary {
+                registry.set_busy(&slot.slot_id, s.is_running())?;
+                if let Some(title) = s.effective_title(slot.name.is_some()) {
+                    let _ = registry.take_name(&slot.slot_id, title);
+                }
+            }
+            if let Some(updated) = registry
+                .slots()?
+                .into_iter()
+                .find(|x| x.slot_id == slot.slot_id)
+            {
+                if slot_runs_in_recorded_tmux(&updated) {
+                    let _ = crate::cmd::hook::sync_tmux_name_of(registry, &updated);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Continuously sync live AGY slots' `busy` status and explicit `/rename` titles
+/// (`history.jsonl` + `annotations/<id>.pbtxt`) ↔ `slot.name` ↔ tmux session name.
+/// Auto-generated summary titles only fill in unnamed slots and never overwrite
+/// a user-chosen session name.
+fn sync_agy_state(registry: &Registry) -> Result<()> {
+    let slots = registry.slots()?;
+    let has_running_agy = slots.iter().any(|s| {
+        s.agent == "agy" && !s.is_moss() && !s.is_archived() && s.status == Status::Running
+    });
+    if !has_running_agy {
+        return Ok(());
+    }
+    let summaries = load_agy_summaries();
+    let config = Config::load().unwrap_or_default();
+    let prefix = if config.naming.host_prefix {
+        moss_core::naming::cached_host_prefix(&store_dir::state_dir())
+    } else {
+        None
+    };
+
+    for slot in slots {
+        if slot.agent != "agy"
+            || slot.is_moss()
+            || slot.is_archived()
+            || slot_effective_status(&slot) != Status::Running
+        {
+            continue;
+        }
+        if slot.restore_started_at_ms.is_some() && agy_lock_held(&slot.session_id) == Some(true) {
+            let _ = registry.clear_restore_started(&slot.slot_id);
+        }
+        let Some(summary) = summaries.get(&slot.session_id) else {
+            continue;
+        };
+        let want_busy = summary.is_running();
+        if slot.busy != want_busy {
+            registry.set_busy(&slot.slot_id, want_busy)?;
+        }
+        let mut effective_name = slot.name.clone();
+        let mut name_changed = false;
+        if let Some(raw_title) = summary.effective_title(slot.name.is_some()) {
+            let cleaned = moss_core::naming::clean_name(raw_title);
+            if !cleaned.is_empty() {
+                let already_matches = slot
+                    .name
+                    .as_deref()
+                    .is_some_and(|cur| matches_name_or_collision(cur, &cleaned));
+                if !already_matches {
+                    if let Ok(Some(taken)) = registry.take_name(&slot.slot_id, &cleaned) {
+                        if slot.name.as_deref() != Some(taken.as_str()) {
+                            effective_name = Some(taken);
+                            name_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let tmux_drifted = effective_name.as_deref().is_some_and(|name| {
+            let expected = moss_core::naming::session_name(prefix.as_deref(), name);
+            slot.tmux
+                .as_ref()
+                .and_then(|t| t.session_name.as_deref())
+                .is_some_and(|cur| !matches_name_or_collision(cur, &expected))
+        });
+        if (name_changed || tmux_drifted) && slot_runs_in_recorded_tmux(&slot) {
+            let mut updated = slot.clone();
+            updated.name = effective_name;
+            let _ = crate::cmd::hook::sync_tmux_name_of(registry, &updated);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `current` already matches `expected` or a collision-disambiguated
+/// `expected-<n>` suffix (e.g. `foo-2`, `mac_foo-2`).
+pub(crate) fn matches_name_or_collision(current: &str, expected: &str) -> bool {
+    if current == expected {
+        return true;
+    }
+    current
+        .strip_prefix(expected)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn pane_current_path(socket: &str, pane_id: &str) -> Option<String> {
+    if !std::path::Path::new(socket).exists() {
+        return None;
+    }
+    let tmux = Tmux::with_socket(Socket::Path(socket.to_string()));
+    let out = tmux
+        .runner()
+        .run(&[
+            "display-message".into(),
+            "-p".into(),
+            "-t".into(),
+            pane_id.into(),
+            "#{pane_current_path}".into(),
+        ])
+        .ok()?;
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// A terminal whose `/resume` handed its conversation to a background job
 /// (Claude Code 2.1.314) is alive but no longer runs it. While the job runs
 /// it, adoption above moved the slot there; a conversation no job runs any
@@ -361,6 +1009,9 @@ fn adopt(registry: &mut Registry, live: &[LiveSession]) -> Result<()> {
 fn release_parked(registry: &Registry, live: &[LiveSession]) -> Result<()> {
     let now = now_ms();
     for slot in registry.slots()? {
+        if slot.agent != "claude" {
+            continue;
+        }
         let (Status::Running, Some(pid)) = (slot.status, slot.pid) else {
             continue;
         };
@@ -567,6 +1218,305 @@ mod tests {
         assert_eq!(
             moss_core::moss::digest::Kind::from_event(&new[0].kind),
             None
+        );
+    }
+
+    #[test]
+    fn matches_name_or_collision_accepts_exact_and_numbered_suffix_only() {
+        assert!(matches_name_or_collision("foo", "foo"));
+        assert!(matches_name_or_collision("foo-2", "foo"));
+        assert!(matches_name_or_collision("mac_foo-12", "mac_foo"));
+        assert!(!matches_name_or_collision("foo-bar", "foo"));
+        assert!(!matches_name_or_collision("foo-", "foo"));
+        assert!(!matches_name_or_collision("foobar", "foo"));
+    }
+
+    #[test]
+    fn agy_clean_exit_in_and_out_of_tmux_is_not_interrupted() {
+        let idle = AgyConversationSummary {
+            conversation_id: "c1".into(),
+            title: Some("demo".into()),
+            explicit_rename: None,
+            status: Some("CASCADE_RUN_STATUS_IDLE".into()),
+            not_fully_idle: false,
+            killed: false,
+            last_modified_time: None,
+            workspace: None,
+            preview: None,
+            is_subagent: false,
+        };
+        let running = AgyConversationSummary {
+            status: Some("CASCADE_RUN_STATUS_RUNNING".into()),
+            ..idle.clone()
+        };
+
+        // Outside tmux: idle summary is a clean close (even without /exit).
+        assert!(!is_agy_interrupted_with(Some(&idle), false, None));
+        assert!(!is_agy_interrupted_with(Some(&idle), true, None));
+        // Inside tmux with remain-on-exit off: explicit `/exit` closes cleanly even when pane is gone.
+        assert!(!is_agy_interrupted_with(
+            Some(&idle),
+            true,
+            Some(PaneDeath::Gone)
+        ));
+        // Inside tmux without `/exit`: missing pane (reboot / kill -9) is interrupted.
+        assert!(is_agy_interrupted_with(
+            Some(&idle),
+            false,
+            Some(PaneDeath::Gone)
+        ));
+        // Abnormal signal/exit code is always interrupted, even after `/exit`.
+        assert!(is_agy_interrupted_with(
+            Some(&idle),
+            true,
+            Some(PaneDeath::AbnormalExit)
+        ));
+        // Still RUNNING in summary is always interrupted.
+        assert!(is_agy_interrupted_with(Some(&running), true, None));
+    }
+
+    #[test]
+    fn classify_tmux_pane_rejects_reused_panes_after_reboot_or_restart() {
+        let loc = TmuxLoc {
+            socket: "/tmp/cc-moss-test/default".into(),
+            session_id: Some("$1".into()),
+            session_name: Some("dev_work".into()),
+            pane_id: "%1".into(),
+        };
+        let mut slot = Slot {
+            slot_id: "01TESTSLOT".into(),
+            agent: "agy".into(),
+            session_id: "11111111-1111-4111-8111-111111111111".into(),
+            session_ids: vec!["11111111-1111-4111-8111-111111111111".into()],
+            name: Some("work".into()),
+            cwd: "/work".into(),
+            pid: Some(500),
+            // 2026-12-01T10:10:59Z -> 1_796_119_859
+            pid_start: Some("Tue Dec  1 10:10:59 2026".into()),
+            tmux: Some(loc.clone()),
+            status: Status::Running,
+            end_reason: None,
+            notes: moss_core::slot::Notes::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: Some("hello".into()),
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: 1_796_119_859_000,
+            last_active_at_ms: 1_796_400_000_000,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+        };
+        let slot_start = proc::parse_start_time_secs(slot.pid_start.as_deref().unwrap()).unwrap();
+        let boot_before = Some((slot_start - 3600) * 1000);
+        let boot_after = Some((slot_start + 86_400) * 1000);
+
+        // Live zsh pane in the exact same session started BEFORE agy -> genuine Alive (clean return to shell).
+        let same_shell = TmuxPaneProbe {
+            pane_id: "%1".into(),
+            dead: false,
+            dead_status: String::new(),
+            dead_signal: String::new(),
+            session_id: "$1".into(),
+            session_created_secs: Some(slot_start - 10),
+            server_start_secs: Some(slot_start - 100),
+            pane_pid: Some(450),
+            pane_pid_start_secs: Some(slot_start - 10),
+            pane_current_command: "zsh".into(),
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &same_shell, boot_before, false),
+            PaneDeath::Alive
+        );
+
+        // Post-reboot: slot started before machine boot -> Gone even if %1 is now an alive zsh.
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &same_shell, boot_after, false),
+            PaneDeath::Gone
+        );
+
+        // Pane owned by another running slot (e.g. restored during Restore All) -> Gone.
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &same_shell, boot_before, true),
+            PaneDeath::Gone
+        );
+
+        // Tmux server restarted after slot started -> Gone.
+        let newer_server = TmuxPaneProbe {
+            server_start_secs: Some(slot_start + 60),
+            session_created_secs: Some(slot_start + 65),
+            ..same_shell.clone()
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &newer_server, boot_before, false),
+            PaneDeath::Gone
+        );
+
+        // Recycled PID: dead slot.pid equals live pane_pid -> Gone.
+        let recycled_pid = TmuxPaneProbe {
+            pane_pid: Some(500),
+            ..same_shell.clone()
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &recycled_pid, boot_before, false),
+            PaneDeath::Gone
+        );
+
+        // Another live agent in the same pane ID -> Gone.
+        let other_agent = TmuxPaneProbe {
+            pane_current_command: "antigravity".into(),
+            ..same_shell.clone()
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &other_agent, boot_before, false),
+            PaneDeath::Gone
+        );
+
+        // Different tmux session_id -> Gone.
+        let other_session = TmuxPaneProbe {
+            session_id: "$9".into(),
+            ..same_shell.clone()
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &other_session, boot_before, false),
+            PaneDeath::Gone
+        );
+
+        // remain-on-exit dead pane with clean vs abnormal exit -> CleanExit / AbnormalExit.
+        let clean_dead = TmuxPaneProbe {
+            dead: true,
+            dead_status: "0".into(),
+            ..same_shell.clone()
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &clean_dead, boot_before, false),
+            PaneDeath::CleanExit
+        );
+        let killed_dead = TmuxPaneProbe {
+            dead: true,
+            dead_status: "137".into(),
+            dead_signal: "9".into(),
+            ..same_shell
+        };
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &killed_dead, boot_before, false),
+            PaneDeath::AbnormalExit
+        );
+
+        // No pid_start recorded and last_active_at before boot -> Gone.
+        slot.pid_start = None;
+        slot.last_active_at_ms = 1_000;
+        assert_eq!(
+            classify_tmux_pane(&slot, &loc, &clean_dead, Some(2_000), false),
+            PaneDeath::Gone
+        );
+    }
+
+    #[test]
+    fn settle_dead_agy_slot_never_flips_already_interrupted_slot_to_closed() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let said = transcript(&[SAID]);
+        let start_event = Event::Start {
+            source: StartSource::Startup,
+            session_id: "22222222-2222-4222-8222-222222222222".into(),
+            cwd: "/work".into(),
+            title: Some("keep-interrupted".into()),
+            transcript_path: Some(said.path().to_string_lossy().into_owned()),
+        };
+        reg.apply_for_with(
+            moss_core::agent::AgentKind::Agy,
+            &start_event,
+            &ctx(700, now_ms()),
+            &gone,
+        )
+        .unwrap();
+        let prompt = Event::Prompt {
+            session_id: "22222222-2222-4222-8222-222222222222".into(),
+            title: None,
+            prompt: Some("important work".into()),
+        };
+        reg.apply_for_with(
+            moss_core::agent::AgentKind::Agy,
+            &prompt,
+            &ctx(700, now_ms()),
+            &gone,
+        )
+        .unwrap();
+        let s = slot(&reg, "22222222-2222-4222-8222-222222222222");
+        assert!(reg.record_lost_of(&s.slot_id, s.pid, now_ms()).unwrap());
+        assert!(reg.is_lost_reported(&s.slot_id).unwrap());
+        let interrupted = slot(&reg, "22222222-2222-4222-8222-222222222222");
+        // Note: `record_lost_of` keeps DB `status = Running` and marks
+        // `lost_reported_at`, while effective status is `Interrupted`.
+        assert_eq!(
+            slot_effective_status_with(&interrupted, &gone),
+            Status::Interrupted
+        );
+
+        // Even with an IDLE summary (which outside tmux would classify a fresh
+        // dead slot as cleanly closed), an already-interrupted slot must NEVER
+        // be overwritten to `closed-by-user`.
+        let mut summaries = Some(HashMap::from([(
+            interrupted.session_id.clone(),
+            AgyConversationSummary {
+                conversation_id: interrupted.session_id.clone(),
+                title: Some("keep-interrupted".into()),
+                explicit_rename: None,
+                status: Some("CASCADE_RUN_STATUS_IDLE".into()),
+                not_fully_idle: false,
+                killed: false,
+                last_modified_time: None,
+                workspace: Some("/work".into()),
+                preview: None,
+                is_subagent: false,
+            },
+        )]));
+        let state_dir = tempfile::tempdir().unwrap();
+        let grant_cap = moss_core::moss::grants::GrantCapability::ExternalAction {
+            action: "moss_act:send".into(),
+        };
+        moss_core::moss::grants::GrantStore::grant_capability(
+            state_dir.path(),
+            &interrupted.slot_id,
+            grant_cap,
+            "U0OWNER1234",
+            600,
+            false,
+            Some("test grant"),
+            now_ms(),
+        )
+        .unwrap();
+        assert!(
+            moss_core::moss::grants::grant_file_path(state_dir.path(), &interrupted.slot_id)
+                .unwrap()
+                .exists()
+        );
+
+        settle_dead_agy_slot(
+            &reg,
+            Some(state_dir.path()),
+            &interrupted,
+            &mut summaries,
+            now_ms(),
+        )
+        .unwrap();
+        let after = slot(&reg, "22222222-2222-4222-8222-222222222222");
+        assert_ne!(after.status, Status::Closed);
+        assert_eq!(
+            slot_effective_status_with(&after, &gone),
+            Status::Interrupted
+        );
+        assert_ne!(after.end_reason.as_deref(), Some("closed-by-user"));
+        assert!(
+            !moss_core::moss::grants::grant_file_path(state_dir.path(), &interrupted.slot_id)
+                .unwrap()
+                .exists(),
+            "settling a dead AGY slot must revoke its ephemeral grants"
         );
     }
 }

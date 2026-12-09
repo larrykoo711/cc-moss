@@ -40,6 +40,29 @@ pub fn plan<'a>(
     now_ms: i64,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<Candidate<'a>> {
+    plan_rows(rows, only, false, now_ms, exists)
+}
+
+/// Like [`plan`], but for an explicit user-named selection (`only`): closed
+/// slots that were explicitly picked (e.g. from search in the app or by name /
+/// `--exact-slot-id` on the CLI) can also be brought back, while bulk restore
+/// still restores only interrupted slots.
+pub fn plan_including_closed<'a>(
+    rows: &'a [(Status, Slot)],
+    only: &HashSet<String>,
+    now_ms: i64,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Candidate<'a>> {
+    plan_rows(rows, Some(only), true, now_ms, exists)
+}
+
+fn plan_rows<'a>(
+    rows: &'a [(Status, Slot)],
+    only: Option<&HashSet<String>>,
+    include_closed: bool,
+    now_ms: i64,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Candidate<'a>> {
     let open: HashSet<&str> = rows
         .iter()
         .filter(|(st, _)| *st == Status::Running)
@@ -47,7 +70,9 @@ pub fn plan<'a>(
         .collect();
     let mut out: Vec<Candidate<'a>> = rows
         .iter()
-        .filter(|(status, _)| *status == Status::Interrupted)
+        .filter(|(status, _)| {
+            *status == Status::Interrupted || (include_closed && *status == Status::Closed)
+        })
         .map(|(_, slot)| slot)
         // The daemon brings Moss back itself; restoring it would make two.
         .filter(|slot| !slot.is_moss())

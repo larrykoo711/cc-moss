@@ -88,8 +88,9 @@ extension AppModel {
         case let .showLater(id):
             mentionShow?.cancel()
             mentionHide?.cancel()
+            let wait = mentionHover == nil ? HoverTiming.mentionInitial : HoverTiming.mentionSwitch
             mentionShow = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                try? await Task.sleep(for: wait)
                 guard !Task.isCancelled, mentionMachine.showFired(id) else { return }
                 mentionHover = MentionHover(id: id, anchor: mentionAnchors[id] ?? .zero)
             }
@@ -97,7 +98,7 @@ extension AppModel {
             mentionShow?.cancel()
             mentionHide?.cancel()
             mentionHide = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(for: HoverTiming.mentionHideGrace)
                 guard !Task.isCancelled else { return }
                 mentionMachine.hideFired()
                 if mentionMachine.card == nil { mentionHover = nil }
@@ -109,6 +110,7 @@ extension AppModel {
 /// The card of the mention the pointer rests on, floating over the page
 /// (an overlay, not a popover: nothing moves, and screenshots show it).
 struct MentionHoverLayer: View {
+    static let space = "cc-moss.mentions"
     @Bindable var model: AppModel
     static let width: CGFloat = 300
 
@@ -116,22 +118,28 @@ struct MentionHoverLayer: View {
         GeometryReader { geo in
             if let hover = model.mentionHover, hover.anchor != .zero,
                let card = model.mossCard(hover.id), let session = card.session {
-                let page = geo.frame(in: .global)
-                let anchor = hover.anchor.offsetBy(dx: -page.minX, dy: -page.minY)
-                // Below the name when there's room, else above; inside the page.
-                let below = anchor.maxY + 110 < geo.size.height
-                let x = min(max(anchor.minX - 12, 8), geo.size.width - Self.width - 8)
+                let anchor = hover.anchor
+                let margin: CGFloat = 8
+                let x = min(max(anchor.minX - 12, margin), max(margin, geo.size.width - Self.width - margin))
                 MossSessionCardView(model: model, card: card, session: session, hover: true, key: "mention/\(hover.id)")
+                    .id(hover.id)
                     .frame(width: Self.width)
                     .onHover { model.mentionCardHovered($0) }
-                    // 6 pt off the line, never over the name itself.
-                    .alignmentGuide(.top) { d in below ? -(anchor.maxY + 6) : -(anchor.minY - 6 - d.height) }
+                    // 6 pt directly below the hovered mention pill (or 6 pt above near the bottom edge),
+                    // always clamped inside the page bounds.
+                    .alignmentGuide(.top) { d in
+                        let belowY = anchor.maxY + 6
+                        let aboveY = anchor.minY - 6 - d.height
+                        let rawY = belowY + d.height <= geo.size.height - margin ? belowY : aboveY
+                        let clampedY = min(max(rawY, margin), max(margin, geo.size.height - d.height - margin))
+                        return -clampedY
+                    }
                     .alignmentGuide(.leading) { _ in -x }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .transaction { $0.animation = nil }
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: model.mentionHover?.id)
     }
 }
 
@@ -186,38 +194,6 @@ struct MentionParagraph: View {
     }
 }
 
-/// The words a mention's card must not cover: the bubble's text, in global
-/// coordinates. Zero outside one.
-private struct MentionBlockKey: EnvironmentKey {
-    static let defaultValue: CGRect = .zero
-}
-
-extension EnvironmentValues {
-    var mentionBlock: CGRect {
-        get { self[MentionBlockKey.self] }
-        set { self[MentionBlockKey.self] = newValue }
-    }
-}
-
-private struct MentionBlockReader: ViewModifier {
-    @State private var frame: CGRect = .zero
-
-    func body(content: Content) -> some View {
-        content
-            .environment(\.mentionBlock, frame)
-            .background(GeometryReader { g in
-                Color.clear
-                    .onAppear { frame = g.frame(in: .global) }
-                    .onChange(of: g.frame(in: .global)) { _, new in frame = new }
-            })
-    }
-}
-
-extension View {
-    /// Mentions inside place their card below (or above) this whole block.
-    func mentionBlock() -> some View { modifier(MentionBlockReader()) }
-}
-
 /// A session's name as a badge: a soft pill with its state dot; filled in
 /// brand under the pointer, where a card follows after a moment.
 private struct MentionBadge: View {
@@ -227,15 +203,8 @@ private struct MentionBadge: View {
     let size: CGFloat
     let weight: Font.Weight
     @State private var frame: CGRect = .zero
+    @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.mentionBlock) private var block
-
-    /// Where the card goes: across from the badge, below or above the whole
-    /// block of words, so it never covers another mention.
-    private var anchor: CGRect {
-        guard block != .zero else { return frame }
-        return CGRect(x: frame.minX, y: block.minY, width: frame.width, height: block.height)
-    }
 
     private var lit: Bool { model.mentionMachine.lit == id }
     private var session: Session? { model.mentioned(id) }
@@ -269,18 +238,28 @@ private struct MentionBadge: View {
         .fixedSize()
         // In place of the spaces around the name (MentionFlow trims them).
         .padding(.horizontal, 3)
-        .background(GeometryReader { g in
-            Color.clear
-                .onAppear { frame = g.frame(in: .global); reportAnchor() }
-                .onChange(of: g.frame(in: .global)) { _, new in frame = new; followAnchor() }
-        })
-        .onHover { inside in
-            if inside { model.mentionEntered(id, anchor: anchor) } else { model.mentionLeft(id) }
+        // Track live position in MentionHoverLayer's coordinate space across scrolls and reflows.
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(MentionHoverLayer.space)) } action: { new in
+            frame = new
+            if hovering {
+                model.mentionAnchors[id] = new
+                if model.mentionHover?.id == id {
+                    model.mentionHover?.anchor = new
+                }
+            } else {
+                reportAnchor()
+            }
         }
-        .onChange(of: block) { _, _ in followAnchor() }
+        .delayedHover(HoverTiming.control) { inside in
+            hovering = inside
+            if inside { model.mentionEntered(id, anchor: frame) } else { model.mentionLeft(id) }
+        }
         // Gone from the page (scrolled out of a lazy list, the reply folded):
         // it can't stay lit or keep its card.
-        .onDisappear { model.mentionLeft(id) }
+        .onDisappear {
+            hovering = false
+            model.mentionLeft(id)
+        }
         .accessibilityLabel(name)
         .accessibilityHint(L.t("Go to this session", "去这个会话"))
         .animation(.easeOut(duration: 0.1), value: lit)
@@ -288,14 +267,8 @@ private struct MentionBadge: View {
 
     /// Screenshots: a card asked for before any hover needs to know where.
     private func reportAnchor() {
-        if model.mentionHover?.id == id, model.mentionHover?.anchor == .zero { model.mentionHover?.anchor = anchor }
-    }
-
-    /// Its card is showing and the words moved (a scroll, a reflow, the
-    /// block measured): the card follows.
-    private func followAnchor() {
-        if model.mentionHover?.id == id, model.mentionHover?.anchor != anchor, frame != .zero {
-            model.mentionHover?.anchor = anchor
+        if model.mentionHover?.id == id, model.mentionHover?.anchor == .zero, frame != .zero {
+            model.mentionHover?.anchor = frame
         }
     }
 }

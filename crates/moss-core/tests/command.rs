@@ -1,9 +1,13 @@
 //! Helper processes: output of any size, and why a run failed.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use moss_core::command::{output_with_timeout, run_with_timeout, RunError};
+use moss_core::command::{
+    output_with_timeout, run_with_timeout, run_with_timeout_and_stop, RunError,
+};
 
 #[test]
 fn large_output_does_not_deadlock() {
@@ -64,4 +68,28 @@ fn stderr_is_captured() {
     .unwrap();
     assert!(!out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stderr), "usage\n");
+}
+
+#[test]
+fn slow_program_exits_promptly_on_stop_signal() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&stop);
+    let waiter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        trigger.store(true, Ordering::SeqCst);
+    });
+    let t = Instant::now();
+    let err = run_with_timeout_and_stop(
+        Command::new("sleep").arg("30"),
+        Duration::from_secs(30),
+        &stop,
+    )
+    .unwrap_err();
+    waiter.join().unwrap();
+    assert!(matches!(err, RunError::Stopped), "{err:?}");
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "stop signal should interrupt promptly, took {:?}",
+        t.elapsed()
+    );
 }

@@ -11,11 +11,15 @@ final class PermissionCenter {
     static let shared = PermissionCenter()
 
     private(set) var automation: [AutomationTarget: Grant] = [:]
+    /// Pure read-only probe of `~/Library/Safari` (never touches `TCC.db`).
+    private(set) var fullDiskAccess: Grant = .unknown
     /// Allowed before, gone now: an update took it away.
     private(set) var accessLost = false
     /// Screenshots pin what they show instead of asking macOS.
     @ObservationIgnored var pinned = false
     @ObservationIgnored private let memory = AccessibilityMemory()
+    /// Single-flight guard so overlapping 2 s ticks never pile up on slow TCC probes.
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     var accessibility: Grant {
         get { accessOverride ?? (HotKeyCenter.shared.trust.allowed ? .allowed : .denied) }
@@ -34,10 +38,12 @@ final class PermissionCenter {
     }
 
     /// At launch, before anything records the new state.
+    /// Probes Full Disk Access & Automation strictly off `@MainActor` so macOS TCC can never stall launch.
     func checkAtLaunch(terminals: TerminalPrefs) {
         let trusted = AXIsProcessTrusted()
         accessLost = memory.lost(trusted: trusted, needed: accessibilityNeeded(terminals))
         memory.record(trusted: trusted)
+        startProbe(targets: targets(terminals))
     }
 
     /// Look again (the settings page does this every couple of seconds).
@@ -47,24 +53,43 @@ final class PermissionCenter {
         let trusted = accessibility == .allowed
         memory.record(trusted: trusted)
         if trusted { accessLost = false }
-        var found: [AutomationTarget: Grant] = [:]
-        for target in targets(terminals) { found[target] = Self.check(target) }
-        if found != automation { automation = found }
+        startProbe(targets: targets(terminals))
     }
 
-    func pin(accessibility: Grant, automation: [AutomationTarget: Grant], lost: Bool = false) {
+    private func startProbe(targets: [AutomationTarget]) {
+        guard !pinned, refreshTask == nil else { return }
+        refreshTask = Task { [weak self] in
+            async let fdaTask = FullDiskAccess.statusAsync()
+            async let automationTask = Self.checkAutomationAsync(targets)
+            let fda = await fdaTask
+            let found = await automationTask
+            guard let self else { return }
+            defer { self.refreshTask = nil }
+            guard !self.pinned, !Task.isCancelled else { return }
+            if fda != self.fullDiskAccess { self.fullDiskAccess = fda }
+            if found != self.automation { self.automation = found }
+        }
+    }
+
+    func pin(accessibility: Grant, automation: [AutomationTarget: Grant], lost: Bool = false, fullDiskAccess: Grant? = nil) {
         pinned = true
+        refreshTask?.cancel()
+        refreshTask = nil
         self.accessibility = accessibility
         self.automation = automation
+        if let fullDiskAccess { self.fullDiskAccess = fullDiskAccess }
         accessLost = lost
     }
 
     /// How many need you; the sidebar shows a dot when it's more than none.
-    func attention(terminals: TerminalPrefs) -> Int {
+    func attention(terminals: TerminalPrefs, mode: MossMode = .steward, documentsAccess: Bool? = nil) -> Int {
         PermissionSummary.attention(accessibility: accessibility,
                                     accessibilityNeeded: accessibilityNeeded(terminals),
                                     notifications: NotificationStatus.shared.auth,
-                                    automation: targets(terminals).map { automation[$0] ?? .unknown })
+                                    automation: targets(terminals).map { automation[$0] ?? .unknown },
+                                    fullDiskAccess: fullDiskAccess,
+                                    fullDiskAccessNeeded: mode == .host,
+                                    documentsAccess: documentsAccess)
     }
 
     /// The banner's "Later": no more reminders until it's allowed again.
@@ -78,9 +103,21 @@ final class PermissionCenter {
         HotKeyCenter.openAccessibilitySettings()
     }
 
+    /// Runs `AEDeterminePermissionToAutomateTarget` off `@MainActor` so it never blocks UI rendering.
+    private nonisolated static func checkAutomationAsync(_ targets: [AutomationTarget]) async -> [AutomationTarget: Grant] {
+        guard !targets.isEmpty else { return [:] }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var found: [AutomationTarget: Grant] = [:]
+                for target in targets { found[target] = Self.check(target) }
+                continuation.resume(returning: found)
+            }
+        }
+    }
+
     /// Asks macOS without prompting. It can only tell while the other app is
     /// running; otherwise the answer is "unknown" and macOS asks on first use.
-    static func check(_ target: AutomationTarget) -> Grant {
+    nonisolated static func check(_ target: AutomationTarget) -> Grant {
         var address = AEAddressDesc()
         let id = Array(target.bundleID.utf8)
         let made = id.withUnsafeBytes { AECreateDesc(typeApplicationBundleID, $0.baseAddress, $0.count, &address) }
@@ -97,9 +134,18 @@ struct PermissionsSettings: View {
     var center: PermissionCenter = .shared
 
     var body: some View {
+        let isHost = model.mossDesk.status?.mode == .host
+        let documentsAccess = model.mossDesk.status?.tccDocumentsAccess
         SettingsCard(title: L.t("System", "系统")) {
             PermissionRow(kind: .accessibility, needed: center.accessibilityNeeded(model.terminals))
             PermissionRow(kind: .notifications, divider: false)
+        }
+        SettingsCard(title: L.t("Host & Files", "主机与文件")) {
+            PermissionRow(kind: .fullDiskAccess, needed: isHost, divider: true)
+            PermissionRow(kind: .filesAndFolders,
+                          needed: documentsAccess == false,
+                          documentsAccess: documentsAccess,
+                          divider: false)
         }
         SettingsCard(title: L.t("Automation", "自动化")) {
             let targets = center.targets(model.terminals)
@@ -134,6 +180,8 @@ struct PermissionsSettings: View {
 enum PermissionKind: Equatable {
     case accessibility
     case notifications
+    case fullDiskAccess
+    case filesAndFolders
     case automation(AutomationTarget)
 }
 
@@ -144,16 +192,19 @@ struct PermissionRow: View {
     let kind: PermissionKind
     /// Something uses it right now; when not, a missing one is no warning.
     var needed = true
+    /// Optional `tcc_documents_access` probe reported by `cc-moss moss status --json`.
+    var documentsAccess: Bool? = nil
     var title: String?
     var detail: String?
     var divider = true
     var center: PermissionCenter = .shared
     var notifications: NotificationStatus = .shared
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         CardRow(title: title ?? defaultTitle, detail: detail ?? defaultDetail, divider: divider) {
             HStack(spacing: 10) {
-                StatusLabel(text: statusText, symbol: symbol, tint: tint)
+                StatusLabel(text: statusText, symbol: symbol, tint: tint, textTint: statusTextTint)
                 button
             }
         }
@@ -170,6 +221,13 @@ struct PermissionRow: View {
             case .denied, .unavailable: .denied
             case .notDetermined, .unknown: .notAsked
             }
+        case .fullDiskAccess: center.fullDiskAccess
+        case .filesAndFolders:
+            switch documentsAccess {
+            case true?: .allowed
+            case false?: .denied
+            case nil: .unknown
+            }
         case let .automation(target): center.automation[target] ?? .unknown
         }
     }
@@ -179,6 +237,14 @@ struct PermissionRow: View {
     private var statusText: String {
         if unavailable { return L.t("Unavailable", "用不了") }
         if kind == .accessibility, center.accessLost, grant != .allowed { return L.t("Lost in the update", "升级后失效") }
+        if kind == .fullDiskAccess, !needed, grant != .allowed { return L.t("Optional", "可选") }
+        if kind == .filesAndFolders {
+            switch grant {
+            case .allowed: return L.t("Allowed", "已允许")
+            case .denied: return L.t("Needs re-grant", "需重新允许")
+            case .notAsked, .unknown: return L.t("Not checked", "暂未检测")
+            }
+        }
         return switch grant {
         case .allowed: L.t("Allowed", "已允许")
         case .denied: L.t("Not allowed", "未允许")
@@ -197,10 +263,15 @@ struct PermissionRow: View {
 
     private var tint: Color {
         switch grant {
-        case .allowed: .green
-        case .denied: needed ? Theme.amber : .secondary
+        case .allowed: Theme.okText(scheme)
+        case .denied: needed ? Theme.amberText(scheme) : .secondary
         case .notAsked, .unknown: .secondary
         }
+    }
+
+    private var statusTextTint: Color {
+        if grant == .denied, needed { return Theme.amberText(scheme) }
+        return .secondary
     }
 
     // MARK: - Words
@@ -209,6 +280,8 @@ struct PermissionRow: View {
         switch kind {
         case .accessibility: L.t("Accessibility", "辅助功能")
         case .notifications: L.t("Notifications", "通知")
+        case .fullDiskAccess: L.t("Full Disk Access", "完全磁盘访问权限")
+        case .filesAndFolders: L.t("Documents folder", "文稿文件夹")
         case .automation(.systemEvents): L.t("Control System Events", "控制 System Events")
         case let .automation(.terminal(t)): L.t("Control \(t.displayName)", "控制「\(t.displayName)」")
         }
@@ -226,6 +299,12 @@ struct PermissionRow: View {
                 return L.t("Move cc-moss into Applications to use them.", "把 cc-moss 放进「应用程序」文件夹才能用。")
             }
             return L.t("Banners when a session needs you or stops.", "会话等你或断了时，用系统横幅告诉你。")
+        case .fullDiskAccess:
+            return L.t("Lets Moss reach Documents and Desktop in Host mode.",
+                       "主人模式下顺畅访问文稿和桌面文件夹。")
+        case .filesAndFolders:
+            return L.t("Lets sessions open and recover inside Documents.",
+                       "允许在文稿文件夹里打开和恢复会话。")
         case .automation(.systemEvents):
             return L.t("Presses ⌘T in Terminal for a new tab.", "在「终端」里按 ⌘T 开新标签页。")
         case .automation(.terminal):
@@ -251,6 +330,22 @@ struct PermissionRow: View {
                 NotificationStatus.openSystemSettings()
             }
             .tip(L.t("System Settings › Notifications", "系统设置 › 通知"))
+        case (.fullDiskAccess, let g) where g != .allowed:
+            SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: needed) {
+                NSWorkspace.shared.open(Opener.fullDiskAccessSettings)
+            }
+            .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
+        case (.filesAndFolders, .denied):
+            SoftButton(title: L.t("Open Settings", "去设置"), icon: Icons.settings, prominent: true) {
+                NSWorkspace.shared.open(Opener.filesAndFoldersSettings)
+            }
+            .tip(L.t("macOS can reset folder access after an update; allow it again under Privacy & Security › Files & Folders.",
+                     "更新后系统可能重置目录权限，在隐私与安全性 › 文件和文件夹里重新勾选就好。"))
+        case (.filesAndFolders, .unknown):
+            SoftButton(title: L.t("Open Settings", "去设置"), icon: Icons.settings) {
+                NSWorkspace.shared.open(Opener.filesAndFoldersSettings)
+            }
+            .tip(L.t("Privacy & Security › Files & Folders", "隐私与安全性 › 文件和文件夹"))
         case (.automation, .denied):
             SoftButton(title: L.t("Open Settings", "去设置"), icon: Icons.settings) {
                 NSWorkspace.shared.open(Opener.automationSettings)
@@ -267,11 +362,12 @@ private struct StatusLabel: View {
     let text: String
     let symbol: String
     let tint: Color
+    var textTint: Color = .secondary
 
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
-            Text(text).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(text).font(.system(size: 12)).foregroundStyle(textTint)
         }
         .lineLimit(1)
         .fixedSize()

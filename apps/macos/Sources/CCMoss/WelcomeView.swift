@@ -3,11 +3,11 @@ import MossKit
 import SwiftUI
 
 /// The first-run welcome (A22, T4.2), after Raycast's: words and choices on
-/// the left, a small animated stage on the right. Seven short steps, each
-/// doing its job on the spot, in plain words: no commands, no tool names.
-/// Every step change plays: the stage cross-fades and scales in, the words
-/// rise in one after another from the side you're going. Soft system
-/// sounds mark progress (silent when interface sounds are off).
+/// the left, a small animated stage on the right. Eight short steps, each
+/// doing its job on the spot, in plain words. Every step change plays: the
+/// stage cross-fades and scales in, the words rise in one after another from
+/// the side you're going. Soft system sounds mark progress (silent when
+/// interface sounds are off).
 struct WelcomeView: View {
     @Bindable var model: AppModel
     /// False for screenshots: nothing is asked of the CLI or the system.
@@ -22,16 +22,27 @@ struct WelcomeView: View {
     @State private var plan: InstallPlan?
     @State private var connecting = false
     @State private var connectProblem: String?
+    @State private var selectedAgent: AgentKind
+    @State private var userPickedAgent = false
+    @State private var selectedMode: MossMode
+    @State private var userPickedMode = false
+    @State private var showHostSetupSheet = false
+    @State private var preventSleep = false
+    @State private var autoRestoreOnBoot = false
+    @State private var fullDiskAccess: Grant = .unknown
+    @State private var copiedCommand: String?
     /// Double Control pressed while on the shortcut step.
     @State private var shortcutHits = 0
     @State private var shortcut = PanelShortcut.load(.standard)
     @State private var asking = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
 
-    static let size = CGSize(width: 760, height: 520)
+    static let size = CGSize(width: 760, height: 560)
 
-    init(model: AppModel, start: WelcomeFlow.Step = .welcome, plan: InstallPlan? = nil, live: Bool = true,
+    init(model: AppModel, start: WelcomeFlow.Step = .welcome, plan: InstallPlan? = nil,
+         agent: AgentKind? = nil, mode: MossMode? = nil, live: Bool = true,
          finish: @escaping (_ openPanel: Bool) -> Void = { _ in }) {
         self.model = model
         self.live = live
@@ -40,6 +51,8 @@ struct WelcomeView: View {
         while flow.step != start { flow.next() }
         _flow = State(initialValue: flow)
         _plan = State(initialValue: plan)
+        _selectedAgent = State(initialValue: agent ?? plan?.preferredAgent ?? model.defaultAgent)
+        _selectedMode = State(initialValue: mode ?? model.mossDesk.status?.mode ?? .steward)
         _shown = State(initialValue: !live)
         _appeared = State(initialValue: !live)
     }
@@ -47,7 +60,7 @@ struct WelcomeView: View {
     var body: some View {
         HStack(spacing: 0) {
             left
-                .frame(width: 360)
+                .frame(width: 372)
             stage
                 .padding(12)
         }
@@ -64,7 +77,29 @@ struct WelcomeView: View {
             guard live else { return }
             withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { appeared = true }
             enter()
+            fullDiskAccess = await FullDiskAccess.statusAsync()
             await refreshPlan()
+            await loadAssistantDefaults()
+        }
+        .task(id: flow.step) {
+            guard live, flow.step == .startup || flow.step == .assistant else { return }
+            while !Task.isCancelled {
+                fullDiskAccess = await FullDiskAccess.statusAsync()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .sheet(isPresented: $showHostSetupSheet) {
+            HostModeSetupSheet(
+                model: model,
+                initialPreventSleep: preventSleep,
+                initialAutoRestore: autoRestoreOnBoot
+            ) { sleepOn, restoreOn in
+                userPickedMode = true
+                selectedMode = .host
+                preventSleep = sleepOn
+                autoRestoreOnBoot = restoreOn
+                fullDiskAccess = .allowed
+            }
         }
         .onChange(of: NotificationStatus.shared.auth) { _, new in
             if new == .allowed { WelcomeSound.success() }
@@ -141,17 +176,21 @@ struct WelcomeView: View {
         switch flow.step {
         case .welcome:
             return Copy(eyebrow: L.t("Welcome", "欢迎"),
-                        title: L.t("Every Claude Code session, looked after", "每个 Claude Code 会话，都有人照看"),
+                        title: L.t("Every coding session, looked after", "每个编码会话，都有人照看"),
                         body: L.t("Who's busy, who's waiting for you, who got cut off: you'll know at a glance. And if your Mac restarts, everything comes right back.",
                                   "谁在忙、谁在等你、谁断了，一眼就知道。电脑重启了也不怕，点一下全都回来。"))
         case .tools:
             return Copy(eyebrow: n, title: L.t("Connect your terminal", "连上你的终端"),
                         body: L.t("One click, and cc-moss can hear what each session is up to.",
                                   "点一下，cc-moss 就能听见每个会话的动静。"))
+        case .assistant:
+            return Copy(eyebrow: n, title: L.t("Pick your assistant & mode", "选好助手与模式"),
+                        body: L.t("Choose what new sessions start with, and how much autonomy Moss has.",
+                                  "定好新会话默认用哪个助手，以及 Moss 能帮你管到什么程度。"))
         case .workspace:
             return Copy(eyebrow: n, title: L.t("Where do you work?", "你平时在哪儿干活？"),
-                        body: L.t("Claude works inside a folder. Pick yours and new sessions start right there.",
-                                  "Claude 在一个目录里干活。选好你的工作区，新会话就从那儿开始。"))
+                        body: L.t("Your assistant works inside a folder. Pick yours and new sessions start right there.",
+                                  "助手在目录里干活。选好工作区，新会话就从那儿开始。"))
         case .shortcut:
             return Copy(eyebrow: n, title: L.t("There when you call", "随叫随到"),
                         body: L.t("In any app, \(shortcut.spoken) and your sessions are right there. Prefer other keys? Change it below.",
@@ -165,9 +204,10 @@ struct WelcomeView: View {
                         body: L.t("It lives in a corner of your screen, stays quiet, and only perks up when something needs you.",
                                   "它住在屏幕一角，平时安安静静，有事才冒个泡。"))
         case .done:
+            let modeLabel = selectedMode.shortLabel()
             return Copy(eyebrow: L.t("All set", "就绪"), title: L.t("You're good to go", "一切就绪"),
-                        body: L.t("\(shortcutText) opens your sessions. We'll take it from here.",
-                                  "\(shortcutText) 打开会话面板。剩下的交给我们。"))
+                        body: L.t("\(selectedAgent.displayName) in \(modeLabel) mode. \(shortcutText) opens your sessions.",
+                                  "已选 \(selectedAgent.displayName)（\(modeLabel)模式）。\(shortcutText) 打开会话面板。"))
         }
     }
 
@@ -178,10 +218,12 @@ struct WelcomeView: View {
 
     @ViewBuilder private var controls: some View {
         switch flow.step {
-        case .welcome, .done:
+        case .welcome:
             EmptyView()
         case .tools:
             connectControls
+        case .assistant:
+            assistantControls
         case .workspace:
             VStack(spacing: 10) {
                 ChoiceCard { WorkspaceChoice() }
@@ -190,9 +232,19 @@ struct WelcomeView: View {
         case .shortcut:
             ShortcutChoice(tried: shortcutHits > 0, shortcut: $shortcut)
         case .startup:
-            StartupChoice(live: live)
+            StartupChoice(
+                live: live,
+                isHostMode: selectedMode == .host,
+                fullDiskAccess: fullDiskAccess,
+                preventSleep: $preventSleep,
+                autoRestoreOnBoot: $autoRestoreOnBoot,
+                onPreventSleep: { saveHostFlag(HostReadiness.preventSleepKey, $0) },
+                onAutoRestore: { saveHostFlag(HostReadiness.autoRestoreOnBootKey, $0) }
+            )
         case .mo:
             MoChoice()
+        case .done:
+            doneSummary
         }
     }
 
@@ -206,7 +258,8 @@ struct WelcomeView: View {
     ]
 
     private var connectControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
+            detectedAgentsStrip
             ForEach(Array(Self.parts.enumerated()), id: \.element.id) { i, part in
                 let ready = plan?.parts.first { $0.part == part.id }?.state != .changes && plan != nil
                 HStack(spacing: 10) {
@@ -217,24 +270,275 @@ struct WelcomeView: View {
                         } else {
                             Image(systemName: ready ? "checkmark" : part.icon)
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(ready ? Color.green : Color.secondary)
+                                .foregroundStyle(ready ? Theme.okText(scheme) : Color.secondary)
                         }
                     }
-                    .frame(width: 26, height: 26)
+                    .frame(width: 24, height: 24)
                     .animation(.spring(response: 0.35, dampingFraction: 0.6).delay(Double(i) * 0.08), value: ready)
                     Text(L.t(part.en, part.zh)).font(.system(size: 13))
                 }
             }
-            if let connectProblem {
-                Text(connectProblem).font(.system(size: 12)).foregroundStyle(Theme.amber)
+            if let guidance = dependencyGuidance {
+                dependencyBanner(message: guidance.message, command: guidance.command)
             }
+            if let connectProblem {
+                Text(connectProblem)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.amberText(scheme))
+            }
+        }
+    }
+
+    private var detectedAgentsStrip: some View {
+        HStack(spacing: 8) {
+            agentChip(.claude, installed: plan?.agents != nil ? plan?.hasClaude : nil)
+            agentChip(.agy, installed: plan?.agents != nil ? plan?.hasAgy : nil)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private func agentChip(_ agent: AgentKind, installed: Bool?) -> some View {
+        let isInstalled = installed == true
+        return HStack(spacing: 5) {
+            BrandGlyphMark(glyph: agent.brandGlyph, size: 12)
+                .foregroundStyle(isInstalled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+            Text(agent.displayName)
+                .font(.system(size: 11.5, weight: isInstalled ? .semibold : .medium))
+                .foregroundStyle(isInstalled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            if let installed {
+                Image(systemName: installed ? "checkmark.circle.fill" : "circle.dashed")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(installed ? AnyShapeStyle(Theme.okText(scheme)) : AnyShapeStyle(.tertiary))
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background(
+            Capsule().fill(isInstalled
+                ? Color.green.opacity(scheme == .dark ? 0.14 : 0.09)
+                : Color.primary.opacity(scheme == .dark ? 0.06 : 0.04))
+        )
+        .overlay(
+            Capsule().strokeBorder(isInstalled
+                ? Color.green.opacity(scheme == .dark ? 0.28 : 0.22)
+                : Theme.hairline(scheme), lineWidth: 0.5)
+        )
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+
+    private var dependencyGuidance: (message: String, command: String)? {
+        guard let plan else { return nil }
+        let missingTmux = plan.missingTmux
+        let missingAllAgents = plan.agents != nil && !plan.hasAnyAgent
+        guard missingTmux || missingAllAgents else { return nil }
+        if missingTmux && missingAllAgents {
+            return (
+                L.t("Install tmux and a coding assistant (Claude Code or Antigravity) to track sessions.",
+                    "先装上 tmux 和编码助手（Claude Code 或 Antigravity），就能开始追踪会话。"),
+                "brew install tmux"
+            )
+        }
+        if missingTmux {
+            return (
+                L.t("tmux isn't installed yet. Install it so sessions survive disconnects.",
+                    "还没安装 tmux，装上后会话断了才能找回来。"),
+                "brew install tmux"
+            )
+        }
+        return (
+            L.t("No coding assistant found yet. Install Claude Code or Antigravity to get started.",
+                "还没检测到编码助手，装上 Claude Code 或 Antigravity 就能开始。"),
+            "brew install --cask antigravity-cli"
+        )
+    }
+
+    private func dependencyBanner(message: String, command: String) -> some View {
+        let isCopied = copiedCommand == command
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.amberText(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+                copiedCommand = command
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    if copiedCommand == command { copiedCommand = nil }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(command)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: isCopied ? Icons.copied : Icons.copy)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
+                    Text(isCopied ? L.t("Copied", "已复制") : L.t("Copy", "复制"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised(scheme).opacity(0.85)))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressStyle())
+            .focusable(false)
+            .handCursor()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
+    }
+
+    // MARK: Assistant & Mode
+
+    private var assistantControls: some View {
+        VStack(spacing: 10) {
+            ChoiceCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(L.t("Assistant", "默认助手"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                        Spacer(minLength: 6)
+                        AgentSlidingSwitch(
+                            selection: Binding(
+                                get: { selectedAgent },
+                                set: { chooseAgent($0) }
+                            ),
+                            style: .compact
+                        )
+                    }
+                    Text(assistantCaption)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ChoiceCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(L.t("Moss mode", "Moss 模式"))
+                            .font(.system(size: 13, weight: .semibold))
+                        Spacer(minLength: 6)
+                        MossModeSlidingSwitch(
+                            selection: Binding(
+                                get: { selectedMode },
+                                set: { chooseMode($0) }
+                            )
+                        )
+                    }
+                    Text(selectedMode == .steward
+                         ? L.t("Watches sessions and asks before acting.",
+                               "只管会话，动手前先征求你同意。")
+                         : L.t("Allows remote control for this Mac; ideal for always-on Macs.",
+                               "可远程管理这台 Mac，适合常开设备。"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(selectedMode == .host ? AnyShapeStyle(MossModeTone.hostInk(scheme)) : AnyShapeStyle(Theme.caption))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var assistantCaption: String {
+        if let plan, plan.agents != nil {
+            if plan.hasAgy && !plan.hasClaude {
+                return L.t("Antigravity is installed — preselected for new sessions and Moss.",
+                           "已检测到 Antigravity，默认用于新会话和 Moss。")
+            }
+            if plan.hasClaude && !plan.hasAgy {
+                return L.t("Claude Code is installed — preselected for new sessions and Moss.",
+                           "已检测到 Claude Code，默认用于新会话和 Moss。")
+            }
+        }
+        return L.t("Used for new sessions and Moss.", "新建会话与 Moss 都默认用它。")
+    }
+
+    private var doneSummary: some View {
+        HStack(spacing: 8) {
+            MossIdentityPill(backend: selectedAgent, mode: selectedMode)
+            if shortcut != .none {
+                Text(shortcut.display)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5))
+            }
+        }
+    }
+
+    private func chooseAgent(_ next: AgentKind) {
+        userPickedAgent = true
+        selectedAgent = next
+        model.defaultAgent = next
+        guard live, let client = model.client else { return }
+        Task {
+            try? await client.setDefaultAgent(next)
+            try? await client.setConfig(AgentKind.mossBackendConfigKey, next.rawValue)
+        }
+    }
+
+    private func chooseMode(_ next: MossMode) {
+        if next == .host, selectedMode != .host, live {
+            showHostSetupSheet = true
+            return
+        }
+        userPickedMode = true
+        selectedMode = next
+        guard live, let client = model.client else { return }
+        Task {
+            try? await client.setMossMode(next)
+            await model.refreshMossStatus()
+        }
+    }
+
+    private func saveHostFlag(_ key: String, _ on: Bool) {
+        guard live, let client = model.client else { return }
+        Task {
+            try? await client.setConfig(key, on ? "true" : "false")
+        }
+    }
+
+    private func loadAssistantDefaults() async {
+        guard live, let client = model.client else { return }
+        if !userPickedMode {
+            let loadedMode = await client.mossMode()
+            selectedMode = loadedMode
+        }
+        if let rawSleep = try? await client.config(HostReadiness.preventSleepKey) {
+            preventSleep = HostReadiness.boolValue(rawSleep, default: false)
+        }
+        if let rawRestore = try? await client.config(HostReadiness.autoRestoreOnBootKey) {
+            autoRestoreOnBoot = HostReadiness.boolValue(rawRestore, default: false)
         }
     }
 
     private func refreshPlan() async {
         guard live, let client = model.client else { return }
         if let fresh = try? await client.installPlan() {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { plan = fresh }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                plan = fresh
+                if !userPickedAgent, fresh.agents != nil {
+                    let preferred = fresh.preferredAgent
+                    selectedAgent = preferred
+                    model.defaultAgent = preferred
+                }
+            }
         }
         tick()
     }
@@ -311,8 +615,8 @@ struct WelcomeView: View {
 
     private var footer: some View {
         // Back on the left, the choices on the right; where you are shows
-        // above the title (4/7), so no dots here to crowd the button.
-        HStack(spacing: 14) {
+        // above the title (4/8), so no dots here to crowd the button.
+        HStack(spacing: 10) {
             if flow.canGoBack, flow.step != .done {
                 Button(L.t("Back", "上一步")) { move(forward: false) { $0.back() } }
                     .buttonStyle(.plain)
@@ -321,11 +625,17 @@ struct WelcomeView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
                     .handCursor()
-            } else {
+            } else if flow.step != .done || selectedMode != .host {
                 StepDots(flow: flow)
             }
-            Spacer(minLength: 8)
-            if pending != nil, !connecting, !asking {
+            Spacer(minLength: 6)
+            if flow.step == .done, selectedMode == .host {
+                SoftButton(title: L.t("Connect Slack…", "连接 Slack…"),
+                           icon: "bubble.left.and.bubble.right") {
+                    WelcomeSound.finish()
+                    openSlackSettings()
+                }
+            } else if pending != nil, !connecting, !asking {
                 Button(L.t("Later", "以后再说")) { move(forward: true) { $0.skipStep() } }
                     .buttonStyle(.plain)
                     .focusable(false)
@@ -342,12 +652,22 @@ struct WelcomeView: View {
                     WelcomeSound.finish()
                     close(openPanel: true)
                 } else {
+                    if flow.step == .assistant, !userPickedAgent {
+                        chooseAgent(selectedAgent)
+                    }
                     move(forward: true) { $0.next() }
                 }
             }
             .disabled(connecting || asking)
             .keyboardShortcut(.defaultAction)
         }
+    }
+
+    private func openSlackSettings() {
+        SettingsView.show(.slack)
+        openWindow(id: "settings")
+        SettingsWindow.bringToFront()
+        close(openPanel: false)
     }
 
     private var primaryTitle: String {
@@ -403,6 +723,7 @@ struct WelcomeView: View {
                 .animation(.easeInOut(duration: 0.5), value: flow.step)
             WelcomeStage(step: flow.step, dark: scheme == .dark, hits: shortcutHits,
                          shortcut: shortcut, ready: plan?.isReady == true,
+                         agent: selectedAgent, mode: selectedMode,
                          still: live ? nil : 2.0)
                 .id(flow.step)
                 .scaleEffect(shown ? 1 : 0.94)
@@ -420,6 +741,10 @@ struct WelcomeView: View {
         switch flow.step {
         case .welcome, .done: return [c(1.0, 0.86, 0.80), c(0.99, 0.94, 0.90)]
         case .tools: return [c(0.86, 0.90, 1.0), c(0.94, 0.96, 1.0)]
+        case .assistant:
+            return selectedMode == .host
+                ? [c(1.0, 0.87, 0.82), c(0.99, 0.95, 0.92)]
+                : [c(0.87, 0.92, 0.99), c(0.95, 0.97, 1.0)]
         case .workspace: return [c(0.99, 0.92, 0.80), c(1.0, 0.96, 0.91)]
         case .shortcut: return [c(0.90, 0.86, 1.0), c(0.96, 0.94, 1.0)]
         case .startup: return [c(1.0, 0.87, 0.87), c(1.0, 0.94, 0.93)]
@@ -487,7 +812,7 @@ private struct BigButton: View {
         .buttonStyle(PressStyle())
         .focusable(false)
         .handCursor()
-        .onHover { inside in withAnimation(.easeOut(duration: 0.15)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.15)) { hovering = inside } }
     }
 }
 
@@ -589,16 +914,25 @@ private struct ShortcutChoice: View {
     }
 }
 
-/// Open at login (suggested on: the one time we ask, A8) and notifications.
+/// Open at login (suggested on: the one time we ask, A8), notifications,
+/// and compact Host Mac readiness when Host mode was chosen.
 private struct StartupChoice: View {
     let live: Bool
+    var isHostMode = false
+    var fullDiskAccess: Grant = .unknown
+    @Binding var preventSleep: Bool
+    @Binding var autoRestoreOnBoot: Bool
+    var onPreventSleep: (Bool) -> Void = { _ in }
+    var onAutoRestore: (Bool) -> Void = { _ in }
+
     @State private var openAtLogin = true
     /// A change is on its way to the system: the switch waits for it.
     @State private var loginBusy = false
+    @Environment(\.colorScheme) private var scheme
     private var status: NotificationStatus { NotificationStatus.shared }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             ChoiceCard {
                 HStack(spacing: 10) {
                     Image(systemName: "power").foregroundStyle(Theme.brand).frame(width: 22)
@@ -623,7 +957,7 @@ private struct StartupChoice: View {
                     Spacer()
                     switch status.auth {
                     case .allowed:
-                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(.green)
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(Theme.okText(scheme))
                             .transition(.scale.combined(with: .opacity))
                     case .denied:
                         SoftButton(title: L.t("Settings", "去设置"), icon: "gearshape") { NotificationStatus.openSystemSettings() }
@@ -632,6 +966,54 @@ private struct StartupChoice: View {
                     }
                 }
                 .animation(.spring(response: 0.35, dampingFraction: 0.6), value: status.auth)
+            }
+            if isHostMode {
+                ChoiceCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "internaldrive").foregroundStyle(Theme.brand).frame(width: 18)
+                            Text(L.t("Full Disk Access", "完全磁盘访问权限"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Spacer(minLength: 4)
+                            if fullDiskAccess == .allowed {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Theme.okText(scheme))
+                                    Text(L.t("Allowed", "已允许"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
+                                    if live { NSWorkspace.shared.open(Opener.fullDiskAccessSettings) }
+                                }
+                                .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
+                            }
+                        }
+                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+                        HStack(spacing: 8) {
+                            Image(systemName: "cup.and.saucer").foregroundStyle(.secondary).frame(width: 18)
+                            Text(L.t("Keep Mac awake", "防止 Mac 休眠"))
+                                .font(.system(size: 12.5, weight: .medium))
+                            Spacer(minLength: 4)
+                            Toggle("", isOn: $preventSleep)
+                                .toggleStyle(.switch).labelsHidden().controlSize(.mini).cursor(.pointingHand)
+                                .onChange(of: preventSleep) { _, on in onPreventSleep(on) }
+                        }
+                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).frame(width: 18)
+                            Text(L.t("Auto-restore after restart", "重启后自动恢复会话"))
+                                .font(.system(size: 12.5, weight: .medium))
+                            Spacer(minLength: 4)
+                            Toggle("", isOn: $autoRestoreOnBoot)
+                                .toggleStyle(.switch).labelsHidden().controlSize(.mini).cursor(.pointingHand)
+                                .onChange(of: autoRestoreOnBoot) { _, on in onAutoRestore(on) }
+                        }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .onAppear {

@@ -26,13 +26,16 @@ import Testing
         #expect(m.card == nil)
     }
 
-    @Test func anotherBadgeSwitchesTheCardAtOnce() {
+    @Test func anotherBadgeWaitsForDwellBeforeSwitchingTheCard() {
         var m = Machine()
         _ = m.entered("A")
         _ = m.showFired("A")
         _ = m.left("A")
         let effect = m.entered("B")
-        #expect(effect == .showNow("B"))
+        #expect(effect == .showLater("B"))
+        #expect(m.card == "A", "briefly brushing B keeps A steady until dwell fires")
+        let switched = m.showFired("B")
+        #expect(switched)
         #expect(m.card == "B")
     }
 

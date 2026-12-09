@@ -30,11 +30,11 @@ extension AppModel {
         return status.enabled && status.running && mossDesk.canTalk
     }
 
-    /// "Ask Moss to fix it": the details go to Moss, and the Moss page opens.
+    /// "Ask Moss to fix it": the details go to Moss, and the Moss page opens
+    /// (or a notice directs to Terminal/Slack in Host mode).
     func askMossToFix(_ notice: FailureNotice) {
         failures.dismiss(notice.id)
-        sayToMoss(notice.mossText)
-        showMoss()
+        handOffToMoss(notice.mossText)
     }
 }
 
@@ -108,7 +108,11 @@ struct FailureNoticeView: View {
                         model.askMossToFix(notice)
                     }
                     .focusable(false)
-                    .tip(L.t("Sends Moss what happened, then opens the Moss page.", "把经过发给 Moss，再打开 Moss 页。"))
+                    .tip(model.isMossHostMode
+                         ? L.t("Sends Moss what happened; view the reply in Terminal or Slack.",
+                               "把经过发给 Moss，在终端或 Slack 查看回复。")
+                         : L.t("Sends Moss what happened, then opens the Moss page.",
+                               "把经过发给 Moss，再打开 Moss 页。"))
                     .accessibilityLabel(L.t("Ask Moss to fix it", "交给 Moss 处理"))
                 }
             }

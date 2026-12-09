@@ -9,18 +9,33 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use moss_core::agent::HookKind;
+use moss_core::agy_hooks_json;
 use moss_core::managed_block;
 use moss_core::settings_json::{self, to_claude_string};
 use serde_json::{json, Value};
 
 use super::files::{self, read_optional, Change, Removal};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SetupAgent {
+    #[default]
+    All,
+    Claude,
+    Agy,
+}
+
 pub struct Options {
     pub dry_run: bool,
     pub yes: bool,
     pub uninstall: bool,
+    pub agent: SetupAgent,
     pub settings: Option<PathBuf>,
     pub zshrc: Option<PathBuf>,
+    /// Skip installing/removing the bundled `cc-moss-toolkit` skill.
+    pub no_skills: bool,
+    /// Only install/update (or uninstall) the bundled `cc-moss-toolkit` skill.
+    pub skills_only: bool,
     /// Say nothing when there is nothing to do (`install --dry-run --json`).
     pub quiet: bool,
 }
@@ -32,29 +47,84 @@ pub(super) const ZSH_TAG: &str = "cc-moss";
 pub fn run(opts: Options) -> Result<()> {
     let mut changes = Vec::new();
     let mut notes = Vec::new();
-    if let Some(c) = settings_change(&opts)? {
-        changes.push(c);
+    if opts.skills_only {
+        let (skill_changes, skill_notes) = if opts.uninstall {
+            super::skills::uninstall_changes(opts.agent)?
+        } else {
+            super::skills::install_changes(opts.agent)?
+        };
+        changes.extend(skill_changes);
+        notes.extend(skill_notes);
+        if changes.is_empty() {
+            for n in &notes {
+                println!("{n}");
+            }
+            if notes.is_empty() && !opts.quiet {
+                println!(
+                    "{}",
+                    if opts.uninstall {
+                        tr!(
+                            "No managed cc-moss-toolkit skill to remove.",
+                            "没有需要移除的 cc-moss-toolkit skill。"
+                        )
+                    } else {
+                        tr!(
+                            "cc-moss-toolkit skill is already up to date.",
+                            "cc-moss-toolkit skill 已是最新。"
+                        )
+                    }
+                );
+            }
+            return Ok(());
+        }
+        if files::apply(&changes, &notes, opts.dry_run, opts.yes, "setup")? && !opts.dry_run {
+            super::skills::prune_empty_dirs(&changes);
+        }
+        return Ok(());
     }
-    if let Some(c) = zshrc_change(&opts)? {
-        changes.push(c);
+    let do_claude = opts.agent != SetupAgent::Agy;
+    let do_agy = opts.agent != SetupAgent::Claude;
+    if do_claude {
+        if let Some(c) = settings_change(&opts)? {
+            changes.push(c);
+        }
     }
-    let place = super::alias::Place::detect()?;
-    let (alias_changes, alias_notes) = if opts.uninstall {
-        super::alias::uninstall_changes(&place, false)?
-    } else {
-        super::alias::default_changes(&place)?
-    };
-    let linking = !opts.uninstall && !alias_changes.is_empty();
-    changes.extend(alias_changes);
-    notes.extend(alias_notes);
-    // `t` is a link in ~/.local/bin now, so that directory must be on PATH.
-    // For zsh, setup adds the same PATH-only block install uses (shown in the
-    // diff like everything else); other shells get a one-line hint.
-    let paths = super::install::Paths::detect()?;
-    if super::install::zsh_in_use(&paths) {
-        changes.extend(zshenv_change(&opts, &paths)?);
-    } else if linking {
-        notes.extend(super::alias::path_hint(&place));
+    if do_agy {
+        if let Some(c) = agy_hooks_change(&opts)? {
+            changes.push(c);
+        }
+    }
+    if !opts.no_skills && opts.settings.is_none() {
+        let (skill_changes, skill_notes) = if opts.uninstall {
+            super::skills::uninstall_changes(opts.agent)?
+        } else {
+            super::skills::install_changes(opts.agent)?
+        };
+        changes.extend(skill_changes);
+        notes.extend(skill_notes);
+    }
+    if do_claude {
+        if let Some(c) = zshrc_change(&opts)? {
+            changes.push(c);
+        }
+        let place = super::alias::Place::detect()?;
+        let (alias_changes, alias_notes) = if opts.uninstall {
+            super::alias::uninstall_changes(&place, false)?
+        } else {
+            super::alias::default_changes(&place)?
+        };
+        let linking = !opts.uninstall && !alias_changes.is_empty();
+        changes.extend(alias_changes);
+        notes.extend(alias_notes);
+        // `t` is a link in ~/.local/bin now, so that directory must be on PATH.
+        // For zsh, setup adds the same PATH-only block install uses (shown in the
+        // diff like everything else); other shells get a one-line hint.
+        let paths = super::install::Paths::detect()?;
+        if super::install::zsh_in_use(&paths) {
+            changes.extend(zshenv_change(&opts, &paths)?);
+        } else if linking {
+            notes.extend(super::alias::path_hint(&place));
+        }
     }
     if changes.is_empty() {
         for n in &notes {
@@ -62,7 +132,12 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
     if files::apply(&changes, &notes, opts.dry_run, opts.yes, "setup")? {
-        settle_owned(&changes, opts.settings.as_deref())?;
+        if do_claude {
+            settle_owned(&changes, opts.settings.as_deref())?;
+        }
+        if !opts.dry_run {
+            super::skills::prune_empty_dirs(&changes);
+        }
     }
     Ok(())
 }
@@ -352,6 +427,111 @@ pub(super) enum HookStatus {
     },
 }
 
+/// Non-destructive update to Antigravity's `~/.gemini/config/hooks.json`.
+///
+/// In `SetupAgent::All` mode, hooks are installed only when `agy` is detected
+/// (or already configured with cc-moss hooks), and uninstalled whenever the
+/// file exists and contains the `"cc-moss"` entry. In `SetupAgent::Agy` mode,
+/// the file is always processed.
+pub(super) fn agy_hooks_change(opts: &Options) -> Result<Option<Change>> {
+    if opts.agent == SetupAgent::Claude {
+        return Ok(None);
+    }
+    let Some(raw_path) = agy_hooks_json::hooks_path() else {
+        if opts.agent == SetupAgent::Agy {
+            anyhow::bail!("HOME is not set; cannot locate ~/.gemini/config/hooks.json");
+        }
+        return Ok(None);
+    };
+    let path = fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    let original = read_optional(&path)?;
+    if opts.agent == SetupAgent::All {
+        if opts.uninstall {
+            let Some(text) = &original else {
+                return Ok(None);
+            };
+            let has_ours = serde_json::from_str::<Value>(text)
+                .ok()
+                .is_some_and(|doc| doc.get(agy_hooks_json::HOOK_KEY).is_some());
+            if !has_ours {
+                return Ok(None);
+            }
+        } else if super::launch::agy_bin().is_err() {
+            let has_ours = original.as_deref().is_some_and(|text| {
+                serde_json::from_str::<Value>(text)
+                    .ok()
+                    .is_some_and(|doc| doc.get(agy_hooks_json::HOOK_KEY).is_some())
+            });
+            if !has_ours {
+                return Ok(None);
+            }
+        }
+    }
+    let old_doc: Value = match &original {
+        Some(text) => serde_json::from_str(text).with_context(|| {
+            format!(
+                "{} is not valid JSON; refusing to modify it. Fix the file and run setup again",
+                path.display()
+            )
+        })?,
+        None => json!({}),
+    };
+    let new_doc = if opts.uninstall {
+        agy_hooks_json::uninstall(&old_doc)?
+    } else {
+        agy_hooks_json::install(&old_doc, &hook_exe()?)?
+    };
+    if new_doc == old_doc && (original.is_some() || opts.uninstall) {
+        if !opts.quiet && opts.agent == SetupAgent::Agy {
+            if opts.uninstall {
+                println!(
+                    "{}",
+                    tr!(
+                        format!("No cc-moss hooks in {}; nothing to remove.", path.display()),
+                        format!("{} 里没有 cc-moss 钩子，不用移除。", path.display())
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    tr!(
+                        format!(
+                            "cc-moss hooks in {} are already up to date.",
+                            path.display()
+                        ),
+                        format!("{} 里的 cc-moss 钩子已是最新。", path.display())
+                    )
+                );
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(Change {
+        remove: Removal::No,
+        link: None,
+        original,
+        new_text: to_claude_string(&new_doc),
+        done: if opts.uninstall {
+            tr!(
+                format!("Removed the cc-moss hooks from {}.", path.display()),
+                format!("已从 {} 移除 cc-moss 钩子。", path.display())
+            )
+        } else {
+            tr!(
+                format!(
+                    "Installed the cc-moss hooks in {}. New Antigravity sessions will check in automatically.",
+                    path.display()
+                ),
+                format!(
+                    "已在 {} 装好 cc-moss 钩子，之后新开的 Antigravity 会话会自动登记。",
+                    path.display()
+                )
+            )
+        },
+        path,
+    }))
+}
+
 pub(super) fn hook_status() -> Result<HookStatus> {
     let path = default_settings_path()?;
     let path = fs::canonicalize(&path).unwrap_or(path);
@@ -366,12 +546,42 @@ pub(super) fn hook_status() -> Result<HookStatus> {
         }
     }
     let missing = settings_json::missing_hooks(&doc);
-    if !missing.is_empty() && missing.len() < moss_core::agent::HookKind::ALL.len() {
+    if !missing.is_empty() && missing.len() < HookKind::CLAUDE.len() {
         return Ok(HookStatus::Incomplete(
             missing.into_iter().map(settings_json::event_name).collect(),
         ));
     }
     Ok(if settings_json::install(&doc, &hook_exe()?)? == doc {
+        HookStatus::Current
+    } else {
+        HookStatus::Outdated
+    })
+}
+
+pub(super) fn agy_hook_status() -> Result<HookStatus> {
+    let path = agy_hooks_json::hooks_path()
+        .context("HOME is not set; cannot locate ~/.gemini/config/hooks.json")?;
+    let path = fs::canonicalize(&path).unwrap_or(path);
+    let Some(text) = read_optional(&path)? else {
+        return Ok(HookStatus::Outdated);
+    };
+    let doc: Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    for bin in agy_hooks_json::hook_binaries(&doc) {
+        if let Some(missing) = unusable(&bin) {
+            return Ok(HookStatus::Broken { path: bin, missing });
+        }
+    }
+    let missing = agy_hooks_json::missing_hooks(&doc);
+    if !missing.is_empty() && missing.len() < HookKind::AGY.len() {
+        return Ok(HookStatus::Incomplete(
+            missing
+                .into_iter()
+                .filter_map(agy_hooks_json::event_name)
+                .collect(),
+        ));
+    }
+    Ok(if agy_hooks_json::install(&doc, &hook_exe()?)? == doc {
         HookStatus::Current
     } else {
         HookStatus::Outdated

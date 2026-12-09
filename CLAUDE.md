@@ -14,8 +14,7 @@ cc-moss does the same for your Claude Code sessions: crashes and reboots happen,
 | `crates/cc-moss` | The `cc-moss` binary and the picker |
 | `docs/assets/` | README images (banner, picker screenshots rendered from demo data) |
 | `site/` | The website at cc-moss.larrykoo.com: static pages built by `build.mjs` (one per language, plus Markdown for agents) served by a Cloudflare Worker (`worker/`: content negotiation, `/mcp`); deployed by `.github/workflows/site.yml` |
-| `.sdd/` | Spec-driven development archive (config, per-iteration designs, plans, specs) |
-| `.sdd/001-cli/` | Stage 1: terminal edition |
+| `.sdd/` | Spec-driven development archive (config, `design-voice.md`, active iterations, `archive/` for completed ones) |
 | `packaging/homebrew/` | Homebrew formula template; `release.yml` renders it into `larrykoo711/homebrew-tap` |
 | `.github/` | CI, release, issue forms |
 
@@ -33,7 +32,7 @@ cc-moss does the same for your Claude Code sessions: crashes and reboots happen,
 
 - Words people read in the app and on the site are written for everyday users: plain words, no jargon, sentence
   case in English, native English rather than a translation of the Chinese. The full rules and examples are in
-  `.sdd/002-menubar/notes/design-voice.md`.
+  `.sdd/design-voice.md`.
 - The website shows people a home page with a plain FAQ, and a Changelog timeline (`/changelog/`, user 2026-10-20), nothing more.
   The Changelog's words are written for people in `site/src/changelog.json`, not copied from `CHANGELOG.md`; every
   release adds its entry (a test checks every `CHANGELOG.md` version has one with the same date). Detail for AI assistants lives where people

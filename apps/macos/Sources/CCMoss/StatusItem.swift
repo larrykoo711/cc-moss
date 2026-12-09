@@ -58,6 +58,7 @@ final class StatusItemController {
 /// without a title bar; `close()` (Esc in the panel, opening Settings) only hides it.
 final class KeyPanel: NSPanel {
     var onClose: (() -> Void)?
+    var onCancel: (() -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -68,6 +69,7 @@ final class KeyPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if onCancel?() == true { return }
         close()
     }
 }
@@ -83,6 +85,7 @@ final class PanelController {
 
     private let model: AppModel
     private var window: KeyPanel?
+    private var host: NSView?
     private var monitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
     /// A click on the status button first takes the key away from the
@@ -124,24 +127,37 @@ final class PanelController {
     }
 
     func show() {
+        let wasShown = isShown
+        if !wasShown {
+            isShown = true
+            onVisibilityChange?(true)
+        }
         let panel = window ?? makeWindow()
         window = panel
         // Its size is picked as it opens, never while it's open.
-        if !isShown, let visible = screen()?.visibleFrame {
+        if !wasShown, let visible = screen()?.visibleFrame {
             let height = model.sizePanel(visible: visible.height)
             if abs(panel.frame.height - height) > 0.5 {
                 panel.setContentSize(NSSize(width: Theme.panelWidth, height: height))
             }
         }
         position(panel)
+        // Lay out the freshly awakened panel before ordering it front so
+        // waking from background hibernation never flashes a blank frame.
+        if !wasShown {
+            if let host {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+            }
+            panel.contentView?.needsLayout = true
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
         // Key without activating the app: the search field takes typing at
         // once and the app you were in stays frontmost.
         panel.makeKeyAndOrderFront(nil)
         panel.invalidateShadow()
-        guard !isShown else { return }
-        isShown = true
+        guard !wasShown else { return }
         startWatching(panel)
-        onVisibilityChange?(true)
     }
 
     func hide(_ reason: String = "asked") {
@@ -189,6 +205,11 @@ final class PanelController {
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
         panel.animationBehavior = .utilityWindow
         panel.onClose = { [weak self] in self?.didHide() }
+        panel.onCancel = { [weak model] in
+            guard let model, model.mentionHover != nil else { return false }
+            model.resetMentionHover()
+            return true
+        }
 
         // Frosted glass behind the panel's own near-opaque surface, rounded.
         let glass = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
@@ -197,7 +218,7 @@ final class PanelController {
         glass.state = .active
         glass.maskImage = Self.roundedMask(radius: Self.cornerRadius)
         glass.autoresizingMask = [.width, .height]
-        let host = NSHostingView(rootView: PanelView(model: model)
+        let host = NSHostingView(rootView: PanelView(model: model, hibernateWhenHidden: true)
             .environment(\.closePanel) { [weak self] in self?.hide("closed from inside (Esc, opened something)") }
             .followsLanguage())
         host.frame = glass.bounds
@@ -207,6 +228,7 @@ final class PanelController {
         host.layer?.cornerCurve = .continuous
         host.layer?.masksToBounds = true
         glass.addSubview(host)
+        self.host = host
         panel.contentView = glass
         return panel
     }
@@ -378,6 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // An update can take Accessibility away; the panel says so.
         PermissionCenter.shared.checkAtLaunch(terminals: model.terminals)
         startLanguage()
+        startSlackPresence()
         // The first-run welcome, once (T4.2).
         WelcomeWindow.openPanel = { [weak self] in self?.panel?.show() }
         // A moment after launch, once the menu bar icon has settled.
@@ -395,6 +418,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LanguageState.shared.onChange = { [weak self] in self?.model.relocate() }
         guard let client = model.client else { return }
         Task { await LanguageState.shared.load(from: client) }
+    }
+
+    /// Lightweight macOS presence monitor for Slack auto-routing when enabled.
+    private func startSlackPresence() {
+        SlackPresenceMonitor.shared.attach { [weak self] in self?.model.stateDir }
+        guard let client = model.client else { return }
+        Task {
+            let cfg = await client.slackConfig()
+            SlackPresenceMonitor.shared.update(enabled: cfg.enabled && cfg.presenceRoute, awayAfterMinutes: cfg.awayAfterMinutes)
+        }
     }
 
     /// Opened again (Spotlight, `open -a cc-moss`, the Dock icon when it
@@ -472,6 +505,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// after a click, with Settings closed, quit the whole app.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        SlackPresenceMonitor.shared.stop()
     }
 
     /// Where an alert would go right now (A23).

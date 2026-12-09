@@ -1,0 +1,7 @@
+allowBuilds:
+  '@parcel/watcher': false
+  esbuild: true
+  workerd: true
+overrides:
+  # miniflare@5.x (via wrangler) pins ws@8.21.0 (GHSA-37g9-w4hg-h9qr, fixed in >=8.23.0).
+  ws: ">=8.23.0"

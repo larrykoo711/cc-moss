@@ -4,24 +4,44 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::agent::AgentKind;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub claude: ClaudeConfig,
+    pub agy: AgyConfig,
     pub naming: NamingConfig,
     pub tmux: TmuxConfig,
     pub ui: UiConfig,
     pub update: UpdateConfig,
     pub ask: AskConfig,
     pub moss: MossConfig,
+    pub host: HostConfig,
     pub sessions: SessionsConfig,
+    pub slack: SlackConfig,
+    pub web: WebConfig,
     /// Native aliases: `name = "subcommand args…"` (see [`crate::aliases`]).
     /// An entry that is not a string is skipped (doctor names it) instead of
     /// making the whole file unreadable for every command.
     #[serde(deserialize_with = "string_entries")]
     pub aliases: BTreeMap<String, String>,
+}
+
+impl Config {
+    /// Whether `moss-kube` (Host digital-teammate mode) is active:
+    /// strictly requires BOTH `moss.enabled = true` AND `moss.mode = host`.
+    pub fn is_moss_kube_enabled(&self) -> bool {
+        self.moss.is_kube_enabled()
+    }
+
+    /// Whether the daemon's embedded localhost Web Console is permitted to run:
+    /// requires `moss-kube` active (`moss.enabled && moss.mode == host`) AND `web.enabled`.
+    pub fn is_web_console_enabled(&self) -> bool {
+        self.is_moss_kube_enabled() && self.web.enabled
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +52,19 @@ pub struct ClaudeConfig {
     /// How `cc-moss new` starts a session: in bypass mode unless set to `default`.
     pub permission_mode: PermissionMode,
     /// Where Claude Code keeps its files when `CLAUDE_CONFIG_DIR` is set in
+    /// your shell: the daemon starts at login without your shell's
+    /// environment, so Moss's fence learns the folder from here.
+    pub config_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgyConfig {
+    /// Extra arguments for every `cc-moss new --agent agy`.
+    pub default_args: Vec<String>,
+    /// How `cc-moss new --agent agy` starts a session: in bypass mode unless set to `default`.
+    pub permission_mode: PermissionMode,
+    /// Where Antigravity keeps its config when `GEMINI_CONFIG_DIR` is set in
     /// your shell: the daemon starts at login without your shell's
     /// environment, so Moss's fence learns the folder from here.
     pub config_dir: Option<String>,
@@ -120,12 +153,37 @@ impl Default for AskConfig {
     }
 }
 
+/// `[moss] mode`: how much autonomy Moss has.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MossMode {
+    /// Restricted workspace sandbox; acts on sessions through `moss act`.
+    #[default]
+    Steward,
+    /// Full host control with minimal anti-self-sabotage guardrails.
+    Host,
+}
+
+impl MossMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MossMode::Steward => "steward",
+            MossMode::Host => "host",
+        }
+    }
+}
+
 /// `[moss]`: the resident session the daemon looks after.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct MossConfig {
     /// On by default; off means the daemon ends Moss and leaves it off.
     pub enabled: bool,
+    /// Which AI coding agent runs Moss (`claude` or `agy`).
+    #[serde(alias = "agent")]
+    pub backend: AgentKind,
+    /// Autonomy level for Moss (`steward` or `host`).
+    pub mode: MossMode,
     /// Tell Moss when other sessions need you, drop or finish (on by default).
     pub digest: bool,
     /// Let Moss have the daemon carry out its fixes (`moss act`).
@@ -140,10 +198,20 @@ pub struct MossConfig {
     pub search_history: bool,
 }
 
+impl MossConfig {
+    /// Whether `moss-kube` (Host digital-teammate mode) is active:
+    /// strictly requires BOTH `moss.enabled = true` AND `moss.mode = host`.
+    pub fn is_kube_enabled(&self) -> bool {
+        self.enabled && self.mode == MossMode::Host
+    }
+}
+
 impl Default for MossConfig {
     fn default() -> Self {
         MossConfig {
             enabled: true,
+            backend: AgentKind::Claude,
+            mode: MossMode::Steward,
             digest: true,
             actions: true,
             daily_checkup: true,
@@ -153,10 +221,34 @@ impl Default for MossConfig {
     }
 }
 
-/// `[sessions]`: how the list of sessions is kept tidy.
+/// `[host]`: always-on Host Mac keep-awake and post-reboot auto-recovery settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct HostConfig {
+    /// Keep the Mac awake while the daemon runs via `caffeinate -i -s -w <pid>` (no sudo).
+    pub prevent_sleep: bool,
+    /// Automatically restore interrupted sessions once after a macOS reboot (opt-in for 24/7 Host Macs).
+    pub auto_restore_on_boot: bool,
+    /// Maximum number of interrupted sessions to auto-restore on boot (1..=32, default 8).
+    pub auto_restore_limit: u32,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        HostConfig {
+            prevent_sleep: false,
+            auto_restore_on_boot: false,
+            auto_restore_limit: DEFAULT_AUTO_RESTORE_LIMIT,
+        }
+    }
+}
+
+/// `[sessions]`: how sessions are created and kept tidy.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SessionsConfig {
+    /// Default agent for `cc-moss new` when `--agent` is omitted.
+    pub default_agent: AgentKind,
     /// Archive sessions that are not running and were last active this
     /// many days ago, at the daemon's daily tidy-up; 0 never does.
     pub archive_after_days: u32,
@@ -165,7 +257,92 @@ pub struct SessionsConfig {
 impl Default for SessionsConfig {
     fn default() -> Self {
         SessionsConfig {
+            default_agent: AgentKind::Claude,
             archive_after_days: crate::archive::DEFAULT_AFTER_DAYS,
+        }
+    }
+}
+
+/// `[slack]`: Slack App Socket Mode bridge and fail-closed authorization policy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SlackConfig {
+    /// Whether the daemon keeps the Slack Socket Mode bridge running.
+    pub enabled: bool,
+    /// Bound Slack Owner User ID (`U...` or `W...`). Empty means fail-closed deny all.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub owner_user_id: Option<String>,
+    /// Whether DMs from authorized users are accepted (fail-closed to Owner / allowlist).
+    pub allow_dm: bool,
+    /// Additional Slack User IDs allowed to interact (empty = Owner only).
+    #[serde(deserialize_with = "string_list_or_csv")]
+    pub allowed_user_ids: Vec<String>,
+    /// Slack Channel / Group IDs (`C...` / `G...`) where mentions are accepted.
+    #[serde(deserialize_with = "string_list_or_csv")]
+    pub allowed_channel_ids: Vec<String>,
+    /// Optional Slack Channel ID for proactive alerts; unset routes to Owner DM.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub alert_target: Option<String>,
+    /// Optional Slack Channel / Group ID (`C...` or `G...`) for routine ops,
+    /// alerts, and daily briefs; unset falls back to `alert_target` → Owner DM.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub home_channel_id: Option<String>,
+    /// Optional local quiet hours window (`HH:MM-HH:MM`, e.g. `23:00-08:00`)
+    /// during which proactive `HEARTBEAT.md` turns are suppressed.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub quiet_hours: Option<String>,
+    /// Route Steward-mode asks/alerts to Slack only when user is away/locked on Mac.
+    pub presence_route: bool,
+    /// Minutes of Mac inactivity before presence becomes away (1..=240).
+    pub away_after_minutes: u32,
+    /// Forward session questions (`AskUserQuestion` / permissions) in Steward mode.
+    /// In Host mode all session questions auto-forward to Owner DM regardless.
+    pub forward_ask: bool,
+    /// Independent kill switch for remote Host-mode commands (requires Owner + Host mode).
+    pub allow_host_commands: bool,
+    /// Post a brief intro when Moss joins a whitelisted Slack channel (default `false`).
+    #[serde(default)]
+    pub join_intro: bool,
+}
+
+impl Default for SlackConfig {
+    fn default() -> Self {
+        SlackConfig {
+            enabled: false,
+            owner_user_id: None,
+            allow_dm: true,
+            allowed_user_ids: Vec::new(),
+            allowed_channel_ids: Vec::new(),
+            alert_target: None,
+            home_channel_id: None,
+            quiet_hours: None,
+            presence_route: true,
+            away_after_minutes: 10,
+            forward_ask: true,
+            allow_host_commands: false,
+            join_intro: false,
+        }
+    }
+}
+
+/// `[web]`: embedded localhost HTTP/SSE Web Console server bound exclusively to `127.0.0.1`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Whether the daemon runs the embedded localhost Web Console server (default `true`).
+    pub enabled: bool,
+    /// Loopback TCP port (`1024..=65535`, or `0` for ephemeral test binding; default `17420`).
+    pub port: u16,
+    /// Automatically open the Web Console URL in the browser when the daemon starts (default `false`).
+    pub auto_open: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig {
+            enabled: true,
+            port: DEFAULT_WEB_PORT,
+            auto_open: false,
         }
     }
 }
@@ -229,19 +406,153 @@ where
         .collect())
 }
 
+fn opt_non_empty_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(d)?;
+    Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+fn string_list_or_csv<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrCsv {
+        List(Vec<String>),
+        Csv(String),
+    }
+    let raw = Option::<ListOrCsv>::deserialize(d)?;
+    let items = match raw {
+        None => Vec::new(),
+        Some(ListOrCsv::List(list)) => dedup_trimmed(list),
+        Some(ListOrCsv::Csv(csv)) => parse_id_list(&csv),
+    };
+    Ok(items)
+}
+
+fn dedup_trimmed(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let clean = item.trim().to_string();
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Split a comma/semicolon/whitespace-separated Slack ID list, trimming and deduplicating.
+pub fn parse_id_list(raw: &str) -> Vec<String> {
+    dedup_trimmed(
+        raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::to_string),
+    )
+}
+
+/// Valid Slack User ID: starts with `U` or `W`, 8–16 uppercase ASCII alphanumeric chars total.
+pub fn is_valid_slack_user_id(raw: &str) -> bool {
+    let s = raw.trim();
+    (8..=16).contains(&s.len())
+        && matches!(s.as_bytes().first(), Some(b'U' | b'W'))
+        && s.as_bytes()[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Valid Slack Channel / Conversation ID: starts with `C`, `D`, or `G`, 8–16 uppercase ASCII alphanumeric chars total.
+pub fn is_valid_slack_channel_id(raw: &str) -> bool {
+    let s = raw.trim();
+    (8..=16).contains(&s.len())
+        && matches!(s.as_bytes().first(), Some(b'C' | b'D' | b'G'))
+        && s.as_bytes()[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Valid Slack home channel / private group ID (`C...` or `G...`, reusing
+/// [`is_valid_slack_channel_id`]; DMs are rejected because unset already falls back to Owner DM).
+pub fn is_valid_slack_home_channel_id(raw: &str) -> bool {
+    let s = raw.trim();
+    is_valid_slack_channel_id(s) && matches!(s.as_bytes().first(), Some(b'C' | b'G'))
+}
+
+/// Parse a `HH:MM-HH:MM` 24-hour range into `(start_mins, end_mins)`.
+/// Endpoints must satisfy `00..=23`, `00..=59`, and `start != end`.
+pub fn parse_quiet_hours_hhmm(raw: &str) -> Option<(u16, u16)> {
+    let s = raw.trim();
+    let (start_str, end_str) = s.split_once('-')?;
+    let start = parse_hhmm_token(start_str)?;
+    let end = parse_hhmm_token(end_str)?;
+    if start == end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn parse_hhmm_token(raw: &str) -> Option<u16> {
+    let b = raw.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return None;
+    }
+    if !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return None;
+    }
+    let hour = u16::from(b[0] - b'0') * 10 + u16::from(b[1] - b'0');
+    let minute = u16::from(b[3] - b'0') * 10 + u16::from(b[4] - b'0');
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// Valid `slack.quiet_hours` value: `HH:MM-HH:MM` (`00..=23`, `00..=59`, `start != end`).
+pub fn is_valid_quiet_hours(raw: &str) -> bool {
+    parse_quiet_hours_hhmm(raw).is_some()
+}
+
 /// The keys `cc-moss config get|set` may touch. Everything else in the file
 /// is the user's to edit by hand.
 pub const KEYS: &[&str] = &[
     "ui.language",
     "claude.permission_mode",
+    "agy.permission_mode",
     "ask.enabled",
     "moss.enabled",
+    "moss.backend",
+    "moss.mode",
     "moss.digest",
     "moss.actions",
     "moss.daily_checkup",
     "moss.daily_brief",
     "moss.search_history",
+    "host.prevent_sleep",
+    "host.auto_restore_on_boot",
+    "host.auto_restore_limit",
+    "sessions.default_agent",
     "sessions.archive_after_days",
+    "slack.enabled",
+    "slack.owner_user_id",
+    "slack.allow_dm",
+    "slack.allowed_user_ids",
+    "slack.allowed_channel_ids",
+    "slack.alert_target",
+    "slack.home_channel_id",
+    "slack.quiet_hours",
+    "slack.presence_route",
+    "slack.away_after_minutes",
+    "slack.forward_ask",
+    "slack.allow_host_commands",
+    "slack.join_intro",
+    "web.enabled",
+    "web.port",
+    "web.auto_open",
     "update.check",
 ];
 
@@ -252,8 +563,14 @@ pub const READ_ONLY_KEYS: &[&str] = &["update.check"];
 /// What `ui.language` may be set to.
 pub const LANGUAGES: &[&str] = &["auto", "zh", "en"];
 
-/// What `claude.permission_mode` may be set to.
+/// What `claude.permission_mode` / `agy.permission_mode` may be set to.
 pub const PERMISSION_MODES: &[&str] = &["bypass", "default"];
+
+/// What `sessions.default_agent` / `moss.backend` may be set to.
+pub const AGENTS: &[&str] = &["claude", "agy"];
+
+/// What `moss.mode` may be set to.
+pub const MOSS_MODES: &[&str] = &["steward", "host"];
 
 /// What a true/false setting may be set to.
 pub const BOOLS: &[&str] = &["true", "false"];
@@ -261,11 +578,64 @@ pub const BOOLS: &[&str] = &["true", "false"];
 /// What a number of days may be: a whole number, 0 for never.
 pub const DAYS: &[&str] = &["0 (never)", "1", "…", "3650"];
 
+/// What `slack.away_after_minutes` may be.
+pub const AWAY_MINUTES: &[&str] = &["1", "…", "240"];
+
+/// What `host.auto_restore_limit` may be.
+pub const AUTO_RESTORE_LIMITS: &[&str] = &["1", "…", "32"];
+
+/// Default value for `host.auto_restore_limit`.
+pub const DEFAULT_AUTO_RESTORE_LIMIT: u32 = 8;
+
+/// Default localhost port for the embedded Web Console (`[web] port`).
+pub const DEFAULT_WEB_PORT: u16 = 17420;
+
+/// What `web.port` may be (`0` for ephemeral test binding, or `1024..=65535`).
+pub const WEB_PORTS: &[&str] = &["0 (ephemeral)", "1024", "…", "65535"];
+
+/// What `slack.owner_user_id` may be.
+pub const SLACK_USER_ID: &[&str] = &["U.../W... (8-16 uppercase alnum)", "empty"];
+
+/// What `slack.alert_target` may be.
+pub const SLACK_CHANNEL_ID: &[&str] = &["C.../D.../G... (8-16 uppercase alnum)", "empty"];
+
+/// What `slack.home_channel_id` may be.
+pub const SLACK_HOME_CHANNEL_ID: &[&str] = &["C.../G... (8-16 uppercase alnum)", "empty"];
+
+/// What `slack.quiet_hours` may be.
+pub const SLACK_QUIET_HOURS: &[&str] = &["HH:MM-HH:MM (24h, start != end)", "empty"];
+
+/// What `slack.allowed_user_ids` may be.
+pub const SLACK_USER_IDS: &[&str] = &["comma-separated U.../W... IDs", "empty"];
+
+/// What `slack.allowed_channel_ids` may be.
+pub const SLACK_CHANNEL_IDS: &[&str] = &["comma-separated C.../D.../G... IDs", "empty"];
+
 /// Keys stored as TOML integers (days).
 const DAY_KEYS: &[&str] = &["sessions.archive_after_days"];
 
+/// Keys stored as TOML integers (minutes).
+const MINUTE_KEYS: &[&str] = &["slack.away_after_minutes"];
+
+/// Keys stored as TOML integers (host auto-restore session count).
+const HOST_LIMIT_KEYS: &[&str] = &["host.auto_restore_limit"];
+
+/// Keys stored as TOML integers (TCP port).
+const PORT_KEYS: &[&str] = &["web.port"];
+
+/// Keys stored as TOML string arrays (comma-separated on the CLI).
+const LIST_KEYS: &[&str] = &["slack.allowed_user_ids", "slack.allowed_channel_ids"];
+
 /// The longest a number of days may be (ten years).
 const MAX_DAYS: u32 = 3650;
+
+/// Valid range for `slack.away_after_minutes`.
+const MIN_AWAY_MINUTES: u32 = 1;
+const MAX_AWAY_MINUTES: u32 = 240;
+
+/// Valid range for `host.auto_restore_limit`.
+const MIN_AUTO_RESTORE_LIMIT: u32 = 1;
+const MAX_AUTO_RESTORE_LIMIT: u32 = 32;
 
 /// Keys stored as TOML booleans rather than strings.
 const BOOL_KEYS: &[&str] = &[
@@ -276,6 +646,16 @@ const BOOL_KEYS: &[&str] = &[
     "moss.daily_checkup",
     "moss.daily_brief",
     "moss.search_history",
+    "host.prevent_sleep",
+    "host.auto_restore_on_boot",
+    "slack.enabled",
+    "slack.allow_dm",
+    "slack.presence_route",
+    "slack.forward_ask",
+    "slack.allow_host_commands",
+    "slack.join_intro",
+    "web.enabled",
+    "web.auto_open",
 ];
 
 /// Why a key or value is refused.
@@ -289,7 +669,7 @@ pub enum SettingError {
     ReadOnly,
 }
 
-/// The value as it is stored (trimmed, lowercase), if `key` may hold it.
+/// The value as it is stored, if `key` may hold it.
 pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
     if READ_ONLY_KEYS.contains(&key) {
         return Err(SettingError::ReadOnly);
@@ -300,16 +680,105 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
             _ => Err(SettingError::BadValue(DAYS)),
         };
     }
+    if MINUTE_KEYS.contains(&key) {
+        return match value.trim().parse::<u32>() {
+            Ok(n) if (MIN_AWAY_MINUTES..=MAX_AWAY_MINUTES).contains(&n) => Ok(n.to_string()),
+            _ => Err(SettingError::BadValue(AWAY_MINUTES)),
+        };
+    }
+    if HOST_LIMIT_KEYS.contains(&key) {
+        return match value.trim().parse::<u32>() {
+            Ok(n) if (MIN_AUTO_RESTORE_LIMIT..=MAX_AUTO_RESTORE_LIMIT).contains(&n) => {
+                Ok(n.to_string())
+            }
+            _ => Err(SettingError::BadValue(AUTO_RESTORE_LIMITS)),
+        };
+    }
+    if PORT_KEYS.contains(&key) {
+        return match value.trim().parse::<u16>() {
+            Ok(n) if n == 0 || n >= 1024 => Ok(n.to_string()),
+            _ => Err(SettingError::BadValue(WEB_PORTS)),
+        };
+    }
+    match key {
+        "slack.owner_user_id" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(String::new());
+            }
+            if is_valid_slack_user_id(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            return Err(SettingError::BadValue(SLACK_USER_ID));
+        }
+        "slack.alert_target" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(String::new());
+            }
+            if is_valid_slack_channel_id(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            return Err(SettingError::BadValue(SLACK_CHANNEL_ID));
+        }
+        "slack.home_channel_id" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(String::new());
+            }
+            if is_valid_slack_home_channel_id(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            return Err(SettingError::BadValue(SLACK_HOME_CHANNEL_ID));
+        }
+        "slack.quiet_hours" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(String::new());
+            }
+            if is_valid_quiet_hours(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            return Err(SettingError::BadValue(SLACK_QUIET_HOURS));
+        }
+        "slack.allowed_user_ids" => {
+            let ids = parse_id_list(value);
+            if ids.iter().all(|id| is_valid_slack_user_id(id)) {
+                return Ok(ids.join(","));
+            }
+            return Err(SettingError::BadValue(SLACK_USER_IDS));
+        }
+        "slack.allowed_channel_ids" => {
+            let ids = parse_id_list(value);
+            if ids.iter().all(|id| is_valid_slack_channel_id(id)) {
+                return Ok(ids.join(","));
+            }
+            return Err(SettingError::BadValue(SLACK_CHANNEL_IDS));
+        }
+        _ => {}
+    }
     let allowed = match key {
         "ui.language" => LANGUAGES,
-        "claude.permission_mode" => PERMISSION_MODES,
+        "claude.permission_mode" | "agy.permission_mode" => PERMISSION_MODES,
+        "sessions.default_agent" | "moss.backend" => AGENTS,
+        "moss.mode" => MOSS_MODES,
         "ask.enabled"
         | "moss.enabled"
         | "moss.digest"
         | "moss.actions"
         | "moss.daily_checkup"
         | "moss.daily_brief"
-        | "moss.search_history" => BOOLS,
+        | "moss.search_history"
+        | "host.prevent_sleep"
+        | "host.auto_restore_on_boot"
+        | "slack.enabled"
+        | "slack.allow_dm"
+        | "slack.presence_route"
+        | "slack.forward_ask"
+        | "slack.allow_host_commands"
+        | "slack.join_intro"
+        | "web.enabled"
+        | "web.auto_open" => BOOLS,
         _ => return Err(SettingError::UnknownKey),
     };
     let value = value.trim().to_ascii_lowercase();
@@ -331,21 +800,44 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "auto".into())),
         "claude.permission_mode" => Ok(config.claude.permission_mode.as_str().into()),
+        "agy.permission_mode" => Ok(config.agy.permission_mode.as_str().into()),
         "ask.enabled" => Ok(config.ask.enabled.to_string()),
         "moss.enabled" => Ok(config.moss.enabled.to_string()),
+        "moss.backend" => Ok(config.moss.backend.as_str().into()),
+        "moss.mode" => Ok(config.moss.mode.as_str().into()),
         "moss.digest" => Ok(config.moss.digest.to_string()),
         "moss.actions" => Ok(config.moss.actions.to_string()),
         "moss.daily_checkup" => Ok(config.moss.daily_checkup.to_string()),
         "moss.daily_brief" => Ok(config.moss.daily_brief.to_string()),
         "moss.search_history" => Ok(config.moss.search_history.to_string()),
+        "host.prevent_sleep" => Ok(config.host.prevent_sleep.to_string()),
+        "host.auto_restore_on_boot" => Ok(config.host.auto_restore_on_boot.to_string()),
+        "host.auto_restore_limit" => Ok(config.host.auto_restore_limit.to_string()),
+        "sessions.default_agent" => Ok(config.sessions.default_agent.as_str().into()),
         "sessions.archive_after_days" => Ok(config.sessions.archive_after_days.to_string()),
+        "slack.enabled" => Ok(config.slack.enabled.to_string()),
+        "slack.owner_user_id" => Ok(config.slack.owner_user_id.clone().unwrap_or_default()),
+        "slack.allow_dm" => Ok(config.slack.allow_dm.to_string()),
+        "slack.allowed_user_ids" => Ok(config.slack.allowed_user_ids.join(",")),
+        "slack.allowed_channel_ids" => Ok(config.slack.allowed_channel_ids.join(",")),
+        "slack.alert_target" => Ok(config.slack.alert_target.clone().unwrap_or_default()),
+        "slack.home_channel_id" => Ok(config.slack.home_channel_id.clone().unwrap_or_default()),
+        "slack.quiet_hours" => Ok(config.slack.quiet_hours.clone().unwrap_or_default()),
+        "slack.presence_route" => Ok(config.slack.presence_route.to_string()),
+        "slack.away_after_minutes" => Ok(config.slack.away_after_minutes.to_string()),
+        "slack.forward_ask" => Ok(config.slack.forward_ask.to_string()),
+        "slack.allow_host_commands" => Ok(config.slack.allow_host_commands.to_string()),
+        "slack.join_intro" => Ok(config.slack.join_intro.to_string()),
+        "web.enabled" => Ok(config.web.enabled.to_string()),
+        "web.port" => Ok(config.web.port.to_string()),
+        "web.auto_open" => Ok(config.web.auto_open.to_string()),
         "update.check" => Ok(config.update.check.to_string()),
         _ => Err(SettingError::UnknownKey),
     }
 }
 
-/// `text` with `key` (`table.name`) set to `value` (a string, or a boolean
-/// for true/false keys). Comments,
+/// `text` with `key` (`table.name`) set to `value` (a string, boolean, integer,
+/// or array of strings). Comments,
 /// order and every other table and key stay as they are; a missing table is
 /// added at the end. Check the key and value with [`check_setting`] first.
 pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
@@ -358,13 +850,28 @@ pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
         .or_insert_with(toml_edit::table)
         .as_table_like_mut()
         .with_context(|| format!("`{table_name}` in config.toml is not a table"))?;
-    let mut new = match (BOOL_KEYS.contains(&key), value) {
-        (true, "true") => toml_edit::Value::from(true),
-        (true, "false") => toml_edit::Value::from(false),
-        _ => match value.parse::<i64>() {
-            Ok(n) if DAY_KEYS.contains(&key) => toml_edit::Value::from(n),
-            _ => toml_edit::Value::from(value),
-        },
+    let mut new = if LIST_KEYS.contains(&key) {
+        let mut arr = toml_edit::Array::new();
+        for item in parse_id_list(value) {
+            arr.push(item);
+        }
+        toml_edit::Value::Array(arr)
+    } else {
+        match (BOOL_KEYS.contains(&key), value) {
+            (true, "true") => toml_edit::Value::from(true),
+            (true, "false") => toml_edit::Value::from(false),
+            _ => match value.parse::<i64>() {
+                Ok(n)
+                    if DAY_KEYS.contains(&key)
+                        || MINUTE_KEYS.contains(&key)
+                        || HOST_LIMIT_KEYS.contains(&key)
+                        || PORT_KEYS.contains(&key) =>
+                {
+                    toml_edit::Value::from(n)
+                }
+                _ => toml_edit::Value::from(value),
+            },
+        }
     };
     if let Some(old) = table.get(name).and_then(toml_edit::Item::as_value) {
         *new.decor_mut() = old.decor().clone();
@@ -385,4 +892,290 @@ pub fn config_path() -> PathBuf {
             PathBuf::from(env("HOME").unwrap_or_else(|| ".".into())).join(".config")
         });
     base.join("cc-moss/config.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_config_defaults_and_parsing() {
+        let def = Config::default();
+        assert_eq!(
+            def.host,
+            HostConfig {
+                prevent_sleep: false,
+                auto_restore_on_boot: false,
+                auto_restore_limit: 8,
+            }
+        );
+        assert_eq!(get_setting(&def, "host.prevent_sleep"), Ok("false".into()));
+        assert_eq!(
+            get_setting(&def, "host.auto_restore_on_boot"),
+            Ok("false".into())
+        );
+        assert_eq!(get_setting(&def, "host.auto_restore_limit"), Ok("8".into()));
+
+        let partial: Config = toml::from_str("[host]\nprevent_sleep = true\n").unwrap();
+        assert!(partial.host.prevent_sleep);
+        assert!(!partial.host.auto_restore_on_boot);
+        assert_eq!(partial.host.auto_restore_limit, 8);
+    }
+
+    #[test]
+    fn host_config_validation_and_roundtrip() {
+        assert_eq!(
+            check_setting("host.prevent_sleep", " TRUE "),
+            Ok("true".into())
+        );
+        assert_eq!(
+            check_setting("host.auto_restore_on_boot", "false"),
+            Ok("false".into())
+        );
+        assert_eq!(
+            check_setting("host.prevent_sleep", "yes"),
+            Err(SettingError::BadValue(BOOLS))
+        );
+
+        for good in ["1", "8", "32", " 16 "] {
+            assert_eq!(
+                check_setting("host.auto_restore_limit", good),
+                Ok(good.trim().to_string())
+            );
+        }
+        for bad in ["0", "33", "-1", "abc", ""] {
+            assert_eq!(
+                check_setting("host.auto_restore_limit", bad),
+                Err(SettingError::BadValue(AUTO_RESTORE_LIMITS))
+            );
+        }
+
+        let mut text = String::new();
+        for (k, v) in [
+            ("host.prevent_sleep", "true"),
+            ("host.auto_restore_on_boot", "true"),
+            ("host.auto_restore_limit", "12"),
+        ] {
+            let checked = check_setting(k, v).unwrap();
+            text = set_in_text(&text, k, &checked).unwrap();
+        }
+        assert!(text.contains("prevent_sleep = true"), "{text}");
+        assert!(text.contains("auto_restore_on_boot = true"), "{text}");
+        assert!(text.contains("auto_restore_limit = 12"), "{text}");
+
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.host.prevent_sleep);
+        assert!(parsed.host.auto_restore_on_boot);
+        assert_eq!(parsed.host.auto_restore_limit, 12);
+        assert_eq!(
+            get_setting(&parsed, "host.prevent_sleep"),
+            Ok("true".into())
+        );
+        assert_eq!(
+            get_setting(&parsed, "host.auto_restore_on_boot"),
+            Ok("true".into())
+        );
+        assert_eq!(
+            get_setting(&parsed, "host.auto_restore_limit"),
+            Ok("12".into())
+        );
+    }
+
+    #[test]
+    fn slack_proactive_and_join_intro_settings_roundtrip() {
+        let def = Config::default();
+        assert_eq!(def.slack.home_channel_id, None);
+        assert_eq!(def.slack.quiet_hours, None);
+        assert!(!def.slack.join_intro);
+        assert_eq!(
+            get_setting(&def, "slack.home_channel_id"),
+            Ok(String::new())
+        );
+        assert_eq!(get_setting(&def, "slack.quiet_hours"), Ok(String::new()));
+        assert_eq!(get_setting(&def, "slack.join_intro"), Ok("false".into()));
+
+        // `slack.home_channel_id`: accepts C.../G..., empty clears, rejects D.../U.../short/lowercase.
+        assert_eq!(
+            check_setting("slack.home_channel_id", " C0123456789 "),
+            Ok("C0123456789".into())
+        );
+        assert_eq!(
+            check_setting("slack.home_channel_id", "G0987654321"),
+            Ok("G0987654321".into())
+        );
+        assert_eq!(
+            check_setting("slack.home_channel_id", ""),
+            Ok(String::new())
+        );
+        for bad in ["D0123456789", "U0123456789", "C123", "c0123456789", "#ops"] {
+            assert_eq!(
+                check_setting("slack.home_channel_id", bad),
+                Err(SettingError::BadValue(SLACK_HOME_CHANNEL_ID)),
+                "expected bad home_channel_id for `{bad}`"
+            );
+        }
+
+        // `slack.quiet_hours`: accepts normal & overnight ranges, empty clears, rejects malformed / equal endpoints.
+        assert_eq!(
+            check_setting("slack.quiet_hours", " 23:00-08:00 "),
+            Ok("23:00-08:00".into())
+        );
+        assert_eq!(
+            check_setting("slack.quiet_hours", "01:30-06:45"),
+            Ok("01:30-06:45".into())
+        );
+        assert_eq!(check_setting("slack.quiet_hours", ""), Ok(String::new()));
+        for bad in [
+            "08:00-08:00",
+            "24:00-08:00",
+            "23:60-08:00",
+            "9:00-18:00",
+            "23:00",
+            "23:00-08:00-10:00",
+            "night",
+        ] {
+            assert_eq!(
+                check_setting("slack.quiet_hours", bad),
+                Err(SettingError::BadValue(SLACK_QUIET_HOURS)),
+                "expected bad quiet_hours for `{bad}`"
+            );
+        }
+
+        // `slack.join_intro`: boolean validation.
+        assert_eq!(
+            check_setting("slack.join_intro", " TRUE "),
+            Ok("true".into())
+        );
+        assert_eq!(
+            check_setting("slack.join_intro", "yes"),
+            Err(SettingError::BadValue(BOOLS))
+        );
+
+        // Full round-trip via check_setting -> set_in_text -> TOML parse -> get_setting.
+        let mut text = String::new();
+        for (k, v) in [
+            ("slack.home_channel_id", "C0123456789"),
+            ("slack.quiet_hours", "23:00-08:00"),
+            ("slack.join_intro", "true"),
+        ] {
+            let checked = check_setting(k, v).unwrap();
+            text = set_in_text(&text, k, &checked).unwrap();
+        }
+        assert!(text.contains("home_channel_id = \"C0123456789\""), "{text}");
+        assert!(text.contains("quiet_hours = \"23:00-08:00\""), "{text}");
+        assert!(text.contains("join_intro = true"), "{text}");
+
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.slack.home_channel_id.as_deref(), Some("C0123456789"));
+        assert_eq!(parsed.slack.quiet_hours.as_deref(), Some("23:00-08:00"));
+        assert!(parsed.slack.join_intro);
+        assert_eq!(
+            get_setting(&parsed, "slack.home_channel_id"),
+            Ok("C0123456789".into())
+        );
+        assert_eq!(
+            get_setting(&parsed, "slack.quiet_hours"),
+            Ok("23:00-08:00".into())
+        );
+        assert_eq!(get_setting(&parsed, "slack.join_intro"), Ok("true".into()));
+
+        // Clearing home_channel_id & quiet_hours deserializes back to None.
+        let cleared = set_in_text(&text, "slack.home_channel_id", "").unwrap();
+        let cleared = set_in_text(&cleared, "slack.quiet_hours", "").unwrap();
+        let parsed_cleared: Config = toml::from_str(&cleared).unwrap();
+        assert_eq!(parsed_cleared.slack.home_channel_id, None);
+        assert_eq!(parsed_cleared.slack.quiet_hours, None);
+        assert_eq!(
+            get_setting(&parsed_cleared, "slack.home_channel_id"),
+            Ok(String::new())
+        );
+        assert_eq!(
+            get_setting(&parsed_cleared, "slack.quiet_hours"),
+            Ok(String::new())
+        );
+    }
+
+    #[test]
+    fn web_config_defaults_validation_and_roundtrip() {
+        let def = Config::default();
+        assert_eq!(
+            def.web,
+            WebConfig {
+                enabled: true,
+                port: DEFAULT_WEB_PORT,
+                auto_open: false,
+            }
+        );
+        assert_eq!(get_setting(&def, "web.enabled"), Ok("true".into()));
+        assert_eq!(get_setting(&def, "web.port"), Ok("17420".into()));
+        assert_eq!(get_setting(&def, "web.auto_open"), Ok("false".into()));
+
+        assert_eq!(check_setting("web.enabled", " FALSE "), Ok("false".into()));
+        assert_eq!(check_setting("web.auto_open", "true"), Ok("true".into()));
+        assert_eq!(
+            check_setting("web.enabled", "yes"),
+            Err(SettingError::BadValue(BOOLS))
+        );
+
+        for good in ["0", "1024", "17420", "65535", " 18080 "] {
+            assert_eq!(
+                check_setting("web.port", good),
+                Ok(good.trim().to_string()),
+                "expected valid web.port `{good}`"
+            );
+        }
+        for bad in ["1", "80", "443", "1023", "65536", "-1", "abc", ""] {
+            assert_eq!(
+                check_setting("web.port", bad),
+                Err(SettingError::BadValue(WEB_PORTS)),
+                "expected invalid web.port `{bad}`"
+            );
+        }
+
+        let mut text = String::new();
+        for (k, v) in [
+            ("web.enabled", "false"),
+            ("web.port", "18420"),
+            ("web.auto_open", "true"),
+        ] {
+            let checked = check_setting(k, v).unwrap();
+            text = set_in_text(&text, k, &checked).unwrap();
+        }
+        assert!(text.contains("enabled = false"), "{text}");
+        assert!(text.contains("port = 18420"), "{text}");
+        assert!(text.contains("auto_open = true"), "{text}");
+
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(!parsed.web.enabled);
+        assert_eq!(parsed.web.port, 18420);
+        assert!(parsed.web.auto_open);
+        assert_eq!(get_setting(&parsed, "web.enabled"), Ok("false".into()));
+        assert_eq!(get_setting(&parsed, "web.port"), Ok("18420".into()));
+        assert_eq!(get_setting(&parsed, "web.auto_open"), Ok("true".into()));
+    }
+
+    #[test]
+    fn moss_kube_and_web_console_gating_requires_enabled_and_host_mode() {
+        let mut cfg = Config::default();
+        // Default: moss.enabled = true, moss.mode = steward, web.enabled = true -> BOTH off
+        assert!(!cfg.is_moss_kube_enabled());
+        assert!(!cfg.is_web_console_enabled());
+
+        // Moss disabled in host mode -> BOTH off
+        cfg.moss.mode = MossMode::Host;
+        cfg.moss.enabled = false;
+        assert!(!cfg.is_moss_kube_enabled());
+        assert!(!cfg.is_web_console_enabled());
+
+        // Moss enabled in host mode, web disabled -> moss-kube on, web off
+        cfg.moss.enabled = true;
+        cfg.web.enabled = false;
+        assert!(cfg.is_moss_kube_enabled());
+        assert!(!cfg.is_web_console_enabled());
+
+        // Moss enabled in host mode, web enabled -> BOTH on
+        cfg.web.enabled = true;
+        assert!(cfg.is_moss_kube_enabled());
+        assert!(cfg.is_web_console_enabled());
+    }
 }

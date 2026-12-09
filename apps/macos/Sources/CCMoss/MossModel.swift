@@ -4,34 +4,92 @@ import MossKit
 /// Talking to Moss from the panel (T2.3). Everything goes through the CLI:
 /// `moss status --json` and `moss chat --json` to read, `moss say` to send.
 extension AppModel {
-    /// Read Moss's status and the conversation again: on every refresh, and
-    /// every few seconds while the Moss page is on screen (Moss thinking
-    /// doesn't touch the state folder). A failure keeps what was shown.
+    /// Explicit read of Moss's status and conversation (panel send,
+    /// "Load earlier", off-screen render): always runs regardless of
+    /// whether the panel is currently visible.
     func loadMoss() async {
-        // One read at a time: a refresh during a poll (or the other way
-        // round) is served by one more read that starts after it, never
-        // alongside and never dropped (JoinedFlight).
+        mossForceChat = true
+        await mossFlight.request()
+    }
+
+    /// Explicit status-only refresh (Settings, Welcome, Host mode setup):
+    /// always fetches `moss status --json`, and only reads `moss chat` if the
+    /// refreshed mode & policy call for it (never unnecessarily forking
+    /// `moss chat` in Host mode).
+    func refreshMossStatus() async {
+        mossForceStatus = true
+        await mossFlight.request()
+    }
+
+    /// Background/automatic Moss sync (from `load()`, `moss/chat.jsonl`
+    /// watcher, tab switch, or the on-screen 3s poll): obeys `MossReadPolicy`
+    /// so off-screen Slack chatter does not fork `moss status` / `moss chat`.
+    func syncMoss() async {
         await mossFlight.request()
     }
 
     /// One read of Moss's status and conversation.
     func readMoss() async {
         guard let client else { return }
-        if let status = try? await client.mossStatus() { mossDesk.update(status: status) }
-        guard let chat = try? await client.mossChat(limit: mossLimit) else { return }
+        let forceChat = mossForceChat
+        mossForceChat = false
+        let forceStatus = mossForceStatus || forceChat
+        mossForceStatus = false
+        let justOpened = panelOpeningMossSync
+        panelOpeningMossSync = false
+        let prePlan = MossReadPolicy.plan(
+            panelShown: panelShown,
+            onMossPage: page == .moss,
+            hasLoaded: mossDesk.loaded,
+            hasStatus: mossDesk.status != nil,
+            chatDirty: mossChatDirty,
+            awaitingPanelReply: mossDesk.hasPendingPanelReplies,
+            panelJustOpened: justOpened,
+            isHostMode: mossDesk.status?.mode == .host,
+            forceChat: forceChat
+        )
+        let shouldFetchStatus = forceStatus || prePlan.status
+        guard shouldFetchStatus || prePlan.chat else { return }
+        lastMossLoad = Date()
+        if shouldFetchStatus, let status = try? await client.mossStatus() {
+            mossDesk.update(status: status)
+        }
+        // Re-evaluate chat need against the freshly fetched mode so switching
+        // Host -> Steward hydrates chat on the same tick, and confirming Host
+        // skips `moss chat` unless forced or awaiting a panel reply.
+        let postPlan = MossReadPolicy.plan(
+            panelShown: panelShown,
+            onMossPage: page == .moss,
+            hasLoaded: mossDesk.loaded,
+            hasStatus: mossDesk.status != nil,
+            chatDirty: mossChatDirty,
+            awaitingPanelReply: mossDesk.hasPendingPanelReplies,
+            panelJustOpened: justOpened,
+            isHostMode: mossDesk.status?.mode == .host,
+            forceChat: forceChat
+        )
+        guard postPlan.chat else { return }
+        mossChatDirty = false
+        guard let chat = try? await client.mossChat(limit: mossLimit) else {
+            mossChatDirty = true
+            return
+        }
         mossLoaded = chat.messages.count
         let newestBefore = mossDesk.chat.last { $0.from == .moss }?.id
-        let replies = mossDesk.update(chat: chat)
+        let replies = mossDesk.update(chat: chat, limit: mossLimit)
         // Moss said something new: Claude Code has a new guess at your answer.
-        if mossOnScreen, mossDesk.chat.last(where: { $0.from == .moss })?.id != newestBefore { fetchMossSuggestion() }
-        if mossOnScreen { mossDesk.markRead() }
+        if mossOnScreen, !isMossHostMode,
+           mossDesk.chat.last(where: { $0.from == .moss })?.id != newestBefore {
+            fetchMossSuggestion()
+        }
+        if mossOnScreen, !isMossHostMode { mossDesk.markRead() }
         if !replies.isEmpty { onMossReplies?(replies) }
     }
 
     /// What the top of the conversation offers.
     var mossTop: MossPaging.Top { MossPaging.top(limit: mossLimit, loaded: mossLoaded) }
 
-    /// "Load earlier": 30 more, up to 100.
+    /// "Load earlier": 20 more, up to 100.
     func loadEarlierMoss() async {
         guard let next = MossPaging.next(after: mossLimit) else { return }
         mossLimit = next
@@ -41,13 +99,42 @@ extension AppModel {
     /// You're looking at the Moss page right now.
     var mossOnScreen: Bool { panelShown && page == .moss }
 
+    /// True when Moss is running in Host mode (`moss-kube`), where the panel
+    /// renders the operational dashboard instead of inline chat bubbles.
+    var isMossHostMode: Bool { mossDesk.status?.mode == .host }
+
     /// The rail's "Moss", and where an answer's alert leads.
     func showMoss() {
         page = .moss
-        if panelShown { mossDesk.markRead() }
+        if panelShown && !isMossHostMode { mossDesk.markRead() }
         if !mossGuideSeen {
             mossGuideSeen = true
             if quickPersist { MossGuide.markSeen() }
+        }
+    }
+
+    /// Hand a prompt from a panel action (`askMossToFind`, `askMossToFix`,
+    /// `cleanUp`, `cleanUpAll`) to Moss. In Steward mode this switches to
+    /// the Moss chat; in Host mode it avoids silently dropping into the
+    /// chatless status dashboard, surfaces a clear notice, and opens Moss
+    /// in Terminal when interactive confirmation is needed.
+    func handOffToMoss(_ text: String, needsConfirmation: Bool = false) {
+        sayToMoss(text)
+        if isMossHostMode {
+            if needsConfirmation {
+                say(L.t("Sent to Moss — confirm in Terminal or Slack.",
+                        "已发给 Moss，请在终端或 Slack 中确认。"))
+                if canOpenMoss {
+                    openMoss()
+                } else {
+                    openMossWindow()
+                }
+            } else {
+                say(L.t("Sent to Moss — view the full reply in Terminal or Slack.",
+                        "已发给 Moss，完整回复可在终端或 Slack 查看。"))
+            }
+        } else {
+            showMoss()
         }
     }
 
@@ -91,7 +178,7 @@ extension AppModel {
             mossGuess.offer(demo, for: ticket)
             return
         }
-        guard let moss else { return }
+        guard panelShown, !isMossHostMode, let moss else { return }
         let busy = mossDesk.activity == .thinking
         let handle = moss.handle
         Task { mossGuess.offer(await suggestion(key: "moss", marker: marker, busy: busy, handle: handle), for: ticket) }
@@ -139,8 +226,11 @@ extension AppModel {
                                  mossPicks: MossQuick.mossPicks(pin: mossDesk.pin, in: messages, now: L.clock()))
     }
 
-    /// The quick bar's items for this account, everything included.
-    var quickItems: [MossQuickItem] { MossQuick.items(account: mossDesk.status?.account ?? .unknown) }
+    /// The quick bar's items for this account and backend, everything included.
+    var quickItems: [MossQuickItem] {
+        MossQuick.items(account: mossDesk.status?.account ?? .unknown,
+                        backend: mossDesk.status?.backend ?? .claude)
+    }
 
     func resendToMoss(_ id: String) {
         Task {
@@ -155,16 +245,33 @@ extension AppModel {
         return moss.inTmux && moss.state != .interrupted
     }
 
-    func openMoss() {
-        guard let moss, canOpenMoss else { return }
-        open(moss)
+    func openMoss(done: (@MainActor (Bool) -> Void)? = nil) {
+        guard let moss, canOpenMoss else { done?(false); return }
+        open(moss, done: done)
     }
 
     /// Moss's own tmux window (`cc-moss moss attach`), in the chosen terminal:
     /// it works before Moss is in the session list too, as when it is stuck
     /// on a choice while it starts (F59).
-    func openMossWindow() {
+    func openMossWindow(done: (@MainActor (Bool) -> Void)? = nil) {
         let command = MossBlockedNotice.command(cli: client?.executable ?? "cc-moss")
+        let terminal = terminals.current, style = terminals.openStyle
+        Task {
+            if let failure = await Opener.run(command: command, in: terminal, style: style) {
+                copy(failure.command)
+                say(L.t("Couldn't open \(failure.terminalName). The command is on your clipboard.",
+                        "没能打开\(failure.terminalName)。命令已经复制好了。"))
+                done?(false)
+            } else {
+                done?(true)
+            }
+        }
+    }
+
+    /// Launches the chosen coding assistant in the user's terminal so they can
+    /// finish signing in before switching Moss over to it.
+    func openAgentLogin(_ agent: AgentKind) {
+        let command = agent == .agy ? "agy" : "claude"
         let terminal = terminals.current, style = terminals.openStyle
         Task {
             if let failure = await Opener.run(command: command, in: terminal, style: style) {

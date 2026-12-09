@@ -6,19 +6,35 @@ import Foundation
 public struct MossReplyWatch: Sendable {
     /// How many ids each list keeps: far more than a conversation page.
     public static let memory = 500
+    /// How long a panel-sent message keeps background chat sync awake waiting
+    /// for Moss's reply (just above the 30-minute active reply ceiling).
+    public static let awaitingTTL: TimeInterval = 35 * 60
 
     /// Moss's messages already looked at (the newest `memory`).
     private var seen = RecentSet()
     /// Messages sent from this app, by the id cc-moss gave them.
     private var sentHere = RecentSet()
+    /// Panel-sent ids that have not yet received a reply or failed, with send timestamps.
+    private var awaiting: [String: Date] = [:]
     /// A first conversation has been read: the history it held is old news.
     private var primed = false
 
     public init() {}
 
     /// The panel sent a message and cc-moss gave it this id.
-    public mutating func sent(_ id: String) {
+    public mutating func sent(_ id: String, at now: Date = Date()) {
         sentHere.insert(id, keeping: Self.memory)
+        awaiting[id] = now
+        pruneExpiredAwaiting(at: now)
+    }
+
+    /// True while at least one message sent from the panel is still awaiting a reply.
+    public func hasAwaiting(at now: Date = Date()) -> Bool {
+        awaiting.values.contains { now.timeIntervalSince($0) < Self.awaitingTTL }
+    }
+
+    private mutating func pruneExpiredAwaiting(at now: Date) {
+        awaiting = awaiting.filter { now.timeIntervalSince($0.value) < Self.awaitingTTL }
     }
 
     /// How many ids are remembered (tests: it stays small).
@@ -26,11 +42,28 @@ public struct MossReplyWatch: Sendable {
 
     /// The conversation as just read: Moss's new answers to what you sent
     /// from the panel, each one only once.
-    public mutating func arrived(_ messages: [MossMessage]) -> [MossMessage] {
+    public mutating func arrived(_ messages: [MossMessage], limit: Int? = nil, at now: Date = Date()) -> [MossMessage] {
         let replies = messages.filter { $0.from == .moss }
         defer {
             primed = true
             for id in replies.map(\.id) { seen.insert(id, keeping: Self.memory) }
+            for reply in replies {
+                if let target = reply.replyTo { awaiting.removeValue(forKey: target) }
+            }
+            for (index, message) in messages.enumerated() where message.from == .you && awaiting[message.id] != nil {
+                if message.delivery == .failed || message.delivery == .replied
+                    || messages[(index + 1)...].contains(where: { $0.from == .moss && $0.replyTo == nil }) {
+                    awaiting.removeValue(forKey: message.id)
+                }
+            }
+            let pageLimit = limit ?? MossPaging.page
+            if messages.count >= pageLimit, let oldestAt = messages.first?.at {
+                let present = Set(messages.map(\.id))
+                awaiting = awaiting.filter { id, sentAt in
+                    present.contains(id) || sentAt >= oldestAt
+                }
+            }
+            pruneExpiredAwaiting(at: now)
         }
         guard primed else { return [] }
         return replies.filter { reply in

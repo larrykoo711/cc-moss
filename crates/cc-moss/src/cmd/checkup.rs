@@ -127,6 +127,7 @@ pub fn session_facts(
         .then(|| secs(slot.last_active_at_ms));
     json!({
         "slot_id": slot.slot_id,
+        "agent": slot.agent,
         "session_id": slot.session_id,
         "name": slot.name,
         "folder": slot.cwd,
@@ -288,7 +289,22 @@ fn install_facts() -> Value {
         }
         _ => Fact::Unknown,
     };
-    json!({ "hooks": hooks.json(), "alias_links": links.json() })
+    let agy_installed = super::launch::agy_bin().is_ok();
+    let agy_hooks = if agy_installed {
+        match super::setup::agy_hook_status() {
+            Ok(super::setup::HookStatus::Current) => Fact::Yes.json(),
+            Ok(_) => Fact::No.json(),
+            Err(_) => Fact::Unknown.json(),
+        }
+    } else {
+        Value::Null
+    };
+    json!({
+        "hooks": hooks.json(),
+        "agy_installed": agy_installed,
+        "agy_hooks": agy_hooks,
+        "alias_links": links.json(),
+    })
 }
 
 // ---------------------------------------------------------------- daily

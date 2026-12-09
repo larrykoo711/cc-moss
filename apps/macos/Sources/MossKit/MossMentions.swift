@@ -168,10 +168,8 @@ public struct MentionHoverMachine: Equatable, Sendable {
         if lit == id && (card == id || card == nil) { return .keep }
         lit = id
         if card == id { return .keep }
-        if card != nil {
-            card = id
-            return .showNow(id)
-        }
+        // Even when another card is already open, require dwell before switching
+        // so sweeping across dense mention pills never makes the card jump around.
         return .showLater(id)
     }
 

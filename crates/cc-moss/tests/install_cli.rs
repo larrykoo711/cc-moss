@@ -1327,9 +1327,9 @@ fn dry_run_json_lists_every_part() {
         .collect();
     assert_eq!(
         names,
-        ["hooks", "tmux", "starship", "shell", "aliases", "app"]
+        ["hooks", "skills", "tmux", "starship", "shell", "aliases", "app"]
     );
-    for part in ["hooks", "tmux", "starship", "shell"] {
+    for part in ["hooks", "skills", "tmux", "starship", "shell"] {
         assert_eq!(state(&p, part), "changes", "{p}");
     }
     assert_eq!(state(&p, "aliases"), "skipped", "optional, not asked for");
@@ -1364,10 +1364,53 @@ fn dry_run_json_names_a_missing_tool() {
     let out = ok(h.run_sealed(&["install", "--dry-run", "--json", "--skip", "app"], &[]));
     let p: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert_eq!(state(&p, "tmux"), "changes", "{p}");
+    let tmux_part = p["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["part"] == "tmux")
+        .unwrap();
     assert!(
-        p["parts"][1]["summary"].as_str().unwrap().contains("tmux"),
+        tmux_part["summary"].as_str().unwrap().contains("tmux"),
         "{p}"
     );
+    let missing_tools: Vec<&str> = p["missing_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(missing_tools, vec!["tmux"]);
+
+    let agents = p["agents"].as_array().unwrap();
+    let claude = agents.iter().find(|a| a["id"] == "claude").unwrap();
+    assert_eq!(claude["installed"], true);
+    assert!(claude["path"].as_str().unwrap().ends_with("/claude"));
+    let agy = agents.iter().find(|a| a["id"] == "agy").unwrap();
+    assert_eq!(agy["installed"], false);
+    assert!(agy["path"].is_null());
+}
+
+#[test]
+fn dry_run_json_detects_agy_antigravity_and_missing_tools_on_fresh_device() {
+    let h = Home::new(&["antigravity"]);
+    let out = ok(h.run_sealed(&["install", "--dry-run", "--json", "--skip", "app"], &[]));
+    let p: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(p["schema"], 1);
+    let missing_tools: Vec<&str> = p["missing_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(missing_tools, vec!["tmux", "starship"]);
+    let agents = p["agents"].as_array().unwrap();
+    let claude = agents.iter().find(|a| a["id"] == "claude").unwrap();
+    assert_eq!(claude["installed"], false);
+    assert!(claude["path"].is_null());
+    let agy = agents.iter().find(|a| a["id"] == "agy").unwrap();
+    assert_eq!(agy["installed"], true);
+    assert!(agy["path"].as_str().unwrap().ends_with("/antigravity"));
 }
 
 #[test]

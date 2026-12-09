@@ -94,4 +94,30 @@ final class Counter: @unchecked Sendable {
         }
         #expect(runs.value == 2)
     }
+
+    @Test func pathCallbackRoutesMossChatSeparatelyFromRegistry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ccmoss-watch-\(UUID().uuidString)")
+        let mossDir = dir.appendingPathComponent("moss")
+        try FileManager.default.createDirectory(at: mossDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class ScopeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: StateChange.Scope = []
+            func record(_ s: StateChange.Scope) { lock.lock(); seen.formUnion(s); lock.unlock() }
+            var value: StateChange.Scope { lock.lock(); defer { lock.unlock() }; return seen }
+        }
+
+        let box = ScopeBox()
+        let given = dir.path
+        let watcher = try #require(DirectoryWatcher(path: given, latency: 0.3) { paths, rescan in
+            let scopes = StateChange.scopes(for: paths, rescan: rescan, in: given)
+            if !scopes.isEmpty { box.record(scopes) }
+        })
+        defer { watcher.stop() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try Data("{\"id\":\"1\"}\n".utf8).write(to: mossDir.appendingPathComponent("chat.jsonl"))
+        #expect(await waitUntil(2) { box.value.contains(.mossChat) })
+        #expect(box.value == .mossChat)
+    }
 }

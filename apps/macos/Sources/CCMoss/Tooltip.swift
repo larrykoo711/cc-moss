@@ -2,7 +2,37 @@ import AppKit
 import MossKit
 import SwiftUI
 
+/// Shared hover dwell timing across the whole macOS app so sweeping the pointer
+/// across rows, buttons, badges, or tooltips never triggers jittery re-renders.
+enum HoverTiming {
+    /// Buttons, chips, pills, cards, sidebar tabs, and menu items.
+    static let control: Duration = .milliseconds(90)
+    /// Session rows revealing inline action buttons and the pin icon.
+    static let row: Duration = .milliseconds(120)
+    /// Mention preview card dwell on first open.
+    static let mentionInitial: Duration = .milliseconds(380)
+    /// Mention preview card dwell when switching from another open card.
+    static let mentionSwitch: Duration = .milliseconds(260)
+    /// Mention preview card hide grace while moving pointer onto the card.
+    static let mentionHideGrace: Duration = .milliseconds(250)
+    /// Tooltip initial dwell (or system `NSInitialToolTipDelay`, floored at 0.35s).
+    static let tooltipDefault: TimeInterval = TooltipCenter.defaultDelay
+    static let tooltipMin: TimeInterval = TooltipCenter.minDelay
+    /// Tooltip dwell when another tooltip was recently shown (never 0ms instant).
+    static let tooltipWarm: TimeInterval = TooltipCenter.warmDelay
+}
+
 extension View {
+    /// Debounced hover: delays entering by `enterDelay` so sweeping the pointer
+    /// across controls never flickers hover states; leaving fires immediately.
+    func delayedHover(
+        _ enterDelay: Duration = HoverTiming.control,
+        animation: Animation? = nil,
+        perform action: @escaping (Bool) -> Void
+    ) -> some View {
+        modifier(DelayedHover(enterDelay: enterDelay, animation: animation, action: action))
+    }
+
     /// Our tooltip instead of the system's yellow box: a small rounded card
     /// in the panel's colours, drawn in the window's own top layer (see
     /// `tooltipLayer()`), so no scroll area clips it and no extra window
@@ -17,68 +47,47 @@ extension View {
     }
 }
 
-/// The one tooltip of a window. Timing follows macOS: it appears after the
-/// pointer has rested for the system's initial tool tip delay (1 s unless
-/// the user set `NSInitialToolTipDelay`), so sweeping across controls shows
-/// nothing; once one is up, the next one within 0.5 s shows at once.
-@MainActor @Observable
-final class TooltipCenter {
-    private(set) var text: String?
-    private(set) var anchor: CGRect = .zero
+private struct DelayedHover: ViewModifier {
+    let enterDelay: Duration
+    let animation: Animation?
+    let action: (Bool) -> Void
+    @State private var active = false
+    @State private var pending: Task<Void, Never>?
 
-    @ObservationIgnored private var owner: UUID?
-    @ObservationIgnored private var latest: CGRect = .zero
-    @ObservationIgnored private var pending: DispatchWorkItem?
-    @ObservationIgnored private var hiddenAt: Date = .distantPast
-
-    static var delay: TimeInterval {
-        let ms = UserDefaults.standard.integer(forKey: "NSInitialToolTipDelay")
-        return ms > 0 ? Double(ms) / 1000 : 1.0
-    }
-    static let warmWindow: TimeInterval = 0.5
-
-    func enter(_ id: UUID, text: String, anchor: CGRect) {
-        pending?.cancel()
-        owner = id
-        let warm = self.text != nil || Date().timeIntervalSince(hiddenAt) < Self.warmWindow
-        if warm {
-            show(text, anchor)
-            return
-        }
-        latest = anchor
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.owner == id else { return }
-                self.show(text, self.latest)
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                pending?.cancel()
+                pending = nil
+                if inside {
+                    guard !active else { return }
+                    pending = Task { @MainActor in
+                        try? await Task.sleep(for: enterDelay)
+                        guard !Task.isCancelled else { return }
+                        active = true
+                        emit(true)
+                    }
+                } else if active {
+                    active = false
+                    emit(false)
+                }
             }
+            .onDisappear {
+                pending?.cancel()
+                pending = nil
+                if active {
+                    active = false
+                    emit(false)
+                }
+            }
+    }
+
+    private func emit(_ value: Bool) {
+        if let animation {
+            withAnimation(animation) { action(value) }
+        } else {
+            action(value)
         }
-        pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.delay, execute: work)
-    }
-
-    /// The control moved while its tooltip is pending or up.
-    func move(_ id: UUID, anchor: CGRect) {
-        guard owner == id else { return }
-        latest = anchor
-        if text != nil { self.anchor = anchor }
-    }
-
-    func leave(_ id: UUID) {
-        guard owner == id else { return }
-        hide()
-    }
-
-    func hide() {
-        pending?.cancel()
-        pending = nil
-        owner = nil
-        if text != nil { hiddenAt = Date() }
-        withAnimation(.easeOut(duration: 0.08)) { text = nil }
-    }
-
-    private func show(_ text: String, _ anchor: CGRect) {
-        self.anchor = anchor
-        withAnimation(.easeOut(duration: 0.12)) { self.text = text }
     }
 }
 
@@ -120,7 +129,9 @@ private struct Tip: ViewModifier {
 
 private struct TooltipLayer: ViewModifier {
     static let space = "cc-moss.tooltips"
-    @State private var center = TooltipCenter()
+    @State private var center = TooltipCenter { showing, updates in
+        withAnimation(.easeOut(duration: showing ? 0.12 : 0.08), updates)
+    }
     @State private var cardSize: CGSize = .zero
 
     func body(content: Content) -> some View {
@@ -131,11 +142,10 @@ private struct TooltipLayer: ViewModifier {
                 GeometryReader { g in
                     if let text = center.text {
                         TooltipCard(text: text)
-                            .background(GeometryReader { c in
-                                Color.clear.onAppear { cardSize = c.size }
-                                    .onChange(of: c.size) { _, s in cardSize = s }
-                            })
+                            .id(text)
+                            .onGeometryChange(for: CGSize.self) { $0.size } action: { cardSize = $0 }
                             .offset(position(in: g.size))
+                            .transaction { $0.animation = nil }
                             .transition(.opacity)
                     }
                 }
@@ -151,7 +161,8 @@ private struct TooltipLayer: ViewModifier {
         var x = a.midX - cardSize.width / 2
         var y = a.maxY + 6
         if y + cardSize.height > bounds.height - margin { y = a.minY - cardSize.height - 6 }
-        x = min(max(x, margin), bounds.width - cardSize.width - margin)
+        y = min(max(y, margin), max(margin, bounds.height - cardSize.height - margin))
+        x = min(max(x, margin), max(margin, bounds.width - cardSize.width - margin))
         return CGSize(width: x, height: y)
     }
 }

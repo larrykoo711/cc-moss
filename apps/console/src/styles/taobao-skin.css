@@ -1,0 +1,810 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Official Skin #07: Taobao Commerce (data-skin="taobao")
+ * + larry-ui Global Surface Tactility, Focus Reset & Overlay Craft Layer
+ *
+ * Supported mode: Light only (canonical Taobao Commerce specification)
+ * Ground #F2F3F5 · Borderless White Cards #FFFFFF · Promo Orange #FF5000 · Peach Tint #FFF1EB
+ * Zero transition-all · Tabular nums · Hairline elevation · 3px left nav accent
+ * --------------------------------------------------------------------------- */
+
+:root,
+:root[data-skin="taobao"],
+:root[data-theme="light"] {
+  color-scheme: light;
+  --dl-name: "Taobao";
+
+  /* Typography */
+  --dl-font-brand: "SF Pro Display", "Plus Jakarta Sans", "Inter", "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", sans-serif;
+  --dl-font-display: "Inter", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --dl-font-sans: "Inter", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --dl-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --dl-heading-weight: 700;
+  --dl-heading-tracking: -0.02em;
+
+  /* Neutral ink alpha ramp */
+  --ink-a05: rgb(31 31 31 / 0.02);
+  --ink-a1: rgb(31 31 31 / 0.045);
+  --ink-a15: rgb(31 31 31 / 0.065);
+  --ink-a2: rgb(31 31 31 / 0.095);
+  --ink-a3: rgb(31 31 31 / 0.14);
+
+  /* Taobao Commerce Surfaces (#FFFFFF sidebar rail + #F2F3F5 inset canvas + #FFFFFF cards) */
+  --background: #f2f3f5;
+  --surface-stage: #fafafa;
+  --foreground: #1f1f1f;
+  --card: #ffffff;
+  --card-soft: #fafafa;
+  --card-foreground: #1f1f1f;
+  --popover: #ffffff;
+  --popover-foreground: #1f1f1f;
+
+  --muted: #f3f3f3;
+  --muted-foreground: #6e6e6e;
+  --subtle: #7a7a7a;
+  --secondary: #eeeeee;
+  --secondary-foreground: #1f1f1f;
+  --accent: #fff1eb;
+  --accent-foreground: #b83800;
+
+  /* Sidebar Rail */
+  --sidebar: #ffffff;
+  --sidebar-foreground: #1f1f1f;
+  --sidebar-border: #ececec;
+  --sidebar-primary: #ff5000;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #fff1eb;
+  --sidebar-accent-border: rgb(255 80 0 / 0.28);
+  --sidebar-accent-foreground: #b83800;
+  --sidebar-ring: rgb(224 70 0 / 0.38);
+
+  /* Brand & Promo Orange Primary (#FF5000) */
+  --primary: #ff5000;
+  --primary-hover: #e64800;
+  --primary-active: #cc4000;
+  --primary-foreground: #ffffff;
+  --primary-soft: #fff1eb;
+  --primary-border: rgb(255 80 0 / 0.28);
+  --primary-ink: #b83800;
+
+  --brand-accent: #ff5000;
+  --brand-accent-text: #bd3b00;
+  --brand-accent-bg: #fff1eb;
+  --brand-focus: rgb(224 70 0 / 0.38);
+  --brand-mark: #ffffff;
+  --brand-highlight: #ff5000;
+  --brand-highlight-fg: #ffffff;
+
+  /* Semantic Statuses (Harmonized for Taobao Commerce Light) */
+  --moss: #1b7713;
+  --moss-soft: #eef8ed;
+  --moss-border: rgb(27 119 19 / 0.24);
+  --moss-ink: #155e0f;
+
+  --amber: #d46b08;
+  --amber-soft: #fff7e6;
+  --amber-border: rgb(212 107 8 / 0.28);
+  --amber-ink: #ad4e00;
+
+  --crimson: #cf2920;
+  --crimson-soft: #fff1f0;
+  --crimson-border: rgb(207 41 32 / 0.26);
+  --crimson-ink: #a81b14;
+
+  --indigo: #3b5bdb;
+  --indigo-soft: #edf2ff;
+  --indigo-border: rgb(59 91 219 / 0.24);
+  --indigo-ink: #364fc7;
+
+  --destructive: #cf2920;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+  --warning: #d46b08;
+  --warning-bg: #fff7e6;
+  --warning-border: rgb(212 107 8 / 0.28);
+  --warning-foreground: #ad4e00;
+  --status-teal: #1b7713;
+
+  --border: #ebebeb;
+  --border-control: #d6d6d6;
+  --input: #d9d9d9;
+  --ring: #e04600;
+  --focus-ring-ink: #e04600;
+  --focus-halo: rgb(255 80 0 / 0.16);
+  --frosted: rgb(242 243 245 / 0.88);
+  --mask-bg: rgb(17 19 24 / 0.38);
+
+  /* Palette & Charts */
+  --pal-1: #ff5000;
+  --pal-2: #ff8c00;
+  --pal-3: #1f1f1f;
+  --gold-700: #d46b08;
+  --chart-1: #1b7713;
+  --chart-2: #ff5000;
+  --chart-3: #d46b08;
+  --chart-4: #3b5bdb;
+  --chart-5: #cf2920;
+  --chart-6: #8c8c8c;
+
+  /* Official Taobao Commerce Radii Scale (4 / 6 / 8 / 10 / 12px) */
+  --r-micro: 4px;
+  --r-chip: 4px;
+  --r-control-sm: 6px;
+  --r-control: 8px;
+  --r-input: 8px;
+  --r-popover: 10px;
+  --r-card: 10px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+  --radius-full: 9999px;
+
+  /* Elevation & Card Tactility */
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 3px rgb(0 0 0 / 0.05);
+  --dl-card-hover-shadow: 0 10px 24px -10px rgb(255 80 0 / 0.16), 0 4px 12px -6px rgb(0 0 0 / 0.08);
+  --dl-card-hover-border: #ff9e73;
+  --dl-card-hover-y: -1px;
+
+  --shadow-card: var(--dl-card-shadow);
+  --shadow-hover: var(--dl-card-hover-shadow);
+  --shadow-drawer: -16px 0 42px -16px rgb(17 19 24 / 0.18);
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.04);
+  --shadow-md: 0 8px 24px -6px rgb(0 0 0 / 0.12), 0 1px 3px 0 rgb(0 0 0 / 0.05);
+
+  /* Motion & Focus Tokens */
+  --dl-dur-fast: 130ms;
+  --dl-dur-base: 190ms;
+  --dl-dur-enter: 220ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.975;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #e04600;
+  --dl-input-focus-border: #e04600;
+  --dl-input-focus-ring: 0 0 0 3px rgb(255 80 0 / 0.16);
+
+  /* Taobao 3px Left Nav Accent Bar */
+  --dl-nav-ind-opacity: 1;
+  --dl-nav-ind-left: 0px;
+  --dl-nav-ind-inset: 7px;
+  --dl-nav-ind-width: 3px;
+  --dl-nav-ind-radius: 0 999px 999px 0;
+  --dl-nav-ind-color: #ff5000;
+  --dl-nav-active-shadow: 0 1px 2px rgb(255 80 0 / 0.06);
+
+  /* Legacy alias timings */
+  --ease-standard: var(--dl-ease-standard);
+  --ease-out: var(--dl-ease-enter);
+  --ease-in: var(--dl-ease-exit);
+  --dur-fast: var(--dl-dur-fast);
+  --dur-base: var(--dl-dur-base);
+  --dur-exit: var(--dl-dur-exit);
+  --dur-enter: var(--dl-dur-enter);
+  --dur-sweep: 900ms;
+  --dur-shimmer: 1650ms;
+}
+
+/* ── Active Sidebar Nav Pill (Taobao #FFF1EB + 3px #FF5000 Left Indicator) ── */
+.console-nav-selected {
+  position: relative;
+  background-color: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
+  font-weight: 600;
+  border: 1px solid var(--sidebar-accent-border);
+  box-shadow: var(--dl-nav-active-shadow);
+}
+.console-nav-selected::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: var(--dl-nav-ind-left, 0px);
+  top: var(--dl-nav-ind-inset, 7px);
+  bottom: var(--dl-nav-ind-inset, 7px);
+  width: var(--dl-nav-ind-width, 3px);
+  border-radius: var(--dl-nav-ind-radius, 0 999px 999px 0);
+  background-color: var(--dl-nav-ind-color, var(--brand-accent));
+  opacity: var(--dl-nav-ind-opacity, 1);
+}
+[data-collapsed="true"].console-nav-selected::before {
+  opacity: 0;
+}
+
+/* Gliding active pill behind desktop sidebar nav rows (GPU translateY, zero layout thrash) */
+.console-nav-indicator {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 0;
+  border-radius: var(--r-control);
+  background-color: var(--sidebar-accent);
+  border: 1px solid var(--sidebar-accent-border);
+  box-shadow: var(--dl-nav-active-shadow);
+  overflow: hidden;
+}
+.console-nav-indicator::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: var(--dl-nav-ind-left, 0px);
+  top: var(--dl-nav-ind-inset, 7px);
+  bottom: var(--dl-nav-ind-inset, 7px);
+  width: var(--dl-nav-ind-width, 3px);
+  border-radius: var(--dl-nav-ind-radius, 0 999px 999px 0);
+  background-color: var(--dl-nav-ind-color, var(--brand-accent));
+  opacity: var(--dl-nav-ind-opacity, 1);
+  transition: opacity var(--dl-dur-fast) var(--dl-ease-standard);
+}
+.console-nav-indicator[data-collapsed="true"]::before {
+  opacity: 0;
+}
+
+/* ── Taobao Commerce Borderless Elevated Card Craft ─────────────────────── */
+.larry-craft-card {
+  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  box-shadow: var(--dl-card-shadow);
+  transition:
+    transform var(--dl-dur-base) var(--dl-ease-standard),
+    box-shadow var(--dl-dur-base) var(--dl-ease-standard),
+    border-color var(--dl-dur-fast) var(--dl-ease-standard),
+    background-color var(--dl-dur-fast) var(--dl-ease-standard);
+}
+@media (hover: hover) {
+  .larry-craft-card:hover {
+    transform: translateY(var(--dl-card-hover-y));
+    box-shadow: var(--dl-card-hover-shadow);
+    border-color: var(--dl-card-hover-border);
+  }
+}
+
+.larry-media-frame {
+  outline: 1px solid oklch(0 0 0 / 0.09);
+  outline-offset: -1px;
+}
+
+/* ── Tactile Press Feedback ─────────────────────────────────────────────── */
+[data-slot="sidebar-nav-row"]:active:not(:disabled),
+[data-slot="shell-nav-item"]:active:not(:disabled) {
+  transform: scale(var(--dl-press-scale));
+}
+
+/* ── Focus Reset & Skin Focus-Visible Ring (Zero Raw Browser Blue/Black Flash!) ─ */
+@layer base {
+  /* Pin rest-state outline-color to transparent so Tailwind v4 .transition-colors
+     (which transitions outline-color) NEVER flashes currentColor (#1f1f1f black)
+     when focus-visible activates on inputs or buttons. */
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role="tab"],
+  [role="switch"],
+  [role="button"],
+  [role="radio"],
+  [role="checkbox"],
+  [role="menuitem"],
+  [role="option"] {
+    outline-color: transparent;
+  }
+
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible),
+  [role="tab"]:focus:not(:focus-visible),
+  [role="switch"]:focus:not(:focus-visible),
+  [role="button"]:focus:not(:focus-visible),
+  [role="radio"]:focus:not(:focus-visible),
+  [role="checkbox"]:focus:not(:focus-visible),
+  [role="menuitem"]:focus:not(:focus-visible),
+  [role="option"]:focus:not(:focus-visible),
+  [role="dialog"]:focus,
+  [role="dialog"]:focus-visible,
+  [role="alertdialog"]:focus,
+  [role="alertdialog"]:focus-visible,
+  [role="menu"]:focus,
+  [role="menu"]:focus-visible,
+  [role="listbox"]:focus,
+  [role="listbox"]:focus-visible,
+  input:focus:not(:focus-visible),
+  select:focus:not(:focus-visible),
+  textarea:focus:not(:focus-visible),
+  [data-plain-input]:focus,
+  [data-plain-input]:focus-visible,
+  [cmdk-input]:focus,
+  [cmdk-input]:focus-visible,
+  input.bg-transparent:focus,
+  input.bg-transparent:focus-visible,
+  textarea.bg-transparent:focus,
+  textarea.bg-transparent:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+}
+
+button:not([class*="focus-visible:ring"]):not([class*="focus:ring"]):focus-visible,
+a:not([class*="focus-visible:ring"]):not([class*="focus:ring"]):focus-visible,
+[role="tab"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="switch"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="button"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="radio"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="checkbox"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="menuitem"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="option"]:not([class*="focus-visible:ring"]):focus-visible {
+  outline: none;
+  box-shadow: var(--dl-focus-ring);
+}
+
+@media (hover: hover) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([cmdk-input]):not([data-plain-input]):not(.bg-transparent):not(:disabled):not(:focus-visible):hover,
+  textarea:not([data-plain-input]):not(.bg-transparent):not(:disabled):not(:focus-visible):hover {
+    border-color: rgb(255 80 0 / 0.44);
+  }
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([cmdk-input]):not([data-plain-input]):not(.bg-transparent):not([class*="focus:ring"]):not([class*="focus-visible:ring"]):focus-visible,
+textarea:not([data-plain-input]):not(.bg-transparent):not([class*="focus:ring"]):not([class*="focus-visible:ring"]):focus-visible {
+  outline: none;
+  border-color: var(--dl-input-focus-border);
+  box-shadow: var(--dl-input-focus-ring);
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+}
+
+/* ── Live Pulse Dot ───────────────────────────────────────────────────── */
+@keyframes mossPulseDot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+.dot-live {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  display: inline-block;
+  flex: none;
+  animation: mossPulseDot 2.4s ease-in-out infinite;
+}
+
+/* ── Motion Surfaces (NavProgress, Shimmer, Drawers, Popovers, Icon Swap) ── */
+@keyframes larry-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.larry-shimmer {
+  background: linear-gradient(110deg, var(--ink-a1) 25%, var(--ink-a2) 37%, var(--ink-a1) 63%);
+  background-size: 200% 100%;
+  animation: larry-shimmer var(--dur-shimmer) var(--ease-standard) infinite;
+}
+
+@keyframes larry-nav-sweep {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(0.84); }
+}
+.larry-nav-sweep {
+  animation: larry-nav-sweep 700ms var(--ease-out) both;
+}
+
+@keyframes larry-beam-flow {
+  from { background-position: 200% 50%; }
+  to { background-position: 0% 50%; }
+}
+@keyframes larry-nav-beam-sheen {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(340%); }
+}
+.larry-nav-beam-track {
+  background: var(--larry-beam-track, color-mix(in oklab, var(--brand-accent) 14%, transparent));
+}
+.larry-nav-beam-fill {
+  position: relative;
+  overflow: hidden;
+  background: var(--larry-beam-fill, var(--brand-accent));
+  box-shadow: 0 0 8px var(--larry-beam-glow, transparent);
+}
+.larry-nav-beam-fill[data-flowing="true"] {
+  background-size: 200% 100%;
+  animation: larry-beam-flow var(--dur-shimmer) linear infinite;
+}
+.larry-nav-beam-fill[data-flowing="true"].larry-nav-sweep {
+  animation:
+    larry-nav-sweep 700ms var(--ease-out) both,
+    larry-beam-flow var(--dur-shimmer) linear infinite;
+}
+.larry-nav-beam-sheen {
+  position: absolute;
+  inset: 0;
+  width: 36%;
+  border-radius: var(--radius-full);
+  background: var(--larry-beam-gradient);
+  will-change: transform;
+  animation: larry-nav-beam-sheen var(--dur-sweep) linear infinite;
+}
+
+@keyframes larry-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes larry-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes larry-drawer-right-in {
+  from { opacity: 0.45; transform: translateX(100%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes larry-drawer-right-out {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0.45; transform: translateX(100%); }
+}
+@keyframes larry-drawer-bottom-in {
+  from { opacity: 0.5; transform: translateY(100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes larry-drawer-bottom-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0.5; transform: translateY(100%); }
+}
+@keyframes larry-popover-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes larry-popover-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.97); }
+}
+
+.larry-overlay-backdrop[data-state="open"] {
+  animation: larry-fade-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-overlay-backdrop[data-state="closed"] {
+  animation: larry-fade-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+.larry-drawer-right {
+  overscroll-behavior: contain;
+}
+.larry-drawer-right[data-state="open"] {
+  animation: larry-drawer-right-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-drawer-right[data-state="closed"] {
+  animation: larry-drawer-right-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+.larry-drawer-bottom {
+  overscroll-behavior: contain;
+}
+.larry-drawer-bottom[data-state="open"] {
+  animation: larry-drawer-bottom-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-drawer-bottom[data-state="closed"] {
+  animation: larry-drawer-bottom-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+.console-popover-surface,
+.larry-popover-surface {
+  overscroll-behavior: contain;
+  transform-origin: var(
+    --radix-dropdown-menu-content-transform-origin,
+    var(--radix-popover-content-transform-origin, var(--radix-select-content-transform-origin, var(--radix-popper-transform-origin, center top)))
+  );
+}
+.console-popover-surface[data-state="open"],
+.larry-popover-surface[data-state="open"] {
+  animation: larry-popover-in var(--dl-dur-fast) var(--dl-ease-enter) both;
+}
+.console-popover-surface[data-state="closed"],
+.larry-popover-surface[data-state="closed"] {
+  animation: larry-popover-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+[data-instant-open="true"][data-state="open"] {
+  animation: none;
+}
+
+/* Stateful dual-icon cross-fade for MobileBottomNav */
+.larry-icon-swap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.larry-icon-swap-item {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    opacity 260ms var(--ease-out),
+    transform 260ms var(--ease-out),
+    filter 260ms var(--ease-out);
+}
+.larry-icon-swap-item[data-active="true"] {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+.larry-icon-swap-item[data-active="false"] {
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+}
+
+/* Scrollbar utilities */
+.scrollbar-none {
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-slim {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-control) transparent;
+}
+.scrollbar-slim::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-slim::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-full);
+  background-color: var(--ink-a3);
+}
+.scrollbar-slim::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Touch target expander */
+.touch-target-44 {
+  position: relative;
+}
+.touch-target-44::after {
+  content: "";
+  position: absolute;
+  inset: min(0px, calc(50% - 22px));
+}
+
+/* Mobile safe-area clearance */
+@media (max-width: 767px) {
+  [data-slot="page-content"] {
+    padding-bottom: calc(5.25rem + env(safe-area-inset-bottom));
+  }
+  [data-sonner-toaster] {
+    bottom: calc(5rem + env(safe-area-inset-bottom)) !important;
+  }
+}
+
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
+}
+
+/* ── Global Route View Transitions & In-Place Sub-View Swap (larry-ui CSS-First) ── */
+/* Scoped strictly to active transition window so <main> has zero permanent stacking context */
+html[data-vt-active="true"] [data-slot="page-content"] {
+  view-transition-name: larry-main;
+}
+
+/* Keep Sidebar & Header rock-solid live DOM during route cross-fade */
+::view-transition-old(root) {
+  animation: none;
+  opacity: 0;
+}
+::view-transition-new(root) {
+  animation: none;
+}
+
+/* Clip directional glide cleanly inside the <main> inset viewport */
+::view-transition-group(larry-main) {
+  overflow: clip;
+  animation-duration: var(--dl-dur-enter);
+  animation-timing-function: var(--dl-ease-enter);
+}
+::view-transition-image-pair(larry-main) {
+  isolation: auto;
+  overflow: clip;
+}
+
+@keyframes larry-vt-out-forward {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+@keyframes larry-vt-in-forward {
+  from {
+    opacity: 0.28;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes larry-vt-out-backward {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes larry-vt-in-backward {
+  from {
+    opacity: 0.28;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes larry-vt-in-fade {
+  from {
+    opacity: 0.35;
+    transform: scale(0.994);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+::view-transition-old(larry-main) {
+  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-vt-out-forward;
+}
+::view-transition-new(larry-main) {
+  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-forward;
+}
+html[data-nav-dir="backward"]::view-transition-old(larry-main) {
+  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-vt-out-backward;
+}
+html[data-nav-dir="backward"]::view-transition-new(larry-main) {
+  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-backward;
+}
+html[data-nav-dir="fade"]::view-transition-old(larry-main) {
+  animation: var(--dl-dur-exit) var(--dl-ease-exit) both larry-fade-out;
+}
+html[data-nav-dir="fade"]::view-transition-new(larry-main) {
+  animation: var(--dl-dur-enter) var(--dl-ease-enter) both larry-vt-in-fade;
+}
+
+/* Fallback page-enter animation (only mounted when View Transitions API is unavailable) */
+.larry-page-enter-forward {
+  animation: larry-vt-in-forward var(--dl-dur-enter) var(--dl-ease-enter) backwards;
+}
+.larry-page-enter-backward {
+  animation: larry-vt-in-backward var(--dl-dur-enter) var(--dl-ease-enter) backwards;
+}
+.larry-page-enter-fade {
+  animation: larry-vt-in-fade var(--dl-dur-base) var(--dl-ease-enter) backwards;
+}
+
+/* In-place sub-view swap settle (official larry-ui motion-surfaces, backwards fill leaves transform: none at rest) */
+@keyframes larry-swap-in {
+  from {
+    opacity: 0.38;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.larry-swap-in {
+  animation: larry-swap-in var(--dl-dur-fast) var(--dl-ease-enter) backwards;
+}
+
+/* Header page title micro-swap (4px directional travel per better-motion text swap) */
+@keyframes larry-title-swap-forward {
+  from {
+    opacity: 0.35;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes larry-title-swap-backward {
+  from {
+    opacity: 0.35;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.larry-title-swap-forward {
+  animation: larry-title-swap-forward 160ms var(--dl-ease-enter) backwards;
+}
+.larry-title-swap-backward {
+  animation: larry-title-swap-backward 160ms var(--dl-ease-enter) backwards;
+}
+
+/* Pure-opacity chrome fade when switching routes (never perturbs AdaptiveTabSwitch geometry) */
+@keyframes larry-chrome-fade {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.larry-chrome-fade {
+  animation: larry-chrome-fade 160ms var(--dl-ease-enter) backwards;
+}
+
+/* Mobile left navigation drawer entrance */
+@keyframes larry-drawer-left-in {
+  from {
+    opacity: 0.5;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+.larry-drawer-left {
+  animation: larry-drawer-left-in var(--dl-dur-enter) var(--dl-ease-enter) backwards;
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .dot-live,
+  .larry-shimmer,
+  .larry-nav-sweep,
+  .larry-nav-beam-fill,
+  .larry-nav-beam-sheen,
+  .larry-overlay-backdrop,
+  .larry-drawer-right,
+  .larry-drawer-bottom,
+  .larry-drawer-left,
+  .console-popover-surface,
+  .larry-popover-surface,
+  .larry-craft-card,
+  .larry-title-swap-forward,
+  .larry-title-swap-backward,
+  .larry-chrome-fade,
+  ::view-transition-old(larry-main),
+  ::view-transition-new(larry-main) {
+    animation: none !important;
+    transform: none !important;
+  }
+  .larry-swap-in,
+  .larry-page-enter-forward,
+  .larry-page-enter-backward,
+  .larry-page-enter-fade {
+    animation: larry-fade-in 120ms ease backwards !important;
+  }
+  .larry-icon-swap-item {
+    transition: opacity 120ms ease !important;
+    transform: none !important;
+    filter: none !important;
+  }
+}

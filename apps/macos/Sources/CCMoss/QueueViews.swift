@@ -5,10 +5,12 @@ import SwiftUI
 // waiting on you as one list, worked through one item at a time, while the
 // sessions page stays free to use.
 
-/// The rail down the panel's left edge: one button per page, Settings at the
-/// foot. Pages to come (Doctor) take a place here too.
+/// The rail down the panel's left edge: one button per page, Web Console and
+/// Settings at the foot. Pages to come (Doctor) take a place here too.
 struct NavRail: View {
     @Bindable var model: AppModel
+    /// One-click launch of Moss's local Web Console in the default browser.
+    let openWebConsole: () -> Void
     /// The gear: cc-moss's own menu (Settings, Refresh, the version, Quit).
     let appMenu: () -> Void
     var appMenuOpen = false
@@ -23,6 +25,24 @@ struct NavRail: View {
             RailButton(icon: "bubble.left.and.text.bubble.right", title: "Moss", shortcut: "⌘3", key: "3",
                        selected: model.page == .moss, dot: mossDot) { model.showMoss() }
             Spacer(minLength: 0)
+            // One-click Web Console launch right above Settings (grayed out with tooltip when moss-kube is inactive).
+            let webAvail = model.webConsoleAvailability
+            RailButton(
+                icon: Icons.webConsole,
+                title: L.t("Open Web Console", "打开控制台"),
+                shortcut: webAvail.enabled ? "⌘O" : nil,
+                key: webAvail.enabled ? "o" : nil,
+                selected: false,
+                showsTitle: false,
+                disabled: !webAvail.enabled,
+                tooltip: webAvail.enabled
+                    ? L.t("Open Web Console  ⌘O", "打开控制台  ⌘O")
+                    : L.t(
+                        "Web Console unavailable\n\(webAvail.reason ?? "")",
+                        "控制台未启用\n\(webAvail.reason ?? "")"
+                    ),
+                action: openWebConsole
+            )
             // A bare gear, as menu bar apps have; an update puts a dot on it.
             RailButton(icon: Icons.settings, title: L.t("Settings", "设置"), shortcut: "⌘,",
                        selected: appMenuOpen, dot: model.update != nil ? .unread : nil, showsTitle: false,
@@ -39,8 +59,19 @@ struct NavRail: View {
     }
 
     /// An answer you haven't read beats Moss thinking; on its page, neither shows.
+    /// In Host mode (`moss-kube`), the page shows the live status card rather than
+    /// chat, so the rail reflects operational health instead of chat unread state.
     private var mossDot: RailDot? {
         guard model.page != .moss else { return nil }
+        if model.mossDesk.status?.mode == .host {
+            switch model.mossDesk.activity {
+            case .offline, .blocked, .waiting: return .trouble
+            case .off: return .off
+            case .thinking: return .busy
+            default:
+                return model.mossDesk.status?.kube?.needsAttention == true ? .trouble : nil
+            }
+        }
         if model.mossDesk.unread { return .unread }
         // Never opened: point at it once (F3).
         if MossGuide.hints(mossOn: model.mossDesk.status?.enabled ?? false, seen: model.mossGuideSeen) {
@@ -50,7 +81,7 @@ struct NavRail: View {
         // Moss still shows, quietly, here.
         switch model.mossDesk.activity {
         case .thinking: return .busy
-        case .offline, .blocked: return .trouble
+        case .offline, .blocked, .waiting: return .trouble
         case .off: return .off
         default: return nil
         }
@@ -90,60 +121,95 @@ struct RailButton: View {
     var dot: RailDot?
     /// The name under the icon; the gear goes without (it's understood).
     var showsTitle = true
+    /// Grayed out and non-interactive while still exposing hover tooltips explaining why.
+    var disabled = false
+    /// Optional custom tooltip override (falls back to `title` + `shortcut`).
+    var tooltip: String? = nil
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
+    private var resolvedTooltip: String {
+        tooltip ?? (shortcut.map { "\(title)  \($0)" } ?? title)
+    }
+
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
-                    .frame(width: 36, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
-                    .overlay(alignment: .topTrailing) {
-                        if badge > 0 {
-                            Text(badge > 99 ? "99+" : "\(badge)")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 16, minHeight: 16)
-                                .background(Capsule().fill(Theme.brand))
-                                .overlay(Capsule().strokeBorder(Theme.surface(scheme), lineWidth: 1.5))
-                                .offset(x: 6, y: -5)
-                                .transition(.scale.combined(with: .opacity))
-                        } else if let dot {
-                            MossDot(color: dot.color, breathing: dot == .busy, size: 8)
-                                .padding(2)
-                                .background(Circle().fill(Theme.surface(scheme)))
-                                .offset(x: 3, y: -3)
-                                .transition(.scale.combined(with: .opacity))
-                        }
-                    }
-                if showsTitle {
-                    Text(title)
-                        .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
-                        .lineLimit(1)
-                        .fixedSize()
+        Group {
+            if disabled {
+                buttonContent
+            } else {
+                Button(action: action) {
+                    buttonContent
                 }
+                .buttonStyle(PressStyle())
+                .focusable(false)
+                .commandKey(key)
+                .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
             }
-            .foregroundStyle(selected ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(hovering ? .primary : .secondary))
-            .frame(width: Theme.railWidth, height: showsTitle ? 48 : 36)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PressStyle())
-        .focusable(false)
-        .commandKey(key)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
-        .tip(shortcut.map { "\(title)  \($0)" } ?? title)
-        .accessibilityLabel(badge > 0 ? "\(title), \(badge)" : dot == .unread ? L.t("\(title), new reply", "\(title)，有新回复") : title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .tip(resolvedTooltip)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            disabled
+                ? L.t("\(title), unavailable", "\(title)，不可用")
+                : badge > 0
+                    ? "\(title), \(badge)"
+                    : dot == .unread
+                        ? L.t("\(title), new reply", "\(title)，有新回复")
+                        : title
+        )
+        .accessibilityAddTraits(disabled ? [.isButton] : (selected ? [.isButton, .isSelected] : [.isButton]))
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: badge)
         .animation(.easeOut(duration: 0.2), value: dot)
     }
 
+    private var buttonContent: some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                .frame(width: 36, height: 28)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tileFill))
+                .overlay(alignment: .topTrailing) {
+                    if !disabled && badge > 0 {
+                        Text(badge > 99 ? "99+" : "\(badge)")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 16, minHeight: 16)
+                            .background(Capsule().fill(Theme.brand))
+                            .overlay(Capsule().strokeBorder(Theme.surface(scheme), lineWidth: 1.5))
+                            .offset(x: 6, y: -5)
+                            .transition(.scale.combined(with: .opacity))
+                    } else if !disabled, let dot {
+                        MossDot(color: dot.color, breathing: dot == .busy, size: 8)
+                            .padding(2)
+                            .background(Circle().fill(Theme.surface(scheme)))
+                            .offset(x: 3, y: -3)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+            if showsTitle {
+                Text(title)
+                    .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .foregroundStyle(
+            disabled
+                ? AnyShapeStyle(.tertiary)
+                : selected
+                    ? AnyShapeStyle(Theme.brand)
+                    : AnyShapeStyle(hovering ? .primary : .secondary)
+        )
+        .opacity(disabled ? 0.45 : 1)
+        .frame(width: Theme.railWidth, height: showsTitle ? 48 : 36)
+        .contentShape(Rectangle())
+    }
+
     private var tileFill: Color {
+        if disabled { return .clear }
         if selected { return Theme.brand.opacity(scheme == .dark ? 0.20 : 0.12) }
         return hovering ? Theme.selection(scheme) : .clear
     }
@@ -178,9 +244,17 @@ struct QueuePage: View {
                         }
                         .padding(10)
                     }
-                    .onChange(of: model.askQueue.shown(in: items)) { _, item in
+                    .onChange(of: model.askQueue.shown(in: items), initial: true) { old, item in
                         guard let item, model.askQueue.expanded else { return }
-                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item, anchor: .top) }
+                        if old == item {
+                            // Waking from hibernation with a pre-focused item (notification / Mo bubble):
+                            // wait one tick for LazyVStack to mount its rows before scrolling.
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(item, anchor: .top)
+                            }
+                        } else {
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item, anchor: .top) }
+                        }
                     }
                 }
             }
@@ -261,8 +335,7 @@ private struct QueueRow: View {
             Button(action: toggle) { heading }
                 .buttonStyle(PressStyle())
                 .focusable(false)
-                .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
-                .handCursor()
+                .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
             if open {
                 detail
                     .padding(.leading, 40)
@@ -377,7 +450,7 @@ private struct QueueRow: View {
 
     @ViewBuilder private var detail: some View {
         if let card {
-            AskCardBody(card: card, sessionTitle: model.askTitle(card.ask)) { body in
+            AskCardBody(card: card, sessionTitle: model.askTitle(card.ask), agent: model.askAgent(card.ask)) { body in
                 model.act(on: card.id, body)
             }
         } else if let session {

@@ -1,0 +1,421 @@
+import { demoApi } from './demo-fallback'
+import type {
+  AuditBoardResponse,
+  AuditResponse,
+  AuditViewFilter,
+  AuthSession,
+  ContactsResponse,
+  CreateTodoInput,
+  DeliverablesResponse,
+  IdentityInfo,
+  InboxResponse,
+  KnowledgeMemoryResponse,
+  KnowledgePersonaResponse,
+  OverviewResponse,
+  PatchSwitchesInput,
+  PatchTodoInput,
+  SkillDetailResponse,
+  SkillsResponse,
+  SkillViewFilter,
+  SwitchesResponse,
+  TodoColumn,
+  TodoItem,
+  TodosResponse,
+} from './types'
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(status: number, message: string, code?: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+export function isDemoMode(): boolean {
+  if (!import.meta.env.DEV) return false
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get('demo') === '1'
+}
+
+export interface CsrfTokenChangeEvent {
+  csrfToken: string
+  rotatedAt: string
+  source: 'rotate' | 'session'
+}
+
+export type CsrfTokenChangeListener = (event: CsrfTokenChangeEvent) => void
+
+let cachedCsrfToken: string | null = null
+let csrfGeneration = 0
+let sessionPromise: Promise<AuthSession> | null = null
+const csrfListeners = new Set<CsrfTokenChangeListener>()
+
+export function subscribeCsrfTokenChange(listener: CsrfTokenChangeListener): () => void {
+  csrfListeners.add(listener)
+  return () => {
+    csrfListeners.delete(listener)
+  }
+}
+
+function emitCsrfTokenChange(csrfToken: string, source: 'rotate' | 'session'): void {
+  const event: CsrfTokenChangeEvent = {
+    csrfToken,
+    rotatedAt: new Date().toISOString(),
+    source,
+  }
+  for (const listener of csrfListeners) {
+    try {
+      listener(event)
+    } catch {
+      // Isolate listener failures from API calls
+    }
+  }
+}
+
+export function getCachedCsrfToken(): string | null {
+  return cachedCsrfToken
+}
+
+export function setCsrfToken(token: string, source: 'rotate' | 'session' = 'session'): void {
+  csrfGeneration += 1
+  cachedCsrfToken = token
+  sessionPromise = null
+  emitCsrfTokenChange(token, source)
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  let msg = `请求失败 (${res.status})`
+  let code: string | undefined
+  try {
+    const data = (await res.json()) as { error?: string; message?: string; code?: string }
+    if (data.message) msg = data.message
+    else if (data.error) msg = data.error
+    code = data.code ?? (typeof data.error === 'string' && !data.error.includes(' ') ? data.error : undefined)
+  } catch {
+    // Keep status fallback message
+  }
+  return new ApiError(res.status, msg, code)
+}
+
+async function ensureCsrfToken(): Promise<string> {
+  if (cachedCsrfToken) return cachedCsrfToken
+  const session = await api.getAuthSession()
+  return session.csrf_token
+}
+
+async function requestJson<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+    body?: unknown
+    signal?: AbortSignal
+    _csrfRetried?: boolean
+  } = {},
+): Promise<T> {
+  const method = options.method ?? 'GET'
+  const isMutation = method !== 'GET'
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  }
+
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+  }
+
+  if (isMutation) {
+    const csrf = await ensureCsrfToken()
+    if (csrf) {
+      headers['X-Moss-CSRF'] = csrf
+    }
+  }
+
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
+  })
+
+  if (!res.ok) {
+    const apiErr = await parseErrorResponse(res)
+    if (
+      isMutation &&
+      !options._csrfRetried &&
+      apiErr.status === 403 &&
+      apiErr.code === 'csrf_invalid' &&
+      !options.signal?.aborted
+    ) {
+      cachedCsrfToken = null
+      const refreshed = await api.getAuthSession(true)
+      if (refreshed.csrf_token && !options.signal?.aborted) {
+        return requestJson<T>(path, { ...options, _csrfRetried: true })
+      }
+    }
+    throw apiErr
+  }
+
+  return (await res.json()) as T
+}
+
+export const api = {
+  async getAuthSession(force = false): Promise<AuthSession> {
+    if (isDemoMode()) {
+      const s = demoApi.getSession()
+      if (!cachedCsrfToken || force) {
+        setCsrfToken(s.csrf_token, 'session')
+      }
+      return { ...s, csrf_token: cachedCsrfToken ?? s.csrf_token }
+    }
+    if (!force && sessionPromise) return sessionPromise
+    const requestGen = csrfGeneration
+    const req = requestJson<AuthSession>('/api/v1/auth/session')
+      .then((session) => {
+        if (requestGen === csrfGeneration && session.csrf_token) {
+          cachedCsrfToken = session.csrf_token
+          emitCsrfTokenChange(session.csrf_token, 'session')
+        }
+        return session
+      })
+      .finally(() => {
+        if (sessionPromise === req) {
+          sessionPromise = null
+        }
+      })
+    sessionPromise = req
+    return req
+  },
+
+  async getIdentity(signal?: AbortSignal): Promise<IdentityInfo> {
+    if (isDemoMode()) return demoApi.getIdentity()
+    return requestJson<IdentityInfo>('/api/v1/identity', { signal })
+  },
+
+  async getOverview(signal?: AbortSignal): Promise<OverviewResponse> {
+    if (isDemoMode()) return demoApi.getOverview()
+    return requestJson<OverviewResponse>('/api/v1/overview', { signal })
+  },
+
+  async getTodos(signal?: AbortSignal): Promise<TodosResponse> {
+    if (isDemoMode()) return demoApi.getTodos()
+    return requestJson<TodosResponse>('/api/v1/todos', { signal })
+  },
+
+  async createTodo(input: CreateTodoInput): Promise<TodoItem> {
+    if (isDemoMode()) return demoApi.createTodo(input)
+    return requestJson<TodoItem>('/api/v1/todos', { method: 'POST', body: input })
+  },
+
+  async patchTodo(id: string, input: PatchTodoInput): Promise<TodoItem> {
+    if (isDemoMode()) return demoApi.patchTodo(id, input)
+    return requestJson<TodoItem>(`/api/v1/todos/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: input,
+    })
+  },
+
+  async moveTodo(id: string, column: TodoColumn, order?: number): Promise<TodoItem> {
+    if (isDemoMode()) return demoApi.moveTodo(id, column, order)
+    return requestJson<TodoItem>(`/api/v1/todos/${encodeURIComponent(id)}/move`, {
+      method: 'POST',
+      body: { column, ...(order !== undefined ? { order } : {}) },
+    })
+  },
+
+  async deleteTodo(id: string): Promise<{ deleted: boolean; id: string }> {
+    if (isDemoMode()) return demoApi.deleteTodo(id)
+    return requestJson<{ deleted: boolean; id: string }>(
+      `/api/v1/todos/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async getDeliverables(signal?: AbortSignal): Promise<DeliverablesResponse> {
+    if (isDemoMode()) return demoApi.getDeliverables()
+    return requestJson<DeliverablesResponse>('/api/v1/deliverables', { signal })
+  },
+
+  async getInbox(signal?: AbortSignal): Promise<InboxResponse> {
+    if (isDemoMode()) return demoApi.getInbox()
+    return requestJson<InboxResponse>('/api/v1/inbox', { signal })
+  },
+
+  async getKnowledgeMemory(
+    params: { scope?: string; category?: string; q?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<KnowledgeMemoryResponse> {
+    if (isDemoMode()) return demoApi.getKnowledgeMemory(params.scope)
+    const sp = new URLSearchParams()
+    if (params.scope) sp.set('scope', params.scope)
+    if (params.category) sp.set('category', params.category)
+    if (params.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    return requestJson<KnowledgeMemoryResponse>(
+      `/api/v1/knowledge/memory${qs ? `?${qs}` : ''}`,
+      { signal },
+    )
+  },
+
+  async getKnowledgePersona(signal?: AbortSignal): Promise<KnowledgePersonaResponse> {
+    if (isDemoMode()) return demoApi.getKnowledgePersona()
+    return requestJson<KnowledgePersonaResponse>('/api/v1/knowledge/persona', { signal })
+  },
+
+  async openKnowledgeFinder(subdir?: string): Promise<{ opened: boolean; target: string }> {
+    if (isDemoMode()) {
+      return { opened: true, target: subdir ? `<home>/${subdir}/` : '<home>/' }
+    }
+    return requestJson<{ opened: boolean; target: string }>('/api/v1/knowledge/open-finder', {
+      method: 'POST',
+      body: subdir ? { subdir } : {},
+    })
+  },
+
+  async saveKnowledgeDoc(
+    relPath: string,
+    body: string,
+  ): Promise<{ saved: boolean; rel_path: string; body: string; updated_at: string }> {
+    if (isDemoMode()) {
+      return {
+        saved: true,
+        rel_path: relPath,
+        body: body.trim(),
+        updated_at: new Date().toISOString(),
+      }
+    }
+    return requestJson<{ saved: boolean; rel_path: string; body: string; updated_at: string }>(
+      '/api/v1/knowledge/doc',
+      {
+        method: 'PUT',
+        body: { rel_path: relPath, body },
+      },
+    )
+  },
+
+  async getContacts(signal?: AbortSignal): Promise<ContactsResponse> {
+    if (isDemoMode()) return demoApi.getContacts()
+    return requestJson<ContactsResponse>('/api/v1/contacts', { signal })
+  },
+
+  async revealContactNotes(uid: string): Promise<{ uid: string; private_notes: string }> {
+    if (isDemoMode()) {
+      return { uid, private_notes: '偏好简洁数字与直接结论（已记录至 audit.jsonl）' }
+    }
+    return requestJson<{ uid: string; private_notes: string }>(
+      `/api/v1/contacts/${encodeURIComponent(uid)}/reveal-notes`,
+      { method: 'POST' },
+    )
+  },
+
+  async getAudit(
+    params: {
+      view?: AuditViewFilter
+      plane?: string
+      result?: string
+      scope?: string
+      q?: string
+      page?: number
+      page_size?: number
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<AuditResponse> {
+    if (isDemoMode()) return demoApi.getAudit()
+    const sp = new URLSearchParams()
+    if (params.view) sp.set('view', params.view)
+    if (params.plane && params.plane !== 'ALL') sp.set('plane', params.plane)
+    if (params.result && params.result !== 'ALL') sp.set('result', params.result)
+    if (params.scope) sp.set('scope', params.scope)
+    if (params.q) sp.set('q', params.q)
+    if (params.page !== undefined) sp.set('page', String(params.page))
+    if (params.page_size !== undefined) sp.set('page_size', String(params.page_size))
+    const qs = sp.toString()
+    return requestJson<AuditResponse>(`/api/v1/audit${qs ? `?${qs}` : ''}`, { signal })
+  },
+
+  async getAuditBoard(
+    range: '24h' | '7d' | '30d' = '24h',
+    signal?: AbortSignal,
+  ): Promise<AuditBoardResponse> {
+    if (isDemoMode()) return demoApi.getAuditBoard(range)
+    return requestJson<AuditBoardResponse>(`/api/v1/audit/board?range=${range}`, { signal })
+  },
+
+  async getSkills(
+    params: {
+      view?: SkillViewFilter
+      guard?: string
+      scope?: string
+      q?: string
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<SkillsResponse> {
+    if (isDemoMode()) return demoApi.getSkills()
+    const sp = new URLSearchParams()
+    if (params.view) sp.set('view', params.view)
+    if (params.guard && params.guard !== 'ALL') sp.set('guard', params.guard)
+    if (params.scope) sp.set('scope', params.scope)
+    if (params.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    return requestJson<SkillsResponse>(`/api/v1/skills${qs ? `?${qs}` : ''}`, { signal })
+  },
+
+  async getSkillDetail(id: string, signal?: AbortSignal): Promise<SkillDetailResponse> {
+    if (isDemoMode()) return demoApi.getSkillDetail(id)
+    return requestJson<SkillDetailResponse>(`/api/v1/skills/${encodeURIComponent(id)}`, {
+      signal,
+    })
+  },
+
+  async syncBuiltinSkills(): Promise<{
+    synced: boolean
+    message: string
+    updated_paths: string[]
+  }> {
+    if (isDemoMode()) {
+      return { synced: true, message: '内置技能已对齐最新', updated_paths: [] }
+    }
+    return requestJson('/api/v1/skills/sync-builtin', { method: 'POST' })
+  },
+
+  async getSwitches(signal?: AbortSignal): Promise<SwitchesResponse> {
+    if (isDemoMode()) return demoApi.getSwitches()
+    return requestJson<SwitchesResponse>('/api/v1/switches', { signal })
+  },
+
+  async patchSwitches(input: PatchSwitchesInput): Promise<SwitchesResponse> {
+    if (isDemoMode()) return demoApi.patchSwitches(input)
+    return requestJson<SwitchesResponse>('/api/v1/switches', {
+      method: 'PATCH',
+      body: input,
+    })
+  },
+
+  async rotateWebToken(): Promise<{ rotated: boolean; csrf_token: string }> {
+    if (isDemoMode()) {
+      const demoToken = `demo-rotated-csrf-${Date.now().toString(36)}`
+      setCsrfToken(demoToken, 'rotate')
+      return { rotated: true, csrf_token: demoToken }
+    }
+    const res = await requestJson<{ rotated: boolean; csrf_token: string }>(
+      '/api/v1/switches/rotate-token',
+      { method: 'POST' },
+    )
+    if (res.csrf_token) {
+      setCsrfToken(res.csrf_token, 'rotate')
+      return res
+    }
+    // Defensive fallback: if server rotated cookie without returning csrf_token inline, re-sync immediately.
+    const refreshed = await api.getAuthSession(true)
+    if (refreshed.csrf_token) {
+      setCsrfToken(refreshed.csrf_token, 'rotate')
+    }
+    return {
+      rotated: res.rotated,
+      csrf_token: refreshed.csrf_token,
+    }
+  },
+}

@@ -11,8 +11,9 @@ use std::process::{Command, ExitCode, Output};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use moss_core::agent::AgentKind;
 use moss_core::command::{run_with_timeout, RunError};
-use moss_core::config::Config;
+use moss_core::config::{Config, MossMode};
 use moss_core::moss::dir::Dir;
 use moss_core::moss::guard::{self, Decision};
 use moss_core::moss::home::{self, File, Kind};
@@ -27,13 +28,22 @@ use moss_core::store_dir;
 use super::{app, daemon, launch, setup};
 
 const CLAUDE_MD: &str = include_str!("../../templates/moss/CLAUDE.md");
-const SECURITY_MD: &str = include_str!("../../templates/moss/SECURITY.md");
-const IDENTITY_MD: &str = include_str!("../../templates/moss/IDENTITY.md");
-const SOUL_MD: &str = include_str!("../../templates/moss/SOUL.md");
+const AGENTS_MD: &str = include_str!("../../templates/moss/AGENTS.md");
+pub(crate) const SECURITY_MD: &str = include_str!("../../templates/moss/SECURITY.md");
+pub(crate) const IDENTITY_MD: &str = include_str!("../../templates/moss/IDENTITY.md");
+pub(crate) const SOUL_MD: &str = include_str!("../../templates/moss/SOUL.md");
 const USER_MD: &str = include_str!("../../templates/moss/USER.md");
-const PROFILE_SKILL: &str = include_str!("../../templates/moss/skills/moss-profile/SKILL.md");
-const SESSIONS_SKILL: &str = include_str!("../../templates/moss/skills/moss-sessions/SKILL.md");
-const DOCTOR_SKILL: &str = include_str!("../../templates/moss/skills/moss-doctor/SKILL.md");
+const HEARTBEAT_TEMPLATE: &str = include_str!("../../templates/moss/HEARTBEAT.md");
+pub(crate) const PROFILE_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-profile/SKILL.md");
+pub(crate) const SESSIONS_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-sessions/SKILL.md");
+pub(crate) const DOCTOR_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-doctor/SKILL.md");
+pub(crate) const BRAIN_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-brain/SKILL.md");
+pub(crate) const VOICE_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-voice/SKILL.md");
 
 /// What the guard hook is called as: `cc-moss hook moss-guard`.
 pub const GUARD_EVENT: &str = "moss-guard";
@@ -43,15 +53,72 @@ pub const STOP_EVENT: &str = "moss-stop";
 
 /// How long tmux may take to answer.
 const TMUX_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Every file of Moss's home; `exe` is the cc-moss its guard hook runs and
-/// `state` the state directory the home is in.
+/// Every file of Moss's home for the default Claude backend; `exe` is the
+/// cc-moss its guard hook runs and `state` the state directory the home is in.
+#[cfg(test)]
 pub fn files(exe: &str, state: &Path) -> Vec<File> {
-    files_in(exe, state, config_dir().as_deref())
+    files_for(AgentKind::Claude, exe, state)
+}
+
+/// Every file of Moss's home for `backend` (`claude` or `agy`) in Steward mode.
+#[cfg(test)]
+pub fn files_for(backend: AgentKind, exe: &str, state: &Path) -> Vec<File> {
+    files_for_mode(backend, MossMode::Steward, exe, state)
+}
+
+/// Every file of Moss's home for `backend` (`claude` or `agy`) and `mode` (`steward` or `host`).
+pub fn files_for_mode(backend: AgentKind, mode: MossMode, exe: &str, state: &Path) -> Vec<File> {
+    files_in_for_mode(
+        backend,
+        mode,
+        exe,
+        state,
+        config_dir().as_deref(),
+        agy_config_dir().as_deref(),
+    )
 }
 
 /// [`files`] with Claude Code's folder given (`config_dir`).
+#[cfg(test)]
 fn files_in(exe: &str, state: &Path, config_dir: Option<&Path>) -> Vec<File> {
+    files_in_for_mode(
+        AgentKind::Claude,
+        MossMode::Steward,
+        exe,
+        state,
+        config_dir,
+        None,
+    )
+}
+
+#[cfg(test)]
+fn files_in_for(
+    backend: AgentKind,
+    exe: &str,
+    state: &Path,
+    claude_config_dir: Option<&Path>,
+    agy_config_dir: Option<&Path>,
+) -> Vec<File> {
+    files_in_for_mode(
+        backend,
+        MossMode::Steward,
+        exe,
+        state,
+        claude_config_dir,
+        agy_config_dir,
+    )
+}
+
+fn files_in_for_mode(
+    backend: AgentKind,
+    mode: MossMode,
+    exe: &str,
+    state: &Path,
+    claude_config_dir: Option<&Path>,
+    agy_config_dir: Option<&Path>,
+) -> Vec<File> {
     let managed = |path, text: &str| File {
         path,
         text: text.to_string(),
@@ -62,43 +129,74 @@ fn files_in(exe: &str, state: &Path, config_dir: Option<&Path>) -> Vec<File> {
         text: text.to_string(),
         kind: Kind::User,
     };
-    vec![
-        managed("CLAUDE.md", CLAUDE_MD),
-        managed("SECURITY.md", SECURITY_MD),
-        managed(
-            ".claude/settings.json",
-            &settings_json(exe, state, config_dir),
-        ),
-        managed(".claude/skills/moss-profile/SKILL.md", PROFILE_SKILL),
-        managed(".claude/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
-        managed(".claude/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
-        user("IDENTITY.md", IDENTITY_MD),
-        user("SOUL.md", SOUL_MD),
-        user("USER.md", USER_MD),
-    ]
+    match backend {
+        AgentKind::Claude => vec![
+            managed("CLAUDE.md", CLAUDE_MD),
+            managed("SECURITY.md", SECURITY_MD),
+            managed(
+                ".claude/settings.json",
+                &settings_json_for_mode(mode, exe, state, claude_config_dir),
+            ),
+            managed(".claude/skills/moss-profile/SKILL.md", PROFILE_SKILL),
+            managed(".claude/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
+            managed(".claude/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
+            managed(".claude/skills/moss-brain/SKILL.md", BRAIN_SKILL),
+            managed(".claude/skills/moss-voice/SKILL.md", VOICE_SKILL),
+            user("IDENTITY.md", IDENTITY_MD),
+            user("SOUL.md", SOUL_MD),
+            user("USER.md", USER_MD),
+            user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
+        ],
+        AgentKind::Agy => vec![
+            managed("AGENTS.md", AGENTS_MD),
+            managed("SECURITY.md", SECURITY_MD),
+            managed(
+                ".agents/hooks.json",
+                &agy_hooks_json_for_mode(mode, exe, state),
+            ),
+            managed(
+                ".agents/settings.json",
+                &agy_settings_json_for_mode(mode, state, claude_config_dir, agy_config_dir),
+            ),
+            managed(".agents/skills/moss-profile/SKILL.md", PROFILE_SKILL),
+            managed(".agents/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
+            managed(".agents/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
+            managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
+            managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
+            user("IDENTITY.md", IDENTITY_MD),
+            user("SOUL.md", SOUL_MD),
+            user("USER.md", USER_MD),
+            user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
+        ],
+    }
 }
 
 /// The files of Moss's home the sandbox keeps shell commands from writing
-/// (cc-moss's, and the persona, which changes only through
-/// `cc-moss moss profile`).
+/// (cc-moss's, the persona — which changes only through `cc-moss moss profile` —
+/// and `skills-user`, which changes only through `cc-moss moss skill propose|patch`
+/// plus Owner approval).
 const SHELL_READ_ONLY: &[&str] = &[
     "SECURITY.md",
     "CLAUDE.md",
+    "AGENTS.md",
     "SESSIONS.md",
     "IDENTITY.md",
     "SOUL.md",
     "USER.md",
+    "HEARTBEAT.md",
+    "cron",
+    "skills-user",
 ];
 
-/// Where Claude Code keeps every session's transcript, and its own record
-/// of your projects and history with the copies it keeps of it
-/// (`.claude.json.backup`, `.claude.json.bak.<time>`). The sandbox takes
-/// the `*` as a pattern; the plain names stay in case it ever doesn't.
+/// Where Claude Code and Antigravity keep every session's transcript, and their
+/// own records/backups (`.claude.json.backup`, `.claude.json.bak.<time>`). The
+/// sandbox takes the `*` as a pattern; the plain names stay in case it ever doesn't.
 const PRIVATE_READS: &[&str] = &[
     "~/.claude",
     "~/.claude.json",
     "~/.claude.json.backup",
     "~/.claude.json*",
+    "~/.gemini",
 ];
 
 /// Claude Code's folder when it is not `~/.claude`: `[claude] config_dir`
@@ -112,6 +210,22 @@ pub(super) fn config_dir() -> Option<PathBuf> {
     resolve_config_dir(
         configured.as_deref(),
         std::env::var_os("CLAUDE_CONFIG_DIR")
+            .as_deref()
+            .map(Path::new),
+        home.as_deref(),
+    )
+}
+
+/// Antigravity's config folder when it is not `~/.gemini`: `[agy] config_dir`
+/// in cc-moss's config, else `GEMINI_CONFIG_DIR`.
+fn agy_config_dir() -> Option<PathBuf> {
+    let configured = moss_core::config::Config::load()
+        .ok()
+        .and_then(|c| c.agy.config_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_config_dir(
+        configured.as_deref(),
+        std::env::var_os("GEMINI_CONFIG_DIR")
             .as_deref()
             .map(Path::new),
         home.as_deref(),
@@ -161,9 +275,12 @@ pub fn fence_gap(settings: &str, env: Option<&Path>) -> Option<PathBuf> {
 /// project,local`); Moss's shell may not read it.
 pub const PROVIDER_FILE: &str = ".claude/settings.local.json";
 
-/// The one command Moss runs outside the sandbox: it writes the persona
-/// files the sandbox keeps read-only, and nothing else.
+/// The commands OwnerMain Moss runs outside the sandbox: persona updates
+/// (`moss profile`) and skill proposals (`moss skill propose|patch`), which
+/// enforce their own validation and write into sandbox-protected paths.
 const PROFILE_COMMAND: &str = "cc-moss moss profile *";
+const SKILL_PROPOSE_COMMAND: &str = "cc-moss moss skill propose *";
+const SKILL_PATCH_COMMAND: &str = "cc-moss moss skill patch *";
 
 /// Moss's project settings.
 ///
@@ -176,82 +293,292 @@ const PROFILE_COMMAND: &str = "cc-moss moss profile *";
 ///   (the working directory), the per-user temp folder and the registry
 ///   cc-moss's own commands update; no retry outside it; Claude Code
 ///   refuses to start rather than run without it.
+#[cfg(test)]
 fn settings_json(exe: &str, state: &Path, config_dir: Option<&Path>) -> String {
+    settings_json_for_mode(MossMode::Steward, exe, state, config_dir)
+}
+
+fn settings_json_for_mode(
+    mode: MossMode,
+    exe: &str,
+    state: &Path,
+    config_dir: Option<&Path>,
+) -> String {
     let home = moss::home_dir(state);
-    let command = format!(
-        "{} hook {GUARD_EVENT} --home {} || exit 2",
-        shell_quote(exe),
-        shell_quote(&home.to_string_lossy())
-    );
+    let command = match mode {
+        MossMode::Steward => format!(
+            "{} hook {GUARD_EVENT} --home {} || exit 2",
+            shell_quote(exe),
+            shell_quote(&home.to_string_lossy())
+        ),
+        MossMode::Host => format!(
+            "{} hook {GUARD_EVENT} --mode host --home {} || exit 2",
+            shell_quote(exe),
+            shell_quote(&home.to_string_lossy())
+        ),
+    };
     let stop = format!(
         "{} hook {STOP_EVENT} --home {}",
         shell_quote(exe),
         shell_quote(&home.to_string_lossy())
     );
-    // Nothing outside the home: not even the registry. Moss reads it (cc-moss
-    // opens it read-only for Moss); what it changes goes through `moss act`.
-    let allow_write: Vec<String> = Vec::new();
-    let deny_write: Vec<String> = SHELL_READ_ONLY
-        .iter()
-        .chain(guard::CONVERSATION)
-        .chain(&[".claude"])
-        .map(|f| format!("./{f}"))
-        .collect();
-    let deny_read: Vec<String> = PRIVATE_READS
-        .iter()
-        .map(|p| p.to_string())
-        .chain(config_dir.map(|c| c.to_string_lossy().into_owned()))
-        .chain([state.to_string_lossy().into_owned()])
-        // Inside its home, which it may read otherwise: the provider's
-        // token is Claude Code's, not its shell's.
-        .chain([
-            format!("./{PROVIDER_FILE}"),
-            home.join(PROVIDER_FILE).to_string_lossy().into_owned(),
-        ])
-        .collect();
-    let value = serde_json::json!({
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": "*",
-                "hooks": [{ "type": "command", "command": command }]
-            }],
-            "Stop": [{
-                "hooks": [{ "type": "command", "command": stop }]
-            }]
-        },
-        // No file tools at all (a deny rule holds in bypass mode too): they
-        // check a path and open it later, outside the sandbox, so a link
-        // swapped in between leads them anywhere. Moss reads and writes
-        // with the shell, where the sandbox decides at the moment of use.
-        "permissions": {
-            "deny": guard::FILE_TOOLS
-        },
-        "sandbox": {
-            "enabled": true,
-            "failIfUnavailable": true,
-            "allowUnsandboxedCommands": false,
-            "autoAllowBashIfSandboxed": true,
-            "excludedCommands": [PROFILE_COMMAND],
-            "filesystem": {
-                "allowWrite": allow_write,
-                "denyWrite": deny_write,
-                // Other sessions' conversations are not Moss's to read: not
-                // Claude Code's folder, not cc-moss's state (the registry, other sessions' questions),
-                // except its own home (the working directory) inside it.
-                "denyRead": deny_read,
-                "allowRead": ["."]
-            },
-            // It looks after sessions on this Mac: no network.
-            "network": {
-                "allowedDomains": []
-            }
+    let value = match mode {
+        MossMode::Steward => {
+            // Nothing outside the home: not even the registry. Moss reads it (cc-moss
+            // opens it read-only for Moss); what it changes goes through `moss act`.
+            let allow_write: Vec<String> = Vec::new();
+            let deny_write: Vec<String> = SHELL_READ_ONLY
+                .iter()
+                .chain(guard::CONVERSATION)
+                .chain(&[".claude"])
+                .map(|f| format!("./{f}"))
+                .collect();
+            let deny_read: Vec<String> = PRIVATE_READS
+                .iter()
+                .map(|p| p.to_string())
+                .chain(config_dir.map(|c| c.to_string_lossy().into_owned()))
+                .chain(agy_config_dir().map(|c| c.to_string_lossy().into_owned()))
+                .chain([state.to_string_lossy().into_owned()])
+                // Inside its home, which it may read otherwise: the provider's
+                // token is Claude Code's, not its shell's.
+                .chain([
+                    format!("./{PROVIDER_FILE}"),
+                    home.join(PROVIDER_FILE).to_string_lossy().into_owned(),
+                ])
+                .collect();
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{ "type": "command", "command": command }]
+                    }],
+                    "Stop": [{
+                        "hooks": [{ "type": "command", "command": stop }]
+                    }]
+                },
+                // No file tools at all (a deny rule holds in bypass mode too): they
+                // check a path and open it later, outside the sandbox, so a link
+                // swapped in between leads them anywhere. Moss reads and writes
+                // with the shell, where the sandbox decides at the moment of use.
+                "permissions": {
+                    "deny": guard::FILE_TOOLS
+                },
+                "sandbox": {
+                    "enabled": true,
+                    "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false,
+                    "autoAllowBashIfSandboxed": true,
+                    "excludedCommands": [
+                        PROFILE_COMMAND,
+                        SKILL_PROPOSE_COMMAND,
+                        SKILL_PATCH_COMMAND
+                    ],
+                    "filesystem": {
+                        "allowWrite": allow_write,
+                        "denyWrite": deny_write,
+                        // Other sessions' conversations are not Moss's to read: not
+                        // Claude Code's folder, not cc-moss's state (the registry, other sessions' questions),
+                        // except its own home (the working directory) inside it.
+                        "denyRead": deny_read,
+                        "allowRead": ["."]
+                    },
+                    // It looks after sessions on this Mac: no network.
+                    "network": {
+                        "allowedDomains": []
+                    }
+                }
+            })
         }
-    });
+        MossMode::Host => {
+            // Host mode lifts the workspace sandbox and file-tool deny list while
+            // keeping PreToolUse (`moss-guard --mode host`) and Stop (`moss-stop`).
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{ "type": "command", "command": command }]
+                    }],
+                    "Stop": [{
+                        "hooks": [{ "type": "command", "command": stop }]
+                    }]
+                }
+            })
+        }
+    };
     // Moss starts without the user's settings (`--setting-sources
     // project,local`): cc-moss's own hooks, which record it, go here too.
     // The bypass warning is answered in the local settings
     // ([`PROVIDER_FILE`]): Claude Code ignores that key in a project's.
     let value = moss_core::settings_json::install(&value, exe).unwrap_or(value);
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// Canonicalize `path` even when its leaf directories do not exist yet, by
+/// canonicalizing the deepest existing ancestor and rejoining the remaining
+/// components (prevents macOS `/tmp` vs `/private/tmp` and `/var` vs
+/// `/private/var` mismatches in AGY `trustedWorkspaces` and `permissions.deny`).
+fn canonicalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Antigravity CLI (`agy`) settings passed via `--settings` for `mode`.
+///
+/// - `Steward`: follows the T1.1 P5 probe contract (`enableTerminalSandbox: true`,
+///   `allowNonWorkspaceAccess: false`, `toolPermission: "proceed-in-sandbox"`,
+///   `permissions.deny` blocking `mcp(*)` and private Claude/Gemini/state paths).
+/// - `Host`: lifts workspace sandbox (`enableTerminalSandbox: false`,
+///   `allowNonWorkspaceAccess: true`, `toolPermission: "always-proceed"`) while
+///   keeping `trustedWorkspaces` canonicalized and `moss-guard --agent agy --mode host`
+///   enforced via `.agents/hooks.json`.
+fn agy_settings_json_for_mode(
+    mode: MossMode,
+    state: &Path,
+    claude_config_dir: Option<&Path>,
+    agy_config_dir: Option<&Path>,
+) -> String {
+    let canonical_state = canonicalize_path(state);
+    let canonical_home = canonicalize_path(&moss::home_dir(state));
+    let value = match mode {
+        MossMode::Steward => {
+            // AGY's Seatbelt sandbox compiler compiles `read_file(...)` deny
+            // rules directly into sandbox rules and rejects both globs (`*`,
+            // `**`) and non-absolute `~/` paths (`globs not supported` /
+            // `non-absolute file path`). Emit canonical absolute paths only;
+            // directory paths block the entire subtree in Seatbelt.
+            let mut deny: Vec<String> = vec!["mcp(*)".to_string()];
+            let mut push_read_deny = |p: &Path| {
+                let canon = canonicalize_path(p);
+                let rule = format!("read_file({})", canon.display());
+                if !deny.contains(&rule) {
+                    deny.push(rule);
+                }
+            };
+            if let Some(user_home) = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+            {
+                let canon_user_home = canonicalize_path(&user_home);
+                for rel in [".claude", ".claude.json", ".claude.json.backup", ".gemini"] {
+                    push_read_deny(&canon_user_home.join(rel));
+                }
+                // Resolve any existing `~/.claude.json.*` backups to concrete
+                // non-glob absolute paths because AGY's Seatbelt compiler rejects `*`.
+                if let Ok(entries) = std::fs::read_dir(&canon_user_home) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if name.starts_with(".claude.json.") {
+                                push_read_deny(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            for rel in [
+                "registry.db",
+                "registry.db-wal",
+                "registry.db-shm",
+                "search.db",
+                "search.db-wal",
+                "search.db-shm",
+                "daemon",
+                "asks",
+                "ask",
+                "hook.log",
+                "audit.jsonl",
+                "audit.jsonl.1",
+                "name-scan.json",
+            ] {
+                push_read_deny(&canonical_state.join(rel));
+            }
+            // Protect residual `.claude/` provider/settings inside Moss home after
+            // switching from Claude to AGY, plus cc-moss's own config folder.
+            push_read_deny(&canonical_home.join(".claude"));
+            if let Some(cfg_dir) = moss_core::config::config_path().parent() {
+                push_read_deny(cfg_dir);
+            }
+            for dir in [claude_config_dir, agy_config_dir].into_iter().flatten() {
+                push_read_deny(dir);
+            }
+            serde_json::json!({
+                "trustedWorkspaces": [canonical_home.to_string_lossy()],
+                "enableTerminalSandbox": true,
+                "allowNonWorkspaceAccess": false,
+                "toolPermission": "proceed-in-sandbox",
+                "permissions": {
+                    "deny": deny,
+                }
+            })
+        }
+        MossMode::Host => {
+            serde_json::json!({
+                "trustedWorkspaces": [canonical_home.to_string_lossy()],
+                "enableTerminalSandbox": false,
+                "allowNonWorkspaceAccess": true,
+                "toolPermission": "always-proceed",
+            })
+        }
+    };
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// Workspace `.agents/hooks.json` for AGY Moss under named hook `"cc-moss-moss"`.
+///
+/// - `PreToolUse` (`matcher: "*"`) runs `moss-guard --agent agy [--mode host]`
+///   with a fail-closed `|| echo '{"decision":"deny",...}'` fallback.
+/// - `Stop` (flat handler array) marks the end of each turn via `moss-stop`.
+fn agy_hooks_json_for_mode(mode: MossMode, exe: &str, state: &Path) -> String {
+    let canonical_home = canonicalize_path(&moss::home_dir(state));
+    let q_exe = shell_quote(exe);
+    let q_home = shell_quote(&canonical_home.to_string_lossy());
+    let mode_flag = match mode {
+        MossMode::Steward => "",
+        MossMode::Host => " --mode host",
+    };
+    let guard_command = format!(
+        "[ -x {q_exe} ] && {q_exe} hook {GUARD_EVENT} --agent agy{mode_flag} --home {q_home} || echo '{{\"decision\":\"deny\",\"reason\":\"cc-moss guard unavailable\"}}'"
+    );
+    let stop_command =
+        format!("[ -x {q_exe} ] && {q_exe} hook {STOP_EVENT} --agent agy --home {q_home} || true");
+    let value = serde_json::json!({
+        "cc-moss-moss": {
+            "enabled": true,
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": guard_command,
+                    "timeout": moss_core::agy_hooks_json::HOOK_TIMEOUT_SECS,
+                }]
+            }],
+            "Stop": [{
+                "type": "command",
+                "command": stop_command,
+                "timeout": moss_core::agy_hooks_json::HOOK_TIMEOUT_SECS,
+            }]
+        }
+    });
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
     text.push('\n');
     text
@@ -381,7 +708,7 @@ pub fn protected_hint() -> String {
 
 /// The config file the daemon reads (the one its LaunchAgent pins), so
 /// `moss stop` from a shell with its own `XDG_CONFIG_HOME` still reaches it.
-fn config_file() -> PathBuf {
+pub(super) fn config_file() -> PathBuf {
     daemon::pinned_config().unwrap_or_else(moss_core::config::config_path)
 }
 
@@ -398,6 +725,9 @@ fn switches() -> Result<moss_core::config::MossConfig> {
 
 /// `cc-moss moss start`: switch Moss on; the daemon starts it.
 pub fn start() -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot run this command");
+    }
     set_enabled(true)?;
     if daemon::report().running {
         println!(
@@ -422,7 +752,11 @@ pub fn start() -> Result<()> {
 /// `cc-moss moss stop`: switch Moss off and end it now. It stays off until
 /// `moss start`, across logins too.
 pub fn stop() -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot run this command");
+    }
     set_enabled(false)?;
+    let _lock = lifecycle_lock(&state()).ok();
     let ended = end_moss(&state(), "moss-stopped").map_err(|e| {
         anyhow::anyhow!(tr!(
             format!(
@@ -451,6 +785,379 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+/// `cc-moss moss restart`: stop running Moss (if any), lay out its home for
+/// the configured `moss.backend` (mutually exclusive `.claude/` <-> `.agents/`),
+/// and start the configured backend if Moss is enabled.
+pub fn restart() -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot run this command");
+    }
+    let state = state();
+    let cfg = switches()?;
+    let backend = cfg.backend;
+    let mode = cfg.mode;
+    let exe = setup::hook_exe().unwrap_or_else(|_| "cc-moss".into());
+
+    let _lock = lifecycle_lock(&state)?;
+    end_moss(&state, "moss-restarted").map_err(|e| {
+        anyhow::anyhow!(tr!(
+            format!("Could not stop Moss before restarting: {e:#}"),
+            format!("重启前没能停下旧的 Moss：{e:#}")
+        ))
+    })?;
+
+    let requested_home = moss::home_dir(&state);
+    let context = super::working_directory::current_context()?;
+    let working = moss_core::working_directory::prepare_runtime(&requested_home, &context)?;
+    let home = working.canonical().to_path_buf();
+    home::lay_out_for(&home, backend, &files_for_mode(backend, mode, &exe, &state))
+        .with_context(|| format!("cannot lay out {}", home.display()))?;
+
+    if !cfg.enabled {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Moss is off; its home is ready for {}. Run `cc-moss moss start` to turn it on.",
+                    backend.display_name()
+                ),
+                format!(
+                    "Moss 当前已关闭；它的家目录已切换为 {}。运行 `cc-moss moss start` 打开它。",
+                    backend.display_name()
+                )
+            )
+        );
+        return Ok(());
+    }
+
+    let Some(sock) = socket() else {
+        println!(
+            "{}",
+            tr!(
+                format!("Moss home switched to {}.", backend.display_name()),
+                format!("Moss 家目录已切换为 {}。", backend.display_name())
+            )
+        );
+        return Ok(());
+    };
+
+    // When the daemon is running (typically as a LaunchAgent inside the Aqua
+    // GUI session), delegate the launch to it instead of spawning tmux from the
+    // caller's shell. Calling `moss restart` over SSH would otherwise spawn
+    // Moss inside the SSH security session (no macOS login keychain + SSH_*
+    // env), knocking backends like Antigravity out of their signed-in state.
+    if daemon::report().running {
+        let req = restart_request_path(&state);
+        if let Some(parent) = req.parent() {
+            let _ = store_dir::ensure_private_dir(parent);
+        }
+        let _ = home::write_if_changed(&req, &format!("{}\n", now_ms()));
+        drop(_lock);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut observed_mismatch: Option<(AgentKind, MossMode)> = None;
+        while Instant::now() < deadline {
+            if let Some(stored) = moss::read(&moss::status_path(&state)) {
+                if liveness(&sock) == Liveness::Alive {
+                    if stored.backend == backend && stored.mode == mode {
+                        println!(
+                            "{}",
+                            tr!(
+                                format!("Restarted Moss with {}.", backend.display_name()),
+                                format!("已使用 {} 重启 Moss。", backend.display_name())
+                            )
+                        );
+                        return Ok(());
+                    }
+                    observed_mismatch = Some((stored.backend, stored.mode));
+                }
+            }
+            if let Some(err) = moss::read_error(&state) {
+                anyhow::bail!("{err}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = std::fs::remove_file(&req);
+        if let Some((actual_backend, _)) = observed_mismatch {
+            anyhow::bail!(
+                "{}",
+                tr!(
+                    format!(
+                        "The background service restarted Moss with {} instead of {}. Restart the background service and try again.",
+                        actual_backend.display_name(),
+                        backend.display_name()
+                    ),
+                    format!(
+                        "后台服务仍以 {} 启动了 Moss，未能切换到 {}（可能是旧版后台服务）。请先重启后台服务后再试。",
+                        actual_backend.display_name(),
+                        backend.display_name()
+                    )
+                )
+            );
+        }
+        anyhow::bail!(
+            "{}",
+            tr!(
+                format!(
+                    "The background service didn't restart Moss with {} in time. Restart the background service and try again.",
+                    backend.display_name()
+                ),
+                format!(
+                    "后台服务未能及时以 {} 重启 Moss（可能是旧版后台服务）。请先重启后台服务后再试。",
+                    backend.display_name()
+                )
+            )
+        );
+    }
+
+    let mut url_told = false;
+    match launch_moss(backend, mode, &state, &sock, &exe, &mut url_told, &|_| {}) {
+        Ok(session_id) => {
+            let stored = Stored {
+                schema: 1,
+                started_ms: now_ms(),
+                restarts: 0,
+                session_id: session_id.clone(),
+                backend,
+                mode,
+            };
+            moss::write(&moss::status_path(&state), &stored)?;
+            moss::clear_error(&state);
+            if !session_id.is_empty() {
+                let db = state.join("registry.db");
+                if db.exists() {
+                    let _ = Registry::open(&db).and_then(|r| {
+                        r.close_role(
+                            moss::ROLE,
+                            &sock,
+                            Some(&session_id),
+                            "moss-restarted",
+                            now_ms(),
+                        )
+                    });
+                }
+            }
+            println!(
+                "{}",
+                tr!(
+                    format!("Restarted Moss with {}.", backend.display_name()),
+                    format!("已使用 {} 重启 Moss。", backend.display_name())
+                )
+            );
+            Ok(())
+        }
+        Err(Launch::AlreadyThere) => {
+            println!("{}", tr!("Moss is already running.", "Moss 已经在运行了。"));
+            Ok(())
+        }
+        Err(Launch::Failed(e)) => {
+            let _ = moss::write_error(&state, &format!("{e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// Fail-closed check for whether this process is executing inside a Plane B
+/// channel worker (checks env vars and process `cwd`).
+pub(super) fn is_worker_context() -> bool {
+    super::moss_worker::is_worker_context()
+}
+
+/// Fail-closed check for whether this process is executing inside a monotone
+/// read-only subtask (`CC_MOSS_ROLE=moss-subtask`).
+pub(super) fn is_subtask_context() -> bool {
+    moss_core::moss::orchestrator::is_subtask_env()
+}
+
+/// Same fail-closed Plane B worker check as [`is_worker_context`], additionally
+/// checking `cwd` against the explicit `state` directory.
+pub(super) fn is_worker_context_for(state: &Path) -> bool {
+    if super::moss_worker::is_worker_context() {
+        return true;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    super::brain::detect_worker_scope_from_cwd(state, &cwd).is_some()
+}
+
+/// Normalize and validate optional `--channel` / `--thread` flags for a
+/// restart or upgrade sentinel.
+pub(super) fn validate_sentinel_target(
+    channel: Option<String>,
+    thread: Option<String>,
+) -> Result<(Option<String>, Option<String>)> {
+    let channel_id = match channel {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            moss_core::slack::routing::validate_channel_id(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let thread_ts = match thread {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            moss_core::slack::routing::validate_thread_ts(trimmed)?;
+            if channel_id.is_none() {
+                bail!("--thread requires --channel");
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    Ok((channel_id, thread_ts))
+}
+
+/// `cc-moss moss restart --handoff`: schedule a drained, Moss-only daemon
+/// restart without killing the calling process.
+pub fn restart_handoff(
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    drain_secs: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    restart_handoff_in(
+        &state(),
+        channel,
+        thread,
+        reason,
+        drain_secs,
+        now_ms(),
+        json,
+    )
+}
+
+/// Testable core of [`restart_handoff`] with explicit `state` and `now_ms`.
+pub(super) fn restart_handoff_in(
+    state: &Path,
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    drain_secs: Option<u64>,
+    now_ms: i64,
+    json: bool,
+) -> Result<()> {
+    restart_handoff_with_context(
+        state,
+        channel,
+        thread,
+        reason,
+        drain_secs,
+        now_ms,
+        json,
+        is_worker_context_for(state) || is_subtask_context(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restart_handoff_with_context(
+    state: &Path,
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    drain_secs: Option<u64>,
+    now_ms: i64,
+    json: bool,
+    worker_context: bool,
+) -> Result<()> {
+    use moss_core::daemon::sentinel::{
+        self, DebounceDecision, RestartSentinel, SentinelKind, SentinelPhase,
+        DEFAULT_DRAIN_TIMEOUT_SECS, MAX_DRAIN_TIMEOUT_SECS, SENTINEL_SCHEMA,
+    };
+
+    if worker_context {
+        bail!(tr!(
+            "Channel workers cannot restart Moss or the daemon; ask the Owner instead.",
+            "频道工作进程不能重启 Moss 或守护进程，请联系 Owner 处理。"
+        ));
+    }
+
+    if let DebounceDecision::Cooldown { wait_secs } = sentinel::check_debounce(state, now_ms)? {
+        bail!(tr!(
+            format!(
+                "Restart is cooling down to prevent a restart loop; try again in {wait_secs}s."
+            ),
+            format!("为防止重启循环，重启正在冷却中；请在 {wait_secs} 秒后再试。")
+        ));
+    }
+
+    let (channel_id, thread_ts) = validate_sentinel_target(channel, thread)?;
+    let drain_timeout_secs = drain_secs
+        .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECS)
+        .clamp(1, MAX_DRAIN_TIMEOUT_SECS);
+    let clean_reason = reason
+        .as_deref()
+        .map(sentinel::sanitize_reason)
+        .unwrap_or_default();
+
+    let s = RestartSentinel {
+        schema: SENTINEL_SCHEMA,
+        id: sentinel::new_id(),
+        kind: SentinelKind::MossRestart,
+        channel_id,
+        thread_ts,
+        reason: clean_reason,
+        from_version: VERSION.to_string(),
+        requested_at_ms: now_ms,
+        drain_timeout_secs,
+        phase: SentinelPhase::Pending,
+    };
+    sentinel::write_sentinel(state, &s)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Scheduled a safe Moss restart (id: {}, drain up to {}s). The daemon will restart Moss once the current turn finishes.",
+                    s.id, s.drain_timeout_secs
+                ),
+                format!(
+                    "已安排安全重启 Moss（id：{}，最多等待 {} 秒排空）。当前回复结束后守护进程会自动完成重启。",
+                    s.id, s.drain_timeout_secs
+                )
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Exclusive advisory lock serializing Moss stop/layout/start operations
+/// between `cc-moss moss restart` / `moss stop` and `daemon run`'s `Looker`.
+struct LifecycleLock(std::fs::File);
+
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn lifecycle_lock(state: &Path) -> Result<LifecycleLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = moss_core::daemon::Paths::new(state).dir;
+    store_dir::ensure_private_dir(&dir)?;
+    let path = dir.join("moss-lifecycle.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock moss lifecycle");
+    }
+    Ok(LifecycleLock(file))
+}
+
 /// End Moss without touching the switch, for `daemon stop`: the daemon is
 /// going, so Moss goes with it, and `daemon start` brings both back.
 pub fn end_with_daemon() -> Result<bool> {
@@ -465,6 +1172,101 @@ fn set_enabled(on: bool) -> Result<()> {
     )
 }
 
+fn restart_request_path(state: &Path) -> PathBuf {
+    moss_core::daemon::Paths::new(state)
+        .dir
+        .join("moss-restart.req")
+}
+
+pub(super) fn parse_pane_pids(stdout: &str) -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        if let Ok(pid) = line.trim().parse::<i32>() {
+            if pid > 1 && pid != self_pid && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+fn parse_role_pane_pids(stdout: &str, expected_role: &str) -> Vec<i32> {
+    let filtered: String = stdout
+        .lines()
+        .filter_map(|line| {
+            let (role, pid) = line.split_once('|')?;
+            (role.trim() == expected_role).then_some(pid)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_pane_pids(&filtered)
+}
+
+fn collect_moss_pane_pids(socket: &str) -> Vec<i32> {
+    match tmux(
+        socket,
+        &["list-panes", "-a", "-F", "#{@cc-moss-role}|#{pane_pid}"],
+    ) {
+        Ok(out) if out.status.success() => {
+            parse_role_pane_pids(&String::from_utf8_lossy(&out.stdout), moss::ROLE)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Ensure pane processes exited after `tmux kill-session`.
+///
+/// Backends such as Antigravity CLI ignore `SIGHUP` when tmux tears down their
+/// PTY and would otherwise linger as orphaned `PPID=1` processes holding memory
+/// and SQLite locks. Wait briefly for a clean SIGHUP exit, then send `SIGTERM`
+/// (and `SIGKILL` after a short grace period) to any surviving pane leader.
+pub(super) fn terminate_pane_pids(pids: &[i32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let alive = |pid: i32| -> bool {
+        // `kill(pid, 0)` returns 0 if process exists and we can signal it, or
+        // -1 with EPERM if it exists under another uid; ESRCH means gone.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    let signal_one = |pid: i32, sig: i32| {
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid == pid {
+            unsafe {
+                libc::kill(-pgid, sig);
+            }
+        }
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    };
+
+    // Short grace for backends (like Claude Code) that exit immediately on SIGHUP.
+    std::thread::sleep(Duration::from_millis(60));
+    let mut remaining: Vec<i32> = pids.iter().copied().filter(|&p| alive(p)).collect();
+    if remaining.is_empty() {
+        return;
+    }
+    for &pid in &remaining {
+        signal_one(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        remaining.retain(|&p| alive(p));
+        if remaining.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for &pid in &remaining {
+        if alive(pid) {
+            signal_one(pid, libc::SIGKILL);
+        }
+    }
+}
+
 /// End Moss's tmux session and close its records. True when one was
 /// running. When tmux cannot say that it is gone (it does not answer, or the
 /// session survives), this is an error and the records stay as they are:
@@ -475,6 +1277,15 @@ fn end_moss(state: &Path, reason: &str) -> Result<bool> {
     };
     let before = look(&socket);
     if before.liveness != Liveness::Dead {
+        // Mark Moss's slot as intentionally stopping BEFORE killing tmux so
+        // a `SessionEnd(other)` hook fired by SIGHUP/SIGTERM during teardown
+        // cannot emit a false `interrupted` ("1 session stopped") alert.
+        let db = state.join("registry.db");
+        if db.exists() {
+            let _ = Registry::open(&db)
+                .and_then(|r| r.mark_role_stopping(moss::ROLE, &socket, now_ms()));
+        }
+        let pane_pids = collect_moss_pane_pids(&socket);
         for id in &before.live {
             let _ = tmux(&socket, &["kill-session", "-t", id]);
         }
@@ -483,6 +1294,7 @@ fn end_moss(state: &Path, reason: &str) -> Result<bool> {
             let target = format!("={}", moss::SESSION);
             let _ = tmux(&socket, &["kill-session", "-t", &target]);
         }
+        terminate_pane_pids(&pane_pids);
     }
     match look(&socket).liveness {
         Liveness::Dead => {}
@@ -502,7 +1314,9 @@ fn end_moss(state: &Path, reason: &str) -> Result<bool> {
 /// What `moss status` reports.
 pub fn report() -> moss::Report {
     let state = state();
-    let on = enabled().unwrap_or(true);
+    let full_cfg = Config::load_from(&config_file()).unwrap_or_default();
+    let cfg = &full_cfg.moss;
+    let on = cfg.enabled;
     let stored = moss::read(&moss::status_path(&state));
     let daemon_running = daemon::report().running;
     let running = match socket().map(|s| liveness(&s)) {
@@ -513,16 +1327,28 @@ pub fn report() -> moss::Report {
     };
     let last_error = moss::read_error(&state);
     let mut r = moss::Report::new(on, running, stored.as_ref(), daemon_running, last_error);
+    r.backend = stored
+        .as_ref()
+        .filter(|_| running)
+        .map_or(cfg.backend, |s| s.backend);
+    r.mode = stored
+        .as_ref()
+        .filter(|_| running)
+        .map_or(cfg.mode, |s| s.mode);
+    r.tcc_documents_access = moss::tcc::probe_current_home();
+    r.web_enabled = Some(full_cfg.web.enabled);
     let home = moss::home_dir(&state);
     r.queued = inbox::count_yours(&home);
     r.input_busy = home.join(inbox::INPUT_BUSY).exists();
     r.last_reply_at = chat::last_reply_at(&home);
     r.home = Some(home.to_string_lossy().into_owned());
-    let turn = if running {
-        transcript_of_moss(&state).and_then(|t| moss_core::transcript::turn_open(&t))
-    } else {
-        None
-    };
+    let running_slot = if running { slot_of_moss(&state) } else { None };
+    if r.session_id.is_none() && stored.is_some() && running {
+        r.session_id = running_slot.as_ref().map(|s| s.session_id.clone());
+    }
+    let turn = running_slot
+        .and_then(|s| s.transcript_path.map(PathBuf::from))
+        .and_then(|t| moss_core::transcript::turn_open(&t));
     // What the daemon (and so Moss) runs with; else this process's view.
     r.account = std::fs::read_to_string(moss::account_path(&state))
         .ok()
@@ -539,11 +1365,107 @@ pub fn report() -> moss::Report {
         waiting,
         turn,
     );
+    if r.mode == MossMode::Host {
+        r.kube = Some(build_kube_snapshot(&state, &home, &full_cfg));
+    }
     r
 }
 
-/// The transcript of the Moss that runs, from its record.
-fn transcript_of_moss(state: &Path) -> Option<PathBuf> {
+fn build_kube_snapshot(state: &Path, home: &Path, cfg: &Config) -> moss::KubeSnapshot {
+    let now = now_ms();
+    let todo_counts = moss_core::todos::TodoStore::new(home.to_path_buf())
+        .counts()
+        .unwrap_or_default();
+    let pending_step_ups = moss_core::slack::step_up::StepUpStore::list_pending(state, now)
+        .unwrap_or_default()
+        .len();
+    let pending_proposals = moss_core::skills_user::list_pending_proposals(home)
+        .unwrap_or_default()
+        .len();
+    let slack_status = moss_core::slack::read_status(state);
+    let slack_enabled = cfg.slack.enabled;
+    let slack_connected = slack_enabled && slack_status.as_ref().is_some_and(|s| s.connected);
+    let slack_keychain_locked =
+        slack_enabled && slack_status.as_ref().is_some_and(|s| s.keychain_locked);
+    let workers = moss_core::proactive::read_workers_status(state).unwrap_or_default();
+    let warm_worker_max_mins = workers
+        .workers
+        .iter()
+        .map(|w| w.remaining_secs.div_ceil(60))
+        .max()
+        .unwrap_or(0);
+    let patrol = moss_core::proactive::read_patrol_status(state);
+    let memory_text = super::web::read_regular_text_no_follow(&home.join("MEMORY.md"), 256 * 1024);
+    let has_memory_file = memory_text.as_deref().is_some_and(|s| !s.is_empty());
+    let memory_chars = memory_text.as_deref().map_or(0, |s| s.chars().count());
+    let memory_pct = ((memory_chars as f64 / moss_core::brain::MEMORY_MD_MAX_CHARS as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+    let brain_status = moss_core::brain::Brain::open(home)
+        .and_then(|b| b.status())
+        .ok();
+    let indexed_docs = brain_status.as_ref().map_or(0, |b| b.indexed_docs);
+    let journal_entries = brain_status.as_ref().map_or(0, |b| b.journal_count);
+    let bot_avatar_path = slack_status
+        .as_ref()
+        .and_then(|s| s.bot_avatar_file.as_deref())
+        .and_then(|file| moss_core::slack::bot_avatar_path(state, file))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+        .or_else(|| moss_core::slack::find_cached_bot_avatar(state).map(|(_, p)| p))
+        .map(|p| p.to_string_lossy().into_owned());
+
+    moss::KubeSnapshot {
+        bot_name: slack_status
+            .as_ref()
+            .and_then(|s| s.bot_display_name.clone().or_else(|| s.bot_name.clone()))
+            .filter(|s| !s.trim().is_empty()),
+        bot_avatar_path,
+        slack_enabled,
+        slack_connected,
+        slack_workspace: if slack_enabled {
+            slack_status
+                .as_ref()
+                .and_then(|s| s.workspace_name.clone())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        },
+        slack_file_scopes_ready: slack_enabled
+            && slack_status.as_ref().is_some_and(|s| s.file_scopes_ready),
+        slack_keychain_locked,
+        slack_error: if slack_enabled {
+            slack_status
+                .as_ref()
+                .and_then(|s| s.last_error.clone())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        },
+        todos_doing: todo_counts.doing,
+        todos_open: todo_counts.backlog + todo_counts.doing + todo_counts.review,
+        pending_approvals: pending_step_ups + pending_proposals,
+        warm_workers: workers.workers.len(),
+        warm_worker_max_mins,
+        patrol_last_at: patrol.as_ref().and_then(|p| p.last_patrol_at.clone()),
+        patrol_quiet_hours: patrol.as_ref().is_some_and(|p| p.quiet_hours_active),
+        patrol_quiet_window: cfg.slack.quiet_hours.clone(),
+        patrol_quota_state: patrol.as_ref().map(|p| p.last_quota_state.clone()),
+        tracked_sessions: patrol.as_ref().map(|p| p.tracked_sessions).unwrap_or(0),
+        nudged_count: patrol.as_ref().map(|p| p.nudged_count).unwrap_or(0),
+        archived_count: patrol.as_ref().map(|p| p.archived_count).unwrap_or(0),
+        hourly_activity: patrol
+            .as_ref()
+            .map(|p| p.hourly_activity.to_vec())
+            .unwrap_or_default(),
+        has_memory_file,
+        memory_pct,
+        indexed_docs,
+        journal_entries,
+    }
+}
+
+/// The active slot of the Moss that runs, from its record.
+fn slot_of_moss(state: &Path) -> Option<moss_core::slot::Slot> {
     let db = state.join("registry.db");
     if !db.exists() {
         return None;
@@ -554,9 +1476,7 @@ fn transcript_of_moss(state: &Path) -> Option<PathBuf> {
         .ok()?
         .into_iter()
         .filter(|s| s.is_moss() && s.status != moss_core::slot::Status::Closed)
-        .max_by_key(|s| s.last_active_at_ms)?
-        .transcript_path
-        .map(PathBuf::from)
+        .max_by_key(|s| s.last_active_at_ms)
 }
 
 // ---------------------------------------------------------------- say / chat
@@ -602,6 +1522,11 @@ pub fn say(json: bool, text: &str) -> Result<()> {
         ..inbox::Message::default()
     };
     store_dir::ensure_private_dir(&home).with_context(|| format!("{}", home.display()))?;
+    // Record genuine user-initiated message IDs in `<state>/daemon/user-say.txt`
+    // (outside Moss's workspace) so consent verification cannot be forged via
+    // `chat.jsonl`, and clear any Slack channel Brain scope ceiling on owner turns.
+    super::act::record_user_say(&state(), &message.id);
+    super::brain::clear_active_scope(&state());
     // The chat first: the daemon's "sent" for it never comes before it.
     chat::append(
         &home,
@@ -624,6 +1549,9 @@ pub fn say(json: bool, text: &str) -> Result<()> {
 
 /// `cc-moss moss chat [--json] [--limit N]`: the conversation so far.
 pub fn chat(json: bool, limit: usize) -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot run `cc-moss moss chat`");
+    }
     let limit = limit.clamp(1, 1000);
     let home = moss::home_dir(&state());
     if json {
@@ -661,6 +1589,7 @@ pub fn chat(json: bool, limit: usize) -> Result<()> {
         let who = match m.from.as_str() {
             chat::FROM_YOU => tr!("You", "你"),
             chat::FROM_MOSS => "Moss",
+            chat::FROM_SLACK_OWNER | chat::FROM_SLACK_CHANNEL => "Slack",
             _ => tr!("Update", "动态"),
         };
         let state = match m.state.as_deref() {
@@ -675,13 +1604,43 @@ pub fn chat(json: bool, limit: usize) -> Result<()> {
 
 // ---------------------------------------------------------------- stop hook
 
-/// `cc-moss hook moss-stop --home <home>`: Moss's Stop hook marks the end
-/// of a turn for the daemon. Never fails, prints nothing.
+/// `cc-moss hook moss-stop [--agent claude|agy] --home <home>`: Moss's Stop
+/// hook marks the end of a turn for the daemon. Never fails; prints nothing for
+/// Claude, and `{}` for AGY.
 pub fn stop_hook(args: &[std::ffi::OsString]) -> ExitCode {
+    let transcript = read_stop_transcript()
+        .and_then(|raw| reply::validate_transcript_path(&raw, &reply::default_transcript_roots()))
+        .map(|p| p.to_string_lossy().into_owned());
     if let Some(home) = home_arg(args) {
-        let _ = reply::mark_stop(&home, now_ms());
+        let _ = reply::mark_stop_with_transcript(&home, now_ms(), transcript.as_deref());
+    }
+    if matches!(agent_arg(args), Ok(AgentKind::Agy)) {
+        println!("{{}}");
     }
     ExitCode::SUCCESS
+}
+
+/// Extract `transcriptPath` / `transcript_path` from the hook's stdin JSON if
+/// stdin is piped (not an interactive terminal). Bounded to 64 KiB and
+/// non-fatal on any error.
+fn read_stop_transcript() -> Option<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let _ = stdin.take(64 * 1024).read_to_end(&mut buf);
+    if buf.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    v.get("transcriptPath")
+        .or_else(|| v.get("transcript_path"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 /// `cc-moss moss status [--json]`.
@@ -722,6 +1681,150 @@ pub fn print_status(json: bool) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- inspect
+
+/// `cc-moss moss inspect <session> [--json] [--lines N]`: sanitized read-only
+/// diagnosis of a user session. Refuses targeting Moss itself.
+pub fn inspect(session: &str, json: bool, lines: usize) -> Result<()> {
+    if is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot run `cc-moss moss inspect`");
+    }
+    let state = state();
+    let registry = Registry::open(&state.join("registry.db"))?;
+    let slots = registry.slots()?;
+    let slot = moss_core::restore::resolve(&slots, session).map_err(anyhow::Error::msg)?;
+    if slot.is_moss() {
+        bail!("Moss does not inspect itself");
+    }
+    let report = collect_inspect(&state, slot, &registry, lines)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", moss::inspect::format_text(&report));
+    }
+    Ok(())
+}
+
+/// Collect a sanitized [`moss::inspect::InspectReport`] for `slot`.
+/// Used by both `cc-moss moss inspect` and the daemon's `moss act inspect`.
+pub(crate) fn collect_inspect(
+    state: &Path,
+    slot: &moss_core::slot::Slot,
+    registry: &Registry,
+    lines: usize,
+) -> Result<moss::inspect::InspectReport> {
+    use moss::inspect::{
+        clamp_lines, redact, redact_json, sample_hook_errors, InspectEvent, InspectNotes,
+        InspectReport, InspectTmux, RECENT_EVENTS_LIMIT, RECENT_HOOK_ERRORS_LIMIT,
+    };
+    use moss_core::slot::Status;
+
+    let lines = clamp_lines(lines);
+    let effective = crate::reconcile::slot_effective_status(slot);
+    let alive = effective == Status::Running;
+
+    let api_failure = registry.api_failures()?.remove(&slot.slot_id);
+    let model_evidence =
+        super::provider::current_model_evidence(registry, state)?.remove(&slot.slot_id);
+    let settings = super::provider::current();
+    let provider_restart = (!slot.is_moss())
+        .then(|| {
+            super::provider::effective_reason(
+                slot,
+                effective,
+                settings.as_ref(),
+                model_evidence.as_ref(),
+            )
+        })
+        .flatten()
+        .map(String::from);
+    let restart_queued = alive && super::provider::queued(state).contains(&slot.slot_id);
+
+    let recent_events = registry
+        .slot_events(&slot.slot_id, RECENT_EVENTS_LIMIT)?
+        .into_iter()
+        .map(|ev| InspectEvent {
+            seq: ev.seq,
+            kind: ev.kind,
+            at: rfc3339(ev.at_ms),
+            detail: redact_json(&ev.detail),
+        })
+        .collect();
+
+    let tmux_tail = if alive {
+        slot.tmux
+            .as_ref()
+            .and_then(|loc| capture_redacted_tmux_tail(loc, lines))
+    } else {
+        None
+    };
+
+    let hook_log = std::fs::read_to_string(state.join("hook.log")).unwrap_or_default();
+    let recent_hook_errors = sample_hook_errors(&hook_log, slot, RECENT_HOOK_ERRORS_LIMIT);
+
+    Ok(InspectReport {
+        schema: 1,
+        slot_id: slot.slot_id.clone(),
+        session_id: slot.session_id.clone(),
+        name: slot.name.clone(),
+        agent: slot.agent.clone(),
+        status: slot.status.as_str().to_string(),
+        effective_status: effective.as_str().to_string(),
+        alive,
+        busy: slot.busy,
+        attention: slot.attention.clone().filter(|_| alive),
+        cwd: slot.cwd.clone(),
+        pid: slot.pid,
+        tmux: slot.tmux.as_ref().map(InspectTmux::from),
+        last_active_at: rfc3339(slot.last_active_at_ms),
+        notes: InspectNotes::from_notes(&slot.notes),
+        archived: slot.is_archived(),
+        archived_at: slot.archived_at_ms.map(rfc3339),
+        api_failure,
+        model_evidence,
+        provider_restart,
+        restart_queued,
+        recent_events,
+        tmux_tail: tmux_tail.map(|raw| raw.into_iter().map(|l| redact(&l)).collect()),
+        recent_hook_errors,
+    })
+}
+
+/// Capture up to `lines` tail lines from a live tmux pane (`capture-pane -p -S -N`).
+/// Returns `None` if the pane/server is unavailable.
+pub(super) fn capture_redacted_tmux_tail(
+    loc: &moss_core::event::TmuxLoc,
+    lines: usize,
+) -> Option<Vec<String>> {
+    let socket = moss_core::tmux::Socket::Path(loc.socket.clone());
+    let start = format!("-{lines}");
+    let out = run_with_timeout(
+        moss_core::tmux::command().args(socket.args()).args([
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            &loc.pane_id,
+            "-S",
+            &start,
+        ]),
+        TMUX_TIMEOUT,
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut captured: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
+    while captured.last().is_some_and(|l| l.trim().is_empty()) {
+        captured.pop();
+    }
+    if captured.len() > lines {
+        captured.drain(..captured.len() - lines);
+    }
+    Some(captured)
+}
+
 /// `Moss is running: up 2 hours, restarted once.`
 pub fn describe(r: &moss::Report) -> String {
     if !r.enabled {
@@ -732,6 +1835,12 @@ pub fn describe(r: &moss::Report) -> String {
         .to_string();
     }
     if !r.running {
+        if let Some(err) = r.last_error.as_deref() {
+            return tr!(
+                format!("Moss is on but not running: {err}"),
+                format!("Moss 已打开，但没能启动：{err}")
+            );
+        }
         return tr!(
             "Moss is on but not running right now; the cc-moss daemon starts it (see `cc-moss doctor`).",
             "Moss 已打开，但现在没在运行；cc-moss 守护进程会把它拉起来（看看 `cc-moss doctor`）。"
@@ -739,7 +1848,7 @@ pub fn describe(r: &moss::Report) -> String {
         .to_string();
     }
     if let Some(blocked) = &r.blocked {
-        let (what, fix) = blocked_words(&blocked.kind);
+        let (what, fix) = blocked_words(&blocked.kind, r.backend);
         return tr!(format!("{what}: {fix}."), format!("{what}：{fix}。")).to_string();
     }
     let up = r
@@ -767,6 +1876,9 @@ pub fn describe(r: &moss::Report) -> String {
 /// `cc-moss moss profile <identity|soul|user>`: the new text on stdin. The
 /// one way to change Moss's persona; the old file is kept in `.snapshots/`.
 pub fn profile(name: &str, from: Option<&Path>) -> Result<()> {
+    if super::moss_worker::is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot edit Moss profile");
+    }
     let file = match name.to_ascii_lowercase().as_str() {
         "identity" => "IDENTITY.md",
         "soul" => "SOUL.md",
@@ -854,30 +1966,126 @@ fn in_home(home: &Path, path: &Path) -> Result<PathBuf> {
     {
         bail!("{} is not a plain path inside the home", path.display());
     }
+    if rel.components().next().is_some_and(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("workers")
+    }) {
+        bail!(
+            "{} is inside a channel worker directory and cannot be promoted to Moss's profile",
+            path.display()
+        );
+    }
     Ok(rel.to_path_buf())
 }
 
 // ---------------------------------------------------------------- guard hook
 
-/// `cc-moss hook moss-guard`: Moss's PreToolUse fence. Exit 0 lets the tool
-/// run; exit 2 with the reason on stderr stops it. Anything that goes wrong
-/// stops it too (fail closed).
+/// `cc-moss hook moss-guard [--agent claude|agy] [--mode steward|host] --home <home>`: Moss's
+/// PreToolUse fence.
+///
+/// - For Claude: exit 0 lets the tool run; exit 2 with the reason on stderr
+///   stops it.
+/// - For AGY (T1.1 P1/P5 hard constraint):
+///   - `Allow` MUST print strictly 0 bytes to stdout and exit 0 (never `{}`
+///     which blocks all tools, and never `{"decision":"allow"}` which bypasses
+///     `permissions.deny`).
+///   - `Deny` or any parse/internal error (fail-closed) prints
+///     `{"decision":"deny","reason":...}\n` to stdout and exits 0.
 pub fn guard_hook(args: &[std::ffi::OsString]) -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
-    let home = home_arg(args);
-    let decision = std::panic::catch_unwind(|| guard_decision(home))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the guard crashed")));
-    match decision {
-        Ok(Decision::Allow) => ExitCode::SUCCESS,
-        Ok(Decision::Deny(reason)) => {
-            eprintln!("cc-moss: {reason}");
-            ExitCode::from(2)
-        }
+    let agent = match agent_arg(args) {
+        Ok(agent) => agent,
         Err(e) => {
             eprintln!("cc-moss: the guard could not check this ({e:#}), so it is not allowed");
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+    let mode = mode_arg(args);
+    let home = home_arg(args);
+    let decision = std::panic::catch_unwind(|| guard_decision(agent, mode, home))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the guard crashed")));
+    match agent {
+        AgentKind::Claude => match decision {
+            Ok(Decision::Allow) => ExitCode::SUCCESS,
+            Ok(Decision::Deny(reason)) => {
+                eprintln!("cc-moss: {reason}");
+                ExitCode::from(2)
+            }
+            Err(e) => {
+                eprintln!("cc-moss: the guard could not check this ({e:#}), so it is not allowed");
+                ExitCode::from(2)
+            }
+        },
+        AgentKind::Agy => match decision {
+            Ok(Decision::Allow) => ExitCode::SUCCESS,
+            Ok(Decision::Deny(reason)) => {
+                let out = serde_json::json!({
+                    "decision": "deny",
+                    "reason": format!("cc-moss: {reason}"),
+                });
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let out = serde_json::json!({
+                    "decision": "deny",
+                    "reason": format!(
+                        "cc-moss: the guard could not check this ({e:#}), so it is not allowed"
+                    ),
+                });
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+        },
     }
+}
+
+/// `--agent <claude|agy>` from the hook's command line (defaults to Claude when
+/// omitted; fails closed on an unrecognized value).
+fn agent_arg(args: &[std::ffi::OsString]) -> Result<AgentKind> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--agent" {
+            let value = args
+                .get(i + 1)
+                .map(|v| v.to_string_lossy())
+                .context("missing value for --agent")?;
+            return AgentKind::parse(&value)
+                .with_context(|| format!("unknown --agent value `{value}`"));
+        } else if let Some(value) = arg.strip_prefix("--agent=") {
+            return AgentKind::parse(value)
+                .with_context(|| format!("unknown --agent value `{value}`"));
+        }
+        i += 1;
+    }
+    Ok(AgentKind::Claude)
+}
+
+/// `--mode <steward|host>` from the hook's command line (defaults to Steward
+/// when omitted; fails closed on an unrecognized value).
+fn mode_arg(args: &[std::ffi::OsString]) -> Result<MossMode> {
+    let parse_mode = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+        "steward" => Ok(MossMode::Steward),
+        "host" => Ok(MossMode::Host),
+        _ => bail!("unknown --mode value `{value}`"),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--mode" {
+            let value = args
+                .get(i + 1)
+                .map(|v| v.to_string_lossy())
+                .context("missing value for --mode")?;
+            return parse_mode(&value);
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            return parse_mode(value);
+        }
+        i += 1;
+    }
+    Ok(MossMode::Steward)
 }
 
 /// `--home <dir>` from the hook's command line: the home the settings file
@@ -889,21 +2097,78 @@ fn home_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn guard_decision(home: Option<PathBuf>) -> Result<Decision> {
+/// Derive the cc-moss state directory owning `home` (`<state>/moss` or
+/// `<state>/moss/workers/<cid>`), falling back to the daemon's state directory.
+fn infer_state_dir_from_home(home: &Path) -> PathBuf {
+    if home.file_name().and_then(|n| n.to_str()) == Some("moss") {
+        if let Some(parent) = home.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    let worker_state = home
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("workers"))
+        .and_then(Path::parent)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("moss"))
+        .and_then(Path::parent);
+    if let Some(parent) = worker_state {
+        return parent.to_path_buf();
+    }
+    state()
+}
+
+fn guard_decision(
+    agent: AgentKind,
+    mode: Result<MossMode>,
+    home: Option<PathBuf>,
+) -> Result<Decision> {
+    let mode = mode?;
     // Settings without it are from an older cc-moss: refuse until they are
     // rewritten.
-    home.context("no --home in the guard's command (settings from an older cc-moss?)")?;
+    let home =
+        home.context("no --home in the guard's command (settings from an older cc-moss?)")?;
+    let state_dir = infer_state_dir_from_home(&home);
     let mut payload = String::new();
     std::io::stdin().read_to_string(&mut payload)?;
     let input: serde_json::Value =
         serde_json::from_str(&payload).context("unreadable hook input")?;
-    let tool = input
-        .get("tool_name")
-        .and_then(serde_json::Value::as_str)
-        .context("no tool_name")?;
     let empty = serde_json::Value::Object(Default::default());
-    let tool_input = input.get("tool_input").unwrap_or(&empty);
-    Ok(guard::decide(tool, tool_input))
+    let now = now_ms();
+    match agent {
+        AgentKind::Claude => {
+            let tool = input
+                .get("tool_name")
+                .and_then(serde_json::Value::as_str)
+                .context("no tool_name")?;
+            let tool_input = input.get("tool_input").unwrap_or(&empty);
+            Ok(guard::decide_with_step_up_in(
+                AgentKind::Claude,
+                mode,
+                Some(&home),
+                Some(&state_dir),
+                tool,
+                tool_input,
+                now,
+            ))
+        }
+        AgentKind::Agy => {
+            let tool_call = input.get("toolCall").context("no toolCall")?;
+            let tool = tool_call
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .context("no toolCall.name")?;
+            let tool_input = tool_call.get("args").unwrap_or(&empty);
+            Ok(guard::decide_with_step_up_in(
+                AgentKind::Agy,
+                mode,
+                Some(&home),
+                Some(&state_dir),
+                tool,
+                tool_input,
+                now,
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------- install / uninstall
@@ -915,9 +2180,14 @@ pub fn install_step(dry_run: bool) -> Result<()> {
     if !daemon::applies() || app::as_root() || !store_dir::state_dir().is_absolute() {
         return Ok(());
     }
-    let home = moss::home_dir(&store_dir::state_dir());
+    let state = store_dir::state_dir();
+    let home = moss::home_dir(&state);
+    let cfg = switches().unwrap_or_default();
+    let backend = cfg.backend;
+    let mode = cfg.mode;
+    let fresh = !home.join("CLAUDE.md").exists() && !home.join("AGENTS.md").exists();
     if dry_run {
-        if !home.join("CLAUDE.md").exists() {
+        if fresh {
             println!(
                 "\n{}",
                 tr!(
@@ -928,10 +2198,13 @@ pub fn install_step(dry_run: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let fresh = !home.join("CLAUDE.md").exists();
-    match setup::hook_exe()
-        .and_then(|exe| Ok(home::lay_out(&home, &files(&exe, &store_dir::state_dir()))?))
-    {
+    match setup::hook_exe().and_then(|exe| {
+        Ok(home::lay_out_for(
+            &home,
+            backend,
+            &files_for_mode(backend, mode, &exe, &state),
+        )?)
+    }) {
         Ok(_) if fresh => println!(
             "\n{}",
             tr!(
@@ -957,7 +2230,8 @@ pub fn uninstall_step(dry_run: bool) -> Result<()> {
     if !daemon::applies() || app::as_root() || !store_dir::state_dir().is_absolute() {
         return Ok(());
     }
-    let home = moss::home_dir(&store_dir::state_dir());
+    let state = store_dir::state_dir();
+    let home = moss::home_dir(&state);
     if !home.exists() {
         return Ok(());
     }
@@ -974,7 +2248,7 @@ pub fn uninstall_step(dry_run: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if let Err(e) = end_moss(&store_dir::state_dir(), "uninstalled") {
+    if let Err(e) = end_moss(&state, "uninstalled") {
         println!(
             "\n{}",
             tr!(
@@ -984,7 +2258,8 @@ pub fn uninstall_step(dry_run: bool) -> Result<()> {
         );
     }
     let exe = setup::hook_exe().unwrap_or_default();
-    home::remove_managed(&home, &files(&exe, &store_dir::state_dir()))?;
+    let cfg = switches().unwrap_or_default();
+    home::remove_managed(&home, &files_for_mode(cfg.backend, cfg.mode, &exe, &state))?;
     if home.exists() {
         println!(
             "\n{}",
@@ -1009,8 +2284,10 @@ pub fn uninstall_step(dry_run: bool) -> Result<()> {
 pub struct Facts {
     pub enabled: bool,
     pub running: bool,
+    /// Configured or running assistant backend for Moss.
+    pub backend: AgentKind,
     /// On the PATH the daemon runs with (its LaunchAgent's).
-    pub claude_found: bool,
+    pub agent_found: bool,
     pub tmux_found: bool,
     /// `CLAUDE_CONFIG_DIR` here, when Moss's fence doesn't cover it.
     pub fence_gap: Option<PathBuf>,
@@ -1020,30 +2297,34 @@ pub struct Facts {
 
 /// What Moss is stuck on, and what to do about it: for `doctor` and
 /// `moss status`.
-pub fn blocked_words(kind: &str) -> (String, String) {
+pub fn blocked_words(kind: &str, backend: AgentKind) -> (String, String) {
+    let name = backend.display_name();
     let what = match kind {
         "bypass_warning" => tr!(
-            "Moss is stopped on Claude Code's bypass warning",
-            "Moss 停在 Claude Code 的 bypass 警告上"
+            format!("Moss is stopped on {name}'s bypass warning"),
+            format!("Moss 停在 {name} 的 bypass 警告上")
         ),
         "login" => tr!(
-            "Moss's Claude Code is waiting for you to sign in",
-            "Moss 的 Claude Code 在等你登录"
+            format!("Moss's {name} is waiting for you to sign in"),
+            format!("Moss 的 {name} 在等你登录")
         ),
         "trust_folder" => tr!(
-            "Claude Code asks whether to trust Moss's folder, and cc-moss couldn't pick Yes for it",
-            "Claude Code 在问要不要信任 Moss 的文件夹，cc-moss 没能替它选上 Yes"
+            format!(
+                "{name} asks whether to trust Moss's folder, and cc-moss couldn't pick Yes for it"
+            ),
+            format!("{name} 在问要不要信任 Moss 的文件夹，cc-moss 没能替它选上 Yes")
         ),
         _ => tr!(
             "Moss is stopped on a question in its window",
             "Moss 停在它窗口里的一个问题上"
-        ),
+        )
+        .to_string(),
     };
     let fix = tr!(
         "open its window with `cc-moss moss attach` and answer there; your messages go in after that",
         "用 `cc-moss moss attach` 打开它的窗口，在那里回答；你的消息随后就会送进去"
     );
-    (what.to_string(), fix.to_string())
+    (what, fix.to_string())
 }
 
 /// `None` where there is no daemon to run Moss (not macOS, root).
@@ -1060,20 +2341,25 @@ pub fn facts() -> Option<Facts> {
     Some(Facts {
         enabled: r.enabled,
         running: r.running,
-        // Only what the daemon has: CC_MOSS_CLAUDE_BIN in this shell is not
-        // in its environment.
-        claude_found: found("claude"),
+        backend: r.backend,
+        // Only what the daemon has: CC_MOSS_CLAUDE_BIN / CC_MOSS_AGY_BIN in
+        // this shell is not in its environment.
+        agent_found: found(r.backend.as_str()),
         tmux_found: found("tmux"),
-        fence_gap: std::fs::read_to_string(moss::home_dir(&state()).join(".claude/settings.json"))
-            .ok()
-            .and_then(|s| {
-                fence_gap(
-                    &s,
-                    std::env::var_os("CLAUDE_CONFIG_DIR")
-                        .as_deref()
-                        .map(Path::new),
-                )
-            }),
+        fence_gap: (r.backend == AgentKind::Claude && r.mode == MossMode::Steward)
+            .then(|| {
+                std::fs::read_to_string(moss::home_dir(&state()).join(".claude/settings.json"))
+                    .ok()
+                    .and_then(|s| {
+                        fence_gap(
+                            &s,
+                            std::env::var_os("CLAUDE_CONFIG_DIR")
+                                .as_deref()
+                                .map(Path::new),
+                        )
+                    })
+            })
+            .flatten(),
         blocked: r.blocked.map(|b| b.kind),
     })
 }
@@ -1106,6 +2392,17 @@ pub struct Looker {
     /// The switch; `None` until config.toml was read once (a file that cannot
     /// be read at start must not count as "on").
     enabled: Option<bool>,
+    /// Configured `[moss] backend` (`claude` or `agy`).
+    backend: AgentKind,
+    /// Backend currently running on Moss's tmux socket, if known.
+    running_backend: Option<AgentKind>,
+    /// Configured `[moss] mode` (`steward` or `host`).
+    mode: MossMode,
+    /// Permission mode currently running on Moss's tmux socket, if known.
+    running_mode: Option<MossMode>,
+    /// `moss.json` `started_ms` last observed by this Looker, used to detect
+    /// external `cc-moss moss restart` or backend switches.
+    running_started_ms: Option<i64>,
     check_every: Duration,
     next_config: Instant,
     next_check: Instant,
@@ -1129,6 +2426,8 @@ pub struct Looker {
     dialog: Option<(reply::Dialog, Instant, i64)>,
     /// Said once: the base URL held a password and was left out.
     url_told: bool,
+    /// Active sentinel drain state: `(sentinel_id, drain_started_instant)`.
+    sentinel_drain_started: Option<(String, Instant)>,
 }
 
 /// How often the switch in config.toml is read.
@@ -1339,6 +2638,11 @@ impl Looker {
             state: state.to_path_buf(),
             exe,
             enabled: None,
+            backend: AgentKind::Claude,
+            running_backend: None,
+            mode: MossMode::Steward,
+            running_mode: None,
+            running_started_ms: None,
             check_every,
             next_config: now,
             next_check: now + check_every,
@@ -1354,6 +2658,7 @@ impl Looker {
             watch_until: None,
             dialog: None,
             url_told: false,
+            sentinel_drain_started: None,
         })
     }
 
@@ -1363,6 +2668,8 @@ impl Looker {
             match switches() {
                 Ok(moss) => {
                     self.enabled = Some(moss.enabled);
+                    self.backend = moss.backend;
+                    self.mode = moss.mode;
                     self.digest = moss.digest;
                     self.actions = moss.actions;
                     self.daily = (moss.daily_checkup, moss.daily_brief);
@@ -1381,6 +2688,31 @@ impl Looker {
         let Some(enabled) = self.enabled else {
             return;
         };
+        let restart_req = restart_request_path(&self.state);
+        if restart_req.exists() {
+            let _ = std::fs::remove_file(&restart_req);
+            if let Ok(moss) = switches() {
+                self.enabled = Some(moss.enabled);
+                self.backend = moss.backend;
+                self.mode = moss.mode;
+                self.digest = moss.digest;
+                self.actions = moss.actions;
+                self.daily = (moss.daily_checkup, moss.daily_brief);
+                self.next_config = now + CONFIG_EVERY;
+            }
+            if self.enabled == Some(true) {
+                log("moss: restart requested; starting fresh Moss in daemon session");
+                let _lock = lifecycle_lock(&self.state).ok();
+                let _ = end_moss(&self.state, "moss-restarted");
+                self.running_backend = None;
+                self.running_mode = None;
+                self.start_unlocked(now, log);
+                return;
+            }
+        }
+        if self.handle_restart_sentinel(now, log) {
+            return;
+        }
         let probe = (now >= self.next_check).then(|| {
             self.next_check = now + self.check_every;
             liveness(&self.socket)
@@ -1389,6 +2721,8 @@ impl Looker {
         match self.keeper.tick(now, enabled, probe) {
             Action::Nothing => {
                 if was_up && !self.keeper.is_up() {
+                    self.running_backend = None;
+                    self.running_mode = None;
                     log("moss: it is gone; starting it again after a wait");
                 }
             }
@@ -1400,26 +2734,375 @@ impl Looker {
                     self.enabled = Some(false);
                     let _ = self.keeper.tick(now, false, None);
                 }
-                _ => self.start(now, log),
+                Ok(moss) => {
+                    self.backend = moss.backend;
+                    self.mode = moss.mode;
+                    self.start(now, log);
+                }
+                Err(_) => self.start(now, log),
             },
-            Action::Stop => match end_moss(&self.state, "moss-stopped") {
-                Ok(true) => log("moss: stopped (switched off)"),
-                Ok(false) => {}
-                Err(e) => log(&format!(
-                    "moss: error: could not stop it: {e:#}; trying again at the next check"
-                )),
-            },
+            Action::Stop => {
+                let _lock = lifecycle_lock(&self.state).ok();
+                match end_moss(&self.state, "moss-stopped") {
+                    Ok(true) => {
+                        self.running_backend = None;
+                        self.running_mode = None;
+                        log("moss: stopped (switched off)");
+                    }
+                    Ok(false) => {
+                        self.running_backend = None;
+                        self.running_mode = None;
+                    }
+                    Err(e) => log(&format!(
+                        "moss: error: could not stop it: {e:#}; trying again at the next check"
+                    )),
+                }
+            }
         }
         if enabled {
             self.hands.tick(now, self.actions, log);
         }
         if enabled && self.keeper.is_up() {
-            self.follow_provider(now, log);
+            // Detect backend or mode drift (`stored.backend != config.moss.backend` or
+            // `stored.mode != config.moss.mode`) and perform a strictly mutually exclusive
+            // stop -> re-lay out home -> start.
+            let stored = moss::read(&moss::status_path(&self.state));
+            if let Some(started_ms) = stored.as_ref().map(|s| s.started_ms) {
+                if self
+                    .running_started_ms
+                    .is_some_and(|prev| prev != started_ms)
+                {
+                    log("moss: detected external Moss restart; resetting talk state");
+                    self.clear_blocked(log);
+                    self.trust_until = Some(now + trust_window());
+                    self.trust_tries = 0;
+                    self.watch_until = Some(now + trust_window() + WATCH_AFTER_TRUST);
+                    self.talk.moss_restarted(log);
+                }
+                self.running_started_ms = Some(started_ms);
+            }
+            let current_backend = stored.as_ref().map(|s| s.backend).or(self.running_backend);
+            let current_mode = stored.as_ref().map(|s| s.mode).or(self.running_mode);
+            if let Some(cb) = current_backend {
+                self.running_backend = Some(cb);
+            }
+            if let Some(cm) = current_mode {
+                self.running_mode = Some(cm);
+            }
+            if current_backend.is_some_and(|cb| cb != self.backend)
+                || current_mode.is_some_and(|cm| cm != self.mode)
+            {
+                // Re-read config.toml before treating a newly written `moss.json`
+                // (e.g. from `cc-moss moss restart`) as drift against a stale
+                // in-memory `self.backend`/`self.mode` between `CONFIG_EVERY` ticks.
+                if let Ok(moss) = switches() {
+                    self.enabled = Some(moss.enabled);
+                    self.backend = moss.backend;
+                    self.mode = moss.mode;
+                    self.digest = moss.digest;
+                    self.actions = moss.actions;
+                    self.daily = (moss.daily_checkup, moss.daily_brief);
+                    self.next_config = now + CONFIG_EVERY;
+                }
+                if self.enabled == Some(true)
+                    && (current_backend.is_some_and(|cb| cb != self.backend)
+                        || current_mode.is_some_and(|cm| cm != self.mode))
+                {
+                    self.switch_runtime(
+                        now,
+                        current_backend.unwrap_or(self.backend),
+                        current_mode.unwrap_or(self.mode),
+                        log,
+                    );
+                }
+            }
+        }
+        if enabled && self.keeper.is_up() {
+            if self.backend == AgentKind::Claude {
+                self.follow_provider(now, log);
+            }
             self.watch_screen(now, log);
             self.talk.blocked = self.dialog.is_some();
             self.refresh_sessions(now, log);
-            self.daily_checkup(now, log);
-            self.talk.tick(&self.socket, now, self.digest, log);
+            let draining_idle = self.sentinel_drain_started.is_some() && !self.talk.has_in_flight();
+            if !draining_idle {
+                self.daily_checkup(now, log);
+                self.talk
+                    .tick(&self.socket, self.backend, now, self.digest, log);
+            }
+        }
+    }
+
+    /// Inspect `<state>/daemon/restart-sentinel.json` and run the drained
+    /// `Pending -> Draining -> Restarted` Moss-only restart lifecycle without
+    /// ever killing companion non-Moss user sessions.
+    ///
+    /// Returns `true` when a Moss restart completed on this tick.
+    fn handle_restart_sentinel(&mut self, now: Instant, log: &dyn Fn(&str)) -> bool {
+        use moss_core::daemon::sentinel::{
+            self, DebounceDecision, SentinelKind, SentinelPhase, MAX_DRAIN_TIMEOUT_SECS,
+        };
+
+        let sentinel = match sentinel::read_sentinel(&self.state) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                self.sentinel_drain_started = None;
+                return false;
+            }
+            Err(e) => {
+                log(&format!("moss: error reading restart sentinel: {e:#}"));
+                return false;
+            }
+        };
+
+        match sentinel.phase {
+            SentinelPhase::Pending => {
+                match sentinel::check_debounce(&self.state, now_ms()) {
+                    Ok(DebounceDecision::Allowed) => {}
+                    Ok(DebounceDecision::Cooldown { wait_secs }) => {
+                        log(&format!(
+                            "moss: sentinel restart {} refused due to debounce cooldown ({wait_secs}s remaining); clearing sentinel",
+                            sentinel.id
+                        ));
+                        let _ = sentinel::clear_sentinel(&self.state);
+                        self.sentinel_drain_started = None;
+                        return false;
+                    }
+                    Err(e) => {
+                        log(&format!(
+                            "moss: error checking sentinel restart debounce: {e:#}"
+                        ));
+                        return false;
+                    }
+                }
+                let mut draining = sentinel;
+                draining.phase = SentinelPhase::Draining;
+                if let Err(e) = sentinel::write_sentinel(&self.state, &draining) {
+                    log(&format!(
+                        "moss: error transitioning restart sentinel to draining: {e:#}"
+                    ));
+                    return false;
+                }
+                self.sentinel_drain_started = Some((draining.id, now));
+                log("moss: sentinel restart requested; draining in-flight turn");
+                false
+            }
+            SentinelPhase::Draining => {
+                let started = match &self.sentinel_drain_started {
+                    Some((id, at)) if id == &sentinel.id => *at,
+                    _ => {
+                        self.sentinel_drain_started = Some((sentinel.id.clone(), now));
+                        now
+                    }
+                };
+                let drain_timeout = test_millis("CC_MOSS_SENTINEL_DRAIN_MS").unwrap_or_else(|| {
+                    Duration::from_secs(
+                        sentinel.drain_timeout_secs.clamp(1, MAX_DRAIN_TIMEOUT_SECS),
+                    )
+                });
+                let elapsed = now.saturating_duration_since(started);
+                if self.talk.has_in_flight() && elapsed < drain_timeout {
+                    return false;
+                }
+
+                // Daemon-side crash-loop debounce gate before stopping Moss (cannot be bypassed
+                // by writing `restart-sentinel.json` directly on disk).
+                match sentinel::check_debounce(&self.state, now_ms()) {
+                    Ok(DebounceDecision::Allowed) => {}
+                    Ok(DebounceDecision::Cooldown { wait_secs }) => {
+                        log(&format!(
+                            "moss: sentinel restart {} refused due to debounce cooldown ({wait_secs}s remaining); clearing sentinel",
+                            sentinel.id
+                        ));
+                        let _ = sentinel::clear_sentinel(&self.state);
+                        self.sentinel_drain_started = None;
+                        return false;
+                    }
+                    Err(e) => {
+                        log(&format!(
+                            "moss: error checking sentinel restart debounce: {e:#}"
+                        ));
+                        return false;
+                    }
+                }
+
+                let _lock = match lifecycle_lock(&self.state) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log(&format!(
+                            "moss: error locking lifecycle for sentinel restart: {e:#}"
+                        ));
+                        return false;
+                    }
+                };
+                // Record debounce timestamp BEFORE stopping Moss so even a subsequent disk error
+                // still throttles crash-loops.
+                if let Err(e) = sentinel::record_restart_attempt(&self.state, now_ms()) {
+                    log(&format!(
+                        "moss: error recording restart debounce timestamp before restart: {e:#}"
+                    ));
+                    return false;
+                }
+
+                let is_upgrade = sentinel.kind == SentinelKind::Upgrade;
+                let stop_reason = if is_upgrade {
+                    "moss-sentinel-upgrade"
+                } else {
+                    "moss-sentinel-restart"
+                };
+                if let Err(e) = end_moss(&self.state, stop_reason) {
+                    log(&format!(
+                        "moss: error stopping Moss for sentinel restart: {e:#}"
+                    ));
+                    return false;
+                }
+                self.running_backend = None;
+                self.running_mode = None;
+                if let Ok(moss) = switches() {
+                    self.enabled = Some(moss.enabled);
+                    self.backend = moss.backend;
+                    self.mode = moss.mode;
+                    self.digest = moss.digest;
+                    self.actions = moss.actions;
+                    self.daily = (moss.daily_checkup, moss.daily_brief);
+                    self.next_config = now + CONFIG_EVERY;
+                }
+                if is_upgrade {
+                    // Refresh managed Moss home layout on upgrade handoff even if Moss is off.
+                    let requested_home = moss::home_dir(&self.state);
+                    if let Ok(context) = super::working_directory::current_context() {
+                        if let Ok(working) =
+                            moss_core::working_directory::prepare_runtime(&requested_home, &context)
+                        {
+                            let home = working.canonical().to_path_buf();
+                            if let Err(e) = home::lay_out_for(
+                                &home,
+                                self.backend,
+                                &files_for_mode(self.backend, self.mode, &self.exe, &self.state),
+                            ) {
+                                log(&format!(
+                                    "moss: error refreshing Moss home during upgrade handoff: {e:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if self.enabled == Some(true) {
+                    self.start_unlocked(now, log);
+                }
+
+                let mut restarted = sentinel;
+                restarted.phase = SentinelPhase::Restarted;
+                if let Err(e) = sentinel::write_sentinel(&self.state, &restarted) {
+                    log(&format!(
+                        "moss: error writing restarted sentinel state: {e:#}"
+                    ));
+                }
+                self.sentinel_drain_started = None;
+                log("moss: sentinel restart complete; ready for Slack receipt");
+
+                if is_upgrade && std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_none() {
+                    log("moss: sentinel upgrade triggering daemon LaunchAgent handoff");
+                    drop(_lock);
+                    super::daemon::follow_update();
+                }
+                true
+            }
+            SentinelPhase::Restarted => {
+                self.sentinel_drain_started = None;
+                false
+            }
+        }
+    }
+
+    /// Strictly mutually exclusive backend/mode transition: stop old Moss and
+    /// confirm it is dead before re-laying out the home and starting the new
+    /// configuration. If stopping fails, refuse to start a second Moss.
+    fn switch_runtime(
+        &mut self,
+        now: Instant,
+        from_backend: AgentKind,
+        from_mode: MossMode,
+        log: &dyn Fn(&str),
+    ) {
+        let to_backend = self.backend;
+        let to_mode = self.mode;
+        let reason = if from_backend != to_backend {
+            "backend-changed"
+        } else {
+            "mode-changed"
+        };
+        log(&format!(
+            "moss: config changed ({}/{} -> {}/{}); stopping old Moss before starting new one",
+            from_backend.as_str(),
+            from_mode.as_str(),
+            to_backend.as_str(),
+            to_mode.as_str(),
+        ));
+        let _lock = match lifecycle_lock(&self.state) {
+            Ok(l) => l,
+            Err(e) => {
+                log(&format!(
+                    "moss: error: cannot lock for runtime switch: {e:#}"
+                ));
+                return;
+            }
+        };
+        // Re-check both config and running status under lock: `cc-moss moss restart`
+        // may have updated config.toml and already switched Moss while we waited.
+        if let Ok(moss) = switches() {
+            self.enabled = Some(moss.enabled);
+            self.backend = moss.backend;
+            self.mode = moss.mode;
+            self.digest = moss.digest;
+            self.actions = moss.actions;
+            self.daily = (moss.daily_checkup, moss.daily_brief);
+            self.next_config = now + CONFIG_EVERY;
+        }
+        if self.enabled != Some(true) {
+            return;
+        }
+        let to_backend = self.backend;
+        let to_mode = self.mode;
+        if let Some(stored) = moss::read(&moss::status_path(&self.state))
+            .filter(|s| s.backend == to_backend && s.mode == to_mode)
+        {
+            if liveness(&self.socket) == Liveness::Alive {
+                self.running_backend = Some(to_backend);
+                self.running_mode = Some(to_mode);
+                if self
+                    .running_started_ms
+                    .is_none_or(|prev| prev != stored.started_ms)
+                {
+                    self.running_started_ms = Some(stored.started_ms);
+                    self.clear_blocked(log);
+                    self.trust_until = Some(now + trust_window());
+                    self.trust_tries = 0;
+                    self.watch_until = Some(now + trust_window() + WATCH_AFTER_TRUST);
+                    self.talk.moss_restarted(log);
+                }
+                return;
+            }
+        }
+        match end_moss(&self.state, reason) {
+            Ok(_) => {
+                self.running_backend = None;
+                self.running_mode = None;
+                self.start_unlocked(now, log);
+            }
+            Err(e) => {
+                let msg = format!(
+                    "could not stop {}/{} before switching to {}/{}: {e:#}",
+                    from_backend.as_str(),
+                    from_mode.as_str(),
+                    to_backend.as_str(),
+                    to_mode.as_str(),
+                );
+                let _ = moss::write_error(&self.state, &msg);
+                log(&format!(
+                    "moss: error: {msg}; refusing to start second Moss"
+                ));
+            }
         }
     }
 
@@ -1475,8 +3158,13 @@ impl Looker {
                 log("moss: the API provider changed; starting Moss again to use it");
                 // On purpose, not a crash: a fresh Moss right away, past
                 // the crash ladder's waits, and not counted as a restart.
+                let _lock = lifecycle_lock(&self.state).ok();
                 match end_moss(&self.state, "provider-changed") {
-                    Ok(_) => self.start(now, log),
+                    Ok(_) => {
+                        self.running_backend = None;
+                        self.running_mode = None;
+                        self.start_unlocked(now, log);
+                    }
                     Err(e) => log(&format!(
                         "moss: error: could not end it for the new provider: {e:#}"
                     )),
@@ -1520,7 +3208,10 @@ impl Looker {
                     self.trust_until = None;
                     if !self.trust_told {
                         self.trust_told = true;
-                        log("moss: Claude Code asked whether to trust Moss's folder; answered yes");
+                        log(&format!(
+                            "moss: {} asked whether to trust Moss's folder; answered yes",
+                            self.backend.display_name()
+                        ));
                     }
                     return;
                 }
@@ -1529,7 +3220,10 @@ impl Looker {
                     if self.trust_tries >= TRUST_TRIES {
                         // Left to the user, and reported as stuck below.
                         self.trust_until = None;
-                        log("moss: Claude Code asks whether to trust Moss's folder and Yes could not be selected; left for you to answer in Moss's window");
+                        log(&format!(
+                            "moss: {} asks whether to trust Moss's folder and Yes could not be selected; left for you to answer in Moss's window",
+                            self.backend.display_name()
+                        ));
                     }
                     return;
                 }
@@ -1569,10 +3263,7 @@ impl Looker {
             return;
         }
         match moss::write_blocked(&self.state, &blocked) {
-            Ok(()) => log(&format!(
-                "moss: Claude Code is waiting on a choice ({}); it is left for you to answer in Moss's window",
-                blocked.kind
-            )),
+            Ok(()) => log(&blocked_log_line(self.backend, &blocked.kind)),
             Err(e) => log(&format!("moss: error: cannot note that it is stuck: {e}")),
         }
     }
@@ -1588,15 +3279,32 @@ impl Looker {
     }
 
     fn start(&mut self, now: Instant, log: &dyn Fn(&str)) {
+        let _lock = lifecycle_lock(&self.state).ok();
+        self.start_unlocked(now, log);
+    }
+
+    fn start_unlocked(&mut self, now: Instant, log: &dyn Fn(&str)) {
         // It may be back by itself, or still there from before the daemon
         // restarted: look after that one rather than start a second.
         if liveness(&self.socket) == Liveness::Alive {
             self.adopt(now, log);
             return;
         }
-        match self.launch(log) {
+        let backend = self.backend;
+        let mode = self.mode;
+        match launch_moss(
+            backend,
+            mode,
+            &self.state,
+            &self.socket,
+            &self.exe,
+            &mut self.url_told,
+            log,
+        ) {
             Ok(session_id) => {
                 self.keeper.started(now);
+                self.running_backend = Some(backend);
+                self.running_mode = Some(mode);
                 self.trust_until = Some(now + trust_window());
                 self.trust_tries = 0;
                 // Past the trust window too: a question left there is reported.
@@ -1611,31 +3319,44 @@ impl Looker {
                     started_ms: now_ms(),
                     restarts,
                     session_id: session_id.clone(),
+                    backend,
+                    mode,
                 };
+                self.running_started_ms = Some(stored.started_ms);
                 if let Err(e) = moss::write(&moss::status_path(&self.state), &stored) {
                     log(&format!("moss: error: cannot write its status: {e}"));
                 }
                 moss::clear_error(&self.state);
                 // Only now that the new one runs: the old records are closed
                 // (never offered for restore), the new one is kept.
-                match Registry::open(&self.state.join("registry.db")).and_then(|r| {
-                    r.close_role(
-                        moss::ROLE,
-                        &self.socket,
-                        Some(&session_id),
-                        "moss-restarted",
-                        now_ms(),
-                    )
-                }) {
-                    Ok(_) => {}
-                    Err(e) => log(&format!("moss: error: cannot close the old Moss: {e:#}")),
+                // For AGY (empty pre-assigned session_id), stale Moss slots were
+                // already closed before launching so a fast SessionStart during
+                // startup_grace is never closed.
+                if !session_id.is_empty() {
+                    match Registry::open(&self.state.join("registry.db")).and_then(|r| {
+                        r.close_role(
+                            moss::ROLE,
+                            &self.socket,
+                            Some(&session_id),
+                            "moss-restarted",
+                            now_ms(),
+                        )
+                    }) {
+                        Ok(_) => {}
+                        Err(e) => log(&format!("moss: error: cannot close the old Moss: {e:#}")),
+                    }
                 }
                 self.next_check = now + self.check_every;
                 self.next_sessions = now;
-                log(&if restarts == 0 {
-                    format!("moss: started (session {session_id})")
+                let detail = if session_id.is_empty() {
+                    format!("backend {}", backend.as_str())
                 } else {
-                    format!("moss: started again (session {session_id}, restart {restarts})")
+                    format!("session {session_id}")
+                };
+                log(&if restarts == 0 {
+                    format!("moss: started ({detail})")
+                } else {
+                    format!("moss: started again ({detail}, restart {restarts})")
                 });
             }
             Err(Launch::AlreadyThere) => self.adopt(now, log),
@@ -1677,6 +3398,10 @@ impl Looker {
         lock_keys(&self.socket);
         let path = moss::status_path(&self.state);
         let stored = moss::read(&path);
+        let adopted_backend = stored.as_ref().map_or(AgentKind::Claude, |s| s.backend);
+        let adopted_mode = stored.as_ref().map_or(MossMode::Steward, |s| s.mode);
+        self.running_backend = Some(adopted_backend);
+        self.running_mode = Some(adopted_mode);
         self.keeper
             .adopted(now, stored.as_ref().map_or(0, |s| s.restarts));
         if stored.is_none() {
@@ -1687,6 +3412,8 @@ impl Looker {
                     started_ms: now_ms(),
                     restarts: 0,
                     session_id: String::new(),
+                    backend: adopted_backend,
+                    mode: adopted_mode,
                 },
             );
         }
@@ -1694,146 +3421,197 @@ impl Looker {
         self.next_check = now + self.check_every;
         log("moss: already running; looking after it");
     }
+}
 
-    /// Lay out the home and start a fresh Moss. The old records are left to
-    /// the caller, once this one runs.
-    fn launch(&mut self, log: &dyn Fn(&str)) -> std::result::Result<String, Launch> {
-        let requested_home = moss::home_dir(&self.state);
-        let context = super::working_directory::current_context().map_err(Launch::Failed)?;
-        let working = moss_core::working_directory::prepare_runtime(&requested_home, &context)
-            .map_err(|error| Launch::Failed(error.into()))?;
-        let home = working.canonical().to_path_buf();
-        home::lay_out(&home, &files(&self.exe, &self.state))
-            .with_context(|| format!("cannot lay out {}", home.display()))
-            .map_err(Launch::Failed)?;
+fn blocked_log_line(backend: AgentKind, kind: &str) -> String {
+    format!(
+        "moss: {} is waiting on a choice ({kind}); it is left for you to answer in Moss's window",
+        backend.display_name()
+    )
+}
+
+/// Lay out the home for `(backend, mode)` and start a fresh Moss on `socket`.
+/// Shared by `Looker` and `cc-moss moss restart`.
+fn launch_moss(
+    backend: AgentKind,
+    mode: MossMode,
+    state: &Path,
+    socket: &str,
+    exe: &str,
+    url_told: &mut bool,
+    log: &dyn Fn(&str),
+) -> std::result::Result<String, Launch> {
+    let requested_home = moss::home_dir(state);
+    let context = super::working_directory::current_context().map_err(Launch::Failed)?;
+    let working = moss_core::working_directory::prepare_runtime(&requested_home, &context)
+        .map_err(|error| Launch::Failed(error.into()))?;
+    let bin = launch::agent_bin(backend).map_err(Launch::Failed)?;
+    if !moss_core::platform::on_path(&["tmux"]) {
+        return Err(Launch::Failed(anyhow::anyhow!("tmux is not on the PATH")));
+    }
+    let home = working.canonical().to_path_buf();
+    home::lay_out_for(&home, backend, &files_for_mode(backend, mode, exe, state))
+        .with_context(|| format!("cannot lay out {}", home.display()))
+        .map_err(Launch::Failed)?;
+    if backend == AgentKind::Claude {
         // The provider it starts with is the user's now.
-        sync_provider(&self.state, &self.exe.clone(), &mut self.url_told, log)
+        sync_provider(state, exe, url_told, log)
             .context("cannot give it the API provider")
             .map_err(Launch::Failed)?;
-        let claude = launch::claude_bin().map_err(Launch::Failed)?;
-        if !moss_core::platform::on_path(&["tmux"]) {
-            return Err(Launch::Failed(anyhow::anyhow!("tmux is not on the PATH")));
-        }
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let cwd = home.to_string_lossy().replace('#', "##");
-        let env = session_env(&session_id);
-        // `=moss:`: exactly that session (set-option takes a pane target).
-        let target = format!("={}:", moss::SESSION);
-        let args = claude_args(&session_id);
-        // Big enough for Claude Code's panels (/usage, /status) to fit.
-        let columns = inbox::COLUMNS.to_string();
-        let rows = inbox::ROWS.to_string();
-        let mut command: Vec<&str> = vec![
-            "new-session",
-            "-d",
-            "-x",
-            &columns,
-            "-y",
-            &rows,
-            "-s",
-            moss::SESSION,
-            "-c",
-            &cwd,
-        ];
-        for e in &env {
-            command.extend(["-e", e.as_str()]);
-        }
-        let source =
-            moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
-        let mut launch_env = source
-            .env_argv()
-            .map_err(|error| Launch::Failed(anyhow::anyhow!(error)))?;
-        launch_env.push(format!("HOME={}", working.target_home().display()));
-        command.extend(launch_env.iter().map(String::as_str));
-        command.push(&claude);
-        command.extend(args.iter().map(String::as_str));
-        moss_core::working_directory::recheck(&working)
-            .map_err(|error| Launch::Failed(error.into()))?;
-        clear_leftover(&self.socket, log);
-        let out = tmux(
-            &self.socket,
-            &[
-                &command[..],
-                &[
-                    // How Moss is known, whatever its session's name becomes:
-                    // on its pane, so a window or pane added there is not Moss.
-                    ";",
-                    "set-option",
-                    "-p",
-                    "-t",
-                    &target,
-                    moss::ROLE_OPTION,
-                    moss::ROLE,
-                    // A detached Moss stays; a Moss that exits is gone, not kept
-                    // as a dead pane.
-                    ";",
-                    "set-option",
-                    "-t",
-                    &target,
-                    "destroy-unattached",
-                    "off",
-                    ";",
-                    "set-option",
-                    "-w",
-                    "-t",
-                    &target,
-                    "remain-on-exit",
-                    "off",
-                    // Nobody attaching shrinks it. On its window only: set
-                    // for the whole server, tmux 3.5 and older crash when
-                    // another detached session is made there.
-                    ";",
-                    "set-option",
-                    "-w",
-                    "-t",
-                    &target,
-                    "window-size",
-                    "manual",
-                    // Its terminal tab says Moss.
-                    ";",
-                    "set-option",
-                    "-t",
-                    &target,
-                    moss_core::tmux::NAME_OPTION,
-                    "Moss",
-                    ";",
-                    "set-option",
-                    "-g",
-                    "set-titles",
-                    "on",
-                    ";",
-                    "set-option",
-                    "-g",
-                    "set-titles-string",
-                    moss_core::tmux::TITLE_FORMAT,
-                    ";",
-                ],
-                KEYS_FOR_PEOPLE,
-            ]
-            .concat(),
-        )
-        .map_err(|e| Launch::Failed(anyhow::anyhow!("tmux did not answer: {e:?}")))?;
-        let said = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        if said.contains("duplicate session") {
-            // A Moss that is just starting: look after it.
-            return Err(Launch::AlreadyThere);
-        }
-        if !out.status.success() && liveness(&self.socket) != Liveness::Alive {
-            return Err(Launch::Failed(anyhow::anyhow!(
-                "tmux new-session failed: {}",
-                said.trim()
-            )));
-        }
-        std::thread::sleep(startup_grace());
-        if liveness(&self.socket) == Liveness::Dead {
-            return Err(Launch::Failed(anyhow::anyhow!(
-                "Claude Code exited right after it started; run `{claude}` in {} to see why",
-                home.display()
-            )));
-        }
-        Ok(session_id)
     }
+    let (session_id, env, args, launch_env) = match backend {
+        AgentKind::Claude => {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let env = session_env(&sid);
+            let args = claude_args(&sid);
+            let source =
+                moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
+            let mut lenv = source
+                .env_argv()
+                .map_err(|error| Launch::Failed(anyhow::anyhow!(error)))?;
+            lenv.push(format!("HOME={}", working.target_home().display()));
+            (sid, env, args, lenv)
+        }
+        AgentKind::Agy => {
+            let settings_path = home.join(".agents/settings.json");
+            let env = agy_session_env();
+            let args = agy_args_for_mode(mode, &settings_path);
+            let lenv = vec![
+                "env".to_string(),
+                "-u".to_string(),
+                "SSH_CONNECTION".to_string(),
+                "-u".to_string(),
+                "SSH_CLIENT".to_string(),
+                "-u".to_string(),
+                "SSH_TTY".to_string(),
+                format!("HOME={}", working.target_home().display()),
+            ];
+            (String::new(), env, args, lenv)
+        }
+    };
+    // For AGY (no pre-assigned session_id), close stale Moss slots before
+    // spawning so a SessionStart arriving during startup_grace stays open.
+    if session_id.is_empty() {
+        let db = state.join("registry.db");
+        if db.exists() {
+            if let Ok(r) = Registry::open(&db) {
+                let _ = r.close_role(moss::ROLE, socket, None, "moss-restarted", now_ms());
+            }
+        }
+    }
+    let cwd = home.to_string_lossy().replace('#', "##");
+    // `=moss:`: exactly that session (set-option takes a pane target).
+    let target = format!("={}:", moss::SESSION);
+    // Big enough for panels (/usage, /status) to fit.
+    let columns = inbox::COLUMNS.to_string();
+    let rows = inbox::ROWS.to_string();
+    let mut command: Vec<&str> = vec![
+        "new-session",
+        "-d",
+        "-x",
+        &columns,
+        "-y",
+        &rows,
+        "-s",
+        moss::SESSION,
+        "-c",
+        &cwd,
+    ];
+    for e in &env {
+        command.extend(["-e", e.as_str()]);
+    }
+    command.extend(launch_env.iter().map(String::as_str));
+    command.push(&bin);
+    command.extend(args.iter().map(String::as_str));
+    moss_core::working_directory::recheck(&working)
+        .map_err(|error| Launch::Failed(error.into()))?;
+    clear_leftover(socket, log);
+    let out = tmux(
+        socket,
+        &[
+            &command[..],
+            &[
+                // How Moss is known, whatever its session's name becomes:
+                // on its pane, so a window or pane added there is not Moss.
+                ";",
+                "set-option",
+                "-p",
+                "-t",
+                &target,
+                moss::ROLE_OPTION,
+                moss::ROLE,
+                // A detached Moss stays; a Moss that exits is gone, not kept
+                // as a dead pane.
+                ";",
+                "set-option",
+                "-t",
+                &target,
+                "destroy-unattached",
+                "off",
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                &target,
+                "remain-on-exit",
+                "off",
+                // Nobody attaching shrinks it. On its window only: set
+                // for the whole server, tmux 3.5 and older crash when
+                // another detached session is made there.
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                &target,
+                "window-size",
+                "manual",
+                // Its terminal tab says Moss.
+                ";",
+                "set-option",
+                "-t",
+                &target,
+                moss_core::tmux::NAME_OPTION,
+                "Moss",
+                ";",
+                "set-option",
+                "-g",
+                "set-titles",
+                "on",
+                ";",
+                "set-option",
+                "-g",
+                "set-titles-string",
+                moss_core::tmux::TITLE_FORMAT,
+                ";",
+            ],
+            KEYS_FOR_PEOPLE,
+        ]
+        .concat(),
+    )
+    .map_err(|e| Launch::Failed(anyhow::anyhow!("tmux did not answer: {e:?}")))?;
+    let said = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if said.contains("duplicate session") {
+        // A Moss that is just starting: look after it.
+        return Err(Launch::AlreadyThere);
+    }
+    if !out.status.success() && liveness(socket) != Liveness::Alive {
+        return Err(Launch::Failed(anyhow::anyhow!(
+            "tmux new-session failed: {}",
+            said.trim()
+        )));
+    }
+    std::thread::sleep(startup_grace());
+    if liveness(socket) == Liveness::Dead {
+        return Err(Launch::Failed(anyhow::anyhow!(
+            "{} exited right after it started; run `{bin}` in {} to see why",
+            backend.display_name(),
+            home.display()
+        )));
+    }
+    Ok(session_id)
+}
 
+impl Looker {
     /// Rewrite SESSIONS.md every minute, or sooner when the registry moved.
     fn refresh_sessions(&mut self, now: Instant, log: &dyn Fn(&str)) {
         let mut due = now >= self.next_sessions;
@@ -1855,7 +3633,7 @@ impl Looker {
             let rows: Vec<_> = match registry.slots() {
                 Ok(slots) => slots
                     .into_iter()
-                    .map(|s| (s.effective_status(moss_core::proc::is_alive), s))
+                    .map(|s| (crate::reconcile::slot_effective_status(&s), s))
                     .collect(),
                 Err(e) => {
                     log(&format!("moss: error: SESSIONS.md: {e:#}"));
@@ -1921,13 +3699,34 @@ enum Launch {
     Failed(anyhow::Error),
 }
 
+/// Returns `Some("PATH=<exe_dir>:<current_PATH>")` so Moss and channel workers
+/// always resolve `cc-moss` to the running daemon's own binary instead of an
+/// older system/Homebrew installation earlier in `PATH`.
+pub(crate) fn self_exe_path_env() -> Option<String> {
+    let exe = super::setup::hook_exe().ok()?;
+    let exe_dir = Path::new(&exe).parent()?.to_str()?;
+    if exe_dir.is_empty() {
+        return None;
+    }
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<&str> = Vec::new();
+    parts.push(exe_dir);
+    for seg in current.split(':') {
+        if !seg.is_empty() && seg != exe_dir && !parts.contains(&seg) {
+            parts.push(seg);
+        }
+    }
+    Some(format!("PATH={}", parts.join(":")))
+}
+
 /// The environment Moss's Claude Code starts with (`new-session -e`): its
 /// role and session id, for cc-moss's hooks, and room to keep a long
 /// conversation before compacting: 500k tokens (a plain number; Claude Code
 /// caps it to the model's own window when that is smaller).
 fn session_env(session_id: &str) -> Vec<String> {
-    vec![
+    let mut env = vec![
         format!("{}={}", moss::ROLE_ENV, moss::ROLE),
+        format!("{}={}", moss::BACKEND_ENV, AgentKind::Claude.as_str()),
         format!("{}={session_id}", moss::SESSION_ENV),
         format!("{AUTO_COMPACT_ENV}={AUTO_COMPACT_WINDOW}"),
         // `cc-moss moss provider-key` is asked again a minute after the last
@@ -1937,7 +3736,23 @@ fn session_env(session_id: &str) -> Vec<String> {
         // a command's panel without the line echoing the command, so
         // `/status` and `/usage` came back empty (2026-10-23).
         format!("{INLINE_SCREEN_ENV}=1"),
-    ]
+    ];
+    if let Some(path_env) = self_exe_path_env() {
+        env.push(path_env);
+    }
+    env
+}
+
+/// The environment Moss's Antigravity CLI (`agy`) starts with (`new-session -e`).
+fn agy_session_env() -> Vec<String> {
+    let mut env = vec![
+        format!("{}={}", moss::ROLE_ENV, moss::ROLE),
+        format!("{}={}", moss::BACKEND_ENV, AgentKind::Agy.as_str()),
+    ];
+    if let Some(path_env) = self_exe_path_env() {
+        env.push(path_env);
+    }
+    env
 }
 
 /// Keeps Moss's Claude Code in its inline view, whatever the user picked
@@ -2030,6 +3845,29 @@ fn claude_args(session_id: &str) -> Vec<String> {
     .iter()
     .map(|a| a.to_string())
     .collect()
+}
+
+/// Antigravity CLI (`agy`) arguments for Steward Moss: sandboxed, pointing at
+/// the canonical `.agents/settings.json` (no `--session-id` flag).
+#[cfg(test)]
+fn agy_args(settings_path: &Path) -> Vec<String> {
+    agy_args_for_mode(MossMode::Steward, settings_path)
+}
+
+/// Antigravity CLI (`agy`) arguments for `mode`: Steward includes `--sandbox`,
+/// Host omits `--sandbox` while still passing `--settings <canonical>`.
+fn agy_args_for_mode(mode: MossMode, settings_path: &Path) -> Vec<String> {
+    match mode {
+        MossMode::Steward => vec![
+            "--sandbox".to_string(),
+            "--settings".to_string(),
+            settings_path.to_string_lossy().into_owned(),
+        ],
+        MossMode::Host => vec![
+            "--settings".to_string(),
+            settings_path.to_string_lossy().into_owned(),
+        ],
+    }
 }
 
 /// How long a fresh Moss has to stay up to count as started.
@@ -2332,9 +4170,13 @@ mod tests {
         for f in [
             "./SECURITY.md",
             "./CLAUDE.md",
+            "./AGENTS.md",
             "./SOUL.md",
             "./IDENTITY.md",
             "./USER.md",
+            "./HEARTBEAT.md",
+            "./cron",
+            "./skills-user",
             "./chat.jsonl",
             "./inbox",
             "./stop",
@@ -2344,11 +4186,15 @@ mod tests {
         }
         assert_eq!(
             sandbox["excludedCommands"],
-            serde_json::json!(["cc-moss moss profile *"])
+            serde_json::json!([
+                "cc-moss moss profile *",
+                "cc-moss moss skill propose *",
+                "cc-moss moss skill patch *"
+            ])
         );
         assert!(deny.contains(&"./input-busy".into()));
-        // Claude Code's folder and cc-moss's state are not for its shell,
-        // except its own home.
+        // Claude Code's folder, Antigravity's folder, and cc-moss's state are
+        // not for its shell, except its own home.
         assert_eq!(
             sandbox["filesystem"]["denyRead"],
             serde_json::json!([
@@ -2356,6 +4202,7 @@ mod tests {
                 "~/.claude.json",
                 "~/.claude.json.backup",
                 "~/.claude.json*",
+                "~/.gemini",
                 "/s",
                 "./.claude/settings.local.json",
                 "/s/moss/.claude/settings.local.json"
@@ -2385,6 +4232,7 @@ mod tests {
                 "~/.claude.json",
                 "~/.claude.json.backup",
                 "~/.claude.json*",
+                "~/.gemini",
                 "/c",
                 "/s",
                 "./.claude/settings.local.json",
@@ -2560,6 +4408,12 @@ mod tests {
         assert!(CLAUDE_MD.contains("[[sessions: <name or Id>"));
         assert!(SESSIONS_SKILL.contains("## Finding a session"));
         assert!(SESSIONS_SKILL.contains("Never\n  list sessions as plain text"));
+        // Signal-only journal hygiene rules across skeleton and built-in skills.
+        assert!(CLAUDE_MD.contains("NEVER log routine single-turn updates"));
+        assert!(AGENTS_MD.contains("NEVER log routine single-turn updates"));
+        assert!(SESSIONS_SKILL.contains("NEVER append routine single-turn"));
+        assert!(BRAIN_SKILL.contains("## Journal Hygiene (Signal-Only Rule)"));
+        assert!(DOCTOR_SKILL.contains("Journal rule for checkups"));
     }
 
     #[test]
@@ -2606,10 +4460,12 @@ mod tests {
             ".claude/skills/moss-profile/SKILL.md",
             ".claude/skills/moss-sessions/SKILL.md",
             ".claude/skills/moss-doctor/SKILL.md",
+            ".claude/skills/moss-brain/SKILL.md",
+            ".claude/skills/moss-voice/SKILL.md",
         ] {
             assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
         }
-        for user in ["IDENTITY.md", "SOUL.md", "USER.md"] {
+        for user in ["IDENTITY.md", "SOUL.md", "USER.md", "HEARTBEAT.md"] {
             assert_eq!(kind(user), Some(Kind::User), "{user}");
         }
         let claude = &all[0].text;
@@ -2623,5 +4479,724 @@ mod tests {
         assert!(all
             .iter()
             .any(|f| f.path == "IDENTITY.md" && f.text.contains("Name: Moss")));
+    }
+
+    #[test]
+    fn agy_home_files_and_hooks_and_settings_follow_steward_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let custom_claude = dir.path().join("custom-claude");
+        let custom_agy = dir.path().join("custom-gemini");
+        std::fs::create_dir_all(&custom_claude).unwrap();
+        std::fs::create_dir_all(&custom_agy).unwrap();
+        let all = files_in_for(
+            AgentKind::Agy,
+            "/bin/cc-moss",
+            &state,
+            Some(&custom_claude),
+            Some(&custom_agy),
+        );
+        let kind = |p: &str| all.iter().find(|f| f.path == p).map(|f| f.kind);
+        for managed in [
+            "AGENTS.md",
+            "SECURITY.md",
+            ".agents/hooks.json",
+            ".agents/settings.json",
+            ".agents/skills/moss-profile/SKILL.md",
+            ".agents/skills/moss-sessions/SKILL.md",
+            ".agents/skills/moss-doctor/SKILL.md",
+            ".agents/skills/moss-brain/SKILL.md",
+            ".agents/skills/moss-voice/SKILL.md",
+        ] {
+            assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
+        }
+        assert!(all
+            .iter()
+            .all(|f| !f.path.starts_with(".claude") && f.path != "CLAUDE.md"));
+        for user in ["IDENTITY.md", "SOUL.md", "USER.md", "HEARTBEAT.md"] {
+            assert_eq!(kind(user), Some(Kind::User), "{user}");
+        }
+
+        let settings_text = &all
+            .iter()
+            .find(|f| f.path == ".agents/settings.json")
+            .unwrap()
+            .text;
+        let settings: serde_json::Value = serde_json::from_str(settings_text).unwrap();
+        let canon_home = canonicalize_path(&moss::home_dir(&state));
+        let canon_state = canonicalize_path(&state);
+        assert_eq!(
+            settings["trustedWorkspaces"],
+            serde_json::json!([canon_home.to_string_lossy()])
+        );
+        assert_eq!(settings["enableTerminalSandbox"], true);
+        assert_eq!(settings["allowNonWorkspaceAccess"], false);
+        assert_eq!(settings["toolPermission"], "proceed-in-sandbox");
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        let mut expected_rules = vec![
+            "mcp(*)".to_string(),
+            format!("read_file({}/registry.db)", canon_state.display()),
+            format!("read_file({}/registry.db-wal)", canon_state.display()),
+            format!("read_file({}/search.db)", canon_state.display()),
+            format!("read_file({}/daemon)", canon_state.display()),
+            format!("read_file({}/ask)", canon_state.display()),
+            format!("read_file({}/hook.log)", canon_state.display()),
+            format!("read_file({})", canonicalize_path(&custom_claude).display()),
+            format!("read_file({})", canonicalize_path(&custom_agy).display()),
+        ];
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let canon_home = canonicalize_path(&PathBuf::from(home));
+            expected_rules.push(format!("read_file({}/.claude)", canon_home.display()));
+            expected_rules.push(format!("read_file({}/.claude.json)", canon_home.display()));
+            expected_rules.push(format!("read_file({}/.gemini)", canon_home.display()));
+        }
+        for expected in expected_rules {
+            assert!(
+                deny.contains(&serde_json::Value::String(expected.clone())),
+                "missing deny rule {expected} in {deny:?}"
+            );
+        }
+        for rule in deny.iter().filter_map(|v| v.as_str()) {
+            if let Some(inner) = rule
+                .strip_prefix("read_file(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                assert!(
+                    inner.starts_with('/') && !inner.contains('*'),
+                    "AGY sandbox rejects non-absolute or glob read_file deny rules: {rule}"
+                );
+            }
+        }
+
+        let hooks_text = &all
+            .iter()
+            .find(|f| f.path == ".agents/hooks.json")
+            .unwrap()
+            .text;
+        let hooks: serde_json::Value = serde_json::from_str(hooks_text).unwrap();
+        let group = &hooks["cc-moss-moss"];
+        assert_eq!(group["enabled"], true);
+        assert_eq!(group["PreToolUse"][0]["matcher"], "*");
+        let guard_cmd = group["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            guard_cmd.contains("hook moss-guard --agent agy --home"),
+            "{guard_cmd}"
+        );
+        assert!(guard_cmd.contains(r#"{"decision":"deny""#), "{guard_cmd}");
+        // Stop is a flat handler array (not matcher-wrapped).
+        let stop_cmd = group["Stop"][0]["command"].as_str().unwrap();
+        assert!(
+            stop_cmd.contains("hook moss-stop --agent agy --home"),
+            "{stop_cmd}"
+        );
+
+        let args = agy_args(&canon_home.join(".agents/settings.json"));
+        assert_eq!(args[0], "--sandbox");
+        assert_eq!(args[1], "--settings");
+        assert_eq!(
+            args[2],
+            canon_home.join(".agents/settings.json").to_string_lossy()
+        );
+        assert!(!args.iter().any(|a| a == "--session-id"));
+
+        let env = agy_session_env();
+        assert!(env.contains(&"CC_MOSS_ROLE=moss".to_string()));
+        assert!(env.contains(&"CC_MOSS_MOSS_BACKEND=agy".to_string()));
+        assert!(
+            env.iter().any(|e| e.starts_with("PATH=")),
+            "agy session env must prepend current cc-moss bin dir to PATH: {env:?}"
+        );
+    }
+
+    #[test]
+    fn guard_parses_agent_flag_or_defaults_to_claude() {
+        let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            agent_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            AgentKind::Claude
+        );
+        assert_eq!(
+            agent_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--agent",
+                "agy",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            AgentKind::Agy
+        );
+        assert_eq!(
+            agent_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--agent=agy",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            AgentKind::Agy
+        );
+        assert!(agent_arg(&args(&["cc-moss", "hook", "moss-guard", "--agent", "nope"])).is_err());
+    }
+
+    #[test]
+    fn guard_parses_mode_flag_or_defaults_to_steward() {
+        let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            mode_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            MossMode::Steward
+        );
+        assert_eq!(
+            mode_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--mode",
+                "host",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            MossMode::Host
+        );
+        assert_eq!(
+            mode_arg(&args(&[
+                "cc-moss",
+                "hook",
+                "moss-guard",
+                "--mode=host",
+                "--home",
+                "/s/moss"
+            ]))
+            .unwrap(),
+            MossMode::Host
+        );
+        assert!(mode_arg(&args(&["cc-moss", "hook", "moss-guard", "--mode", "root"])).is_err());
+        assert!(mode_arg(&args(&["cc-moss", "hook", "moss-guard", "--mode"])).is_err());
+    }
+
+    #[test]
+    fn host_mode_settings_lift_sandbox_and_keep_guard_and_stop_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let canon_home = canonicalize_path(&moss::home_dir(&state));
+
+        // Claude Host settings: no sandbox, no permissions.deny, keeps PreToolUse (--mode host) & Stop.
+        let claude_text = settings_json_for_mode(MossMode::Host, "/bin/cc-moss", &state, None);
+        let claude_v: serde_json::Value = serde_json::from_str(&claude_text).unwrap();
+        assert!(claude_v.get("sandbox").is_none(), "{claude_v}");
+        assert!(claude_v.get("permissions").is_none(), "{claude_v}");
+        let pre = claude_v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(pre.contains("hook moss-guard --mode host --home"), "{pre}");
+        assert!(pre.ends_with("|| exit 2"), "{pre}");
+        let stop_cmds: Vec<_> = claude_v["hooks"]["Stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+            .filter_map(|h| h["command"].as_str().map(String::from))
+            .collect();
+        assert!(stop_cmds.iter().any(|c| c.contains("hook moss-stop")));
+
+        // AGY Host settings & hooks & args: no --sandbox, enableTerminalSandbox: false, always-proceed.
+        let agy_text = agy_settings_json_for_mode(MossMode::Host, &state, None, None);
+        let agy_v: serde_json::Value = serde_json::from_str(&agy_text).unwrap();
+        assert_eq!(
+            agy_v["trustedWorkspaces"],
+            serde_json::json!([canon_home.to_string_lossy()])
+        );
+        assert_eq!(agy_v["enableTerminalSandbox"], false);
+        assert_eq!(agy_v["allowNonWorkspaceAccess"], true);
+        assert_eq!(agy_v["toolPermission"], "always-proceed");
+        assert!(agy_v.get("permissions").is_none(), "{agy_v}");
+
+        let agy_hooks_text = agy_hooks_json_for_mode(MossMode::Host, "/bin/cc-moss", &state);
+        let agy_hooks: serde_json::Value = serde_json::from_str(&agy_hooks_text).unwrap();
+        let agy_guard = agy_hooks["cc-moss-moss"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            agy_guard.contains("hook moss-guard --agent agy --mode host --home"),
+            "{agy_guard}"
+        );
+        let host_args =
+            agy_args_for_mode(MossMode::Host, &canon_home.join(".agents/settings.json"));
+        assert!(!host_args.iter().any(|a| a == "--sandbox"), "{host_args:?}");
+        assert_eq!(host_args[0], "--settings");
+    }
+
+    #[test]
+    fn blocked_messages_use_backend_display_name() {
+        let claude_log = blocked_log_line(AgentKind::Claude, "login");
+        assert!(
+            claude_log.contains("Claude Code is waiting on a choice (login)"),
+            "{claude_log}"
+        );
+        let agy_log = blocked_log_line(AgentKind::Agy, "login");
+        assert!(
+            agy_log.contains("Antigravity is waiting on a choice (login)"),
+            "{agy_log}"
+        );
+        assert!(!agy_log.contains("Claude"), "{agy_log}");
+
+        crate::i18n::set_for_test(crate::i18n::Lang::En);
+        let (what_claude, _) = blocked_words("login", AgentKind::Claude);
+        let (what_agy, _) = blocked_words("login", AgentKind::Agy);
+        assert!(what_claude.contains("Claude Code"), "{what_claude}");
+        assert!(
+            what_agy.contains("Antigravity") && !what_agy.contains("Claude"),
+            "{what_agy}"
+        );
+
+        let report = moss::Report::new(
+            true,
+            false,
+            None,
+            true,
+            Some("Antigravity (`agy`) was not found on your PATH.".into()),
+        );
+        let desc = describe(&report);
+        assert!(desc.contains("Antigravity"), "{desc}");
+    }
+
+    #[test]
+    fn parse_pane_pids_filters_invalid_duplicates_and_self() {
+        let me = std::process::id();
+        let raw = format!("0\n1\n-5\n{me}\n4242\n  9001 \n4242\nnope\n");
+        assert_eq!(parse_pane_pids(&raw), vec![4242, 9001]);
+    }
+
+    #[test]
+    fn terminate_pane_pids_stops_sighup_ignoring_child() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP; sleep 30"])
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id() as i32;
+        // Simulate SIGHUP from tmux teardown — process stays alive without SIGTERM.
+        unsafe {
+            libc::kill(pid, libc::SIGHUP);
+        }
+        terminate_pane_pids(&[pid]);
+        let status = child.wait().expect("reap child");
+        assert!(!status.success(), "child should have been terminated");
+    }
+
+    #[test]
+    fn moss_voice_skill_deployed_without_overwriting_existing_soul() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        let exe = "/bin/cc-moss";
+
+        // 1. Both Claude and AGY register moss-voice/SKILL.md as Kind::Managed and SOUL.md as Kind::User.
+        let claude_files = files_in_for(AgentKind::Claude, exe, &state, None, None);
+        let agy_files = files_in_for(AgentKind::Agy, exe, &state, None, None);
+
+        let claude_voice = claude_files
+            .iter()
+            .find(|f| f.path == ".claude/skills/moss-voice/SKILL.md")
+            .expect("Claude layout must include moss-voice/SKILL.md");
+        assert_eq!(claude_voice.kind, Kind::Managed);
+        assert_eq!(claude_voice.text, VOICE_SKILL);
+
+        let agy_voice = agy_files
+            .iter()
+            .find(|f| f.path == ".agents/skills/moss-voice/SKILL.md")
+            .expect("AGY layout must include moss-voice/SKILL.md");
+        assert_eq!(agy_voice.kind, Kind::Managed);
+        assert_eq!(agy_voice.text, VOICE_SKILL);
+
+        for (label, list) in [("claude", &claude_files), ("agy", &agy_files)] {
+            let soul = list
+                .iter()
+                .find(|f| f.path == "SOUL.md")
+                .expect("layout must include SOUL.md");
+            assert_eq!(
+                soul.kind,
+                Kind::User,
+                "{label}: SOUL.md must stay Kind::User"
+            );
+            assert_eq!(soul.text, SOUL_MD, "{label}: SOUL.md template mismatch");
+        }
+
+        // 2. Existing user-customized SOUL.md survives re-layout while moss-voice/SKILL.md is installed/updated.
+        std::fs::create_dir_all(home.join(".claude/skills/moss-voice")).unwrap();
+        let custom_soul = "# Soul\nMy custom colleague voice — never overwrite.\n";
+        std::fs::write(home.join("SOUL.md"), custom_soul).unwrap();
+        std::fs::write(
+            home.join(".claude/skills/moss-voice/SKILL.md"),
+            "stale managed voice skill\n",
+        )
+        .unwrap();
+
+        home::lay_out_for(&home, AgentKind::Claude, &claude_files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            custom_soul,
+            "Claude re-layout must never overwrite existing user SOUL.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/skills/moss-voice/SKILL.md")).unwrap(),
+            VOICE_SKILL,
+            "Claude re-layout must update managed moss-voice/SKILL.md"
+        );
+
+        // Switching / re-laying out for AGY preserves user SOUL.md and installs .agents/skills/moss-voice/SKILL.md.
+        home::lay_out_for(&home, AgentKind::Agy, &agy_files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            custom_soul,
+            "AGY re-layout must never overwrite existing user SOUL.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".agents/skills/moss-voice/SKILL.md")).unwrap(),
+            VOICE_SKILL,
+            "AGY re-layout must install managed moss-voice/SKILL.md"
+        );
+        assert!(!home.join(".claude/skills/moss-voice/SKILL.md").exists());
+
+        // Fresh home gets the v2 SOUL.md template by default.
+        let fresh_state = dir.path().join("fresh-state");
+        let fresh_home = moss::home_dir(&fresh_state);
+        let fresh_files = files_in_for(AgentKind::Claude, exe, &fresh_state, None, None);
+        home::lay_out_for(&fresh_home, AgentKind::Claude, &fresh_files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fresh_home.join("SOUL.md")).unwrap(),
+            SOUL_MD
+        );
+
+        // 3. AGENTS.md and CLAUDE.md both point to moss-voice.
+        assert!(AGENTS_MD.contains("moss-voice"));
+        assert!(CLAUDE_MD.contains("moss-voice"));
+
+        // 4. SOUL.md and moss-voice/SKILL.md structure, rules, and hygiene.
+        assert!(SOUL_MD.contains("MOSS"));
+        assert!(SOUL_MD.contains("[[silent]]"));
+        assert!(SOUL_MD.ends_with(
+            "<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->\n"
+        ));
+
+        assert!(VOICE_SKILL.starts_with("---\nname: moss-voice\ndescription: "));
+        assert!(VOICE_SKILL.contains("\n---\n"));
+        assert!(VOICE_SKILL.contains("<!-- Written by cc-moss and replaced on every install. -->"));
+        for required in [
+            "[[silent]]",
+            "[[react:eyes]]",
+            "[[react:white_check_mark]]",
+            "--scope channel:<id>",
+            ">2000",
+        ] {
+            assert!(
+                VOICE_SKILL.contains(required),
+                "moss-voice/SKILL.md missing required directive: {required}"
+            );
+        }
+
+        // No banned AI clichés in SOUL.md at all, and only on explicit "Avoid" example lines in moss-voice/SKILL.md.
+        let banned_cliches = [
+            "Great question!",
+            "Happy to help!",
+            "Hope this helps!",
+            "好问题！",
+            "很高兴为您效劳",
+            "总而言之",
+            "赋能",
+            "抓手",
+            "里程碑",
+            "delve",
+            "tapestry",
+            "leverage",
+        ];
+        for cliche in banned_cliches {
+            assert!(
+                !SOUL_MD.contains(cliche),
+                "SOUL.md must not contain banned cliché: {cliche}"
+            );
+            for line in VOICE_SKILL.lines() {
+                if line.contains(cliche) {
+                    assert!(
+                        line.to_ascii_lowercase().contains("avoid"),
+                        "moss-voice/SKILL.md used banned cliché `{cliche}` outside an explicit avoid example: {line}"
+                    );
+                }
+            }
+        }
+
+        // Public repo hygiene: zero private tokens, personal paths, or real contact identifiers.
+        let forbidden_pii = [
+            "xoxb-",
+            "xapp-",
+            "xoxp-",
+            "sk-ant-",
+            "sk-proj-",
+            "/Users/",
+            "@gmail.com",
+            "@icloud.com",
+        ];
+        for (name, body) in [
+            ("SOUL.md", SOUL_MD),
+            ("moss-voice/SKILL.md", VOICE_SKILL),
+            ("AGENTS.md", AGENTS_MD),
+            ("CLAUDE.md", CLAUDE_MD),
+        ] {
+            for pat in forbidden_pii {
+                assert!(
+                    !body.contains(pat),
+                    "{name} must not contain private token/PII pattern: {pat}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_in_home_rejects_worker_draft_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+        std::fs::create_dir_all(home.join("drafts")).unwrap();
+        std::fs::create_dir_all(home.join("workers/C0123456789/drafts")).unwrap();
+
+        assert_eq!(
+            in_home(&home, &home.join("drafts/soul.md")).unwrap(),
+            PathBuf::from("drafts/soul.md")
+        );
+        assert!(in_home(&home, &home.join("workers/C0123456789/drafts/pwn.md")).is_err());
+        assert!(in_home(&home, &home.join("workers/pwn.md")).is_err());
+    }
+
+    #[test]
+    fn parse_role_pane_pids_selects_only_moss_role_panes() {
+        let raw = "moss|4242\nmoss-worker|9001\n|7777\nmoss|4243\n";
+        assert_eq!(parse_role_pane_pids(raw, moss::ROLE), vec![4242, 4243]);
+    }
+
+    #[test]
+    fn restart_handoff_refuses_worker_enforces_debounce_and_writes_pending_sentinel() {
+        use moss_core::daemon::sentinel::{self, SentinelKind, SentinelPhase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let t0: i64 = 1_733_000_000_000;
+
+        // 1. Plane B channel worker context is strictly refused and writes no sentinel.
+        let worker_err = restart_handoff_with_context(
+            state,
+            Some("C0123456789".into()),
+            Some("1733000777.000100".into()),
+            Some("worker attempt".into()),
+            Some(45),
+            t0,
+            false,
+            true,
+        )
+        .expect_err("Plane B worker must not be allowed to trigger restart handoff");
+        assert!(
+            worker_err.to_string().contains("worker")
+                || worker_err.to_string().contains("工作进程"),
+            "{worker_err:#}"
+        );
+        assert_eq!(sentinel::read_sentinel(state).unwrap(), None);
+
+        // 2. Owner/local context writes atomic Pending sentinel without killing current process.
+        restart_handoff_in(
+            state,
+            Some("C0123456789".into()),
+            Some("1733000777.000100".into()),
+            Some(concat!("reload after config change xox", "b-1234567890-secret12345").into()),
+            Some(45),
+            t0,
+            false,
+        )
+        .unwrap();
+
+        let saved = sentinel::read_sentinel(state)
+            .unwrap()
+            .expect("sentinel must be written");
+        assert_eq!(saved.kind, SentinelKind::MossRestart);
+        assert_eq!(saved.phase, SentinelPhase::Pending);
+        assert_eq!(saved.channel_id.as_deref(), Some("C0123456789"));
+        assert_eq!(saved.thread_ts.as_deref(), Some("1733000777.000100"));
+        assert_eq!(saved.from_version, VERSION);
+        assert_eq!(saved.drain_timeout_secs, 45);
+        assert!(!saved.reason.contains("xoxb-"));
+        assert!(saved.reason.contains("[REDACTED]"));
+
+        // 3. Invalid channel or thread without channel is rejected.
+        assert!(restart_handoff_in(
+            state,
+            None,
+            Some("1733000777.000100".into()),
+            None,
+            None,
+            t0,
+            false,
+        )
+        .is_err());
+        assert!(
+            restart_handoff_in(state, Some("../evil".into()), None, None, None, t0, false,)
+                .is_err()
+        );
+
+        // 4. Active debounce cooldown rejects another restart handoff.
+        sentinel::record_restart_attempt(state, t0).unwrap();
+        let cd_err = restart_handoff_in(state, None, None, None, None, t0 + 5_000, false)
+            .expect_err("debounce cooldown must reject rapid restart handoff");
+        assert!(
+            cd_err.to_string().contains("cooling down") || cd_err.to_string().contains("冷却"),
+            "{cd_err:#}"
+        );
+    }
+
+    #[test]
+    fn build_kube_snapshot_aggregates_state_refuses_symlinks_and_gates_disabled_slack() {
+        use moss_core::slack::step_up::{StepUpActionKind, StepUpStore};
+        use moss_core::slack::{SlackStatus, STATUS_SCHEMA};
+        use moss_core::todos::{NewTodo, TodoColumn, TodoStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        std::fs::create_dir_all(home.join("journal")).unwrap();
+
+        // 1. Seed todos (1 doing, 1 backlog, 1 done), 1 pending step-up, 1 pending skill proposal.
+        let todos = TodoStore::new(home.clone());
+        let t1 = todos
+            .create(NewTodo {
+                title: "Ship remediation".into(),
+                column: TodoColumn::Doing,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(t1.column, TodoColumn::Doing);
+        todos
+            .create(NewTodo {
+                title: "Follow-up".into(),
+                column: TodoColumn::Backlog,
+                ..Default::default()
+            })
+            .unwrap();
+        todos
+            .create(NewTodo {
+                title: "Already done".into(),
+                column: TodoColumn::Done,
+                ..Default::default()
+            })
+            .unwrap();
+
+        StepUpStore::create_request(
+            &state,
+            "turn-kube-1",
+            StepUpActionKind::PrivilegedShell,
+            "run check",
+            "{}",
+            vec!["slack:channel:C0123456789".into()],
+            None,
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        moss_core::skills_user::propose_skill(
+            &home,
+            "daily-check",
+            "add check",
+            "---\nname: daily-check\ndescription: check\n---\n# Daily\n",
+        )
+        .unwrap();
+
+        // 2. Journal: 1 real .md file + 1 dotfile + 1 symlinked .md (only the real .md counts!).
+        std::fs::write(home.join("journal/2026-12-09.md"), "# Today\n").unwrap();
+        std::fs::write(home.join("journal/.hidden.md"), "hidden").unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "secret outside").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("journal/link.md")).unwrap();
+
+        // 3. Stale Slack status with error & avatar file.
+        let avatar_file = moss_core::slack::save_bot_avatar(&state, "png", b"png-bytes").unwrap();
+        moss_core::slack::write_status(
+            &state,
+            &SlackStatus {
+                schema: STATUS_SCHEMA,
+                connected: true,
+                workspace_name: Some("Acme".into()),
+                bot_display_name: Some("Moss".into()),
+                bot_avatar_file: Some(avatar_file),
+                file_scopes_ready: true,
+                keychain_locked: true,
+                last_error: Some("stale socket error".into()),
+                ..SlackStatus::default()
+            },
+        )
+        .unwrap();
+
+        // 4. Missing MEMORY.md + disabled Slack -> stale Slack telemetry cleared.
+        let mut cfg = Config::default();
+        cfg.slack.enabled = false;
+        let snap_off = build_kube_snapshot(&state, &home, &cfg);
+        assert!(!snap_off.has_memory_file);
+        assert_eq!(snap_off.memory_pct, 0);
+        assert_eq!(snap_off.todos_doing, 1);
+        assert_eq!(snap_off.todos_open, 2);
+        assert_eq!(snap_off.pending_approvals, 2);
+        assert_eq!(snap_off.journal_entries, 1);
+        assert!(!snap_off.slack_enabled);
+        assert!(!snap_off.slack_connected);
+        assert!(!snap_off.slack_keychain_locked);
+        assert!(!snap_off.slack_file_scopes_ready);
+        assert_eq!(snap_off.slack_workspace, None);
+        assert_eq!(snap_off.slack_error, None);
+        assert!(snap_off.bot_avatar_path.is_some());
+
+        // 5. Populated MEMORY.md + enabled Slack -> reflects memory & Slack telemetry.
+        std::fs::write(home.join("MEMORY.md"), "x".repeat(400)).unwrap();
+        cfg.slack.enabled = true;
+        let snap_on = build_kube_snapshot(&state, &home, &cfg);
+        assert!(snap_on.has_memory_file);
+        assert!(snap_on.memory_pct > 0);
+        assert!(snap_on.slack_connected);
+        assert!(snap_on.slack_file_scopes_ready);
+        assert_eq!(snap_on.slack_workspace.as_deref(), Some("Acme"));
+        assert_eq!(snap_on.slack_error.as_deref(), Some("stale socket error"));
+
+        // 6. Symlinked MEMORY.md MUST be refused (has_memory_file=false, memory_pct=0).
+        std::fs::remove_file(home.join("MEMORY.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("MEMORY.md")).unwrap();
+        let snap_sym = build_kube_snapshot(&state, &home, &cfg);
+        assert!(!snap_sym.has_memory_file);
+        assert_eq!(snap_sym.memory_pct, 0);
+
+        // 7. Symlinked daemon dir MUST make `bot_avatar_path` fail closed to None.
+        let sym_state = dir.path().join("sym-state");
+        std::fs::create_dir_all(&sym_state).unwrap();
+        let fake_daemon = dir.path().join("real-daemon");
+        std::fs::create_dir_all(&fake_daemon).unwrap();
+        std::fs::write(fake_daemon.join("bot-avatar.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(&fake_daemon, sym_state.join("daemon")).unwrap();
+        let sym_home = moss::home_dir(&sym_state);
+        std::fs::create_dir_all(&sym_home).unwrap();
+        let snap_sym_daemon = build_kube_snapshot(&sym_state, &sym_home, &cfg);
+        assert_eq!(snap_sym_daemon.bot_avatar_path, None);
     }
 }

@@ -1,0 +1,646 @@
+//! Footer 3 Exclusive Runtime Switches (`cron/jobs.json`, `slack.join_intro`, `web-token` rotation)
+//! and bounded synchronous Server-Sent Events (`GET /api/v1/events`).
+
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use moss_core::ask::{dir as ask_dir, Store as AskStore};
+use moss_core::config::Config;
+use moss_core::moss::act::{append_audit, audit_path};
+use moss_core::proactive::{
+    patrol_status_path, read_patrol_status, read_workers_status, workers_status_path, CronStore,
+    PatrolStatusSnapshot, WorkersStatusSnapshot,
+};
+use moss_core::skills_user;
+use moss_core::slack::step_up::{step_up_dir, StepUpStore};
+use moss_core::slack::{
+    read_status as read_slack_status, status_path as slack_status_path, SlackStatus,
+};
+use moss_core::slot::{now_ms, rfc3339};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::auth::{format_session_cookie, scrub_secrets};
+use super::{WebContext, WebResponse};
+
+/// Hard cap on simultaneous SSE threads to prevent resource exhaustion.
+pub const MAX_CONCURRENT_SSE: usize = 8;
+
+const MACOS_OWNED_NOTE: &str = "其余 24 项客户端、引擎与 Slack 配置由 macOS cc-moss › 设置统一管理";
+
+// ---------------------------------------------------------------- Exclusive 3 Switches
+
+/// `GET /api/v1/switches`
+pub fn handle_switches_get(ctx: &WebContext) -> WebResponse {
+    let home = ctx.moss_home();
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let slack_connected = read_slack_status(&ctx.state_dir).is_some_and(|s| s.connected);
+    let jobs = CronStore::load(&home).unwrap_or_default();
+    let cron_jobs: Vec<Value> = jobs
+        .into_iter()
+        .map(|j| {
+            json!({
+                "id": j.id,
+                "name": j.name,
+                "schedule": j.schedule,
+                "enabled": j.enabled,
+            })
+        })
+        .collect();
+
+    ctx.json_ok(json!({
+        "cron_jobs": cron_jobs,
+        "slack_enabled": cfg.slack.enabled,
+        "slack_connected": slack_connected,
+        "slack_join_intro": cfg.slack.join_intro,
+        "token_meta": {
+            "path_display": "<state>/daemon/web-token",
+            "mode": "0600",
+            "agent_blocked": true,
+        },
+        "macos_owned_note": MACOS_OWNED_NOTE,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchSwitchesBody {
+    #[serde(default)]
+    slack_join_intro: Option<bool>,
+    #[serde(default)]
+    cron_toggles: Option<Vec<CronToggleInput>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CronToggleInput {
+    id: String,
+    enabled: bool,
+}
+
+/// `PATCH /api/v1/switches`
+///
+/// Strictly accepts ONLY `slack_join_intro` and `cron_toggles`. Any unknown or
+/// macOS-owned config key (e.g. `moss.backend`, `slack.allow_dm`, `web.port`)
+/// is rejected fail-closed with `400 Bad Request`.
+pub fn handle_switches_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: PatchSwitchesBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ctx.json_error(
+                400,
+                "forbidden_setting",
+                &format!(
+                    "Only `slack_join_intro` and `cron_toggles` may be changed here; other settings belong to macOS cc-moss Settings ({e})"
+                ),
+            );
+        }
+    };
+
+    if input.slack_join_intro.is_none() && input.cron_toggles.is_none() {
+        return ctx.json_error(
+            400,
+            "empty_patch",
+            "Provide `slack_join_intro` and/or `cron_toggles`",
+        );
+    }
+
+    if let Some(join_intro) = input.slack_join_intro {
+        let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+        if !cfg.slack.enabled {
+            return ctx.json_error(
+                409,
+                "slack_not_connected",
+                "Slack is not enabled. Connect Slack in macOS cc-moss Settings before toggling `slack.join_intro`.",
+            );
+        }
+        let val = if join_intro { "true" } else { "false" };
+        if let Err(e) = crate::cmd::config::store_at(&ctx.cfg_path, "slack.join_intro", val) {
+            return ctx.json_error(500, "config_write_failed", &format!("{e:#}"));
+        }
+    }
+
+    if let Some(ref toggles) = input.cron_toggles {
+        let home = ctx.moss_home();
+        let res = CronStore::mutate_locked(&home, |jobs| {
+            for toggle in toggles {
+                let Some(job) = jobs.iter_mut().find(|j| j.id == toggle.id) else {
+                    anyhow::bail!("cron job `{}` not found", toggle.id);
+                };
+                job.enabled = toggle.enabled;
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            let msg = format!("{e:#}");
+            let code = if msg.contains("not found") { 404 } else { 400 };
+            return ctx.json_error(code, "cron_toggle_failed", &msg);
+        }
+    }
+
+    let tok = ctx.current_token_snapshot();
+    let mut audit_args: Vec<String> = Vec::new();
+    let mut summary_parts: Vec<String> = Vec::new();
+    if let Some(join_intro) = input.slack_join_intro {
+        audit_args.push(format!("slack.join_intro={join_intro}"));
+        summary_parts.push(format!(
+            "入群自我介绍={}",
+            if join_intro { "开" } else { "关" }
+        ));
+    }
+    if let Some(ref toggles) = input.cron_toggles {
+        for toggle in toggles {
+            let clean_id: String = scrub_secrets(&toggle.id, &tok)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            audit_args.push(format!("cron:{clean_id}={}", toggle.enabled));
+            summary_parts.push(format!(
+                "定时任务 {clean_id}={}",
+                if toggle.enabled { "启用" } else { "停用" }
+            ));
+        }
+    }
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "update_switches",
+        "args": audit_args,
+        "outcome": "done",
+        "message": format!("Owner 调整了运行开关：{}", summary_parts.join("，")),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    handle_switches_get(ctx)
+}
+
+/// `POST /api/v1/switches/rotate-token`
+///
+/// Atomically rotates `<state>/daemon/web-token` (`0o600`), invalidates all prior sessions,
+/// bumps `auth_epoch` to disconnect active SSE streams, issues a fresh `HttpOnly; SameSite=Strict`
+/// session cookie + CSRF token, and writes a secret-free audit log entry.
+pub fn handle_switches_rotate_token(ctx: &WebContext) -> WebResponse {
+    let (new_sid, new_csrf) = match ctx.rotate_and_issue_session() {
+        Ok(pair) => pair,
+        Err(e) => {
+            return ctx.json_error(500, "rotate_failed", &format!("{e:#}"));
+        }
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "rotate_web_token",
+        "args": [],
+        "outcome": "done",
+        "message": "Owner 轮换了本机 Web Console 访问令牌并刷新了会话",
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    let mut resp = ctx.json_ok(json!({
+        "rotated": true,
+        "csrf_token": new_csrf,
+    }));
+    resp.add_header("Set-Cookie", format_session_cookie(&new_sid));
+    resp
+}
+
+// ---------------------------------------------------------------- SSE Stream (`GET /api/v1/events`)
+
+struct SseCounterGuard(Arc<AtomicUsize>);
+
+impl Drop for SseCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_sse_slot(counter: &Arc<AtomicUsize>) -> Option<SseCounterGuard> {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        if cur >= MAX_CONCURRENT_SSE {
+            return None;
+        }
+        match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(SseCounterGuard(Arc::clone(counter))),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TimedSseWriter {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    ack: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    writer_thread: Option<std::thread::JoinHandle<()>>,
+    timed_out: bool,
+    timeout: Duration,
+}
+
+impl TimedSseWriter {
+    fn spawn(
+        mut writer: Box<dyn Write + Send + 'static>,
+        slot_guard: SseCounterGuard,
+        timeout: Duration,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        let handle = std::thread::Builder::new()
+            .name("moss-web-sse-io".into())
+            .spawn(move || {
+                let _guard = slot_guard;
+                while let Ok(bytes) = rx.recv() {
+                    let res = writer.write_all(&bytes).and_then(|()| writer.flush());
+                    let is_err = res.is_err();
+                    let _ = ack_tx.send(res);
+                    if is_err {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            ack: ack_rx,
+            writer_thread: Some(handle),
+            timed_out: false,
+            timeout,
+        })
+    }
+
+    fn send_bytes(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        let Some(ref tx) = self.tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "sse writer closed",
+            ));
+        };
+        tx.send(bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "sse writer exited")
+        })?;
+        match self.ack.recv_timeout(self.timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.timed_out = true;
+                self.tx.take();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sse client write timed out",
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "sse writer disconnected",
+            )),
+        }
+    }
+
+    fn send_chunk(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(payload.len() + 24);
+        let _ = write!(&mut buf, "{:x}\r\n", payload.len());
+        buf.extend_from_slice(payload);
+        buf.extend_from_slice(b"\r\n");
+        self.send_bytes(buf)
+    }
+}
+
+impl Drop for TimedSseWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if !self.timed_out {
+            if let Some(handle) = self.writer_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Hand off an authenticated `GET /api/v1/events` request to a bounded sync worker thread
+/// streaming HTTP/1.1 chunked `text/event-stream`.
+pub fn spawn_sse_stream(ctx: Arc<WebContext>, request: tiny_http::Request, initial_epoch: u64) {
+    // Prune and reap any already-finished SSE threads before spawning a new one.
+    if let Ok(mut list) = ctx.sse_workers.lock() {
+        let mut active = Vec::with_capacity(list.len());
+        for handle in list.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                active.push(handle);
+            }
+        }
+        *list = active;
+    }
+
+    if ctx.should_stop() {
+        let resp = ctx.json_error(503, "server_stopping", "Server is shutting down");
+        super::send_response(request, resp);
+        return;
+    }
+
+    let Some(slot_guard) = try_acquire_sse_slot(&ctx.sse_active) else {
+        let resp = ctx.json_error(
+            503,
+            "too_many_streams",
+            "Maximum concurrent event streams (8) reached",
+        );
+        super::send_response(request, resp);
+        return;
+    };
+
+    let worker_ctx = Arc::clone(&ctx);
+    let spawn_res = std::thread::Builder::new()
+        .name("moss-web-sse".into())
+        .spawn(move || {
+            run_sse_loop(&worker_ctx, request, slot_guard, initial_epoch);
+        });
+    if let Ok(handle) = spawn_res {
+        let mut list = ctx.sse_workers.lock().unwrap_or_else(|p| p.into_inner());
+        list.push(handle);
+    }
+}
+
+fn run_sse_loop(
+    ctx: &WebContext,
+    request: tiny_http::Request,
+    slot_guard: SseCounterGuard,
+    initial_epoch: u64,
+) {
+    let Ok(mut writer) =
+        TimedSseWriter::spawn(request.into_writer(), slot_guard, SSE_WRITE_TIMEOUT)
+    else {
+        return;
+    };
+    let headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-store\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "X-Frame-Options: DENY\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Cross-Origin-Resource-Policy: same-origin\r\n",
+        "Cross-Origin-Opener-Policy: same-origin\r\n",
+        "\r\n"
+    );
+    if writer.send_bytes(headers.as_bytes().to_vec()).is_err() {
+        return;
+    }
+
+    if ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
+        let _ = writer.send_bytes(b"0\r\n\r\n".to_vec());
+        return;
+    }
+
+    let moss_home = ctx.moss_home();
+    let mut cache = SemanticSnapshotCache::default();
+    let init_pending = pending_summary(&ctx.state_dir, &moss_home);
+    let init_data = json!({
+        "kind": "overview",
+        "step_up_pending": init_pending.slack_pending_total,
+        "slack_pending_total": init_pending.slack_pending_total,
+        "earliest_step_up_sec": init_pending.earliest_step_up_sec,
+        "ts": now_ms(),
+    });
+    let init_frame = format!("retry: 3000\n\nevent: pulse\ndata: {init_data}\n\n");
+    if writer.send_chunk(init_frame.as_bytes()).is_err() {
+        return;
+    }
+
+    let mut last_fp = compute_state_fingerprint(
+        &ctx.state_dir,
+        &moss_home,
+        &ctx.cfg_path,
+        &init_pending,
+        &mut cache,
+    );
+    let mut last_poll = Instant::now();
+    let mut last_heartbeat = Instant::now();
+
+    while !ctx.should_stop() {
+        std::thread::sleep(Duration::from_millis(200));
+        if ctx.should_stop() || ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
+            break;
+        }
+        let now_inst = Instant::now();
+
+        if now_inst.duration_since(last_poll) >= Duration::from_secs(2) {
+            last_poll = now_inst;
+            let _ = ctx.sync_disk_token();
+            if ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
+                break;
+            }
+            let pending = pending_summary(&ctx.state_dir, &moss_home);
+            let fp = compute_state_fingerprint(
+                &ctx.state_dir,
+                &moss_home,
+                &ctx.cfg_path,
+                &pending,
+                &mut cache,
+            );
+            if fp != last_fp {
+                let kinds = diff_kinds(&last_fp, &fp);
+                last_fp = fp;
+                for kind in kinds {
+                    let data = json!({
+                        "kind": kind,
+                        "step_up_pending": pending.slack_pending_total,
+                        "slack_pending_total": pending.slack_pending_total,
+                        "earliest_step_up_sec": pending.earliest_step_up_sec,
+                        "ts": now_ms(),
+                    });
+                    let frame = format!("event: state\ndata: {data}\n\n");
+                    if writer.send_chunk(frame.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+                last_heartbeat = now_inst;
+                continue;
+            }
+        }
+
+        if now_inst.duration_since(last_heartbeat) >= Duration::from_secs(15) {
+            last_heartbeat = now_inst;
+            let pending = pending_summary(&ctx.state_dir, &moss_home);
+            let data = json!({
+                "kind": "heartbeat",
+                "step_up_pending": pending.slack_pending_total,
+                "slack_pending_total": pending.slack_pending_total,
+                "earliest_step_up_sec": pending.earliest_step_up_sec,
+                "ts": now_ms(),
+            });
+            let frame = format!("event: pulse\ndata: {data}\n\n");
+            if writer.send_chunk(frame.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    let _ = writer.send_bytes(b"0\r\n\r\n".to_vec());
+}
+
+struct PendingSummary {
+    slack_pending_total: usize,
+    earliest_step_up_sec: Option<i64>,
+}
+
+fn pending_summary(state_dir: &Path, moss_home: &Path) -> PendingSummary {
+    let now = now_ms();
+    let step_ups = StepUpStore::list_pending(state_dir, now).unwrap_or_default();
+    let earliest_step_up_sec = step_ups
+        .iter()
+        .map(|r| (r.expires_at_ms - now).max(0) / 1000)
+        .min();
+    let open_asks = AskStore::new(state_dir).open(now);
+    let pending_proposals = skills_user::list_pending_proposals(moss_home).unwrap_or_default();
+    PendingSummary {
+        slack_pending_total: step_ups.len() + open_asks.len() + pending_proposals.len(),
+        earliest_step_up_sec,
+    }
+}
+
+type FileSig = (u128, u64, u64);
+type DirSig = (u128, usize);
+
+#[derive(Default)]
+struct SemanticSnapshotCache {
+    patrol_sig: Option<FileSig>,
+    patrol_semantic: Option<PatrolStatusSnapshot>,
+    workers_sig: Option<FileSig>,
+    workers_semantic: Option<WorkersStatusSnapshot>,
+    slack_sig: Option<FileSig>,
+    slack_status: Option<SlackStatus>,
+}
+
+impl SemanticSnapshotCache {
+    fn patrol_semantic(&mut self, state_dir: &Path) -> Option<PatrolStatusSnapshot> {
+        let sig = file_sig(&patrol_status_path(state_dir));
+        if self.patrol_sig != Some(sig) {
+            self.patrol_sig = Some(sig);
+            self.patrol_semantic = read_patrol_status(state_dir).map(|s| s.semantic_key());
+        }
+        self.patrol_semantic.clone()
+    }
+
+    fn workers_semantic(&mut self, state_dir: &Path) -> Option<WorkersStatusSnapshot> {
+        let sig = file_sig(&workers_status_path(state_dir));
+        if self.workers_sig != Some(sig) {
+            self.workers_sig = Some(sig);
+            self.workers_semantic = read_workers_status(state_dir).map(|s| s.semantic_key());
+        }
+        self.workers_semantic.clone()
+    }
+
+    fn slack_status(&mut self, state_dir: &Path) -> Option<SlackStatus> {
+        let sig = file_sig(&slack_status_path(state_dir));
+        if self.slack_sig != Some(sig) {
+            self.slack_sig = Some(sig);
+            self.slack_status = read_slack_status(state_dir);
+        }
+        self.slack_status.clone()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct StateFingerprint {
+    step_up_sig: (DirSig, DirSig, DirSig, usize, bool),
+    switches_sig: (FileSig, FileSig),
+    todos_sig: FileSig,
+    audit_sig: FileSig,
+    overview_sig: (
+        Option<PatrolStatusSnapshot>,
+        Option<WorkersStatusSnapshot>,
+        Option<SlackStatus>,
+    ),
+}
+
+fn compute_state_fingerprint(
+    state_dir: &Path,
+    moss_home: &Path,
+    cfg_path: &Path,
+    pending: &PendingSummary,
+    cache: &mut SemanticSnapshotCache,
+) -> StateFingerprint {
+    StateFingerprint {
+        step_up_sig: (
+            dir_sig(&step_up_dir(state_dir)),
+            dir_sig(&ask_dir(state_dir)),
+            dir_sig(&skills_user::proposals_dir(moss_home)),
+            pending.slack_pending_total,
+            pending.earliest_step_up_sec.is_some(),
+        ),
+        switches_sig: (
+            file_sig(&moss_home.join("cron/jobs.json")),
+            file_sig(cfg_path),
+        ),
+        todos_sig: file_sig(&moss_home.join("todos/index.json")),
+        audit_sig: file_sig(&audit_path(state_dir)),
+        overview_sig: (
+            cache.patrol_semantic(state_dir),
+            cache.workers_semantic(state_dir),
+            cache.slack_status(state_dir),
+        ),
+    }
+}
+
+fn diff_kinds(prev: &StateFingerprint, next: &StateFingerprint) -> Vec<&'static str> {
+    let mut kinds = Vec::with_capacity(5);
+    if prev.step_up_sig != next.step_up_sig {
+        kinds.push("step_up");
+    }
+    if prev.switches_sig != next.switches_sig {
+        kinds.push("switches");
+    }
+    if prev.todos_sig != next.todos_sig {
+        kinds.push("todos");
+    }
+    if prev.audit_sig != next.audit_sig {
+        kinds.push("audit");
+    }
+    if prev.overview_sig != next.overview_sig {
+        kinds.push("overview");
+    }
+    kinds
+}
+
+fn file_sig(path: &Path) -> FileSig {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime, meta.len(), meta.ino())
+}
+
+fn dir_sig(path: &Path) -> DirSig {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return (0, 0);
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let count = std::fs::read_dir(path)
+        .ok()
+        .map(|rd| rd.flatten().take(256).count())
+        .unwrap_or(0);
+    (mtime, count)
+}

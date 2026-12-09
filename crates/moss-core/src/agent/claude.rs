@@ -1,6 +1,6 @@
 //! Claude Code adapter. Field names verified against Claude Code 2.1.300
-//! (see `.sdd/001-cli/notes/hook-probe.md`) and, for Notification and
-//! PostToolUse, 2.1.301 (`.sdd/002-menubar/notes/hook-probe-2.md`).
+//! (see `.sdd/archive/20261016-001-cli/notes/hook-probe.md`) and, for Notification and
+//! PostToolUse, 2.1.301 (`.sdd/archive/20261017-002-menubar/notes/hook-probe-2.md`).
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -71,14 +71,17 @@ impl Agent for ClaudeAgent {
                 reason: EndReason::parse(p.reason.as_deref().unwrap_or("")),
             },
             // Questions waiting for an answer are kept by `crate::ask`, not
-            // the registry.
-            HookKind::PreToolUse | HookKind::PermissionRequest => return Ok(None),
+            // the registry; AGY-only invocation hooks do not apply to Claude.
+            HookKind::PreToolUse
+            | HookKind::PermissionRequest
+            | HookKind::PreInvocation
+            | HookKind::PostInvocation => return Ok(None),
             HookKind::PostToolUse => Event::ToolDone {
                 session_id: p.session_id,
             },
             HookKind::Notification => {
                 // 2.1.301 reports AskUserQuestion as `permission_prompt` too
-                // (`.sdd/002-menubar/notes/hook-probe-2.md` N3).
+                // (`.sdd/archive/20261017-002-menubar/notes/hook-probe-2.md` N3).
                 let reason = match p.notification_type.as_deref().unwrap_or("") {
                     "permission_prompt" => AttentionReason::Permission,
                     "elicitation_dialog" | "elicitation_url_dialog" => AttentionReason::Question,

@@ -54,6 +54,11 @@ public enum NewSession {
         ["new", name, "-C", directory, "--detach", "--json"]
     }
 
+    /// Fresh creation with an explicit assistant choice (`--agent claude|agy`).
+    public static func arguments(name: String, directory: String, agent: AgentKind) -> [String] {
+        ["new", name, "-C", directory, "--agent", agent.rawValue, "--detach", "--json"]
+    }
+
     /// Why `name` can't be used, or nil.
     public static func problem(with name: String) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -85,6 +90,12 @@ public enum NewSession {
         if let why = problem(with: trimmed) { return .invalid(why) }
         return .create(arguments(name: trimmed, directory: directory))
     }
+
+    public static func plan(name: String, directory: String, agent: AgentKind, sessions: [Session]) -> Plan {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if let why = problem(with: trimmed) { return .invalid(why) }
+        return .create(arguments(name: trimmed, directory: directory, agent: agent))
+    }
 }
 
 /// A launch receipt identifies this request even before its first hook arrives.
@@ -93,9 +104,26 @@ public struct NewSessionReceipt: Decodable, Equatable, Sendable {
     public var sessionId: String
     public var name: String
     public var cwd: String
+    public var agent: String?
     public var slotId: String?
     public var tmux: Session.Tmux?
+    public var agentKind: AgentKind { AgentKind(config: agent) }
     public var unconfirmed: Bool { result == "unconfirmed" }
+
+    enum CodingKeys: String, CodingKey {
+        case result, sessionId, name, cwd, agent, slotId, tmux
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        result = try c.decode(String.self, forKey: .result)
+        sessionId = (try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+        name = try c.decode(String.self, forKey: .name)
+        cwd = try c.decode(String.self, forKey: .cwd)
+        agent = try? c.decodeIfPresent(String.self, forKey: .agent)
+        slotId = try? c.decodeIfPresent(String.self, forKey: .slotId)
+        tmux = try? c.decodeIfPresent(Session.Tmux.self, forKey: .tmux)
+    }
 
     public static func decode(_ data: Data) throws -> Self {
         struct Wire: Decodable { var schema: Int }
@@ -104,8 +132,17 @@ public struct NewSessionReceipt: Decodable, Equatable, Sendable {
         let head = try decoder.decode(Wire.self, from: data)
         guard head.schema <= Snapshot.supportedSchema else { throw SnapshotError.newerSchema(head.schema) }
         let receipt = try decoder.decode(Self.self, from: data)
+        let validIdentity: Bool = switch receipt.agentKind {
+        case .claude:
+            UUID(uuidString: receipt.sessionId) != nil
+        case .agy:
+            // Antigravity may assign a conversation UUID only after SessionStart arrives,
+            // so a pending/non-UUID printable token (or an empty id backed by slot/tmux) is valid.
+            receipt.sessionId.rangeOfCharacter(from: .controlCharacters) == nil
+                && (!receipt.sessionId.isEmpty || receipt.slotId != nil || receipt.tmux?.paneId != nil)
+        }
         guard head.schema == 1, ["starting", "unconfirmed"].contains(receipt.result),
-              UUID(uuidString: receipt.sessionId) != nil, !receipt.name.isEmpty,
+              validIdentity, !receipt.name.isEmpty,
               receipt.cwd.hasPrefix("/"), receipt.cwd.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw SnapshotError.invalid("Invalid new-session receipt.")
         }
@@ -113,9 +150,17 @@ public struct NewSessionReceipt: Decodable, Equatable, Sendable {
     }
 
     public func registeredSession(in sessions: [Session]) -> Session? {
-        let matching = sessions.filter {
-            $0.sessionId == sessionId && (slotId == nil || $0.id == slotId)
-                && $0.status == "running" && $0.inTmux && !$0.isArchived
+        let matching = sessions.filter { s in
+            guard s.status == "running", s.inTmux, !s.isArchived else { return false }
+            if let slotId, s.id != slotId { return false }
+            if !sessionId.isEmpty && s.sessionId == sessionId { return true }
+            if agentKind == .agy {
+                if slotId != nil { return true }
+                if let pane = tmux?.paneId, !pane.isEmpty, s.tmux?.paneId == pane, s.tmux?.socket == tmux?.socket {
+                    return true
+                }
+            }
+            return false
         }
         return matching.count == 1 ? matching.first : nil
     }
@@ -134,10 +179,18 @@ public struct NewSessionReceipt: Decodable, Equatable, Sendable {
 
 extension MossClient {
     public func createNewSession(name: String, directory: String, capabilities: CLICapabilities) async throws -> NewSessionReceipt {
+        try await runCreateNewSession(arguments: NewSession.arguments(name: name, directory: directory), capabilities: capabilities)
+    }
+
+    public func createNewSession(name: String, directory: String, agent: AgentKind, capabilities: CLICapabilities) async throws -> NewSessionReceipt {
+        try await runCreateNewSession(arguments: NewSession.arguments(name: name, directory: directory, agent: agent), capabilities: capabilities)
+    }
+
+    private func runCreateNewSession(arguments: [String], capabilities: CLICapabilities) async throws -> NewSessionReceipt {
         guard capabilities.returnsNewReceipt && capabilities.checksWorkingDirectory else {
             throw Failure.command(L.t("Update cc-moss in Terminal before creating a session.", "请先更新终端里的 cc-moss，再新建会话。"))
         }
-        let data = try await plainData(NewSession.arguments(name: name, directory: directory), timeout: 30)
+        let data = try await plainData(arguments, timeout: 30)
         do { return try NewSessionReceipt.decode(data) }
         catch SnapshotError.newerSchema(let schema) { throw Failure.newerSchema(schema) }
         catch { throw Failure.unreadable("Invalid new-session receipt; do not retry automatically.") }

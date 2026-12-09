@@ -1,0 +1,760 @@
+import {
+  RiAddLine,
+  RiAttachment2,
+  RiFlagLine,
+  RiFolderReceivedLine,
+  RiGalleryView2,
+  RiKanbanView2,
+  RiLayoutGridLine,
+  RiLayoutRowLine,
+  RiRefreshLine,
+} from '@remixicon/react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { toast } from 'sonner'
+import { usePageChrome } from '../../components/HeaderSlotContext'
+import {
+  AdaptiveTabSwitch,
+  DetailSheet,
+  FacetedFilter,
+  MossTooltip,
+  SelectMenu,
+  SwapStage,
+  useComposingKeyGuard,
+  useDashboardRefresh,
+  type AdaptiveTabItem,
+  type FacetedFilterOption,
+  type SelectMenuOption,
+} from '../../components/larry-ui'
+import { api } from '../../lib/api'
+import { useMossEvents } from '../../lib/sse'
+import type {
+  DeliverableItem,
+  InboxResponse,
+  TodoColumn,
+  TodoItem,
+  TodoPriority,
+  TodoStep,
+} from '../../lib/types'
+import { InboxPanel } from './InboxPanel'
+import { KanbanBoard } from './KanbanBoard'
+import { OutboxGallery } from './OutboxGallery'
+import { TodoDetailSheet } from './TodoDetailSheet'
+
+export type TodosSubView = 'kanban' | 'gallery' | 'inbox'
+
+export interface TodosPageProps {
+  botName?: string
+  initialView?: TodosSubView
+  refreshSeq?: number
+  onTodosCountChange?: (activeCount: number) => void
+}
+
+const COLUMN_LABEL: Record<TodoColumn, string> = {
+  backlog: '待安排',
+  doing: '正在做',
+  review: '待过目',
+  done: '已交差',
+}
+
+const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority>[] = [
+  { value: 'ALL', label: '全部优先级' },
+  { value: 'P0', label: 'P0 紧急', dotColor: 'var(--crimson)' },
+  { value: 'P1', label: 'P1 重要', dotColor: 'var(--primary)' },
+  { value: 'P2', label: 'P2 常规', dotColor: 'var(--subtle)' },
+]
+
+const PRIORITY_SELECT_OPTIONS: readonly SelectMenuOption<TodoPriority>[] = [
+  { value: 'P0', label: 'P0 · 紧急' },
+  { value: 'P1', label: 'P1 · 重要' },
+  { value: 'P2', label: 'P2 · 常规' },
+]
+
+const COLUMN_SELECT_OPTIONS: readonly SelectMenuOption<TodoColumn>[] = [
+  { value: 'backlog', label: '待安排' },
+  { value: 'doing', label: '正在做' },
+  { value: 'review', label: '待过目' },
+  { value: 'done', label: '已交差' },
+]
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
+export function TodosPage({
+  botName = 'Moss',
+  initialView = 'kanban',
+  refreshSeq = 0,
+  onTodosCountChange,
+}: Readonly<TodosPageProps>) {
+  const [subView, setSubView] = useState<TodosSubView>(initialView)
+  const [todos, setTodos] = useState<TodoItem[]>([])
+  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([])
+  const [inbox, setInbox] = useState<InboxResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [deliverablesError, setDeliverablesError] = useState<string | null>(null)
+  const [inboxError, setInboxError] = useState<string | null>(null)
+
+  // Kanban filters & density (rendered as compact icon controls in Global Header)
+  const [priorityFilter, setPriorityFilter] = useState<'ALL' | TodoPriority>('ALL')
+  const [onlyWithArtifacts, setOnlyWithArtifacts] = useState(false)
+  const [compact, setCompact] = useState(false)
+
+  // Drawers
+  const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+
+  // Create form state
+  const [title, setTitle] = useState('')
+  const [description, setDescription] = useState('')
+  const [priority, setPriority] = useState<TodoPriority>('P1')
+  const [column, setColumn] = useState<TodoColumn>('backlog')
+  const [tagsText, setTagsText] = useState('')
+  const [stepsText, setStepsText] = useState('')
+  const [creating, setCreating] = useState(false)
+  const ime = useComposingKeyGuard()
+
+  useEffect(() => {
+    setSubView(initialView)
+  }, [initialView])
+
+  const prevRefreshSeqRef = useRef(refreshSeq)
+  const todosRef = useRef<TodoItem[]>(todos)
+  todosRef.current = todos
+  const hasLoadedTodosRef = useRef(false)
+  const pendingMutationsRef = useRef(0)
+  const mutationEpochRef = useRef(0)
+  const deferredSilentRefreshRef = useRef(false)
+  const loadAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (!hasLoadedTodosRef.current) return
+    onTodosCountChange?.(todos.filter((t) => t.column !== 'done').length)
+  }, [todos, onTodosCountChange])
+
+  const loadAll = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false
+    if (silent && pendingMutationsRef.current > 0) {
+      deferredSilentRefreshRef.current = true
+      return
+    }
+
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
+    const startEpoch = mutationEpochRef.current
+
+    if (!silent) {
+      setLoading(true)
+      setError(null)
+    }
+
+    try {
+      const [todosRes, delRes, inboxRes] = await Promise.allSettled([
+        api.getTodos(controller.signal),
+        api.getDeliverables(controller.signal),
+        api.getInbox(controller.signal),
+      ])
+
+      if (controller.signal.aborted) return
+
+      if (todosRes.status === 'fulfilled') {
+        if (pendingMutationsRef.current === 0 && mutationEpochRef.current === startEpoch) {
+          hasLoadedTodosRef.current = true
+          setTodos(todosRes.value.items)
+        }
+        setError(null)
+      } else if (!silent) {
+        const err = todosRes.reason
+        setError(err instanceof Error ? err.message : '加载任务数据失败')
+      }
+
+      if (delRes.status === 'fulfilled') {
+        setDeliverables(delRes.value.items)
+        setDeliverablesError(null)
+      } else {
+        const err = delRes.reason
+        setDeliverablesError(err instanceof Error ? err.message : '加载成品画廊失败')
+      }
+
+      if (inboxRes.status === 'fulfilled') {
+        setInbox(inboxRes.value)
+        setInboxError(null)
+      } else {
+        const err = inboxRes.reason
+        setInboxError(err instanceof Error ? err.message : '加载资料箱失败')
+      }
+    } finally {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null
+      }
+      if (!controller.signal.aborted && !silent) {
+        setLoading(false)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadAll()
+    return () => {
+      loadAbortRef.current?.abort()
+    }
+  }, [loadAll])
+
+  useEffect(() => {
+    if (prevRefreshSeqRef.current === refreshSeq) return
+    prevRefreshSeqRef.current = refreshSeq
+    void loadAll({ silent: true })
+  }, [refreshSeq, loadAll])
+
+  useMossEvents(
+    () => {
+      void loadAll({ silent: true })
+    },
+    { kinds: ['todos'] },
+  )
+
+  const flushDeferredRefresh = useCallback(() => {
+    if (pendingMutationsRef.current === 0 && deferredSilentRefreshRef.current) {
+      deferredSilentRefreshRef.current = false
+      void loadAll({ silent: true })
+    }
+  }, [loadAll])
+
+  const filteredTodos = useMemo(() => {
+    return todos.filter((t) => {
+      if (priorityFilter !== 'ALL' && t.priority !== priorityFilter) return false
+      if (onlyWithArtifacts && t.artifact_paths.length === 0) return false
+      return true
+    })
+  }, [todos, priorityFilter, onlyWithArtifacts])
+
+  const selectedTodo = useMemo(
+    () => todos.find((t) => t.id === selectedTodoId) ?? null,
+    [todos, selectedTodoId],
+  )
+
+  const handleMoveTodo = useCallback(
+    async (id: string, targetColumn: TodoColumn) => {
+      const prevItem = todosRef.current.find((t) => t.id === id)
+      if (!prevItem || prevItem.column === targetColumn) return
+
+      setTodos((curr) =>
+        curr.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                column: targetColumn,
+                updated_at: new Date().toISOString(),
+              }
+            : t,
+        ),
+      )
+
+      pendingMutationsRef.current += 1
+      mutationEpochRef.current += 1
+      try {
+        const updated = await api.moveTodo(id, targetColumn)
+        setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
+        toast.success(`已移至「${COLUMN_LABEL[targetColumn]}」`)
+      } catch (err) {
+        setTodos((curr) =>
+          curr.map((t) =>
+            t.id === id
+              ? {
+                  ...t,
+                  column: prevItem.column,
+                  updated_at: prevItem.updated_at,
+                }
+              : t,
+          ),
+        )
+        toast.error(err instanceof Error ? err.message : '移动任务失败，已自动回滚')
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
+        flushDeferredRefresh()
+      }
+    },
+    [flushDeferredRefresh],
+  )
+
+  const handleUpdateSteps = useCallback(
+    async (id: string, steps: TodoStep[]) => {
+      const prevItem = todosRef.current.find((t) => t.id === id)
+      if (!prevItem) return
+      const prevSteps = prevItem.steps
+
+      setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps } : t)))
+
+      pendingMutationsRef.current += 1
+      mutationEpochRef.current += 1
+      try {
+        const updated = await api.patchTodo(id, { steps })
+        setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
+      } catch (err) {
+        setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps: prevSteps } : t)))
+        toast.error(err instanceof Error ? err.message : '更新子步骤失败')
+        throw err
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
+        flushDeferredRefresh()
+      }
+    },
+    [flushDeferredRefresh],
+  )
+
+  const handleDeleteTodo = useCallback(
+    async (id: string) => {
+      const prevIndex = todosRef.current.findIndex((t) => t.id === id)
+      const prevItem = prevIndex >= 0 ? todosRef.current[prevIndex] : undefined
+      if (!prevItem) return
+
+      setTodos((curr) => curr.filter((t) => t.id !== id))
+
+      pendingMutationsRef.current += 1
+      mutationEpochRef.current += 1
+      try {
+        await api.deleteTodo(id)
+        toast.success('已删除任务')
+      } catch (err) {
+        setTodos((curr) => {
+          if (curr.some((t) => t.id === id)) return curr
+          const next = [...curr]
+          const insertAt = Math.min(Math.max(0, prevIndex), next.length)
+          next.splice(insertAt, 0, prevItem)
+          return next
+        })
+        toast.error(err instanceof Error ? err.message : '删除任务失败')
+        throw err
+      } finally {
+        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
+        flushDeferredRefresh()
+      }
+    },
+    [flushDeferredRefresh],
+  )
+
+  const handleCreateSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    const trimmed = title.trim()
+    if (!trimmed) {
+      toast.error('请先填写任务标题')
+      return
+    }
+    const parsedTags = tagsText
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const parsedSteps = stepsText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((text) => ({ text, done: false }))
+
+    setCreating(true)
+    pendingMutationsRef.current += 1
+    mutationEpochRef.current += 1
+    try {
+      const created = await api.createTodo({
+        title: trimmed,
+        description: description.trim() || undefined,
+        priority,
+        column,
+        source: '控制台',
+        tags: parsedTags,
+        steps: parsedSteps,
+      })
+      hasLoadedTodosRef.current = true
+      setTodos((curr) => (curr.some((t) => t.id === created.id) ? curr : [created, ...curr]))
+      setTitle('')
+      setDescription('')
+      setPriority('P1')
+      setColumn('backlog')
+      setTagsText('')
+      setStepsText('')
+      setCreateOpen(false)
+      toast.success(`已新建任务 ${created.id}`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '新建任务失败')
+    } finally {
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
+      setCreating(false)
+      flushDeferredRefresh()
+    }
+  }
+
+  const tabs: readonly AdaptiveTabItem<TodosSubView>[] = useMemo(
+    () => [
+      {
+        value: 'kanban',
+        label: '看板',
+        count: todos.length,
+        icon: RiKanbanView2,
+      },
+      {
+        value: 'gallery',
+        label: '成品画廊',
+        count: deliverables.length,
+        icon: RiGalleryView2,
+      },
+      {
+        value: 'inbox',
+        label: '资料箱',
+        count: inbox ? formatBytes(inbox.used_bytes) : '0 B',
+        icon: RiFolderReceivedLine,
+      },
+    ],
+    [todos.length, deliverables.length, inbox],
+  )
+
+  const headerCenter = useMemo(
+    () => (
+      <AdaptiveTabSwitch
+        size="sm"
+        variant="pill-tabs"
+        label="任务子视图"
+        items={tabs}
+        value={subView}
+        onChange={setSubView}
+      />
+    ),
+    [tabs, subView],
+  )
+
+  const headerRight = useMemo(
+    () => (
+      <div className="flex items-center gap-1.5">
+        {subView === 'kanban' && (
+          <>
+            <FacetedFilter
+              compact="lit"
+              align="end"
+              label="优先级"
+              value={priorityFilter}
+              allValue="ALL"
+              onChange={setPriorityFilter}
+              options={PRIORITY_FILTER_OPTIONS}
+              icon={<RiFlagLine className="size-3.5 shrink-0" aria-hidden="true" />}
+            />
+
+            <MossTooltip side="bottom" content={onlyWithArtifacts ? '取消仅看有成品' : '仅看有成品'}>
+              <button
+                type="button"
+                aria-label="仅看有成品"
+                aria-pressed={onlyWithArtifacts}
+                onClick={() => setOnlyWithArtifacts((v) => !v)}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                  onlyWithArtifacts
+                    ? 'border-primary-border bg-primary-soft text-primary-ink'
+                    : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                ].join(' ')}
+              >
+                <RiAttachment2 className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+
+            <MossTooltip side="bottom" content={compact ? '切换舒适视图' : '切换紧凑视图'}>
+              <button
+                type="button"
+                aria-label={compact ? '切换舒适视图' : '切换紧凑视图'}
+                aria-pressed={compact}
+                onClick={() => setCompact((v) => !v)}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                  compact
+                    ? 'border-primary-border bg-primary-soft text-primary-ink'
+                    : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                ].join(' ')}
+              >
+                {compact ? (
+                  <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </MossTooltip>
+          </>
+        )}
+
+        {subView === 'kanban' && (
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+          >
+            <RiAddLine className="size-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">新建任务</span>
+          </button>
+        )}
+      </div>
+    ),
+    [subView, priorityFilter, onlyWithArtifacts, compact],
+  )
+
+  usePageChrome({
+    center: headerCenter,
+    right: headerRight,
+    layoutMode: subView === 'kanban' ? 'fixed' : 'scroll',
+    contentMaxWidth: 'full',
+    contentPadding: subView === 'kanban' ? 'compact' : 'comfortable',
+  })
+  useDashboardRefresh(() => loadAll(), { mode: 'auto', label: '刷新任务看板' })
+
+  return (
+    <div
+      className={
+        subView === 'kanban' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
+      }
+    >
+      <SwapStage
+        activeKey={subView}
+        slot="todos-tab-stage"
+        className={
+          subView === 'kanban' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
+        }
+      >
+        {error && todos.length === 0 && subView === 'kanban' ? (
+        <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
+          <div className="font-semibold">任务数据加载失败</div>
+          <p className="mt-1 opacity-90">{error}</p>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-3 py-1.5 font-semibold text-crimson-ink"
+          >
+            <RiRefreshLine className="size-3.5" aria-hidden="true" />
+            <span>重试</span>
+          </button>
+        </div>
+      ) : subView === 'kanban' ? (
+        <>
+          {error && todos.length > 0 && (
+            <div
+              role="alert"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+            >
+              <span>刷新任务失败，已保留当前已加载任务：{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+              >
+                <RiRefreshLine className="size-3" aria-hidden="true" />
+                <span>重试</span>
+              </button>
+            </div>
+          )}
+
+          {loading && todos.length === 0 ? (
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="larry-shimmer min-h-[360px] rounded-[14px]" />
+              ))}
+            </div>
+          ) : (
+            <KanbanBoard
+              items={filteredTodos}
+              compact={compact}
+              onSelectTodo={(todo) => setSelectedTodoId(todo.id)}
+              onMoveTodo={(id, col) => void handleMoveTodo(id, col)}
+            />
+          )}
+        </>
+      ) : subView === 'gallery' ? (
+        <div className="space-y-3">
+          {deliverablesError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+            >
+              <span>
+                成品画廊刷新失败{deliverables.length > 0 ? '，已保留已加载条目' : ''}：
+                {deliverablesError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+              >
+                <RiRefreshLine className="size-3" aria-hidden="true" />
+                <span>重试</span>
+              </button>
+            </div>
+          )}
+          <OutboxGallery botName={botName} items={deliverables} loading={loading} />
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {inboxError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
+            >
+              <span>
+                资料箱刷新失败{inbox ? '，已保留已加载数据' : ''}：{inboxError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadAll()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+              >
+                <RiRefreshLine className="size-3" aria-hidden="true" />
+                <span>重试</span>
+              </button>
+            </div>
+          )}
+          <InboxPanel botName={botName} inbox={inbox} loading={loading} />
+        </div>
+      )}
+      </SwapStage>
+
+      {/* Task Detail Sheet */}
+      <TodoDetailSheet
+        todo={selectedTodo}
+        open={selectedTodo !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedTodoId(null)
+        }}
+        onMove={handleMoveTodo}
+        onUpdateSteps={handleUpdateSteps}
+        onDelete={handleDeleteTodo}
+      />
+
+      {/* Create New Todo Sheet (Radix SelectMenu, zero native <select>) */}
+      <DetailSheet
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        size="form"
+        title="新建任务"
+        description="写入本地任务看板，可跨列拖拽排期或关联工作会话。"
+        footer={
+          <>
+            <button
+              type="submit"
+              form="new-todo-form"
+              disabled={creating || !title.trim()}
+              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RiAddLine className="size-3.5" aria-hidden="true" />
+              <span>{creating ? '保存中…' : '创建任务'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={creating}
+              onClick={() => setCreateOpen(false)}
+              className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              取消
+            </button>
+          </>
+        }
+      >
+        <form id="new-todo-form" onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-4">
+          <div className="space-y-1.5">
+            <label htmlFor="todo-title" className="block text-xs font-semibold text-foreground">
+              任务标题 <span className="text-crimson">*</span>
+            </label>
+            <input
+              id="todo-title"
+              type="text"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && ime.isGuardedKey(e)) {
+                  e.preventDefault()
+                }
+              }}
+              placeholder="例如：补齐网关重试回归单测"
+              className="w-full rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-[13px] text-foreground placeholder:text-subtle focus-visible:border-primary"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="todo-desc" className="block text-xs font-semibold text-foreground">
+              说明
+            </label>
+            <textarea
+              id="todo-desc"
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="背景、验收标准或交付形态…"
+              className="w-full resize-y rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-[13px] text-foreground placeholder:text-subtle focus-visible:border-primary"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label htmlFor="todo-prio" className="block text-xs font-semibold text-foreground">
+                优先级
+              </label>
+              <SelectMenu
+                id="todo-prio"
+                ariaLabel="任务优先级"
+                size="md"
+                value={priority}
+                onValueChange={setPriority}
+                options={PRIORITY_SELECT_OPTIONS}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="todo-col" className="block text-xs font-semibold text-foreground">
+                初始列
+              </label>
+              <SelectMenu
+                id="todo-col"
+                ariaLabel="任务初始列"
+                size="md"
+                value={column}
+                onValueChange={setColumn}
+                options={COLUMN_SELECT_OPTIONS}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="todo-tags" className="block text-xs font-semibold text-foreground">
+              标签（逗号分隔）
+            </label>
+            <input
+              id="todo-tags"
+              type="text"
+              value={tagsText}
+              onChange={(e) => setTagsText(e.target.value)}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && ime.isGuardedKey(e)) {
+                  e.preventDefault()
+                }
+              }}
+              placeholder="rust, release, security"
+              className="w-full rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-subtle"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="todo-steps" className="block text-xs font-semibold text-foreground">
+              初始子步骤（每行一条）
+            </label>
+            <textarea
+              id="todo-steps"
+              rows={3}
+              value={stepsText}
+              onChange={(e) => setStepsText(e.target.value)}
+              placeholder={'定位根因\n补充回归单测\n产出 3 行结论'}
+              className="w-full resize-y rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-subtle"
+            />
+          </div>
+        </form>
+      </DetailSheet>
+    </div>
+  )
+}

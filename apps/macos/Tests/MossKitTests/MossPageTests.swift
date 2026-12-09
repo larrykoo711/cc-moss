@@ -56,12 +56,32 @@ import Testing
         }
         let login = MossStatus(enabled: true, running: true, activity: .blocked,
                                blocked: MossBlocked(kind: .login, since: nil))
-        #expect(login.blockedNotice(lang: .en)?.title == "Moss's Claude Code wants you to sign in")
+        #expect(login.blockedNotice(lang: .en)?.title == "Sign in to Claude Code first")
+        #expect(login.blockedNotice(lang: .zh)?.title == "需要先登录 Claude Code")
+        #expect(login.blockedNotice(lang: .zh)?.button == "在终端打开")
+        #expect(login.problem(lang: .zh) == "需要先登录 Claude Code。")
+
+        // Antigravity backend uses Antigravity display name, never hardcoded Claude Code.
+        let agyLogin = MossStatus(enabled: true, running: true, activity: .blocked,
+                                  blocked: MossBlocked(kind: .login, since: nil), backend: .agy)
+        #expect(agyLogin.blockedNotice(lang: .en)?.title == "Sign in to Antigravity first")
+        #expect(agyLogin.blockedNotice(lang: .zh)?.title == "需要先登录 Antigravity")
+        #expect(agyLogin.blockedNotice(lang: .en)?.button == "Open in Terminal")
+        #expect(agyLogin.problem(lang: .zh) == "需要先登录 Antigravity。")
+        let agyMissing = MossStatus(enabled: true, running: false, daemonRunning: true,
+                                    lastError: "agy: command not found", activity: .offline, backend: .agy)
+        #expect(agyMissing.problem(lang: .zh) == "这台 Mac 还没安装 Antigravity。")
+        #expect(agyMissing.problem(lang: .en) == "Antigravity isn't installed on this Mac yet.")
+
         let trust = MossStatus(enabled: true, running: true, activity: .blocked,
                                blocked: MossBlocked(kind: .trustFolder, since: nil))
         #expect(trust.blockedNotice(lang: .en)?.title == "Claude Code asks whether to trust Moss's folder")
         #expect(trust.blockedNotice(lang: .en)?.detail.contains("Yes, I trust this folder") == true)
         #expect(trust.blockedNotice(lang: .zh)?.title == "Claude Code 在问要不要信任 Moss 的文件夹")
+        let agyTrust = MossStatus(enabled: true, running: true, activity: .blocked,
+                                  blocked: MossBlocked(kind: .trustFolder, since: nil), backend: .agy)
+        #expect(agyTrust.blockedNotice(lang: .en)?.title == "Antigravity asks whether to trust Moss's folder")
+        #expect(agyTrust.blockedNotice(lang: .zh)?.title == "Antigravity 在问要不要信任 Moss 的文件夹")
         let decoded = try MossStatus.decode(Data(#"{"schema":1,"enabled":true,"running":true,"activity":"blocked","blocked":{"kind":"trust_folder"}}"#.utf8))
         #expect(decoded.blocked?.kind == .trustFolder)
         let other = MossStatus(enabled: true, running: true, activity: .blocked,

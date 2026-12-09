@@ -263,6 +263,51 @@ fn ps_lstart(secs: i64) -> Option<String> {
     ))
 }
 
+/// Parse a UTC `ps -o lstart=` timestamp (as written by [`start_time`] on macOS
+/// and BSD) back to Unix epoch seconds. Returns `None` for Linux `proc:` ticks
+/// or unrecognized formats.
+pub fn parse_start_time_secs(recorded: &str) -> Option<i64> {
+    if recorded.starts_with(PROC_PREFIX) {
+        return None;
+    }
+    // Example: "Tue Dec  1 10:10:59 2026"
+    let parts: Vec<&str> = recorded.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let month = match parts[1] {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let day: u8 = parts[2].parse().ok()?;
+    let year: i32 = parts[4].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: u8 = hms.next()?.parse().ok()?;
+    let minute: u8 = hms.next()?.parse().ok()?;
+    let second: u8 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let clock = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp(),
+    )
+}
+
 /// When the machine booted, in Unix milliseconds; cached. `None` if unknown.
 pub fn boot_time_ms() -> Option<i64> {
     static BOOT: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
@@ -303,6 +348,80 @@ pub fn parents() -> std::collections::HashMap<u32, u32> {
             Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
         })
         .collect()
+}
+
+/// One step in a process's ancestor chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ancestor {
+    pub pid: u32,
+    pub ppid: u32,
+    /// Unabbreviated executable basename (`ps -o ucomm=`, never `comm=` which
+    /// macOS truncates to 16 characters of the full path).
+    pub ucomm: String,
+}
+
+/// Walk up the process tree starting at `start_pid` for at most `max_hops`
+/// entries, returning each ancestor's `(pid, ppid, ucomm)`.
+///
+/// Uses `ps -o ppid=,ucomm= -p <pid>` rather than `comm=`, which macOS
+/// truncates to 16 characters (P2 probe).
+pub fn ancestors(start_pid: u32, max_hops: usize) -> Vec<Ancestor> {
+    let mut chain = Vec::with_capacity(max_hops);
+    let mut pid = start_pid;
+    let mut visited = std::collections::HashSet::with_capacity(max_hops);
+    for _ in 0..max_hops {
+        if pid == 0 || !visited.insert(pid) {
+            break;
+        }
+        let Some(out) = output_with_timeout(
+            Command::new("ps")
+                .args(["-o", "ppid=,ucomm=", "-p", &pid.to_string()])
+                .env("LC_ALL", "C"),
+            PS_TIMEOUT,
+        ) else {
+            break;
+        };
+        if !out.status.success() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((ppid, ucomm)) = parse_ppid_ucomm(&text) else {
+            break;
+        };
+        chain.push(Ancestor { pid, ppid, ucomm });
+        if ppid == 0 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    chain
+}
+
+fn parse_ppid_ucomm(output: &str) -> Option<(u32, String)> {
+    let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (ppid_str, ucomm) = line.split_once(char::is_whitespace)?;
+    let ppid = ppid_str.parse::<u32>().ok()?;
+    let ucomm = ucomm.trim();
+    if ucomm.is_empty() {
+        return None;
+    }
+    Some((ppid, ucomm.to_string()))
+}
+
+/// Full untruncated command line of `pid` (`ps -ww -o args= -p <pid>`).
+pub fn command_args(pid: u32) -> Option<String> {
+    let out = output_with_timeout(
+        Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C"),
+        PS_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// The executable image reported by the OS, not a mutable argv/title word.
@@ -511,5 +630,15 @@ mod tests {
             Liveness::Dead,
             "a `ps` start time from an earlier version still compares"
         );
+    }
+
+    #[test]
+    fn parse_start_time_secs_round_trips_ps_lstart() {
+        for secs in [0_i64, 1_796_119_859, 1_796_538_188] {
+            let formatted = ps_lstart(secs).unwrap();
+            assert_eq!(parse_start_time_secs(&formatted), Some(secs), "{formatted}");
+        }
+        assert_eq!(parse_start_time_secs("proc:987654"), None);
+        assert_eq!(parse_start_time_secs("not a timestamp"), None);
     }
 }

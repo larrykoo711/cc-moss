@@ -59,10 +59,10 @@ public enum MossQuick {
     ]
 
     /// Everything, in the default order: the actions, then the commands
-    /// that fit the account.
-    public static func items(account: MossAccount = .unknown) -> [MossQuickItem] {
+    /// that fit the account and backend.
+    public static func items(account: MossAccount = .unknown, backend: AgentKind = .claude) -> [MossQuickItem] {
         let actions = MossAction.all.map(MossQuickItem.init(action:))
-        let commands = MossCommand.all.filter { $0.fits(account) }.map { c in
+        let commands = MossCommand.all.filter { $0.fits(account, backend: backend) }.map { c in
             let look = commandLooks[c.name] ?? ("terminal", c.name, c.name)
             return MossQuickItem(command: c, symbol: look.symbol, titles: (look.en, look.zh))
         }
@@ -162,11 +162,11 @@ public enum MossQuick {
         Array(ranked.dropFirst(max(0, shown)))
     }
 
-    /// The last /usage result showed a limit at 80% or more.
+    /// The last /usage result showed a limit nearly exhausted (≥80% used or ≤20% remaining).
     public static func usageHot(in messages: [MossMessage]) -> Bool {
         guard let m = messages.last(where: { $0.command == "/usage" && !$0.refused }),
               let usage = MossUsage.parse(m.text) else { return false }
-        return usage.limits.contains { $0.percent >= 80 }
+        return usage.limits.contains { $0.level == .hot }
     }
 }
 

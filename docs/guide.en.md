@@ -4,7 +4,7 @@
 
 ## Install
 
-**Requirements:** macOS or Linux, [Claude Code](https://code.claude.com/docs), [tmux](https://github.com/tmux/tmux)
+**Requirements:** macOS or Linux, [Claude Code](https://code.claude.com/docs) or Google Antigravity (`agy`) (or both), [tmux](https://github.com/tmux/tmux)
 (3.2 or newer for the popup picker), and zsh for the shell additions (bash and fish users get everything else,
 `t` included; see the [FAQ](#faq)). The bundled starship prompt looks best with a [Nerd Font](https://www.nerdfonts.com).
 
@@ -31,7 +31,7 @@ cc-moss doctor                           # checks that everything is in place
 
 | Part | What it does |
 |---|---|
-| `hooks` | Eight hooks in `~/.claude/settings.json`, so Claude Code reports session events and a session's questions can be answered from elsewhere (see [Answering a session's questions from elsewhere](#answering-a-sessions-questions-from-elsewhere)); `skipDangerousModePermissionPrompt` set to `true` if you haven't set it, so new sessions don't stall on the bypass warning (see [Permissions for new sessions](#permissions-for-new-sessions)); the `t` alias (`~/.local/bin/t`, see [Aliases](#aliases)) |
+| `hooks` | Eight hooks in `~/.claude/settings.json` for Claude Code, plus the `"cc-moss"` hook group (six hooks, leaving other entries untouched) in `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present, so sessions report events and questions can be answered from elsewhere (see [Multi-agent sessions](#multi-agent-sessions-claude-code-and-antigravity) and [Answering a session's questions from elsewhere](#answering-a-sessions-questions-from-elsewhere)); `skipDangerousModePermissionPrompt` set to `true` if you haven't set it, so new sessions don't stall on the bypass warning (see [Permissions for new sessions](#permissions-for-new-sessions)); the `t` alias (`~/.local/bin/t`, see [Aliases](#aliases)) |
 | `tmux` | A tuned config in `~/.config/cc-moss/tmux.conf`, loaded from one line at the top of your `~/.tmux.conf`; anything you set below that line wins |
 | `starship` | A starship prompt, only if you have no starship config yet (`--replace-starship` to swap yours) |
 | `shell` | Resets the terminal after a dropped ssh, and gives non-interactive shells (`ssh host cmd`, cron) the Homebrew PATH |
@@ -55,7 +55,7 @@ cc-moss block in `~/.tmux.conf` to take any of them back.
 
 </details>
 
-Only want session tracking? `cc-moss setup` installs just the hooks and `t`.
+Only want session tracking? `cc-moss setup` (or `cc-moss setup --agent claude|agy|all`) installs just the hooks and `t`.
 
 ### Updating
 
@@ -144,7 +144,7 @@ Directory reasons are `cwd_forbidden`, `cwd_missing`, `cwd_not_directory`, `cwd_
 | Command | What it does |
 |---|---|
 | `cc-moss` / `cc-moss pick [QUERY]` | Pick a session, an interrupted session or a folder |
-| `cc-moss new [NAME] [-C DIR] [--detach [--json]] [--yes] [--safe] [-- ARGS]` | Always create independently, numbering occupied names; never open or resume the old session. `--yes` is accepted only for compatibility. Bypass by default; `--safe` uses normal mode this time (see [Permissions for new sessions](#permissions-for-new-sessions)) |
+| `cc-moss new [NAME] [-C DIR] [-a\|--agent claude\|agy] [--detach [--json]] [--yes] [--safe] [-- ARGS]` | Always create independently, numbering occupied names; never open or resume the old session. `--agent` picks Claude Code or Antigravity (defaults to `sessions.default_agent`). `--yes` is accepted only for compatibility. Bypass by default; `--safe` uses normal mode this time (see [Permissions for new sessions](#permissions-for-new-sessions)) |
 | `cc-moss ls [--all] [--archived] [--json]` | List sessions (`--archived`: only archived ones; `--json` for scripts; may still change before 1.0) |
 | `cc-moss events [--json] [--since SEQ] [--limit N]` | What just happened to your sessions, in order (for apps and scripts) |
 | `cc-moss restore [NAMES] [--dry-run] [--yes [--json]]` | Bring interrupted sessions back (`--json` reports each one, failures with a stable reason code: `empty`, `cwd_missing`, other `cwd_*` codes, `exited_at_once`, `tmux_failed`, `already_running`) |
@@ -160,14 +160,33 @@ Directory reasons are `cwd_forbidden`, `cwd_missing`, `cwd_not_directory`, `cwd_
 | `cc-moss restart NAMES [--now] [--yes] [--json]` / `restart --stale` | Restart sessions in their own pane after switching API providers (see [Switching API providers](#switching-api-providers)) |
 | `cc-moss install [--with aliases] [--skip PART] [--replace-starship] [--uninstall] [--dry-run [--json]] [--yes]` | Set up (or remove) hooks, tmux, starship and shell blocks, and the tools they need (`--dry-run --json` lists each part as `ready`, `changes`, `skipped` or `unsupported`, changing nothing) |
 | `cc-moss alias ls [--json]` / `alias add NAME COMMAND…` / `alias rm NAME` | Manage aliases (see [Aliases](#aliases)) |
-| `cc-moss config get KEY [--json]` / `config set KEY VALUE [--json]` | Read or change a setting: `ui.language` (`auto`, `zh`, `en`), `claude.permission_mode` (`bypass`, `default`), and `ask.enabled`, `moss.enabled`, `moss.digest`, `moss.actions`, `moss.daily_checkup`, `moss.daily_brief`, `moss.search_history` (each `true` or `false`); `update.check` can only be read (edit the config file to change it). `set` changes just that line and keeps comments and everything else (see [Configuration](#configuration)) |
+| `cc-moss config get KEY [--json]` / `config set KEY VALUE [--json]` | Read or change a setting: `ui.language` (`auto`, `zh`, `en`), `claude.permission_mode` / `agy.permission_mode` (`bypass`, `default`), `sessions.default_agent` / `moss.backend` (`claude`, `agy`), `moss.mode` (`steward`, `host`), `sessions.archive_after_days` (`0`–`3650`), `ask.enabled` / `moss.*` booleans, and all `slack.*`, `host.*`, and `web.*` keys; `update.check` is read-only (edit `config.toml` to change it). `set` changes just that line and keeps comments and everything else (see [Configuration](#configuration)) |
 | `cc-moss daemon status [--json]` / `daemon start` / `daemon stop` | The daemon that stays in the background: its status, start it, stop it (macOS; see [The daemon](#the-daemon)) |
-| `cc-moss moss status [--json]` / `moss start` / `moss stop` / `moss say [--json] -- TEXT` / `moss chat [--limit N] [--json]` | Moss's switch and status, and talking to it (macOS; see [Moss](#moss)) |
+| `cc-moss host check [--json]` / `host tune [--print]` | Read-only always-on Host Mac readiness audit (power, keep-awake, LaunchAgent, FileVault, TCC, agents) and prints the recommended `pmset` command (never runs `sudo`) |
+| `cc-moss moss status [--json]` / `moss start` / `moss stop` / `moss restart` / `moss attach` / `moss inspect SESSION [--lines N] [--json]` / `moss say [--json] -- TEXT` / `moss chat [--limit N] [--json]` / `moss progress [--status TEXT] [--say TEXT] [--channel ID] [--thread TS] [--json]` / `moss brain …` | Moss's switch, restart, read-only diagnostics, chat, Slack turn progress, and brain commands (macOS; see [Moss](#moss), [Moss's brain](#mosss-brain), and [Long-running turns and stall recovery](#long-running-turns-and-stall-recovery)) |
+| `cc-moss moss web [--print-url] [--rotate-token] [--port PORT] [--serve]` / `moss todo list\|add\|move\|edit\|done\|rm …` | Open or serve the embedded loopback Web Console (`127.0.0.1`), and manage the 4-column Todos Kanban board (see [Embedded localhost Web Console and Todos Kanban](#embedded-localhost-web-console-and-todos-kanban)) |
+| `cc-moss moss cron list\|add\|remove\|enable\|disable\|run …` / `moss patrol status [--json]` / `moss skill propose\|patch\|list\|show\|approve\|reject\|rollback …` / `moss grant list\|revoke …` | Scheduled isolated Cron jobs, 0-Token background patrol status, Owner skill proposals/approvals/rollbacks, and ephemeral per-session capability grants |
+| `cc-moss slack status [--json]` / `slack manifest` / `slack connect --stdin-json` / `slack disconnect` / `slack test [--json]` | Direct local Slack Socket Mode bridge: print manifest, manage Keychain credentials, check and test connectivity (macOS; see [Slack local bridge](#slack-local-bridge)) |
 | `cc-moss doctor [--fix]` / `doctor --sessions --json` | Check every piece and say how to fix what is off (`--fix` relinks broken aliases); `--sessions --json` lists the facts about each session that Moss's checkup reads (see [Checkup](#checkup)) |
 | `cc-moss update [--check] [--yes]` | Look for a new version and install it (`--check` only looks) |
-| `cc-moss setup [--uninstall] [--dry-run] [--yes]` | Install or remove only the hooks and the `t` alias |
+| `cc-moss setup [--agent all\|claude\|agy] [--uninstall] [--dry-run] [--yes]` | Install or remove hooks for the chosen agent (`all` by default) and the `t` alias |
 
-`NAME` can be the Claude Code session name, the tmux session name or the start of the session id.
+`NAME` can be the session name, the tmux session name or the start of the session id.
+
+### Multi-agent sessions (Claude Code and Antigravity)
+
+cc-moss looks after both **Claude Code (`claude`)** and **Google Antigravity (`agy`)** sessions side by side. They share one session list, status indicators, notes, archive, and restore workflow, with distinct brand icons in the picker and menubar panel.
+
+```sh
+cc-moss setup --agent all             # install hooks for both Claude Code and agy (default)
+cc-moss setup --agent agy             # install or update agy hooks only
+cc-moss new login-page --agent agy    # start a new Antigravity session (short flag: -a agy)
+cc-moss config set sessions.default_agent agy   # make Antigravity the default for new sessions
+```
+
+- **Default agent.** When `--agent` is omitted, `cc-moss new` and the panel's New Session action use `[sessions] default_agent` (`claude` by default). You can also switch it under Settings › General › New sessions › Default agent.
+- **Antigravity hooks.** `cc-moss setup` manages only the top-level `"cc-moss"` entry (six hooks: `SessionStart`, `PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) in `~/.gemini/config/hooks.json` (or `$GEMINI_CONFIG_DIR/config/hooks.json`), preserving every other entry and its key order. To honor `agy`'s hook contract, the `PreToolUse` observation hook writes strictly 0 bytes on passthrough, never bypassing or blocking permission rules.
+- **Restore and permissions.** `agy` sessions resume with `agy --conversation <id>`. New `agy` sessions have their own `[agy] permission_mode` (`bypass` or `default`, controlling `--dangerously-skip-permissions`) and `[agy] default_args`. `cc-moss new --agent agy` refuses `--conversation`/`--resume`; use `cc-moss restore` or `agy --conversation` directly to resume an existing conversation.
 
 ### Permissions for new sessions
 
@@ -327,9 +346,9 @@ Only one session is accepted. Add `--provider-default` explicitly to apply the c
 
 ### Answering a session's questions from elsewhere
 
-When a session asks you a multiple-choice question (Claude's AskUserQuestion), or a `--safe` session wants your OK
+When a session asks you a multiple-choice question (Claude's AskUserQuestion or Antigravity's `ask_question`), or a `--safe` session wants your OK
 for something, cc-moss writes the whole question down so it can be answered from somewhere else: the menubar app's
-panel, Mo or the command line, and later Slack. Whoever answers first wins. The dialog in the terminal stays up the
+panel, Mo, the command line, or [Slack](#native-slack-approvals-block-kit). Whoever answers first wins. The dialog in the terminal stays up the
 whole time, so you can still answer there.
 
 ```sh
@@ -474,19 +493,53 @@ cc-moss daemon start           # start it again (setting it up first if needed)
 
 ### Moss
 
-Moss is a Claude Code session cc-moss keeps running for you (macOS). The daemon starts it when you log in; if it's
+Moss is an always-on helper session cc-moss keeps running for you (macOS), powered by either **Claude Code** or **Antigravity (`agy`)** (mutually exclusive, `claude` by default). The daemon starts it when you log in; if it's
 killed, crashes or loses its tmux, the daemon starts it again after a wait (30 seconds, 2 minutes, 10 minutes, then
 every hour; a run of 10 minutes starts the count over). Every start is a fresh session: what it knows and what it was
 doing are in files, which it reads first before carrying on; with nothing to do it waits quietly. You can talk to it
-from the panel (see Talking to Moss below); handing it work comes in a later version.
+from the panel or over Slack.
 
 ```sh
-cc-moss moss status          # on or off, running or not, for how long, how often it restarted
-cc-moss moss status --json   # {"schema":1,"enabled":true,"running":true,"since":"…","restarts":0,"session_id":"…","daemon_running":true}
+cc-moss moss status          # on or off, backend & mode, running or not, for how long, restart count
+cc-moss moss status --json   # includes backend, mode, home, tcc_documents_access, web_enabled, plus kube snapshot in Host mode
 cc-moss moss stop            # turn it off and end it; it stays off, after logging in again too
+cc-moss moss restart         # stop Moss, lay out its home for the configured backend, and restart it
 cc-moss moss attach          # open Moss's own window (its tmux session) in this terminal; Ctrl-b d leaves it
 cc-moss moss start           # turn it back on; the daemon starts it within seconds
+cc-moss moss inspect NAME [--lines 30] [--json]   # sanitized read-only session diagnosis (1–80 lines)
+cc-moss moss progress [--status "TEXT"] [--say "TEXT"] [--channel ID] [--thread TS] [--json]   # update Slack's native loading status or post a mid-turn update
 ```
+
+**Dual-backend switch (`moss.backend`).** Moss runs one backend at a time (`claude` or `agy`):
+
+```sh
+cc-moss config set moss.backend agy
+cc-moss moss restart
+```
+
+Switching under Settings › Moss › Moss backend restarts Moss automatically after you confirm. Selecting `claude` lays out `.claude/` and `CLAUDE.md`; selecting `agy` lays out `.agents/` and `AGENTS.md`, actively cleaning up the opposite backend's managed files. All user memory, persona, brain pillars, and chat history (`IDENTITY.md`, `SOUL.md`, `USER.md`, `journal/`, `memory/`, `roles/`, `decisions/`, `threads/`, `knowledge/`, `contacts/`, `brain.db`, `chat.jsonl`) stay intact across switches.
+
+**Steward and Host permission modes (`moss.mode`).** Moss supports two autonomy levels, defaulting to the quieter **Steward** mode:
+
+| Mode | Config value | Scope and guardrails |
+|---|---|---|
+| **Steward (default)** | `steward` | Watches your sessions inside a restricted sandbox: file tools are off, no network access, cannot read other sessions' transcripts. Session-changing actions (`restore`, `forget`, `end`, `archive`, `restart`, `adopt`, `send`, `new`) and destructive purges require your explicit confirmation click |
+| **Host** | `host` | Designed for full remote control and cross-workspace tasks: unlocks read/write file tools and host commands while keeping anti-self-sabotage guardrails (cc-moss managed files, persona files, and conversation logs remain protected). Session actions run automatically and are written to `audit.jsonl`; **irreversible purge actions (`purge`, `purge-archived`) still require explicit confirmation in every mode** |
+
+Switch with `cc-moss config set moss.mode host` (or `steward`), or under Settings › Moss › Permission mode. Entering Host mode requires an explicit confirmation prompt, and you can switch back to Steward mode anytime in one click.
+
+**Host-mode `kube` snapshot in `moss status --json`.** When Moss runs in Host mode (`mode = "host"`), `cc-moss moss status --json` (schema 1) attaches an optional `kube` object alongside the base fields (`backend`, `mode`, `activity`, `queued`, `home`, `tcc_documents_access`, `web_enabled`, etc.). It is omitted in Steward mode. This keeps the macOS Host status card and local scripts self-contained in a single CLI call—no HTTP auth and no reading `chat.jsonl`:
+
+| Group | Fields | What it reports |
+|---|---|---|
+| **Identity & avatar cache** | `bot_name`, `bot_avatar_path` | Slack bot display name and local path to the cached bot avatar under `<state>/daemon/` (omitted when unavailable) |
+| **Slack bridge status** | `slack_enabled`, `slack_connected`, `slack_workspace`, `slack_file_scopes_ready`, `slack_keychain_locked`, `slack_error` | Bridge switch, live connection state, workspace name, file-scope readiness, locked Keychain flag, and last error |
+| **Todos & pending approvals** | `todos_doing`, `todos_open`, `pending_approvals` | Todos currently in `doing`, total open todos (`backlog + doing + review`), and pending Slack step-up approvals plus user skill proposals |
+| **Active worker pool** | `warm_workers`, `warm_worker_max_mins` | Number of warm channel workers currently alive and the longest remaining warm TTL in minutes |
+| **Patrol & activity metrics** | `patrol_last_at`, `patrol_quiet_hours`, `patrol_quiet_window`, `patrol_quota_state`, `tracked_sessions`, `nudged_count`, `archived_count`, `hourly_activity` | Last patrol timestamp, active quiet-hours state and configured window, quota state, tracked session count, total nudges/archives, and 24-hour hourly activity buckets |
+| **Memory & brain health** | `has_memory_file`, `memory_pct`, `indexed_docs`, `journal_entries` | Whether `MEMORY.md` exists and its usage percentage against its character cap, indexed documents in `brain.db`, and Markdown entry count in `journal/` |
+
+**macOS Documents access (TCC / Full Disk Access).** Because the launchd daemon runs in the background, macOS privacy (TCC) may block it from listing `~/Documents` (`stat` succeeds while `readdir` returns `EPERM`). The daemon probes this directly and reports `tcc_documents_access` in `moss status --json`. When access is missing, Settings › Moss shows a calm banner with a button straight to **System Settings › Privacy & Security › Full Disk Access**, and cc-moss refuses to spawn an `EPERM`-poisoned default tmux server until access is granted.
 
 When Moss is on but not running, `--json` also says why when it can: `"daemon_running": false` (the daemon that
 starts it is off), or `"last_error"` with the reason the last start failed. If `moss stop` can't make sure Moss
@@ -621,7 +674,7 @@ cc-moss moss chat --json                                 # the last 200 messages
   and go in order.
 - **How the reply comes back.** When Moss finishes, cc-moss takes its last words from its conversation log. Claude
   Code doesn't document that log, so when the reply can't be found it doesn't hang: it says "Moss got it (couldn't fetch the reply, check the
-  terminal)." A turn still running after 5 minutes is followed for up to 15; if Moss is stopped on a
+  terminal)." A turn still running after 5 minutes is followed for up to 30; if Moss is stopped on a
   confirmation, the status says it's waiting for you, and cc-moss doesn't press anything for you.
 - **What your sessions are doing.** The daemon tells Moss when a session drops or finishes (sessions waiting on you aren't sent: they're all in the Waiting on you card at the foot of the Moss page): changes within
   20 seconds go as one note, and the same thing about the same session isn't repeated within 10 minutes. Each change
@@ -667,10 +720,14 @@ ones stopped or idle for a long time.
 In the config these are `[moss] daily_checkup` and `daily_brief`; `cc-moss config set moss.daily_checkup false`
 works too.
 
-**How Moss acts.** Moss's sandbox can't reach your sessions, so it asks the daemon to act for it
-(`cc-moss moss act`, which is for Moss and isn't listed in the help). That covers only these: matching tmux names,
-fixing the install, renaming a session, and no longer offering back a stopped session whose folder is gone. Those
-it does without asking. Bringing back, no longer offering back, ending, archiving and deleting archived sessions need your go-ahead: Moss asks
+**How Moss acts.** In Steward mode Moss's sandbox can't reach your sessions, so it asks the daemon to act for it
+(`cc-moss moss act`, which is for Moss and isn't listed in the help). Actions fall into three consent tiers:
+
+- **No confirmation needed (all modes)**: `setup-fix`, `sync-names` / `sync-name`, `name`, `forget-gone`, `archive-idle`, `unarchive`, `note`, `restart-cancel`, `inspect` (sanitized read-only diagnosis), and `find` (requires `moss.search_history = true`).
+- **Confirmation required in Steward mode; auto-audited in Host mode**: `restore`, `forget`, `end`, `archive`, `restart`, `adopt`, `send`, and `new` (runs the shared working-directory guard first).
+- **Always requires confirmation in every mode (irreversible)**: `purge` and `purge-archived` (deletes archived records and moves their transcripts to the Trash).
+
+Whenever your go-ahead is required, Moss asks
 first, and cc-moss itself puts the yes button under the question, saying what it agrees to, with each session's
 folder ("End work · ~/code/work"). When two open sessions share a name, Moss can't ask about either by that name
 until one is renamed. Only your tap on that button counts, for exactly what it says, within 10 minutes, and only
@@ -679,10 +736,143 @@ say), the action is skipped with a reason. Each one is written to `audit.jsonl` 
 on which session, on the strength of which message, and how it went). For a Moss that only says what to do, set
 `[moss] actions = false` (or `cc-moss config set moss.actions false`).
 
+**Sanitized read-only inspection (`cc-moss moss inspect`).** Run `cc-moss moss inspect <session> [--lines 30] [--json]` (1–80 pane lines) to inspect why a session is stuck: it returns session status, recent events, a redacted tmux pane tail, and matching hook errors, with common secret formats masked as `***`. Moss can also run `moss act inspect` without interrupting the session.
+
 The checkup reads the facts `cc-moss doctor --sessions --json` gives: for each session, whether its name was made up
 automatically, whether its folder is there, how long it has been stopped or idle, whether it's working or waiting on
 you, whether its tmux name matches, and a suggested name; plus whether the hooks and alias links are in order. What
 can't be told is `"unknown"`, never taken as broken. None of it is from your conversations.
+
+#### Moss's brain
+
+Moss's home (`~/.local/state/cc-moss/moss/`) organizes its memory into four pillars shared across both Claude Code and Antigravity backends:
+
+| Pillar | Files & folders | Purpose and scope isolation |
+|---|---|---|
+| **1. Persona & roles** | `IDENTITY.md`, `SOUL.md`, `USER.md`, `roles/<channel_id>.md`, `decisions/YYYY-MM.md` | Identity, voice, notes about you, per-Slack-channel role prompts, and monthly decision logs |
+| **2. Layered memory + FTS5** | `journal/YYYY-MM-DD.md`, `threads/<channel_id>/<root_ts>.md`, `memory/<topic>.md`, `brain.db` | Daily journals, channel thread summaries, and topic memories incrementally indexed in SQLite FTS5 `brain.db` with hard SQL-level scope isolation (`owner-private`, `shared`, `channel:<id>`) |
+| **3. Knowledge base** | `knowledge/INDEX.md`, `knowledge/<slug>.md` | Reusable guides, playbooks, and notes with per-article scope visibility |
+| **4. Contacts** | `contacts/INDEX.md`, `contacts/<user_id>.md` | Slack member roles, timezones, preferences, and notes; lossless merge upsert, with `## Private Notes` strictly owner-only and automatically stripped from channel queries and channel FTS5 recall |
+
+Everyday brain commands:
+
+```sh
+cc-moss moss brain init [--json]                                  # scaffold pillars, index files, and brain.db (never overwrites)
+cc-moss moss brain status [--json]                                # document counts per pillar and brain.db index health
+cc-moss moss brain reindex [--json]                               # incrementally refresh brain.db FTS5 index from Markdown
+cc-moss moss brain recall "deploy" [--scope owner|channel:C0123] [--limit 10] [--json]
+cc-moss moss brain record --kind memory --topic deploy --scope owner-private --body "..." [--json]
+cc-moss moss brain record --kind decision --body "..." [--month 2026-12] [--json]
+cc-moss moss brain record --kind journal|thread|role ... --body "..." [--json]
+cc-moss moss brain kb add deploy-guide --title "Deploy Guide" --scope shared --body "..." [--json]
+cc-moss moss brain kb get deploy-guide [--scope owner|channel:C0123] [--json]
+cc-moss moss brain kb list [--scope owner|channel:C0123] [--json]
+cc-moss moss brain contact upsert --user-id U0123456789 --display-name "Alice" --note "..." --private-note "..." [--json]
+cc-moss moss brain contact get U0123456789 [--scope owner|channel:C0123] [--json]
+cc-moss moss brain contact list [--scope owner|channel:C0123] [--json]
+```
+
+**Strict scope isolation.** Any query with `--scope channel:<id>` (`recall`, `kb get/list`, `contact get/list`) is filtered at both the SQL and document layers: `owner-private` entries, other channels' `channel:<other>` records, and contact `## Private Notes` are never returned to a channel.
+
+### Slack local bridge
+
+On macOS, the daemon includes a direct **Slack App OAuth + Socket Mode** bridge. Your Mac opens an outbound WebSocket straight to Slack—**no public domain, no webhook endpoint, and zero relay server**.
+
+#### Setup and connection
+
+1. **Create a Slack App.** Run `cc-moss slack manifest` (or click **Copy Manifest** in Settings › Slack), open [api.slack.com/apps](https://api.slack.com/apps?new_app=1), choose **From a manifest**, and paste the pre-filled JSON (Socket Mode, interactivity, events, and minimal bot scopes are already set).
+2. **Get your two tokens.** Install the app to your workspace for the **Bot User OAuth Token (`xoxb-…`)**, then create an **App-Level Token (`xapp-…`)** with `connections:write` under **Basic Information › App-Level Tokens**.
+3. **Connect and verify.** Click **Connect…** in Settings › Slack and enter both tokens plus your Slack Member ID (`Owner`, starting with `U` or `W`), or pipe JSON on stdin (tokens are never passed on the command line):
+
+```sh
+printf '{"bot_token":"xoxb-...","app_token":"xapp-...","owner_user_id":"U0123456789"}\n' \
+  | cc-moss slack connect --stdin-json
+cc-moss slack test [--json]      # checks auth.test, apps.connections.open, and Owner users.info
+cc-moss slack status [--json]    # shows connection state, workspace, Owner, and Keychain state
+cc-moss slack disconnect         # removes tokens from Keychain and stops the bridge (keeps Owner & allowlists)
+```
+
+> **Do not share one Slack App across two Macs at the same time.** Slack Socket Mode distributes events across active connections, which splits or drops messages between machines. Create a separate Slack App for each Mac you connect.
+
+- **Keychain storage.** Both `xoxb-` and `xapp-` stay in **macOS Keychain** and are never written to `config.toml` or logs. If your login Keychain is locked (`exit 36`), cc-moss shows a calm "Keychain locked" notice and never clears your saved credentials.
+- **Fail-closed access policy.**
+  - Without a valid `Owner` (`slack.owner_user_id`), all inbound messages and interactions are denied.
+  - `slack.allow_dm` (default `true`) controls 1:1 DMs; an empty `slack.allowed_user_ids` allows **Owner only**; an empty `slack.allowed_channel_ids` **refuses all channels**. Allowlists match stable Slack IDs (`U…`/`W…`, `C…`/`G…`) only, never display names.
+  - **Presence routing (`slack.presence_route`).** The menubar app monitors screen lock and inactivity (`slack.away_after_minutes`, 1–240 minutes) and routes Steward-mode alerts to Slack only when you step away. Leave `slack.alert_target` empty for Owner DM, or set a Channel ID.
+  - **Remote Host kill switch (`slack.allow_host_commands`).** Off by default. Can only be turned on after confirming when both a valid `Owner` is bound and `moss.mode = "host"`. Even when enabled, only your verified Owner can issue remote Host commands.
+
+#### Native Slack approvals (Block Kit)
+
+When a session asks a question (`AskUserQuestion` / `ask_question`) or requests permission, cc-moss sends a native Slack Block Kit card to your Owner:
+
+- **Forwarding rules.**
+  - **Host mode (`moss.mode = "host"`):** whenever Slack is connected with a valid Owner, **all pending session questions and permission prompts forward automatically to Owner DM**, regardless of the away threshold or `slack.forward_ask`.
+  - **Steward mode (`moss.mode = "steward"`):** forwards when `slack.forward_ask = true` and you are away/locked (or when `slack.presence_route = false`).
+- **Interactive controls.** Permission prompts render **Allow / Deny** buttons; single-choice questions render direct option buttons; multi-select and multi-question forms render native **radio buttons**, **checkboxes**, and a submit button; custom free-text replies open a native Slack **Modal**.
+- **Owner check and live receipts.** Every interactive callback verifies that the actor is your bound `Owner`; previews redact common key/token formats; as soon as a question is answered (from Slack, desktop, or terminal), the Slack message updates in place via `chat.update` into a read-only receipt.
+
+#### Long-running turns and stall recovery
+
+When you hand Moss a longer task in Slack, cc-moss never impersonates the agent with canned filler chat bubbles. Instead, it drives Slack's native loading bar during normal work and offers one-click recovery controls if a turn genuinely stalls.
+
+**Native loading bar (`loading_messages`) without filler bubbles.**
+
+- On surfaces that support Slack's native Agent/Assistant status bar (such as DM Assistant threads), cc-moss acknowledges with `:eyes:` and sets rotating `loading_messages` via `assistant.threads.setStatus`, keeping the conversation completely bubble-free while work runs. Status refines after 8 seconds (or immediately when Moss calls `moss progress --status`) to reflect the observed phase or custom status, and refreshes every 75 seconds so Slack's ~2-minute auto-clear never drops the shimmer bar.
+- On standard channels without a native status bar, cc-moss stays quiet for 90 seconds, skips any fallback if Moss already posted a mid-turn `moss progress --say` update, and otherwise posts at most one minimal placeholder (`⏳ Working on it…`) that updates in place at most twice and deletes itself (`chat.delete`) when the real reply arrives.
+- Real blockers (reconnecting, a terminal confirmation/startup dialog, unsent text blocking terminal input, or a backend error) surface quickly after 12 seconds without leaking Owner terminal internals into shared channels.
+
+**Agent-authored progress (`cc-moss moss progress`).**
+
+```sh
+cc-moss moss progress --status "Checking release config…"
+cc-moss moss progress --say "Finished the first two checks; reviewing the last log now."
+cc-moss moss progress --status "Writing summary…" --say "Found the root cause; drafting the fix." --json
+cc-moss moss progress --say "Checks complete" --channel C0123456789 --thread 1700000000.000100
+```
+
+- `--status` updates `turn-progress.json` in the active home (secrets redacted, control characters stripped, capped at 80 characters) so Slack's native loading bar reflects what Moss is doing right away, **without posting a chat message**.
+- `--say` queues a genuine mid-turn update in `progress-say/` (secrets redacted, capped at 1,500 characters) that the daemon posts to the active Slack thread in the agent's own voice, while also resetting stall and placeholder timers. `--channel` (`C…`/`G…`/`D…`) and `--thread` (`thread_ts`) are optional and default to the active turn target (`--channel` is required when no active turn target is recorded).
+- Pass at least one of `--status` or `--say`. `--json` prints `{"schema":1,"ok":true,"status":…,"said":true|false,"channel":…,"thread":…}`.
+- **Channel worker scope isolation.** Refused inside read-only subtasks (`CC_MOSS_ROLE=moss-subtask`) and unbound shared worker contexts. A channel worker bound to `<cid>` can only update its own worker home and send `--say` to `<cid>`—cross-channel delivery and Owner DM delivery are blocked at both the CLI and daemon layers.
+
+**30-minute turn ceiling, stall card, and out-of-band abort.**
+
+- As long as real progress keeps happening (dispatch, transcript growth, terminal screen changes, or explicit `moss progress` calls), both local reply tracking and Slack allow a turn to run for up to **30 minutes**.
+- After **2 minutes (120 seconds)** with no observed progress, the loading bar notes that the turn is taking longer than usual.
+- After **3 minutes (180 seconds)** with no observed progress (except when already waiting on a confirmation/dialog), cc-moss posts—or updates in place—an interactive Block Kit stall card with **Keep waiting** and **Stop task** buttons. Showing this card does **not** drop the pending reply, so a slow task that finishes on its own still delivers its final answer.
+- **Keep waiting** deletes the stall card, resets the silence timer, and refreshes the loading bar.
+- **Stop task** triggers an **out-of-band abort**: it writes `<home>/turn-abort.json` (bypassing any blocked `inbox/` queue), removes any still-queued inbox copy, clears Slack indicators, and updates the card in place. Both Owner Moss and channel workers consume `turn-abort.json` immediately and send `Escape` to the tmux pane to unblock it.
+- Button clicks are access-checked: external Slack Connect channels are always refused; Owner DM cards respond only to the bound `Owner`; shared channels allow only the `Owner` or members listed in `slack.allowed_user_ids`.
+- Reaching the **30-minute** hard ceiling clears indicators and placeholders, removes any queued copy, posts an honest timeout notice, and writes an out-of-band abort if the turn had stalled.
+
+#### Owner DM Assistant thread routing
+
+In Slack's Agents & AI Apps view, messaging the bot opens a dedicated Assistant thread in the **Chat** tab. Whenever your bound `Owner` opens an Assistant thread (`assistant_thread_started` in a DM) or replies in a DM thread, the daemon saves that active `thread_ts` in `<state>/daemon/slack-owner-dm-thread.json` (`0600`; non-Owner events never overwrite it).
+
+Proactive notices, boot recovery notices, and approval cards sent to Owner DM without an explicit `thread_ts` route automatically into that active Assistant thread so they appear right in the open **Chat** tab instead of vanishing into a detached History thread. If Slack reports a stale thread (`thread_not_found` or `cannot_reply_to_message`), the daemon clears the stored pointer and retries once in the DM root.
+
+### Embedded localhost Web Console and Todos Kanban
+
+The daemon includes a pure-synchronous Web Console bound exclusively to loopback (`127.0.0.1:17420` by default). The frontend bundle is compiled directly into the single `cc-moss` binary with zero runtime Node.js requirement:
+
+```sh
+cc-moss moss web                       # open in your browser with automatic loopback auth
+cc-moss moss web --print-url           # print the local sign-in URL without launching a browser
+cc-moss moss web --rotate-token        # rotate the 0600 local token and revoke existing sessions/SSE
+cc-moss moss web --serve [--port PORT] # run the loopback Web Console server in the foreground (1024–65535, or 0 for ephemeral)
+cc-moss moss todo list [--json]        # inspect the 4-column Todos Kanban (backlog / doing / review / done)
+cc-moss moss todo add "Verify release checklist" --prio p1 --column doing
+cc-moss moss todo move TD-001 review
+cc-moss moss todo edit TD-001 --prio p0 --toggle-step 0   # update fields, link agent/slot/artifact, or toggle checklist steps
+cc-moss moss todo done TD-001          # mark done (moves to done column and records completion time)
+cc-moss moss todo rm TD-001            # permanently remove a todo by ID
+```
+
+- **Six views:** **Overview** (signal map, live clones, 7-day trend & 24h rhythm), **Todos** (4-column drag-and-drop Kanban, outbox deliverables gallery & sandboxed media lightbox), **Knowledge** (Memory Atlas & Persona masonry cards with the CallerScope channel perspective lens), **Contacts** (colleague cards with audited Private Notes reveal + Slack channel Topic/Purpose cards), **Audit** (strictly read-only high-density table, explanation drawer, JSONL export & overview board), and **Skills** (unified table across `~/.claude/skills`, `~/.gemini/skills`, `skills-user/`, and built-in managed skills).
+- **Security and single-source-of-truth boundaries:**
+  - Loopback-only (`127.0.0.1`) with strict `Host` allowlist, `Origin`/`Sec-Fetch-Site`, `HttpOnly; SameSite=Strict` cookies, constant-time `X-Moss-CSRF`, `CORP`/`COOP`, and strict `script-src 'self'` CSP.
+  - The local token lives at `<state>/daemon/web-token` (`0600`), blocked from all agents/workers/subtasks, and `cc-moss moss web` fails closed inside agent roles or Moss home directories.
+  - The server registers **zero Web approval write routes**—Step-Up, Ask, and skill proposals are approved exclusively by the Owner in Slack. Settings already owned by the macOS app are never duplicated; only 3 exclusive runtime switches (Cron jobs, `slack.join_intro`, and local token rotation) appear in the sidebar footer drawer.
 
 ## The menubar app
 
@@ -877,13 +1067,14 @@ Mo can make a sound too, under Settings › Mo › Voice:
 
 | Page | What's there |
 |---|---|
-| General | Open at Login, interface language, appearance (System, Light, Dark), whether new sessions work on their own (bypass), workspace, the terminal sessions open in, new tab or new window |
+| General | Open at Login, interface language, appearance (System, Light, Dark), default agent for new sessions (Claude Code / Antigravity), whether new sessions work on their own (bypass), workspace, the terminal sessions open in, new tab or new window |
 | Shortcuts | The shortcut for the panel; short names to type in a terminal (open the session list, start a session, bring stopped ones back…): click the keycap, type, Return saves, and it plays what the name does. Your own commands sit under the folded Your own; the same names as `cc-moss alias` (see [Aliases](#aliases)). The keys inside the panel |
 | Menu Bar | How the icon shows, motion |
 | Mo | On or off, size, interaction, voice |
 | Notifications | Who tells you, answering questions here, what to tell you; a word when notifications are turned off |
 | Permissions | Everything cc-moss asks macOS for, on one page: Accessibility, notifications, control of your terminal (Automation). Each says where it stands and what it's for, with Allow when one is missing. When one is off and something uses it, a small dot shows beside the page |
-| Moss | Moss's switch and status (how long it has run, how often it restarted; see [Moss](#moss)), and whether the daemon is running, with Start when it isn't (see [The daemon](#the-daemon)); Daily checkup and Daily brief (see [Checkup](#checkup)) |
+| Moss | Moss's switch and status (how long it has run, how often it restarted), Moss backend switch (Claude Code / Antigravity, restarts automatically while preserving memory), permission mode (Steward / Host), macOS Documents TCC banner (see [Moss](#moss)); Daily checkup and Daily brief (see [Checkup](#checkup)); Let Moss search conversations; and whether the daemon is running, with Start when it isn't (see [The daemon](#the-daemon)) |
+| Slack | Connection & OAuth (copy pre-filled manifest, open Slack Apps, connect/test/disconnect, Keychain locked banner), Identity & Access (`Owner`, Allow DMs, allowed member & channel ID lists), Presence & Forwarding (auto-route when away, away threshold, alert target, forward approvals), and the Remote Host Control kill switch (see [Slack local bridge](#slack-local-bridge)) |
 | About | App and command line versions, software update, where the `cc-moss` program is, the welcome again |
 
 The search field at the top of the sidebar finds any setting.
@@ -1026,9 +1217,10 @@ cc-moss runs locally and sends nothing about you anywhere. It keeps:
   your notes, and the first 200 characters of your latest prompt (shown in the picker); plus the last 7 days of
   session events, without prompts (a permission prompt's text is kept to 200 characters).
 - `~/.local/state/cc-moss/hook.log`: hook errors, capped at 1 MB.
-- `~/.local/state/cc-moss/daemon/`: the daemon's status, heartbeat and logs (macOS), each capped at 1 MB.
-- `~/.local/state/cc-moss/moss/`: [Moss](#moss)'s home: its persona, daily journal, memory, the session overview it
-  reads, and your conversation with it in `chat.jsonl` (the older part set aside past 2,000 lines) (macOS).
+- `~/.local/state/cc-moss/daemon/`: the daemon's status, heartbeat, logs, non-secret Slack runtime files (`slack-status.json`, in-flight turns `slack-pending.json`, active Owner DM thread `slack-owner-dm-thread.json`, and locally cached bot avatar `bot-avatar.*`), and local Web Console auth token `web-token` (`0600`, macOS), each log capped at 1 MB.
+- `~/.local/state/cc-moss/desktop/presence.json`: local presence hint written by the menubar app (screen-locked or idle state for Slack presence routing; no keystrokes are logged).
+- `~/.local/state/cc-moss/moss/`: [Moss](#moss)'s home: its persona, roles, decisions, daily journal, memory, knowledge base, contacts, local FTS5 index `brain.db`, the session overview it
+  reads, your conversation with it in `chat.jsonl` (the older part set aside past 2,000 lines), and its Todos Kanban `todos/`, scheduled jobs `cron/`, managed user skills `skills-user/`, deliverables `outbox/`, and inbound `media-inbox/` (macOS).
 - `~/.local/state/cc-moss/audit.jsonl`: what Moss did for you and what `cc-moss adopt` moved: when, what, on which
   session and how it went; readable only by you.
 - `~/.local/state/cc-moss/asks/`: questions sessions are waiting on (the questions and options, or the first 300
@@ -1042,8 +1234,8 @@ cc-moss runs locally and sends nothing about you anywhere. It keeps:
   can't catch every secret;
   a session's words go when the session is deleted, and are overwritten in the file.
 
-The state folder is readable only by you. It reads Claude Code's own session files and runs `claude agents`, `ps` and
-`tmux` on your machine. It goes online in two places:
+The state folder is readable only by you. It reads Claude Code's and Antigravity's own session files and runs `claude agents`, `ps` and
+`tmux` on your machine. By default it goes online in two places, plus one opt-in integration:
 
 - **The version check.** At most once a day, when you open the picker or run `doctor`, cc-moss asks
   `https://github.com/larrykoo711/cc-moss/releases/latest` where it points: one plain HTTPS request with `curl`, which
@@ -1053,9 +1245,10 @@ The state folder is readable only by you. It reads Claude Code's own session fil
   off with `[update] check = false` in the config file (the app follows it too) or `CC_MOSS_NO_UPDATE_CHECK=1` (the
   terminal only); `cc-moss update` still works when you run it yourself.
 - **Installing things you agreed to:** the tools in `cc-moss install`, and a new version in `cc-moss update`.
+- **Optional local Slack bridge:** off by default. Only if you connect your own Slack App in Settings › Slack or via `cc-moss slack connect`, the daemon connects straight from your Mac to Slack over Socket Mode (zero relay server; tokens stay in macOS Keychain).
 
-[Moss](#moss) is a Claude Code session: it talks to Anthropic with your Claude Code sign-in, like any session you start,
-and sends nothing while it waits. It can't read other sessions' conversations unless you turn on "Let Moss search
+[Moss](#moss) is an always-on session powered by whichever backend you choose (Claude Code or Antigravity): it talks to Anthropic, Google, or your configured API provider using your local account, like any session you start,
+and sends nothing while it waits. In Steward mode it can't read other sessions' conversations unless you turn on "Let Moss search
 conversations" in Settings › Moss (`[moss] search_history = true`, off by default): then it searches for what you ask,
 and a short piece of each match goes to the model with your question. If you don't want it, run `cc-moss moss stop`.
 
@@ -1066,9 +1259,14 @@ Optional, in `~/.config/cc-moss/config.toml`:
 ```toml
 [claude]
 permission_mode = "bypass"   # new sessions start in bypass mode; "default" asks before each step
-default_args = ["--model", "opus"]   # added to every `cc-moss new`
+default_args = ["--model", "opus"]   # added to every `cc-moss new` (claude)
 # config_dir = "~/.claude-work"   # if you set CLAUDE_CONFIG_DIR in your shell: the folder Moss must stay out of
 #                                   (the daemon starts without your shell; `cc-moss doctor` warns when they differ)
+
+[agy]
+permission_mode = "bypass"   # `cc-moss new --agent agy` starts in bypass mode; "default" asks before each step
+default_args = []            # added to every `cc-moss new --agent agy`
+# config_dir = "~/.gemini"   # if you set GEMINI_CONFIG_DIR in your shell
 
 [naming]
 host_prefix = true        # default: name tmux sessions <host>_<name>, handy when you ssh between machines
@@ -1084,22 +1282,50 @@ language = "auto"         # "auto" (your system language), "en" or "zh"
 check = true              # look for a new cc-moss (picker and doctor once a day, the app every 6 hours); false turns it off
 
 [ask]
-enabled = true            # questions a session asks can be answered elsewhere too; does nothing while nobody takes them
+enabled = true            # questions a session asks can be answered elsewhere too (CLI, app, Slack); does nothing while nobody takes them
 wait_secs = 300           # how long to wait for an answer from elsewhere (1–590); the terminal stays usable meanwhile
 
 [moss]
 enabled = true            # keep Moss running (macOS); false turns it off, which is what cc-moss moss start|stop change
+backend = "claude"        # Moss's agent backend: "claude" or "agy" (mutually exclusive; restart Moss after changing)
+mode = "steward"          # autonomy mode: "steward" (default, sandboxed) or "host" (full remote control)
 digest = true             # tell Moss when sessions drop or finish; false keeps it out of that
 actions = true            # Moss may ask the daemon to do what a checkup finds; false: it only says what to do
 daily_checkup = true      # a checkup once a day
 daily_brief = true        # the daily brief alerts you; false: only when you need to decide
 search_history = false    # let Moss search what was said in your sessions (what it finds goes to the model)
 
+[host]
+prevent_sleep = false        # keep this Mac awake via caffeinate while the daemon runs (no sudo)
+auto_restore_on_boot = false # automatically restore interrupted sessions once after a restart (opt-in for always-on Macs)
+auto_restore_limit = 8       # maximum interrupted sessions to auto-restore on boot (1–32)
+
 [sessions]
+default_agent = "claude"  # default agent for `cc-moss new` when `--agent` is omitted: "claude" or "agy"
 archive_after_days = 30   # archive sessions that ended and saw no activity for this many days; 0: off
+
+[slack]
+enabled = false           # off by default; requires Keychain tokens via `cc-moss slack connect` or Settings › Slack
+owner_user_id = ""        # bound Slack Owner Member ID (U.../W...); empty means fail-closed deny all
+allow_dm = true           # allow authorized users to DM Moss
+allowed_user_ids = []     # extra allowed Slack User IDs; empty means Owner only
+allowed_channel_ids = []  # allowed Slack Channel/Group IDs (C.../G...); empty refuses all channels
+alert_target = ""         # proactive alert Channel ID; empty routes to Owner DM
+home_channel_id = ""      # optional Channel/Group ID (C.../G...) for routine updates, daily briefs, and alerts; empty falls back to alert_target → Owner DM
+quiet_hours = ""          # optional 24-hour quiet window (HH:MM-HH:MM, e.g. 23:00-08:00) holding routine check-ins overnight; empty turns it off
+presence_route = true     # in Steward mode, route alerts to Slack only when Mac is away/locked
+away_after_minutes = 10   # inactivity minutes before presence becomes away (1–240)
+forward_ask = true        # forward session questions/permissions in Steward mode (Host mode always forwards)
+allow_host_commands = false  # independent kill switch for remote Host commands (requires Owner + moss.mode = "host")
+join_intro = false           # send a short intro when joining a newly allowlisted channel
+
+[web]
+enabled = true               # run the embedded loopback-only Web Console inside the daemon
+port = 17420                 # loopback port (1024–65535)
+auto_open = false            # automatically open the console in a browser on daemon startup
 ```
 
-You can also change the interface language without opening the file: `cc-moss config set ui.language zh` (`auto` follows the system again), and `cc-moss config get ui.language` shows the current value. With `--json` you get `{"schema":1,"ok":true,"key":"ui.language","value":"zh"}`; errors look like `{"schema":1,"ok":false,"code":"unknown_key","error":"…"}` (`code` can also be `bad_value` or `config`).
+You can also change the interface language and common settings without opening the file: `cc-moss config set ui.language zh` (`auto` follows the system again), and `cc-moss config get ui.language` shows the current value. With `--json` you get `{"schema":1,"ok":true,"key":"ui.language","value":"zh"}`; errors look like `{"schema":1,"ok":false,"code":"unknown_key","error":"…"}` (`code` can also be `bad_value` or `config`).
 
 <details>
 <summary>Environment variables</summary>
@@ -1112,6 +1338,7 @@ You can also change the interface language without opening the file: `cc-moss co
 | `CC_MOSS_TMUX_SOCKET` | Same as `[tmux] socket` |
 | `CC_MOSS_NO_UPDATE_CHECK` | `1` turns off the daily version check, like `[update] check = false` |
 | `CLAUDE_CONFIG_DIR` | Where Claude Code's `settings.json` is (default `~/.claude`) |
+| `GEMINI_CONFIG_DIR` | Where Antigravity (`agy`) keeps its config (default `~/.gemini`; hooks live at `<dir>/config/hooks.json`) |
 | `ZDOTDIR`, `STARSHIP_CONFIG`, `XDG_CONFIG_HOME` | Respected when finding `.zshrc`, the starship config and `~/.config` |
 | `NO_COLOR` | Plain output |
 

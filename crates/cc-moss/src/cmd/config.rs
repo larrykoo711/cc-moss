@@ -2,12 +2,70 @@
 //! scripts may touch (today only `ui.language`). `set` edits `config.toml`
 //! in place, keeping comments and everything else, and writes it atomically.
 
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::process::ExitCode;
 
+use anyhow::{bail, Context};
 use moss_core::config::{self, config_path, Config, SettingError, KEYS};
 use serde_json::{json, Value};
 
 use super::files::{self, read_optional};
+
+struct ConfigLockGuard(File);
+
+impl Drop for ConfigLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` holds a live open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_config_lock(config_file: &Path) -> anyhow::Result<ConfigLockGuard> {
+    let dir = config_file
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("cannot create config directory {}", dir.display()))?;
+    let lock_path = dir.join(".config.toml.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            bail!("refusing non-file config lock at {}", lock_path.display());
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open config lock {}", lock_path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat config lock {}", lock_path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing non-file config lock at {}", lock_path.display());
+    }
+    loop {
+        // SAFETY: `file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(ConfigLockGuard(file));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("cannot lock {}", lock_path.display()));
+    }
+}
 
 pub const JSON_SCHEMA: u32 = 1;
 
@@ -130,6 +188,7 @@ fn set(key: &str, value: &str, as_json: bool) -> Result<(), Failure> {
     // Through any symlink a dotfile manager made, as `alias add` does.
     let path = config_path();
     let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let _lock = acquire_config_lock(&path).map_err(Failure::other)?;
     let original = read_optional(&path).map_err(Failure::other)?;
     let text = config::set_in_text(original.as_deref().unwrap_or(""), key, &value)
         .map_err(|e| Failure::new("config", format!("{}: {e:#}", path.display())))?;
@@ -156,6 +215,7 @@ pub fn store_at(path: &std::path::Path, key: &str, value: &str) -> anyhow::Resul
     let value = config::check_setting(key, value)
         .map_err(|_| anyhow::anyhow!("bad setting {key}={value}"))?;
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let _lock = acquire_config_lock(&path)?;
     let original = read_optional(&path)?;
     let text = config::set_in_text(original.as_deref().unwrap_or(""), key, &value)
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
@@ -163,4 +223,59 @@ pub fn store_at(path: &std::path::Path, key: &str, value: &str) -> anyhow::Resul
         files::write_atomically(&path, text.as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_store_at_serializes_without_losing_updates_or_temp_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = cfg_path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let key = if (i + j) % 2 == 0 {
+                            "ui.language"
+                        } else {
+                            "moss.mode"
+                        };
+                        let val = if key == "ui.language" {
+                            if j % 2 == 0 {
+                                "en"
+                            } else {
+                                "zh"
+                            }
+                        } else if j % 2 == 0 {
+                            "steward"
+                        } else {
+                            "host"
+                        };
+                        store_at(&path, key, val).expect("concurrent store_at must succeed");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Resulting config.toml must be valid TOML containing both sections and zero leftover tmp files.
+        let loaded = Config::load_from(&cfg_path).expect("config.toml must parse cleanly");
+        let _ = loaded;
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("[ui]"), "missing [ui] section:\n{raw}");
+        assert!(raw.contains("[moss]"), "missing [moss] section:\n{raw}");
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "leftover temp file after concurrent writes: {name}"
+            );
+        }
+    }
 }

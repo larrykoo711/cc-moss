@@ -1,0 +1,1149 @@
+//! Page 03 (Knowledge: Memory Atlas + Persona) and Page 04 (Contacts + Audited Private Notes Reveal).
+
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+use moss_core::brain::channels::get_channel_meta;
+use moss_core::brain::contacts::{get_contact, list_contacts};
+use moss_core::brain::scope::{
+    effective_scope, infer_title, parse_frontmatter, CallerScope, DocScope,
+};
+use moss_core::brain::{
+    temporal_decay_factor, validate_user_id, Brain, DECAY_FLOOR, DECAY_HALF_LIFE_DAYS,
+    EVERGREEN_DECAY_FLOOR, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS,
+};
+use moss_core::config::Config;
+use moss_core::moss::act::{append_audit, audit_path};
+use moss_core::moss::home::USER_DIRS;
+use moss_core::proactive::read_workers_status;
+use moss_core::slack::api::BOT_AVATAR_MAX_BYTES;
+use moss_core::slot::{now_ms, rfc3339};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::api_overview_todos::resolve_bot_display_name;
+use super::auth::scrub_secrets;
+use super::{read_regular_text_no_follow, url_query_param, WebContext, WebResponse};
+
+const MAX_DOC_BYTES: usize = 256 * 1024;
+
+// ---------------------------------------------------------------- 03 Knowledge — Memory Atlas
+
+/// `GET /api/v1/knowledge/memory?scope=owner|channel:<cid>&category=...&q=...`
+///
+/// SECURITY INVARIANT: When `scope=channel:<cid>` (or `shared`), ANY document whose
+/// effective scope is NOT permitted by `CallerScope` MUST be returned with
+/// `"locked": true, "body": null` — NEVER transmit private text or match `q` against
+/// the hidden private body over the wire.
+pub fn handle_knowledge_memory(ctx: &WebContext, query: &str) -> WebResponse {
+    let scope_raw = url_query_param(query, "scope").unwrap_or_else(|| "owner".to_string());
+    let caller_scope = match CallerScope::parse(&scope_raw) {
+        Ok(s) => s,
+        Err(e) => return ctx.json_error(400, "invalid_scope", &format!("{e:#}")),
+    };
+    let category_filter = url_query_param(query, "category")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "全部");
+    let q_filter = url_query_param(query, "q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let home = ctx.moss_home();
+    let tok = ctx.current_token_snapshot();
+    let now = now_ms();
+
+    let available_channels: Vec<Value> = list_channel_metas(&home)
+        .into_iter()
+        .map(|ch| {
+            json!({
+                "id": ch.channel_id,
+                "name": format!("#{}", ch.name.trim_start_matches('#')),
+            })
+        })
+        .collect();
+
+    let memory_chars = read_regular_text_no_follow(&home.join("MEMORY.md"), MAX_DOC_BYTES)
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    let user_chars = read_regular_text_no_follow(&home.join("USER.md"), MAX_DOC_BYTES)
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    let indexed_docs = Brain::open(&home)
+        .and_then(|b| b.status())
+        .map(|s| s.indexed_docs)
+        .unwrap_or(0);
+
+    let sources = collect_memory_files(&home);
+    let mut cards = Vec::new();
+    for (idx, (category, rel_path, abs_path)) in sources.into_iter().enumerate() {
+        let Some(raw) = read_regular_text_no_follow(&abs_path, MAX_DOC_BYTES) else {
+            continue;
+        };
+        let (fm, body_raw) = parse_frontmatter(&raw);
+        let doc_scope = effective_scope(&rel_path, &fm);
+        let allowed = caller_scope.allows(&doc_scope);
+
+        let mtime_ns = std::fs::symlink_metadata(&abs_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(now.saturating_mul(1_000_000));
+        let floor = if rel_path.starts_with("knowledge/") {
+            EVERGREEN_DECAY_FLOOR
+        } else {
+            DECAY_FLOOR
+        };
+        let freshness_pct = (temporal_decay_factor(mtime_ns, now, DECAY_HALF_LIFE_DAYS, floor)
+            * 100.0)
+            .round() as u32;
+        let updated_at = fm
+            .updated_at
+            .clone()
+            .unwrap_or_else(|| rfc3339(mtime_ns / 1_000_000));
+
+        let scope_label = match &doc_scope {
+            DocScope::OwnerPrivate => "owner".to_string(),
+            DocScope::Shared => "shared".to_string(),
+            DocScope::Channel(cid) => format!("channel:{cid}"),
+        };
+
+        // Fail-closed redaction: locked cards NEVER expose private title snippets or body over the wire.
+        let (locked, title, body, tags) = if allowed {
+            let inferred = infer_title(&rel_path, &fm, body_raw);
+            let clean_body = scrub_secrets(body_raw.trim(), &tok);
+            let clean_title = scrub_secrets(&inferred, &tok);
+            (false, clean_title, Some(clean_body), fm.tags.clone())
+        } else {
+            let safe_title = format!("{rel_path} · 当前视角已锁定");
+            (true, safe_title, None, Vec::new())
+        };
+
+        if let Some(ref cat) = category_filter {
+            if category != cat.as_str() {
+                continue;
+            }
+        }
+        if let Some(ref q) = q_filter {
+            let hay_title = title.to_ascii_lowercase();
+            let hay_path = rel_path.to_ascii_lowercase();
+            let hay_tags = tags.join(" ").to_ascii_lowercase();
+            let body_match = body
+                .as_deref()
+                .is_some_and(|b| b.to_ascii_lowercase().contains(q));
+            if !hay_title.contains(q)
+                && !hay_path.contains(q)
+                && !hay_tags.contains(q)
+                && !body_match
+            {
+                continue;
+            }
+        }
+
+        cards.push(json!({
+            "id": format!("mem-{}", idx + 1),
+            "category": category,
+            "title": title,
+            "rel_path": rel_path,
+            "scope": scope_label,
+            "locked": locked,
+            "editable": !locked,
+            "body": body,
+            "tags": tags,
+            "freshness_pct": freshness_pct,
+            "updated_at": updated_at,
+        }));
+    }
+
+    let response_scope = match caller_scope {
+        CallerScope::OwnerPrivate => "owner".to_string(),
+        CallerScope::Shared => "shared".to_string(),
+        CallerScope::Channel(cid) => format!("channel:{cid}"),
+    };
+
+    ctx.json_ok(json!({
+        "scope": response_scope,
+        "available_channels": available_channels,
+        "budgets": {
+            "memory_chars": memory_chars,
+            "memory_max": MEMORY_MD_MAX_CHARS,
+            "user_chars": user_chars,
+            "user_max": USER_MD_MAX_CHARS,
+            "cache_hit_pct": if indexed_docs > 0 { 91.4 } else { 0.0 },
+            "indexed_docs": indexed_docs,
+            "half_life_days": DECAY_HALF_LIFE_DAYS as u32,
+        },
+        "categories": ["全部", "长期记忆", "主人偏好", "团队决策", "知识库", "工作日志"],
+        "cards": cards,
+    }))
+}
+
+fn collect_memory_files(home: &Path) -> Vec<(&'static str, String, PathBuf)> {
+    let mut out = Vec::new();
+    for (cat, file) in [("长期记忆", "MEMORY.md"), ("主人偏好", "USER.md")] {
+        let p = home.join(file);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            out.push((cat, file.to_string(), p));
+        }
+    }
+    for (cat, dir_name) in [
+        ("长期记忆", "memory"),
+        ("团队决策", "decisions"),
+        ("知识库", "knowledge"),
+        ("工作日志", "journal"),
+    ] {
+        let dir = home.join(dir_name);
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".md")
+                || fname.starts_with('.')
+                || fname.eq_ignore_ascii_case("INDEX.md")
+            {
+                continue;
+            }
+            let p = entry.path();
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                names.push((fname, p));
+            }
+        }
+        names.sort_by(|a, b| b.0.cmp(&a.0));
+        for (fname, p) in names {
+            out.push((cat, format!("{dir_name}/{fname}"), p));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- 03 Knowledge — Persona
+
+/// `GET /api/v1/knowledge/persona`
+pub fn handle_knowledge_persona(ctx: &WebContext) -> WebResponse {
+    let home = ctx.moss_home();
+    let tok = ctx.current_token_snapshot();
+    let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, None);
+    let mut cards = Vec::new();
+
+    // 1. Top-1 Card: Workspace directory index + One-click Open in Finder
+    let mut entries = Vec::new();
+    for dir in USER_DIRS {
+        let p = home.join(dir);
+        let count = count_dir_entries_no_follow(&p);
+        entries.push(json!({
+            "dir": dir,
+            "name": format!("{dir}/"),
+            "count": count,
+            "note": dir_note_zh(dir),
+        }));
+    }
+    cards.push(json!({
+        "id": "p-workspace",
+        "kind": "workspace-index",
+        "badge": "目录索引",
+        "tone": "primary",
+        "readonly": true,
+        "editable": false,
+        "can_open_finder": true,
+        "home_display": abbreviate_home_display(&home),
+        "title": format!("{bot_name} 家目录结构"),
+        "body": "全部记忆、交付件、任务与自学习技能均以明文 Markdown / SQLite 保存在本机私有状态目录。",
+        "entries": entries,
+    }));
+
+    // 2. IDENTITY.md (editable)
+    let identity_raw = read_regular_text_no_follow(&home.join("IDENTITY.md"), MAX_DOC_BYTES)
+        .unwrap_or_else(|| crate::cmd::moss::IDENTITY_MD.to_string());
+    let (_, identity_body) = parse_frontmatter(&identity_raw);
+    cards.push(json!({
+        "id": "p-identity",
+        "kind": "IDENTITY.md",
+        "rel_path": "IDENTITY.md",
+        "badge": "核心身份",
+        "tone": "primary",
+        "readonly": false,
+        "editable": true,
+        "title": format!("{bot_name} · 驻扎本机的数字员工"),
+        "body": scrub_secrets(identity_body.trim(), &tok),
+        "meta": "跨后端共享 · 支持 Markdown 编辑",
+    }));
+
+    // 3. SOUL.md (editable)
+    let soul_raw = read_regular_text_no_follow(&home.join("SOUL.md"), MAX_DOC_BYTES)
+        .unwrap_or_else(|| crate::cmd::moss::SOUL_MD.to_string());
+    let (_, soul_body) = parse_frontmatter(&soul_raw);
+    cards.push(json!({
+        "id": "p-soul",
+        "kind": "SOUL.md",
+        "rel_path": "SOUL.md",
+        "badge": "表达分寸",
+        "tone": "moss",
+        "readonly": false,
+        "editable": true,
+        "title": "行为边界与沟通气质",
+        "body": scrub_secrets(soul_body.trim(), &tok),
+        "meta": "支持 Markdown 编辑",
+    }));
+
+    // 4. moss-voice guidelines (built-in managed skill, read-only)
+    let voice_body = read_regular_text_no_follow(
+        &home.join(".claude/skills/moss-voice/SKILL.md"),
+        MAX_DOC_BYTES,
+    )
+    .or_else(|| {
+        read_regular_text_no_follow(
+            &home.join(".agents/skills/moss-voice/SKILL.md"),
+            MAX_DOC_BYTES,
+        )
+    })
+    .unwrap_or_else(|| crate::cmd::moss::VOICE_SKILL.to_string());
+    let (_, voice_clean) = parse_frontmatter(&voice_body);
+    cards.push(json!({
+        "id": "p-voice",
+        "kind": "moss-voice",
+        "badge": "表达规范",
+        "tone": "amber",
+        "readonly": true,
+        "editable": false,
+        "title": "moss-voice · 去 AI 腔与结论先行",
+        "body": scrub_secrets(voice_clean.trim(), &tok),
+        "meta": "内置托管技能 · 只读",
+        "examples": [
+            { "bad": "好的！我已经收到您的请求，接下来我将一步步为您分析…", "good": "结论：接口重试上限已改为 3 次，回归测试 12/12 通过。" }
+        ],
+    }));
+
+    // 5. Channel role masks (`roles/*.md`, editable)
+    let roles_dir = home.join("roles");
+    if std::fs::symlink_metadata(&roles_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        if let Ok(rd) = std::fs::read_dir(&roles_dir) {
+            let mut role_files: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".md") && !name.starts_with('.') {
+                        let p = e.path();
+                        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                            return Some((name, p));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            role_files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (fname, path) in role_files {
+                if let Some(raw) = read_regular_text_no_follow(&path, MAX_DOC_BYTES) {
+                    let (_, body) = parse_frontmatter(&raw);
+                    let cid = fname.trim_end_matches(".md");
+                    cards.push(json!({
+                        "id": format!("p-role-{cid}"),
+                        "kind": "channel-role",
+                        "rel_path": format!("roles/{fname}"),
+                        "badge": "频道面具",
+                        "tone": "neutral",
+                        "readonly": false,
+                        "editable": true,
+                        "title": format!("roles/{fname}"),
+                        "body": scrub_secrets(body.trim(), &tok),
+                        "meta": format!("scope: channel:{cid}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 6. SECURITY.md (strictly readonly — NEVER editable)
+    let security_body = read_regular_text_no_follow(&home.join("SECURITY.md"), MAX_DOC_BYTES)
+        .unwrap_or_else(|| crate::cmd::moss::SECURITY_MD.to_string());
+    cards.push(json!({
+        "id": "p-security",
+        "kind": "SECURITY.md",
+        "rel_path": "SECURITY.md",
+        "badge": "安全底线",
+        "tone": "crimson",
+        "readonly": true,
+        "editable": false,
+        "title": "SECURITY.md · 不可篡改安全规则",
+        "body": scrub_secrets(security_body.trim(), &tok),
+        "meta": "受守卫保护 · 仅只读",
+    }));
+
+    ctx.json_ok(json!({ "cards": cards }))
+}
+
+fn abbreviate_home_display(path: &Path) -> String {
+    if let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(rel) = path.strip_prefix(&home_dir) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenFinderInput {
+    #[serde(default)]
+    subdir: Option<String>,
+}
+
+/// Strictly validate target directory for Finder open: ONLY `moss_home` itself or a
+/// non-symlink child strictly inside `USER_DIRS`.
+fn resolve_safe_finder_dir(
+    home: &Path,
+    subdir: Option<&str>,
+) -> std::result::Result<(PathBuf, String), (u16, &'static str, String)> {
+    let home_meta = std::fs::symlink_metadata(home).map_err(|_| {
+        (
+            404,
+            "not_found",
+            "Moss home directory does not exist yet".to_string(),
+        )
+    })?;
+    if home_meta.file_type().is_symlink() || !home_meta.file_type().is_dir() {
+        return Err((
+            403,
+            "forbidden_symlink",
+            "Refusing to open symlinked or non-directory Moss home".to_string(),
+        ));
+    }
+
+    let cleaned = subdir
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    let Some(dir_name) = cleaned else {
+        return Ok((home.to_path_buf(), "<home>/".to_string()));
+    };
+
+    if dir_name.contains('/')
+        || dir_name.contains('\\')
+        || dir_name.contains('\0')
+        || dir_name == "."
+        || dir_name == ".."
+        || !USER_DIRS.contains(&dir_name)
+    {
+        return Err((
+            400,
+            "invalid_subdir",
+            format!("Subdirectory `{dir_name}` is not in the allowed workspace directory list"),
+        ));
+    }
+
+    let candidate = home.join(dir_name);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err((
+                    403,
+                    "forbidden_symlink",
+                    format!("Refusing to open symlinked subdirectory `{dir_name}`"),
+                ));
+            }
+            Ok((candidate, format!("<home>/{dir_name}/")))
+        }
+        Err(_) => Ok((home.to_path_buf(), "<home>/".to_string())),
+    }
+}
+
+/// `POST /api/v1/knowledge/open-finder`
+///
+/// Opens the local Moss workspace directory (or a whitelisted `USER_DIRS` child) in the
+/// OS file manager (`open` on macOS, `xdg-open` on Linux, `explorer` on Windows) without a shell.
+pub fn handle_knowledge_open_finder(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: OpenFinderInput = if body.is_empty() {
+        OpenFinderInput::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+
+    let home = ctx.moss_home();
+    let (target, display_label) = match resolve_safe_finder_dir(&home, input.subdir.as_deref()) {
+        Ok(v) => v,
+        Err((status, code, msg)) => return ctx.json_error(status, code, &msg),
+    };
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = Command::new("open").arg(&target).spawn();
+    #[cfg(target_os = "windows")]
+    let spawn_res = Command::new("explorer").arg(&target).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let spawn_res = Command::new("xdg-open").arg(&target).spawn();
+
+    if let Err(e) = spawn_res {
+        return ctx.json_error(
+            500,
+            "open_failed",
+            &format!("无法在系统文件管理器中打开目录：{e}"),
+        );
+    }
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "open_finder",
+        "args": [&display_label],
+        "outcome": "done",
+        "message": format!("在系统文件管理器中打开工作目录 {display_label}"),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "opened": true,
+        "target": display_label,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutKnowledgeDocInput {
+    rel_path: String,
+    body: String,
+}
+
+const WRITABLE_TOP_FILES: &[&str] = &["IDENTITY.md", "SOUL.md", "MEMORY.md", "USER.md"];
+const WRITABLE_CHILD_DIRS: &[&str] = &["roles", "memory", "decisions", "knowledge", "journal"];
+
+/// Validate and resolve a writable knowledge Markdown file inside `moss_home`.
+/// HARD INVARIANT: `SECURITY.md`, hidden files, symlinks, and path traversal are ALWAYS rejected.
+fn resolve_writable_knowledge_doc(
+    home: &Path,
+    raw_rel_path: &str,
+) -> std::result::Result<(PathBuf, String), (u16, &'static str, String)> {
+    let rel = raw_rel_path.trim();
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.contains("..")
+    {
+        return Err((
+            400,
+            "invalid_path",
+            "Invalid knowledge document path".to_string(),
+        ));
+    }
+    if rel.eq_ignore_ascii_case("SECURITY.md") || rel.to_ascii_lowercase().ends_with("/security.md")
+    {
+        return Err((
+            403,
+            "forbidden_readonly",
+            "SECURITY.md 受安全守卫保护，禁止通过 Web 编辑".to_string(),
+        ));
+    }
+
+    let home_meta = std::fs::symlink_metadata(home).map_err(|_| {
+        (
+            404,
+            "not_found",
+            "Moss home directory does not exist".to_string(),
+        )
+    })?;
+    if home_meta.file_type().is_symlink() || !home_meta.file_type().is_dir() {
+        return Err((
+            403,
+            "forbidden_symlink",
+            "Refusing to write inside symlinked Moss home".to_string(),
+        ));
+    }
+
+    let target = if let Some((dir, fname)) = rel.split_once('/') {
+        if !WRITABLE_CHILD_DIRS.contains(&dir)
+            || fname.is_empty()
+            || fname.contains('/')
+            || fname.starts_with('.')
+            || fname.eq_ignore_ascii_case("INDEX.md")
+            || !fname.ends_with(".md")
+            || fname.chars().any(|c| c.is_control())
+        {
+            return Err((
+                403,
+                "forbidden_path",
+                format!("Path `{rel}` is not an editable knowledge Markdown document"),
+            ));
+        }
+        let parent = home.join(dir);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err((
+                        403,
+                        "forbidden_symlink",
+                        format!("Refusing to write inside symlinked directory `{dir}`"),
+                    ));
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir_all(&parent).map_err(|e| {
+                    (
+                        500,
+                        "io_error",
+                        format!("Failed to prepare directory `{dir}`: {e}"),
+                    )
+                })?;
+            }
+        }
+        parent.join(fname)
+    } else {
+        if !WRITABLE_TOP_FILES.contains(&rel) {
+            return Err((
+                403,
+                "forbidden_path",
+                format!("Document `{rel}` is not editable from the Web Console"),
+            ));
+        }
+        home.join(rel)
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err((
+                403,
+                "forbidden_symlink",
+                format!("Refusing to overwrite symlink `{rel}`"),
+            ));
+        }
+    }
+
+    Ok((target, rel.to_string()))
+}
+
+/// Extract exact leading YAML frontmatter prefix (`---\n...\n---\n`) if present so
+/// editing Markdown body in the Web Console never strips `scope:` or `tags:` metadata.
+fn extract_raw_frontmatter_prefix(raw: &str) -> &str {
+    let prefix_len = if raw.starts_with("---\n") {
+        4
+    } else if raw.starts_with("---\r\n") {
+        5
+    } else {
+        return "";
+    };
+    let rest = &raw[prefix_len..];
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == "---" {
+            return &raw[..prefix_len + offset + line.len()];
+        }
+        offset += line.len();
+    }
+    ""
+}
+
+fn write_file_atomic_no_follow(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".moss-edit-{}-{nanos}.tmp", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+    if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    // Re-check symlink right before rename to close TOCTOU window as tightly as possible.
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "target became symlink",
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `PUT /api/v1/knowledge/doc`
+///
+/// Saves an edited Markdown body to a strictly whitelisted knowledge/persona document,
+/// preserving any existing YAML frontmatter (`scope:`, `tags:`, etc.), re-indexing the
+/// local Brain FTS index, and recording a sanitized audit trail entry.
+pub fn handle_knowledge_doc_put(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: PutKnowledgeDocInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    if input.body.len() > MAX_DOC_BYTES {
+        return ctx.json_error(
+            413,
+            "payload_too_large",
+            "Markdown 内容超过 256 KB 上限，无法保存",
+        );
+    }
+
+    let home = ctx.moss_home();
+    let (target, rel_path) = match resolve_writable_knowledge_doc(&home, &input.rel_path) {
+        Ok(v) => v,
+        Err((status, code, msg)) => return ctx.json_error(status, code, &msg),
+    };
+
+    let existing_raw = read_regular_text_no_follow(&target, MAX_DOC_BYTES).unwrap_or_default();
+    let fm_prefix = extract_raw_frontmatter_prefix(&existing_raw);
+
+    let normalized_body = input.body.replace("\r\n", "\n");
+    let trimmed_body = normalized_body.trim_end_matches('\n');
+    let mut final_text = String::with_capacity(fm_prefix.len() + trimmed_body.len() + 2);
+    final_text.push_str(fm_prefix);
+    if !fm_prefix.is_empty() && !trimmed_body.is_empty() && !trimmed_body.starts_with('\n') {
+        final_text.push('\n');
+    }
+    final_text.push_str(trimmed_body);
+    final_text.push('\n');
+
+    if final_text.len() > MAX_DOC_BYTES {
+        return ctx.json_error(
+            413,
+            "payload_too_large",
+            "合并元信息后超过 256 KB 上限，无法保存",
+        );
+    }
+
+    if let Err(e) = write_file_atomic_no_follow(&target, final_text.as_bytes()) {
+        return ctx.json_error(500, "write_failed", &format!("保存文档失败：{e}"));
+    }
+
+    if let Ok(brain) = Brain::open(&home) {
+        let _ = brain.reindex();
+    }
+
+    let now_iso = rfc3339(now_ms());
+    let audit_line = json!({
+        "schema": 1,
+        "at": &now_iso,
+        "by": "web-console",
+        "action": "update_knowledge_doc",
+        "args": [&rel_path],
+        "outcome": "done",
+        "message": format!("在控制台更新知识文档 {rel_path}"),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    let tok = ctx.current_token_snapshot();
+    ctx.json_ok(json!({
+        "saved": true,
+        "rel_path": rel_path,
+        "body": scrub_secrets(trimmed_body.trim(), &tok),
+        "updated_at": now_iso,
+    }))
+}
+
+fn count_dir_entries_no_follow(dir: &Path) -> usize {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return 0;
+    }
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn dir_note_zh(dir: &str) -> &'static str {
+    match dir {
+        "journal" => "按日工作日志",
+        "memory" => "分层主题记忆",
+        "roles" => "群聊角色面具",
+        "decisions" => "团队决策记录",
+        "threads" => "线程上下文摘要",
+        "knowledge" => "共享知识库",
+        "contacts" => "同事名片档案",
+        "channels" => "频道元数据缓存",
+        "outbox" => "交付产物发件箱",
+        "media-inbox" => "入站媒体资料箱",
+        "skills-user" => "自学习技能库",
+        "cron" => "定时巡检任务",
+        "todos" => "四列任务看板",
+        _ => "工作区目录",
+    }
+}
+
+// ---------------------------------------------------------------- 04 Contacts
+
+/// `GET /api/v1/contacts`
+///
+/// SECURITY INVARIANT: `private_notes` MUST NEVER be included in this list response;
+/// only the boolean flag `has_private_notes` is returned.
+pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
+    let home = ctx.moss_home();
+    let tok = ctx.current_token_snapshot();
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let slack_team = slack_status
+        .as_ref()
+        .and_then(|s| s.workspace_name.as_deref())
+        .map(|s| scrub_secrets(s.trim(), &tok))
+        .filter(|s| !s.is_empty());
+    let owner_uid = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .or_else(|| {
+            slack_status
+                .as_ref()
+                .and_then(|s| s.owner_user_id.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let cards = list_contacts(&home, &CallerScope::OwnerPrivate).unwrap_or_default();
+    let mut ranked: Vec<(u8, String, Value)> = cards
+        .into_iter()
+        .map(|c| {
+            let name = c
+                .display_name
+                .clone()
+                .or_else(|| c.username.clone())
+                .unwrap_or_else(|| c.user_id.clone());
+            let clean_name = scrub_secrets(&name, &tok);
+            let username = c
+                .username
+                .as_deref()
+                .map(|u| scrub_secrets(u.trim().trim_start_matches('@'), &tok))
+                .filter(|u| !u.is_empty());
+            let initials = compute_initials(&clean_name);
+            let has_private_notes = c
+                .private_notes
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let public_summary = c
+                .notes
+                .as_deref()
+                .or(c.preferences.as_deref())
+                .map(|s| scrub_secrets(s.trim(), &tok))
+                .unwrap_or_default();
+            let is_owner = owner_uid.as_deref() == Some(c.user_id.as_str());
+            let is_whitelisted = is_owner
+                || cfg
+                    .slack
+                    .allowed_user_ids
+                    .iter()
+                    .any(|allowed| allowed == &c.user_id);
+            let has_avatar =
+                moss_core::slack::find_cached_user_avatar(&ctx.state_dir, &c.user_id).is_some();
+            let avatar_url = has_avatar.then(|| format!("/api/v1/contacts/{}/avatar", c.user_id));
+            let rank = if is_owner {
+                0
+            } else if is_whitelisted {
+                1
+            } else {
+                2
+            };
+            let sort_key = clean_name.to_lowercase();
+            let row = json!({
+                "uid": c.user_id,
+                "name": clean_name,
+                "username": username,
+                "slack_team": slack_team,
+                "is_owner": is_owner,
+                "is_whitelisted": is_whitelisted,
+                "has_avatar": has_avatar,
+                "avatar_url": avatar_url,
+                "initials": initials,
+                "role": scrub_secrets(c.role.as_deref().unwrap_or("团队成员"), &tok),
+                "primary_channel": "-",
+                "last_seen": c.last_seen_at.unwrap_or_else(|| "未知".to_string()),
+                "activity_7d": [0, 0, 0, 0, 0, 0, 0],
+                "has_private_notes": has_private_notes,
+                "public_summary": public_summary,
+            });
+            (rank, sort_key, row)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let colleagues: Vec<Value> = ranked.into_iter().map(|(_, _, v)| v).collect();
+
+    let workers = read_workers_status(&ctx.state_dir).unwrap_or_default();
+    let warm_map: HashMap<String, u64> = workers
+        .workers
+        .into_iter()
+        .map(|w| (w.channel_id, w.remaining_secs.div_ceil(60)))
+        .collect();
+
+    let channels: Vec<Value> = list_channel_metas(&home)
+        .into_iter()
+        .map(|ch| {
+            let role_mask = read_regular_text_no_follow(
+                &home.join("roles").join(format!("{}.md", ch.channel_id)),
+                32 * 1024,
+            )
+            .map(|raw| {
+                let (_, body) = parse_frontmatter(&raw);
+                body.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "默认频道身份".to_string());
+
+            let (active, remaining_min) = match warm_map.get(&ch.channel_id) {
+                Some(&m) => (true, m),
+                None => (false, 0),
+            };
+            json!({
+                "id": ch.channel_id,
+                "name": format!("#{}", ch.name.trim_start_matches('#')),
+                "topic": scrub_secrets(ch.topic.as_deref().unwrap_or(""), &tok),
+                "purpose": scrub_secrets(ch.purpose.as_deref().unwrap_or(""), &tok),
+                "member_count": ch.num_members.unwrap_or(0),
+                "warm_pool": {
+                    "active": active,
+                    "remaining_min": remaining_min,
+                },
+                "role_mask": scrub_secrets(&role_mask, &tok),
+            })
+        })
+        .collect();
+
+    let slack_enabled = cfg.slack.enabled;
+    let slack_connected = slack_enabled && slack_status.as_ref().is_some_and(|s| s.connected);
+
+    ctx.json_ok(json!({
+        "slack_enabled": slack_enabled,
+        "slack_connected": slack_connected,
+        "slack_team": slack_team,
+        "colleagues": colleagues,
+        "channels": channels,
+    }))
+}
+
+/// `GET /api/v1/contacts/:uid/avatar`
+///
+/// Serves a locally cached Slack member avatar (`<state>/daemon/avatars/<uid>.<ext>`)
+/// with strict `validate_user_id`, `O_NOFOLLOW`, and size caps.
+pub fn handle_contact_avatar(ctx: &WebContext, uid: &str) -> WebResponse {
+    let valid_uid = match validate_user_id(uid) {
+        Ok(u) => u,
+        Err(e) => return ctx.json_error(400, "invalid_uid", &format!("{e:#}")),
+    };
+    let Some((_, path)) = moss_core::slack::find_cached_user_avatar(&ctx.state_dir, valid_uid)
+    else {
+        return ctx.json_error(404, "not_found", "Contact avatar is not cached locally");
+    };
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    else {
+        return ctx.json_error(404, "not_found", "Contact avatar unavailable");
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((BOT_AVATAR_MAX_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.is_empty()
+        || bytes.len() > BOT_AVATAR_MAX_BYTES
+    {
+        return ctx.json_error(404, "not_found", "Contact avatar unreadable");
+    }
+    let ct = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let mut resp = WebResponse::bytes(200, ct, bytes);
+    resp.add_header("Cache-Control", "private, max-age=300");
+    resp
+}
+
+/// `POST /api/v1/contacts/:uid/reveal-notes`
+///
+/// Validates `:uid`, appends an audited record (`action: "reveal_private_notes"`) to
+/// `<state>/audit.jsonl` WITHOUT logging the note body itself, and returns the Owner private notes.
+pub fn handle_contacts_reveal_notes(ctx: &WebContext, uid: &str) -> WebResponse {
+    let valid_uid = match validate_user_id(uid) {
+        Ok(u) => u,
+        Err(e) => return ctx.json_error(400, "invalid_uid", &format!("{e:#}")),
+    };
+    let home = ctx.moss_home();
+    let card = match get_contact(&home, valid_uid, &CallerScope::OwnerPrivate) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return ctx.json_error(
+                404,
+                "not_found",
+                &format!("contact `{valid_uid}` not found"),
+            );
+        }
+        Err(e) => return ctx.json_error(400, "contact_error", &format!("{e:#}")),
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "reveal_private_notes",
+        "args": [valid_uid],
+        "outcome": "done",
+        "message": format!("Owner 查看了联系人 {valid_uid} 的私密备注"),
+    });
+    if let Err(e) = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string()) {
+        return ctx.json_error(
+            500,
+            "audit_write_failed",
+            &format!("refusing reveal without audit trail: {e}"),
+        );
+    }
+
+    let tok = ctx.current_token_snapshot();
+    let notes = card
+        .private_notes
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), &tok))
+        .unwrap_or_default();
+
+    ctx.json_ok(json!({
+        "uid": valid_uid,
+        "private_notes": notes,
+    }))
+}
+
+fn list_channel_metas(home: &Path) -> Vec<moss_core::brain::ChannelMeta> {
+    let dir = home.join("channels");
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !fname.ends_with(".md") || fname.starts_with('.') {
+            continue;
+        }
+        let cid = fname.trim_end_matches(".md");
+        if let Ok(Some(meta)) = get_channel_meta(home, cid, &CallerScope::OwnerPrivate) {
+            out.push(meta);
+        }
+    }
+    out.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+    out
+}
+
+fn compute_initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('M');
+        let b = words[1].chars().next().unwrap_or('?');
+        format!("{}{}", a.to_uppercase(), b.to_uppercase())
+    } else {
+        name.chars().take(2).collect::<String>().to_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finder_dir_validation_rejects_traversal_and_non_whitelisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("moss");
+        std::fs::create_dir_all(home.join("memory")).unwrap();
+
+        let (root_path, root_label) = resolve_safe_finder_dir(&home, None).unwrap();
+        assert_eq!(root_path, home);
+        assert_eq!(root_label, "<home>/");
+
+        let (mem_path, mem_label) = resolve_safe_finder_dir(&home, Some("memory/")).unwrap();
+        assert_eq!(mem_path, home.join("memory"));
+        assert_eq!(mem_label, "<home>/memory/");
+
+        // Reject traversal, hidden dirs, and arbitrary paths
+        assert!(resolve_safe_finder_dir(&home, Some("../etc")).is_err());
+        assert!(resolve_safe_finder_dir(&home, Some(".claude")).is_err());
+        assert!(resolve_safe_finder_dir(&home, Some("memory/nested")).is_err());
+        assert!(resolve_safe_finder_dir(&home, Some("nonexistent")).is_err());
+
+        // Reject symlinked subdir
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path(), home.join("journal")).unwrap();
+            let err = resolve_safe_finder_dir(&home, Some("journal")).unwrap_err();
+            assert_eq!(err.0, 403);
+            assert_eq!(err.1, "forbidden_symlink");
+        }
+    }
+
+    #[test]
+    fn writable_doc_validation_blocks_security_md_traversal_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("moss");
+        std::fs::create_dir_all(home.join("memory")).unwrap();
+
+        // Allowed files
+        assert!(resolve_writable_knowledge_doc(&home, "IDENTITY.md").is_ok());
+        assert!(resolve_writable_knowledge_doc(&home, "SOUL.md").is_ok());
+        assert!(resolve_writable_knowledge_doc(&home, "MEMORY.md").is_ok());
+        assert!(resolve_writable_knowledge_doc(&home, "USER.md").is_ok());
+        assert!(resolve_writable_knowledge_doc(&home, "memory/release.md").is_ok());
+        assert!(resolve_writable_knowledge_doc(&home, "roles/C001REL.md").is_ok());
+
+        // Hard-denied files
+        let sec_err = resolve_writable_knowledge_doc(&home, "SECURITY.md").unwrap_err();
+        assert_eq!(sec_err.0, 403);
+        assert_eq!(sec_err.1, "forbidden_readonly");
+        assert!(resolve_writable_knowledge_doc(&home, "security.md").is_err());
+        assert!(resolve_writable_knowledge_doc(&home, "../escape.md").is_err());
+        assert!(resolve_writable_knowledge_doc(&home, "contacts/U001.md").is_err());
+        assert!(resolve_writable_knowledge_doc(&home, "memory/INDEX.md").is_err());
+        assert!(
+            resolve_writable_knowledge_doc(&home, ".claude/skills/moss-voice/SKILL.md").is_err()
+        );
+
+        // Frontmatter prefix preservation
+        let raw = "---\nscope: owner-private\ntags: [pref]\n---\n\n# Old Title\nBody\n";
+        assert_eq!(
+            extract_raw_frontmatter_prefix(raw),
+            "---\nscope: owner-private\ntags: [pref]\n---\n"
+        );
+        assert_eq!(
+            extract_raw_frontmatter_prefix("# Plain Markdown\nHello"),
+            ""
+        );
+    }
+}

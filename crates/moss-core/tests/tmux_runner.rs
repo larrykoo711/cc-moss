@@ -77,7 +77,7 @@ fn rename_targets_session_id_not_name() {
     t.rename_session("$3", "h_job-b").unwrap();
     assert_eq!(
         t.runner().calls.borrow()[0],
-        ["rename-session", "-t", "$3", "h_job-b"]
+        ["rename-session", "-t", "$3", "--", "h_job-b"]
     );
 }
 

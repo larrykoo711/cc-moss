@@ -11,12 +11,20 @@ enum WelcomeSheets {
         NSApp.setActivationPolicy(.prohibited)
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let model = AppModel(client: MossClient(executable: "/demo/cc-moss", runner: CannedRunner(stdout: Data())))
-        let plan = InstallPlan(schema: 1, parts: [
-            .init(part: "hooks", state: .changes, summary: nil),
-            .init(part: "tmux", state: .ready, summary: nil),
-            .init(part: "starship", state: .ready, summary: nil),
-            .init(part: "shell", state: .changes, summary: nil),
-        ])
+        let plan = InstallPlan(
+            schema: 1,
+            parts: [
+                .init(part: "hooks", state: .changes, summary: nil),
+                .init(part: "tmux", state: .ready, summary: nil),
+                .init(part: "starship", state: .ready, summary: nil),
+                .init(part: "shell", state: .changes, summary: nil),
+            ],
+            agents: [
+                .init(id: "claude", installed: true, path: "/usr/local/bin/claude"),
+                .init(id: "agy", installed: true, path: "/usr/local/bin/agy"),
+            ],
+            missingTools: []
+        )
         for (lang, dark) in [(Lang.zh, false), (Lang.zh, true), (Lang.en, false), (Lang.en, true)] {
             L.lang = lang
             let tag = "\(lang == .zh ? "zh" : "en")-\(dark ? "dark" : "light")"
@@ -27,9 +35,9 @@ enum WelcomeSheets {
             }
             // The shortcut step once you've tried it: keys up, the panel in miniature.
             let tried = WelcomeStage(step: .shortcut, dark: dark, hits: 1, still: 2.0)
-                .frame(width: 380, height: 496)
+                .frame(width: 380, height: WelcomeView.size.height - 24)
                 .background(Theme.surface(dark ? .dark : .light).opacity(1))
-            PetSheets.snapshot(tried, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-4-tried-\(tag).png"))
+            PetSheets.snapshot(tried, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-5-tried-\(tag).png"))
         }
         exit(0)
     }

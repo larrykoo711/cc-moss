@@ -26,6 +26,14 @@ pub fn context_for_source(source: &LaunchSource) -> Result<Context> {
         .with_source_identity(source))
 }
 
+pub fn agy_context() -> Result<Context> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(Error::Unavailable)?;
+    let roots: Vec<PathBuf> = moss_core::agent::agy::config_dir().into_iter().collect();
+    Ok(Context::new(home, roots)?.with_config_file(moss_core::config::config_path())?)
+}
+
 pub fn source(slot: &Slot) -> LaunchSource {
     slot.provider_started
         .as_deref()
@@ -35,10 +43,12 @@ pub fn source(slot: &Slot) -> LaunchSource {
 }
 
 pub fn for_slot(slot: &Slot) -> Result<ValidatedWorkingDirectory> {
-    Ok(policy::check(
-        Path::new(&slot.cwd),
-        &context_for_source(&source(slot))?,
-    )?)
+    let context = if slot.agent == "agy" {
+        agy_context()?
+    } else {
+        context_for_source(&source(slot))?
+    };
+    Ok(policy::check(Path::new(&slot.cwd), &context)?)
 }
 
 pub fn code(error: &anyhow::Error) -> &'static str {
@@ -178,14 +188,19 @@ impl Checks {
         )
     }
     pub fn session(&mut self, slot: &Slot) -> serde_json::Value {
-        let source = source(slot);
-        let resolved = source != LaunchSource::Unknown;
-        // 基础检查不把Unknown变成启动授权；最终入口仍要求明确source。
-        let context = context_for_source(if resolved {
-            &source
+        let (context, resolved) = if slot.agent == "agy" {
+            (agy_context(), true)
         } else {
-            &LaunchSource::Unset
-        });
+            let source = source(slot);
+            let resolved = source != LaunchSource::Unknown;
+            // 基础检查不把Unknown变成启动授权；最终入口仍要求明确source。
+            let context = context_for_source(if resolved {
+                &source
+            } else {
+                &LaunchSource::Unset
+            });
+            (context, resolved)
+        };
         let mut value = self.result(Path::new(&slot.cwd), context, resolved);
         value
             .as_object_mut()

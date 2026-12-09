@@ -38,9 +38,67 @@ jobs:
           path: THIRD-PARTY-LICENSES.toml
           if-no-files-found: error
 
+  console:
+    name: web console bundle
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/console
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/console/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --prod --registry=https://registry.npmjs.org
+      - run: pnpm lint:all
+      - run: pnpm build
+      - name: Collect third-party console licenses
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { writeFileSync } from "node:fs";
+            const data = JSON.parse(execFileSync("pnpm", ["licenses", "list", "--prod", "--json"], { encoding: "utf8" }));
+            const rows = new Map();
+            for (const [lic, pkgs] of Object.entries(data)) {
+              for (const p of pkgs) {
+                for (const v of p.versions || ["unknown"]) {
+                  rows.set(`${p.name}@${v}`, { name: p.name, version: v, license: p.license || lic, homepage: p.homepage || "" });
+                }
+              }
+            }
+            const lines = [
+              "# Third-party production JS licenses bundled in the embedded Web Console",
+              "",
+              ...[...rows.values()]
+                .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version))
+                .map((r) => `${r.name}@${r.version} | ${r.license}${r.homepage ? " | " + r.homepage : ""}`),
+              "",
+            ];
+            writeFileSync("THIRD-PARTY-LICENSES-CONSOLE.txt", lines.join("\n"));
+          '
+          test -s THIRD-PARTY-LICENSES-CONSOLE.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: console-dist
+          path: apps/console/dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: console-licenses
+          path: apps/console/THIRD-PARTY-LICENSES-CONSOLE.txt
+          if-no-files-found: error
+
   build:
     name: build ${{ matrix.target }}
-    needs: licenses
+    needs: [licenses, console]
     strategy:
       fail-fast: false
       matrix:
@@ -71,11 +129,20 @@ jobs:
           want="${TAG#v}"
           have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$want" = "$have" ] || { echo "tag $TAG but Cargo.toml says $have"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          name: console-dist
+          path: apps/console/dist
       - name: Build
         run: cargo build --release --locked -p cc-moss --target ${{ matrix.target }}
       - name: Smoke test
         if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
-        run: ./target/${{ matrix.target }}/release/cc-moss --version | tee /dev/stderr | grep -q "^cc-moss "
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(./target/${{ matrix.target }}/release/cc-moss --version)"
+          echo "$out"
+          grep -q "^cc-moss " <<<"$out"
       - name: Build the menubar app
         if: matrix.app_arch
         run: |
@@ -84,6 +151,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: third-party-licenses
+      - uses: actions/download-artifact@v8
+        with:
+          name: console-licenses
       - name: Package
         shell: bash
         env:
@@ -93,7 +163,7 @@ jobs:
           # A dry run of a branch like feature/x must not put a slash in the name.
           name="cc-moss-${TAG//\//-}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/cc-moss" LICENSE THIRD-PARTY-LICENSES.toml README.md README.en.md CHANGELOG.md "dist/$name/"
+          cp "target/${{ matrix.target }}/release/cc-moss" LICENSE THIRD-PARTY-LICENSES.toml THIRD-PARTY-LICENSES-CONSOLE.txt README.md README.en.md CHANGELOG.md "dist/$name/"
           if [ -n "${{ matrix.app_arch }}" ]; then
             cp -R apps/macos/build/cc-moss.app "dist/$name/"
           fi
@@ -217,11 +287,13 @@ jobs:
             # Listed first: grep -q closing the pipe early would fail it.
             files="$(tar -tzf "$name.tar.gz")"
             if grep -q '/\._' <<<"$files"; then echo "$name has ._ files"; exit 1; fi
+            grep -qx "$name/THIRD-PARTY-LICENSES-CONSOLE.txt" <<<"$files"
           done
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             files="$(tar -tzf "cc-moss-$tag-$t.tar.gz")"
             if grep -q 'cc-moss.app' <<<"$files"; then echo "$t must not carry the app"; exit 1; fi
             grep -qx "cc-moss-$tag-$t/cc-moss" <<<"$files"
+            grep -qx "cc-moss-$tag-$t/THIRD-PARTY-LICENSES-CONSOLE.txt" <<<"$files"
           done
       - name: Formula
         shell: bash

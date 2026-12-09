@@ -156,8 +156,9 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
     let process = slot.pid.map_or(Liveness::Unknown, |pid| {
         proc::liveness(pid, slot.pid_start.as_deref())
     });
-    let status = slot.effective_status(proc::is_alive);
-    let background = status == Status::Running
+    let status = crate::reconcile::slot_effective_status(&slot);
+    let background = slot.agent == "claude"
+        && status == Status::Running
         && slot.tmux.is_none()
         && super::attach::background_job(&slot).is_some();
     let refused = if background && !slot.is_moss() {
@@ -187,7 +188,13 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
     if let Some(name) = &named {
         preview.name = Some(name.clone());
     }
-    if let Err(error) = super::restart::resume_argv("claude", &preview, false) {
+    let config = Config::load()?;
+    let resume_check = if preview.agent == "agy" {
+        super::restart::agy_resume_argv("agy", &preview, &config)
+    } else {
+        super::restart::resume_argv("claude", &preview, false)
+    };
+    if let Err(error) = resume_check {
         say(
             json!({"schema":1,"result":"refused","reason":"config-source","message":error.to_string()}),
             error.to_string(),
@@ -225,7 +232,6 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
         );
         return Ok(true);
     }
-    let config = Config::load()?;
     let mut launcher = Launcher::new(&config)?.quiet();
     if let Err(error) = moss_core::working_directory::recheck(&working) {
         say(
@@ -301,9 +307,12 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
     };
     let started = Instant::now();
     let mut fresh = reread()?;
-    while fresh.status == Status::Running && started.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(100));
-        fresh = reread()?;
+    // AGY has no SessionEnd hook, so skip waiting for a SessionEnd write.
+    if slot.agent != "agy" {
+        while fresh.status == Status::Running && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(100));
+            fresh = reread()?;
+        }
     }
     if fresh.cwd != slot.cwd {
         return fail(moss_core::working_directory::Error::Changed.to_string());

@@ -10,31 +10,37 @@ struct MossSettings: View {
     var demo: DaemonCheck?
     var mossDemo: MossCheck?
     @State private var check: DaemonCheck = .checking
+    @State private var refreshing = false
     @State private var starting = false
     @State private var problem: String?
+    @State private var liveMode: MossMode?
 
     private var shown: DaemonCheck { demo ?? check }
+    private var currentMode: MossMode {
+        mossDemo?.status?.mode ?? liveMode ?? model.mossDesk.status?.mode ?? .steward
+    }
 
     private var detail: String {
         if let problem { return problem }
         if case .failed(let why) = shown { return why }
-        return L.t("It starts when you log in, and comes back on its own if it stops. It starts Moss and keeps it running.",
-                   "登录时自动启动，意外退出也会自己回来。Moss 由它启动和照看。")
+        return L.t("Starts at login and keeps Moss running.",
+                   "登录时自动启动，在后台替你守着 Moss。")
     }
 
     var body: some View {
-        MossCard(model: model, demo: mossDemo)
+        MossCard(model: model, demo: mossDemo, onModeChange: { liveMode = $0 })
+        HostReadinessCard(model: model, mode: currentMode, demo: demo != nil || mossDemo != nil)
         MossCheckupCard(model: model, demo: demo != nil || mossDemo != nil)
         MossSearchCard(model: model, demo: demo != nil || mossDemo != nil)
-        SettingsCard(title: L.t("Background service", "后台服务")) {
+        SettingsCard(title: L.t("Background Service", "后台服务")) {
             CardRow(title: shown.line(),
                     detail: detail,
                     divider: false) {
                 control
             }
         }
-        Text(L.t("You rarely need to touch it. To stop it, and Moss with it, run cc-moss daemon stop in Terminal; it stays off until you start it again.",
-                 "一般不用管它。真要停掉（Moss 也会一起停），在终端运行 cc-moss daemon stop；之后会一直停着，直到你再启动。"))
+        Text(L.t("You rarely need to touch this. It restarts on its own if it stops.",
+                 "平时不用管它，意外停了也会自己重新跑起来。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -43,7 +49,11 @@ struct MossSettings: View {
                 guard demo == nil else { return }
                 while !Task.isCancelled {
                     await refresh()
-                    try? await Task.sleep(for: .seconds(5))
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        break
+                    }
                 }
             }
     }
@@ -65,8 +75,11 @@ struct MossSettings: View {
     }
 
     private func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
         guard let client = model.client else {
-            check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            check = .failed(L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。"))
             return
         }
         do {
@@ -94,23 +107,107 @@ struct MossSettings: View {
     }
 }
 
-/// The Moss card: its status line and the switch. Off means cc-moss ends it
-/// and leaves it off; nothing else in the app can end it.
+/// The Moss card: its status line and switch, assistant backend, permission mode,
+/// quick entry points, and macOS Documents TCC guidance when missing.
 private struct MossCard: View {
     let model: AppModel
     var demo: MossCheck?
+    var onModeChange: (MossMode) -> Void = { _ in }
     @State private var check: MossCheck = .checking
-    @State private var on = true
+    @State private var refreshing = false
+    @State private var on: Bool
     @State private var busy = false
     @State private var problem: String?
+    @State private var backend: AgentKind
+    @State private var agentStatuses: [AgentKind: InstallPlan.AgentStatus] = [:]
+    @State private var checkingBackend = false
+    @State private var loginNeededAgent: AgentKind?
+    @State private var pendingBackend: AgentKind?
+    @State private var switchingBackend = false
+    @State private var backendProblem: String?
+    @State private var mode: MossMode
+    @State private var confirmingHostMode = false
+    @State private var savingMode = false
+    @State private var switchingMode: MossMode?
+    @State private var switchingModeUntil: Date?
+    @State private var modeProblem: String?
+
+    init(model: AppModel, demo: MossCheck? = nil, onModeChange: @escaping (MossMode) -> Void = { _ in }) {
+        self.model = model
+        self.demo = demo
+        self.onModeChange = onModeChange
+        let initial = demo?.status ?? model.mossDesk.status
+        _on = State(initialValue: initial?.enabled ?? true)
+        _backend = State(initialValue: initial?.backend ?? .claude)
+        _mode = State(initialValue: initial?.mode ?? .steward)
+    }
 
     private var shown: MossCheck { demo ?? check }
+    private var currentBackend: AgentKind { demo?.status?.backend ?? backend }
+    private var currentMode: MossMode { demo?.status?.mode ?? mode }
+
+    private var statusDetail: String {
+        if let problem { return problem }
+        if let statusProblem = shown.status?.problem() { return statusProblem }
+        return switch currentBackend {
+        case .claude:
+            L.t("Watches your sessions using your Claude Code account; idle time costs nothing.",
+                "一直在线的小助手，用你的 Claude Code 账号照看会话，闲着不花额度。")
+        case .agy:
+            L.t("Watches your sessions using your Antigravity account; idle time costs nothing.",
+                "一直在线的小助手，用你的 Antigravity 账号照看会话，闲着不花额度。")
+        }
+    }
+
+    private var backendDetail: String {
+        if checkingBackend {
+            return L.t("Checking assistant status…", "正在检查助手状态…")
+        }
+        if switchingBackend {
+            return L.t("Switching assistant and restarting Moss…", "正在切换助手并重启 Moss…")
+        }
+        if let backendProblem { return backendProblem }
+        return L.t("Switching restarts Moss automatically. Memory stays intact.",
+                   "切换会自动重启 Moss，记忆都会保留。")
+    }
+
+    private var modeDetail: String {
+        if savingMode || switchingMode != nil {
+            return L.t("Saving permission mode…", "正在保存权限模式…")
+        }
+        if let modeProblem { return modeProblem }
+        return L.t("Steward watches sessions; Host allows remote control.",
+                   "管家只管会话；主人可远程管理这台 Mac。")
+    }
+
+    private var backendBinding: Binding<AgentKind> {
+        Binding(
+            get: { currentBackend },
+            set: { next in
+                guard demo == nil, !switchingBackend, !checkingBackend,
+                      MossSwitchPolicy.backendSwitchRequiresRestart(from: currentBackend, to: next) else { return }
+                prepareBackendSwitch(to: next)
+            }
+        )
+    }
+
+    private var modeBinding: Binding<MossMode> {
+        Binding(
+            get: { currentMode },
+            set: { next in
+                guard demo == nil, !savingMode, next != currentMode else { return }
+                if MossSwitchPolicy.modeSwitchRequiresConfirmation(from: currentMode, to: next) {
+                    confirmingHostMode = true
+                } else {
+                    applyMode(next)
+                }
+            }
+        )
+    }
 
     var body: some View {
         SettingsCard(title: "Moss") {
-            CardRow(title: shown.line(),
-                    detail: problem ?? shown.status?.problem() ?? L.t("An always-on helper that looks after your sessions and answers your questions. It uses your own Claude Code account, and costs nothing while it waits.",
-                                           "一直在线的小助手，帮你照看会话、回答问题。它用你自己的 Claude Code 账号，没事做时不花额度。")) {
+            CardRow(title: shown.line(), detail: statusDetail) {
                 if busy {
                     ProgressView().controlSize(.small)
                 } else {
@@ -123,6 +220,29 @@ private struct MossCard: View {
                         .onChange(of: on) { _, value in
                             if value != shown.status?.enabled { set(value) }
                         }
+                }
+            }
+            CardRow(title: L.t("Moss assistant", "Moss 使用的助手"), detail: backendDetail) {
+                if switchingBackend || checkingBackend {
+                    ProgressView().controlSize(.small)
+                } else {
+                    HStack(spacing: 8) {
+                        if let agent = loginNeededAgent {
+                            SoftButton(title: L.t("Sign In", "去登录"), icon: "terminal", prominent: true) {
+                                model.openAgentLogin(agent)
+                            }
+                        }
+                        AgentSlidingSwitch(selection: backendBinding, style: .compact)
+                            .disabled(model.client == nil && demo == nil)
+                    }
+                }
+            }
+            CardRow(title: L.t("Permission mode", "权限模式"), detail: modeDetail) {
+                if savingMode {
+                    ProgressView().controlSize(.small)
+                } else {
+                    MossModeSlidingSwitch(selection: modeBinding)
+                        .disabled(model.client == nil && demo == nil)
                 }
             }
             CardRow(title: L.t("Talk to Moss", "和 Moss 聊聊"),
@@ -148,25 +268,127 @@ private struct MossCard: View {
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
-            .onAppear { if let s = demo?.status { on = s.enabled } }
-            .task(id: model.cliPath) {
-                guard demo == nil else { return }
-                while !Task.isCancelled {
-                    await refresh()
-                    try? await Task.sleep(for: .seconds(5))
+            .onAppear {
+                if let s = demo?.status {
+                    withTransaction(Transaction(animation: nil)) {
+                        on = s.enabled
+                        backend = s.backend
+                        mode = s.mode
+                    }
                 }
             }
+            .onChange(of: mode) { _, new in
+                onModeChange(new)
+            }
+            .task(id: model.cliPath) {
+                guard demo == nil else { return }
+                await loadConfig()
+                while !Task.isCancelled {
+                    await refresh()
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        break
+                    }
+                }
+            }
+            .alert(
+                L.t("Switch Moss assistant?", "切换 Moss 使用的助手？"),
+                isPresented: Binding(
+                    get: { pendingBackend != nil },
+                    set: { if !$0 { pendingBackend = nil } }
+                ),
+                presenting: pendingBackend
+            ) { target in
+                let running = shown.status?.running ?? true
+                Button(running ? L.t("Switch and Restart", "切换并重启") : L.t("Switch", "切换")) {
+                    pendingBackend = nil
+                    switchBackend(to: target)
+                }
+                Button(L.t("Cancel", "取消"), role: .cancel) {
+                    pendingBackend = nil
+                }
+            } message: { target in
+                if shown.status?.running ?? true {
+                    Text(L.t("Switching to \(target.displayName) restarts Moss automatically. Its memory and files stay intact.",
+                             "切换到 \(target.displayName) 后会自动重启 Moss，历史记忆与档案都会保留。"))
+                } else {
+                    Text(L.t("Moss will use \(target.displayName) next time it starts. Its memory and files stay intact.",
+                             "下次启动时，Moss 会改用 \(target.displayName)，历史记忆与档案都会保留。"))
+                }
+            }
+            .sheet(isPresented: $confirmingHostMode) {
+                HostModeSetupSheet(model: model) { _, _ in
+                    mode = .host
+                    switchingMode = .host
+                    switchingModeUntil = Date().addingTimeInterval(15)
+                    modeProblem = nil
+                    onModeChange(.host)
+                    Task {
+                        await refresh()
+                        await model.refreshMossStatus()
+                    }
+                }
+            }
+        if let notice = shown.status?.blockedNotice() {
+            MossSettingsBlockedBanner(notice: notice, demo: demo != nil) {
+                model.openMossWindow()
+            }
+        }
+        if shown.status?.tccDocumentsAccess == false {
+            MossTccBanner(demo: demo != nil)
+        }
+    }
+
+    private func loadConfig() async {
+        guard let client = model.client else { return }
+        async let loadedBackend = client.mossBackend()
+        async let loadedMode = client.mossMode()
+        async let plan = try? client.installPlan()
+        let b = await loadedBackend
+        let m = await loadedMode
+        let p = await plan
+        withTransaction(Transaction(animation: nil)) {
+            if !switchingBackend { backend = b }
+            if !savingMode && switchingMode == nil {
+                mode = m
+                onModeChange(m)
+            }
+            if let p, p.agents != nil {
+                var map: [AgentKind: InstallPlan.AgentStatus] = [:]
+                for kind in AgentKind.allCases {
+                    if let st = p.agentStatus(for: kind) { map[kind] = st }
+                }
+                agentStatuses = map
+            }
+        }
     }
 
     private func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
         guard let client = model.client else {
-            check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            check = .failed(L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。"))
             return
         }
         do {
             let status = try await client.mossStatus()
             check = .known(status)
+            model.mossDesk.update(status: status)
             if !busy { on = status.enabled }
+            if !switchingBackend { backend = status.backend }
+            if !savingMode {
+                if let target = switchingMode {
+                    if status.mode == target || (switchingModeUntil.map { Date() >= $0 } ?? true) {
+                        switchingMode = nil
+                        switchingModeUntil = nil
+                        mode = status.mode
+                    }
+                } else {
+                    mode = status.mode
+                }
+            }
         } catch {
             check = .failed(AppModel.describe(error))
         }
@@ -185,8 +407,546 @@ private struct MossCard: View {
                     : L.t("Didn't turn off: \(error)", "没能关掉：\(error)")
             }
             await refresh()
+            await model.refreshMossStatus()
             busy = false
         }
+    }
+
+    /// Verifies the target assistant is both installed and signed in before
+    /// showing the restart confirmation dialog, so switching never knocks Moss
+    /// into a broken or unauthenticated state.
+    private func prepareBackendSwitch(to target: AgentKind) {
+        guard let client = model.client, demo == nil, !checkingBackend, !switchingBackend else { return }
+        checkingBackend = true
+        backendProblem = nil
+        loginNeededAgent = nil
+        Task {
+            defer { checkingBackend = false }
+            let livePlan = try? await client.installPlan()
+            if let livePlan, livePlan.agents != nil {
+                var map: [AgentKind: InstallPlan.AgentStatus] = [:]
+                for kind in AgentKind.allCases {
+                    if let st = livePlan.agentStatus(for: kind) { map[kind] = st }
+                }
+                agentStatuses = map
+            }
+            if let status = agentStatuses[target] {
+                if !status.installed {
+                    backendProblem = L.t("\(target.displayName) isn't installed on this Mac yet.",
+                                         "这台 Mac 还没安装 \(target.displayName)。")
+                    return
+                }
+                if status.needsLogin {
+                    loginNeededAgent = target
+                    backendProblem = L.t("Sign in to \(target.displayName) first.",
+                                         "请先登录 \(target.displayName)，再切换。")
+                    return
+                }
+            }
+            pendingBackend = target
+        }
+    }
+
+    private func switchBackend(to target: AgentKind) {
+        guard let client = model.client, demo == nil, !switchingBackend else { return }
+        let shouldRestart = shown.status?.running ?? true
+        switchingBackend = true
+        backendProblem = nil
+        loginNeededAgent = nil
+        Task {
+            do {
+                try await client.switchMossBackend(target, restartIfRunning: shouldRestart)
+                backend = target
+                backendProblem = nil
+            } catch {
+                backendProblem = L.t("Couldn't switch: \(AppModel.describe(error))",
+                                     "没能切换：\(AppModel.describe(error))")
+            }
+            await refresh()
+            await model.refreshMossStatus()
+            switchingBackend = false
+        }
+    }
+
+    private func applyMode(_ next: MossMode) {
+        guard let client = model.client, demo == nil, !savingMode else { return }
+        let previous = mode
+        savingMode = true
+        switchingMode = next
+        switchingModeUntil = Date().addingTimeInterval(15)
+        mode = next
+        modeProblem = nil
+        Task {
+            do {
+                try await client.setMossMode(next)
+                modeProblem = nil
+            } catch {
+                mode = previous
+                switchingMode = nil
+                switchingModeUntil = nil
+                modeProblem = L.t("Couldn't save: \(AppModel.describe(error))",
+                                  "没能保存：\(AppModel.describe(error))")
+            }
+            savingMode = false
+            await refresh()
+            await model.refreshMossStatus()
+        }
+    }
+}
+
+/// Calm banner shown in Settings › Moss when Moss is blocked on sign-in or a terminal prompt.
+private struct MossSettingsBlockedBanner: View {
+    let notice: MossBlockedNotice
+    var demo = false
+    let onOpen: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
+                Image(systemName: "person.badge.key.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.amber)
+            }
+            .frame(width: 24, height: 24)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.system(size: 13, weight: .medium))
+                Text(notice.detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            SoftButton(title: notice.button, icon: "terminal", prominent: true) {
+                if !demo { onOpen() }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Calm macOS TCC guidance banner shown when Moss cannot enumerate `~/Documents`.
+private struct MossTccBanner: View {
+    var demo = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.amber)
+            }
+            .frame(width: 24, height: 24)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L.t("Documents folder access needed", "需要访问文稿文件夹"))
+                    .font(.system(size: 13, weight: .medium))
+                Text(L.t("Allow Full Disk Access in System Settings so Moss can open folders there.",
+                         "去系统设置打开完全磁盘访问权限，Moss 才能查看其中的工作区。"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
+                if !demo {
+                    NSWorkspace.shared.open(Opener.fullDiskAccessSettings)
+                }
+            }
+            .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Settings › Moss › Always-On Mac: sleep prevention, optional boot auto-restore,
+/// and live readiness checks mapped to plain human wording via `HostReadinessPresenter`.
+/// Expanded in Host mode; tucked behind a quiet disclosure row in Steward mode.
+private struct HostReadinessCard: View {
+    let model: AppModel
+    let mode: MossMode
+    var demo = false
+
+    @State private var expandedInSteward = false
+    @State private var hoverDisclosure = false
+    @State private var preventSleep = false
+    @State private var autoRestoreOnBoot = false
+    @State private var loadedFlags = false
+    @State private var savingFlags: Set<String> = []
+    @State private var flagProblem: String?
+    @State private var readiness: HostReadiness?
+    @State private var checking = false
+    @State private var startingDaemon = false
+    @State private var checkError: String?
+    @State private var copiedPower = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @Environment(\.colorScheme) private var scheme
+
+    private var isVisible: Bool { mode == .host || expandedInSteward }
+
+    private var shownReadiness: HostReadiness? {
+        if demo { return Self.demoFixture }
+        return readiness
+    }
+
+    var body: some View {
+        SettingsCard(title: L.t("Always-On Mac", "常开设备与重启恢复")) {
+            if !isVisible {
+                stewardDisclosure
+            } else {
+                if mode == .steward {
+                    stewardDisclosure
+                    Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                }
+                CardRow(
+                    title: L.t("Keep Mac awake", "防止 Mac 休眠"),
+                    detail: L.t("Keeps this Mac awake while cc-moss runs.",
+                                "运行时不让电脑自动休眠。")
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { preventSleep },
+                        set: { next in
+                            guard loadedFlags, !demo, next != preventSleep else { return }
+                            saveFlag(HostReadiness.preventSleepKey, next) { preventSleep = next }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .cursor(.pointingHand)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.preventSleepKey))
+                }
+                CardRow(
+                    title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
+                    detail: L.t("Brings interrupted sessions back after you restart and sign in.",
+                                "重启登录后自动找回中断的会话。")
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { autoRestoreOnBoot },
+                        set: { next in
+                            guard loadedFlags, !demo, next != autoRestoreOnBoot else { return }
+                            saveFlag(HostReadiness.autoRestoreOnBootKey, next) { autoRestoreOnBoot = next }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .cursor(.pointingHand)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.autoRestoreOnBootKey))
+                }
+                readinessSection
+            }
+        }
+        if let flagProblem, isVisible {
+            Text(flagProblem)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.amberText(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+        }
+        Color.clear
+            .frame(height: 0)
+            .task(id: "\(model.cliPath ?? "")-\(mode.rawValue)-\(isVisible)") {
+                guard !demo, isVisible else { return }
+                await refresh()
+            }
+            .onDisappear {
+                copyResetTask?.cancel()
+            }
+    }
+
+    private var stewardDisclosure: some View {
+        Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                expandedInSteward.toggle()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L.t("Always-on Mac options", "常开设备选项"))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.primary)
+                    Text(L.t("Keep awake, restart recovery, and readiness.",
+                             "防休眠、重启恢复与本机就绪检查。"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.caption)
+                }
+                Spacer(minLength: 12)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(expandedInSteward ? 90 : 0))
+            }
+            .padding(12)
+            .frame(minHeight: 46)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(hoverDisclosure ? Color.primary.opacity(0.035) : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .handCursor()
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hoverDisclosure = inside } }
+    }
+
+    private var readinessSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(L.t("Readiness", "本机状态"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                SoftButton(title: L.t("Refresh", "刷新"), icon: Icons.refresh) {
+                    guard !demo else { return }
+                    Task { await refresh() }
+                }
+                .disabled(checking || demo)
+            }
+
+            if checking, shownReadiness == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L.t("Checking this Mac…", "正在检查本机状态…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else if let r = shownReadiness {
+                let items = HostReadinessPresenter.visibleChecks(
+                    from: r,
+                    liveFullDiskAccess: demo ? nil : PermissionCenter.shared.fullDiskAccess
+                )
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(items) { item in
+                        checkRow(item)
+                    }
+                    if let recovery = r.lastBootRecovery {
+                        bootRecoveryRow(recovery)
+                    }
+                }
+            } else if let checkError {
+                Text(checkError)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.amberText(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+    }
+
+    private func checkRow(_ item: HostCheckDisplay) -> some View {
+        let dotColor: Color = switch item.status {
+        case .ok: Theme.okText(scheme)
+        case .warn: Theme.amber
+        case .unknown: Color.secondary.opacity(0.45)
+        }
+        return HStack(alignment: .center, spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(item.label)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary)
+            Text(item.statusText)
+                .font(.system(size: 12))
+                .foregroundStyle(item.status == .warn ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if let action = item.action {
+                checkActionButton(action)
+            }
+        }
+        .frame(minHeight: 24)
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func checkActionButton(_ action: HostCheckDisplay.Action) -> some View {
+        switch action {
+        case .openFullDiskAccess:
+            SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
+                if !demo { NSWorkspace.shared.open(Opener.fullDiskAccessSettings) }
+            }
+            .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
+
+        case .openFilesAndFolders:
+            SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
+                if !demo { NSWorkspace.shared.open(Opener.filesAndFoldersSettings) }
+            }
+            .tip(L.t("Privacy & Security › Files & Folders", "隐私与安全性 › 文件和文件夹"))
+
+        case .startDaemon:
+            if startingDaemon {
+                ProgressView().controlSize(.small)
+            } else {
+                SoftButton(title: L.t("Start", "启动"), icon: "play.fill", prominent: true) {
+                    startDaemon()
+                }
+                .disabled(model.client == nil || demo)
+            }
+
+        case .copyPowerCommand(let cmd):
+            SoftButton(
+                title: copiedPower ? L.t("Copied", "已复制") : L.t("Copy Power Command", "复制电源命令"),
+                icon: copiedPower ? Icons.copied : Icons.copy
+            ) {
+                copyPowerCommand(cmd)
+            }
+            .tip(cmd)
+        }
+    }
+
+    private func bootRecoveryRow(_ recovery: HostReadiness.BootRecovery) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(bootRecoveryLine(recovery))
+                .font(.system(size: 11.5))
+                .foregroundStyle(recovery.failed > 0 ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(.secondary))
+        }
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func bootRecoveryLine(_ recovery: HostReadiness.BootRecovery) -> String {
+        let base = L.t(
+            "Last restart recovery: \(recovery.restored)/\(recovery.attempted) restored",
+            "上次重启恢复：已找回 \(recovery.restored)/\(recovery.attempted)"
+        )
+        let failedPart = recovery.failed > 0
+            ? L.t(" (\(recovery.failed) couldn't restore)", "（\(recovery.failed) 个未找回）")
+            : ""
+        if let at = recovery.at {
+            let formatted = DateFormatter.localizedString(from: at, dateStyle: .short, timeStyle: .short)
+            return "\(base)\(failedPart) · \(formatted)"
+        }
+        return base + failedPart
+    }
+
+    private func copyPowerCommand(_ command: String) {
+        copyResetTask?.cancel()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        copiedPower = true
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            copiedPower = false
+        }
+    }
+
+    private func startDaemon() {
+        guard !demo, let client = model.client, !startingDaemon else { return }
+        startingDaemon = true
+        Task {
+            do {
+                try await client.startDaemon()
+                flagProblem = nil
+            } catch {
+                flagProblem = L.t("Didn't start: \(AppModel.describe(error))", "没能启动：\(AppModel.describe(error))")
+            }
+            startingDaemon = false
+            await refresh()
+        }
+    }
+
+    private func refresh() async {
+        guard !demo, !checking, let client = model.client else { return }
+        checking = true
+        defer { checking = false }
+
+        do {
+            let fresh = try await client.hostCheck()
+            readiness = fresh
+            checkError = nil
+            if !savingFlags.contains(HostReadiness.preventSleepKey) {
+                preventSleep = fresh.preventSleep
+            }
+            if !savingFlags.contains(HostReadiness.autoRestoreOnBootKey) {
+                autoRestoreOnBoot = fresh.autoRestoreOnBoot
+            }
+            loadedFlags = true
+        } catch {
+            // Fall back to reading config keys directly if `host check` isn't in an older CLI.
+            if savingFlags.isEmpty {
+                let sleepRaw = try? await client.config(HostReadiness.preventSleepKey)
+                let restoreRaw = try? await client.config(HostReadiness.autoRestoreOnBootKey)
+                preventSleep = HostReadiness.boolValue(sleepRaw, default: false)
+                autoRestoreOnBoot = HostReadiness.boolValue(restoreRaw, default: false)
+                loadedFlags = sleepRaw != nil || restoreRaw != nil
+            }
+            checkError = L.t(
+                "Update cc-moss to see readiness checks here.",
+                "升级 cc-moss 后就能在这里查看本机状态。"
+            )
+        }
+    }
+
+    private func saveFlag(_ key: String, _ value: Bool, onSaved: @escaping () -> Void) {
+        guard loadedFlags, !demo, let client = model.client else { return }
+        savingFlags.insert(key)
+        flagProblem = nil
+        Task {
+            do {
+                try await client.setConfig(key, value ? "true" : "false")
+                onSaved()
+                flagProblem = nil
+            } catch {
+                flagProblem = L.t("Couldn't save: \(AppModel.describe(error))", "没能保存：\(AppModel.describe(error))")
+            }
+            savingFlags.remove(key)
+            await refresh()
+        }
+    }
+
+    private static var demoFixture: HostReadiness {
+        HostReadiness(
+            schema: 1,
+            mode: .host,
+            preventSleep: true,
+            caffeinateActive: true,
+            autoRestoreOnBoot: false,
+            autoRestoreLimit: 8,
+            tuneCommand: "sudo pmset -a sleep 0 autorestart 1 womp 1",
+            lastBootRecovery: nil,
+            checks: [
+                .init(id: "power", status: .ok, summary: "AC Power tuned"),
+                .init(id: "keep_awake", status: .ok, summary: "caffeinate running"),
+                .init(id: "daemon_launchd", status: .ok, summary: "LaunchAgent running"),
+                .init(id: "filevault_autologin", status: .warn, summary: "FileVault is On"),
+                .init(id: "full_disk_access", status: .ok, summary: "Allowed"),
+                .init(id: "documents_access", status: .ok, summary: "Allowed"),
+                .init(id: "agents", status: .ok, summary: "claude, agy", detail: "claude=/usr/local/bin/claude, agy=/usr/local/bin/agy, tmux=/opt/homebrew/bin/tmux"),
+            ]
+        )
     }
 }
 

@@ -450,3 +450,188 @@ fn model_evidence_completed_response_carries_only_safe_model_and_time() {
     assert!(success.at_ms.is_some());
     assert!(!serde_json::to_string(&success).unwrap().contains("SECRET"));
 }
+
+#[test]
+fn agy_transcript_supports_prompt_turn_state_messages_and_search() {
+    use moss_core::search::{sources_of, Index};
+    use moss_core::slot::{Notes, Slot, Status};
+    use moss_core::transcript::{extract_messages, has_prompt, last_agy_error, Speaker};
+
+    let f = file_with(&[
+        serde_json::json!({
+            "step_index": 0,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "system instructions"
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "SYSTEM_SDK",
+            "status": "DONE",
+            "created_at": "2026-12-01T01:00:00Z",
+            "content": "internal sdk notice"
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 2,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "created_at": "2026-12-01T01:01:00Z",
+            "content": "refactor payment scheduler"
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2026-12-01T01:02:00Z",
+            "thinking": "secret hidden chain of thought",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo tool-secret"}}],
+            "content": "Running tests before refactoring."
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2026-12-01T01:03:00Z",
+            "content": "Payment scheduler refactored cleanly."
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 5,
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "created_at": "2026-12-01T01:04:00Z",
+            "error": "rate limit exceeded"
+        })
+        .to_string(),
+    ]);
+
+    assert!(has_prompt(f.path()).unwrap());
+    let (prompt_text, prompt_at) = last_prompt(f.path()).unwrap();
+    assert_eq!(prompt_text, "refactor payment scheduler");
+    assert_eq!(prompt_at, 1_796_086_860_000);
+    assert_eq!(turn_open(f.path()), Some(false));
+
+    let msgs = extract_messages(f.path()).unwrap();
+    assert_eq!(
+        msgs,
+        vec![
+            (
+                Speaker::You,
+                "refactor payment scheduler".into(),
+                1_796_086_860_000
+            ),
+            (
+                Speaker::Reply,
+                "Running tests before refactoring.".into(),
+                1_796_086_920_000
+            ),
+            (
+                Speaker::Reply,
+                "Payment scheduler refactored cleanly.".into(),
+                1_796_086_980_000
+            ),
+        ]
+    );
+    assert_eq!(
+        last_agy_error(f.path()),
+        Some(("rate limit exceeded".into(), 1_796_087_040_000))
+    );
+
+    // Turn-open semantics for AGY records.
+    let open_user = file_with(&[serde_json::json!({
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "content": "hello"
+    })
+    .to_string()]);
+    assert_eq!(turn_open(open_user.path()), Some(true));
+
+    let open_running = file_with(&[serde_json::json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "RUNNING",
+        "content": "working..."
+    })
+    .to_string()]);
+    assert_eq!(turn_open(open_running.path()), Some(true));
+
+    let open_tool_call = file_with(&[serde_json::json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{"name": "read_file"}],
+        "content": "checking file"
+    })
+    .to_string()]);
+    assert_eq!(turn_open(open_tool_call.path()), Some(true));
+
+    let done_reply = file_with(&[serde_json::json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "all done"
+    })
+    .to_string()]);
+    assert_eq!(turn_open(done_reply.path()), Some(false));
+
+    // Search index indexes AGY transcript via sources_of and excludes thinking/tool_calls/error.
+    let dir = tempfile::tempdir().unwrap();
+    let agy_log = dir
+        .path()
+        .join("brain/conv-search/.system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+    std::fs::copy(f.path(), &agy_log).unwrap();
+
+    let slot = Slot {
+        slot_id: "slot-agy".into(),
+        agent: "agy".into(),
+        session_id: "conv-search".into(),
+        session_ids: vec!["conv-search".into()],
+        name: None,
+        cwd: "/work/app".into(),
+        pid: None,
+        pid_start: None,
+        tmux: None,
+        status: Status::Running,
+        end_reason: None,
+        notes: Notes::default(),
+        launch_args: Vec::new(),
+        transcript_path: Some(agy_log.to_string_lossy().into_owned()),
+        busy: false,
+        attention: None,
+        last_prompt: None,
+        restore_started_at_ms: None,
+        role: None,
+        created_at_ms: 0,
+        last_active_at_ms: 0,
+        ended_at_ms: None,
+        archived_at_ms: None,
+        archived_by: None,
+        provider_started: None,
+        provider_seen_keys: None,
+    };
+    let sources = sources_of(&slot);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].path, agy_log);
+
+    let mut idx = Index::open_in_memory().unwrap();
+    let far = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    assert_eq!(idx.update(&sources, far).unwrap().added, 3);
+    assert_eq!(
+        idx.find("payment scheduler", 10, far).unwrap().hits.len(),
+        1
+    );
+    assert!(idx
+        .find("hidden chain of thought", 10, far)
+        .unwrap()
+        .hits
+        .is_empty());
+    assert!(idx.find("tool-secret", 10, far).unwrap().hits.is_empty());
+    assert!(idx.find("rate limit", 10, far).unwrap().hits.is_empty());
+}

@@ -117,6 +117,7 @@ fn dispatch_launch(
         Action::New { name } => new(cmd::new::NewArgs {
             name,
             dir: None,
+            agent: None,
             detach: false,
             yes: false,
             safe: false,
@@ -379,10 +380,16 @@ fn event_loop(
             }
             Action::Remove(r) => {
                 app.message = Some(match registry()?.close_by_user(&r.slot_id, now_ms()) {
-                    Ok(()) => tr!(
-                        format!("Removed {} from the list.", r.label()),
-                        format!("已把 {} 移出列表。", r.label())
-                    ),
+                    Ok(()) => {
+                        let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                            &store_dir::state_dir(),
+                            &r.slot_id,
+                        );
+                        tr!(
+                            format!("Removed {} from the list.", r.label()),
+                            format!("已把 {} 移出列表。", r.label())
+                        )
+                    }
                     Err(e) => tr!(
                         format!("Could not remove it: {e:#}"),
                         format!("没能移除：{e:#}")
@@ -431,8 +438,9 @@ fn registry() -> Result<Registry> {
     Registry::open(&store_dir::registry_path())
 }
 
-/// End a tmux session. A Claude Code session ended here is closed first, so
-/// it is not offered for restore afterwards.
+/// End a tmux session. A managed session ended here is closed first, so
+/// it is not offered for restore afterwards, and SIGHUP-ignoring processes
+/// (such as AGY) are cleanly reaped.
 fn end(item: &Item, tmux: &Tmux<ProcessRunner>) -> String {
     let Item::Session(s) = item else {
         return String::new();
@@ -440,13 +448,24 @@ fn end(item: &Item, tmux: &Tmux<ProcessRunner>) -> String {
     if s.claude.as_ref().is_some_and(|c| c.moss) {
         return crate::cmd::moss::protected_hint();
     }
+    let socket = tmux
+        .socket_path()
+        .map(Socket::Path)
+        .unwrap_or(Socket::Default);
     let result = s
         .claude
         .as_ref()
         .map_or(Ok(()), |c| {
-            registry().and_then(|r| r.close_by_user(&c.slot_id, now_ms()))
+            registry().and_then(|r| {
+                r.close_by_user(&c.slot_id, now_ms())?;
+                let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                    &store_dir::state_dir(),
+                    &c.slot_id,
+                );
+                Ok(())
+            })
         })
-        .and_then(|()| tmux.kill_session(&s.tmux_id));
+        .and_then(|()| cmd::end::kill_tmux_session_cleanly(&socket, &s.tmux_id, None));
     match result {
         Ok(()) => tr!(
             format!("Ended {}. It had a good run.", item.title()),
@@ -465,7 +484,7 @@ fn load(tmux: &Tmux<ProcessRunner>) -> Result<(Vec<Item>, Vec<Item>)> {
         Registry::open(&path)?
             .slots()?
             .into_iter()
-            .map(|s| (s.effective_status(proc::is_alive), s))
+            .map(|s| (crate::reconcile::slot_effective_status(&s), s))
             .collect()
     } else {
         Vec::new()
@@ -515,6 +534,7 @@ mod launch_tests {
     fn row(name: Option<&str>) -> source::SlotRow {
         source::SlotRow {
             slot_id: "slot-exact".into(),
+            agent: "claude".into(),
             session_id: "11111111-2222-4333-8444-555555555555".into(),
             name: name.map(str::to_string),
             note: None,

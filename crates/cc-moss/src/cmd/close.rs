@@ -22,13 +22,21 @@ pub fn run(names: &[String]) -> Result<()> {
                 println!(
                     "{}",
                     tr!(
-                        format!("{name} is still running; exit it in Claude Code instead."),
-                        format!("{name} 还在运行，请在 Claude Code 里退出它。")
+                        format!(
+                            "{name} is still running; run `cc-moss end {name}` to stop and close it cleanly, or exit it inside the session."
+                        ),
+                        format!(
+                            "{name} 还在运行；运行 `cc-moss end {name}` 安全结束并关闭它，或在会话里手动退出。"
+                        )
                     )
                 );
                 continue;
             }
             Status::Closed => {
+                let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                    &store_dir::state_dir(),
+                    &slot.slot_id,
+                );
                 println!(
                     "{}",
                     tr!(
@@ -41,6 +49,10 @@ pub fn run(names: &[String]) -> Result<()> {
             Status::Interrupted => {}
         }
         registry.close_by_user(&slot.slot_id, now_ms())?;
+        let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+            &store_dir::state_dir(),
+            &slot.slot_id,
+        );
         println!(
             "{}",
             tr!(

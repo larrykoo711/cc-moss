@@ -43,6 +43,14 @@ archived session is still restorable, `claude --resume` takes it back out, and t
 | open and idle over 3 days | ask with `[[confirm: end <session>]]` for each, and `[[buttons: 留着]]` (closing ends it) | yes |
 | `waiting_on_you` set | don't touch; say how many wait in 待处理 (To Do) | — |
 | `archived_last_day` above 0 | nothing to do (cc-moss archived them, idle over `archive_after_days` days); one line in the brief: "归档了 5 个 30 天没用的会话" ("Archived 5 sessions unused for 30 days") | no |
+| stuck, failing, or unclear session | `cc-moss moss act inspect <session> --wait` (sanitized status, recent events, API failure, redacted tmux tail and hook errors) | no |
+| archived session user wants back | `cc-moss moss act unarchive <session> --wait` | no |
+| updating a session's note | `cc-moss moss act note <session> <text> --wait` (single line, <= 240 chars) | no |
+| queued restart to cancel | `cc-moss moss act restart-cancel <session> --wait` | no |
+| running tmux session needs restart | ask with `[[confirm: restart <session>]]`, then `cc-moss moss act restart <session> --because <id> --wait` | yes |
+| running outside tmux, move into tmux | ask with `[[confirm: adopt <session>]]`, then `cc-moss moss act adopt <session> --because <id> --wait` | yes |
+| send instruction to running tmux session | ask with `[[confirm: send <session>]]`, then `cc-moss moss act send <session> <text> --because <id> --wait` | yes |
+| start a new session in a project folder | ask with `[[confirm: new <dir>]]`, then `cc-moss moss act new <dir> [--agent claude\|agy] [--name <name>] --because <id> --wait` | yes |
 
 Use the session's id (`session_id`) or its name as `<session>`. Never act on Moss; cc-moss refuses anyway.
 Names go in only while a session is idle: a busy one comes back `skipped` and is done next time. Use the
@@ -65,8 +73,8 @@ they need to decide, then the buttons for the decision:
 [[confirm: restore 5f1e22c0]]
 ```
 
-Every question that leads to `restore`, `forget`, `end`, `archive` or `purge` carries one `[[confirm: <action> <session>]]`
-per session and action (its `session_id` prefix or name). The markers are not shown. cc-moss adds the yes
+Every question that leads to `restore`, `forget`, `end`, `archive`, `purge`, `restart`, `adopt`, `send` or `new` carries one `[[confirm: <action> <target>]]`
+per target and action (its `session_id` prefix or name, or the project directory for `new`). The markers are not shown. cc-moss adds the yes
 button itself, one per action, worded with the sessions it covers and their folders («结束 work · ~/code/work»): only a
 tap on that button is a yes. Your own `[[buttons:]]` are for other answers ("not now", "keep it"); a tap
 on one of them never lets you act. Don't write your own yes button for these.
@@ -78,10 +86,15 @@ empty lines ("· 修好了" with nothing after it). One question at a time; ask 
 When the request says it is the daily checkup and asks for `[[silent]]`, add `[[silent]]` to the brief
 unless something needs the user's decision; then speak.
 
+**Journal rule for checkups**: Do NOT write to `journal/` when a routine checkup made zero automatic fixes
+and found no new actionable issue. Only log one concise line when something actually changed (`setup-fix`,
+renamed sessions, `archived_last_day > 0`, or a **new** broken/dropped session) or when the user explicitly
+requested the checkup. Never copy-paste the same unchanged list of old pending sessions day after day.
+
 ## 4. After the user taps
 
 The tap arrives as their message, its text the button's («找回 api、db»). `restore`, `forget`, `end`,
-`archive`, `purge` and `purge-archived` need it: pass its id with `--because`, once per session the button names, for exactly that action.
+`archive`, `purge`, `purge-archived`, `restart`, `adopt`, `send` and `new` need it in Steward mode: pass its id with `--because`, once per target the button names, for exactly that action.
 Find the id with `cc-moss moss chat --json --limit 5`: the latest message `from: "you"`, whose text is
 what they tapped.
 
@@ -89,6 +102,10 @@ what they tapped.
 cc-moss moss act restore <session> --because <their message id> --wait
 cc-moss moss act forget <session> --because <their message id> --wait
 cc-moss moss act end <session> --because <their message id> --wait
+cc-moss moss act restart <session> --because <their message id> --wait
+cc-moss moss act adopt <session> --because <their message id> --wait
+cc-moss moss act send <session> <text> --because <their message id> --wait
+cc-moss moss act new <dir> [--agent claude|agy] [--name <name>] --because <their message id> --wait
 ```
 
 Do exactly what they chose, for the sessions you asked about, then say in one line what happened. A
@@ -139,8 +156,10 @@ the conversation files are in the Trash. No archived sessions: say so, and ask n
 ## When the user hands you a failure
 
 The panel sends what didn't work, for example 「找回」会话 api（0837a145，~/code/api）失败了：missing_dir：its
-folder is gone. Look the session up first: `SESSIONS.md` and `cc-moss doctor --sessions --json` (by its id
-prefix or name). Then say in one or two lines what happened and what can be done, in the user's words:
+folder is gone. Look the session up first: run `cc-moss moss act inspect <session> --wait` (for sanitized
+status, recent events, API failures, redacted tmux tail and hook errors) along with `SESSIONS.md` and
+`cc-moss doctor --sessions --json`. Then say in one or two lines what happened and what can be done, in the
+user's words:
 
 | Reason | What it means | What to offer |
 |---|---|---|

@@ -50,3 +50,33 @@ fn unreaped_child_is_not_alive() {
     child.wait().unwrap();
     assert!(!alive, "a zombie counts as dead");
 }
+
+#[test]
+fn ancestors_and_command_args_inspect_live_and_dead_processes() {
+    use moss_core::proc::{ancestors, command_args};
+
+    let me = std::process::id();
+    assert!(ancestors(me, 0).is_empty());
+
+    let chain = ancestors(me, 5);
+    assert!(!chain.is_empty());
+    assert_eq!(chain[0].pid, me);
+    assert!(!chain[0].ucomm.is_empty());
+    assert!(
+        !chain[0].ucomm.contains('/'),
+        "ucomm must be basename, not truncated path: {}",
+        chain[0].ucomm
+    );
+    if chain.len() > 1 {
+        assert_eq!(chain[0].ppid, chain[1].pid);
+    }
+
+    let args = command_args(me).expect("own process has command args");
+    assert!(!args.is_empty());
+
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    assert!(ancestors(dead_pid, 3).is_empty());
+    assert_eq!(command_args(dead_pid), None);
+}

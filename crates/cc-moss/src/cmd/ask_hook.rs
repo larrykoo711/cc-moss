@@ -1,5 +1,5 @@
 //! The hooks that let a question a session waits on be answered from
-//! outside (T1.3; design in `.sdd/004-moss-agent/notes/T1.3-design.md`).
+//! outside (T1.3; design in `.sdd/archive/20261201-004-moss-agent/notes/T1.3-design.md`).
 //!
 //! - PreToolUse (AskUserQuestion): notes the question and returns at once.
 //! - PermissionRequest: the only hook that waits. It waits only when asking

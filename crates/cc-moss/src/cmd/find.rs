@@ -50,6 +50,9 @@ pub fn search(
 }
 
 pub fn run(words: &[String], limit: usize, json: bool) -> Result<()> {
+    if super::moss::is_worker_context() || super::moss::is_subtask_context() {
+        anyhow::bail!("channel workers and subtasks cannot run `cc-moss find`");
+    }
     let query = words.join(" ");
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
@@ -60,7 +63,7 @@ pub fn run(words: &[String], limit: usize, json: bool) -> Result<()> {
         .iter()
         .filter_map(|h| {
             let slot = slots.iter().find(|s| s.slot_id == h.slot_id)?;
-            let st = slot.effective_status(moss_core::proc::is_alive);
+            let st = crate::reconcile::slot_effective_status(slot);
             Some((slot, st, h))
         })
         .collect();
@@ -70,6 +73,7 @@ pub fn run(words: &[String], limit: usize, json: bool) -> Result<()> {
             .map(|(slot, st, h)| {
                 json!({
                     "id": slot.slot_id,
+                    "agent": slot.agent,
                     "name": slot.name,
                     "status": st.as_str(),
                     "archived": slot.archived_at_ms.is_some(),
@@ -100,10 +104,13 @@ pub fn run(words: &[String], limit: usize, json: bool) -> Result<()> {
         return Ok(());
     }
     for (slot, st, h) in &matches {
-        let name = slot
+        let mut name = slot
             .name
             .clone()
             .unwrap_or_else(|| super::ls::short_id(&slot.slot_id));
+        if slot.agent == "agy" {
+            name.push_str(" [agy]");
+        }
         println!(
             "{name}  {}  {}\n    {}",
             super::ls::status_word(*st),

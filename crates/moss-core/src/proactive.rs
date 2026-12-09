@@ -1,0 +1,3272 @@
+//! Deterministic 0-Token patrol state machine, `HEARTBEAT.md` gating,
+//! pure-Rust 5-field Cron scheduler & atomic store, 30-minute semantic
+//! deduplication cache, and atomic proactive notice queue.
+//!
+//! Security & operational invariants:
+//! - Every rule in [`PatrolEngine`] is clock-injected and deterministic (0 LLM tokens).
+//! - 2-hour idle archival ([`PatrolAction::ArchiveIdle`]) ONLY archives offline
+//!   registry metadata; it MUST NEVER delete, move, or modify a session's working
+//!   directory on disk.
+//! - `cron/jobs.json` and `<state>/daemon/proactive-notices/<id>.json` use
+//!   `symlink_metadata` + `O_NOFOLLOW` + `0o600` temp files + `fsync` + atomic
+//!   rename; `CronStore` serializes mutations with an exclusive advisory `flock`
+//!   on `<home>/cron/.lock`.
+//! - [`CronMode::NoAgent`] stores argv-only `Vec<String>` (never a shell `-c`
+//!   string by default).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::brain::snapshot::sha256_hex;
+use crate::config::parse_quiet_hours_hhmm;
+use crate::slack::redact_text;
+use crate::slack::routing::{validate_channel_id, validate_thread_ts};
+use crate::transcript::{ApiFailure, ApiFailureKind};
+
+/// Stable-idle debounce duration before emitting a session turn completion (5 seconds).
+pub const COMPLETION_DEBOUNCE_MS: i64 = 5_000;
+/// Interval between Round 1 and Round 2 pane SHA-256 stuck checks (5 minutes).
+pub const STUCK_CHECK_INTERVAL_MS: i64 = 300_000;
+/// Sliding window duration for read-only quota / rate-limit failure probing (5 minutes).
+pub const QUOTA_PROBE_INTERVAL_MS: i64 = 300_000;
+/// Idle duration threshold before archiving a non-Moss session offline (2 hours).
+pub const IDLE_ARCHIVE_SECS: i64 = 7_200;
+/// Semantic deduplication window suppressing near-duplicate alerts (30 minutes).
+pub const SEMANTIC_DEDUP_WINDOW_MS: i64 = 1_800_000;
+/// Default cooldown between repeated stuck alerts for the same session (30 minutes).
+pub const STUCK_ALERT_COOLDOWN_MS: i64 = 1_800_000;
+/// Default cooldown between repeated quota warnings (30 minutes).
+pub const QUOTA_WARNING_COOLDOWN_MS: i64 = 1_800_000;
+/// Default timeout for `--no-agent` deterministic Cron command probes (30 seconds).
+pub const NO_AGENT_TIMEOUT_SECS: u64 = 30;
+/// Maximum captured stdout/stderr bytes for `--no-agent` Cron probes (8 KiB).
+pub const NO_AGENT_MAX_OUTPUT_BYTES: usize = 8 * 1024;
+/// Default Jaccard token similarity threshold for [`SemanticDedupCache`].
+pub const SEMANTIC_JACCARD_THRESHOLD: f64 = 0.75;
+/// Subdirectory under `<state>/daemon/` holding pending atomic proactive notices.
+pub const PROACTIVE_NOTICES_DIR: &str = "proactive-notices";
+/// Subdirectory under `<moss_home>/` holding isolated Cron definitions.
+pub const CRON_DIR: &str = "cron";
+/// Relative path to Cron job definitions under `<moss_home>/`.
+pub const CRON_JOBS_REL: &str = "cron/jobs.json";
+/// JSON schema version for [`CronStore`] files.
+pub const CRON_STORE_SCHEMA: u32 = 1;
+/// JSON schema version for [`ProactiveNotice`] files.
+pub const PROACTIVE_NOTICE_SCHEMA: u32 = 1;
+/// JSON schema version for `<state>/daemon/patrol-status.json`.
+pub const PATROL_STATUS_SCHEMA: u32 = 1;
+/// Filename for the daemon-persisted patrol status snapshot under `<state>/daemon/`.
+pub const PATROL_STATUS_FILE: &str = "patrol-status.json";
+/// JSON schema version for `<state>/daemon/workers-status.json`.
+pub const WORKERS_STATUS_SCHEMA: u32 = 1;
+/// Filename for the daemon-persisted warm channel worker pool snapshot under `<state>/daemon/`.
+pub const WORKERS_STATUS_FILE: &str = "workers-status.json";
+
+const CRON_LOCK_FILENAME: &str = ".lock";
+const CRON_JOBS_FILENAME: &str = "jobs.json";
+const MAX_CRON_FILE_BYTES: usize = 1024 * 1024;
+const MAX_NOTICE_FILE_BYTES: usize = 64 * 1024;
+const MAX_STATUS_FILE_BYTES: usize = 256 * 1024;
+const MAX_NOTICE_TITLE_CHARS: usize = 200;
+const MAX_NOTICE_BODY_BYTES: usize = 16 * 1024;
+const MAX_CRON_PROMPT_BYTES: usize = 8 * 1024;
+const MAX_ID_LEN: usize = 64;
+const MAX_DEDUP_ENTRIES_PER_SCOPE: usize = 128;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------- QuietHours & HEARTBEAT.md
+
+/// A 24-hour local time window `[start_mins, end_mins)` supporting both same-day
+/// ranges (`01:00-06:00`) and overnight wrap ranges (`23:00-08:00`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHours {
+    pub start_mins: u16,
+    pub end_mins: u16,
+}
+
+impl QuietHours {
+    /// Parse `HH:MM-HH:MM` (`00..=23`, `00..=59`, `start != end`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let Some((start_mins, end_mins)) = parse_quiet_hours_hhmm(raw) else {
+            bail!(
+                "invalid time window `{raw}` (expected HH:MM-HH:MM with 00..=23, 00..=59, start != end)"
+            );
+        };
+        Ok(Self {
+            start_mins,
+            end_mins,
+        })
+    }
+
+    /// Return `true` when `(hour, minute)` falls inside `[start_mins, end_mins)`.
+    /// Handles both normal (`01:00-06:00`) and overnight wrap (`23:00-08:00`) windows.
+    pub fn contains_hhmm(&self, hour: u8, minute: u8) -> bool {
+        if hour > 23 || minute > 59 || self.start_mins == self.end_mins {
+            return false;
+        }
+        let now = u16::from(hour) * 60 + u16::from(minute);
+        if self.start_mins < self.end_mins {
+            now >= self.start_mins && now < self.end_mins
+        } else {
+            now >= self.start_mins || now < self.end_mins
+        }
+    }
+
+    /// Alias of [`Self::contains_hhmm`] for readability at quiet-hours call sites.
+    pub fn is_within_quiet_hours(&self, hour: u8, minute: u8) -> bool {
+        self.contains_hhmm(hour, minute)
+    }
+
+    /// Format back into canonical `HH:MM-HH:MM`.
+    pub fn format_hhmm(&self) -> String {
+        format!(
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start_mins / 60,
+            self.start_mins % 60,
+            self.end_mins / 60,
+            self.end_mins % 60
+        )
+    }
+}
+
+/// Extract an optional `activeHours: HH:MM-HH:MM` (or `active_hours:`) header
+/// from `HEARTBEAT.md` (either inside YAML frontmatter or as a non-comment header
+/// line). HTML comments (`<!-- ... -->`) are stripped first.
+pub fn parse_heartbeat_active_hours(md: &str) -> Option<QuietHours> {
+    let stripped = strip_html_comments(md);
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if let Some(window) =
+            active_hours_header_value(trimmed).and_then(|val| QuietHours::parse(val).ok())
+        {
+            return Some(window);
+        }
+    }
+    None
+}
+
+/// Return `true` only when `HEARTBEAT.md` contains at least one actionable
+/// checklist item or instruction after stripping HTML comments (`<!-- ... -->`),
+/// YAML frontmatter, `activeHours:` metadata lines, Markdown `#` headers, blank
+/// lines, horizontal rules (`---` / `***` / `___`), and empty checkboxes
+/// (`- [ ]` with no text).
+pub fn has_actionable_heartbeat(md: &str) -> bool {
+    let without_comments = strip_html_comments(md);
+    let body = strip_yaml_frontmatter(&without_comments);
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || is_horizontal_rule(trimmed)
+            || active_hours_header_value(trimmed).is_some()
+            || is_empty_checkbox_or_bullet(trimmed)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Decide whether a `HEARTBEAT.md` tick should invoke the LLM at `(local_hour, local_minute)`.
+///
+/// Returns `false` (0 LLM tokens) when:
+/// - `HEARTBEAT.md` has no actionable items ([`has_actionable_heartbeat`]), OR
+/// - `(local_hour, local_minute)` falls inside `quiet_hours`, OR
+/// - `HEARTBEAT.md` declares an `activeHours:` header and `(local_hour, local_minute)`
+///   is outside that active window.
+pub fn should_run_heartbeat(
+    md: &str,
+    quiet_hours: Option<&QuietHours>,
+    local_hour: u8,
+    local_minute: u8,
+) -> bool {
+    if local_hour > 23 || local_minute > 59 {
+        return false;
+    }
+    if !has_actionable_heartbeat(md) {
+        return false;
+    }
+    if quiet_hours.is_some_and(|qh| qh.contains_hhmm(local_hour, local_minute)) {
+        return false;
+    }
+    if parse_heartbeat_active_hours(md)
+        .is_some_and(|active| !active.contains_hhmm(local_hour, local_minute))
+    {
+        return false;
+    }
+    true
+}
+
+/// Return `true` when a heartbeat or Cron reply is an intentional silence sentinel
+/// that MUST be swallowed without posting to Slack:
+/// - empty / whitespace-only
+/// - `HEARTBEAT_OK` (case-insensitive, optional surrounding whitespace, punctuation, or backticks)
+/// - `[SILENT]` or `[[silent]]`
+/// - `NO_REPLY`
+/// - any combination of those sentinels with no substantive body text.
+pub fn is_heartbeat_ok_or_silent(reply: &str) -> bool {
+    let mut cleaned = strip_ascii_ci_token(reply, "[[silent]]");
+    cleaned = strip_ascii_ci_token(&cleaned, "[silent]");
+    let trimmed = cleaned.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '*'
+                    | '_'
+                    | '.'
+                    | '!'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '"'
+                    | '\''
+                    | '-'
+                    | '—'
+                    | '。'
+                    | '！'
+            )
+    });
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("HEARTBEAT_OK")
+        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+}
+
+fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("<!--") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 4..];
+        if let Some(close) = after_open.find("-->") {
+            rest = &after_open[close + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_yaml_frontmatter(text: &str) -> &str {
+    let trimmed_leading = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    let mut lines = trimmed_leading.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return trimmed_leading;
+    };
+    if first.trim() != "---" {
+        return trimmed_leading;
+    }
+    let mut consumed = first.len();
+    for line in lines {
+        consumed += line.len();
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            return &trimmed_leading[consumed..];
+        }
+    }
+    trimmed_leading
+}
+
+fn active_hours_header_value(trimmed: &str) -> Option<&str> {
+    let (key, val) = trimmed.split_once(':')?;
+    let key_norm = key.trim().to_ascii_lowercase();
+    if matches!(
+        key_norm.as_str(),
+        "activehours" | "active_hours" | "active-hours"
+    ) {
+        return Some(val.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')));
+    }
+    None
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            match marker {
+                None => {
+                    marker = Some(ch);
+                    count = 1;
+                }
+                Some(m) if m == ch => count += 1,
+                Some(_) => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_empty_checkbox_or_bullet(trimmed: &str) -> bool {
+    let mut s = trimmed;
+    while let Some(rest) = s.strip_prefix('>') {
+        s = rest.trim_start();
+    }
+    if s.is_empty() {
+        return true;
+    }
+    if let Some(first) = s.chars().next().filter(|c| matches!(c, '-' | '*' | '+')) {
+        let after = &s[first.len_utf8()..];
+        if after.is_empty() {
+            return true;
+        }
+        if after.starts_with(char::is_whitespace) {
+            s = after.trim_start();
+        }
+    }
+    if let Some(rest) = s
+        .strip_prefix("[ ]")
+        .or_else(|| s.strip_prefix("[x]"))
+        .or_else(|| s.strip_prefix("[X]"))
+        .or_else(|| s.strip_prefix("[]"))
+    {
+        return rest.trim().is_empty();
+    }
+    s.is_empty()
+}
+
+fn strip_ascii_ci_token(input: &str, ascii_token: &str) -> String {
+    let pat = ascii_token.as_bytes();
+    if pat.is_empty() || input.len() < pat.len() {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copy = 0usize;
+    while i + pat.len() <= bytes.len() {
+        if bytes[i..i + pat.len()].eq_ignore_ascii_case(pat) {
+            out.push_str(&input[last_copy..i]);
+            i += pat.len();
+            last_copy = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[last_copy..]);
+    out
+}
+
+// ---------------------------------------------------------------- 4 Deterministic Patrol Rules
+
+/// Policy for archiving long-idle non-Moss sessions offline in the registry.
+///
+/// INVARIANT: Idle archival ONLY transitions offline registry metadata
+/// (`archived_at_ms`). It MUST NEVER delete, move, or modify any working
+/// directory on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleArchivePolicy {
+    pub enabled: bool,
+    pub idle_after_secs: i64,
+}
+
+impl Default for IdleArchivePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_after_secs: IDLE_ARCHIVE_SECS,
+        }
+    }
+}
+
+/// Clock-injectable thresholds for [`PatrolEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolConfig {
+    pub completion_debounce_ms: i64,
+    pub stuck_check_interval_ms: i64,
+    pub stuck_alert_cooldown_ms: i64,
+    pub quota_probe_window_ms: i64,
+    pub quota_failure_threshold: usize,
+    pub quota_warning_cooldown_ms: i64,
+    pub idle_archive: IdleArchivePolicy,
+}
+
+impl Default for PatrolConfig {
+    fn default() -> Self {
+        Self {
+            completion_debounce_ms: COMPLETION_DEBOUNCE_MS,
+            stuck_check_interval_ms: STUCK_CHECK_INTERVAL_MS,
+            stuck_alert_cooldown_ms: STUCK_ALERT_COOLDOWN_MS,
+            quota_probe_window_ms: QUOTA_PROBE_INTERVAL_MS,
+            quota_failure_threshold: 2,
+            quota_warning_cooldown_ms: QUOTA_WARNING_COOLDOWN_MS,
+            idle_archive: IdleArchivePolicy::default(),
+        }
+    }
+}
+
+/// Read-only point-in-time snapshot of one managed (non-Moss) session fed into [`PatrolEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub slot_id: String,
+    pub name: String,
+    pub cwd: String,
+    pub running: bool,
+    pub in_turn: bool,
+    pub has_open_ask: bool,
+    pub has_active_subagent: bool,
+    pub transcript_bytes: u64,
+    pub last_activity_ms: i64,
+    pub pane_tail_redacted: Option<String>,
+    #[serde(default)]
+    pub pane_captured_at_ms: Option<i64>,
+    #[serde(default)]
+    pub archivable_closed: bool,
+    #[serde(default)]
+    pub recent_turn_finished_at_ms: Option<i64>,
+}
+
+/// One read-only API / quota failure sample derived from `Registry::api_failures`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaFailureSample {
+    pub slot_id: String,
+    pub status: Option<i64>,
+    pub model: Option<String>,
+    pub at_ms: i64,
+    pub is_quota_or_unavailable: bool,
+}
+
+impl QuotaFailureSample {
+    /// Convert a [`crate::transcript::ApiFailure`] entry into a patrol sample.
+    pub fn from_api_failure(
+        slot_id: impl Into<String>,
+        failure: &ApiFailure,
+        fallback_now_ms: i64,
+    ) -> Self {
+        let is_quota_or_unavailable =
+            failure.status == Some(429) || failure.kind == ApiFailureKind::ModelUnavailable;
+        Self {
+            slot_id: slot_id.into(),
+            status: failure.status,
+            model: failure.model.clone(),
+            at_ms: failure.at_ms.unwrap_or(fallback_now_ms),
+            is_quota_or_unavailable,
+        }
+    }
+}
+
+/// Pending 5-second stable-idle completion candidate (filters transient subagent pauses).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionCandidate {
+    pub slot_id: String,
+    pub name: String,
+    pub idle_since_ms: i64,
+    pub transcript_bytes: u64,
+}
+
+/// Two-round pane SHA-256 stuck-detection state for one running in-turn session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckProbeState {
+    pub round1_hash: String,
+    pub round1_transcript_bytes: u64,
+    pub round1_at_ms: i64,
+    #[serde(default)]
+    pub round1_captured_at_ms: i64,
+    pub last_alerted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_alerted_captured_at_ms: Option<i64>,
+}
+
+/// Sliding-window quota / rate-limit probe state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaProbeState {
+    pub last_warned_at_ms: Option<i64>,
+    pub last_failure_count: usize,
+}
+
+/// Deterministic action emitted by [`PatrolEngine::evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PatrolAction {
+    /// A managed session finished a turn and remained stably idle for >= 5s
+    /// with unchanged transcript size and no active subagent.
+    SessionCompleted {
+        slot_id: String,
+        name: String,
+        completed_at_ms: i64,
+    },
+    /// Two consecutive pane SHA-256 captures >= 5m apart were byte-identical
+    /// with no transcript growth and no blocking `ask` pending.
+    SessionStuck {
+        slot_id: String,
+        name: String,
+        fingerprint_sha256: String,
+        stuck_since_ms: i64,
+    },
+    /// Read-only API failure probe observed repeated failures or HTTP 429 / quota exhaustion.
+    QuotaWarning {
+        failure_count: usize,
+        latest_status: Option<i64>,
+        latest_model: Option<String>,
+        window_secs: u64,
+    },
+    /// Long-idle non-Moss session eligible for offline registry archival ONLY.
+    ///
+    /// INVARIANT: Callers MUST ONLY mark the session archived in the registry and
+    /// MUST NEVER delete, move, or modify the session's working directory on disk.
+    ArchiveIdle {
+        slot_id: String,
+        name: String,
+        idle_secs: u64,
+    },
+}
+
+fn default_patrol_status_schema() -> u32 {
+    PATROL_STATUS_SCHEMA
+}
+
+fn default_quota_state() -> String {
+    "ok".to_string()
+}
+
+/// Read-only status summary of [`PatrolEngine`] internals persisted to
+/// `<state>/daemon/patrol-status.json` for CLI diagnostics (`moss patrol status`)
+/// and the embedded Web Console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolStatusSnapshot {
+    #[serde(default = "default_patrol_status_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_patrol_at: Option<String>,
+    #[serde(default)]
+    pub quiet_hours_active: bool,
+    #[serde(default)]
+    pub tracked_sessions: usize,
+    #[serde(default)]
+    pub nudged_count: u64,
+    #[serde(default)]
+    pub archived_count: u64,
+    #[serde(default = "default_quota_state")]
+    pub last_quota_state: String,
+    #[serde(default)]
+    pub hourly_activity: [u32; 24],
+    #[serde(default)]
+    pub pending_completions: usize,
+    #[serde(default)]
+    pub active_stuck_probes: usize,
+    #[serde(default)]
+    pub archived_emitted: usize,
+    #[serde(default)]
+    pub last_quota_failure_count: usize,
+    #[serde(default)]
+    pub last_quota_warned_at_ms: Option<i64>,
+}
+
+impl PatrolStatusSnapshot {
+    /// Returns a copy with volatile heartbeat timestamps cleared so writers and SSE
+    /// listeners can detect genuine semantic changes without churning on idle ticks.
+    pub fn semantic_key(&self) -> Self {
+        let mut copy = self.clone();
+        copy.updated_at.clear();
+        copy.last_patrol_at = None;
+        copy
+    }
+}
+
+impl Default for PatrolStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            schema: PATROL_STATUS_SCHEMA,
+            updated_at: String::new(),
+            last_patrol_at: None,
+            quiet_hours_active: false,
+            tracked_sessions: 0,
+            nudged_count: 0,
+            archived_count: 0,
+            last_quota_state: default_quota_state(),
+            hourly_activity: [0; 24],
+            pending_completions: 0,
+            active_stuck_probes: 0,
+            archived_emitted: 0,
+            last_quota_failure_count: 0,
+            last_quota_warned_at_ms: None,
+        }
+    }
+}
+
+fn default_workers_status_schema() -> u32 {
+    WORKERS_STATUS_SCHEMA
+}
+
+/// One active warm Plane B Slack channel worker in [`WorkersStatusSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerPoolEntry {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub remaining_secs: u64,
+    #[serde(default)]
+    pub last_active_at: String,
+    /// Unix ms when this warm worker process/session was spawned (used to detect
+    /// Plane B worker reap/respawn epochs for thread backfill dedup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+}
+
+/// Daemon-persisted warm channel worker pool snapshot stored at
+/// `<state>/daemon/workers-status.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkersStatusSnapshot {
+    #[serde(default = "default_workers_status_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub workers: Vec<WorkerPoolEntry>,
+}
+
+impl WorkersStatusSnapshot {
+    /// Returns a copy with volatile heartbeat timestamps cleared and `remaining_secs`
+    /// quantized to display minutes for semantic change detection.
+    pub fn semantic_key(&self) -> Self {
+        let mut copy = self.clone();
+        copy.updated_at.clear();
+        for w in &mut copy.workers {
+            w.remaining_secs = w.remaining_secs.div_ceil(60);
+        }
+        copy
+    }
+}
+
+impl Default for WorkersStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            schema: WORKERS_STATUS_SCHEMA,
+            updated_at: String::new(),
+            workers: Vec::new(),
+        }
+    }
+}
+
+/// Deterministic 0-Token Rust patrol state machine evaluating all 4 background rules.
+#[derive(Debug, Default)]
+pub struct PatrolEngine {
+    config: PatrolConfig,
+    was_in_turn: HashMap<String, bool>,
+    completion_candidates: HashMap<String, CompletionCandidate>,
+    last_observed_finish_event_ms: HashMap<String, i64>,
+    stuck_probes: HashMap<String, StuckProbeState>,
+    quota_probe: QuotaProbeState,
+    archived_emitted: HashSet<String>,
+    last_patrol_at_ms: Option<i64>,
+    last_tracked_sessions: usize,
+}
+
+impl PatrolEngine {
+    pub fn new(config: PatrolConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    pub fn config(&self) -> &PatrolConfig {
+        &self.config
+    }
+
+    pub fn status_snapshot(&self) -> PatrolStatusSnapshot {
+        let last_quota_state =
+            if self.quota_probe.last_failure_count >= self.config.quota_failure_threshold.max(1) {
+                "warning".to_string()
+            } else if self.quota_probe.last_failure_count > 0 {
+                "degraded".to_string()
+            } else {
+                "ok".to_string()
+            };
+        PatrolStatusSnapshot {
+            schema: PATROL_STATUS_SCHEMA,
+            updated_at: String::new(),
+            last_patrol_at: self.last_patrol_at_ms.map(crate::slot::rfc3339),
+            quiet_hours_active: false,
+            tracked_sessions: self.last_tracked_sessions,
+            nudged_count: 0,
+            archived_count: self.archived_emitted.len() as u64,
+            last_quota_state,
+            hourly_activity: [0; 24],
+            pending_completions: self.completion_candidates.len(),
+            active_stuck_probes: self.stuck_probes.len(),
+            archived_emitted: self.archived_emitted.len(),
+            last_quota_failure_count: self.quota_probe.last_failure_count,
+            last_quota_warned_at_ms: self.quota_probe.last_warned_at_ms,
+        }
+    }
+
+    /// Evaluate all 4 deterministic 0-Token patrol rules at `now_ms`.
+    pub fn evaluate(
+        &mut self,
+        now_ms: i64,
+        sessions: &[SessionSnapshot],
+        recent_quota_failures: &[QuotaFailureSample],
+    ) -> Vec<PatrolAction> {
+        self.last_patrol_at_ms = Some(now_ms);
+        self.last_tracked_sessions = sessions.len();
+        let mut actions = Vec::new();
+        let active_ids: HashSet<&str> = sessions.iter().map(|s| s.slot_id.as_str()).collect();
+
+        // Prune state for sessions no longer present in the caller's snapshot.
+        self.was_in_turn
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.completion_candidates
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.last_observed_finish_event_ms
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.stuck_probes
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.archived_emitted
+            .retain(|id| active_ids.contains(id.as_str()));
+
+        for session in sessions {
+            self.eval_completion(now_ms, session, &mut actions);
+            self.eval_stuck(now_ms, session, &mut actions);
+            self.eval_idle_archive(now_ms, session, &mut actions);
+        }
+
+        self.eval_quota(now_ms, recent_quota_failures, &mut actions);
+        actions
+    }
+
+    fn eval_completion(
+        &mut self,
+        now_ms: i64,
+        session: &SessionSnapshot,
+        actions: &mut Vec<PatrolAction>,
+    ) {
+        if !session.running {
+            self.was_in_turn.remove(&session.slot_id);
+            self.completion_candidates.remove(&session.slot_id);
+            return;
+        }
+
+        let prev_in_turn = self
+            .was_in_turn
+            .get(&session.slot_id)
+            .copied()
+            .unwrap_or(false);
+        let fresh_finish_event_ms = session.recent_turn_finished_at_ms.filter(|&ev_ms| {
+            self.last_observed_finish_event_ms
+                .get(&session.slot_id)
+                .is_none_or(|&last| ev_ms > last)
+        });
+        if let Some(ev_ms) = fresh_finish_event_ms {
+            self.last_observed_finish_event_ms
+                .insert(session.slot_id.clone(), ev_ms);
+        }
+
+        if session.in_turn {
+            self.completion_candidates.remove(&session.slot_id);
+            self.was_in_turn.insert(session.slot_id.clone(), true);
+            return;
+        }
+
+        // Subagent false-idle filter: a parent pausing for a running subagent or
+        // waiting on an open ask is NOT a completed turn. Preserve `was_in_turn`
+        // (and latch `true` if a fast finish event arrived during the pause) so
+        // completion detection resumes cleanly once the subagent/ask clears.
+        if session.has_active_subagent || session.has_open_ask {
+            self.completion_candidates.remove(&session.slot_id);
+            self.was_in_turn.insert(
+                session.slot_id.clone(),
+                prev_in_turn || fresh_finish_event_ms.is_some(),
+            );
+            return;
+        }
+
+        let existing_ready = self
+            .completion_candidates
+            .get_mut(&session.slot_id)
+            .map(|cand| {
+                if fresh_finish_event_ms.is_some_and(|ev_ms| ev_ms > cand.idle_since_ms)
+                    || session.transcript_bytes != cand.transcript_bytes
+                {
+                    // Another turn finished or transcript advanced within the 5s window:
+                    // restart stability timer.
+                    cand.idle_since_ms = now_ms;
+                    cand.transcript_bytes = session.transcript_bytes;
+                    cand.name = session.name.clone();
+                    false
+                } else {
+                    now_ms.saturating_sub(cand.idle_since_ms) >= self.config.completion_debounce_ms
+                }
+            });
+        if let Some(ready) = existing_ready {
+            if ready {
+                let done = self.completion_candidates.remove(&session.slot_id);
+                self.was_in_turn.insert(session.slot_id.clone(), false);
+                if let Some(done) = done {
+                    actions.push(PatrolAction::SessionCompleted {
+                        slot_id: done.slot_id,
+                        name: session.name.clone(),
+                        completed_at_ms: now_ms,
+                    });
+                }
+            }
+            return;
+        }
+
+        if prev_in_turn || fresh_finish_event_ms.is_some() {
+            if self.config.completion_debounce_ms <= 0 {
+                self.was_in_turn.insert(session.slot_id.clone(), false);
+                actions.push(PatrolAction::SessionCompleted {
+                    slot_id: session.slot_id.clone(),
+                    name: session.name.clone(),
+                    completed_at_ms: now_ms,
+                });
+            } else {
+                self.completion_candidates.insert(
+                    session.slot_id.clone(),
+                    CompletionCandidate {
+                        slot_id: session.slot_id.clone(),
+                        name: session.name.clone(),
+                        idle_since_ms: now_ms,
+                        transcript_bytes: session.transcript_bytes,
+                    },
+                );
+            }
+        } else {
+            self.was_in_turn.insert(session.slot_id.clone(), false);
+        }
+    }
+
+    fn eval_stuck(
+        &mut self,
+        now_ms: i64,
+        session: &SessionSnapshot,
+        actions: &mut Vec<PatrolAction>,
+    ) {
+        if !session.running || !session.in_turn || session.has_open_ask {
+            self.stuck_probes.remove(&session.slot_id);
+            return;
+        }
+        let Some(pane_tail) = session.pane_tail_redacted.as_deref() else {
+            // Non-tmux session or capture failed: never hash an empty placeholder.
+            self.stuck_probes.remove(&session.slot_id);
+            return;
+        };
+
+        let hash = sha256_hex(pane_tail.as_bytes());
+        let captured_at_ms = session.pane_captured_at_ms.unwrap_or(now_ms);
+        match self.stuck_probes.get_mut(&session.slot_id) {
+            None => {
+                // Round 1: capture baseline hash & transcript size; NEVER alert on first sample.
+                self.stuck_probes.insert(
+                    session.slot_id.clone(),
+                    StuckProbeState {
+                        round1_hash: hash,
+                        round1_transcript_bytes: session.transcript_bytes,
+                        round1_at_ms: now_ms,
+                        round1_captured_at_ms: captured_at_ms,
+                        last_alerted_at_ms: None,
+                        last_alerted_captured_at_ms: None,
+                    },
+                );
+            }
+            Some(probe) => {
+                if probe.round1_hash != hash
+                    || probe.round1_transcript_bytes != session.transcript_bytes
+                {
+                    // Progress observed: reset to a fresh Round 1.
+                    probe.round1_hash = hash;
+                    probe.round1_transcript_bytes = session.transcript_bytes;
+                    probe.round1_at_ms = now_ms;
+                    probe.round1_captured_at_ms = captured_at_ms;
+                    probe.last_alerted_at_ms = None;
+                    probe.last_alerted_captured_at_ms = None;
+                    return;
+                }
+
+                // Round 2: both SHA-256 and transcript bytes stayed identical across >= 5m,
+                // backed by a genuinely fresh pane capture (never a stale cached snapshot).
+                if now_ms.saturating_sub(probe.round1_at_ms) < self.config.stuck_check_interval_ms {
+                    return;
+                }
+                if captured_at_ms <= probe.round1_captured_at_ms
+                    || probe
+                        .last_alerted_captured_at_ms
+                        .is_some_and(|last_cap| captured_at_ms <= last_cap)
+                {
+                    return;
+                }
+                let in_cooldown = probe.last_alerted_at_ms.is_some_and(|last| {
+                    now_ms.saturating_sub(last) < self.config.stuck_alert_cooldown_ms
+                        || captured_at_ms.saturating_sub(last) < self.config.stuck_alert_cooldown_ms
+                });
+                if !in_cooldown {
+                    probe.last_alerted_at_ms = Some(now_ms);
+                    probe.last_alerted_captured_at_ms = Some(captured_at_ms);
+                    actions.push(PatrolAction::SessionStuck {
+                        slot_id: session.slot_id.clone(),
+                        name: session.name.clone(),
+                        fingerprint_sha256: hash,
+                        stuck_since_ms: probe.round1_at_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    fn eval_quota(
+        &mut self,
+        now_ms: i64,
+        recent_quota_failures: &[QuotaFailureSample],
+        actions: &mut Vec<PatrolAction>,
+    ) {
+        let window_ms = self.config.quota_probe_window_ms.max(0);
+        let in_window: Vec<&QuotaFailureSample> = recent_quota_failures
+            .iter()
+            .filter(|f| f.at_ms <= now_ms && now_ms.saturating_sub(f.at_ms) <= window_ms)
+            .collect();
+
+        let failure_count = in_window.len();
+        self.quota_probe.last_failure_count = failure_count;
+        if failure_count == 0 {
+            return;
+        }
+
+        let has_explicit_quota = in_window
+            .iter()
+            .any(|f| f.status == Some(429) || f.is_quota_or_unavailable);
+        let threshold_reached =
+            failure_count >= self.config.quota_failure_threshold.max(1) || has_explicit_quota;
+        if !threshold_reached {
+            return;
+        }
+
+        let in_cooldown = self.quota_probe.last_warned_at_ms.is_some_and(|last| {
+            now_ms.saturating_sub(last) < self.config.quota_warning_cooldown_ms
+        });
+        if in_cooldown {
+            return;
+        }
+
+        let latest = in_window.iter().copied().max_by_key(|f| f.at_ms);
+        self.quota_probe.last_warned_at_ms = Some(now_ms);
+        actions.push(PatrolAction::QuotaWarning {
+            failure_count,
+            latest_status: latest.and_then(|f| f.status),
+            latest_model: latest.and_then(|f| f.model.clone()),
+            window_secs: (window_ms / 1_000) as u64,
+        });
+    }
+
+    fn eval_idle_archive(
+        &mut self,
+        now_ms: i64,
+        session: &SessionSnapshot,
+        actions: &mut Vec<PatrolAction>,
+    ) {
+        if !self.config.idle_archive.enabled || self.config.idle_archive.idle_after_secs <= 0 {
+            return;
+        }
+        if session.running
+            || !session.archivable_closed
+            || session.in_turn
+            || session.has_open_ask
+            || session.has_active_subagent
+        {
+            self.archived_emitted.remove(&session.slot_id);
+            return;
+        }
+        let threshold_ms = self
+            .config
+            .idle_archive
+            .idle_after_secs
+            .saturating_mul(1_000);
+        let idle_ms = now_ms.saturating_sub(session.last_activity_ms);
+        if idle_ms >= threshold_ms && self.archived_emitted.insert(session.slot_id.clone()) {
+            actions.push(PatrolAction::ArchiveIdle {
+                slot_id: session.slot_id.clone(),
+                name: session.name.clone(),
+                idle_secs: (idle_ms / 1_000) as u64,
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Pure-Rust 5-Field Cron
+
+/// Wall-clock local date/time fields used for deterministic [`CronSchedule`] evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronDateTime {
+    /// `0..=59`
+    pub minute: u8,
+    /// `0..=23`
+    pub hour: u8,
+    /// Day of month `1..=31`
+    pub dom: u8,
+    /// Month `1..=12`
+    pub month: u8,
+    /// Day of week `0..=6` (`0` = Sunday, `6` = Saturday)
+    pub dow: u8,
+}
+
+impl CronDateTime {
+    /// Convert a [`time::OffsetDateTime`] into [`CronDateTime`].
+    pub fn from_offset_datetime(dt: time::OffsetDateTime) -> Self {
+        Self {
+            minute: dt.minute(),
+            hour: dt.hour(),
+            dom: dt.day(),
+            month: u8::from(dt.month()),
+            dow: dt.weekday().number_days_from_sunday(),
+        }
+    }
+
+    /// Convert a Unix millisecond timestamp into local wall-clock [`CronDateTime`]
+    /// using `libc::localtime_r`.
+    pub fn from_local_unix_ms(unix_ms: i64) -> Self {
+        let secs = unix_ms.div_euclid(1_000) as libc::time_t;
+        // SAFETY: `localtime_r` initializes `tm` via a valid stack out-pointer.
+        let tm = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&secs, &mut tm);
+            tm
+        };
+        Self {
+            minute: tm.tm_min.clamp(0, 59) as u8,
+            hour: tm.tm_hour.clamp(0, 23) as u8,
+            dom: tm.tm_mday.clamp(1, 31) as u8,
+            month: (tm.tm_mon + 1).clamp(1, 12) as u8,
+            dow: tm.tm_wday.clamp(0, 6) as u8,
+        }
+    }
+}
+
+/// Canonical per-minute epoch slot (`floor(now_ms / 60_000)`) for exact once-per-minute Cron dedup.
+pub fn minute_slot(now_ms: i64) -> i64 {
+    now_ms.div_euclid(60_000)
+}
+
+/// Pure-Rust 5-field Cron schedule matcher (`minute hour dom month dow`).
+///
+/// Supports `*`, `*/n`, `a`, `a-b`, `a-b/n`, `a/n`, and comma-separated lists
+/// across `minute (0-59)`, `hour (0-23)`, `dom (1-31)`, `month (1-12)`, and
+/// `dow (0-6, 7 == 0)`. Follows standard POSIX semantics when both `dom` and
+/// `dow` are restricted (OR match).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronSchedule {
+    minutes: u64,
+    hours: u32,
+    days_of_month: u32,
+    months: u16,
+    days_of_week: u8,
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+impl CronSchedule {
+    /// Parse a 5-field Cron expression (`minute hour dom month dow`).
+    pub fn parse(expr: &str) -> Result<Self> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            bail!("cron schedule cannot be empty or contain control characters");
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() != 5 {
+            bail!(
+                "cron schedule `{trimmed}` must have exactly 5 fields (`minute hour dom month dow`), got {}",
+                fields.len()
+            );
+        }
+
+        let minutes = parse_cron_field(fields[0], 0, 59, false)
+            .with_context(|| format!("invalid cron minute field `{}`", fields[0]))?;
+        let hours = parse_cron_field(fields[1], 0, 23, false)
+            .with_context(|| format!("invalid cron hour field `{}`", fields[1]))?
+            as u32;
+        let days_of_month = parse_cron_field(fields[2], 1, 31, false)
+            .with_context(|| format!("invalid cron day-of-month field `{}`", fields[2]))?
+            as u32;
+        let months = parse_cron_field(fields[3], 1, 12, false)
+            .with_context(|| format!("invalid cron month field `{}`", fields[3]))?
+            as u16;
+        let days_of_week = parse_cron_field(fields[4], 0, 6, true)
+            .with_context(|| format!("invalid cron day-of-week field `{}`", fields[4]))?
+            as u8;
+
+        Ok(Self {
+            minutes,
+            hours,
+            days_of_month,
+            months,
+            days_of_week,
+            dom_wildcard: matches!(fields[2], "*" | "*/1"),
+            dow_wildcard: matches!(fields[4], "*" | "*/1"),
+        })
+    }
+
+    /// Return `true` when `(minute, hour, dom, month, dow)` matches this schedule.
+    /// `dow` accepts `0..=6` (Sunday = 0) or `7` (also Sunday).
+    pub fn matches(&self, minute: u8, hour: u8, dom: u8, month: u8, dow: u8) -> bool {
+        if minute > 59
+            || hour > 23
+            || !(1..=31).contains(&dom)
+            || !(1..=12).contains(&month)
+            || dow > 7
+        {
+            return false;
+        }
+        let norm_dow = if dow == 7 { 0 } else { dow };
+        let min_ok = (self.minutes & (1u64 << minute)) != 0;
+        let hour_ok = (self.hours & (1u32 << hour)) != 0;
+        let month_ok = (self.months & (1u16 << month)) != 0;
+        if !(min_ok && hour_ok && month_ok) {
+            return false;
+        }
+
+        let dom_match = (self.days_of_month & (1u32 << dom)) != 0;
+        let dow_match = (self.days_of_week & (1u8 << norm_dow)) != 0;
+        match (self.dom_wildcard, self.dow_wildcard) {
+            (true, true) => true,
+            (true, false) => dow_match,
+            (false, true) => dom_match,
+            (false, false) => dom_match || dow_match,
+        }
+    }
+
+    /// Return `true` when `dt` matches this schedule.
+    pub fn matches_datetime(&self, dt: CronDateTime) -> bool {
+        self.matches(dt.minute, dt.hour, dt.dom, dt.month, dt.dow)
+    }
+}
+
+fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<u64> {
+    if field.is_empty() {
+        bail!("empty cron field");
+    }
+    let mut mask = 0u64;
+    let raw_max = if is_dow { 7 } else { max };
+
+    for part in field.split(',') {
+        if part.is_empty() {
+            bail!("empty list item in `{field}`");
+        }
+        let mut slash_iter = part.split('/');
+        let base = slash_iter.next().unwrap_or("");
+        let step_opt = slash_iter.next();
+        if slash_iter.next().is_some() {
+            bail!("multiple `/` in `{part}`");
+        }
+        let step: u8 = match step_opt {
+            Some(s) => {
+                let parsed = parse_cron_u8(s)?;
+                if parsed == 0 {
+                    bail!("step cannot be 0 in `{part}`");
+                }
+                parsed
+            }
+            None => 1,
+        };
+
+        let (start, end) = if base == "*" {
+            (min, max)
+        } else if let Some((a_str, b_str)) = base.split_once('-') {
+            let a = parse_cron_bounded(a_str, min, raw_max)?;
+            let b = parse_cron_bounded(b_str, min, raw_max)?;
+            if a > b {
+                bail!("range start `{a}` exceeds end `{b}` in `{part}`");
+            }
+            (a, b)
+        } else {
+            let v = parse_cron_bounded(base, min, raw_max)?;
+            if step_opt.is_some() {
+                let upper = if is_dow && v <= max { max } else { raw_max };
+                (v, upper)
+            } else {
+                (v, v)
+            }
+        };
+
+        let mut cur = start;
+        while cur <= end {
+            let bit = if is_dow && cur == 7 { 0 } else { cur };
+            mask |= 1u64 << bit;
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+
+    if mask == 0 {
+        bail!("cron field `{field}` matched no values");
+    }
+    Ok(mask)
+}
+
+fn parse_cron_u8(raw: &str) -> Result<u8> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("expected non-negative integer, got `{raw}`");
+    }
+    raw.parse::<u8>()
+        .with_context(|| format!("integer out of range: `{raw}`"))
+}
+
+fn parse_cron_bounded(raw: &str, min: u8, max: u8) -> Result<u8> {
+    let v = parse_cron_u8(raw)?;
+    if !(min..=max).contains(&v) {
+        bail!("value `{v}` outside allowed range {min}..={max}");
+    }
+    Ok(v)
+}
+
+/// Execution mode for a scheduled [`CronJob`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CronMode {
+    /// Enqueue an isolated `KIND_CRON` LLM turn (zero prior chat pollution).
+    Agent { prompt: String },
+    /// Run a zero-token deterministic argv command directly (NO shell `-c` by default).
+    NoAgent { command: Vec<String> },
+}
+
+/// Persisted Cron job entry in `<moss_home>/cron/jobs.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJob {
+    pub id: String,
+    pub name: String,
+    pub schedule: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub mode: CronMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_channel: Option<String>,
+    #[serde(default)]
+    pub silent_if_empty: bool,
+    /// Minute epoch (`now_ms / 60_000`) of the last execution for exact per-minute dedup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_slot: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_hash: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl CronJob {
+    /// Validate job ID, name, 5-field Cron schedule, target channel, and mode payload.
+    pub fn validate(&self) -> Result<()> {
+        validate_safe_id("cron job id", &self.id)?;
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+            bail!("invalid cron job name `{}`", self.name);
+        }
+        CronSchedule::parse(&self.schedule)?;
+        if let Some(ref ch) = self.target_channel {
+            validate_channel_id(ch.trim())?;
+        }
+        match &self.mode {
+            CronMode::Agent { prompt } => {
+                if prompt.trim().is_empty() {
+                    bail!("cron job `{}` agent prompt cannot be empty", self.id);
+                }
+                if prompt.len() > MAX_CRON_PROMPT_BYTES {
+                    bail!(
+                        "cron job `{}` agent prompt exceeds {MAX_CRON_PROMPT_BYTES} bytes",
+                        self.id
+                    );
+                }
+            }
+            CronMode::NoAgent { command } => {
+                if command.is_empty() {
+                    bail!("cron job `{}` no-agent command cannot be empty", self.id);
+                }
+                let bin = &command[0];
+                if bin.trim().is_empty() || bin.chars().any(char::is_control) {
+                    bail!("cron job `{}` has invalid no-agent executable", self.id);
+                }
+                if command.iter().any(|arg| arg.contains('\0')) {
+                    bail!("cron job `{}` no-agent argument contains NUL byte", self.id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CronStoreFile {
+    #[serde(default = "default_cron_schema")]
+    schema: u32,
+    #[serde(default)]
+    jobs: Vec<CronJob>,
+}
+
+fn default_cron_schema() -> u32 {
+    CRON_STORE_SCHEMA
+}
+
+/// Atomic, `flock`-serialized, symlink-safe storage and due-job evaluator for `<moss_home>/cron/jobs.json`.
+pub struct CronStore;
+
+impl CronStore {
+    /// `<home>/cron/`.
+    pub fn dir(home: &Path) -> PathBuf {
+        home.join(CRON_DIR)
+    }
+
+    /// `<home>/cron/jobs.json`.
+    pub fn jobs_path(home: &Path) -> PathBuf {
+        home.join(CRON_JOBS_REL)
+    }
+
+    /// Load all Cron jobs from `<home>/cron/jobs.json` without following symlinks.
+    /// Returns an empty list if `<home>/cron/jobs.json` does not yet exist.
+    pub fn load(home: &Path) -> Result<Vec<CronJob>> {
+        let Some(cron_dir) = verify_existing_dir_chain(home, &[CRON_DIR])? else {
+            return Ok(Vec::new());
+        };
+        let path = cron_dir.join(CRON_JOBS_FILENAME);
+        let Some(raw) = read_regular_no_follow(&path, MAX_CRON_FILE_BYTES)? else {
+            return Ok(Vec::new());
+        };
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let jobs = parse_cron_jobs_json(&raw, &path)?;
+        for job in &jobs {
+            job.validate()?;
+        }
+        Ok(jobs)
+    }
+
+    /// Validate and atomically persist `jobs` to `<home>/cron/jobs.json` (`O_NOFOLLOW`,
+    /// `0o600`, `fsync`, atomic rename) while holding an exclusive advisory `flock` on
+    /// `<home>/cron/.lock`.
+    pub fn save_atomic(home: &Path, jobs: &[CronJob]) -> Result<()> {
+        validate_job_list(jobs)?;
+        let cron_dir = ensure_real_dir_chain(home, &[CRON_DIR])?;
+        let _lock = acquire_dir_lock(&cron_dir, CRON_LOCK_FILENAME)?;
+        write_cron_jobs_locked(&cron_dir, jobs)
+    }
+
+    /// Run a read-modify-write transaction on `<home>/cron/jobs.json` under the
+    /// exclusive advisory `flock` on `<home>/cron/.lock`.
+    pub fn mutate_locked<F, R>(home: &Path, mutate: F) -> Result<R>
+    where
+        F: FnOnce(&mut Vec<CronJob>) -> Result<R>,
+    {
+        let cron_dir = ensure_real_dir_chain(home, &[CRON_DIR])?;
+        let _lock = acquire_dir_lock(&cron_dir, CRON_LOCK_FILENAME)?;
+        let path = cron_dir.join(CRON_JOBS_FILENAME);
+        let mut jobs = match read_regular_no_follow(&path, MAX_CRON_FILE_BYTES)? {
+            Some(raw) if !raw.trim().is_empty() => parse_cron_jobs_json(&raw, &path)?,
+            _ => Vec::new(),
+        };
+        let result = mutate(&mut jobs)?;
+        validate_job_list(&jobs)?;
+        write_cron_jobs_locked(&cron_dir, &jobs)?;
+        Ok(result)
+    }
+
+    /// Return every enabled job whose 5-field [`CronSchedule`] matches `now_dt`
+    /// and that has NOT already executed in `minute_slot`.
+    pub fn due_jobs(jobs: &[CronJob], now_dt: CronDateTime, minute_slot: i64) -> Vec<&CronJob> {
+        jobs.iter()
+            .filter(|job| {
+                if !job.enabled || job.last_run_slot == Some(minute_slot) {
+                    return false;
+                }
+                CronSchedule::parse(&job.schedule)
+                    .is_ok_and(|schedule| schedule.matches_datetime(now_dt))
+            })
+            .collect()
+    }
+}
+
+fn parse_cron_jobs_json(raw: &str, path: &Path) -> Result<Vec<CronJob>> {
+    match serde_json::from_str::<CronStoreFile>(raw) {
+        Ok(file) => Ok(file.jobs),
+        Err(_) => serde_json::from_str::<Vec<CronJob>>(raw)
+            .with_context(|| format!("parse {}", path.display())),
+    }
+}
+
+fn validate_job_list(jobs: &[CronJob]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(jobs.len());
+    for job in jobs {
+        job.validate()?;
+        if !seen.insert(job.id.as_str()) {
+            bail!("duplicate cron job id `{}`", job.id);
+        }
+    }
+    Ok(())
+}
+
+fn write_cron_jobs_locked(cron_dir: &Path, jobs: &[CronJob]) -> Result<()> {
+    let payload = CronStoreFile {
+        schema: CRON_STORE_SCHEMA,
+        jobs: jobs.to_vec(),
+    };
+    let mut text = serde_json::to_string_pretty(&payload).context("serialize cron jobs JSON")?;
+    text.push('\n');
+    write_atomic_file_no_follow(cron_dir, CRON_JOBS_FILENAME, text.as_bytes())
+}
+
+// ---------------------------------------------------------------- 30-Minute Semantic Dedup
+
+#[derive(Debug, Clone)]
+struct DedupEntry {
+    fingerprint: String,
+    tokens: BTreeSet<String>,
+    recorded_at_ms: i64,
+}
+
+/// 30-minute semantic deduplication cache combining normalized SHA-256
+/// fingerprinting with Jaccard token similarity (`>= 0.75`).
+///
+/// Strips timestamps (`HH:MM(:SS)?`), ISO dates (`YYYY-MM-DD(T...)?`), pure
+/// numbers, numeric unit prefixes (e.g. `91%`, `452GB`), and punctuation before
+/// comparing, so recurring alerts that differ only in timestamps or counters are
+/// suppressed within the sliding window.
+#[derive(Debug)]
+pub struct SemanticDedupCache {
+    window_ms: i64,
+    similarity_threshold: f64,
+    entries: HashMap<String, Vec<DedupEntry>>,
+}
+
+impl Default for SemanticDedupCache {
+    fn default() -> Self {
+        Self::new(SEMANTIC_DEDUP_WINDOW_MS, SEMANTIC_JACCARD_THRESHOLD)
+    }
+}
+
+impl SemanticDedupCache {
+    pub fn new(window_ms: i64, similarity_threshold: f64) -> Self {
+        Self {
+            window_ms: window_ms.max(0),
+            similarity_threshold: similarity_threshold.clamp(0.0, 1.0),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Prune all entries older than or equal to `window_ms` relative to `now_ms`.
+    pub fn prune(&mut self, now_ms: i64) {
+        let window = self.window_ms;
+        self.entries.retain(|_, list| {
+            list.retain(|e| now_ms.saturating_sub(e.recorded_at_ms) < window);
+            !list.is_empty()
+        });
+    }
+
+    /// Total cached non-expired entries across all scopes.
+    pub fn len(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Check whether `text` under `scope_key` is semantically novel at `now_ms`.
+    ///
+    /// Returns `true` (and records it) when novel / should be delivered; returns
+    /// `false` when an equivalent or sufficiently similar (`Jaccard >= 0.75`)
+    /// message was already delivered within `window_ms`.
+    pub fn check_and_record(&mut self, scope_key: &str, text: &str, now_ms: i64) -> bool {
+        self.prune(now_ms);
+        let (fingerprint, tokens) = normalize_for_dedup(text);
+
+        let list = self.entries.entry(scope_key.to_string()).or_default();
+        for existing in list.iter() {
+            if existing.fingerprint == fingerprint {
+                return false;
+            }
+            if !existing.tokens.is_empty()
+                && !tokens.is_empty()
+                && jaccard_similarity(&existing.tokens, &tokens) >= self.similarity_threshold
+            {
+                return false;
+            }
+        }
+
+        if list.len() >= MAX_DEDUP_ENTRIES_PER_SCOPE {
+            list.remove(0);
+        }
+        list.push(DedupEntry {
+            fingerprint,
+            tokens,
+            recorded_at_ms: now_ms,
+        });
+        true
+    }
+}
+
+fn normalize_for_dedup(text: &str) -> (String, BTreeSet<String>) {
+    let stripped = strip_dates_and_times(text);
+    let mut tokens = BTreeSet::new();
+    let mut current = String::new();
+
+    let flush_word = |buf: &mut String, out: &mut BTreeSet<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let lower = buf.to_lowercase();
+        buf.clear();
+        if lower.chars().all(|c| c.is_ascii_digit()) {
+            return;
+        }
+        // Normalize glued numeric units like `45s`, `452gb`, `120ms` -> `s`, `gb`, `ms`
+        // while keeping identifier tokens starting with a letter (`k8s`, `s3`, `http2`).
+        let trimmed_digits = lower.trim_start_matches(|c: char| c.is_ascii_digit());
+        if trimmed_digits.len() < lower.len() {
+            if !trimmed_digits.is_empty()
+                && trimmed_digits.len() <= 4
+                && trimmed_digits.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                out.insert(trimmed_digits.to_string());
+            }
+            return;
+        }
+        out.insert(lower);
+    };
+
+    let mut cjk_run: Vec<char> = Vec::new();
+    let flush_cjk = |run: &mut Vec<char>, out: &mut BTreeSet<String>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            out.insert(run[0].to_string());
+        } else {
+            for pair in run.windows(2) {
+                let mut bigram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+                bigram.push(pair[0]);
+                bigram.push(pair[1]);
+                out.insert(bigram);
+            }
+        }
+        run.clear();
+    };
+
+    for ch in stripped.chars() {
+        if is_cjk(ch) {
+            flush_word(&mut current, &mut tokens);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            current.push(ch);
+        } else {
+            flush_word(&mut current, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_word(&mut current, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
+
+    let canonical = if tokens.is_empty() {
+        text.trim().to_lowercase()
+    } else {
+        tokens
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    (sha256_hex(canonical.as_bytes()), tokens)
+}
+
+fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    let union = a.union(b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    inter as f64 / union as f64
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn strip_dates_and_times(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_alnum {
+                if let Some(len) = match_iso_date_or_datetime(bytes, i) {
+                    out.push(' ');
+                    i += len;
+                    continue;
+                }
+                if let Some(len) = match_clock_time(bytes, i) {
+                    out.push(' ');
+                    i += len;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_iso_date_or_datetime(b: &[u8], start: usize) -> Option<usize> {
+    // Match YYYY-MM-DD or YYYY/MM/DD.
+    if start + 10 > b.len() {
+        return None;
+    }
+    let sep = b[start + 4];
+    if sep != b'-' && sep != b'/' {
+        return None;
+    }
+    if b[start + 7] != sep {
+        return None;
+    }
+    if !b[start..start + 4].iter().all(u8::is_ascii_digit)
+        || !b[start + 5..start + 7].iter().all(u8::is_ascii_digit)
+        || !b[start + 8..start + 10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let month = (b[start + 5] - b'0') * 10 + (b[start + 6] - b'0');
+    let day = (b[start + 8] - b'0') * 10 + (b[start + 9] - b'0');
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut end = start + 10;
+    // Optional `T` / `t` followed by `HH:MM(:SS)?(.frac)?(Z|[+-]HH:?MM)?`.
+    if let Some(time_len) = (end < b.len() && matches!(b[end], b'T' | b't'))
+        .then(|| match_clock_time_raw(b, end + 1))
+        .flatten()
+    {
+        end += 1 + time_len;
+        if end < b.len() && matches!(b[end], b'Z' | b'z') {
+            end += 1;
+        } else if end + 5 <= b.len() && matches!(b[end], b'+' | b'-') {
+            if end + 6 <= b.len()
+                && b[end + 1].is_ascii_digit()
+                && b[end + 2].is_ascii_digit()
+                && b[end + 3] == b':'
+                && b[end + 4].is_ascii_digit()
+                && b[end + 5].is_ascii_digit()
+            {
+                end += 6;
+            } else if b[end + 1..end + 5].iter().all(u8::is_ascii_digit) {
+                end += 5;
+            }
+        }
+    }
+    if end < b.len() && b[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(end - start)
+}
+
+fn match_clock_time(b: &[u8], start: usize) -> Option<usize> {
+    let len = match_clock_time_raw(b, start)?;
+    let end = start + len;
+    if end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b':') {
+        return None;
+    }
+    Some(len)
+}
+
+fn match_clock_time_raw(b: &[u8], start: usize) -> Option<usize> {
+    // Match HH:MM(:SS)?(.digits)? with 2-digit HH (00..=23) and MM (00..=59).
+    if start + 5 > b.len() || b[start + 2] != b':' {
+        return None;
+    }
+    if !b[start].is_ascii_digit()
+        || !b[start + 1].is_ascii_digit()
+        || !b[start + 3].is_ascii_digit()
+        || !b[start + 4].is_ascii_digit()
+    {
+        return None;
+    }
+    let hour = (b[start] - b'0') * 10 + (b[start + 1] - b'0');
+    let minute = (b[start + 3] - b'0') * 10 + (b[start + 4] - b'0');
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut end = start + 5;
+    if end + 3 <= b.len()
+        && b[end] == b':'
+        && b[end + 1].is_ascii_digit()
+        && b[end + 2].is_ascii_digit()
+    {
+        let sec = (b[end + 1] - b'0') * 10 + (b[end + 2] - b'0');
+        if sec <= 59 {
+            end += 3;
+            if end + 1 < b.len() && b[end] == b'.' && b[end + 1].is_ascii_digit() {
+                end += 1;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+        }
+    }
+    Some(end - start)
+}
+
+// ---------------------------------------------------------------- Atomic Proactive Notice Queue
+
+/// Category of an outbound proactive notice queued under `<state>/daemon/proactive-notices/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactiveNoticeKind {
+    DelegationStarted,
+    SessionCompleted,
+    SessionStuck,
+    QuotaWarning,
+    SessionArchived,
+    Heartbeat,
+    Cron,
+}
+
+/// One queued proactive notification persisted atomically under `<state>/daemon/proactive-notices/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveNotice {
+    #[serde(default = "default_notice_schema")]
+    pub schema: u32,
+    pub id: String,
+    pub kind: ProactiveNoticeKind,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_thread_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    pub created_at_ms: i64,
+}
+
+fn default_notice_schema() -> u32 {
+    PROACTIVE_NOTICE_SCHEMA
+}
+
+/// Generate a chronologically sortable notice ID (`<13-digit ms>-<ulid>`).
+pub fn new_notice_id(now_ms: i64) -> String {
+    format!("{:013}-{}", now_ms.max(0), ulid::Ulid::generate())
+}
+
+/// `<state>/daemon/proactive-notices/`.
+pub fn notices_dir(state_dir: &Path) -> PathBuf {
+    crate::daemon::Paths::new(state_dir)
+        .dir
+        .join(PROACTIVE_NOTICES_DIR)
+}
+
+/// Validate a notice ID used as `<id>.json` inside `<state>/daemon/proactive-notices/`.
+pub fn validate_notice_id(raw: &str) -> Result<&str> {
+    validate_safe_id("proactive notice id", raw)
+}
+
+/// Validate, redact, and atomically enqueue a [`ProactiveNotice`] under
+/// `<state>/daemon/proactive-notices/<id>.json` (`O_NOFOLLOW`, `0o600`, `fsync`, rename).
+pub fn enqueue_notice(state_dir: &Path, notice: &ProactiveNotice) -> Result<PathBuf> {
+    let clean = sanitize_and_validate_notice(notice)?;
+    let dir = ensure_notices_dir_no_symlink(state_dir)?;
+    let filename = format!("{}.json", clean.id);
+    let mut text =
+        serde_json::to_string_pretty(&clean).context("serialize proactive notice JSON")?;
+    text.push('\n');
+    write_atomic_file_no_follow(&dir, &filename, text.as_bytes())?;
+    Ok(dir.join(filename))
+}
+
+/// List all valid pending proactive notices in `<state>/daemon/proactive-notices/`,
+/// sorted chronologically by `(created_at_ms, id)`.
+///
+/// Refuses symlinks on `state_dir`, `<state>/daemon`, and `<state>/daemon/proactive-notices`,
+/// skips non-regular files / symlinks inside the queue directory, and reads files with `O_NOFOLLOW`.
+pub fn list_pending_notices(state_dir: &Path) -> Result<Vec<ProactiveNotice>> {
+    if !state_dir.is_absolute() {
+        bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+    }
+    let Some(dir) = verify_existing_dir_chain(state_dir, &["daemon", PROACTIVE_NOTICES_DIR])?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for entry in
+        std::fs::read_dir(&dir).with_context(|| format!("read notices dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let stem = &name[..name.len() - 5];
+        if validate_notice_id(stem).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(Some(raw)) = read_regular_no_follow(&path, MAX_NOTICE_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ProactiveNotice>(&raw) else {
+            continue;
+        };
+        if parsed.id != stem {
+            continue;
+        }
+        if let Ok(valid) = sanitize_and_validate_notice(&parsed) {
+            out.push(valid);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+}
+
+/// Acknowledge and unlink `<state>/daemon/proactive-notices/<id>.json` without
+/// following symlinks. Returns `Ok(true)` if removed, `Ok(false)` if already absent.
+pub fn ack_notice(state_dir: &Path, id: &str) -> Result<bool> {
+    let valid_id = validate_notice_id(id)?;
+    if !state_dir.is_absolute() {
+        bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+    }
+    let Some(dir) = verify_existing_dir_chain(state_dir, &["daemon", PROACTIVE_NOTICES_DIR])?
+    else {
+        return Ok(false);
+    };
+    let target = dir.join(format!("{valid_id}.json"));
+    if !refuse_symlink_at(&target, false)? {
+        return Ok(false);
+    }
+    match std::fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("remove {}", target.display())),
+    }
+}
+
+fn sanitize_and_validate_notice(notice: &ProactiveNotice) -> Result<ProactiveNotice> {
+    if notice.schema != PROACTIVE_NOTICE_SCHEMA {
+        bail!(
+            "unsupported proactive notice schema {} (expected {PROACTIVE_NOTICE_SCHEMA})",
+            notice.schema
+        );
+    }
+    let id = validate_notice_id(notice.id.trim())?.to_string();
+    let title = sanitize_single_line(&notice.title, MAX_NOTICE_TITLE_CHARS);
+    if title.is_empty() {
+        bail!("proactive notice `{id}` title cannot be empty");
+    }
+    let body = sanitize_multiline_body(&notice.body, MAX_NOTICE_BODY_BYTES);
+    if body.is_empty() {
+        bail!("proactive notice `{id}` body cannot be empty");
+    }
+    let target_channel = match notice.target_channel.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            validate_channel_id(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    let target_thread_ts = match notice.target_thread_ts.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            validate_thread_ts(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    let dedup_key = notice
+        .dedup_key
+        .as_deref()
+        .map(|s| sanitize_single_line(s, 160))
+        .filter(|s| !s.is_empty());
+
+    Ok(ProactiveNotice {
+        schema: PROACTIVE_NOTICE_SCHEMA,
+        id,
+        kind: notice.kind,
+        title,
+        body,
+        target_channel,
+        target_thread_ts,
+        dedup_key,
+        created_at_ms: notice.created_at_ms,
+    })
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_text(raw);
+    let mut out = String::with_capacity(redacted.len().min(max_chars));
+    let mut prev_space = false;
+    for ch in redacted.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_space = ch.is_whitespace();
+    }
+    out.trim().chars().take(max_chars).collect()
+}
+
+fn sanitize_multiline_body(raw: &str, max_bytes: usize) -> String {
+    let redacted = redact_text(raw);
+    let cleaned: String = redacted
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
+fn ensure_daemon_dir_no_symlink(state_dir: &Path) -> Result<PathBuf> {
+    if !state_dir.is_absolute() {
+        bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+    }
+    let _ = refuse_symlink_at(state_dir, true)?;
+    let daemon_dir = crate::daemon::Paths::new(state_dir).dir;
+    if !refuse_symlink_at(&daemon_dir, true)? {
+        crate::store_dir::ensure_private_dir(&daemon_dir)
+            .with_context(|| format!("create {}", daemon_dir.display()))?;
+        let _ = refuse_symlink_at(&daemon_dir, true)?;
+    } else {
+        crate::store_dir::make_private(&daemon_dir, 0o700);
+    }
+    Ok(daemon_dir)
+}
+
+fn ensure_notices_dir_no_symlink(state_dir: &Path) -> Result<PathBuf> {
+    let daemon_dir = ensure_daemon_dir_no_symlink(state_dir)?;
+    let dir = daemon_dir.join(PROACTIVE_NOTICES_DIR);
+    if !refuse_symlink_at(&dir, true)? {
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = refuse_symlink_at(&dir, true)?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+        }
+    } else {
+        crate::store_dir::make_private(&dir, 0o700);
+    }
+    Ok(dir)
+}
+
+// ---------------------------------------------------------------- Daemon Runtime Status Snapshots
+
+/// `<state>/daemon/patrol-status.json`.
+pub fn patrol_status_path(state: &Path) -> PathBuf {
+    crate::daemon::Paths::new(state)
+        .dir
+        .join(PATROL_STATUS_FILE)
+}
+
+/// Atomically persist [`PatrolStatusSnapshot`] to `<state>/daemon/patrol-status.json`
+/// with `0o600` permissions, `O_NOFOLLOW`, `fsync`, and symlink refusal.
+pub fn write_patrol_status(state: &Path, snap: &PatrolStatusSnapshot) -> Result<()> {
+    let daemon_dir = ensure_daemon_dir_no_symlink(state)?;
+    let mut payload = snap.clone();
+    payload.schema = PATROL_STATUS_SCHEMA;
+    let mut text =
+        serde_json::to_string_pretty(&payload).context("serialize patrol-status JSON")?;
+    text.push('\n');
+    write_atomic_file_no_follow(&daemon_dir, PATROL_STATUS_FILE, text.as_bytes())
+}
+
+/// Read `<state>/daemon/patrol-status.json` without following symlinks.
+/// Returns `None` gracefully when absent, unreadable, symlinked, or malformed.
+pub fn read_patrol_status(state: &Path) -> Option<PatrolStatusSnapshot> {
+    if !state.is_absolute() {
+        return None;
+    }
+    let daemon_dir = verify_existing_dir_chain(state, &["daemon"]).ok()??;
+    let path = daemon_dir.join(PATROL_STATUS_FILE);
+    let raw = read_regular_no_follow(&path, MAX_STATUS_FILE_BYTES).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+/// `<state>/daemon/workers-status.json`.
+pub fn workers_status_path(state: &Path) -> PathBuf {
+    crate::daemon::Paths::new(state)
+        .dir
+        .join(WORKERS_STATUS_FILE)
+}
+
+/// Atomically persist [`WorkersStatusSnapshot`] to `<state>/daemon/workers-status.json`
+/// with `0o600` permissions, `O_NOFOLLOW`, `fsync`, and symlink refusal.
+pub fn write_workers_status(state: &Path, snap: &WorkersStatusSnapshot) -> Result<()> {
+    let daemon_dir = ensure_daemon_dir_no_symlink(state)?;
+    let mut payload = snap.clone();
+    payload.schema = WORKERS_STATUS_SCHEMA;
+    let mut text =
+        serde_json::to_string_pretty(&payload).context("serialize workers-status JSON")?;
+    text.push('\n');
+    write_atomic_file_no_follow(&daemon_dir, WORKERS_STATUS_FILE, text.as_bytes())
+}
+
+/// Read `<state>/daemon/workers-status.json` without following symlinks.
+/// Returns `None` gracefully when absent, unreadable, symlinked, or malformed.
+pub fn read_workers_status(state: &Path) -> Option<WorkersStatusSnapshot> {
+    if !state.is_absolute() {
+        return None;
+    }
+    let daemon_dir = verify_existing_dir_chain(state, &["daemon"]).ok()??;
+    let path = daemon_dir.join(WORKERS_STATUS_FILE);
+    let raw = read_regular_no_follow(&path, MAX_STATUS_FILE_BYTES).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+// ---------------------------------------------------------------- Low-level O_NOFOLLOW & flock Helpers
+
+fn validate_safe_id<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    if raw.is_empty() || raw.len() > MAX_ID_LEN {
+        bail!("{label} must be 1..={MAX_ID_LEN} ASCII characters");
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        bail!("{label} `{raw}` must start with an ASCII letter or digit");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        bail!("{label} `{raw}` contains invalid characters");
+    }
+    Ok(raw)
+}
+
+fn validate_single_component(part: &str) -> Result<()> {
+    if part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.contains('/')
+        || part.contains('\\')
+        || part.contains('\0')
+    {
+        bail!("invalid path component `{part}`");
+    }
+    Ok(())
+}
+
+fn refuse_symlink_at(path: &Path, expect_dir: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symbolic link at {}", path.display());
+            }
+            if expect_dir && !meta.file_type().is_dir() {
+                bail!("expected directory at {}", path.display());
+            }
+            if !expect_dir && !meta.file_type().is_file() {
+                bail!("expected regular file at {}", path.display());
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn verify_existing_dir_chain(root: &Path, rel_parts: &[&str]) -> Result<Option<PathBuf>> {
+    if !refuse_symlink_at(root, true)? {
+        return Ok(None);
+    }
+    let mut cur = root.to_path_buf();
+    for part in rel_parts {
+        validate_single_component(part)?;
+        cur.push(part);
+        if !refuse_symlink_at(&cur, true)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn ensure_real_dir_chain(root: &Path, rel_parts: &[&str]) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => bail!("refusing symlink or non-directory {}", root.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root)
+                .with_context(|| format!("create {}", root.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", root.display())),
+    }
+    let mut cur = root.to_path_buf();
+    for part in rel_parts {
+        validate_single_component(part)?;
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => bail!("refusing symlink or non-directory {}", cur.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&cur) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = refuse_symlink_at(&cur, true)?;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("create {}", cur.display()))
+                    }
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", cur.display())),
+        }
+    }
+    Ok(cur)
+}
+
+fn read_regular_no_follow(path: &Path, max_bytes: usize) -> Result<Option<String>> {
+    if !refuse_symlink_at(path, false)? {
+        return Ok(None);
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing non-regular file at {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
+fn write_atomic_file_no_follow(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    validate_single_component(filename)?;
+    let _ = refuse_symlink_at(dir, true)?;
+    let target = dir.join(filename);
+    let _ = refuse_symlink_at(&target, false)?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create temp file {}", tmp.display()))?;
+
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp file {}", tmp.display()));
+    }
+
+    if let Err(e) = refuse_symlink_at(&target, false) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
+    Ok(())
+}
+
+struct DirLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for DirLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` holds a valid open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_dir_lock(dir: &Path, lock_filename: &str) -> Result<DirLockGuard> {
+    let lock_path = dir.join(lock_filename);
+    let _ = refuse_symlink_at(&lock_path, false)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("open lock file {}", lock_path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat lock file {}", lock_path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing non-regular lock file {}", lock_path.display());
+    }
+    loop {
+        // SAFETY: `file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(DirLockGuard { file });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err)
+            .with_context(|| format!("acquire exclusive flock on {}", lock_path.display()));
+    }
+}
+
+// ---------------------------------------------------------------- Tests
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    use super::*;
+
+    fn sample_session(slot_id: &str, name: &str) -> SessionSnapshot {
+        SessionSnapshot {
+            slot_id: slot_id.into(),
+            name: name.into(),
+            cwd: format!("/tmp/work/{name}"),
+            running: true,
+            in_turn: false,
+            has_open_ask: false,
+            has_active_subagent: false,
+            transcript_bytes: 1_024,
+            last_activity_ms: 0,
+            pane_tail_redacted: Some("working...".into()),
+            pane_captured_at_ms: None,
+            archivable_closed: false,
+            recent_turn_finished_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn two_round_pane_fingerprint_prevents_false_positives() {
+        let mut engine = PatrolEngine::default();
+        let mut s = sample_session("slot-api", "api");
+        s.in_turn = true;
+        s.pane_tail_redacted = Some("compiling crate moss-core...\n".into());
+        s.transcript_bytes = 4_096;
+
+        let t0 = 1_000_000i64;
+        s.pane_captured_at_ms = Some(t0);
+
+        // Round 1 (first static sample): MUST NOT alert.
+        assert!(
+            engine
+                .evaluate(t0, std::slice::from_ref(&s), &[])
+                .is_empty(),
+            "first static sample must never alert"
+        );
+
+        // Just before 5m (4m59s): still waiting for Round 2, MUST NOT alert.
+        assert!(engine
+            .evaluate(
+                t0 + STUCK_CHECK_INTERVAL_MS - 1_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // Stale capture timestamp at t0 + 5m (no live capture occurred): MUST NOT alert.
+        assert!(
+            engine
+                .evaluate(t0 + STUCK_CHECK_INTERVAL_MS, std::slice::from_ref(&s), &[])
+                .is_empty(),
+            "stale cached capture must never trigger Round 2 stuck alert"
+        );
+
+        // Round 2 at t0 + 5m with a genuinely fresh capture -> alerts!
+        let t_round2 = t0 + STUCK_CHECK_INTERVAL_MS;
+        s.pane_captured_at_ms = Some(t_round2);
+        let expected_hash = sha256_hex("compiling crate moss-core...\n".as_bytes());
+        let actions = engine.evaluate(t_round2, std::slice::from_ref(&s), &[]);
+        assert_eq!(
+            actions,
+            vec![PatrolAction::SessionStuck {
+                slot_id: "slot-api".into(),
+                name: "api".into(),
+                fingerprint_sha256: expected_hash.clone(),
+                stuck_since_ms: t0,
+            }]
+        );
+
+        // Next tick inside 30m cooldown -> suppressed.
+        s.pane_captured_at_ms = Some(t_round2 + 10_000);
+        assert!(engine
+            .evaluate(t_round2 + 10_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // After 30m cooldown with STALE pane_captured_at_ms (equal to Round 2 capture) -> NO false positive!
+        s.pane_captured_at_ms = Some(t_round2);
+        let t_after_cooldown = t_round2 + STUCK_ALERT_COOLDOWN_MS;
+        assert!(
+            engine
+                .evaluate(t_after_cooldown, std::slice::from_ref(&s), &[])
+                .is_empty(),
+            "stale pane_captured_at_ms after cooldown must never trigger false re-alert"
+        );
+
+        // Capture taken 5s BEFORE cooldown expiry (`captured_at_ms - last < cooldown`) -> MUST NOT re-trigger once `now_ms - last >= cooldown`!
+        s.pane_captured_at_ms = Some(t_after_cooldown - 5_000);
+        assert!(
+            engine
+                .evaluate(t_after_cooldown, std::slice::from_ref(&s), &[])
+                .is_empty(),
+            "capture taken 5s before cooldown expiry must never re-trigger SessionStuck"
+        );
+
+        // Fresh capture after 30m cooldown -> alerts cleanly again!
+        s.pane_captured_at_ms = Some(t_after_cooldown);
+        let re_alert = engine.evaluate(t_after_cooldown, std::slice::from_ref(&s), &[]);
+        assert_eq!(
+            re_alert,
+            vec![PatrolAction::SessionStuck {
+                slot_id: "slot-api".into(),
+                name: "api".into(),
+                fingerprint_sha256: expected_hash,
+                stuck_since_ms: t0,
+            }]
+        );
+
+        // Non-tmux or failed capture (`pane_tail_redacted == None`) -> clears probe & NEVER alerts!
+        let mut no_pane = sample_session("slot-bg", "bg-job");
+        no_pane.in_turn = true;
+        no_pane.pane_tail_redacted = None;
+        no_pane.pane_captured_at_ms = None;
+        assert!(engine
+            .evaluate(
+                t_after_cooldown + 1_000,
+                std::slice::from_ref(&no_pane),
+                &[]
+            )
+            .is_empty());
+        assert!(engine
+            .evaluate(
+                t_after_cooldown + 1_000 + STUCK_CHECK_INTERVAL_MS,
+                std::slice::from_ref(&no_pane),
+                &[],
+            )
+            .is_empty());
+        assert_eq!(engine.status_snapshot().active_stuck_probes, 0);
+
+        // Pane output change resets the two-round timer immediately.
+        let t_change = t_after_cooldown + STUCK_CHECK_INTERVAL_MS + 20_000;
+        s.pane_tail_redacted = Some("running tests...\n".into());
+        s.pane_captured_at_ms = Some(t_change);
+        assert!(engine
+            .evaluate(t_change, std::slice::from_ref(&s), &[])
+            .is_empty());
+        s.pane_captured_at_ms = Some(t_change + STUCK_CHECK_INTERVAL_MS - 1);
+        assert!(engine
+            .evaluate(
+                t_change + STUCK_CHECK_INTERVAL_MS - 1,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // Transcript growth before 5m also resets the timer even if pane text stays identical.
+        let t_tx = t_change + STUCK_CHECK_INTERVAL_MS - 10_000;
+        s.transcript_bytes += 512;
+        s.pane_captured_at_ms = Some(t_tx);
+        assert!(engine
+            .evaluate(t_tx, std::slice::from_ref(&s), &[])
+            .is_empty());
+        s.pane_captured_at_ms = Some(t_change + STUCK_CHECK_INTERVAL_MS + 1_000);
+        assert!(engine
+            .evaluate(
+                t_change + STUCK_CHECK_INTERVAL_MS + 1_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // Pending `ask` resets stuck detection immediately.
+        s.has_open_ask = true;
+        s.pane_captured_at_ms = Some(t_tx + STUCK_CHECK_INTERVAL_MS + 10_000);
+        assert!(engine
+            .evaluate(
+                t_tx + STUCK_CHECK_INTERVAL_MS + 10_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+        assert_eq!(engine.status_snapshot().active_stuck_probes, 0);
+    }
+
+    #[test]
+    fn heartbeat_skips_empty_checklist_and_quiet_hours() {
+        // Empty, comment-only, header-only, rule-only, and empty checkbox templates -> 0 LLM calls.
+        for empty_md in [
+            "",
+            "   \n\t\n",
+            "# Heartbeat\n<!-- Add checklist items here -->\n---\n- [ ]\n* [ ]  \n",
+            "---\nactiveHours: 08:00-23:00\n---\n# Routine\n<!-- nothing yet -->\n- [ ]\n",
+            "# Heartbeat\nactiveHours: 08:00-23:00\n***\n+ [x]\n",
+        ] {
+            assert!(
+                !has_actionable_heartbeat(empty_md),
+                "expected non-actionable for:\n{empty_md}"
+            );
+            assert!(!should_run_heartbeat(empty_md, None, 12, 0));
+        }
+
+        let actionable = "# Heartbeat\n<!-- daily checks -->\n- [ ] Check disk usage\n";
+        assert!(has_actionable_heartbeat(actionable));
+
+        // Overnight quiet_hours: 23:00-08:00 suppresses 23:00..07:59 and permits 08:00..22:59.
+        let overnight = QuietHours::parse("23:00-08:00").unwrap();
+        assert!(overnight.contains_hhmm(23, 0));
+        assert!(overnight.contains_hhmm(0, 30));
+        assert!(overnight.contains_hhmm(7, 59));
+        assert!(!overnight.contains_hhmm(8, 0));
+        assert!(!overnight.contains_hhmm(14, 15));
+        assert!(!overnight.contains_hhmm(22, 59));
+
+        assert!(!should_run_heartbeat(actionable, Some(&overnight), 23, 0));
+        assert!(!should_run_heartbeat(actionable, Some(&overnight), 2, 15));
+        assert!(!should_run_heartbeat(actionable, Some(&overnight), 7, 59));
+        assert!(should_run_heartbeat(actionable, Some(&overnight), 8, 0));
+        assert!(should_run_heartbeat(actionable, Some(&overnight), 22, 59));
+
+        // Same-day quiet_hours: 01:00-06:00.
+        let same_day = QuietHours::parse("01:00-06:00").unwrap();
+        assert!(!should_run_heartbeat(actionable, Some(&same_day), 1, 0));
+        assert!(!should_run_heartbeat(actionable, Some(&same_day), 5, 59));
+        assert!(should_run_heartbeat(actionable, Some(&same_day), 0, 59));
+        assert!(should_run_heartbeat(actionable, Some(&same_day), 6, 0));
+
+        // `activeHours` header restricts execution outside the active window.
+        let with_active = "activeHours: 09:00-18:00\n# Checks\n- [ ] Verify backup status\n";
+        assert_eq!(
+            parse_heartbeat_active_hours(with_active),
+            Some(QuietHours::parse("09:00-18:00").unwrap())
+        );
+        assert!(!should_run_heartbeat(with_active, None, 8, 59));
+        assert!(should_run_heartbeat(with_active, None, 9, 0));
+        assert!(should_run_heartbeat(with_active, None, 17, 59));
+        assert!(!should_run_heartbeat(with_active, None, 18, 0));
+
+        // Sentinel silence detection.
+        for silent in [
+            "",
+            "   \n",
+            "HEARTBEAT_OK",
+            "heartbeat_ok.",
+            "`HEARTBEAT_OK`",
+            "**HEARTBEAT_OK!**",
+            "[SILENT]",
+            "[[silent]]",
+            "NO_REPLY",
+            "HEARTBEAT_OK [[silent]]",
+            "NO_REPLY [SILENT]\n",
+        ] {
+            assert!(
+                is_heartbeat_ok_or_silent(silent),
+                "expected silent sentinel for `{silent}`"
+            );
+        }
+        for loud in [
+            "Disk usage on / is 94%",
+            "HEARTBEAT_OK but build failed",
+            "[SILENT] Error: daemon exited",
+        ] {
+            assert!(
+                !is_heartbeat_ok_or_silent(loud),
+                "real alert must not be muted: `{loud}`"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_debounce_filters_subagent_false_idle() {
+        let mut engine = PatrolEngine::default();
+        let mut s = sample_session("slot-web", "web");
+        let t0 = 10_000i64;
+
+        // Turn starts.
+        s.in_turn = true;
+        assert!(engine
+            .evaluate(t0, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // Parent appears idle while waiting on an active subagent -> MUST NOT complete even after 10s.
+        s.in_turn = false;
+        s.has_active_subagent = true;
+        assert!(engine
+            .evaluate(t0 + 1_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+        assert!(engine
+            .evaluate(t0 + 12_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // Subagent finishes; parent briefly goes idle, then flips back in_turn at +2s -> cancels!
+        s.has_active_subagent = false;
+        assert!(engine
+            .evaluate(t0 + 13_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+        s.in_turn = true;
+        assert!(engine
+            .evaluate(t0 + 15_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+        s.in_turn = false;
+        assert!(engine
+            .evaluate(t0 + 16_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // Transcript advances at +3s -> resets 5s debounce timer to t0 + 19_000.
+        s.transcript_bytes += 256;
+        assert!(engine
+            .evaluate(t0 + 19_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // At t0 + 22_000 (only 3s since transcript write): still waiting.
+        assert!(engine
+            .evaluate(t0 + 22_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // At t0 + 24_000 (full 5s stable idle, unchanged transcript_bytes, no subagent) -> completes!
+        let actions = engine.evaluate(t0 + 24_000, std::slice::from_ref(&s), &[]);
+        assert_eq!(
+            actions,
+            vec![PatrolAction::SessionCompleted {
+                slot_id: "slot-web".into(),
+                name: "web".into(),
+                completed_at_ms: t0 + 24_000,
+            }]
+        );
+
+        // Subsequent idle ticks do not duplicate the completion.
+        assert!(engine
+            .evaluate(t0 + 30_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+    }
+
+    #[test]
+    fn recent_turn_finished_event_flows_through_debounce_subagent_filter_and_dedups() {
+        let mut engine = PatrolEngine::default();
+        let mut s = sample_session("slot-fast", "fast");
+        let t0 = 50_000i64;
+
+        // Fast <5s turn finishes between ticks while parent waits on an active subagent:
+        // must NOT fire while subagent is active, and must NOT lose the completion!
+        s.in_turn = false;
+        s.has_active_subagent = true;
+        s.recent_turn_finished_at_ms = Some(t0 + 1_500);
+        assert!(engine
+            .evaluate(t0 + 2_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+
+        // Subagent clears at t0 + 4_000 (even with recent_turn_finished_at_ms = None):
+        // enters the unified 5s debounce candidate instead of losing the turn!
+        s.has_active_subagent = false;
+        s.recent_turn_finished_at_ms = None;
+        assert!(engine
+            .evaluate(t0 + 4_000, std::slice::from_ref(&s), &[])
+            .is_empty());
+        assert!(engine
+            .evaluate(
+                t0 + 4_000 + COMPLETION_DEBOUNCE_MS - 1,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // Completes cleanly after 5s stable idle.
+        let done = engine.evaluate(
+            t0 + 4_000 + COMPLETION_DEBOUNCE_MS,
+            std::slice::from_ref(&s),
+            &[],
+        );
+        assert_eq!(
+            done,
+            vec![PatrolAction::SessionCompleted {
+                slot_id: "slot-fast".into(),
+                name: "fast".into(),
+                completed_at_ms: t0 + 4_000 + COMPLETION_DEBOUNCE_MS,
+            }]
+        );
+
+        // Re-feeding the already-observed finish timestamp MUST NOT re-trigger a duplicate candidate.
+        s.recent_turn_finished_at_ms = Some(t0 + 1_500);
+        let t_repeat = t0 + 20_000;
+        assert!(engine
+            .evaluate(t_repeat, std::slice::from_ref(&s), &[])
+            .is_empty());
+        assert!(engine
+            .evaluate(
+                t_repeat + COMPLETION_DEBOUNCE_MS,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // A genuinely newer fast finish event enters debounce and fires once after 5s.
+        s.recent_turn_finished_at_ms = Some(t_repeat + 10_000);
+        let t_new = t_repeat + 11_000;
+        assert!(engine
+            .evaluate(t_new, std::slice::from_ref(&s), &[])
+            .is_empty());
+        s.recent_turn_finished_at_ms = None;
+        let done2 = engine.evaluate(
+            t_new + COMPLETION_DEBOUNCE_MS,
+            std::slice::from_ref(&s),
+            &[],
+        );
+        assert_eq!(
+            done2,
+            vec![PatrolAction::SessionCompleted {
+                slot_id: "slot-fast".into(),
+                name: "fast".into(),
+                completed_at_ms: t_new + COMPLETION_DEBOUNCE_MS,
+            }]
+        );
+    }
+
+    #[test]
+    fn quota_probe_triggers_on_repeated_or_429_failures_with_cooldown() {
+        let mut engine = PatrolEngine::default();
+        let t0 = 500_000i64;
+
+        // Single non-quota 500 failure does not trigger.
+        let single_500 = [QuotaFailureSample {
+            slot_id: "s1".into(),
+            status: Some(500),
+            model: Some("claude-sonnet".into()),
+            at_ms: t0 - 10_000,
+            is_quota_or_unavailable: false,
+        }];
+        assert!(engine.evaluate(t0, &[], &single_500).is_empty());
+
+        // Two failures within 5m window trigger QuotaWarning.
+        let two_500s = [
+            single_500[0].clone(),
+            QuotaFailureSample {
+                slot_id: "s2".into(),
+                status: Some(503),
+                model: Some("claude-opus".into()),
+                at_ms: t0 - 1_000,
+                is_quota_or_unavailable: false,
+            },
+        ];
+        let actions = engine.evaluate(t0, &[], &two_500s);
+        assert_eq!(
+            actions,
+            vec![PatrolAction::QuotaWarning {
+                failure_count: 2,
+                latest_status: Some(503),
+                latest_model: Some("claude-opus".into()),
+                window_secs: 300,
+            }]
+        );
+
+        // Suppressed during 30m cooldown.
+        let fresh_429 = [QuotaFailureSample {
+            slot_id: "s1".into(),
+            status: Some(429),
+            model: Some("claude-opus".into()),
+            at_ms: t0 + 60_000,
+            is_quota_or_unavailable: true,
+        }];
+        assert!(engine.evaluate(t0 + 60_000, &[], &fresh_429).is_empty());
+
+        // After 30m cooldown expires, a single 429 triggers immediately.
+        let t_after = t0 + QUOTA_WARNING_COOLDOWN_MS;
+        let after_429 = [QuotaFailureSample {
+            slot_id: "s1".into(),
+            status: Some(429),
+            model: Some("claude-opus".into()),
+            at_ms: t_after - 5_000,
+            is_quota_or_unavailable: true,
+        }];
+        let actions = engine.evaluate(t_after, &[], &after_429);
+        assert_eq!(
+            actions,
+            vec![PatrolAction::QuotaWarning {
+                failure_count: 1,
+                latest_status: Some(429),
+                latest_model: Some("claude-opus".into()),
+                window_secs: 300,
+            }]
+        );
+    }
+
+    #[test]
+    fn idle_archive_emits_once_after_two_hours_for_inactive_sessions() {
+        let mut engine = PatrolEngine::default();
+        let mut s = sample_session("slot-idle", "old-task");
+        s.running = false;
+        s.archivable_closed = true;
+        s.last_activity_ms = 100_000;
+        let two_hours_ms = IDLE_ARCHIVE_SECS * 1_000;
+
+        // Just under 2h -> no archive.
+        assert!(engine
+            .evaluate(
+                s.last_activity_ms + two_hours_ms - 1_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+
+        // Running session OR non-closed (Interrupted) session -> NEVER archives even after 2h.
+        let mut running_snap = s.clone();
+        running_snap.running = true;
+        assert!(engine
+            .evaluate(
+                running_snap.last_activity_ms + two_hours_ms + 60_000,
+                std::slice::from_ref(&running_snap),
+                &[],
+            )
+            .is_empty());
+
+        let mut interrupted_snap = s.clone();
+        interrupted_snap.running = false;
+        interrupted_snap.archivable_closed = false;
+        assert!(engine
+            .evaluate(
+                interrupted_snap.last_activity_ms + two_hours_ms + 60_000,
+                std::slice::from_ref(&interrupted_snap),
+                &[],
+            )
+            .is_empty());
+
+        // Active in_turn or open ask or active subagent -> never archives.
+        let mut active_engine = PatrolEngine::default();
+        let mut busy = s.clone();
+        busy.in_turn = true;
+        assert!(active_engine
+            .evaluate(
+                busy.last_activity_ms + two_hours_ms + 60_000,
+                std::slice::from_ref(&busy),
+                &[],
+            )
+            .is_empty());
+
+        s.has_open_ask = true;
+        assert!(engine
+            .evaluate(
+                s.last_activity_ms + two_hours_ms + 60_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+        s.has_open_ask = false;
+
+        // Idle >= 2h and closed -> emits ArchiveIdle once.
+        let actions = engine.evaluate(
+            s.last_activity_ms + two_hours_ms + 120_000,
+            std::slice::from_ref(&s),
+            &[],
+        );
+        assert_eq!(
+            actions,
+            vec![PatrolAction::ArchiveIdle {
+                slot_id: "slot-idle".into(),
+                name: "old-task".into(),
+                idle_secs: IDLE_ARCHIVE_SECS as u64 + 120,
+            }]
+        );
+
+        // Subsequent ticks do not re-emit while slot stays in the list.
+        assert!(engine
+            .evaluate(
+                s.last_activity_ms + two_hours_ms + 240_000,
+                std::slice::from_ref(&s),
+                &[],
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn cron_schedule_matching_store_atomic_and_per_minute_dedup() {
+        // 5-field matching: */15, ranges, comma lists, dow 7 == 0.
+        let every_15 = CronSchedule::parse("*/15 9-17 * * 1-5").unwrap();
+        assert!(every_15.matches(0, 9, 10, 12, 1));
+        assert!(every_15.matches(45, 17, 10, 12, 5));
+        assert!(!every_15.matches(10, 9, 10, 12, 1));
+        assert!(!every_15.matches(0, 18, 10, 12, 1));
+        assert!(!every_15.matches(0, 9, 10, 12, 0)); // Sunday excluded
+
+        let weekend = CronSchedule::parse("30 10 * * 5-7").unwrap();
+        assert!(weekend.matches(30, 10, 1, 1, 5)); // Fri
+        assert!(weekend.matches(30, 10, 1, 1, 6)); // Sat
+        assert!(weekend.matches(30, 10, 1, 1, 0)); // Sun (7 == 0)
+        assert!(weekend.matches(30, 10, 1, 1, 7)); // Sun as 7
+        assert!(!weekend.matches(30, 10, 1, 1, 4)); // Thu
+
+        let stepped = CronSchedule::parse("5-35/10 8,20 15 * 1").unwrap();
+        assert!(stepped.matches(5, 8, 15, 6, 3)); // dom=15 matches (OR semantics)
+        assert!(stepped.matches(25, 20, 2, 6, 1)); // dow=1 matches (OR semantics)
+        assert!(!stepped.matches(25, 20, 2, 6, 2)); // neither dom nor dow matches
+
+        // `*/1` is treated as wildcard for POSIX DOM/DOW semantics.
+        let mondays_only = CronSchedule::parse("0 9 */1 * 1").unwrap();
+        assert!(mondays_only.matches(0, 9, 10, 6, 1));
+        assert!(!mondays_only.matches(0, 9, 10, 6, 2));
+
+        let fifteenth_only = CronSchedule::parse("0 9 15 * */1").unwrap();
+        assert!(fifteenth_only.matches(0, 9, 15, 6, 3));
+        assert!(!fifteenth_only.matches(0, 9, 16, 6, 3));
+
+        for bad in [
+            "",
+            "* * * *",
+            "* * * * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * * 13 *",
+            "* * * * 8",
+            "*/0 * * * *",
+            "10-5 * * * *",
+            "1,,2 * * * *",
+        ] {
+            assert!(
+                CronSchedule::parse(bad).is_err(),
+                "expected invalid cron expression `{bad}`"
+            );
+        }
+
+        // Atomic CronStore roundtrip, 0o600 permissions, per-minute dedup, and symlink refusal.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+        assert!(CronStore::load(&home).unwrap().is_empty());
+
+        let job = CronJob {
+            id: "disk-check".into(),
+            name: "Disk usage probe".into(),
+            schedule: "*/5 * * * *".into(),
+            enabled: true,
+            mode: CronMode::NoAgent {
+                command: vec!["df".into(), "-h".into()],
+            },
+            target_channel: Some("C0123456789".into()),
+            silent_if_empty: true,
+            last_run_slot: None,
+            last_run_at_ms: None,
+            last_output_hash: None,
+        };
+        CronStore::save_atomic(&home, std::slice::from_ref(&job)).unwrap();
+
+        let jobs_path = CronStore::jobs_path(&home);
+        let mode = std::fs::symlink_metadata(&jobs_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "cron/jobs.json must be 0600, got {mode:o}");
+
+        let loaded = CronStore::load(&home).unwrap();
+        assert_eq!(loaded, vec![job.clone()]);
+
+        let dt = CronDateTime {
+            minute: 15,
+            hour: 10,
+            dom: 7,
+            month: 12,
+            dow: 1,
+        };
+        let slot = minute_slot(1_765_000_000_000);
+        assert_eq!(CronStore::due_jobs(&loaded, dt, slot).len(), 1);
+
+        // Mark executed for `slot` -> same minute slot is skipped, next matching minute runs.
+        CronStore::mutate_locked(&home, |jobs| {
+            jobs[0].last_run_slot = Some(slot);
+            Ok(())
+        })
+        .unwrap();
+        let updated = CronStore::load(&home).unwrap();
+        assert!(CronStore::due_jobs(&updated, dt, slot).is_empty());
+        assert_eq!(CronStore::due_jobs(&updated, dt, slot + 5).len(), 1);
+
+        // Refuse symlink at cron/jobs.json.
+        let decoy = dir.path().join("decoy.json");
+        std::fs::write(&decoy, "[]\n").unwrap();
+        std::fs::remove_file(&jobs_path).unwrap();
+        symlink(&decoy, &jobs_path).unwrap();
+        assert!(CronStore::load(&home).is_err());
+        assert!(CronStore::save_atomic(&home, &[job]).is_err());
+    }
+
+    #[test]
+    fn semantic_dedup_suppresses_similar_within_30m_and_allows_distinct_or_expired() {
+        let mut cache = SemanticDedupCache::default();
+        let t0 = 1_000_000i64;
+
+        // First alert is novel -> deliver.
+        assert!(cache.check_and_record(
+            "home",
+            "2026-12-07T09:15:02Z Disk /var usage at 91% (452GB used)",
+            t0,
+        ));
+
+        // Same alert 5 minutes later with different timestamp & numbers -> suppressed!
+        assert!(!cache.check_and_record(
+            "home",
+            "2026-12-07T09:20:44Z Disk /var usage at 93% (461GB used)",
+            t0 + 300_000,
+        ));
+
+        // Distinct alert in the same scope -> delivered!
+        assert!(cache.check_and_record(
+            "home",
+            "09:21:00 Database connection refused on primary replica",
+            t0 + 360_000,
+        ));
+
+        // Same alert in a different scope -> delivered!
+        assert!(cache.check_and_record(
+            "other-channel",
+            "2026-12-07T09:22:00Z Disk /var usage at 94% (465GB used)",
+            t0 + 420_000,
+        ));
+
+        // Chinese alert differing only by time & numbers -> suppressed!
+        assert!(cache.check_and_record(
+            "home",
+            "09:15 告警：磁盘 /var 使用率 91%，剩余 48GB",
+            t0 + 450_000,
+        ));
+        assert!(!cache.check_and_record(
+            "home",
+            "09:25 告警：磁盘 /var 使用率 94%，剩余 32GB",
+            t0 + 500_000,
+        ));
+
+        // Chinese polarity reversals (正常 vs 异常, 已恢复 vs 未恢复) MUST NOT be falsely suppressed!
+        assert!(cache.check_and_record("polarity", "09:15 服务 api 状态正常", t0 + 510_000));
+        assert!(
+            cache.check_and_record("polarity", "09:20 服务 api 状态异常", t0 + 520_000),
+            "Chinese polarity reversal 正常 -> 异常 must stay below Jaccard threshold"
+        );
+        assert!(cache.check_and_record("recovery", "09:15 数据库连接已恢复", t0 + 530_000));
+        assert!(
+            cache.check_and_record("recovery", "09:20 数据库连接未恢复", t0 + 540_000),
+            "Chinese polarity reversal 已恢复 -> 未恢复 must stay below Jaccard threshold"
+        );
+
+        // After 30-minute window expires -> delivered again!
+        assert!(cache.check_and_record(
+            "home",
+            "2026-12-07T09:46:00Z Disk /var usage at 95% (470GB used)",
+            t0 + SEMANTIC_DEDUP_WINDOW_MS,
+        ));
+    }
+
+    #[test]
+    fn proactive_notice_queue_atomic_roundtrip_and_symlink_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        assert!(list_pending_notices(state).unwrap().is_empty());
+
+        let n1 = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(1_765_000_001_000),
+            kind: ProactiveNoticeKind::SessionStuck,
+            title: "Session api looks stuck".into(),
+            body: concat!(
+                "No output for 5m; token xox",
+                "b-1234567890-abcdef123456 redacted"
+            )
+            .into(),
+            target_channel: Some("C0123456789".into()),
+            target_thread_ts: Some("1765000001.000100".into()),
+            dedup_key: Some("stuck:slot-api".into()),
+            created_at_ms: 1_765_000_001_000,
+        };
+        let n2 = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(1_765_000_000_500),
+            kind: ProactiveNoticeKind::Cron,
+            title: "Cron check".into(),
+            body: "Backup completed cleanly".into(),
+            target_channel: None,
+            target_thread_ts: None,
+            dedup_key: None,
+            created_at_ms: 1_765_000_000_500,
+        };
+
+        let p1 = enqueue_notice(state, &n1).unwrap();
+        let _p2 = enqueue_notice(state, &n2).unwrap();
+
+        let mode = std::fs::symlink_metadata(&p1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "notice file must be 0600, got {mode:o}");
+
+        // Listed in chronological order, with secrets redacted.
+        let pending = list_pending_notices(state).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, n2.id);
+        assert_eq!(pending[1].id, n1.id);
+        assert!(!pending[1].body.contains("xoxb-"));
+        assert!(pending[1].body.contains("[REDACTED]"));
+
+        // Invalid notice IDs and channel/thread values are rejected.
+        let mut bad_id = n2.clone();
+        bad_id.id = "../escape".into();
+        assert!(enqueue_notice(state, &bad_id).is_err());
+
+        let mut bad_ch = n2.clone();
+        bad_ch.target_channel = Some("not-a-channel".into());
+        assert!(enqueue_notice(state, &bad_ch).is_err());
+
+        // Ack removes notice cleanly and is idempotent.
+        assert!(ack_notice(state, &n1.id).unwrap());
+        assert!(!ack_notice(state, &n1.id).unwrap());
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+
+        // Symlink at target file is skipped by list and refused by enqueue/ack.
+        let decoy = dir.path().join("decoy.json");
+        std::fs::write(&decoy, "{}\n").unwrap();
+        let sym_id = "0000000000001-symlinktest";
+        let sym_path = notices_dir(state).join(format!("{sym_id}.json"));
+        symlink(&decoy, &sym_path).unwrap();
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+        assert!(ack_notice(state, sym_id).is_err());
+        let mut collide = n2.clone();
+        collide.id = sym_id.into();
+        assert!(enqueue_notice(state, &collide).is_err());
+        assert!(decoy.exists());
+
+        // Symlink at proactive-notices directory itself is refused by all operations.
+        let dir2 = tempfile::tempdir().unwrap();
+        let state2 = dir2.path().join("state");
+        let outside = dir2.path().join("outside");
+        std::fs::create_dir_all(state2.join("daemon")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, notices_dir(&state2)).unwrap();
+        assert!(enqueue_notice(&state2, &n2).is_err());
+        assert!(list_pending_notices(&state2).is_err());
+        assert!(ack_notice(&state2, &n2.id).is_err());
+    }
+
+    #[test]
+    fn patrol_status_snapshot_roundtrip_permissions_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        // Missing file returns None gracefully.
+        assert_eq!(read_patrol_status(state), None);
+
+        let mut hourly = [0u32; 24];
+        hourly[9] = 3;
+        hourly[14] = 7;
+        let snap = PatrolStatusSnapshot {
+            schema: PATROL_STATUS_SCHEMA,
+            updated_at: "2026-12-07T09:15:00Z".into(),
+            last_patrol_at: Some("2026-12-07T09:15:00Z".into()),
+            quiet_hours_active: false,
+            tracked_sessions: 4,
+            nudged_count: 2,
+            archived_count: 1,
+            last_quota_state: "ok".into(),
+            hourly_activity: hourly,
+            pending_completions: 1,
+            active_stuck_probes: 2,
+            archived_emitted: 1,
+            last_quota_failure_count: 0,
+            last_quota_warned_at_ms: None,
+        };
+        write_patrol_status(state, &snap).unwrap();
+
+        let path = patrol_status_path(state);
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "patrol-status.json must be 0600, got {mode:o}");
+
+        let loaded = read_patrol_status(state).expect("read written patrol status");
+        assert_eq!(loaded, snap);
+
+        // Corrupt JSON returns None gracefully.
+        std::fs::write(&path, "{corrupt json").unwrap();
+        assert_eq!(read_patrol_status(state), None);
+
+        // Symlink at patrol-status.json is refused on both write and read.
+        let decoy = dir.path().join("decoy-patrol.json");
+        std::fs::write(&decoy, "keep\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&decoy, &path).unwrap();
+        assert!(write_patrol_status(state, &snap).is_err());
+        assert_eq!(read_patrol_status(state), None);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn workers_status_snapshot_roundtrip_permissions_and_symlink_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        assert_eq!(read_workers_status(state), None);
+
+        let snap = WorkersStatusSnapshot {
+            schema: WORKERS_STATUS_SCHEMA,
+            updated_at: "2026-12-07T09:16:00Z".into(),
+            workers: vec![
+                WorkerPoolEntry {
+                    channel_id: "C0123456789".into(),
+                    channel_name: Some("eng-release".into()),
+                    busy: true,
+                    remaining_secs: 600,
+                    last_active_at: "2026-12-07T09:15:55Z".into(),
+                    started_at_ms: Some(1_796_634_900_000),
+                },
+                WorkerPoolEntry {
+                    channel_id: "C0987654321".into(),
+                    channel_name: None,
+                    busy: false,
+                    remaining_secs: 420,
+                    last_active_at: "2026-12-07T09:13:00Z".into(),
+                    started_at_ms: None,
+                },
+            ],
+        };
+        write_workers_status(state, &snap).unwrap();
+
+        let path = workers_status_path(state);
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "workers-status.json must be 0600, got {mode:o}"
+        );
+
+        let loaded = read_workers_status(state).expect("read written workers status");
+        assert_eq!(loaded, snap);
+
+        // Corrupt JSON returns None gracefully.
+        std::fs::write(&path, "not-json").unwrap();
+        assert_eq!(read_workers_status(state), None);
+
+        // Symlink refusal.
+        let decoy = dir.path().join("decoy-workers.json");
+        std::fs::write(&decoy, "keep\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&decoy, &path).unwrap();
+        assert!(write_workers_status(state, &snap).is_err());
+        assert_eq!(read_workers_status(state), None);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn semantic_keys_ignore_volatile_heartbeat_timestamps() {
+        let mut p1 = PatrolStatusSnapshot {
+            updated_at: "2026-12-07T09:00:00Z".into(),
+            last_patrol_at: Some("2026-12-07T09:00:00Z".into()),
+            tracked_sessions: 2,
+            ..PatrolStatusSnapshot::default()
+        };
+        let p2 = PatrolStatusSnapshot {
+            updated_at: "2026-12-07T09:00:05Z".into(),
+            last_patrol_at: Some("2026-12-07T09:00:05Z".into()),
+            tracked_sessions: 2,
+            ..PatrolStatusSnapshot::default()
+        };
+        assert_eq!(p1.semantic_key(), p2.semantic_key());
+        p1.archived_count = 1;
+        assert_ne!(p1.semantic_key(), p2.semantic_key());
+
+        let w1 = WorkersStatusSnapshot {
+            schema: WORKERS_STATUS_SCHEMA,
+            updated_at: "2026-12-07T09:00:00Z".into(),
+            workers: vec![WorkerPoolEntry {
+                channel_id: "C0123456789".into(),
+                channel_name: Some("ops".into()),
+                busy: false,
+                remaining_secs: 595,
+                last_active_at: "2026-12-07T08:59:00Z".into(),
+                started_at_ms: Some(1_796_634_000_000),
+            }],
+        };
+        let mut w2 = w1.clone();
+        w2.updated_at = "2026-12-07T09:00:05Z".into();
+        w2.workers[0].remaining_secs = 590;
+        assert_eq!(w1.semantic_key(), w2.semantic_key());
+        w2.workers[0].remaining_secs = 539; // crosses minute boundary (10m -> 9m)
+        assert_ne!(w1.semantic_key(), w2.semantic_key());
+    }
+}

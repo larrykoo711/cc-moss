@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Moss Digital Teammate upgrade (dual-plane isolation, rich Slack delivery, layered memory, 0-Token patrol, and defense-in-depth).**
+  - Physical separation between Owner main brain (Plane A) and allowlisted channel workers (Plane B, 10-minute warm pool) with zero cross-channel/private leakage, Slack org/channel Topic/thread backfill, human-like `moss-voice`, Block Kit / Canvas / Markdown / HTML+PNG delivery routing, 3-tier prompt cache snapshots, `skills-user/` self-evolution with Slack Diff approval, `restart-sentinel` self-restart, Rust 0-Token background patrol & isolated Cron, untrusted content framing, 300s Fail-Closed Step-Up approvals, and ephemeral `NEEDS_GRANT` session grants.
+- **Persistent 4-column Todos Kanban (`<state>/moss/todos/`) and `cc-moss moss todo` CLI.**
+  - Advisory `flock` + `O_NOFOLLOW` atomic storage across `backlog` / `doing` / `review` / `done` with subtask steps, priority rails, session/artifact links, Worker/Subtask write refusal, and daemon-owned `patrol-status.json` / `workers-status.json` snapshots.
+- **Embedded localhost Web Console (`127.0.0.1:17420`, `cc-moss moss web`, and macOS menubar "Open Web Console").**
+  - Pure-synchronous Rust HTTP/SSE server inside the daemon (zero Tokio, zero runtime Node) with compile-time `rust-embed` static bundling, zero-trust loopback auth (`0600` `web-token`, `HttpOnly; SameSite=Strict` cookie, `X-Moss-CSRF`, `Host`/`Origin`/`CORP`/`COOP`/strict `script-src 'self'` CSP), Slack bot avatar local caching, and zero Web approval write routes.
+  - Warm Moss Studio inset-canvas UI (`Overview`, `Todos`, `Knowledge` Memory & Persona card masonry with CallerScope perspective lens, `Contacts` & Channel Topics with audited private-notes reveal, read-only `Audit` table & board, machine-wide `Skills` table, live SSE updates, and 3 non-duplicated runtime switches).
+
 ## [0.3.17] - 2026-11-24
 
 ### Fixed

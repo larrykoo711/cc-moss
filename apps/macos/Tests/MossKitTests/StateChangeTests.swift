@@ -46,4 +46,31 @@ import Testing
         #expect(files.contains("\(dir)/asks"))
         #expect(StateChange.polledFiles(in: dir + "/") == files)
     }
+
+    @Test func splitsRegistryAsksAndMossChatIntoSeparateScopes() {
+        #expect(StateChange.scope("\(dir)/registry.changed", in: dir) == .registry)
+        #expect(StateChange.scope("\(dir)/asks/9c8d0e1f.json", in: dir) == .asks)
+        #expect(StateChange.scope("\(dir)/moss/chat.jsonl", in: dir) == .mossChat)
+        #expect(StateChange.scope("\(dir)/registry.db", in: dir, announced: true).isEmpty)
+        #expect(StateChange.scope("\(dir)/registry.db", in: dir, announced: false) == .registry)
+
+        // Slack writing moss/chat.jsonl never drags in registry or asks.
+        let slackBatch = StateChange.scopes(
+            for: ["\(dir)/moss/chat.jsonl", "\(dir)/daemon/daemon.log"],
+            rescan: false,
+            in: dir
+        )
+        #expect(slackBatch == .mossChat)
+        #expect(!slackBatch.contains(.registry))
+        #expect(!slackBatch.contains(.asks))
+
+        // Dropped FSEvents trigger a full rescan across all scopes.
+        #expect(StateChange.scopes(for: [], rescan: true, in: dir) == .all)
+
+        // Polled folder entries map cleanly onto their respective channels.
+        #expect(StateChange.polledScope(for: "\(dir)/asks", in: dir) == .asks)
+        #expect(StateChange.polledScope(for: "\(dir)/moss/chat.jsonl", in: dir) == .mossChat)
+        #expect(StateChange.polledScope(for: "\(dir)/registry.changed", in: dir) == .registry)
+        #expect(StateChange.polledScope(for: "\(dir)/registry.db", in: dir, announced: true).isEmpty)
+    }
 }

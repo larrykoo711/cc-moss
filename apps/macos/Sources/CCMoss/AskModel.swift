@@ -43,6 +43,10 @@ extension AppModel {
         AskDesk.slot(ask, sessions: everySession)
     }
 
+    func askAgent(_ ask: Ask) -> AgentKind {
+        everySession.first(where: { $0.sessionId == ask.sessionId })?.agentKind ?? .claude
+    }
+
     /// The open question of the session in `slot`, if it has one.
     func openAsk(forSlot slot: String) -> AskCard? {
         guard let s = everySession.first(where: { $0.id == slot }) else { return nil }

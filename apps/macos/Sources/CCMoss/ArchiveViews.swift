@@ -74,16 +74,14 @@ extension AppModel {
         }
     }
 
-    /// Ask Moss to delete one for good; Moss asks you first, on its page.
+    /// Ask Moss to delete one for good; Moss asks you first, on its page (or in Terminal/Slack in Host mode).
     func cleanUp(_ s: Session) {
-        sayToMoss(Archive.cleanUpText(s.title))
-        showMoss()
+        handOffToMoss(Archive.cleanUpText(s.title), needsConfirmation: true)
     }
 
     /// Ask Moss to delete every archived session; Moss asks you first.
     func cleanUpAll() {
-        sayToMoss(Archive.cleanUpAllText)
-        showMoss()
+        handOffToMoss(Archive.cleanUpAllText, needsConfirmation: true)
     }
 
     /// Every single-session recovery goes through the same tokened operation.
@@ -230,7 +228,7 @@ struct ArchivedGroupHeader: View {
             }
             .buttonStyle(PressStyle())
             .focusable(false)
-            .onHover { hovering = $0 }
+            .delayedHover { hovering = $0 }
             .tip(L.t("Sessions put away. Bring one back any time.", "收起来的会话，随时可以拿回来。"))
             .accessibilityLabel(L.t("Archived, \(count)", "已归档 \(count) 个"))
             Spacer()

@@ -284,7 +284,7 @@ struct HotKeyRecorder: View {
             .buttonStyle(PressStyle())
             .focusable(false)
             .handCursor()
-            .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
+            .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
             .animation(.spring(response: 0.3, dampingFraction: 0.8), value: recording)
             if large || problem != nil {
                 Text(problem ?? (recording ? L.t("Esc cancels, Delete clears.", "Esc 取消，删除键清除。")

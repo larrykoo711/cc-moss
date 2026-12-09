@@ -24,8 +24,12 @@ enum ScreenLines {
     static func isChrome(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         if t.isEmpty { return false }
+        if t == ">" || t == "❯" { return true }
         if t.allSatisfy({ $0 == "─" || $0 == "━" || $0 == "-" }) && t.count > 8 { return true }
         if t.hasPrefix("Esc to ") { return true }
+        // Antigravity modal footer & Powerline status bar.
+        if t.contains("esc Close") && t.contains("Scroll") { return true }
+        if line.contains("\u{E0B0}") { return true }
         // The settings tab row: "Settings  Status   Config   Usage   Stats".
         let words = Set(t.split(whereSeparator: \.isWhitespace).map(String.init))
         if words.isSuperset(of: ["Status", "Config", "Usage"]) && words.count <= 7 { return true }
@@ -78,12 +82,29 @@ public enum MossScreenText {
 
 /// What /usage shows.
 public struct MossUsage: Equatable, Sendable {
-    /// One limit: "Current session", 13% used, resets 1:49pm.
+    /// One limit: Claude ("Current session", 13% used, resets 1:49pm) or
+    /// Antigravity ("Weekly Limit Remaining", 90.8% remaining, refreshes in 6d 16h 6m).
     public struct Limit: Equatable, Sendable {
         public var label: String
         public var percent: Int
-        /// Claude Code's own words ("Oct 23 at 1am"), without the time zone.
+        /// Reset / refresh time ("Oct 23 at 1am" or "6d 16h 6m").
         public var resets: String?
+        /// Optional model-group heading (Antigravity: "GEMINI MODELS", "CLAUDE AND GPT MODELS").
+        public var group: String?
+        /// True when `percent` measures remaining quota (Antigravity) rather than used quota (Claude).
+        public var remaining: Bool
+        /// Formatted percentage without `%` when fractional precision matters (e.g. "90.8").
+        public var percentText: String?
+
+        public init(label: String, percent: Int, resets: String? = nil, group: String? = nil,
+                    remaining: Bool = false, percentText: String? = nil) {
+            self.label = label
+            self.percent = percent
+            self.resets = resets
+            self.group = group
+            self.remaining = remaining
+            self.percentText = percentText
+        }
     }
 
     /// One model's share of the session ("Usage by model").
@@ -159,6 +180,10 @@ public struct MossUsage: Equatable, Sendable {
     }
 
     public var plan: String?
+    /// Account email shown by Antigravity's Models & Quota screen.
+    public var account: String?
+    /// Model list caption per group heading (Antigravity).
+    public var groupModels: [String: String] = [:]
     public var limits: [Limit] = []
     public var session: Session?
     /// The line under "What's contributing…" that says what period it covers.
@@ -167,11 +192,36 @@ public struct MossUsage: Equatable, Sendable {
     public var tables: [Table] = []
     public var loops: [Loop] = []
 
+    /// True when this usage screen measures remaining quota (Antigravity) rather than used quota (Claude).
+    public var isRemainingMode: Bool {
+        limits.contains(where: \.remaining)
+    }
+
+    /// Concise model list for a group header (strips redundant group prefix like "Gemini " or "Claude ").
+    public func compactGroupModels(_ group: String) -> String? {
+        guard let raw = groupModels[group], !raw.isEmpty else { return nil }
+        let prefixes: [String] = switch group.uppercased() {
+        case "GEMINI MODELS": ["Gemini "]
+        case "CLAUDE AND GPT MODELS": ["Claude "]
+        default: []
+        }
+        let items = raw.split(separator: ",").map { item -> String in
+            var s = item.trimmingCharacters(in: .whitespaces)
+            for p in prefixes where s.hasPrefix(p) {
+                s = String(s.dropFirst(p.count))
+                break
+            }
+            return s
+        }.filter { !$0.isEmpty }
+        return items.isEmpty ? nil : items.joined(separator: " · ")
+    }
+
     /// Nil when nothing on the screen is recognised.
     public static func parse(_ text: String) -> MossUsage? {
+        let lines = ScreenLines.of(text)
+        if let agy = parseAgyQuota(text, lines: lines) { return agy }
         var u = MossUsage()
         u.plan = ScreenLines.plan(in: text)
-        let lines = ScreenLines.of(text)
         let percentUsed = #"^[\s█▉▊▋▌▍▎▏▐░▒▓]*?(\d{1,3})% used$"#
         var i = 0
         func next(after k: Int) -> Int? {
@@ -311,6 +361,81 @@ public struct MossUsage: Equatable, Sendable {
         if let m = ScreenLines.firstMatch(#"^(.*?)\s*\([A-Za-z_]+(/[A-Za-z_+\-]+)+\)$"#, in: t) { return m[1] }
         return t
     }
+
+    /// Antigravity CLI `/usage` ("Models & Quota") screen: grouped remaining-quota bars.
+    static func parseAgyQuota(_ text: String, lines: [String]) -> MossUsage? {
+        let barPattern = #"^\s*\[[\s█▉▊▋▌▍▎▏▐░▒▓=.\-#]*\]\s*(\d{1,3}(?:\.\d+)?)%$"#
+        let looksLikeAgy = text.contains("Models & Quota")
+            || lines.contains { ScreenLines.firstMatch(barPattern, in: $0) != nil }
+        guard looksLikeAgy else { return nil }
+
+        var u = MossUsage()
+        u.plan = "Antigravity"
+        var currentGroup: String?
+        func nextNonEmpty(after k: Int) -> Int? {
+            var j = k + 1
+            while j < lines.count, lines[j].trimmingCharacters(in: .whitespaces).isEmpty { j += 1 }
+            return j < lines.count ? j : nil
+        }
+
+        var i = 0
+        while i < lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || t.hasPrefix("└") || t.hasPrefix("│") {
+                i += 1
+                continue
+            }
+            if let m = ScreenLines.firstMatch(#"^Account:\s*(.+)$"#, in: t) {
+                let acct = m[1].trimmingCharacters(in: .whitespaces)
+                if !acct.isEmpty { u.account = acct }
+                i += 1
+                continue
+            }
+            if let m = ScreenLines.firstMatch(#"^Models within this group:\s*(.+)$"#, in: t),
+               let group = currentGroup {
+                let cleaned = m[1]
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ",，"))
+                if !cleaned.isEmpty { u.groupModels[group] = cleaned }
+                i += 1
+                continue
+            }
+            if let j = nextNonEmpty(after: i),
+               let m = ScreenLines.firstMatch(barPattern, in: lines[j]),
+               ScreenLines.firstMatch(barPattern, in: lines[i]) == nil {
+                let rawVal = min(100.0, max(0.0, Double(m[1]) ?? 0))
+                let pct = Int(rawVal.rounded())
+                let isWhole = abs(rawVal - rawVal.rounded()) < 0.05
+                let pctText = isWhole ? "\(pct)" : String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rawVal)
+                var resets: String?
+                var end = j
+                if let k = nextNonEmpty(after: j) {
+                    let sub = lines[k].trimmingCharacters(in: .whitespaces)
+                    if let r = ScreenLines.firstMatch(#"^Refreshes in\s+(.+)$"#, in: sub) {
+                        resets = r[1].trimmingCharacters(in: .whitespaces)
+                        end = k
+                    } else if sub.caseInsensitiveCompare("Quota available") == .orderedSame {
+                        end = k
+                    }
+                }
+                let remaining = t.localizedCaseInsensitiveContains("remaining") || text.contains("Models & Quota")
+                u.limits.append(Limit(label: t, percent: pct, resets: resets, group: currentGroup,
+                                      remaining: remaining, percentText: pctText))
+                i = end + 1
+                continue
+            }
+            // Uppercase group header such as "GEMINI MODELS" or "CLAUDE AND GPT MODELS".
+            if t.count >= 4, t.contains(" "),
+               t == t.uppercased(),
+               t.contains(where: \.isLetter),
+               !t.contains(":") {
+                currentGroup = t
+            }
+            i += 1
+        }
+        guard !u.limits.isEmpty else { return nil }
+        return u
+    }
 }
 
 extension MossUsage.Limit {
@@ -319,6 +444,12 @@ extension MossUsage.Limit {
         if label == "Current session" {
             return lang == .zh ? "本次会话（5 小时）" : "Current session (5 hours)"
         }
+        if label.caseInsensitiveCompare("Weekly Limit Remaining") == .orderedSame {
+            return lang == .zh ? "本周剩余配额" : "Weekly limit remaining"
+        }
+        if label.caseInsensitiveCompare("Five Hour Limit Remaining") == .orderedSame {
+            return lang == .zh ? "5 小时剩余配额" : "5-hour limit remaining"
+        }
         if let m = ScreenLines.firstMatch(#"^Current week \((.+)\)$"#, in: label) {
             let what = m[1] == "all models" ? (lang == .zh ? "全部模型" : "all models") : m[1]
             return lang == .zh ? "本周（\(what)）" : "This week (\(what))"
@@ -326,11 +457,58 @@ extension MossUsage.Limit {
         return label
     }
 
+    public static func groupTitle(_ raw: String, lang: Lang = L.lang) -> String {
+        switch raw.uppercased() {
+        case "GEMINI MODELS": lang == .zh ? "Gemini 模型" : "Gemini Models"
+        case "CLAUDE AND GPT MODELS": lang == .zh ? "Claude 与 GPT 模型" : "Claude & GPT Models"
+        default: raw
+        }
+    }
+
+    /// Short display title for compact 1-line group headers ("Gemini", "Claude & GPT").
+    public static func groupShortTitle(_ raw: String) -> String {
+        switch raw.uppercased() {
+        case "GEMINI MODELS": "Gemini"
+        case "CLAUDE AND GPT MODELS": "Claude & GPT"
+        default: raw
+        }
+    }
+
+    /// Short window title for compact KPI tiles ("5 小时", "本周", "本周 · 全部", "本周 · Sonnet").
+    public func compactTitle(_ lang: Lang = L.lang) -> String {
+        if label == "Current session" || label.caseInsensitiveCompare("Five Hour Limit Remaining") == .orderedSame {
+            return lang == .zh ? "5 小时" : "5-Hour"
+        }
+        if label.caseInsensitiveCompare("Weekly Limit Remaining") == .orderedSame {
+            return lang == .zh ? "本周" : "Weekly"
+        }
+        if let m = ScreenLines.firstMatch(#"^Current week \((.+)\)$"#, in: label) {
+            if m[1] == "all models" {
+                return lang == .zh ? "本周 · 全部" : "Weekly · All"
+            }
+            return lang == .zh ? "本周 · \(m[1])" : "Weekly · \(m[1])"
+        }
+        return title(lang)
+    }
+
+    /// True for short rolling windows (5-hour / current session), so tiles sort short→long.
+    public var isShortWindow: Bool {
+        label == "Current session"
+            || label.caseInsensitiveCompare("Five Hour Limit Remaining") == .orderedSame
+    }
+
     /// How close it is: calm, getting there, nearly out.
     public enum Level: Equatable, Sendable { case calm, warm, hot }
 
     public var level: Level {
-        switch percent {
+        if remaining {
+            return switch percent {
+            case 51...: .calm
+            case 21...50: .warm
+            default: .hot
+            }
+        }
+        return switch percent {
         case ..<50: .calm
         case 50..<80: .warm
         default: .hot

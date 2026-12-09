@@ -93,7 +93,7 @@ pub fn model_plan(slot: &Slot) -> anyhow::Result<(provider::ModelPlan, PathBuf)>
 /// nothing is known. `now` is the daemon's settings; a session reading
 /// another file is compared with that one.
 pub fn restart_reason(slot: &Slot, status: Status, now: Option<&Snapshot>) -> Option<&'static str> {
-    if status != Status::Running {
+    if status != Status::Running || slot.agent != "claude" {
         return None;
     }
     let (started, seen) = provider::recorded(

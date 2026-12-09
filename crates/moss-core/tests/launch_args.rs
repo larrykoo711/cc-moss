@@ -240,4 +240,108 @@ mod permissions {
             ["x", "--safe", "--", "--model", "opus"]
         );
     }
+
+    #[test]
+    fn agent_flag_stays_with_new_unless_after_double_dash() {
+        assert_eq!(
+            normalize_new(&s(&["-a", "agy", "job-a", "--model", "gemini"])),
+            ["-a", "agy", "job-a", "--", "--model", "gemini"]
+        );
+        assert_eq!(
+            normalize_new(&s(&["job-a", "--agent", "agy", "--sandbox"])),
+            ["job-a", "--agent", "agy", "--", "--sandbox"]
+        );
+        assert_eq!(
+            normalize_new(&s(&[
+                "--agent=claude",
+                "job-a",
+                "--",
+                "--agent",
+                "reviewer"
+            ])),
+            ["--agent=claude", "job-a", "--", "--agent", "reviewer"]
+        );
+    }
+
+    #[test]
+    fn agy_filter_args_keeps_replay_safe_flags_and_strips_session_flags() {
+        use moss_core::launch_args::agy_filter_args;
+
+        assert_eq!(
+            agy_filter_args(&s(&[
+                "/opt/homebrew/bin/antigravity",
+                "--model",
+                "gemini-2.5-pro",
+                "--effort=high",
+                "--mode=auto",
+                "--agent",
+                "planner",
+                "--project=demo",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "/tmp/moss.json",
+                "--add-dir",
+                "/work/extra",
+                "--conversation",
+                "conv-old",
+                "-r",
+                "conv-other",
+                "--resume=conv-3",
+                "-c",
+                "--continue",
+                "-p",
+                "one-shot",
+                "--print=inline",
+                "--model",
+                "sk-secret-key",
+                "--",
+                "--sandbox",
+            ])),
+            [
+                "--model",
+                "gemini-2.5-pro",
+                "--effort",
+                "high",
+                "--mode",
+                "auto",
+                "--agent",
+                "planner",
+                "--project",
+                "demo",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "/tmp/moss.json",
+                "--add-dir",
+                "/work/extra",
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_without_model_and_effort_strips_both_forms_and_keeps_other_flags() {
+        use moss_core::launch_args::agy_without_model_and_effort;
+
+        assert_eq!(
+            agy_without_model_and_effort(&s(&[
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--effort",
+                "xhigh",
+                "--mode",
+                "auto",
+                "--model=claude-opus-5-5-high",
+                "--effort=low",
+                "--sandbox",
+            ])),
+            [
+                "--dangerously-skip-permissions",
+                "--mode",
+                "auto",
+                "--sandbox"
+            ]
+        );
+    }
 }

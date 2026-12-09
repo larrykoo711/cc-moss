@@ -237,7 +237,7 @@ private struct WaitingRowView: View {
 
     @ViewBuilder private var detail: some View {
         if let askCard {
-            AskCardBody(card: askCard, sessionTitle: row.title) { body in model.act(on: askCard.id, body) }
+            AskCardBody(card: askCard, sessionTitle: row.title, agent: row.session?.agentKind ?? model.askAgent(askCard.ask)) { body in model.act(on: askCard.id, body) }
         } else if let s = row.session {
             ReplyBox(model: model, session: s)
         }
@@ -277,7 +277,7 @@ private struct RowButton: View {
         .buttonStyle(PressStyle())
         .focusable(false)
         .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .fixedSize()
     }
 
@@ -306,7 +306,7 @@ private struct RowIconButton: View {
         .buttonStyle(PressStyle())
         .focusable(false)
         .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .tip(help)
     }
 }
@@ -328,7 +328,7 @@ private struct WriteLink: View {
         .buttonStyle(.plain)
         .focusable(false)
         .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
     }
 }
 
@@ -354,7 +354,7 @@ private struct OptionChip: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .help(title)
     }
 }

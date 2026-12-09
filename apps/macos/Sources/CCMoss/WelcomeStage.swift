@@ -14,6 +14,9 @@ struct WelcomeStage: View {
     var shortcut: PanelShortcut = .default
     /// The terminal is connected.
     var ready = false
+    /// Chosen assistant and Moss mode (for `.assistant` preview).
+    var agent: AgentKind = .claude
+    var mode: MossMode = .steward
     /// Screenshots: one moment, every entrance done.
     var still: Double?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -45,6 +48,7 @@ struct WelcomeStage: View {
         switch step {
         case .welcome: welcome(t)
         case .tools: tools(t)
+        case .assistant: assistant(t)
         case .workspace: workspace(t)
         case .shortcut: shortcut(t, sinceHit: sinceHit)
         case .startup: startup(t)
@@ -55,20 +59,42 @@ struct WelcomeStage: View {
 
     // MARK: Scenes
 
-    /// Mo, bobbing, with the three things it tells you floating round it.
+    /// Mo, bobbing, with the three things it tells you floating round it,
+    /// plus subtle Claude Code & Antigravity marks underneath.
     private func welcome(_ t: Double) -> some View {
-        ZStack {
-            LayerPet(pose: .happy, size: 120, dark: dark)
-                .offset(y: sin(t * 1.6) * 5)
+        let s: ColorScheme = dark ? .dark : .light
+        return ZStack {
+            LayerPet(pose: .happy, size: 118, dark: dark)
+                .offset(y: -10 + sin(t * 1.6) * 5)
             chip(L.t("Busy", "在忙"), icon: "waveform", tint: Theme.brand)
-                .offset(x: -110, y: -86 + sin(t * 1.3) * 4)
+                .offset(x: -108, y: -96 + sin(t * 1.3) * 4)
                 .entrance(t, after: 0.3)
             chip(L.t("Waiting for you", "在等你"), icon: "bubble.left.fill", tint: Theme.amber)
-                .offset(x: 104, y: -40 + sin(t * 1.1 + 1) * 4)
+                .offset(x: 102, y: -48 + sin(t * 1.1 + 1) * 4)
                 .entrance(t, after: 0.55)
             chip(L.t("Stopped", "断了"), icon: "arrow.counterclockwise", tint: Theme.red)
-                .offset(x: -86, y: 96 + sin(t * 1.2 + 2) * 4)
+                .offset(x: -84, y: 78 + sin(t * 1.2 + 2) * 4)
                 .entrance(t, after: 0.8)
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    BrandGlyphMark(glyph: .claude, size: 12)
+                    Text("Claude Code")
+                }
+                Text("·").opacity(0.45)
+                HStack(spacing: 5) {
+                    BrandGlyphMark(glyph: .agy, size: 12)
+                    Text("Antigravity")
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Capsule().fill(Theme.raised(s).opacity(0.92)))
+            .overlay(Capsule().strokeBorder(Theme.hairline(s), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+            .offset(y: 158)
+            .entrance(t, after: 0.95)
         }
     }
 
@@ -103,6 +129,89 @@ struct WelcomeStage: View {
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.55), value: ready)
         }
+    }
+
+    /// Chosen assistant + calm contrast between Steward (sandboxed workspace shield)
+    /// and Host (24/7 Mac + Slack remote pulse).
+    private func assistant(_ t: Double) -> some View {
+        let s: ColorScheme = dark ? .dark : .light
+        let isHost = mode == .host
+        return VStack(spacing: 18) {
+            ZStack {
+                if isHost {
+                    HStack(spacing: 0) {
+                        ZStack(alignment: .bottomTrailing) {
+                            IconTile(symbol: "macmini",
+                                     colors: [Color(white: dark ? 0.34 : 0.28), Color(white: dark ? 0.18 : 0.14)],
+                                     size: 68)
+                                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                            BrandTile(agent, size: 28)
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Theme.raised(s), lineWidth: 2))
+                                .offset(x: 6, y: 6)
+                        }
+                        ZStack {
+                            Capsule().fill(MossModeTone.hostBorder(s)).frame(height: 3)
+                            GeometryReader { g in
+                                ForEach(0..<3, id: \.self) { i in
+                                    let p = ((t * 0.55 + Double(i) / 3).truncatingRemainder(dividingBy: 1))
+                                    Circle()
+                                        .fill(Theme.brand)
+                                        .frame(width: 7, height: 7)
+                                        .position(x: g.size.width * p, y: g.size.height / 2)
+                                        .opacity(sin(p * .pi))
+                                }
+                            }
+                        }
+                        .frame(width: 96, height: 12)
+                        BrandTile(.slack, size: 58)
+                            .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                } else {
+                    HStack(spacing: 18) {
+                        BrandTile(agent, size: 68)
+                            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                        IconTile(symbol: "shield.lefthalf.filled",
+                                 colors: [Color(red: 0.36, green: 0.52, blue: 0.88),
+                                          Color(red: 0.24, green: 0.38, blue: 0.76)],
+                                 size: 56)
+                            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                    }
+                    .offset(y: sin(t * 1.4) * 3)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .frame(height: 92)
+
+            VStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    BrandGlyphMark(glyph: agent.brandGlyph, size: 12)
+                    Text(agent.displayName)
+                    Text("·").opacity(0.45)
+                    Text(mode.shortLabel())
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isHost ? AnyShapeStyle(MossModeTone.hostInk(s)) : AnyShapeStyle(.primary))
+                .padding(.horizontal, 14)
+                .frame(height: 30)
+                .background(Capsule().fill(isHost ? MossModeTone.hostFill(s) : Theme.raised(s)))
+                .overlay(Capsule().strokeBorder(isHost ? MossModeTone.hostBorder(s) : Theme.hairline(s), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+
+                Text(isHost
+                     ? L.t("Remote control via Slack · ideal for 24/7 Macs",
+                           "支持 Slack 远程协同 · 适合常开 Mac")
+                     : L.t("Watches sessions · asks before acting",
+                           "照看会话 · 动手前先征求同意"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: mode)
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: agent)
     }
 
     /// Your folder, named, with its full path under it and sessions

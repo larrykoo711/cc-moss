@@ -8,12 +8,13 @@ use moss_core::tmux::SessionInfo;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotRow {
     pub slot_id: String,
+    pub agent: String,
     pub session_id: String,
     pub name: Option<String>,
     pub note: Option<String>,
     pub cwd: String,
     pub last_active_ms: i64,
-    /// Claude is working on a prompt right now.
+    /// Agent is working on a prompt right now.
     pub busy: bool,
     /// First line of the last prompt.
     pub preview: Option<String>,
@@ -25,6 +26,7 @@ impl SlotRow {
     pub fn from_slot(s: &Slot) -> Self {
         SlotRow {
             slot_id: s.slot_id.clone(),
+            agent: s.agent.clone(),
             session_id: s.session_id.clone(),
             name: s.name.clone(),
             note: s.notes.state.clone().or_else(|| s.notes.note.clone()),
@@ -93,6 +95,7 @@ impl Item {
             Item::Session(s) => match &s.claude {
                 Some(c) => join(&[
                     Some(&c.label()),
+                    (c.agent == "agy").then_some("agy"),
                     Some(&s.tmux_name),
                     c.note.as_deref(),
                     c.preview.as_deref(),
@@ -102,6 +105,7 @@ impl Item {
             },
             Item::Interrupted(r) | Item::Archived(r) => join(&[
                 Some(&r.label()),
+                (r.agent == "agy").then_some("agy"),
                 r.note.as_deref(),
                 r.preview.as_deref(),
                 Some(&folder(&r.cwd)),

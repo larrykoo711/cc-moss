@@ -28,6 +28,8 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var id: String
+    /// Which coding assistant owns this session (`claude`, `agy`); defaults to `claude` for older CLIs.
+    public var agent: String
     public var name: String?
     public var status: String
     public var sessionId: String
@@ -58,6 +60,9 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     /// with `claude attach`, takes no typing, and never moves into tmux.
     public var background: Bool
 
+    /// Typed assistant identity (`claude` or `agy`).
+    public var agentKind: AgentKind { AgentKind(config: agent) }
+
     /// Moss, the session cc-moss keeps running itself.
     public var isMoss: Bool { role == "moss" }
 
@@ -65,7 +70,7 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     public var isArchived: Bool { archivedAt != nil }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, status, sessionId, cwd, tmux, busy, lastPrompt, notes, lastActiveAt, worktree, attention, role
+        case id, agent, name, status, sessionId, cwd, tmux, busy, lastPrompt, notes, lastActiveAt, worktree, attention, role
         case archivedAt, providerRestart, restartQueued, providerModel, apiFailure, restoreSource, workingDirectory
         case background
     }
@@ -73,6 +78,8 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        let rawAgent = (try? c.decodeIfPresent(String.self, forKey: .agent))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        agent = (rawAgent?.isEmpty == false ? rawAgent! : AgentKind.claude.rawValue)
         name = try c.decodeIfPresent(String.self, forKey: .name)
         status = try c.decode(String.self, forKey: .status)
         sessionId = try c.decode(String.self, forKey: .sessionId)

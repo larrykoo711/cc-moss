@@ -15,12 +15,6 @@
     "tailwindcss": "4.3.5",
     "turndown": "7.2.5",
     "turndown-plugin-gfm": "1.0.2",
-    "wrangler": "4.162.0"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "workerd"
-    ]
+    "wrangler": "4.168.0"
   }
 }

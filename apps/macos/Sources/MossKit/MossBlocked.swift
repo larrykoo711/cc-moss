@@ -38,23 +38,28 @@ extension MossStatus {
     public func blockedNotice(lang: Lang = L.lang) -> MossBlockedNotice? {
         guard activity == .blocked else { return nil }
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
+        let name = backend.displayName
         let after = t(" Your messages go in after that.", "你的消息随后就会送进去。")
-        let (title, detail): (String, String) = switch blocked?.kind ?? .unknownDialog {
+        let (title, detail, button): (String, String, String) = switch blocked?.kind ?? .unknownDialog {
         case .bypassWarning:
-            (t("Moss stopped on Claude Code's warning about skipping permissions",
-               "Moss 停在了 Claude Code 跳过权限确认的警告上"),
-             t("Open its window and pick Yes, I accept.", "打开它的窗口，选 Yes, I accept。") + after)
+            (t("Moss stopped on \(name)'s warning about skipping permissions",
+               "Moss 停在了 \(name) 跳过权限确认的警告上"),
+             t("Open its window and pick Yes, I accept.", "打开它的窗口，选 Yes, I accept。") + after,
+             t("Open Moss's window", "打开 Moss 的窗口"))
         case .login:
-            (t("Moss's Claude Code wants you to sign in", "Moss 的 Claude Code 要你先登录"),
-             t("Open its window and sign in there.", "打开它的窗口，在那里登录。") + after)
+            (t("Sign in to \(name) first", "需要先登录 \(name)"),
+             t("Open it in Terminal and sign in there.", "在终端里打开它并完成登录。") + after,
+             t("Open in Terminal", "在终端打开"))
         case .trustFolder:
-            (t("Claude Code asks whether to trust Moss's folder", "Claude Code 在问要不要信任 Moss 的文件夹"),
-             t("Open its window and pick Yes, I trust this folder.", "打开它的窗口，选 Yes, I trust this folder。") + after)
+            (t("\(name) asks whether to trust Moss's folder", "\(name) 在问要不要信任 Moss 的文件夹"),
+             t("Open its window and pick Yes, I trust this folder.", "打开它的窗口，选 Yes, I trust this folder。") + after,
+             t("Open Moss's window", "打开 Moss 的窗口"))
         case .unknownDialog:
             (t("Moss stopped on a question in its window", "Moss 停在它窗口里的一个问题上"),
-             t("Open its window to see what it's asking.", "打开它的窗口，看看它在问什么。") + after)
+             t("Open its window to see what it's asking.", "打开它的窗口，看看它在问什么。") + after,
+             t("Open Moss's window", "打开 Moss 的窗口"))
         }
-        return MossBlockedNotice(title: title, detail: detail, button: t("Open Moss's window", "打开 Moss 的窗口"))
+        return MossBlockedNotice(title: title, detail: detail, button: button)
     }
 
     /// Under a message of yours still in Moss's inbox.

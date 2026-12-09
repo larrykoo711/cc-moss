@@ -382,8 +382,8 @@ pub fn without_permissions(args: &[String]) -> Vec<String> {
 }
 
 /// `cc-moss new`'s own flags; everything else that looks like a flag is
-/// Claude Code's.
-const NEW_OWN_WITH_VALUE: [&str; 2] = ["-C", "--dir"];
+/// forwarded to the selected agent.
+const NEW_OWN_WITH_VALUE: [&str; 4] = ["-C", "--dir", "-a", "--agent"];
 const NEW_OWN_BOOLEAN: [&str; 6] = ["--detach", "--yes", "--safe", "--json", "-h", "--help"];
 
 /// Let `cc-moss new` take Claude Code's flags directly, anywhere on the line:
@@ -559,4 +559,109 @@ pub fn capture(pid: u32) -> Vec<String> {
     argv(pid).map_or_else(Vec::new, |a| {
         whitelist(&a.iter().map(String::as_str).collect::<Vec<_>>())
     })
+}
+
+/// Replay-safe `agy` flags that take a value.
+const AGY_WITH_VALUE: [&str; 7] = [
+    "--model",
+    "--effort",
+    "--mode",
+    "--settings",
+    "--add-dir",
+    "--agent",
+    "--project",
+];
+/// Replay-safe `agy` boolean flags.
+const AGY_BOOLEAN: [&str; 2] = ["--sandbox", "--dangerously-skip-permissions"];
+/// `agy` session/one-shot flags that take a value and must always be stripped
+/// so restore never conflicts with `--conversation <id>`.
+const AGY_STRIP_WITH_VALUE: [&str; 6] = [
+    "--conversation",
+    "-r",
+    "--resume",
+    "-p",
+    "--print",
+    "--prompt",
+];
+
+/// Keep only replay-safe `agy` flags from `args` (works whether `args` starts
+/// with the executable name or directly with flags). Strips `--conversation`,
+/// `-r`, `--resume`, `-c`/`--continue`, headless flags, positionals, and values
+/// containing credential hints.
+pub fn agy_filter_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg, None),
+        };
+        if AGY_STRIP_WITH_VALUE.contains(&flag) {
+            if inline.is_none() && i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(flag, "-c" | "--continue") {
+            continue;
+        }
+        if inline.is_none() && AGY_BOOLEAN.contains(&flag) {
+            out.push(flag.to_string());
+            continue;
+        }
+        if !AGY_WITH_VALUE.contains(&flag) {
+            continue;
+        }
+        let value = match inline {
+            Some(v) => v,
+            None if i < args.len() && !args[i].starts_with('-') => {
+                i += 1;
+                args[i - 1].as_str()
+            }
+            None => continue,
+        };
+        let lower = value.to_ascii_lowercase();
+        if SECRET_HINTS.iter().any(|h| lower.contains(h)) {
+            continue;
+        }
+        out.push(flag.to_string());
+        out.push(value.to_string());
+    }
+    out
+}
+
+/// Whitelisted replay-safe arguments of a running `agy` process.
+pub fn agy_capture(pid: u32) -> Vec<String> {
+    argv(pid).map_or_else(Vec::new, |a| agy_filter_args(&a))
+}
+
+/// Remove `--model` and `--effort` (both separate and `=` forms) from a list
+/// of already-filtered `agy` launch args. Used when resuming an AGY
+/// conversation with its latest recorded runtime model/effort so stale launch
+/// flags never conflict with the conversation's actual model+effort slug.
+pub fn agy_without_model_and_effort(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--model" | "--effort") {
+            i += 1;
+            if i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--model=") || arg.starts_with("--effort=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }

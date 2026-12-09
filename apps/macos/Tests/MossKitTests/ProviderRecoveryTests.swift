@@ -176,4 +176,18 @@ import Testing
         #expect(!ProviderRecovery.canKeepSelection(planned(revision: "")))
     }
 
+    @Test func agySessionsNeverPromptClaudeProviderModelConfirmation() {
+        let agyUncertain = planned(extras: ["agent": "agy"])
+        #expect(ProviderRecovery.state(agyUncertain) == nil)
+        #expect(!ProviderRecovery.canApply(agyUncertain))
+        #expect(!ProviderRecovery.canKeepSelection(agyUncertain))
+        #expect(!ProviderRecovery.promotesApply(agyUncertain))
+        #expect(!RowActions(agyUncertain, hopeless: false).all.joined().contains(.providerPlan))
+
+        let agyRestart = planned(extras: ["agent": "agy", "provider_restart": "model"])
+        #expect(ProviderRecovery.state(agyRestart) == nil)
+        #expect(!ProviderRecovery.canApply(agyRestart))
+        #expect(!ProviderRecovery.canKeepSelection(agyRestart))
+    }
+
 }

@@ -256,7 +256,7 @@ fn hook_command_is_silent_when_the_binary_is_gone() {
     use moss_core::settings_json::hook_command;
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("Cellar/cc-moss/0.1.0/bin/cc-moss");
-    for kind in HookKind::ALL {
+    for kind in HookKind::CLAUDE {
         let out = sh(&hook_command(gone.to_str().unwrap(), kind));
         assert_eq!(out.status.code(), Some(0), "{kind:?}");
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{kind:?}");
@@ -376,7 +376,7 @@ fn new_hooks_added_to_an_older_install() {
         new["hooks"]["PostToolUse"],
         json!([ours_for_all_tools(EXE, "post-tool-use")])
     );
-    assert_eq!(missing_hooks(&json!({})).len(), HookKind::ALL.len());
+    assert_eq!(missing_hooks(&json!({})).len(), HookKind::CLAUDE.len());
     // A user's own Notification hook does not count as ours.
     let users = json!({ "hooks": { "Notification": [foreign()] } });
     assert!(missing_hooks(&users).contains(&HookKind::Notification));

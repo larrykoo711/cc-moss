@@ -3,7 +3,7 @@ import MossKit
 import SwiftUI
 
 // Design prototype for the desktop pet (T3.1). Static poses only: it exists to
-// render the sheets in `.sdd/002-menubar/diagrams/pet/` and is not wired into
+// render the sheets in `.sdd/archive/20261017-002-menubar/diagrams/pet/` and is not wired into
 // the app. The real pet (T3.2–T3.4) will reuse the geometry, not this file.
 //
 //   CCMoss --pet-sheets <out-dir>

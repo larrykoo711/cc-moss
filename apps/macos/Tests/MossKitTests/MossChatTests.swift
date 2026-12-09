@@ -167,4 +167,35 @@ private let chatJSON = #"""
         desk.markRead()
         #expect(!desk.unread)
     }
+
+    @MainActor @Test func pendingEntriesPruneAfterTTLAndFullPageEviction() async {
+        let t0 = Date(timeIntervalSince1970: 10_000)
+
+        // TTL expiry stops pending from keeping background sync awake and prunes on update.
+        let desk = MossDesk { _ in "p-ttl" }
+        await desk.send("check status", at: t0)
+        #expect(desk.pending.count == 1)
+        #expect(desk.hasPendingPanelReplies(at: t0.addingTimeInterval(60)))
+        #expect(!desk.hasPendingPanelReplies(at: t0.addingTimeInterval(MossReplyWatch.awaitingTTL + 1)))
+        desk.update(chat: MossChat(), limit: MossPaging.page, at: t0.addingTimeInterval(MossReplyWatch.awaitingTTL + 1))
+        #expect(desk.pending.isEmpty)
+
+        // Eviction past a full 10-message page clears stranded pending entries,
+        // while a partial page leaves them intact until logged.
+        let evictedDesk = MossDesk { _ in "p-evicted" }
+        await evictedDesk.send("hello", at: t0)
+        let partialPage = [
+            MossMessage(id: "e0", at: t0.addingTimeInterval(5), from: .events, text: "[events] digest"),
+        ]
+        evictedDesk.update(chat: MossChat(messages: partialPage), limit: 10, at: t0.addingTimeInterval(10))
+        #expect(evictedDesk.pending.count == 1)
+        #expect(evictedDesk.hasPendingPanelReplies(at: t0.addingTimeInterval(10)))
+
+        let fullPage = (0..<10).map { i in
+            MossMessage(id: "e\(i)", at: t0.addingTimeInterval(Double(10 + i)), from: .events, text: "[events] \(i)")
+        }
+        evictedDesk.update(chat: MossChat(messages: fullPage), limit: 10, at: t0.addingTimeInterval(30))
+        #expect(evictedDesk.pending.isEmpty)
+        #expect(!evictedDesk.hasPendingPanelReplies(at: t0.addingTimeInterval(30)))
+    }
 }

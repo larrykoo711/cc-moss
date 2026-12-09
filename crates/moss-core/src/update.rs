@@ -193,7 +193,9 @@ pub fn fetch_latest(timeout: Duration) -> Result<Version, CheckError> {
         .map_err(|e| match e {
             crate::command::RunError::NotStarted(_) if e.is_not_installed() => CheckError::NoCurl,
             crate::command::RunError::NotStarted(e) => CheckError::Failed(e.to_string()),
-            crate::command::RunError::TimedOut => CheckError::TimedOut,
+            crate::command::RunError::TimedOut | crate::command::RunError::Stopped => {
+                CheckError::TimedOut
+            }
         })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();

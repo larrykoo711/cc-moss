@@ -9,7 +9,7 @@ use moss_core::platform::{on_path, Tool};
 
 use super::files::read_optional;
 use super::install::{self, Paths};
-use super::{alias, app, daemon, setup};
+use super::{alias, app, daemon, setup, skills};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
@@ -20,6 +20,17 @@ enum Mark {
     Warn,
     /// Broken: doctor exits non-zero.
     Fail,
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mark::Ok => "ok",
+            Mark::Note => "note",
+            Mark::Warn => "warn",
+            Mark::Fail => "fail",
+        }
+    }
 }
 
 struct Check {
@@ -97,6 +108,11 @@ pub fn run(fix: bool) -> Result<bool> {
         for line in &done {
             println!("{line}");
         }
+        if let Ok((skill_changes, _)) = skills::install_changes(setup::SetupAgent::All) {
+            if !skill_changes.is_empty() {
+                let _ = super::files::apply(&skill_changes, &[], false, true, "doctor --fix");
+            }
+        }
         println!();
     }
     let checks = checks()?;
@@ -148,6 +164,239 @@ pub fn run(fix: bool) -> Result<bool> {
         }
     );
     Ok(broken == 0)
+}
+
+/// `cc-moss doctor --json`: structured health checks (schema 1), including
+/// Antigravity (`agy`) binary and `~/.gemini/config/hooks.json` status.
+pub fn run_json() -> Result<bool> {
+    let checks = checks()?;
+    let broken = checks.iter().filter(|c| c.mark == Mark::Fail).count();
+    let agy_bin = super::launch::agy_bin().ok();
+    let agy_hooks_json = if agy_bin.is_some()
+        || moss_core::agy_hooks_json::hooks_path().is_some_and(|p| p.exists())
+    {
+        match setup::agy_hook_status() {
+            Ok(setup::HookStatus::Current) => serde_json::json!({
+                "status": "current",
+                "missing_hooks": [],
+                "broken_binary": null,
+            }),
+            Ok(setup::HookStatus::Outdated) => serde_json::json!({
+                "status": "outdated",
+                "missing_hooks": [],
+                "broken_binary": null,
+            }),
+            Ok(setup::HookStatus::Incomplete(missing)) => serde_json::json!({
+                "status": "incomplete",
+                "missing_hooks": missing,
+                "broken_binary": null,
+            }),
+            Ok(setup::HookStatus::Broken { path, missing }) => serde_json::json!({
+                "status": "broken",
+                "missing_hooks": [],
+                "broken_binary": path,
+                "broken_missing": missing,
+            }),
+            Err(e) => serde_json::json!({
+                "status": "error",
+                "error": format!("{e:#}"),
+                "missing_hooks": [],
+                "broken_binary": null,
+            }),
+        }
+    } else {
+        serde_json::json!({
+            "status": "not_installed",
+            "missing_hooks": [],
+            "broken_binary": null,
+        })
+    };
+    let check_rows: Vec<_> = checks
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "status": c.mark.as_str(),
+                "name": c.what,
+                "detail": c.detail,
+                "fix": c.fix,
+            })
+        })
+        .collect();
+    let tcc_documents_access = moss_core::moss::tcc::probe_current_home();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": 1,
+            "ok": broken == 0,
+            "checks": check_rows,
+            "tcc_documents_access": tcc_documents_access,
+            "agy": {
+                "installed": agy_bin.is_some(),
+                "binary": agy_bin,
+                "hooks": agy_hooks_json,
+            },
+        }))?
+    );
+    Ok(broken == 0)
+}
+
+/// Optional Antigravity CLI (`agy`) binary and `~/.gemini/config/hooks.json`
+/// health checks. Never fails `doctor` when `agy` is simply not installed.
+fn agy_checks() -> Vec<Check> {
+    let what = "Antigravity";
+    let pinned = std::env::var_os("CC_MOSS_AGY_BIN").is_some_and(|v| !v.is_empty());
+    let fix_agy_setup = Some("cc-moss setup --agent agy".to_string());
+    let mut out = Vec::new();
+    let installed = match super::launch::agy_bin() {
+        Ok(_) if !pinned && on_path(&["agy"]) => {
+            out.push(check(Mark::Ok, what, tr!("installed", "已安装"), None));
+            true
+        }
+        Ok(path) => {
+            let shown = home_tilde(&path);
+            out.push(check(
+                Mark::Ok,
+                what,
+                tr!(format!("installed: {shown}"), format!("已安装：{shown}")),
+                None,
+            ));
+            true
+        }
+        Err(_) => {
+            out.push(check(
+                Mark::Note,
+                what,
+                tr!("optional, not installed", "可选，未安装"),
+                None,
+            ));
+            false
+        }
+    };
+    let has_hooks_file = moss_core::agy_hooks_json::hooks_path().is_some_and(|p| p.exists());
+    if !installed && !has_hooks_file {
+        return out;
+    }
+    let hook_label = tr!("agy hooks", "agy 钩子");
+    match setup::agy_hook_status() {
+        Ok(setup::HookStatus::Current) => {
+            out.push(check(
+                Mark::Ok,
+                hook_label,
+                tr!("installed", "已安装"),
+                None,
+            ));
+        }
+        Ok(setup::HookStatus::Outdated) => {
+            if installed {
+                out.push(check(
+                    Mark::Warn,
+                    hook_label,
+                    tr!(
+                        "missing or outdated: agy sessions are not recorded",
+                        "没装或已过期：agy 会话不会被登记"
+                    ),
+                    fix_agy_setup,
+                ));
+            }
+        }
+        Ok(setup::HookStatus::Incomplete(missing)) => {
+            out.push(check(
+                Mark::Fail,
+                hook_label,
+                tr!(
+                    format!(
+                        "{} hook(s) missing ({}): session events are incomplete",
+                        missing.len(),
+                        missing.join(", ")
+                    ),
+                    format!(
+                        "少了 {} 个钩子（{}）：会话事件不完整",
+                        missing.len(),
+                        missing.join("、")
+                    )
+                ),
+                fix_agy_setup,
+            ));
+        }
+        Ok(setup::HookStatus::Broken { path, missing }) => {
+            out.push(check(
+                Mark::Fail,
+                hook_label,
+                if missing {
+                    tr!(
+                        format!("run {path}, which is missing: agy sessions are not recorded"),
+                        format!("指向的 {path} 不见了：agy 会话不会被登记")
+                    )
+                } else {
+                    tr!(
+                        format!(
+                            "run {path}, which is not executable: agy sessions are not recorded"
+                        ),
+                        format!("指向的 {path} 不能执行：agy 会话不会被登记")
+                    )
+                },
+                fix_agy_setup,
+            ));
+        }
+        Err(e) => {
+            out.push(check(Mark::Fail, hook_label, format!("{e:#}"), None));
+        }
+    }
+    out
+}
+
+/// Bundled `cc-moss-toolkit` skill health for installed agents.
+fn toolkit_skill_check() -> Option<Check> {
+    let what = "toolkit skill";
+    let fix = Some("cc-moss setup --skills-only --yes".to_string());
+    match skills::health() {
+        Ok(skills::SkillHealth::NotApplicable) => None,
+        Ok(skills::SkillHealth::Current(paths)) => {
+            let count = paths.len();
+            Some(check(
+                Mark::Ok,
+                what,
+                tr!(
+                    format!(
+                        "{} v{} ({count} agent dir{})",
+                        skills::SKILL_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    format!(
+                        "{} v{}（已同步 {count} 个代理目录）",
+                        skills::SKILL_NAME,
+                        env!("CARGO_PKG_VERSION")
+                    )
+                ),
+                None,
+            ))
+        }
+        Ok(skills::SkillHealth::Custom(_)) => Some(check(
+            Mark::Note,
+            what,
+            tr!("your own (kept as is)", "你自己改过的（原样保留）"),
+            None,
+        )),
+        Ok(skills::SkillHealth::NeedsUpdate { missing, outdated }) => {
+            let detail = match (missing.is_empty(), outdated.is_empty()) {
+                (false, true) => tr!(
+                    format!("{} not installed", skills::SKILL_NAME),
+                    format!("{} 还没装", skills::SKILL_NAME)
+                ),
+                (true, false) => tr!(
+                    format!("{} is out of date", skills::SKILL_NAME),
+                    format!("{} 不是最新版本", skills::SKILL_NAME)
+                ),
+                _ => tr!(
+                    format!("{} missing or out of date", skills::SKILL_NAME),
+                    format!("{} 缺失或不是最新版本", skills::SKILL_NAME)
+                ),
+            };
+            Some(check(Mark::Warn, what, detail, fix))
+        }
+        Err(e) => Some(check(Mark::Warn, what, format!("{e:#}"), fix)),
+    }
 }
 
 /// How `cc-moss new` starts sessions: bypass by default, normal mode when
@@ -240,7 +489,7 @@ fn provider_check() -> Option<Check> {
     };
     let running: Vec<_> = slots
         .iter()
-        .filter(|s| !s.is_moss())
+        .filter(|s| !s.is_moss() && s.agent == "claude")
         .filter(|s| {
             s.effective_status(moss_core::proc::is_alive) == moss_core::slot::Status::Running
         })
@@ -334,6 +583,8 @@ fn checks() -> Result<Vec<Check>> {
     out.extend(app_check());
     out.extend(daemon_check());
     out.extend(super::moss::facts().map(|f| moss_check(&f)));
+    out.extend(host_readiness_check());
+    out.extend(tcc_check());
     out.extend(provider_check());
 
     // Claude Code and the hooks that register its sessions.
@@ -406,6 +657,10 @@ fn checks() -> Result<Vec<Check>> {
         ),
         Err(e) => check(Mark::Fail, tr!("hooks", "钩子"), format!("{e:#}"), None),
     });
+    out.extend(agy_checks());
+    if let Some(skill_check) = toolkit_skill_check() {
+        out.push(skill_check);
+    }
     out.push(permission_check());
     if let Some(n) = sessions_without_pid().filter(|n| *n > 0) {
         out.push(check(
@@ -888,6 +1143,71 @@ fn daemon_check() -> Option<Check> {
     })
 }
 
+/// Concise Host-mode readiness summary when `[moss] mode = "host"`.
+fn host_readiness_check() -> Option<Check> {
+    let cfg = moss_core::config::Config::load().unwrap_or_default();
+    if cfg.moss.mode != moss_core::config::MossMode::Host {
+        return None;
+    }
+    let report = super::host::collect_report();
+    let ok = report
+        .checks
+        .iter()
+        .filter(|c| c.status == super::host::CheckStatus::Ok)
+        .count();
+    let warn = report
+        .checks
+        .iter()
+        .filter(|c| c.status == super::host::CheckStatus::Warn)
+        .count();
+    let total = report.checks.len();
+    let what = tr!("Host Readiness", "主人模式就绪度");
+    if warn == 0 {
+        Some(check(
+            Mark::Ok,
+            what,
+            tr!(
+                format!("{ok}/{total} checks ok"),
+                format!("{ok}/{total} 项检查通过")
+            ),
+            None,
+        ))
+    } else {
+        Some(check(
+            Mark::Warn,
+            what,
+            tr!(
+                format!("{ok}/{total} ok, {warn} warning(s)"),
+                format!("{ok}/{total} 通过，{warn} 项提醒")
+            ),
+            Some("cc-moss host check".into()),
+        ))
+    }
+}
+
+/// macOS TCC Documents access probe (`~/Documents` `readdir`).
+fn tcc_check() -> Option<Check> {
+    let what = tr!("Documents access", "文稿目录权限");
+    match moss_core::moss::tcc::probe_current_home()? {
+        true => Some(check(Mark::Ok, what, tr!("granted", "已授权"), None)),
+        false => Some(check(
+            Mark::Warn,
+            what,
+            tr!(
+                "denied by macOS privacy (TCC): daemon cannot open ~/Documents sessions",
+                "被 macOS 隐私权限（TCC）拒绝：守护进程无法打开 ~/Documents 下的会话"
+            ),
+            Some(
+                tr!(
+                    "grant Full Disk Access to cc-moss in System Settings › Privacy & Security, or start tmux from your terminal first",
+                    "在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」里为 cc-moss 授权，或先在终端里启动 tmux"
+                )
+                .into(),
+            ),
+        )),
+    }
+}
+
 /// Moss (macOS): on and running, and what the daemon needs to start it.
 fn moss_check(f: &super::moss::Facts) -> Check {
     let what = "Moss";
@@ -899,7 +1219,7 @@ fn moss_check(f: &super::moss::Facts) -> Check {
             Some("cc-moss moss start".into()),
         );
     }
-    let missing: Vec<&str> = [("claude", f.claude_found), ("tmux", f.tmux_found)]
+    let missing: Vec<&str> = [(f.backend.as_str(), f.agent_found), ("tmux", f.tmux_found)]
         .iter()
         .filter(|(_, found)| !found)
         .map(|(name, _)| *name)
@@ -935,7 +1255,7 @@ fn moss_check(f: &super::moss::Facts) -> Check {
         );
     }
     if let Some(kind) = f.blocked.as_deref().filter(|_| f.running) {
-        let (stuck, fix) = super::moss::blocked_words(kind);
+        let (stuck, fix) = super::moss::blocked_words(kind, f.backend);
         return check(Mark::Warn, what, stuck, Some(fix));
     }
     if f.running {
@@ -1119,16 +1439,18 @@ mod tests {
 
     #[test]
     fn doctor_names_missing_claude_for_moss() {
+        use moss_core::agent::AgentKind;
         crate::i18n::set_for_test(crate::i18n::Lang::En);
-        let facts = |claude_found, tmux_found| super::super::moss::Facts {
+        let facts = |backend, agent_found, tmux_found| super::super::moss::Facts {
             enabled: true,
             running: false,
-            claude_found,
+            backend,
+            agent_found,
             tmux_found,
             fence_gap: None,
             blocked: None,
         };
-        let c = moss_check(&facts(false, true));
+        let c = moss_check(&facts(AgentKind::Claude, false, true));
         assert_eq!(c.mark, Mark::Warn);
         assert!(
             c.detail.contains("claude") && !c.detail.contains("tmux"),
@@ -1139,12 +1461,20 @@ mod tests {
             .fix
             .as_deref()
             .is_some_and(|f| f.contains("cc-moss install")));
-        let both = moss_check(&facts(false, false));
+        let agy_missing = moss_check(&facts(AgentKind::Agy, false, true));
+        assert_eq!(agy_missing.mark, Mark::Warn);
+        assert!(
+            agy_missing.detail.contains("agy") && !agy_missing.detail.contains("claude"),
+            "{}",
+            agy_missing.detail
+        );
+        let both = moss_check(&facts(AgentKind::Claude, false, false));
         assert!(both.detail.contains("claude, tmux"), "{}", both.detail);
         let fine = moss_check(&super::super::moss::Facts {
             enabled: true,
             running: true,
-            claude_found: true,
+            backend: AgentKind::Claude,
+            agent_found: true,
             tmux_found: true,
             fence_gap: None,
             blocked: None,
@@ -1153,7 +1483,8 @@ mod tests {
         let gap = moss_check(&super::super::moss::Facts {
             enabled: true,
             running: true,
-            claude_found: true,
+            backend: AgentKind::Claude,
+            agent_found: true,
             tmux_found: true,
             fence_gap: Some("/c".into()),
             blocked: None,
@@ -1164,7 +1495,8 @@ mod tests {
         let off = moss_check(&super::super::moss::Facts {
             enabled: false,
             running: false,
-            claude_found: false,
+            backend: AgentKind::Claude,
+            agent_found: false,
             tmux_found: false,
             fence_gap: None,
             blocked: None,
@@ -1174,19 +1506,21 @@ mod tests {
 
     #[test]
     fn doctor_reports_moss_blocked() {
-        let facts = |blocked: Option<&str>| super::super::moss::Facts {
+        use moss_core::agent::AgentKind;
+        let facts = |backend: AgentKind, blocked: Option<&str>| super::super::moss::Facts {
             enabled: true,
             running: true,
-            claude_found: true,
+            backend,
+            agent_found: true,
             tmux_found: true,
             fence_gap: None,
             blocked: blocked.map(String::from),
         };
         crate::i18n::set_for_test(crate::i18n::Lang::En);
-        let fine = moss_check(&facts(None));
+        let fine = moss_check(&facts(AgentKind::Claude, None));
         assert_eq!(fine.mark, Mark::Ok);
         assert!(fine.fix.is_none());
-        let stuck = moss_check(&facts(Some("bypass_warning")));
+        let stuck = moss_check(&facts(AgentKind::Claude, Some("bypass_warning")));
         assert_eq!(stuck.mark, Mark::Warn);
         assert!(stuck.detail.contains("bypass warning"), "{}", stuck.detail);
         assert!(
@@ -1197,20 +1531,27 @@ mod tests {
             "{:?}",
             stuck.fix
         );
-        let login = moss_check(&facts(Some("login")));
+        let login = moss_check(&facts(AgentKind::Claude, Some("login")));
+        assert!(login.detail.contains("Claude Code"), "{}", login.detail);
         assert!(login.detail.contains("sign in"), "{}", login.detail);
-        let trust = moss_check(&facts(Some("trust_folder")));
+        let agy_login = moss_check(&facts(AgentKind::Agy, Some("login")));
+        assert!(
+            agy_login.detail.contains("Antigravity") && !agy_login.detail.contains("Claude"),
+            "{}",
+            agy_login.detail
+        );
+        let trust = moss_check(&facts(AgentKind::Claude, Some("trust_folder")));
         assert!(
             trust.detail.contains("trust Moss's folder"),
             "{}",
             trust.detail
         );
-        let other = moss_check(&facts(Some("unknown_dialog")));
+        let other = moss_check(&facts(AgentKind::Claude, Some("unknown_dialog")));
         assert!(other.detail.contains("question"), "{}", other.detail);
         crate::i18n::set_for_test(crate::i18n::Lang::Zh);
-        let zh = moss_check(&facts(Some("bypass_warning")));
+        let zh = moss_check(&facts(AgentKind::Claude, Some("bypass_warning")));
         assert!(zh.detail.contains("警告"), "{}", zh.detail);
-        let zh_trust = moss_check(&facts(Some("trust_folder")));
+        let zh_trust = moss_check(&facts(AgentKind::Claude, Some("trust_folder")));
         assert!(zh_trust.detail.contains("信任"), "{}", zh_trust.detail);
         assert!(zh
             .fix

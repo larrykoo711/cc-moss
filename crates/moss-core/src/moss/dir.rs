@@ -219,6 +219,33 @@ impl Dir {
         Ok(text)
     }
 
+    /// The plain file `name`, read up to `max_bytes`; a link is not followed and
+    /// files larger than `max_bytes` fail with `InvalidData`.
+    pub fn read_bounded(&self, name: &str, max_bytes: usize) -> io::Result<String> {
+        let c = c_name(name)?;
+        let fd = check(unsafe {
+            libc::openat(
+                self.raw(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        })?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::other(format!("{name} is not a plain file")));
+        }
+        let mut buf = Vec::new();
+        file.take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} exceeds {max_bytes} byte limit"),
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     /// When `name` (not followed) was last changed.
     pub fn modified(&self, name: &str) -> io::Result<SystemTime> {
         let st = self.stat(&c_name(name)?)?;

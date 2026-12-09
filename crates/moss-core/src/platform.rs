@@ -143,18 +143,29 @@ pub fn install_commands(platform: Platform, tools: &[Tool]) -> Vec<String> {
     }
 }
 
+/// Find the first executable among `commands` on the PATH, returning its path.
+pub fn find_on_path(commands: &[&str]) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for c in commands {
+            let candidate = dir.join(c);
+            if std::fs::metadata(&candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Whether any of `commands` is an executable on the PATH.
 pub fn on_path(commands: &[&str]) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        commands.iter().any(|c| {
-            std::fs::metadata(dir.join(c))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    })
+    find_on_path(commands).is_some()
 }
 
 /// The same commands for root, who has no use for (and often no) sudo.

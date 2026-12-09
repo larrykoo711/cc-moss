@@ -5,10 +5,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use moss_core::config::Config;
+use moss_core::agent::{agy, AgentKind};
+use moss_core::config::{Config, PermissionMode};
 use moss_core::event::TmuxLoc;
 use moss_core::registry::Registry;
-use moss_core::restore::{plan, Verdict};
+use moss_core::restore::{plan, plan_including_closed, Verdict};
 use moss_core::slot::{now_ms, Slot, Status};
 use moss_core::tmux::{ProcessRunner, Socket, Tmux};
 use moss_core::{naming, proc, store_dir};
@@ -228,7 +229,7 @@ fn run_selected(args: RestoreArgs, exact_slot_id: Option<&str>) -> Result<()> {
     };
     let rows: Vec<_> = slots
         .into_iter()
-        .map(|s| (s.effective_status(proc::is_alive), s))
+        .map(|s| (crate::reconcile::slot_effective_status(&s), s))
         .collect();
     // Archived sessions, and ones the user ended on purpose (shown again
     // after the archive), come back only when named.
@@ -240,11 +241,14 @@ fn run_selected(args: RestoreArgs, exact_slot_id: Option<&str>) -> Result<()> {
                 .collect(),
         )
     });
+    let include_closed = only.is_some();
     let mut cwd_probe = super::working_directory::PlanningChecks::new();
     let mut cwd_results = std::collections::HashMap::new();
     let mut cwd_errors = std::collections::HashMap::new();
     for (status, slot) in &rows {
-        if *status != Status::Interrupted
+        let eligible_status =
+            *status == Status::Interrupted || (include_closed && *status == Status::Closed);
+        if !eligible_status
             || slot.is_moss()
             || pool
                 .as_ref()
@@ -259,20 +263,38 @@ fn run_selected(args: RestoreArgs, exact_slot_id: Option<&str>) -> Result<()> {
         }
     }
     // 旧plan只使用可恢复性；完整typed错误一直保留，返回时绝不由bool猜成missing。
-    let mut candidates = plan(&rows, pool.as_ref(), now_ms(), |p: &Path| {
-        cwd_results.get(p).map_or_else(|| p.exists(), Result::is_ok)
-    });
-    // The registry can be behind Claude Code (a session it never heard of
+    let exists_fn = |p: &Path| cwd_results.get(p).map_or_else(|| p.exists(), Result::is_ok);
+    let mut candidates = if let Some(ids) = only.as_ref() {
+        plan_including_closed(&rows, ids, now_ms(), exists_fn)
+    } else {
+        plan(&rows, pool.as_ref(), now_ms(), exists_fn)
+    };
+    // The registry can be behind the agent (a session it never heard of
     // carries on in the background): never start a second copy of one a
-    // live process runs.
-    let wanted = candidates
+    // live process runs. Partition checks by agent.
+    let wanted: HashSet<&str> = candidates
         .iter()
-        .filter(|c| c.verdict == Verdict::Restore)
+        .filter(|c| c.verdict == Verdict::Restore && c.slot.agent == "claude")
         .map(|c| c.slot.session_id.as_str())
         .collect();
-    let running_now = moss_core::agent::claude::running_among(&wanted);
+    let running_now = if wanted.is_empty() {
+        HashSet::new()
+    } else {
+        moss_core::agent::claude::running_among(&wanted)
+    };
+    let agy_dir = agy::data_dir();
     for c in &mut candidates {
-        if c.verdict == Verdict::Restore && running_now.contains(&c.slot.session_id) {
+        if c.verdict != Verdict::Restore {
+            continue;
+        }
+        if c.slot.agent == "agy" {
+            if agy_dir.as_deref().is_some_and(|dir| {
+                agy::is_presence_locked(&agy::presence_lock_path(dir, &c.slot.session_id))
+                    == Some(true)
+            }) {
+                c.verdict = Verdict::OpenElsewhere;
+            }
+        } else if running_now.contains(&c.slot.session_id) {
             c.verdict = Verdict::OpenElsewhere;
         }
     }
@@ -492,7 +514,7 @@ fn run_json(
             let confirmed = registry.slots()?.iter().any(|s| {
                 s.slot_id == c.slot.slot_id
                     && s.restore_started_at_ms.is_none()
-                    && s.effective_status(proc::is_alive) == Status::Running
+                    && crate::reconcile::slot_effective_status(s) == Status::Running
             });
             Some(if confirmed { "restored" } else { "starting" })
         } else {
@@ -600,7 +622,9 @@ pub struct Launcher {
     tmux: Tmux<ProcessRunner>,
     prefix: Option<String>,
     taken: Vec<String>,
-    claude: String,
+    claude: Option<String>,
+    agy: Option<String>,
+    agy_permission_mode: PermissionMode,
     /// Keep stdout clean (for `--json`): no "Started …" lines.
     quiet: bool,
     provider_default: bool,
@@ -620,13 +644,14 @@ impl Launcher {
             None
         };
         super::launch::require_tmux()?;
-        let claude = super::launch::claude_bin()?;
         let taken = tmux.session_names()?;
         Ok(Launcher {
             tmux,
             prefix,
             taken,
-            claude,
+            claude: None,
+            agy: None,
+            agy_permission_mode: config.agy.permission_mode,
             quiet: false,
             provider_default: false,
             config_source: RestoreConfigSource::Recorded,
@@ -634,6 +659,24 @@ impl Launcher {
             expected_source_revision: None,
             check_source_health: false,
         })
+    }
+
+    fn resolve_claude(&mut self) -> Result<String> {
+        if let Some(bin) = &self.claude {
+            return Ok(bin.clone());
+        }
+        let bin = super::launch::claude_bin()?;
+        self.claude = Some(bin.clone());
+        Ok(bin)
+    }
+
+    fn resolve_agy(&mut self) -> Result<String> {
+        if let Some(bin) = &self.agy {
+            return Ok(bin.clone());
+        }
+        let bin = super::launch::agy_bin()?;
+        self.agy = Some(bin.clone());
+        Ok(bin)
     }
 
     pub fn provider_default(mut self, apply: bool) -> Self {
@@ -662,59 +705,16 @@ impl Launcher {
     /// Restore `slot` (planned as [`Verdict::Restore`]) in its own tmux session.
     pub fn launch(&mut self, registry: &Registry, slot: &Slot) -> Result<Launched> {
         let label = display_name(slot);
-        if self.require_unknown_config && !source_is_unknown(slot) {
-            return Ok(preflight_failure(
-                ResumePreflightError::ConfigSourceChanged.into(),
-            ));
-        }
-        let mut planner = super::restore_source::Planner::for_restore();
-        if let Some(expected) = self.expected_source_revision.as_deref() {
-            let plan = planner.plan(slot);
-            if plan.issue == Some("config_source_unavailable") {
-                return Ok(preflight_failure(
-                    super::restore_source::Issue::Unavailable.into(),
-                ));
-            }
-            if plan.revision != expected {
-                return Ok(preflight_failure(
-                    ResumePreflightError::ConfigSourceChanged.into(),
-                ));
-            }
-        }
-        let (source_home, argv) = if self.check_source_health {
-            let validated = match planner.validate_choice(slot, &self.config_source) {
-                Ok(source) => source,
-                Err(issue) => return Ok(preflight_failure(issue.into())),
+        let is_agy = slot.agent == "agy";
+        let (agent_kind, agent_bin, owned_argv, working) = if is_agy {
+            let agy_bin = self.resolve_agy()?;
+            let mut cfg = Config::default();
+            cfg.agy.permission_mode = self.agy_permission_mode;
+            let mut argv = match super::restart::agy_resume_argv(&agy_bin, slot, &cfg) {
+                Ok(argv) => argv,
+                Err(error) => return Ok(preflight_failure(error)),
             };
-            let home = validated.home().to_string_lossy().into_owned();
-            (
-                Some(home),
-                super::restart::resume_argv_with_validated_source(
-                    &self.claude,
-                    slot,
-                    self.provider_default,
-                    &validated,
-                ),
-            )
-        } else {
-            (
-                None,
-                super::restart::resume_argv(&self.claude, slot, self.provider_default),
-            )
-        };
-        let mut owned_argv = match argv {
-            Ok(argv) => argv,
-            Err(error) => return Ok(preflight_failure(error)),
-        };
-        let source = match &self.config_source {
-            RestoreConfigSource::Recorded => super::working_directory::source(slot),
-            RestoreConfigSource::Default => moss_core::provider::LaunchSource::Unset,
-            RestoreConfigSource::Directory(path) => {
-                moss_core::provider::LaunchSource::Explicit(path.clone())
-            }
-        };
-        let working =
-            match super::working_directory::context_for_source(&source).and_then(|context| {
+            let working = match super::working_directory::agy_context().and_then(|context| {
                 Ok(moss_core::working_directory::check(
                     Path::new(&slot.cwd),
                     &context,
@@ -723,25 +723,95 @@ impl Launcher {
                 Ok(working) => working,
                 Err(error) => return Ok(preflight_failure(error)),
             };
-        if let Err(error) = moss_core::working_directory::recheck(&working) {
-            return Ok(preflight_failure(error.into()));
-        }
-        let home = match launcher_home(source_home.as_deref().map(Path::new), &working) {
-            Ok(home) => home,
-            Err(error) => return Ok(preflight_failure(error.into())),
+            if let Err(error) = moss_core::working_directory::recheck(&working) {
+                return Ok(preflight_failure(error.into()));
+            }
+            let home_index = super::restart::env_assignment_index(&argv);
+            argv.insert(
+                home_index,
+                format!("HOME={}", working.target_home().display()),
+            );
+            (AgentKind::Agy, agy_bin, argv, working)
+        } else {
+            let claude_bin = self.resolve_claude()?;
+            if self.require_unknown_config && !source_is_unknown(slot) {
+                return Ok(preflight_failure(
+                    ResumePreflightError::ConfigSourceChanged.into(),
+                ));
+            }
+            let mut planner = super::restore_source::Planner::for_restore();
+            if let Some(expected) = self.expected_source_revision.as_deref() {
+                let plan = planner.plan(slot);
+                if plan.issue == Some("config_source_unavailable") {
+                    return Ok(preflight_failure(
+                        super::restore_source::Issue::Unavailable.into(),
+                    ));
+                }
+                if plan.revision != expected {
+                    return Ok(preflight_failure(
+                        ResumePreflightError::ConfigSourceChanged.into(),
+                    ));
+                }
+            }
+            let (source_home, argv) = if self.check_source_health {
+                let validated = match planner.validate_choice(slot, &self.config_source) {
+                    Ok(source) => source,
+                    Err(issue) => return Ok(preflight_failure(issue.into())),
+                };
+                let home = validated.home().to_string_lossy().into_owned();
+                (
+                    Some(home),
+                    super::restart::resume_argv_with_validated_source(
+                        &claude_bin,
+                        slot,
+                        self.provider_default,
+                        &validated,
+                    ),
+                )
+            } else {
+                (
+                    None,
+                    super::restart::resume_argv(&claude_bin, slot, self.provider_default),
+                )
+            };
+            let mut owned_argv = match argv {
+                Ok(argv) => argv,
+                Err(error) => return Ok(preflight_failure(error)),
+            };
+            let source = match &self.config_source {
+                RestoreConfigSource::Recorded => super::working_directory::source(slot),
+                RestoreConfigSource::Default => moss_core::provider::LaunchSource::Unset,
+                RestoreConfigSource::Directory(path) => {
+                    moss_core::provider::LaunchSource::Explicit(path.clone())
+                }
+            };
+            let working =
+                match super::working_directory::context_for_source(&source).and_then(|context| {
+                    Ok(moss_core::working_directory::check(
+                        Path::new(&slot.cwd),
+                        &context,
+                    )?)
+                }) {
+                    Ok(working) => working,
+                    Err(error) => return Ok(preflight_failure(error)),
+                };
+            if let Err(error) = moss_core::working_directory::recheck(&working) {
+                return Ok(preflight_failure(error.into()));
+            }
+            let home = match launcher_home(source_home.as_deref().map(Path::new), &working) {
+                Ok(home) => home,
+                Err(error) => return Ok(preflight_failure(error.into())),
+            };
+            // 所有Launcher入口都固定同一cwd能力的HOME；adopt不扩来源健康检查。
+            let home_index = super::restart::env_assignment_index(&owned_argv);
+            owned_argv.insert(home_index, format!("HOME={}", home.display()));
+            (AgentKind::Claude, claude_bin, owned_argv, working)
         };
         let cwd = working.canonical().to_string_lossy().into_owned();
-        // 所有Launcher入口都固定同一cwd能力的HOME；adopt不扩来源健康检查。
-        let home_index = if owned_argv.get(1).is_some_and(|arg| arg == "-u") {
-            3
-        } else {
-            1
-        };
-        owned_argv.insert(home_index, format!("HOME={}", home.display()));
         // Claim with the time of launch, not of planning: a prompt may have waited.
-        match claim_with_source_guard(registry, slot, self.require_unknown_config)? {
+        match claim_with_source_guard(registry, slot, !is_agy && self.require_unknown_config)? {
             SourceClaim::Claimed => {}
-            SourceClaim::Changed if self.expected_source_revision.is_some() => {
+            SourceClaim::Changed if !is_agy && self.expected_source_revision.is_some() => {
                 return Ok(preflight_failure(
                     ResumePreflightError::ConfigSourceChanged.into(),
                 ));
@@ -773,6 +843,11 @@ impl Launcher {
             return Ok(Launched::Failed(Reason::TmuxFailed, message));
         }
         let mut failure: Option<(Reason, String)> = None;
+        let resume_marker = if is_agy {
+            format!("--conversation {}", slot.session_id)
+        } else {
+            format!("--resume {}", slot.session_id)
+        };
         // A timeout or error does not prove the session was not created:
         // look for it before deciding.
         let pane = match self.tmux.new_session(&tmux_name, &cwd, &argv) {
@@ -782,10 +857,7 @@ impl Launcher {
             Err(e) => self
                 .tmux
                 .pane_of(&tmux_name)
-                .filter(|p| {
-                    p.start_command
-                        .contains(&format!("--resume {}", slot.session_id))
-                })
+                .filter(|p| p.start_command.contains(&resume_marker))
                 .or_else(|| {
                     let message = tr!(
                         format!("could not restore {label}: {e:#}"),
@@ -799,7 +871,8 @@ impl Launcher {
         let pane = pane.filter(|pane| {
             let dead = super::launch::exited_at_start(&self.tmux, pane);
             if dead {
-                let message = super::launch::exited_message(&label, &self.claude, &slot.cwd);
+                let message =
+                    super::launch::exited_message_for(agent_kind, &label, &agent_bin, &slot.cwd);
                 eprintln!("cc-moss: {message}");
                 failure = Some((Reason::ExitedAtOnce, message));
             }

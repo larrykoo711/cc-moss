@@ -90,6 +90,15 @@ import Testing
         #expect(MossCommand.isAllowed("/usage"), "typed by hand, it's still sent")
     }
 
+    @Test func agyBackendExposesUsageAndHidesCostAcrossAllAccounts() {
+        for account in MossAccount.allCases {
+            let suggested = MossCommand.suggestions(for: "/", account: account, backend: .agy).map(\.name)
+            #expect(suggested == ["/usage", "/status", "/context", "/stats"], "account=\(account)")
+            #expect(MossCommand.suggestions(for: "/us", account: account, backend: .agy).map(\.name) == ["/usage"])
+            #expect(MossCommand.suggestions(for: "/co", account: account, backend: .agy).map(\.name) == ["/context"])
+        }
+    }
+
     @Test func aSlashMakesItLookLikeACommand() {
         #expect(MossCommand.looksLikeCommand("/usage"))
         #expect(MossCommand.looksLikeCommand("  /context"))

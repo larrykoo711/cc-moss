@@ -256,7 +256,7 @@ struct Dropdown<ID: Hashable, Label: View>: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
     }
 
     private func toggle() {
@@ -512,7 +512,7 @@ struct DropdownList<ID: Hashable>: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in hovered = inside ? option.id : (hovered == option.id ? nil : hovered) }
+        .delayedHover { inside in hovered = inside ? option.id : (hovered == option.id ? nil : hovered) }
         .help(option.subtitle.map { "\($0)/\(option.title)" } ?? "")
     }
 

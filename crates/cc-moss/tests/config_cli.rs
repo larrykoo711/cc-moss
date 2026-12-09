@@ -113,12 +113,17 @@ tn = \"new\"
         before.replace("language = \"en\"", "language = \"zh\""),
         "{after}"
     );
-    // No temp file left next to it.
-    let names: Vec<_> = fs::read_dir(env.config().parent().unwrap())
+    // No temp file left next to it (only `config.toml` and its persistent `.config.toml.lock`).
+    let mut names: Vec<String> = fs::read_dir(env.config().parent().unwrap())
         .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 1, "{names:?}");
+    names.sort();
+    assert_eq!(
+        names,
+        vec![".config.toml.lock".to_string(), "config.toml".to_string()],
+        "{names:?}"
+    );
 }
 
 #[test]

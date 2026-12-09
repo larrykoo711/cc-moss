@@ -284,10 +284,21 @@ impl Policy {
             for dir in [parent, &real_parent, real.parent().ok_or(Error::Invalid)?] {
                 policy.exact.push(logical(dir, policy.macos));
             }
-            let configured = bounded_config(file)?.claude.config_dir;
-            if let Some(dir) = claude_config_dir(configured.as_deref(), &target_home) {
+            let configured = bounded_config(file)?;
+            if let Some(dir) =
+                claude_config_dir(configured.claude.config_dir.as_deref(), &target_home)
+            {
                 roots.push(dir);
             }
+            if let Some(dir) = agy_config_dir(configured.agy.config_dir.as_deref(), &target_home) {
+                roots.push(dir);
+            }
+        }
+        if let Some(env_dir) = std::env::var_os("GEMINI_CONFIG_DIR")
+            .and_then(|v| v.into_string().ok())
+            .and_then(|v| agy_config_dir(Some(&v), &target_home))
+        {
+            roots.push(env_dir);
         }
         for root in &roots {
             policy.trees.push(logical(root, policy.macos));
@@ -377,8 +388,14 @@ pub fn claude_config_dir(configured: Option<&str>, home: &Path) -> Option<PathBu
     path.is_absolute().then_some(path)
 }
 
+/// `[agy] config_dir` (and `GEMINI_CONFIG_DIR`): trimmed, `~`/`~/…` under HOME,
+/// empty or relative values ignored.
+pub fn agy_config_dir(configured: Option<&str>, home: &Path) -> Option<PathBuf> {
+    claude_config_dir(configured, home)
+}
+
 const USER_CONFIG: &[&str] = &[
-    ".claude", ".config", ".ssh", ".aws", ".azure", ".kube", ".gnupg", "Library",
+    ".claude", ".gemini", ".config", ".ssh", ".aws", ".azure", ".kube", ".gnupg", "Library",
 ];
 
 fn bounded_config(path: &Path) -> Result<crate::config::Config, Error> {
@@ -830,5 +847,44 @@ mod tests {
             Err(Error::Forbidden)
         ));
         assert!(!temp.path().join(".claude").exists());
+    }
+    #[test]
+    fn working_directory_blocks_gemini_config_dir() {
+        let p = Policy::table(Path::new("/Users/test"), Path::new("/target"), true);
+        assert_eq!(p.allow(Path::new("/target/.gemini")), Err(Error::Forbidden));
+        assert_eq!(
+            p.allow(Path::new("/target/.gemini/antigravity-cli")),
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            p.allow(Path::new("/Users/test/.gemini/config")),
+            Err(Error::Forbidden)
+        );
+        assert!(p.allow(Path::new("/Users/test/project/.gemini")).is_ok());
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        let custom_agy = temp.path().join("agy-config");
+        for dir in [&home, &project, &custom_agy] {
+            fs::create_dir(dir).unwrap();
+        }
+        let cfg_file = temp.path().join("settings/config.toml");
+        fs::create_dir(cfg_file.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_file,
+            format!("[agy]\nconfig_dir = {:?}\n", custom_agy.to_string_lossy()),
+        )
+        .unwrap();
+        let ctx = Context::new(home.clone(), vec![])
+            .unwrap()
+            .with_config_file(cfg_file)
+            .unwrap();
+        assert!(matches!(inspect(&custom_agy, &ctx), Err(Error::Forbidden)));
+        assert!(inspect(&project, &ctx).is_ok());
+
+        // Symlink ~/.gemini -> project also forbids project.
+        std::os::unix::fs::symlink(&project, home.join(".gemini")).unwrap();
+        assert!(matches!(inspect(&project, &ctx), Err(Error::Forbidden)));
     }
 }

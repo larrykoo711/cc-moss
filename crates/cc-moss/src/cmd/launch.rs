@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use moss_core::agent::AgentKind;
 use moss_core::platform::on_path;
 use moss_core::tmux::{Pane, Runner, Tmux};
 
@@ -47,8 +48,10 @@ pub fn claude_bin() -> Result<String> {
         Some(p) if p.contains('/') => {
             if !is_executable(Path::new(p)) {
                 bail!(tr!(
-                    format!("CC_MOSS_CLAUDE_BIN is {p}, which is not an executable file"),
-                    format!("CC_MOSS_CLAUDE_BIN 指向 {p}，但它不是可执行文件")
+                    format!(
+                        "Claude Code: CC_MOSS_CLAUDE_BIN is {p}, which is not an executable file"
+                    ),
+                    format!("Claude Code：CC_MOSS_CLAUDE_BIN 指向 {p}，但它不是可执行文件")
                 ));
             }
             Some(PathBuf::from(p))
@@ -79,6 +82,61 @@ fn installer_location() -> Option<PathBuf> {
         .iter()
         .map(|rel| home.join(rel))
         .find(|p| is_executable(p))
+}
+
+/// The `agy` (Antigravity CLI) binary to run, as an absolute path:
+/// `CC_MOSS_AGY_BIN` (a path or PATH lookup), else `agy` on PATH, else common
+/// Homebrew / local install locations.
+pub fn agy_bin() -> Result<String> {
+    let wanted = std::env::var("CC_MOSS_AGY_BIN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let found = match wanted.as_deref() {
+        Some(p) if p.contains('/') => {
+            if !is_executable(Path::new(p)) {
+                bail!(tr!(
+                    format!("Antigravity: CC_MOSS_AGY_BIN is {p}, which is not an executable file"),
+                    format!("Antigravity：CC_MOSS_AGY_BIN 指向 {p}，但它不是可执行文件")
+                ));
+            }
+            Some(PathBuf::from(p))
+        }
+        Some(name) => find_on_path(name),
+        None => find_on_path("agy").or_else(agy_installer_location),
+    };
+    let Some(path) = found else {
+        let name = wanted.as_deref().unwrap_or("agy");
+        bail!(tr!(
+            format!(
+                "Antigravity (`{name}`) was not found on your PATH. Install it, or set CC_MOSS_AGY_BIN to its path; `cc-moss doctor` checks the setup"
+            ),
+            format!(
+                "没找到 Antigravity（`{name}` 不在 PATH 里）。先装好它，或者把 CC_MOSS_AGY_BIN 设成它的路径；`cc-moss doctor` 可以帮忙检查"
+            )
+        ));
+    };
+    let path = std::path::absolute(&path).unwrap_or(path);
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn agy_installer_location() -> Option<PathBuf> {
+    for candidate in ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"] {
+        let p = PathBuf::from(candidate);
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
+    let local = home.join(".local/bin/agy");
+    is_executable(&local).then_some(local)
+}
+
+/// Resolve the executable path for `agent`.
+pub fn agent_bin(agent: AgentKind) -> Result<String> {
+    match agent {
+        AgentKind::Claude => claude_bin(),
+        AgentKind::Agy => agy_bin(),
+    }
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -121,13 +179,20 @@ pub fn exited_at_start<R: Runner>(tmux: &Tmux<R>, pane: &Pane) -> bool {
 }
 
 /// What to say when [`exited_at_start`] is true.
+#[allow(dead_code)]
 pub fn exited_message(label: &str, claude: &str, cwd: &str) -> String {
+    exited_message_for(AgentKind::Claude, label, claude, cwd)
+}
+
+/// What to say when [`exited_at_start`] is true for a specific agent.
+pub fn exited_message_for(agent: AgentKind, label: &str, bin: &str, cwd: &str) -> String {
+    let display = agent.display_name();
     tr!(
         format!(
-            "{label}: Claude Code exited right after it started. To see why, run `{claude}` in {cwd} yourself; `cc-moss doctor` checks the setup"
+            "{label}: {display} exited right after it started. To see why, run `{bin}` in {cwd} yourself; `cc-moss doctor` checks the setup"
         ),
         format!(
-            "{label}：Claude Code 刚启动就退出了。想看原因，可以在 {cwd} 里自己运行一下 `{claude}`；`cc-moss doctor` 也能帮忙检查"
+            "{label}：{display} 刚启动就退出了。想看原因，可以在 {cwd} 里自己运行一下 `{bin}`；`cc-moss doctor` 也能帮忙检查"
         )
     )
 }

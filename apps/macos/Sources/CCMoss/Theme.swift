@@ -7,7 +7,7 @@ enum Theme {
     static let red = Color(red: 0.93, green: 0.30, blue: 0.30)
     /// The panel: its side rail, then the page.
     static let railWidth: CGFloat = 56
-    static let pageWidth: CGFloat = 420
+    static let pageWidth: CGFloat = 500
     static let panelWidth: CGFloat = railWidth + pageWidth
     static let panelHeight: CGFloat = 540
 
@@ -33,6 +33,11 @@ enum Theme {
     /// Green words ("Handled 2 just now"): dark enough on white for 4.5:1.
     static func okText(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.green.opacity(0.85) : Color(red: 0.10, green: 0.50, blue: 0.22)
+    }
+
+    /// Amber words (warnings, errors): dark enough on white for WCAG AA (≈5.5:1).
+    static func amberText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? amber : Color(red: 0.64, green: 0.42, blue: 0.04)
     }
 
     static func hairline(_ scheme: ColorScheme) -> Color {
@@ -72,6 +77,7 @@ enum Icons {
     static let more = "ellipsis"
     static let rename = "character.cursor.ibeam"
     static let settings = "gearshape"
+    static let webConsole = "globe"
     static let general = "gearshape"
     static let about = "info.circle"
     static let guide = "book"

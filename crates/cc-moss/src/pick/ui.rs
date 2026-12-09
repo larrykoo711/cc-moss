@@ -427,10 +427,21 @@ fn display_name(item: &Item, view: &View) -> String {
     }
 }
 
+fn item_agent(item: &Item) -> Option<&str> {
+    match item {
+        Item::Session(s) => s.claude.as_ref().map(|c| c.agent.as_str()),
+        Item::Interrupted(r) | Item::Archived(r) => Some(r.agent.as_str()),
+        Item::New => None,
+    }
+}
+
 /// `● name ……… 3m`: one line per session.
 fn list_row(item: &Item, app: &App, view: &View, width: usize, selected: bool) -> Line<'static> {
     let state = State::of(item).unwrap_or(State::Plain);
-    let name = display_name(item, view);
+    let mut name = display_name(item, view);
+    if item_agent(item) == Some("agy") {
+        name.push_str(" [agy]");
+    }
     let age = short_ago(view.now_ms - super::app::activity(item));
     let room = width.saturating_sub(5 + age.width() + 2);
     let mut spans = vec![Span::raw("  "), dot(state, view.now_ms), Span::raw(" ")];
@@ -555,7 +566,7 @@ fn draw_card(frame: &mut Frame, area: Rect, app: &App, view: &View) {
                 display_name(&item, view),
                 Style::new().add_modifier(Modifier::BOLD),
             ));
-            lines.push(Line::from(vec![
+            let mut meta = vec![
                 dot(state, view.now_ms),
                 Span::styled(format!(" {}", state.label()), Style::new().fg(color)),
                 Span::styled(
@@ -565,7 +576,11 @@ fn draw_card(frame: &mut Frame, area: Rect, app: &App, view: &View) {
                     ),
                     grey(),
                 ),
-            ]));
+            ];
+            if item_agent(&item) == Some("agy") {
+                meta.push(Span::styled("  ·  Antigravity", grey()));
+            }
+            lines.push(Line::from(meta));
             if state == State::Interrupted {
                 lines.push(Line::styled(
                     tr!(
@@ -1015,6 +1030,7 @@ mod tests {
             path: dir.into(),
             claude: Some(SlotRow {
                 slot_id: format!("slot-{name}"),
+                agent: "claude".into(),
                 session_id: format!("{name}-id"),
                 name: Some(name.into()),
                 note: note.map(Into::into),

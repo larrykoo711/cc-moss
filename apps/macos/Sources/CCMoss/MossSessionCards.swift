@@ -80,7 +80,7 @@ struct MossSessionCards: View {
                 .padding(.top, 2)
             }
         }
-        .frame(maxWidth: 420, alignment: .leading)
+        .frame(maxWidth: Theme.pageWidth - 20, alignment: .leading)
         .onAppear {
             // Moss may point at one that has ended: those come from `ls --all`.
             let known = Set((model.sessions + model.archived).map(\.id))
@@ -182,6 +182,9 @@ struct MossSessionCardView: View {
                         Text(session.title)
                             .font(.system(size: 12.5, weight: .medium))
                             .lineLimit(1)
+                        if !session.isMoss {
+                            AgentMicroBadge(agent: session.agentKind, showLabel: false)
+                        }
                         if !session.canOpen {
                             Image(systemName: Icons.outsideTmux)
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -452,7 +455,7 @@ private struct CardIconButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .handCursor()
         .tip(help)
         .accessibilityLabel(help)
@@ -486,7 +489,7 @@ private struct CardTextButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .handCursor()
     }
 }

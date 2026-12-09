@@ -254,6 +254,23 @@ pub(super) fn verify(registry: &Registry, slot: &Slot) -> anyhow::Result<Operati
     if proc::liveness(pid, Some(start)) != proc::Liveness::Alive {
         return Err(refuse());
     }
+    if slot.agent == "agy" {
+        if !is_agy_process(pid) {
+            return Err(refuse());
+        }
+        let (_, raw_binding) = registry.operation_identity(slot)?.ok_or_else(refuse)?;
+        if proc::start_time(pid).as_deref() != Some(start) || !is_agy_process(pid) {
+            return Err(refuse());
+        }
+        return Ok(OperationIdentity {
+            binding: raw_binding,
+            selection: Selection {
+                startup: None,
+                resume: None,
+                forked: false,
+            },
+        });
+    }
     let selected = selection(&entry_arguments(pid).ok_or_else(refuse)?).ok_or_else(refuse)?;
     let (binding, raw_binding) = registry.operation_identity(slot)?.ok_or_else(refuse)?;
     if !native_selection(&selected, slot) {
@@ -275,6 +292,34 @@ pub(super) fn verify(registry: &Registry, slot: &Slot) -> anyhow::Result<Operati
         binding: raw_binding,
         selection: selected,
     })
+}
+
+fn is_agy_process(pid: u32) -> bool {
+    let exe = proc::executable(pid).and_then(|p| canonical(&p));
+    let expected = super::launch::agy_bin()
+        .ok()
+        .and_then(|p| canonical(Path::new(&p)));
+    if let (Some(e), Some(exp)) = (exe.as_deref(), expected.as_deref()) {
+        if e == exp {
+            return true;
+        }
+        if supported_interpreter(e) {
+            if let Some(argv) = launch_args::exact_argv(pid) {
+                if let Some(script) = argv
+                    .get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .and_then(|s| canonical(Path::new(s)))
+                {
+                    if script == exp {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    proc::ancestors(pid, 1)
+        .first()
+        .is_some_and(|a| matches!(a.ucomm.as_str(), "antigravity" | "agy"))
 }
 
 #[cfg(test)]

@@ -8,24 +8,31 @@ public struct CLICapabilities: Decodable, Equatable, Sendable {
     public var exactRestore: Int?
     /// Ordinary session commands accept the whole record id as a target.
     public var recordTarget: Int?
-    public init(workingDirectory: Int? = nil, newReceipt: Int? = nil, exactRestore: Int? = nil, recordTarget: Int? = nil) {
+    /// Supported coding assistants advertised by the CLI (e.g. `["claude", "agy"]`).
+    public var agents: [String]?
+    public init(workingDirectory: Int? = nil, newReceipt: Int? = nil, exactRestore: Int? = nil, recordTarget: Int? = nil, agents: [String]? = nil) {
         self.workingDirectory = workingDirectory
         self.newReceipt = newReceipt
         self.exactRestore = exactRestore
         self.recordTarget = recordTarget
+        self.agents = agents
     }
     public var checksWorkingDirectory: Bool { workingDirectory == 1 }
     public var returnsNewReceipt: Bool { newReceipt == 1 }
     public var restoresExactly: Bool { exactRestore == 1 }
     public var resolvesRecordTargets: Bool { recordTarget == 1 }
+    public var supportsAgy: Bool { agents?.contains(AgentKind.agy.rawValue) ?? false }
+    /// Non-blocking when an older/transition CLI omits the `agents` capability field.
+    public var allowsAgy: Bool { agents.map { $0.contains(AgentKind.agy.rawValue) } ?? true }
 
-    enum CodingKeys: String, CodingKey { case workingDirectory, newReceipt, exactRestore, recordTarget }
+    enum CodingKeys: String, CodingKey { case workingDirectory, newReceipt, exactRestore, recordTarget, agents }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         workingDirectory = try? c.decodeIfPresent(Int.self, forKey: .workingDirectory)
         newReceipt = try? c.decodeIfPresent(Int.self, forKey: .newReceipt)
         exactRestore = try? c.decodeIfPresent(Int.self, forKey: .exactRestore)
         recordTarget = try? c.decodeIfPresent(Int.self, forKey: .recordTarget)
+        agents = try? c.decodeIfPresent([String].self, forKey: .agents)
     }
 }
 

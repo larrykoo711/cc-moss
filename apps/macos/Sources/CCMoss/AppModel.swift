@@ -39,6 +39,15 @@ final class AppModel {
     func session(_ id: String) -> Session? {
         sessions.first { $0.id == id } ?? moss.flatMap { $0.id == id ? $0 : nil }
     }
+
+    /// Active sessions plus search-loaded closed sessions, so clicking "Bring Back"
+    /// on a closed session found in search resolves its current snapshot instead
+    /// of silently doing nothing.
+    func restorableSession(_ id: String) -> Session? {
+        session(id)
+            ?? closedPool?.first { $0.id == id }
+            ?? searchPool?.first { $0.id == id && !$0.isArchived }
+    }
     /// The menu bar icon, following the sessions.
     @ObservationIgnored let icon = MenuBarIcon()
     var query = "" {
@@ -80,11 +89,15 @@ final class AppModel {
     var cliPath: String?
     @ObservationIgnored private var watcher: DirectoryWatcher?
     @ObservationIgnored private var watchedDir: String?
+    /// The cc-moss state directory learned from the latest snapshot.
+    var stateDir: String? { watchedDir }
     /// Stands in for the watcher while FSEvents doesn't answer.
     @ObservationIgnored private var poller: StatePoller?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastLoad = Date.distantPast
     @ObservationIgnored private var paced: Task<Void, Never>?
+    @ObservationIgnored var lastMossLoad = Date.distantPast
+    @ObservationIgnored private var mossPaced: Task<Void, Never>?
     @ObservationIgnored private lazy var flight = SingleFlight { [weak self] in await self?.load() }
 
     /// Which terminal sessions open in.
@@ -227,6 +240,38 @@ final class AppModel {
         }
     }
 
+    @ObservationIgnored private var openingWebConsole = false
+
+    /// Whether the embedded Web Console is currently available (requires moss-kube Host mode + running daemon + web.enabled).
+    var webConsoleAvailability: WebConsoleAvailability {
+        WebConsoleAvailability.evaluate(status: mossDesk.status, cliAvailable: client != nil)
+    }
+
+    /// Open Moss's local Web Console in the default browser via `cc-moss moss web --print-url`.
+    func openWebConsole(onOpened: (@MainActor () -> Void)? = nil) {
+        let availability = webConsoleAvailability
+        guard availability.enabled else {
+            if let reason = availability.reason { say(reason) }
+            return
+        }
+        guard let client, !openingWebConsole else { return }
+        openingWebConsole = true
+        Task {
+            defer { openingWebConsole = false }
+            do {
+                _ = try await client.openWebConsole { url in
+                    await MainActor.run {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                onOpened?()
+            } catch {
+                say(L.t("Couldn't open the console. Try again in a moment.",
+                        "暂时没能打开控制台，稍后再试一次。"))
+            }
+        }
+    }
+
     /// How tall the panel is: one of three sizes, picked as it opens.
     var panelHeight: CGFloat = Theme.panelHeight
     @ObservationIgnored var panelTier: PanelTier?
@@ -277,6 +322,8 @@ final class AppModel {
     /// The new-session form's fields; kept here so they survive the panel
     /// closing while the folder chooser is open.
     var newDraft = NewDraft()
+    /// Settings › General: default assistant for new sessions (`sessions.default_agent`).
+    var defaultAgent: AgentKind = .claude
     /// "Stop reminding" waits for a second, deliberate click.
     var closeGate = Confirmation<[Session]>()
     /// Actions that didn't work, newest shown at the bottom of the panel (F25).
@@ -307,22 +354,40 @@ final class AppModel {
                 mossQuickOpen = false
                 if oldValue == .moss { resetMentionHover() }
             } else if oldValue != .moss {
-                fetchMossSuggestion()
-                // Opened again: the latest 30, every reply folded, read now.
+                if panelShown && !isMossHostMode {
+                    fetchMossSuggestion()
+                }
+                // Opened again: the latest page (10), every reply folded, read now.
                 mossLimit = MossPaging.page
                 mossExpanded = []
-                Task { await loadMoss() }
+                if panelShown {
+                    Task { await syncMoss() }
+                }
             }
-            if page == .moss && panelShown { mossDesk.markRead() }
+            if page == .moss && panelShown && !isMossHostMode { mossDesk.markRead() }
         }
     }
     /// The panel is on screen (the Moss page counts as read only then).
     var panelShown = false {
         didSet {
-            if panelShown && page == .moss { mossDesk.markRead() }
-            if !panelShown { resetMentionHover() }
+            if panelShown && page == .moss && !isMossHostMode { mossDesk.markRead() }
+            if !panelShown {
+                resetMentionHover()
+                if oldValue {
+                    // Next open starts fresh on the latest 10 messages, all folded.
+                    mossLimit = MossPaging.page
+                    mossExpanded = []
+                }
+                if !mossDesk.hasPendingPanelReplies {
+                    mossPaced?.cancel()
+                    mossPaced = nil
+                }
+            }
             // The daemon's "first panel open of the day" checkup reads this.
-            if panelShown && !oldValue { PanelOpenedMark.touchIfShown(true, stateDir: watchedDir) }
+            if panelShown && !oldValue {
+                panelOpeningMossSync = true
+                PanelOpenedMark.touchIfShown(true, stateDir: watchedDir)
+            }
             // The "what's new" card: on the first open after an upgrade, for that open only.
             if panelShown && !oldValue { showWhatsNewIfNew() }
             if !panelShown { whatsNew = nil }
@@ -338,12 +403,20 @@ final class AppModel {
     var mossQuickOpen = false
     /// What the quick bar couldn't fit, for "⋯".
     var quickOverflow: [MossQuickItem] = []
-    /// How many messages the Moss page reads (30, up to 100 with "Load earlier").
+    /// How many messages the Moss page reads (10, up to 100 with "Load earlier").
     var mossLimit = MossPaging.page
     /// Moss's replies you unfolded, while the page is open.
     var mossExpanded: Set<String> = []
     /// Moss reads, one at a time; a request waits for a read that starts after it.
     @ObservationIgnored lazy var mossFlight = JoinedFlight { [weak self] in await self?.readMoss() }
+    /// `moss/chat.jsonl` changed while off-screen; hydrated lazily when the panel opens or switches to Moss.
+    @ObservationIgnored var mossChatDirty = false
+    /// Set on `panelShown: false -> true` so the opening refresh syncs a dirty Moss chat once for the rail dot.
+    @ObservationIgnored var panelOpeningMossSync = false
+    /// Explicit status refresh demand (Settings, Welcome, Host setup): refreshes `moss status` without forcing `moss chat` in Host mode.
+    @ObservationIgnored var mossForceStatus = false
+    /// Explicit chat+status demand ("Load earlier", panel send, off-screen Render): bypasses background gating.
+    @ObservationIgnored var mossForceChat = false
     /// Screenshots only: the conversation opens scrolled to its top.
     @ObservationIgnored var mossStartAtTop = false
     /// How many messages the last read returned (before digests are hidden).
@@ -377,6 +450,7 @@ final class AppModel {
         if let client {
             self.client = client
             refresh()
+            Task { await loadDefaultAgent() }
         } else {
             start()
         }
@@ -466,11 +540,10 @@ final class AppModel {
         }
     }
 
-    /// Nothing found: ask Moss to look, on its page.
+    /// Nothing found: ask Moss to look, on its page (or in Terminal/Slack in Host mode).
     func askMossToFind(_ q: String) {
-        sayToMoss(L.t("Find me a session: \(q)", "帮我找一个会话：\(q)"))
         query = ""
-        showMoss()
+        handOffToMoss(L.t("Find me a session: \(q)", "帮我找一个会话：\(q)"))
     }
 
     var selected: Session? {
@@ -501,6 +574,22 @@ final class AppModel {
             }
         }
         refresh()
+        Task { await loadDefaultAgent() }
+    }
+
+    /// Reads `sessions.default_agent` from the CLI; falls back cleanly to `.claude`.
+    func loadDefaultAgent() async {
+        guard let client else { return }
+        defaultAgent = await client.defaultAgent()
+    }
+
+    /// Writes `sessions.default_agent` through the CLI and updates the cached default.
+    func saveDefaultAgent(_ agent: AgentKind) async throws {
+        guard let client else {
+            throw MossClient.Failure.command(L.t("cc-moss not found", "没找到 cc-moss"))
+        }
+        try await client.setDefaultAgent(agent)
+        defaultAgent = agent
     }
 
     /// The settings changed where cc-moss lives: look again.
@@ -517,16 +606,57 @@ final class AppModel {
         Task { await flight.request() }
     }
 
-    /// Something worth seeing changed: refresh, but not sooner than
-    /// `StateChange.gap` after the last one. Busy sessions write on every
-    /// tool call; one refresh per gap catches them all.
-    private func changed() {
+    /// Something worth seeing changed: route by channel so Slack writing
+    /// `moss/chat.jsonl` stays on the Moss channel and never triggers an
+    /// unrelated `cc-moss ls` + `ask list` refresh.
+    private func changed(_ scopes: StateChange.Scope) {
+        if scopes.contains(.mossChat) {
+            mossChatDirty = true
+        }
+        if !scopes.intersection([.registry, .asks]).isEmpty {
+            scheduleRefresh()
+        } else if scopes.contains(.mossChat) {
+            mossChatChanged()
+        }
+    }
+
+    private func scheduleRefresh() {
         guard paced == nil else { return }
         let wait = lastLoad.addingTimeInterval(StateChange.gap(panelShown: panelShown)).timeIntervalSinceNow
         paced = Task { @MainActor [weak self] in
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            if wait > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(wait))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
             self?.paced = nil
             self?.refresh()
+        }
+    }
+
+    private func mossChatChanged() {
+        guard MossReadPolicy.shouldReadOnChatFileChange(
+            panelShown: panelShown,
+            onMossPage: page == .moss,
+            awaitingPanelReply: mossDesk.hasPendingPanelReplies,
+            isHostMode: mossDesk.status?.mode == .host
+        ) else { return }
+        guard mossPaced == nil else { return }
+        let wait = lastMossLoad.addingTimeInterval(StateChange.gap(panelShown: panelShown)).timeIntervalSinceNow
+        mossPaced = Task { @MainActor [weak self] in
+            if wait > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(wait))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self?.mossPaced = nil
+            await self?.syncMoss()
         }
     }
 
@@ -551,8 +681,20 @@ final class AppModel {
             // Pins of sessions that are gone or closed go (saved with the next pin).
             let kept = pins.pruned(keeping: sessions)
             if kept != pins { pins = kept }
-            restoreFlow.prune(keeping: Set(sessions.filter { $0.state == .interrupted }.map(\.id)))
-            restoreSourceFlow.observe(sessions)
+            let liveIDs = Set(sessions.map(\.id))
+            if let pool = closedPool {
+                let pruned = pool.filter { !liveIDs.contains($0.id) }
+                if pruned != pool { closedPool = pruned }
+            }
+            if let pool = searchPool {
+                let byID = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                let updated = pool.map { byID[$0.id] ?? $0 }
+                if updated != pool { searchPool = updated }
+            }
+            let keepRestorable = Set(sessions.filter { $0.state == .interrupted }.map(\.id))
+                .union((closedPool ?? []).map(\.id))
+            restoreFlow.prune(keeping: keepRestorable)
+            restoreSourceFlow.observe(sessions + (closedPool ?? []))
             if restoreSourceFlow.picker == nil { restoreSourcePicker?.cancel(nil) }
             // Suggestions of sessions that ended or went: forgotten.
             suggestionCache.keep(only: Set(sessions.filter { $0.state != .closed }.map(\.id)).union(["moss"]))
@@ -566,7 +708,7 @@ final class AppModel {
             }
             // The questions and Moss side by side: each can take a while.
             async let asks: Void = loadAsks()
-            async let moss: Void = loadMoss()
+            async let moss: Void = syncMoss()
             _ = await (asks, moss)
         } catch MossClient.Failure.newerSchema {
             phase = .needsUpgrade
@@ -589,11 +731,11 @@ final class AppModel {
         poller = nil
         Task.detached { old?.stop() }
         Task.detached { [weak self] in
-            let started = DirectoryWatcher(path: dir, latency: 1.0, filter: { path in
+            let started = DirectoryWatcher(path: dir, latency: 1.0) { [weak self] paths, rescan in
                 let announced = FileManager.default.fileExists(atPath: dir + "/registry.changed")
-                return StateChange.matters(path, in: dir, announced: announced)
-            }) { [weak self] in
-                Task { @MainActor in self?.changed() }
+                let scopes = StateChange.scopes(for: paths, rescan: rescan, in: dir, announced: announced)
+                guard !scopes.isEmpty else { return }
+                Task { @MainActor in self?.changed(scopes) }
             }
             guard let self else {
                 started?.stop()
@@ -605,10 +747,12 @@ final class AppModel {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(StatePoller.patience))
             guard let self, self.watchedDir == dir, self.watcher == nil, self.poller == nil else { return }
-            self.poller = StatePoller(stateDir: dir) { [weak self] in self?.changed() }
+            self.poller = StatePoller(stateDir: dir) { [weak self] scopes in self?.changed(scopes) }
         }
         // Opened before the folder was known (a cold launch by a link): mark it now.
         PanelOpenedMark.touchIfShown(panelShown, stateDir: dir)
+        // Presence monitor may have started before the state directory was known.
+        SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
     }
 
     /// The watcher started off the main thread: kept if the folder is still

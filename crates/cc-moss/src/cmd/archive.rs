@@ -129,6 +129,10 @@ pub fn archive(names: &[String], end: bool, as_json: bool) -> Result<bool> {
             &|s| !(end && running) && s.effective_status(proc::is_alive) == Status::Running,
             now_ms(),
         )?;
+        let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+            &store_dir::state_dir(),
+            &slot.slot_id,
+        );
         outcomes.push(Outcome {
             name: name.clone(),
             session_id: Some(slot.session_id.clone()),
@@ -206,7 +210,13 @@ fn end_idle(registry: &Registry, name: &str, slot: &Slot) -> Option<Outcome> {
     }
     let closed = registry
         .close_by_user(&slot.slot_id, now_ms())
-        .and_then(|()| registry.clear_restore_claim(slot, claimed_at).map(|_| ()));
+        .and_then(|()| {
+            let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                &store_dir::state_dir(),
+                &slot.slot_id,
+            );
+            registry.clear_restore_claim(slot, claimed_at).map(|_| ())
+        });
     match closed {
         Ok(()) => None,
         Err(e) => failed(format!("{e:#}")),
@@ -343,6 +353,12 @@ impl Tidy {
         };
         match Registry::open(&db).and_then(|r| archive_idle(&r, days, now_ms())) {
             Ok(done) => {
+                for slot_id in &done {
+                    let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                        &self.state,
+                        slot_id,
+                    );
+                }
                 if !done.is_empty() {
                     log(&format!(
                         "archive: archived {} session(s) idle over {days} days",

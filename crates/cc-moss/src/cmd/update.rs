@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use moss_core::update::{self, Version};
 
-use super::{app, confirm, daemon};
+use super::{app, confirm, daemon, skills};
 
 /// `cc-moss update` asks for the latest version with this much patience.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -23,6 +23,7 @@ const DOWNLOAD_TIMEOUT_SECS: &str = "300";
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TAP: &str = "larrykoo711/tap/cc-moss";
 const GIT_URL: &str = "https://github.com/larrykoo711/cc-moss";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct UpdateArgs {
     /// Only report; change nothing.
@@ -120,6 +121,9 @@ fn target() -> Option<&'static str> {
 }
 
 pub fn run(args: UpdateArgs) -> Result<()> {
+    if super::moss::is_worker_context() || super::moss::is_subtask_context() {
+        bail!("channel workers and subtasks cannot run this command");
+    }
     let current = Version::current();
     let latest = update::check_and_cache(CHECK_TIMEOUT).map_err(|e| {
         anyhow!(tr!(
@@ -230,19 +234,25 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         return Ok(());
     }
 
-    match &method {
-        Method::Binary(exe) => replace_self(exe, &latest)?,
+    let upgraded_exe = match &method {
+        Method::Binary(exe) => {
+            replace_self(exe, &latest)?;
+            Some(exe.clone())
+        }
         managed => {
             run_manager(&managed.command(&latest).expect("a package manager"))?;
             confirm_upgraded(managed, &latest)?;
+            let installed = managed.installed_path(&exe);
             // Homebrew's new keg carries the new app; cargo builds none.
-            let new_app = managed
-                .installed_path(&exe)
+            let new_app = installed
+                .as_deref()
                 .and_then(|p| std::fs::canonicalize(p).ok())
                 .and_then(|p| app::bundled_near(&p));
             app::follow_update(new_app.as_deref());
+            installed
         }
-    }
+    };
+    skills::follow_update(upgraded_exe.as_deref());
     daemon::follow_update();
     println!(
         "{}",
@@ -251,6 +261,110 @@ pub fn run(args: UpdateArgs) -> Result<()> {
             format!("已升级到 {latest}。还是那个 MOSS，又精神了一点。")
         )
     );
+    Ok(())
+}
+
+/// `cc-moss update --schedule`: write an atomic `Upgrade` restart sentinel so
+/// the daemon drains any in-flight Moss turn, completes the upgrade restart
+/// without self-killing mid-turn, and sends a version receipt back to Slack.
+pub fn schedule_upgrade(
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    json: bool,
+) -> Result<()> {
+    schedule_upgrade_in(
+        &daemon::state(),
+        channel,
+        thread,
+        reason,
+        moss_core::slot::now_ms(),
+        json,
+    )
+}
+
+/// Testable core of [`schedule_upgrade`] with explicit `state` and `now_ms`.
+pub(super) fn schedule_upgrade_in(
+    state: &Path,
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    now_ms: i64,
+    json: bool,
+) -> Result<()> {
+    let worker_context = super::moss::is_worker_context()
+        || super::moss::is_worker_context_for(state)
+        || super::moss::is_subtask_context();
+    schedule_upgrade_with_context(state, channel, thread, reason, now_ms, json, worker_context)
+}
+
+fn schedule_upgrade_with_context(
+    state: &Path,
+    channel: Option<String>,
+    thread: Option<String>,
+    reason: Option<String>,
+    now_ms: i64,
+    json: bool,
+    worker_context: bool,
+) -> Result<()> {
+    use moss_core::daemon::sentinel::{
+        self, DebounceDecision, RestartSentinel, SentinelKind, SentinelPhase,
+        DEFAULT_DRAIN_TIMEOUT_SECS, SENTINEL_SCHEMA,
+    };
+
+    if worker_context {
+        bail!(tr!(
+            "Channel workers cannot schedule a cc-moss upgrade; ask the Owner instead.",
+            "频道工作进程不能安排升级 cc-moss，请联系 Owner 处理。"
+        ));
+    }
+
+    if let DebounceDecision::Cooldown { wait_secs } = sentinel::check_debounce(state, now_ms)? {
+        bail!(tr!(
+            format!(
+                "Upgrade restart is cooling down to prevent a restart loop; try again in {wait_secs}s."
+            ),
+            format!("为防止重启循环，升级重启正在冷却中；请在 {wait_secs} 秒后再试。")
+        ));
+    }
+
+    let (channel_id, thread_ts) = super::moss::validate_sentinel_target(channel, thread)?;
+    let clean_reason = reason
+        .as_deref()
+        .map(sentinel::sanitize_reason)
+        .unwrap_or_default();
+
+    let s = RestartSentinel {
+        schema: SENTINEL_SCHEMA,
+        id: sentinel::new_id(),
+        kind: SentinelKind::Upgrade,
+        channel_id,
+        thread_ts,
+        reason: clean_reason,
+        from_version: VERSION.to_string(),
+        requested_at_ms: now_ms,
+        drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
+        phase: SentinelPhase::Pending,
+    };
+    sentinel::write_sentinel(state, &s)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Scheduled a safe upgrade handoff (id: {}, from v{}). The daemon will drain and post a receipt when ready.",
+                    s.id, s.from_version
+                ),
+                format!(
+                    "已安排安全升级交接（id：{}，当前 v{}）。守护进程排空重启后会发回确认回执。",
+                    s.id, s.from_version
+                )
+            )
+        );
+    }
     Ok(())
 }
 
@@ -595,5 +709,61 @@ mod tests {
     #[test]
     fn this_machine_has_a_release_build() {
         assert!(target().is_some());
+    }
+
+    #[test]
+    fn schedule_upgrade_writes_upgrade_sentinel_and_enforces_worker_and_debounce() {
+        use moss_core::daemon::sentinel::{self, SentinelKind, SentinelPhase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let t0: i64 = 1_733_000_000_000;
+
+        // 1. Plane B channel worker context is refused.
+        let err = schedule_upgrade_with_context(
+            state,
+            Some("C0123456789".into()),
+            Some("1733000777.000100".into()),
+            Some("upgrade".into()),
+            t0,
+            false,
+            true,
+        )
+        .expect_err("Plane B worker must not schedule upgrade");
+        assert!(
+            err.to_string().contains("worker") || err.to_string().contains("工作进程"),
+            "{err:#}"
+        );
+        assert_eq!(sentinel::read_sentinel(state).unwrap(), None);
+
+        // 2. Owner context writes atomic Upgrade + Pending sentinel.
+        schedule_upgrade_in(
+            state,
+            Some("C0123456789".into()),
+            Some("1733000777.000100".into()),
+            Some("upgrade to latest".into()),
+            t0,
+            false,
+        )
+        .unwrap();
+
+        let saved = sentinel::read_sentinel(state)
+            .unwrap()
+            .expect("upgrade sentinel must exist");
+        assert_eq!(saved.kind, SentinelKind::Upgrade);
+        assert_eq!(saved.phase, SentinelPhase::Pending);
+        assert_eq!(saved.channel_id.as_deref(), Some("C0123456789"));
+        assert_eq!(saved.thread_ts.as_deref(), Some("1733000777.000100"));
+        assert_eq!(saved.from_version, VERSION);
+        assert_eq!(saved.reason, "upgrade to latest");
+
+        // 3. Debounce cooldown blocks immediate re-scheduling.
+        sentinel::record_restart_attempt(state, t0).unwrap();
+        let cd_err = schedule_upgrade_in(state, None, None, None, t0 + 10_000, false)
+            .expect_err("debounce cooldown must block upgrade schedule");
+        assert!(
+            cd_err.to_string().contains("cooling down") || cd_err.to_string().contains("冷却"),
+            "{cd_err:#}"
+        );
     }
 }

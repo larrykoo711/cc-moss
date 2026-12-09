@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
-use moss_core::{proc, store_dir, worktree};
+use moss_core::{store_dir, worktree};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
@@ -12,6 +12,9 @@ pub const JSON_SCHEMA: u32 = 1;
 const SNAPSHOT_CLOSED_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub fn run(all: bool, archived: bool, as_json: bool) -> Result<()> {
+    if super::moss::is_worker_context() || super::moss::is_subtask_context() {
+        anyhow::bail!("channel workers and subtasks cannot run `cc-moss ls`");
+    }
     // Moss's sandbox can't open the registry: it reads what the daemon
     // wrote for it, the same list without what the sessions said.
     if moss_core::registry::opens_read_only(
@@ -24,7 +27,7 @@ pub fn run(all: bool, archived: bool, as_json: bool) -> Result<()> {
     let mut rows: Vec<(Status, Slot)> = registry
         .slots()?
         .into_iter()
-        .map(|s| (s.effective_status(proc::is_alive), s))
+        .map(|s| (crate::reconcile::slot_effective_status(&s), s))
         .filter(|(st, s)| shown(*st, s, all, archived, as_json))
         .collect();
     // Most urgent first: interrupted, then running, then closed; newest activity first.
@@ -42,28 +45,41 @@ pub fn run(all: bool, archived: bool, as_json: bool) -> Result<()> {
             .map(|(st, s)| {
                 let mut v = to_json(*st, s);
                 v["working_directory"] = cwd_checks.session(s);
-                if *st == Status::Interrupted {
+                if matches!(*st, Status::Interrupted | Status::Closed)
+                    && !s.is_archived()
+                    && s.agent == "claude"
+                {
                     v["restore_source"] = serde_json::to_value(source_planner.plan(s))
                         .expect("restore source plan is serializable");
                 }
                 v["api_failure"] = serde_json::to_value(failures.get(&s.slot_id))
                     .expect("an API failure is serializable");
                 // Running sessions the provider switch didn't reach (T2.6).
-                v["provider_restart"] = super::provider::effective_reason(
-                    s,
-                    *st,
-                    settings.as_ref(),
-                    evidence.get(&s.slot_id),
-                )
-                .filter(|_| !s.is_moss())
-                .into();
+                // Claude-only: Antigravity manages its own Google/Vertex models
+                // and has no Claude API provider settings.
+                v["provider_restart"] = if s.agent == "claude" {
+                    super::provider::effective_reason(
+                        s,
+                        *st,
+                        settings.as_ref(),
+                        evidence.get(&s.slot_id),
+                    )
+                    .filter(|_| !s.is_moss())
+                    .into()
+                } else {
+                    Value::Null
+                };
                 v["restart_queued"] = (*st == Status::Running && queue.contains(&s.slot_id)).into();
-                v["provider_model"] = serde_json::to_value(
-                    super::provider::model_plan(s)
-                        .map(|(plan, _)| plan)
-                        .unwrap_or_else(|_| moss_core::provider::ModelPlan::unknown()),
-                )
-                .expect("a model plan is serializable");
+                v["provider_model"] = if s.agent == "claude" {
+                    serde_json::to_value(
+                        super::provider::model_plan(s)
+                            .map(|(plan, _)| plan)
+                            .unwrap_or_else(|_| moss_core::provider::ModelPlan::unknown()),
+                    )
+                    .expect("a model plan is serializable")
+                } else {
+                    Value::Null
+                };
                 v
             })
             .collect();
@@ -176,6 +192,11 @@ fn run_from_snapshot(all: bool, archived: bool, as_json: bool) -> Result<()> {
                     let active = text("/last_active_at")
                         .and_then(|t| moss_core::ask::parse_time(&t))
                         .unwrap_or(now);
+                    let mut name = text("/name")
+                        .unwrap_or_else(|| short_id(&text("/session_id").unwrap_or_default()));
+                    if text("/agent").as_deref() == Some("agy") {
+                        name.push_str(" [agy]");
+                    }
                     [
                         match v["status"].as_str() {
                             Some("running") => status_word(Status::Running),
@@ -183,8 +204,7 @@ fn run_from_snapshot(all: bool, archived: bool, as_json: bool) -> Result<()> {
                             _ => status_word(Status::Closed),
                         }
                         .to_string(),
-                        text("/name")
-                            .unwrap_or_else(|| short_id(&text("/session_id").unwrap_or_default())),
+                        name,
                         ago(now - active),
                         text("/tmux/session_name").unwrap_or_else(|| "-".into()),
                         text("/notes/state")
@@ -250,9 +270,13 @@ fn print_table(rows: &[(Status, Slot)]) {
     print_lines(
         rows.iter()
             .map(|(st, s)| {
+                let mut name = s.name.clone().unwrap_or_else(|| short_id(&s.session_id));
+                if s.agent == "agy" {
+                    name.push_str(" [agy]");
+                }
                 [
                     status_word(*st).to_string(),
-                    s.name.clone().unwrap_or_else(|| short_id(&s.session_id)),
+                    name,
                     ago(now - s.last_active_at_ms),
                     s.tmux
                         .as_ref()

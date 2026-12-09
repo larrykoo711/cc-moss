@@ -12,17 +12,22 @@ final class StatePoller {
     private var timer: Timer?
     private var last: [Date?]
 
-    init(stateDir: String, onChange: @escaping @MainActor () -> Void) {
+    init(stateDir: String, onChange: @escaping @MainActor (StateChange.Scope) -> Void) {
         let files = StateChange.polledFiles(in: stateDir)
         last = files.map(Self.modified)
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 let now = files.map(Self.modified)
-                if now != self.last {
-                    self.last = now
-                    onChange()
+                guard now != self.last else { return }
+                let previous = self.last
+                self.last = now
+                let announced = FileManager.default.fileExists(atPath: stateDir + "/registry.changed")
+                var scopes: StateChange.Scope = []
+                for i in files.indices where now[i] != previous[i] {
+                    scopes.formUnion(StateChange.polledScope(for: files[i], in: stateDir, announced: announced))
                 }
+                if !scopes.isEmpty { onChange(scopes) }
             }
         }
     }

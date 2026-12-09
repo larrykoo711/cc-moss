@@ -1,10 +1,11 @@
 import Foundation
 
-/// How much of the conversation the Moss page reads (user 2026-10-19): the
-/// last 30 messages, 30 more per "Load earlier", at most 100; older than
-/// that, the terminal has it all.
+/// How much of the conversation the Moss page reads: the latest 10 messages
+/// on open, 20 more per "Load earlier", at most 100; older than that, the
+/// terminal (or Web Console) has it all.
 public enum MossPaging {
-    public static let page = 30
+    public static let page = 10
+    public static let step = 20
     public static let most = 100
 
     /// What the top of the conversation offers.
@@ -17,9 +18,9 @@ public enum MossPaging {
         case terminal
     }
 
-    /// The limit after one more "Load earlier" (30 → 60 → 90 → 100); nil at the most.
+    /// The limit after one more "Load earlier" (10 → 30 → 50 → 70 → 90 → 100); nil at the most.
     public static func next(after limit: Int) -> Int? {
-        limit >= most ? nil : min(most, limit + page)
+        limit >= most ? nil : min(most, limit + step)
     }
 
     /// `loaded`: how many messages cc-moss returned for `limit`. Fewer than

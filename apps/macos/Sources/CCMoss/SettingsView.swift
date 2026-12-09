@@ -19,6 +19,8 @@ struct SettingsView: View {
     var daemonDemo: DaemonCheck?
     /// A canned Moss check for screenshots.
     var mossDemo: MossCheck?
+    /// A canned Slack state for screenshots.
+    var slackDemo: SlackSettingsDemo?
     @State private var search = ""
     @FocusState private var searchFocused: Bool
     @State private var back: [Tab] = []
@@ -30,7 +32,7 @@ struct SettingsView: View {
     /// The sections, in the sidebar's order. Everyday things first, one
     /// subject per page; About stands apart at the bottom of the list.
     enum Tab: String, CaseIterable, Hashable {
-        case general, shortcuts, menuBar, mo, notifications, permissions, moss, about
+        case general, shortcuts, menuBar, mo, notifications, permissions, moss, slack, about
 
         var title: String {
             switch self {
@@ -41,6 +43,7 @@ struct SettingsView: View {
             case .shortcuts: L.t("Shortcuts", "快捷键")
             case .permissions: L.t("Permissions", "权限")
             case .moss: "Moss"
+            case .slack: "Slack"
             case .about: L.t("About", "关于")
             }
         }
@@ -54,6 +57,7 @@ struct SettingsView: View {
             case .shortcuts: Icons.shortcuts
             case .permissions: Icons.permissions
             case .moss: "server.rack"
+            case .slack: "bubble.left.and.bubble.right"
             case .about: "infinity"
             }
         }
@@ -64,8 +68,8 @@ struct SettingsView: View {
         /// Words that find this section from the search field.
         var keywords: [String] {
             switch self {
-            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session bypass permission workspace folder directory terminal ghostty iterm wezterm kitty alacritty",
-                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 bypass 权限 放手 工作区 目录 文件夹 终端 ghostty iterm wezterm kitty alacritty")]
+            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session agent default claude antigravity agy bypass permission workspace folder directory terminal ghostty iterm wezterm kitty alacritty",
+                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 助手 默认 claude antigravity agy bypass 权限 放手 工作区 目录 文件夹 终端 ghostty iterm wezterm kitty alacritty")]
             case .menuBar: [title, L.t("icon number count motion animation cpu", "图标 数字 数量 动态 动画 cpu 状态栏")]
             case .mo: [title, "Mo", L.t("pet desktop companion size interaction quiet everyday active voice speech speak sound chime read aloud",
                                        "宠物 桌面 小伙伴 大小 互动 安静 日常 积极 声音 语音 说话 朗读 播报 提示音 voice")]
@@ -73,10 +77,13 @@ struct SettingsView: View {
                                              "提醒 通知中心 横幅 需要你确认 权限 提问 断了 中断 做完 这一轮 找回 小莫 宠物 勿扰 notification")]
             case .shortcuts: [title, "alias", L.t("shortcut hotkey keyboard double tap control panel command terminal short name type",
                                                   "快捷键 热键 键盘 连按 唤出 面板 短命令 终端 别名 输入 alias")]
-            case .permissions: [title, L.t("privacy security accessibility automation notifications allow system events terminal tab double tap",
-                                           "隐私 安全 辅助功能 自动化 通知 允许 授权 system events 终端 标签页 连按")]
-            case .moss: [title, L.t("moss resident session always on off switch restart daemon background launchd login running start keep alive checkup daily brief",
-                                     "Moss 常驻 会话 一直开着 开关 关闭 重启 守护进程 后台 登录 运行 启动 launchd 体检 每天 简报")]
+            case .permissions: [title, L.t("privacy security accessibility automation notifications allow system events terminal tab double tap full disk access files folders documents tmux host",
+                                           "隐私 安全 辅助功能 自动化 通知 允许 授权 system events 终端 标签页 连按 完全磁盘访问 文件和文件夹 文稿 tmux 主人")]
+            case .moss: [title, L.t("moss resident session always on off switch restart daemon background launchd login running start keep alive checkup daily brief backend assistant claude antigravity agy mode permission steward host tcc documents full disk access awake sleep caffeinate reboot auto restore pmset",
+                                     "Moss 常驻 会话 一直开着 开关 关闭 重启 守护进程 后台 登录 运行 启动 launchd 体检 每天 简报 助手 后端 backend claude antigravity agy 模式 权限模式 管家 主人 steward host 文稿 磁盘权限 常开 休眠 重启恢复 pmset")]
+            case .slack: [title, "Slack", "Bot", "OAuth", "Socket Mode", "Owner", "DM",
+                          L.t("slack bot oauth socket mode owner direct message dm channel home channel daily brief quiet hours overnight do not disturb allowlist whitelist presence away forward approval remote host keychain files documents attachments reinstall skill skills habits safety check confirmation",
+                              "Slack Bot OAuth Socket Mode Owner 私信 DM 频道 汇报频道 专属频道 日报 安静时段 夜间 静默 勿扰 白名单 成员 在场 离开 自动转推 代答 远程 主人模式 钥匙串 文件权限 文件 文档 附件 重装 技能审批 技能 习惯 安全确认 待批")]
             case .about: [title, "cc-moss", "GitHub", L.t("version update license command line program path", "版本 更新 许可 命令行 程序 位置 路径")]
             }
         }
@@ -135,6 +142,7 @@ struct SettingsView: View {
                         case .shortcuts: ShortcutsSettings(model: model, demo: aliasDemo)
                         case .permissions: PermissionsSettings(model: model)
                         case .moss: MossSettings(model: model, demo: daemonDemo, mossDemo: mossDemo)
+                        case .slack: SlackSettingsView(model: model, demo: slackDemo)
                         case .about: AboutSettings(model: model)
                         }
                     }
@@ -219,8 +227,15 @@ struct SettingsView: View {
                     Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 1)
                         .padding(.horizontal, 8).padding(.vertical, 6)
                 }
-                SidebarItem(tab: t, selected: t == tab,
-                            badge: t == .permissions && PermissionCenter.shared.attention(terminals: model.terminals) > 0) { go(t) }
+                SidebarItem(
+                    tab: t,
+                    selected: t == tab,
+                    badge: t == .permissions && PermissionCenter.shared.attention(
+                        terminals: model.terminals,
+                        mode: model.mossDesk.status?.mode ?? .steward,
+                        documentsAccess: model.mossDesk.status?.tccDocumentsAccess
+                    ) > 0
+                ) { go(t) }
             }
             Spacer()
         }
@@ -247,10 +262,16 @@ struct SidebarItem: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: tab.icon)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(ink.opacity(selected ? 0.9 : 0.55))
-                    .frame(width: 22, height: 22)
+                Group {
+                    if tab == .slack {
+                        BrandGlyphMark(glyph: .slack, size: 15)
+                    } else {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 14, weight: .regular))
+                    }
+                }
+                .foregroundStyle(ink.opacity(selected ? 0.9 : 0.55))
+                .frame(width: 22, height: 22)
                 Text(tab.title).font(.system(size: 14)).foregroundStyle(ink.opacity(selected ? 1 : 0.85))
                 Spacer(minLength: 0)
                 if badge {
@@ -268,7 +289,7 @@ struct SidebarItem: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
     }
 }
 
@@ -447,6 +468,9 @@ struct SoftButton: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var lit: Bool { hovering && isEnabled }
 
     var body: some View {
         Button(action: action) {
@@ -472,14 +496,16 @@ struct SoftButton: View {
             .background(
                 RoundedRectangle(cornerRadius: 7)
                     .fill(prominent
-                          ? Theme.brand.opacity(hovering ? 0.9 : 1)
-                          : Theme.selection(scheme).opacity(hovering ? 1.6 : 1))
+                          ? Theme.brand.opacity(lit ? 0.9 : 1)
+                          : Theme.selection(scheme).opacity(lit ? 1.6 : 1))
             )
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(prominent ? .clear : Theme.hairline(scheme)))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .opacity(isEnabled ? 1 : 0.45)
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside && isEnabled } }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }
     }
 }
 
@@ -498,6 +524,7 @@ struct GeneralSettings: View {
     @State private var permissionMode = PermissionMode.bypass
     @State private var bypass = true
     @State private var bypassError: String?
+    @State private var defaultAgentError: String?
 
     var body: some View {
         SettingsCard(title: L.t("Startup", "启动")) {
@@ -549,7 +576,21 @@ struct GeneralSettings: View {
                 }
             }
         }
-        SettingsCard(title: L.t("New sessions", "新会话")) {
+        SettingsCard(title: L.t("New Sessions", "新会话")) {
+            CardRow(
+                title: L.t("Default agent", "新会话默认用"),
+                detail: defaultAgentError ?? L.t("Which assistant new sessions start with.",
+                                                 "新建会话时默认启动的助手。"),
+                divider: true
+            ) {
+                AgentSlidingSwitch(
+                    selection: Binding(
+                        get: { model.defaultAgent },
+                        set: { setDefaultAgent($0) }
+                    ),
+                    style: .compact
+                )
+            }
             CardRow(
                 title: L.t("Let it work on its own", "直接放手干"),
                 detail: bypassError ?? L.t("New sessions don't stop to ask for permission (bypass).",
@@ -564,11 +605,29 @@ struct GeneralSettings: View {
                     .onChange(of: bypass) { _, on in setBypass(on) }
             }
         }
-        .task { await loadPermissionMode() }
+        .task {
+            await loadPermissionMode()
+            await model.loadDefaultAgent()
+        }
         SettingsCard(title: L.t("Workspace", "工作区")) {
             WorkspaceRow(model: model)
         }
         TerminalSettings(prefs: model.terminals)
+    }
+
+    private func setDefaultAgent(_ next: AgentKind) {
+        let previous = model.defaultAgent
+        guard next != previous else { return }
+        model.defaultAgent = next
+        Task {
+            do {
+                try await model.saveDefaultAgent(next)
+                defaultAgentError = nil
+            } catch {
+                model.defaultAgent = previous
+                defaultAgentError = L.t("Couldn't save it: \(error)", "没存上：\(error)")
+            }
+        }
     }
 
     private func loadPermissionMode() async {
@@ -745,8 +804,8 @@ struct AboutSettings: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("cc-moss")
                     .font(.system(size: 26, weight: .semibold))
-                Text(L.t("Recoverable Claude Code sessions in tmux.",
-                         "崩溃也不怕：可恢复的 Claude Code 会话，住在 tmux 里"))
+                Text(L.t("Recoverable Claude Code and Antigravity sessions in tmux.",
+                         "崩溃也不怕：可恢复的 Claude Code 与 Antigravity 会话，住在 tmux 里。"))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -921,7 +980,7 @@ struct HeroLink<Icon: View>: View {
         }
         .buttonStyle(.plain)
         .handCursor()
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
         .help(url)
     }
 }
@@ -971,7 +1030,7 @@ struct LicenseChip: View {
         }
         .buttonStyle(.plain)
         .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .help(L.t("cc-moss is open source under the MIT license. Not affiliated with Anthropic.",
                   "cc-moss 以 MIT 协议开源，是个人独立项目，与 Anthropic 没有关联。"))
     }
@@ -1018,7 +1077,7 @@ struct LinkRow: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
     }
 }
 

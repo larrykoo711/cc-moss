@@ -1,0 +1,494 @@
+/* ---------------------------------------------------------------------------
+ * Moss-Kube Embedded Web Console — Typed API Contract (SSOT)
+ * Mirrors .sdd/007-moss-kube-agent/notes/web-api-contract.md
+ * ZERO Web approval write types by design.
+ * --------------------------------------------------------------------------- */
+
+export interface AuthSession {
+  authenticated: boolean
+  csrf_token: string
+  port: number
+  approval_channel: 'slack_owner_only' | string
+}
+
+export interface IdentityInfo {
+  name: string
+  avatar_url: string
+  has_avatar: boolean
+  synced_from_slack: boolean
+  online: boolean
+  slack_team: string
+  bot_user_id: string
+}
+
+/* ── 01 Overview ──────────────────────────────────────────────────────── */
+
+export type VerdictLevel = 'ok' | 'warn' | 'critical'
+export type SignalHealth = 'ok' | 'warn' | 'err' | 'off'
+
+export interface OverviewSignal {
+  id: string
+  name: string
+  health: SignalHealth
+  time: string
+  summary: string
+  badge: string | null
+  target_hub: 'tasks' | 'audit'
+}
+
+export interface OverviewTrendPoint {
+  day: string
+  done: number
+  channel: number
+  blocked: number
+}
+
+export interface OverviewClone {
+  slot: string
+  agent: 'agy' | 'claude' | 'channel' | string
+  subtitle: string
+  status: 'running' | 'waiting' | 'warm_pool' | 'idle' | string
+  status_label: string
+}
+
+export interface OverviewRecentAudit {
+  id: string
+  title: string
+  at: string
+  plane: string
+  result: 'slack_pending' | 'denied' | 'allowed' | string
+  result_label: string
+}
+
+export interface OverviewRecentDeliverable {
+  id: string
+  name: string
+  kind: 'html' | 'md' | 'canvas' | 'image' | string
+  at: string
+  summary: string
+}
+
+export interface OverviewResponse {
+  updated_at: string
+  slack_enabled?: boolean
+  slack_connected?: boolean
+  verdict: {
+    level: VerdictLevel
+    headline: string
+    detail: string
+  }
+  kpis: {
+    active_clones: {
+      value: number
+      badge: string
+      meta_left: string
+      meta_right: string
+      spark: number[]
+    }
+    todos_doing: {
+      value: number
+      badge: string
+      meta_left: string
+      meta_right: string
+      spark: number[]
+    }
+    slack_pending: {
+      value: number
+      badge: string
+      earliest_step_up_sec: number | null
+      meta_left: string
+      meta_right: string
+      spark: number[]
+    }
+    memory_health: {
+      cache_hit_pct: number
+      badge: string
+      memory_pct: number
+      user_pct: number
+      spark: number[]
+    }
+  }
+  signals: OverviewSignal[]
+  hubs: {
+    tasks_total: number
+    deliverables_today: number
+    audit_total: number
+    slack_pending_total: number
+  }
+  trend_7d: OverviewTrendPoint[]
+  rhythm_24h: number[]
+  clones: OverviewClone[]
+  recent_audit: OverviewRecentAudit[]
+  recent_deliverables: OverviewRecentDeliverable[]
+}
+
+/* ── 02 Todos / Deliverables / Inbox ──────────────────────────────────── */
+
+export type TodoColumn = 'backlog' | 'doing' | 'review' | 'done'
+export type TodoPriority = 'P0' | 'P1' | 'P2'
+
+export interface TodoStep {
+  text: string
+  done: boolean
+}
+
+export interface TodoItem {
+  id: string
+  column: TodoColumn
+  priority: TodoPriority
+  title: string
+  description: string
+  source: string
+  tags: string[]
+  steps: TodoStep[]
+  agent: string | null
+  session_slot: string | null
+  artifact_paths: string[]
+  created_at: string
+  updated_at: string
+  completed_at: string | null
+  order: number
+}
+
+export interface TodosCounts {
+  backlog: number
+  doing: number
+  review: number
+  done: number
+  total: number
+}
+
+export interface TodosResponse {
+  items: TodoItem[]
+  counts: TodosCounts
+}
+
+export interface CreateTodoInput {
+  title: string
+  description?: string
+  priority?: TodoPriority
+  column?: TodoColumn
+  source?: string
+  tags?: string[]
+  steps?: { text: string; done?: boolean }[]
+}
+
+export interface PatchTodoInput {
+  title?: string
+  description?: string
+  priority?: TodoPriority
+  column?: TodoColumn
+  tags?: string[]
+  steps?: TodoStep[]
+  agent?: string | null
+  session_slot?: string | null
+  artifact_paths?: string[]
+  order?: number
+}
+
+export interface DeliverableItem {
+  id: string
+  filename: string
+  rel_path: string
+  kind: string
+  channel: string
+  summary: string
+  size_bytes: number
+  created_at: string
+  preview_url: string
+  download_url: string
+}
+
+export interface DeliverablesResponse {
+  items: DeliverableItem[]
+}
+
+export interface InboxMediaItem {
+  id: string
+  filename: string
+  rel_path: string
+  mime: string
+  size_bytes: number
+  received_at: string
+  scope: string
+  preview_url: string
+}
+
+export interface InboxResponse {
+  used_bytes: number
+  quota_bytes: number
+  items: InboxMediaItem[]
+}
+
+/* ── 03 Knowledge ─────────────────────────────────────────────────────── */
+
+export interface KnowledgeMemoryCard {
+  id: string
+  category: string
+  title: string
+  rel_path: string
+  scope: 'owner' | 'shared' | 'channel' | string
+  locked: boolean
+  editable?: boolean
+  body: string | null
+  tags: string[]
+  freshness_pct: number
+  updated_at: string
+}
+
+export interface KnowledgeMemoryResponse {
+  scope: string
+  available_channels: { id: string; name: string }[]
+  budgets: {
+    memory_chars: number
+    memory_max: number
+    user_chars: number
+    user_max: number
+    cache_hit_pct: number
+    indexed_docs: number
+    half_life_days: number
+  }
+  categories: string[]
+  cards: KnowledgeMemoryCard[]
+}
+
+export interface KnowledgePersonaCard {
+  id: string
+  kind: string
+  rel_path?: string | null
+  badge: string
+  tone: 'primary' | 'moss' | 'amber' | 'neutral' | 'crimson'
+  readonly: boolean
+  editable?: boolean
+  can_open_finder?: boolean
+  home_display?: string
+  title: string
+  body: string
+  meta?: string
+  examples?: { bad: string; good: string }[]
+  entries?: { dir?: string; name: string; count: number; note: string }[]
+}
+
+export interface KnowledgePersonaResponse {
+  cards: KnowledgePersonaCard[]
+}
+
+/* ── 04 Contacts ──────────────────────────────────────────────────────── */
+
+export interface ContactColleague {
+  uid: string
+  name: string
+  username?: string | null
+  slack_team?: string | null
+  is_owner?: boolean
+  is_whitelisted?: boolean
+  has_avatar?: boolean
+  avatar_url?: string | null
+  initials: string
+  role: string
+  primary_channel: string
+  last_seen: string
+  activity_7d: number[]
+  has_private_notes: boolean
+  public_summary: string
+}
+
+export interface ContactChannel {
+  id: string
+  name: string
+  topic: string
+  purpose: string
+  member_count: number
+  warm_pool: { active: boolean; remaining_min: number }
+  role_mask: string
+}
+
+export interface ContactsResponse {
+  slack_enabled?: boolean
+  slack_connected?: boolean
+  slack_team?: string | null
+  colleagues: ContactColleague[]
+  channels: ContactChannel[]
+}
+
+/* ── 05 Audit (Strictly Read-Only) ────────────────────────────────────── */
+
+export type AuditViewFilter =
+  | 'all'
+  | 'security'
+  | 'isolation'
+  | 'patrol'
+  | 'delivery'
+  | 'slack_pending'
+
+export interface AuditRow {
+  id: string
+  at: string
+  actor: string
+  actor_type: string
+  plane: string
+  severity: 'high' | 'warn' | 'info' | string
+  category: string
+  category_label: string
+  action: string
+  target: string
+  result: 'slack_pending' | 'denied' | 'allowed' | string
+  result_label: string
+  step_up_remaining_sec?: number | null
+  channel: string
+  slot: string
+  explanation: string
+  kv: { k: string; v: string }[]
+  raw: Record<string, unknown>
+}
+
+export interface AuditResponse {
+  counts: {
+    all: number
+    security: number
+    slack_pending: number
+    isolation: number
+    patrol: number
+    delivery: number
+  }
+  total: number
+  page: number
+  page_size: number
+  rows: AuditRow[]
+}
+
+export interface AuditBoardResponse {
+  range: '24h' | '7d' | '30d'
+  verdict: string
+  kpis: {
+    id: string
+    label: string
+    value: number | string
+    tone: string
+    drill_view: AuditViewFilter
+  }[]
+  outcomes?: {
+    allowed: number
+    denied: number
+    slack_pending: number
+    pass_rate_pct: number
+  }
+  planes?: {
+    plane: string
+    label: string
+    count: number
+    pct: number
+  }[]
+  trend: OverviewTrendPoint[]
+  top_actors: { actor: string; plane?: string; count: number; pct: number }[]
+  recent_alerts?: AuditRow[]
+  health: {
+    audit_bytes: number
+    rotated_files: number
+    daemon_uptime_sec: number
+    step_up_pending: number
+  }
+}
+
+/* ── 06 Skills ────────────────────────────────────────────────────────── */
+
+export type SkillViewFilter =
+  | 'all'
+  | 'global'
+  | 'user'
+  | 'builtin'
+  | 'pending'
+  | 'quarantine'
+
+export interface SkillItem {
+  id: string
+  name: string
+  track: 'global' | 'user' | 'builtin' | 'quarantine' | string
+  track_label: string
+  target: string
+  version: string
+  status: 'active' | 'pending' | 'outdated' | 'quarantine' | 'builtin' | string
+  status_label: string
+  linter: string
+  guard: 'safe' | 'caution' | 'dangerous' | string
+  guard_label: string
+  description: string
+  path: string
+  updated_label: string
+  snapshot_count: number
+}
+
+export interface SkillsResponse {
+  counts: {
+    all: number
+    global: number
+    user: number
+    builtin: number
+    pending: number
+    quarantine: number
+  }
+  items: SkillItem[]
+}
+
+export interface SkillDetailResponse {
+  item: SkillItem
+  body_markdown: string
+  linter_findings: string[]
+  guard_findings: string[]
+  snapshots: { id: string; created_at: string }[]
+  pending_proposal?: {
+    id: string
+    summary: string
+    diff_preview: string
+    status: 'pending_in_slack' | string
+  }
+}
+
+/* ── Footer Exclusive Switches & SSE ──────────────────────────────────── */
+
+export interface CronJobSwitch {
+  id: string
+  name: string
+  schedule: string
+  enabled: boolean
+}
+
+export interface SwitchesResponse {
+  cron_jobs: CronJobSwitch[]
+  slack_enabled?: boolean
+  slack_connected?: boolean
+  slack_join_intro: boolean
+  token_meta: {
+    path_display: string
+    mode: string
+    agent_blocked: boolean
+  }
+  macos_owned_note: string
+}
+
+export interface PatchSwitchesInput {
+  slack_join_intro?: boolean
+  cron_toggles?: { id: string; enabled: boolean }[]
+}
+
+export type MossEventKind =
+  | 'overview'
+  | 'todos'
+  | 'audit'
+  | 'step_up'
+  | 'switches'
+  | 'pulse'
+  | string
+
+export type MossSseEventType = 'pulse' | 'state' | 'message'
+
+export interface MossPulseEvent {
+  eventType: MossSseEventType
+  kind?: MossEventKind
+  slack_pending_total?: number
+  step_up_pending?: number
+  earliest_step_up_sec?: number | null
+  ts?: string | number
+}
+
+export type MossSseStatus = 'connected' | 'reconnecting' | 'offline' | 'demo'

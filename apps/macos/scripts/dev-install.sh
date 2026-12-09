@@ -2,7 +2,7 @@
 # Build cc-moss.app, put it in /Applications and start it. Notifications
 # only work for an app that lives in an Applications folder, and tools that
 # drive apps on screen (computer use) only find apps in /Applications (see
-# .sdd/002-menubar/notes/probes.md), so testing from build/ is not enough.
+# .sdd/archive/20261017-002-menubar/notes/probes.md), so testing from build/ is not enough.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 app="$("$here/scripts/bundle.sh" | tail -1)"

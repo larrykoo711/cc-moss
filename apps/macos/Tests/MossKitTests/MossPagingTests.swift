@@ -3,22 +3,25 @@ import Testing
 @testable import MossKit
 
 @Suite struct MossPagingTests {
-    @Test func pagesGrowByThirtyUpToAHundred() {
-        #expect(MossPaging.next(after: 30) == 60)
-        #expect(MossPaging.next(after: 60) == 90)
+    @Test func startsAtTenAndGrowsByTwentyUpToAHundred() {
+        #expect(MossPaging.page == 10)
+        #expect(MossPaging.next(after: 10) == 30)
+        #expect(MossPaging.next(after: 30) == 50)
+        #expect(MossPaging.next(after: 50) == 70)
+        #expect(MossPaging.next(after: 70) == 90)
         #expect(MossPaging.next(after: 90) == 100)
         #expect(MossPaging.next(after: 100) == nil)
     }
 
     @Test func theTopOffersMoreWhileThereMayBeMore() {
-        #expect(MossPaging.top(limit: 30, loaded: 30) == .loadEarlier)
+        #expect(MossPaging.top(limit: 10, loaded: 10) == .loadEarlier)
         #expect(MossPaging.top(limit: 90, loaded: 90) == .loadEarlier)
         #expect(MossPaging.top(limit: 100, loaded: 100) == .terminal)
     }
 
     @Test func aShortHistoryOffersNothing() {
+        #expect(MossPaging.top(limit: 10, loaded: 6) == .nothing)
         #expect(MossPaging.top(limit: 30, loaded: 12) == .nothing)
-        #expect(MossPaging.top(limit: 60, loaded: 41) == .nothing)
         #expect(MossPaging.top(limit: 100, loaded: 99) == .nothing)
     }
 

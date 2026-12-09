@@ -1,0 +1,337 @@
+import {
+  RiArrowRightSLine,
+  RiChatPrivateLine,
+  RiEqualizerLine,
+  RiErrorWarningFill,
+  RiFileCheckLine,
+  RiGlobalLine,
+  RiHeartPulseLine,
+  RiKanbanView2,
+  RiLoader4Line,
+  RiPulseLine,
+  RiRefreshLine,
+  RiShieldCheckLine,
+  RiShieldFlashLine,
+  RiSlackLine,
+  RiSparkling2Line,
+  RiTerminalBoxLine,
+  RiTimeLine,
+} from '@remixicon/react'
+import { Popover as PopoverPrimitive } from 'radix-ui'
+import { useRef, useState, type ReactNode } from 'react'
+import type { MossSseStatus, OverviewResponse, SignalHealth } from '../lib/types'
+import { MossTooltip, StatusPill, type StatusPillTone } from './larry-ui'
+
+export interface StatusCapsuleProps {
+  botName: string
+  overview: OverviewResponse | null
+  sseStatus: MossSseStatus
+  slackPendingCount: number
+  stepUpSec: number | null
+  port: number
+  loading?: boolean
+  onRefresh: () => void
+  onOpenSwitches: () => void
+  onNavigate: (href: string) => void
+}
+
+const SSE_META: Record<
+  MossSseStatus,
+  { label: string; tone: StatusPillTone; pulse: boolean }
+> = {
+  connected: { label: 'SSE 实时', tone: 'moss', pulse: true },
+  reconnecting: { label: '重连中', tone: 'amber', pulse: true },
+  offline: { label: '已离线', tone: 'crimson', pulse: false },
+  demo: { label: '演示数据', tone: 'neutral', pulse: false },
+}
+
+function formatClock(iso?: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+function stationMiniIcon(id: string): ReactNode {
+  if (id === 'slack') return <RiSlackLine className="size-3.5" aria-hidden="true" />
+  if (id === 'plane-a') return <RiSparkling2Line className="size-3.5" aria-hidden="true" />
+  if (id === 'plane-b') return <RiChatPrivateLine className="size-3.5" aria-hidden="true" />
+  if (id === 'plane-c') return <RiTerminalBoxLine className="size-3.5" aria-hidden="true" />
+  return <RiPulseLine className="size-3.5" aria-hidden="true" />
+}
+
+function stationToneClass(health: SignalHealth): string {
+  if (health === 'err') return 'border-crimson-border bg-crimson-soft text-crimson-ink'
+  if (health === 'warn') return 'border-amber-border bg-amber-soft text-amber-ink'
+  if (health === 'off') return 'border-border bg-surface-stage text-subtle opacity-65'
+  return 'border-moss-border/70 bg-moss-soft/80 text-moss-ink'
+}
+
+/**
+ * Icon-first Global Header Status Capsule (visible across every route).
+ * - Guards `onOpenAutoFocus` on Popover.Content so opening NEVER auto-focuses the
+ *   refresh button or flashes its tooltip without pointer hover.
+ * - Compact metric tiles replace multi-line verbose prose inside the popover.
+ */
+export function StatusCapsule({
+  botName,
+  overview,
+  sseStatus,
+  slackPendingCount,
+  stepUpSec,
+  port,
+  loading = false,
+  onRefresh,
+  onOpenSwitches,
+  onNavigate,
+}: Readonly<StatusCapsuleProps>) {
+  const [open, setOpen] = useState(false)
+  const contentRef = useRef<HTMLDivElement>(null)
+
+  const signals = overview?.signals ?? []
+  const activeSignals = signals.filter((s) => s.health !== 'off')
+  const okSignals = activeSignals.filter((s) => s.health === 'ok').length
+  const totalSignals = activeSignals.length || signals.length || 5
+  const slackEnabled = overview?.slack_enabled !== false
+  const doingCount = overview?.kpis.todos_doing.value ?? 0
+  const deliverablesToday = overview?.hubs.deliverables_today ?? 0
+
+  const verdictLevel = overview?.verdict.level ?? 'ok'
+  const isCritical = sseStatus === 'offline' || verdictLevel === 'critical'
+  const isReconnecting = !isCritical && sseStatus === 'reconnecting'
+  const isPending = !isCritical && !isReconnecting && slackPendingCount > 0
+  const isWarn = !isCritical && (isReconnecting || isPending || verdictLevel === 'warn')
+
+  const capsuleToneClass = isCritical
+    ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:border-crimson'
+    : isWarn
+      ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
+      : 'border-moss-border/75 bg-moss-soft/85 text-moss-ink hover:border-moss-border hover:bg-moss-soft'
+
+  const dotColor = isCritical
+    ? 'var(--crimson)'
+    : isWarn
+      ? 'var(--amber)'
+      : 'var(--moss)'
+
+  const shouldPulse = sseStatus === 'connected' || sseStatus === 'reconnecting' || isPending
+
+  const sseMeta = SSE_META[sseStatus]
+  const tooltipSummary = isCritical
+    ? `${botName} 异常 · 点击排查`
+    : isReconnecting
+      ? `${botName} 实时通道重连中…`
+      : isPending
+        ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
+        : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
+
+  return (
+    <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
+      <MossTooltip side="bottom" align="end" content={tooltipSummary} disabled={open}>
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            type="button"
+            data-slot="global-status-capsule"
+            aria-label={tooltipSummary}
+            className={[
+              'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition-colors',
+              capsuleToneClass,
+            ].join(' ')}
+          >
+            {isCritical ? (
+              <RiErrorWarningFill className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : isReconnecting ? (
+              <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            ) : isPending ? (
+              <RiShieldFlashLine className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <>
+                <span
+                  aria-hidden="true"
+                  className={shouldPulse ? 'dot-live' : 'inline-block size-[7px] shrink-0 rounded-full'}
+                  style={{ backgroundColor: dotColor }}
+                />
+                <RiHeartPulseLine className="size-3.5 shrink-0" aria-hidden="true" />
+              </>
+            )}
+
+            {isCritical ? (
+              <span className="whitespace-nowrap">异常</span>
+            ) : isReconnecting ? (
+              <span className="whitespace-nowrap">重连</span>
+            ) : isPending ? (
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                <span>{slackPendingCount}</span>
+                {stepUpSec !== null && stepUpSec > 0 && (
+                  <span className="text-[11px] opacity-80">· {stepUpSec}s</span>
+                )}
+              </span>
+            ) : (
+              <span className="font-mono text-[11.5px] tabular-nums">
+                {okSignals}/{totalSignals}
+              </span>
+            )}
+          </button>
+        </PopoverPrimitive.Trigger>
+      </MossTooltip>
+
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          ref={contentRef}
+          tabIndex={-1}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault()
+            contentRef.current?.focus({ preventScroll: true })
+          }}
+          align="end"
+          sideOffset={8}
+          className="console-popover-surface z-50 w-76 overflow-hidden rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+        >
+          {/* Top Row: Identity + SSE Pill + Refresh */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className={shouldPulse ? 'dot-live' : 'inline-block size-2 shrink-0 rounded-full'}
+                style={{ backgroundColor: dotColor }}
+              />
+              <span className="truncate font-brand text-[13.5px] font-bold text-foreground">
+                {botName}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <StatusPill tone={sseMeta.tone} size="xs" dot pulse={sseMeta.pulse}>
+                {sseMeta.label}
+              </StatusPill>
+              <MossTooltip side="bottom" content="刷新状态">
+                <button
+                  type="button"
+                  aria-label="刷新运行状态"
+                  onClick={onRefresh}
+                  className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                >
+                  <RiRefreshLine
+                    className={['size-3.5', loading && 'animate-spin'].filter(Boolean).join(' ')}
+                    aria-hidden="true"
+                  />
+                </button>
+              </MossTooltip>
+            </div>
+          </div>
+
+          {/* Visual 5-Station Icon Strip */}
+          {signals.length > 0 && (
+            <div className="mt-3 grid grid-cols-5 gap-1.5">
+              {signals.map((sig) => (
+                <MossTooltip
+                  key={sig.id}
+                  side="top"
+                  content={`${sig.name} · ${sig.summary}`}
+                >
+                  <div
+                    className={[
+                      'flex h-8 items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                      stationToneClass(sig.health),
+                    ].join(' ')}
+                  >
+                    {stationMiniIcon(sig.id)}
+                  </div>
+                </MossTooltip>
+              ))}
+            </div>
+          )}
+
+          {/* Compact 3-Metric Strip (zero verbose prose block) */}
+          <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                <RiHeartPulseLine className="size-3.5 text-moss" aria-hidden="true" />
+                <span>
+                  {okSignals}/{totalSignals}
+                </span>
+              </div>
+              <span className="mt-0.5 text-[10.5px] text-muted-foreground">线路正常</span>
+            </div>
+            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                <RiKanbanView2 className="size-3.5 text-primary" aria-hidden="true" />
+                <span>{doingCount}</span>
+              </div>
+              <span className="mt-0.5 text-[10.5px] text-muted-foreground">推进中</span>
+            </div>
+            <div className="flex flex-col items-center justify-center rounded-[var(--r-control-sm)] bg-surface-stage px-2 py-2">
+              <div className="flex items-center gap-1 font-mono text-[13px] font-bold text-foreground tabular-nums">
+                <RiFileCheckLine className="size-3.5 text-indigo" aria-hidden="true" />
+                <span>{deliverablesToday}</span>
+              </div>
+              <span className="mt-0.5 text-[10.5px] text-muted-foreground">今日交付</span>
+            </div>
+          </div>
+
+          {/* Compact Key-Value Telemetry */}
+          <div className="mt-2.5 divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border text-[11.5px]">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <RiTimeLine className="size-3.5 text-subtle" aria-hidden="true" />
+                <span>更新</span>
+              </span>
+              <span className="font-mono text-foreground tabular-nums">
+                {formatClock(overview?.updated_at)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <RiGlobalLine className="size-3.5 text-subtle" aria-hidden="true" />
+                <span>本地</span>
+              </span>
+              <span className="font-mono text-foreground tabular-nums">127.0.0.1:{port}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <RiSlackLine className="size-3.5 text-subtle" aria-hidden="true" />
+                <span>审批</span>
+              </span>
+              <span
+                className={[
+                  'inline-flex items-center gap-1 font-medium',
+                  slackEnabled ? 'text-moss-ink' : 'text-muted-foreground',
+                ].join(' ')}
+              >
+                <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
+                <span>{slackEnabled ? '仅 Slack Owner' : '未接入 Slack'}</span>
+              </span>
+            </div>
+          </div>
+
+          {/* Quick Actions */}
+          <div className="mt-3 flex items-center gap-2">
+            {slackPendingCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false)
+                  onNavigate('/audit?view=slack_pending')
+                }}
+                className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:border-amber"
+              >
+                <span>待批 {slackPendingCount}</span>
+                <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false)
+                onOpenSwitches()
+              }}
+              className="inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiEqualizerLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
+              <span>运行开关</span>
+            </button>
+          </div>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
+  )
+}

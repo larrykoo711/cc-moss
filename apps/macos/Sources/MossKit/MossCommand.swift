@@ -43,20 +43,27 @@ public struct MossCommand: Identifiable, Equatable, Sendable {
         return all.contains { $0.name == n }
     }
 
-    /// Whether it means something for `account`. Unknown: everything does.
-    public func fits(_ account: MossAccount) -> Bool {
+    /// Whether it means something for `account` on `backend`.
+    /// For Antigravity (`agy`), `/usage` is always available (Models & Quota)
+    /// and Claude API-only `/cost` is hidden; unknown Claude accounts show all.
+    public func fits(_ account: MossAccount, backend: AgentKind = .claude) -> Bool {
+        if backend == .agy {
+            if name == "/usage" { return true }
+            if name == "/cost" { return false }
+        }
         guard account != .unknown, let accounts else { return true }
         return accounts.contains(account)
     }
 
     /// What to offer while you type: a slash and no space yet, matched by
-    /// prefix in the list's order, only what fits the account. Anything else
-    /// offers nothing. (Typing one that doesn't fit still sends it: Claude
-    /// Code answers for itself.)
-    public static func suggestions(for text: String, account: MossAccount = .unknown) -> [MossCommand] {
+    /// prefix in the list's order, only what fits the account and backend. Anything else
+    /// offers nothing. (Typing one that doesn't fit still sends it: the assistant
+    /// answers for itself.)
+    public static func suggestions(for text: String, account: MossAccount = .unknown,
+                                   backend: AgentKind = .claude) -> [MossCommand] {
         guard text.hasPrefix("/"), !text.contains(where: \.isWhitespace) else { return [] }
         let typed = text.lowercased()
-        return all.filter { $0.name.hasPrefix(typed) && $0.fits(account) }
+        return all.filter { $0.name.hasPrefix(typed) && $0.fits(account, backend: backend) }
     }
 
     /// Text shown as a command (monospaced): it starts with a slash.

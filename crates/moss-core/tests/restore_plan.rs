@@ -255,3 +255,46 @@ fn moss_is_never_restored() {
         .collect();
     assert_eq!(names, ["a"]);
 }
+
+#[test]
+fn plan_including_closed_restores_explicitly_named_closed_slot_only() {
+    use moss_core::restore::plan_including_closed;
+
+    let mut closed = slot("closed-one", Status::Closed);
+    closed.end_reason = Some("closed-by-user".into());
+    let mut moss_closed = slot("moss", Status::Closed);
+    moss_closed.role = Some("moss".into());
+    let running = slot("running-same", Status::Running);
+    let mut closed_open_elsewhere = slot("closed-dup", Status::Closed);
+    closed_open_elsewhere.session_id = running.session_id.clone();
+
+    let rows = vec![
+        (Status::Closed, closed.clone()),
+        (Status::Closed, moss_closed.clone()),
+        (Status::Running, running),
+        (Status::Closed, closed_open_elsewhere.clone()),
+    ];
+
+    // Bulk plan never restores closed rows.
+    assert!(plan(&rows, None, 100_000, all_exist).is_empty());
+
+    // Explicitly targeted closed slot is restorable; Moss stays excluded;
+    // a closed slot whose conversation is already running elsewhere gets OpenElsewhere.
+    let only: HashSet<String> = [
+        closed.slot_id.clone(),
+        moss_closed.slot_id.clone(),
+        closed_open_elsewhere.slot_id.clone(),
+    ]
+    .into();
+    let planned: Vec<(String, Verdict)> = plan_including_closed(&rows, &only, 100_000, all_exist)
+        .into_iter()
+        .map(|c| (c.slot.slot_id.clone(), c.verdict))
+        .collect();
+    assert_eq!(
+        planned,
+        vec![
+            (closed.slot_id, Verdict::Restore),
+            (closed_open_elsewhere.slot_id, Verdict::OpenElsewhere),
+        ]
+    );
+}

@@ -5,6 +5,7 @@
 pub mod ladder;
 pub mod lock;
 pub mod plist;
+pub mod sentinel;
 pub mod status;
 
 use std::io::Write;

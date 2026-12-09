@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use moss_core::managed_block;
-use moss_core::platform::{install_commands, on_path, without_sudo, Platform, Tool};
+use moss_core::platform::{find_on_path, install_commands, on_path, without_sudo, Platform, Tool};
 
 use super::files::{self, read_optional, Change, Removal};
-use super::{alias, app, confirm, daemon, setup};
+use super::{alias, app, confirm, daemon, setup, skills};
 
 pub const TMUX_CONF: &str = include_str!("../../assets/tmux.conf");
 pub const STARSHIP_TOML: &str = include_str!("../../assets/starship.toml");
@@ -30,12 +30,13 @@ pub const TAG_PATH: &str = "cc-moss: path";
 pub const TAG_ALIASES: &str = "cc-moss: aliases";
 pub const TAG_LAUNCH: &str = "cc-moss: launch";
 
-/// What `install` can set up: hooks (Claude Code hooks and `t`), tmux,
-/// starship, shell (ssh reset, PATH for scripts), the menubar app (macOS)
-/// and the optional aliases.
+/// What `install` can set up: hooks (Claude Code/AGY hooks and `t`), skills
+/// (`cc-moss-toolkit`), tmux, starship, shell (ssh reset, PATH for scripts),
+/// the menubar app (macOS) and the optional aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Part {
     Hooks,
+    Skills,
     Tmux,
     Starship,
     Shell,
@@ -267,11 +268,15 @@ fn gather(opts: &Options, paths: &Paths, quiet: bool) -> Result<Gathered> {
             dry_run: opts.dry_run,
             yes: opts.yes,
             uninstall: false,
+            agent: setup::SetupAgent::All,
             settings: None,
             zshrc: None,
+            no_skills: true,
+            skills_only: false,
             quiet,
         };
         changes.extend(tag(Part::Hooks, setup::settings_change(&setup_opts)?));
+        changes.extend(tag(Part::Hooks, setup::agy_hooks_change(&setup_opts)?));
         let place = alias::Place::detect()?;
         let (alias_changes, alias_notes) = alias::default_changes(&place)?;
         // zsh users get ~/.local/bin on PATH from the shell part's .zshenv block.
@@ -280,6 +285,12 @@ fn gather(opts: &Options, paths: &Paths, quiet: bool) -> Result<Gathered> {
         }
         changes.extend(tag(Part::Hooks, alias_changes));
         notes.extend(alias_notes);
+    }
+
+    if opts.wants(Part::Skills) {
+        let (skill_changes, skill_notes) = skills::install_changes(setup::SetupAgent::All)?;
+        changes.extend(tag(Part::Skills, skill_changes));
+        notes.extend(skill_notes);
     }
 
     let in_file = |p: &Path| format!("{}", p.display());
@@ -344,9 +355,166 @@ fn gather(opts: &Options, paths: &Paths, quiet: bool) -> Result<Gathered> {
 /// `install --dry-run --json`: each part ready, or what installing it would
 /// change, for the app's welcome. Changes nothing.
 pub fn plan_json(opts: &Options) -> Result<()> {
+    let value = build_plan_json(opts)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+const AGENT_AUTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3500);
+
+struct CommandResult {
+    status_code: Option<i32>,
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_probe_command(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<CommandResult> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().ok()?;
+    let pid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(out)) => Some(CommandResult {
+            status_code: out.status.code(),
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            None
+        }
+    }
+}
+
+fn parse_claude_auth_status(stdout: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    v.get("loggedIn").and_then(serde_json::Value::as_bool)
+}
+
+fn classify_agy_models_output(success: bool, stdout: &str, stderr: &str) -> Option<bool> {
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    let needs_login = [
+        "please sign in",
+        "not signed in",
+        "not logged in",
+        "authentication required",
+        "not authenticated",
+        "login required",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle));
+    if needs_login {
+        return Some(false);
+    }
+    if success && stdout.lines().any(|line| line.contains('\t')) {
+        return Some(true);
+    }
+    None
+}
+
+fn probe_claude_logged_in(bin: &Path) -> Option<bool> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["auth", "status", "--json"]);
+    let res = run_probe_command(cmd, AGENT_AUTH_PROBE_TIMEOUT)?;
+    parse_claude_auth_status(&res.stdout)
+}
+
+fn probe_agy_logged_in(bin: &Path) -> Option<bool> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("models")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY");
+    if let Some(res) = run_probe_command(cmd, AGENT_AUTH_PROBE_TIMEOUT) {
+        if let Some(verdict) = classify_agy_models_output(res.success, &res.stdout, &res.stderr) {
+            return Some(verdict);
+        }
+    }
+    // Offline/timeout fallback on macOS: metadata-only Keychain lookup (never `-w`,
+    // never triggers a Keychain password prompt). Exit code 44 = errSecItemNotFound.
+    #[cfg(target_os = "macos")]
+    {
+        let mut kc = std::process::Command::new("/usr/bin/security");
+        kc.args(["find-generic-password", "-s", "gemini", "-a", "antigravity"]);
+        if let Some(res) = run_probe_command(kc, std::time::Duration::from_secs(1)) {
+            if res.status_code == Some(44) {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+fn detect_agents_json() -> Vec<serde_json::Value> {
+    let skip_auth = std::env::var_os("CC_MOSS_SKIP_AGENT_AUTH_PROBE").is_some();
+    let claude_bin = find_on_path(&["claude"]);
+    let agy_bin = find_on_path(&["agy", "antigravity"]);
+
+    let (claude_logged_in, agy_logged_in) = if skip_auth {
+        (
+            if claude_bin.is_some() {
+                None
+            } else {
+                Some(false)
+            },
+            if agy_bin.is_some() { None } else { Some(false) },
+        )
+    } else {
+        std::thread::scope(|s| {
+            let c_handle = s.spawn(|| match claude_bin.as_deref() {
+                Some(bin) => probe_claude_logged_in(bin),
+                None => Some(false),
+            });
+            let a_handle = s.spawn(|| match agy_bin.as_deref() {
+                Some(bin) => probe_agy_logged_in(bin),
+                None => Some(false),
+            });
+            (
+                c_handle.join().unwrap_or(None),
+                a_handle.join().unwrap_or(None),
+            )
+        })
+    };
+
+    [
+        ("claude", claude_bin, claude_logged_in),
+        ("agy", agy_bin, agy_logged_in),
+    ]
+    .into_iter()
+    .map(|(id, found, logged_in)| {
+        let installed = found.is_some();
+        let ready = installed && logged_in != Some(false);
+        serde_json::json!({
+            "id": id,
+            "installed": installed,
+            "path": found.map(|p| p.to_string_lossy().into_owned()),
+            "logged_in": logged_in,
+            "ready": ready,
+        })
+    })
+    .collect()
+}
+
+fn build_plan_json(opts: &Options) -> Result<serde_json::Value> {
     let paths = Paths::detect()?;
     let g = gather(opts, &paths, true)?;
     let missing = missing_tools(opts);
+    let missing_tool_names: Vec<&str> = missing.iter().map(|t| t.name()).collect();
     let zsh = zsh_in_use(&paths);
     let home = std::env::var("HOME").unwrap_or_default();
     let short = |p: &Path| {
@@ -359,6 +527,7 @@ pub fn plan_json(opts: &Options) -> Result<()> {
     let mut parts = Vec::new();
     for part in [
         Part::Hooks,
+        Part::Skills,
         Part::Tmux,
         Part::Starship,
         Part::Shell,
@@ -413,16 +582,19 @@ pub fn plan_json(opts: &Options) -> Result<()> {
         }
         parts.push(entry);
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "schema": 1, "parts": parts }))?
-    );
-    Ok(())
+    let agents = detect_agents_json();
+    Ok(serde_json::json!({
+        "schema": 1,
+        "parts": parts,
+        "agents": agents,
+        "missing_tools": missing_tool_names,
+    }))
 }
 
 fn part_name(part: Part) -> &'static str {
     match part {
         Part::Hooks => "hooks",
+        Part::Skills => "skills",
         Part::Tmux => "tmux",
         Part::Starship => "starship",
         Part::Shell => "shell",
@@ -551,11 +723,18 @@ pub fn uninstall(opts: &Options) -> Result<()> {
         dry_run: opts.dry_run,
         yes: opts.yes,
         uninstall: true,
+        agent: setup::SetupAgent::All,
         settings: None,
         zshrc: None,
+        no_skills: true,
+        skills_only: false,
         quiet: false,
     };
     changes.extend(setup::settings_change(&setup_opts)?);
+    changes.extend(setup::agy_hooks_change(&setup_opts)?);
+    let (skill_changes, skill_notes) = skills::uninstall_changes(setup::SetupAgent::All)?;
+    changes.extend(skill_changes);
+    notes.extend(skill_notes);
     let (alias_changes, alias_notes) = alias::uninstall_changes(&alias::Place::detect()?, true)?;
     changes.extend(alias_changes);
     notes.extend(alias_notes);
@@ -612,8 +791,9 @@ pub fn uninstall(opts: &Options) -> Result<()> {
     } else {
         return Ok(());
     }
-    // Our config dir, if that file was all it held. Not on a dry run.
+    // Our config dir and emptied skill dirs, if our files were all they held. Not on a dry run.
     if !opts.dry_run {
+        skills::prune_empty_dirs(&changes);
         if let Some(dir) = paths.moss_tmux_conf.parent() {
             let _ = std::fs::remove_dir(dir);
         }
@@ -854,4 +1034,76 @@ pub(super) fn is_root() -> bool {
         .arg("-u")
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_json_includes_parts_agents_and_missing_tools() {
+        let opts = Options {
+            dry_run: true,
+            yes: false,
+            with: Vec::new(),
+            skip: vec![Part::App],
+            replace_starship: false,
+        };
+        let v = build_plan_json(&opts).expect("build_plan_json");
+        assert_eq!(v["schema"], 1);
+        assert!(v["parts"].is_array(), "{v}");
+        let agents = v["agents"].as_array().expect("agents array");
+        let ids: Vec<&str> = agents.iter().filter_map(|a| a["id"].as_str()).collect();
+        assert_eq!(ids, vec!["claude", "agy"]);
+        for agent in agents {
+            assert!(agent["installed"].is_boolean(), "{agent}");
+            assert!(
+                agent["path"].is_null() || agent["path"].is_string(),
+                "{agent}"
+            );
+            assert!(
+                agent["logged_in"].is_null() || agent["logged_in"].is_boolean(),
+                "{agent}"
+            );
+            assert!(agent["ready"].is_boolean(), "{agent}");
+        }
+        assert!(v["missing_tools"].is_array(), "{v}");
+    }
+
+    #[test]
+    fn parse_claude_auth_status_handles_logged_in_and_logged_out() {
+        assert_eq!(
+            parse_claude_auth_status(r#"{"loggedIn":true,"authMethod":"claude.ai"}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_claude_auth_status(r#"{"loggedIn":false,"authMethod":"none"}"#),
+            Some(false)
+        );
+        assert_eq!(parse_claude_auth_status("not json"), None);
+    }
+
+    #[test]
+    fn classify_agy_models_output_distinguishes_ready_login_and_offline() {
+        assert_eq!(
+            classify_agy_models_output(
+                true,
+                "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n",
+                ""
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            classify_agy_models_output(
+                false,
+                "Fetching available models...\n",
+                "Error: Please sign in to view available models."
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            classify_agy_models_output(false, "", "dial tcp: i/o timeout"),
+            None
+        );
+    }
 }

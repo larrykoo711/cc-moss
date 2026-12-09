@@ -162,6 +162,79 @@ pub fn resume_argv(claude: &str, slot: &Slot, provider_default: bool) -> Result<
     )
 }
 
+/// Return the index right after `"env"` and any leading `-u <name>` option
+/// pairs so `KEY=VALUE` operands always follow options (required by BSD `env`).
+pub(crate) fn env_assignment_index(argv: &[String]) -> usize {
+    let mut i = 1;
+    while argv.get(i).is_some_and(|arg| arg == "-u") && i + 1 < argv.len() {
+        i += 2;
+    }
+    i
+}
+
+/// Build the argv to resume an Antigravity (`agy`) slot via
+/// `agy --conversation <session_id>`, carrying saved replay-safe flags and
+/// bypass default, without Claude-only provider preflight or `--name`.
+pub fn agy_resume_argv(
+    agy: &str,
+    slot: &Slot,
+    config: &moss_core::config::Config,
+) -> Result<Vec<String>> {
+    if !std::path::Path::new(&slot.cwd).is_absolute() || slot.cwd.chars().any(char::is_control) {
+        anyhow::bail!("the session's working directory is not safe to replay");
+    }
+    if slot.session_id.is_empty() || slot.session_id.chars().any(char::is_control) {
+        anyhow::bail!("the session id is not safe to replay");
+    }
+    // Strip SSH session variables so `agy` does not misdetect a remote
+    // headless shell when resumed from an SSH-originating tmux server.
+    let mut argv = vec![
+        "env".to_string(),
+        "-u".to_string(),
+        "SSH_CONNECTION".to_string(),
+        "-u".to_string(),
+        "SSH_CLIENT".to_string(),
+        "-u".to_string(),
+        "SSH_TTY".to_string(),
+    ];
+    if let Some(dir) = std::env::var_os("GEMINI_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        let s = dir.to_string_lossy();
+        if !s.chars().any(char::is_control) {
+            argv.push(format!("GEMINI_CONFIG_DIR={s}"));
+        }
+    }
+    if let Some(name) = slot.name.as_deref().filter(|n| !n.is_empty()) {
+        argv.push(format!("CC_MOSS_SESSION_NAME={name}"));
+    }
+    argv.push(agy.to_string());
+    argv.push("--conversation".to_string());
+    argv.push(slot.session_id.clone());
+    let replay_raw = moss_core::launch_args::agy_filter_args(&slot.launch_args);
+    let last_model = moss_core::agent::agy::read_last_conversation_model(
+        &slot.session_id,
+        slot.transcript_path.as_deref(),
+    );
+    let replay = if last_model.is_some() {
+        moss_core::launch_args::agy_without_model_and_effort(&replay_raw)
+    } else {
+        replay_raw
+    };
+    if !moss_core::launch_args::sets_permissions(&replay)
+        && config.agy.permission_mode == moss_core::config::PermissionMode::Bypass
+    {
+        argv.push("--dangerously-skip-permissions".to_string());
+    }
+    argv.extend(replay);
+    if let Some(model) = last_model {
+        argv.push("--model".to_string());
+        argv.push(model);
+    }
+    if has_control(&argv) {
+        anyhow::bail!("the session name or arguments contain control characters");
+    }
+    Ok(argv)
+}
+
 pub fn resume_argv_with_validated_source(
     claude: &str,
     slot: &Slot,
@@ -495,8 +568,11 @@ fn restart_one(
             }
         }
     }
-    if let Err(error) = launch_source_env(slot) {
-        return Ok(refused(name, Some(slot), "settings", format!("{error:#}")));
+    let is_agy = slot.agent == "agy";
+    if !is_agy {
+        if let Err(error) = launch_source_env(slot) {
+            return Ok(refused(name, Some(slot), "settings", format!("{error:#}")));
+        }
     }
     let working = match super::working_directory::for_slot(slot) {
         Ok(working) => working,
@@ -509,7 +585,7 @@ fn restart_one(
             ))
         }
     };
-    if args.provider_default {
+    if !is_agy && args.provider_default {
         if let Err(error) = super::provider::model_plan(slot) {
             return Ok(refused(name, Some(slot), "settings", format!("{error:#}")));
         }
@@ -577,19 +653,24 @@ fn restart_one(
             )));
         }
     }
-    let claude = super::launch::claude_bin()?;
-    let mut argv = match resume_argv(&claude, slot, args.provider_default) {
-        Ok(argv) => argv,
-        Err(error) => return Ok(refused(name, Some(slot), "settings", format!("{error:#}"))),
+    let mut argv = if is_agy {
+        let config = moss_core::config::Config::load()?;
+        let agy = super::launch::agy_bin()?;
+        match agy_resume_argv(&agy, slot, &config) {
+            Ok(argv) => argv,
+            Err(error) => return Ok(refused(name, Some(slot), "settings", format!("{error:#}"))),
+        }
+    } else {
+        let claude = super::launch::claude_bin()?;
+        match resume_argv(&claude, slot, args.provider_default) {
+            Ok(argv) => argv,
+            Err(error) => return Ok(refused(name, Some(slot), "settings", format!("{error:#}"))),
+        }
     };
     if let Err(error) = moss_core::working_directory::recheck(&working) {
         return Ok(refused(name, Some(slot), error.code(), error.to_string()));
     }
-    let env_index = if argv.get(1).is_some_and(|arg| arg == "-u") {
-        3
-    } else {
-        1
-    };
+    let env_index = env_assignment_index(&argv);
     argv.insert(
         env_index,
         format!("HOME={}", working.target_home().display()),
@@ -788,6 +869,44 @@ fn wait_for_start_in_pane(
     slot: &Slot,
     expected_pane: Option<&moss_core::event::TmuxLoc>,
 ) -> Result<bool> {
+    if slot.agent == "agy" {
+        // `agy --conversation <id>` emits no `SessionStart` hook (P1 probe),
+        // but acquires an exclusive OS `flock` on `presence/<id>.lock` as soon
+        // as it opens the conversation. Confirm on that lock so `restore_started_at`
+        // clears cleanly instead of lingering until the first user prompt.
+        let Some(data_dir) = moss_core::agent::agy::data_dir() else {
+            return Ok(false);
+        };
+        if !data_dir.join("presence").is_dir() {
+            return Ok(false);
+        }
+        let lock_path = moss_core::agent::agy::presence_lock_path(&data_dir, &slot.session_id);
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let fresh = registry
+                .slots()?
+                .into_iter()
+                .find(|s| s.slot_id == slot.slot_id);
+            let Some(fresh) = fresh else {
+                return Ok(false);
+            };
+            let new_alive = fresh.pid.is_some_and(|pid| {
+                fresh.pid != slot.pid
+                    && proc::liveness(pid, fresh.pid_start.as_deref()) == Liveness::Alive
+            });
+            if !new_alive {
+                return Ok(false);
+            }
+            if moss_core::agent::agy::is_presence_locked(&lock_path) == Some(true) {
+                let _ = registry.clear_restore_started(&slot.slot_id);
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         let fresh = registry
@@ -1804,5 +1923,106 @@ mod tests {
         assert_eq!(shell_word("it's"), r"'it'\''s'");
         assert_eq!(shell_word(""), "''");
         assert_eq!(shell_word("a;rm -rf"), "'a;rm -rf'");
+    }
+
+    #[test]
+    fn agy_resume_argv_restores_last_transcript_model_without_effort_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let mut s = slot(&[
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-4-neon-xhigh",
+            "--effort",
+            "xhigh",
+            "--mode",
+            "auto",
+        ]);
+        s.agent = "agy".into();
+        s.session_id = "conv-unique-test-no-home-match".into();
+        s.transcript_path = Some(transcript.to_string_lossy().into_owned());
+
+        let cfg = moss_core::config::Config::default();
+        let argv = agy_resume_argv("agy", &s, &cfg).unwrap();
+        assert!(argv.contains(&"--conversation".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--mode".to_string()), "{argv:?}");
+        assert!(
+            !argv.contains(&"--effort".to_string()),
+            "stale --effort must be stripped to prevent conflict with transcript --model: {argv:?}"
+        );
+        let model_pos = argv
+            .iter()
+            .position(|a| a == "--model")
+            .expect("must pass --model from transcript");
+        assert_eq!(
+            argv.get(model_pos + 1).map(String::as_str),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "--model").count(),
+            1,
+            "must not duplicate --model: {argv:?}"
+        );
+
+        // When no transcript exists yet, preserve `--effort` from launch_args.
+        let mut fresh = slot(&["--effort", "medium", "--mode", "auto"]);
+        fresh.agent = "agy".into();
+        fresh.session_id = "conv-fresh-no-transcript".into();
+        fresh.transcript_path = None;
+        let fresh_argv = agy_resume_argv("agy", &fresh, &cfg).unwrap();
+        let eff_pos = fresh_argv
+            .iter()
+            .position(|a| a == "--effort")
+            .expect("must preserve --effort when no transcript exists");
+        assert_eq!(
+            fresh_argv.get(eff_pos + 1).map(String::as_str),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn agy_resume_argv_strips_ssh_vars_before_env_assignments() {
+        let mut s = slot(&[]);
+        s.agent = "agy".into();
+        s.session_id = "conv-ssh-strip-test".into();
+        s.transcript_path = None;
+        let cfg = moss_core::config::Config::default();
+        let mut argv = agy_resume_argv("agy", &s, &cfg).unwrap();
+        assert_eq!(
+            &argv[..7],
+            [
+                "env",
+                "-u",
+                "SSH_CONNECTION",
+                "-u",
+                "SSH_CLIENT",
+                "-u",
+                "SSH_TTY"
+            ]
+        );
+        let idx = env_assignment_index(&argv);
+        assert_eq!(idx, 7);
+        argv.insert(idx, "HOME=/tmp/test-home".into());
+        assert_eq!(argv[7], "HOME=/tmp/test-home");
+        // Verify single `-u` and zero `-u` argv layouts too.
+        assert_eq!(env_assignment_index(&["env".into(), "claude".into()]), 1);
+        assert_eq!(
+            env_assignment_index(&[
+                "env".into(),
+                "-u".into(),
+                "CLAUDE_CONFIG_DIR".into(),
+                "claude".into()
+            ]),
+            3
+        );
     }
 }

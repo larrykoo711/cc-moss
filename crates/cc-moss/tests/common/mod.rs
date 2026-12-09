@@ -21,15 +21,20 @@ pub fn bin() -> Command {
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SESSION_ATTENDED",
         "CLAUDE_CONFIG_DIR",
+        "GEMINI_CONFIG_DIR",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CC_MOSS_AGY_PID",
+        "CC_MOSS_SESSION_NAME",
     ] {
         cmd.env_remove(var);
     }
-    // Never let a test reach the real ~/.zshrc, ~/.claude or ~/.config.
+    // Never let a test reach the real ~/.zshrc, ~/.claude, ~/.gemini or ~/.config.
     cmd.env("HOME", "/nonexistent/cc-moss-test-home")
         .env_remove("ZDOTDIR")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("CC_MOSS_CONFIG")
         .env("CC_MOSS_CLAUDE_BIN", "/nonexistent/claude")
+        .env("CC_MOSS_AGY_BIN", "/nonexistent/agy")
         // Ask `claude agents` on every look; `ls_asks_claude_at_most_every_30_s` tests the limit.
         .env("CC_MOSS_ADOPT_ALWAYS", "1")
         // Never the machine's own managed Claude Code settings.
@@ -44,6 +49,8 @@ pub fn bin() -> Command {
         .env("CC_MOSS_NO_UPDATE_CHECK", "1")
         // Never the real launchctl: a debug build panics if it gets there.
         .env("CC_MOSS_FORBID_LAUNCHCTL", "1")
+        // Never the real macOS login Keychain: a debug build panics if it gets there.
+        .env("CC_MOSS_FORBID_KEYCHAIN", "1")
         // Not root unless a test says so, and never the real /Applications.
         .env_remove("SUDO_USER")
         .env(

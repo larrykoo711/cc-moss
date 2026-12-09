@@ -257,7 +257,7 @@ private struct TaskNameRow: View {
             }
             .padding(12)
             .contentShape(Rectangle())
-            .onHover { inside in hovering = inside }
+            .delayedHover { inside in hovering = inside }
             .task(id: hovering) {
                 // Rest a moment before playing, so sweeping past shows nothing.
                 if hovering {
@@ -372,7 +372,7 @@ private struct NameRecorder: View {
             .fill(editing ? Theme.brand.opacity(0.08) : (hover ? Theme.selection(scheme) : Color.primary.opacity(0.045))))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
             .strokeBorder(editing ? Theme.brand.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: editing ? 1.5 : 1))
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hover = inside } }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: editing)
     }
 
@@ -414,6 +414,7 @@ private struct PanelKeys: View {
             ("⌘E", L.t("Send a message", "发消息")),
             ("⇧⌘C", L.t("Copy its command", "复制命令")),
             ("⌘R", L.t("Refresh", "刷新")),
+            ("⌘O", L.t("Open Web Console", "打开控制台")),
             ("⌘,", L.t("Settings", "设置")),
         ]
     }
@@ -506,7 +507,7 @@ private struct CustomAliasRow: View {
             Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
         }
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
     }
 }
 
@@ -529,6 +530,6 @@ struct IconButton: View {
         .buttonStyle(PressStyle())
         .tip(help)
         .accessibilityLabel(help)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
     }
 }

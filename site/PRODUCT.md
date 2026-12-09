@@ -11,8 +11,8 @@ web
 
 ## Users
 
-People who keep several Claude Code sessions open at once, often from a few to a dozen in parallel, every day.
-Most write code, but not all: some use Claude Code for other work and don't know tmux or the terminal well.
+People who keep several Claude Code or Google Antigravity (`agy`) sessions open at once, often from a few to a dozen in parallel, every day.
+Most write code, but not all: some use coding agents for other work and don't know tmux or the terminal well.
 They reach the site from a link, a search or an AI assistant, and want to know in a minute what cc-moss does for
 them, whether it's safe, and how to install it.
 
@@ -21,11 +21,13 @@ A second audience reads the site through machines: AI assistants and agents that
 
 ## Product Purpose
 
-cc-moss looks after Claude Code sessions. It records every session as it runs; after a crash, a restart or a closed
+cc-moss looks after Claude Code and Google Antigravity (`agy`) sessions. It records every session as it runs; after a crash, a restart or a closed
 terminal, each one comes back in its own folder and picks up the same conversation. On a Mac, a menu bar app shows
 which sessions are busy, waiting or stopped and lets you answer the waiting ones without the terminal; Mo, a small
-desktop companion, speaks up when a session needs you; Moss, a Claude Code session of its own, checks on the others
-once a day and asks before it changes anything.
+desktop companion, speaks up when a session needs you; Moss, an always-on helper running on either Claude Code or
+Antigravity (with Steward and Host permission modes and a 4-pillar local brain), checks on your sessions once a day
+and asks before anything risky; and an optional direct local Slack Socket Mode bridge (tokens in macOS Keychain, zero
+relay server) forwards alerts and interactive Block Kit approvals when you step away or run in Host mode.
 
 The website's job: explain that in plain words, show the real app, answer common questions, and get the visitor to
 install it (`brew install larrykoo711/tap/cc-moss && cc-moss install`). Success is a visitor who installs it, or
@@ -57,9 +59,9 @@ out of looking after sessions. When design choices compete, this promise comes f
 - Structured data is built from what the page shows (FAQPage comes from the rendered FAQ) and never declares what
   doesn't exist.
 - Every claim matches the guide's facts on privacy, network use and requirements. The version check goes online,
-  so the site never says "no network".
-- Requirements to state truthfully: macOS 14 or later and Claude Code; Linux runs the terminal tool only, without
-  the menu bar app or Moss.
+  and an opt-in local Slack Socket Mode bridge connects to Slack only if configured, so the site never says "no network".
+- Requirements to state truthfully: macOS 14 or later and Claude Code or Google Antigravity (`agy`); Linux runs the terminal tool only, without
+  the menu bar app, Moss, or the Slack bridge.
 - Everything here is public: no hostnames, private IPs, account names or credentials.
 
 ## Brand Commitments
@@ -68,7 +70,7 @@ out of looking after sessions. When design choices compete, this promise comes f
   conversations going. Chinese tagline: 「文明会延续，对话也是。」
 - Fixed terms in both languages: 会话 / session, 面板 / panel, 小莫 / Mo, Moss, 找回 / bring back,
   断了 / stopped, 在等你 / waiting for you.
-- Voice (full rules: `.sdd/002-menubar/notes/design-voice.md`): a reliable friend talking, not software reporting;
+- Voice (full rules: `.sdd/design-voice.md`): a reliable friend talking, not software reporting;
   honest before pleasing (say what is off by default, what goes online, what is slower); calm, no exclamation marks,
   no "oops"; plain labels, with the warmth left to Mo and the icons; "you", never "we"; no jargon (hooks, tmux,
   daemon, config) in words people read; English in sentence case for labels and copy, with contractions.

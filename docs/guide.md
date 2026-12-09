@@ -4,7 +4,7 @@
 
 ## 安装
 
-**需要：** macOS 或 Linux、[Claude Code](https://code.claude.com/docs)、[tmux](https://github.com/tmux/tmux)
+**需要：** macOS 或 Linux、[Claude Code](https://code.claude.com/docs) 或 Google Antigravity（`agy`）（也可同时使用）、[tmux](https://github.com/tmux/tmux)
 （弹出式选择器需要 3.2 及以上），shell 区块需要 zsh（bash、fish 用户其余功能照常可用，`t` 也能用，见[常见问题](#常见问题)）。自带的 starship 提示符配合 [Nerd Font](https://www.nerdfonts.com) 显示效果最好。
 
 ```sh
@@ -25,7 +25,7 @@ cc-moss doctor                           # 检查是否都装好了
 
 | 部分 | 做什么 |
 |---|---|
-| `hooks` | 在 `~/.claude/settings.json` 写入八个钩子，让 Claude Code 上报会话事件、让别处能替会话答题（见[替会话接住问题](#替会话接住问题)）；你没设过 `skipDangerousModePermissionPrompt` 时把它设为 `true`，新会话就不会卡在 bypass 警告上（见[新会话的权限](#新会话的权限)）；加上 `t` 别名（`~/.local/bin/t`，见[别名](#别名)） |
+| `hooks` | 在 `~/.claude/settings.json` 写入八个钩子（Claude Code），并在检测到 Antigravity（`agy`）时往 `~/.gemini/config/hooks.json` 写入 `"cc-moss"` 钩子组（六个钩子，不动其他条目），让助手上报会话事件、让别处能替会话答题（见[多助手支持](#多助手支持claude-code-与-antigravity)和[替会话接住问题](#替会话接住问题)）；你没设过 `skipDangerousModePermissionPrompt` 时把它设为 `true`，新会话就不会卡在 bypass 警告上（见[新会话的权限](#新会话的权限)）；加上 `t` 别名（`~/.local/bin/t`，见[别名](#别名)） |
 | `tmux` | 一份调好的配置 `~/.config/cc-moss/tmux.conf`，由 `~/.tmux.conf` 顶部的一行引入；写在那行之后的设置都以你的为准 |
 | `starship` | starship 提示符，只在你还没有 starship 配置时写入（加 `--replace-starship` 替换你的） |
 | `shell` | ssh 断线后自动复位终端；让非交互 shell（`ssh host cmd`、cron）也能用到 Homebrew 的 PATH |
@@ -41,7 +41,7 @@ cc-moss doctor                           # 检查是否都装好了
 
 </details>
 
-只想要会话登记？`cc-moss setup` 只装钩子和 `t`。
+只想要会话登记？`cc-moss setup`（或 `cc-moss setup --agent claude|agy|all`）只装钩子和 `t`。
 
 ### 升级
 
@@ -122,7 +122,7 @@ cc-moss restore                      # 崩溃之后：全部找回来
 | 命令 | 做什么 |
 |---|---|
 | `cc-moss` / `cc-moss pick [关键词]` | 选择会话、中断的会话或目录 |
-| `cc-moss new [名字] [-C 目录] [--detach [--json]] [--yes] [--safe] [-- 参数]` | 总是独立新建，同名占用时编号；不进入或恢复旧会话。`--yes` 只保留参数兼容。默认 bypass，`--safe` 这一次按普通模式开（见[新会话的权限](#新会话的权限)） |
+| `cc-moss new [名字] [-C 目录] [-a\|--agent claude\|agy] [--detach [--json]] [--yes] [--safe] [-- 参数]` | 总是独立新建，同名占用时编号；不进入或恢复旧会话。`--agent` 指定启动 Claude Code 或 Antigravity（默认取 `sessions.default_agent`）。`--yes` 只保留参数兼容。默认 bypass，`--safe` 这一次按普通模式开（见[新会话的权限](#新会话的权限)） |
 | `cc-moss ls [--all] [--archived] [--json]` | 列出会话（`--archived` 只列归档的；`--json` 给脚本用；1.0 之前格式仍可能调整） |
 | `cc-moss events [--json] [--since 序号] [--limit 条数]` | 会话刚发生了什么，按先后列出（给 App 和脚本用） |
 | `cc-moss restore [名字…] [--dry-run] [--yes [--json]]` | 把中断的会话恢复回来（`--json` 逐个报告结果，失败带稳定的原因代码：`empty`、`cwd_missing`、其他 `cwd_*`、`exited_at_once`、`tmux_failed`、`already_running`） |
@@ -138,14 +138,33 @@ cc-moss restore                      # 崩溃之后：全部找回来
 | `cc-moss restart 名字… [--now] [--yes] [--json]` / `restart --stale` | 换了 API 供应商后在原窗格里重开会话（见[换 API 供应商](#换-api-供应商)） |
 | `cc-moss install [--with aliases] [--skip 部分] [--replace-starship] [--uninstall] [--dry-run [--json]] [--yes]` | 安装（或移除）钩子、tmux、starship 与 shell 区块，以及它们需要的工具（`--dry-run --json` 列出每一部分是 `ready`、`changes`、`skipped` 还是 `unsupported`，不做任何改动） |
 | `cc-moss alias ls [--json]` / `alias add 名字 命令…` / `alias rm 名字` | 管理别名（见[别名](#别名)） |
-| `cc-moss config get 键 [--json]` / `config set 键 值 [--json]` | 查看或修改设置，目前有 `ui.language`（`auto`、`zh`、`en`）、`claude.permission_mode`（`bypass`、`default`），以及 `ask.enabled`、`moss.enabled`、`moss.digest`、`moss.actions`、`moss.daily_checkup`、`moss.daily_brief`、`moss.search_history`（都是 `true`、`false`）；`update.check` 只能查看（改它请编辑配置文件）；`set` 只改这一项，注释和其他内容原样保留（见[配置](#配置)） |
+| `cc-moss config get 键 [--json]` / `config set 键 值 [--json]` | 查看或修改设置：`ui.language`（`auto`、`zh`、`en`）、`claude.permission_mode` / `agy.permission_mode`（`bypass`、`default`）、`sessions.default_agent` / `moss.backend`（`claude`、`agy`）、`moss.mode`（`steward`、`host`）、`sessions.archive_after_days`（`0`–`3650`）、`ask.enabled` / `moss.*` 布尔项，以及 `slack.*`、`host.*`、`web.*` 全部配置项；`update.check` 只能查看（改它请编辑配置文件）；`set` 只改这一项，注释和其他内容原样保留（见[配置](#配置)） |
 | `cc-moss daemon status [--json]` / `daemon start` / `daemon stop` | 常驻后台的守护进程：看状态、启动、停掉（macOS，见[守护进程](#守护进程)） |
-| `cc-moss moss status [--json]` / `moss start` / `moss stop` / `moss say [--json] -- 文字` / `moss chat [--limit N] [--json]` | Moss 的开关和状态，以及和它说话、看对话（macOS，见 [Moss](#moss)） |
+| `cc-moss host check [--json]` / `host tune [--print]` | 常开主人模式 Mac 只读就绪检查（电源、防休眠、LaunchAgent、FileVault、TCC、助手）与推荐 `pmset` 命令打印（绝不自动运行 `sudo`） |
+| `cc-moss moss status [--json]` / `moss start` / `moss stop` / `moss restart` / `moss attach` / `moss inspect 会话 [--lines N] [--json]` / `moss say [--json] -- 文字` / `moss chat [--limit N] [--json]` / `moss progress [--status 文字] [--say 文字] [--channel ID] [--thread TS] [--json]` / `moss brain …` | Moss 的开关、重启、只读排查、对话、Slack 长任务进度与大脑管理（macOS，见 [Moss](#moss)、[Moss 大脑](#moss-大脑)与[长任务进度与卡顿恢复](#长任务进度与卡顿恢复)） |
+| `cc-moss moss web [--print-url] [--rotate-token] [--port 端口] [--serve]` / `moss todo list\|add\|move\|edit\|done\|rm …` | 打开或前台托管本机内嵌 Web 控制台（`127.0.0.1`），管理四列 Todos 任务看板（见[本机内嵌 Web 控制台与 Todos 看板](#本机内嵌-web-控制台与-todos-看板)） |
+| `cc-moss moss cron list\|add\|remove\|enable\|disable\|run …` / `moss patrol status [--json]` / `moss skill propose\|patch\|list\|show\|approve\|reject\|rollback …` / `moss grant list\|revoke …` | 定时 Cron 任务、0-Token 后台巡检状态、Owner 技能提案/审批/回滚，以及临时会话能力授权管理 |
+| `cc-moss slack status [--json]` / `slack manifest` / `slack connect --stdin-json` / `slack disconnect` / `slack test [--json]` | Slack Socket Mode 本机直连：导出预填 Manifest、连接/断开钥匙串凭据、查看与测试连接（macOS，见[Slack 本机直连](#slack-本机直连)） |
 | `cc-moss doctor [--fix]` / `doctor --sessions --json` | 逐项体检，并告诉你怎么修（`--fix` 重建失效的别名链接）；`--sessions --json` 列出每个会话的事实，给 Moss 体检用（见[体检](#体检)） |
 | `cc-moss update [--check] [--yes]` | 检查新版本并升级（`--check` 只看不装） |
-| `cc-moss setup [--uninstall] [--dry-run] [--yes]` | 只安装或移除钩子和 `t` 别名 |
+| `cc-moss setup [--agent all\|claude\|agy] [--uninstall] [--dry-run] [--yes]` | 只安装或移除指定助手（默认 `all`）的钩子和 `t` 别名 |
 
-`名字` 可以是 Claude Code 里的会话名、tmux 会话名，或会话 id 的开头几位。
+`名字` 可以是会话名、tmux 会话名，或会话 id 的开头几位。
+
+### 多助手支持（Claude Code 与 Antigravity）
+
+cc-moss 同时照看 **Claude Code（`claude`）** 和 **Google Antigravity（`agy`）** 两种助手的会话。它们共用同一个会话列表、状态标记、备注、归档和恢复流程，在面板与选择器里带有各自的品牌图标便于区分。
+
+```sh
+cc-moss setup --agent all             # 同时装好 Claude Code 和 agy 的钩子（默认）
+cc-moss setup --agent agy             # 只安装或更新 agy 的钩子
+cc-moss new 登录页 --agent agy        # 用 Antigravity 启动新会话（短参数 -a agy）
+cc-moss config set sessions.default_agent agy   # 把新建会话的默认助手改成 Antigravity
+```
+
+- **默认助手**：未传 `--agent` 时，`cc-moss new` 和面板里的「新会话」按 `[sessions] default_agent` 启动（默认 `claude`）。在状态栏 App 的 设置 ›「通用」›「新会话」›「新会话默认用」里也能一键切换。
+- **Antigravity 钩子**：`cc-moss setup` 在 `~/.gemini/config/hooks.json`（或 `$GEMINI_CONFIG_DIR/config/hooks.json`）里只管理顶层的 `"cc-moss"` 一组六个钩子（`SessionStart`、`PreInvocation`、`PostInvocation`、`PreToolUse`、`PostToolUse`、`Stop`），保留其他条目与顺序不动。为遵守 `agy` 的钩子契约，`PreToolUse` 观察路径严格输出 0 字节透传，不绕过或误拦任何权限规则。
+- **恢复与权限**：`agy` 会话使用 `agy --conversation <id>` 恢复；新会话权限独立配置在 `[agy] permission_mode`（`bypass` / `default`，对应 `--dangerously-skip-permissions`）和 `[agy] default_args`。`cc-moss new --agent agy` 拒绝传入 `--conversation`/`--resume`，恢复旧会话请用 `cc-moss restore` 或直接运行 `agy --conversation`。
 
 ### 新会话的权限
 
@@ -253,7 +272,7 @@ cc-moss restart --rebuild-pane --yes --rebuild-identity '<返回的完整 JSON �
 
 ### 替会话接住问题
 
-会话问你选择题（Claude 的 AskUserQuestion），或者 `--safe` 会话要你批准一个操作时，cc-moss 会把整道题记下来，别处也能替你答：状态栏 App 的面板、小莫和命令行都行，以后还有 Slack。谁先答算谁的；终端里的对话框一直都在，你照样可以直接在终端里答。
+会话问你选择题（Claude 的 AskUserQuestion 或 Antigravity 的 `ask_question`），或者 `--safe` 会话要你批准一个操作时，cc-moss 会把整道题记下来，别处也能替你答：状态栏 App 的面板、小莫、命令行和 [Slack](#slack-原生交互审批block-kit) 都行。谁先答算谁的；终端里的对话框一直都在，你照样可以直接在终端里答。
 
 ```sh
 cc-moss ask take --name me          # 告诉会话「我在」：接下来 90 秒里的提问会等你
@@ -332,15 +351,49 @@ cc-moss daemon start           # 重新启动（需要时会先把它设置好�
 
 ### Moss
 
-Moss 是 cc-moss 替你一直开着的一个 Claude Code 会话（macOS）。守护进程登录后把它拉起来；它被杀掉、崩溃，或者它所在的 tmux 没了，守护进程会等一会儿再把它拉起来（30 秒、2 分钟、10 分钟，之后每小时一次；稳定跑满 10 分钟就从头算）。每次都是全新的会话：它记得的事和手头的活都写在文件里，起来后先读这些接着干，没事就安静待着。可以在面板里和它说话（见下面「和 Moss 说话」）；让它替你派活，是后面的版本。
+Moss 是 cc-moss 替你一直开着的一个常驻助手会话（macOS），支持 **Claude Code** 和 **Antigravity（`agy`）** 两种后端互斥运行（默认 `claude`）。守护进程登录后把它拉起来；它被杀掉、崩溃，或者它所在的 tmux 没了，守护进程会等一会儿再把它拉起来（30 秒、2 分钟、10 分钟，之后每小时一次；稳定跑满 10 分钟就从头算）。每次都是全新的会话：它记得的事和手头的活都写在文件里，起来后先读这些接着干，没事就安静待着。可以在面板或 Slack 里和它说话。
 
 ```sh
-cc-moss moss status          # 开没开、在不在运行、跑了多久、重启过几次
-cc-moss moss status --json   # {"schema":1,"enabled":true,"running":true,"since":"…","restarts":0,"session_id":"…","daemon_running":true}
+cc-moss moss status          # 开没开、后端与权限模式、在不在运行、跑了多久、重启过几次
+cc-moss moss status --json   # 附带 backend、mode、home、tcc_documents_access、web_enabled，主人模式下还附带 kube 快照
 cc-moss moss stop            # 关掉并结束它；之后一直关着，重新登录也不会启动
+cc-moss moss restart         # 停掉 Moss、按当前配置的后端重新布置家目录并重启
 cc-moss moss attach          # 在这个终端里打开 Moss 自己的窗口（它的 tmux 会话）；那里只能按 Ctrl-b d 离开
 cc-moss moss start           # 重新打开，守护进程几秒内把它拉起来
+cc-moss moss inspect 名字 [--lines 30] [--json]   # 对指定会话做脱敏只读诊断（默认 30 行，1–80）
+cc-moss moss progress [--status "短状态"] [--say "进展说明"] [--channel ID] [--thread TS] [--json]   # 更新 Slack 原生加载状态或发一条中间进展
 ```
+
+**双后端互斥切换（`moss.backend`）。** Moss 同一时间只运行一个后端（`claude` 或 `agy`）：
+
+```sh
+cc-moss config set moss.backend agy
+cc-moss moss restart
+```
+
+在 App 的 设置 ›「Moss」›「Moss 使用的助手」里切换时，确认后会自动重启 Moss。切到 `claude` 时家目录只保留 `.claude/` 与 `CLAUDE.md`，切到 `agy` 时只保留 `.agents/` 与 `AGENTS.md`，另一侧的托管目录和指令文件会被主动清理；你的全部人设、记忆、大脑档案和对话记录（`IDENTITY.md`、`SOUL.md`、`USER.md`、`journal/`、`memory/`、`roles/`、`decisions/`、`threads/`、`knowledge/`、`contacts/`、`brain.db`、`chat.jsonl`）都会完整保留，切换后无缝衔接。
+
+**管家 / 主人双权限模式（`moss.mode`）。** Moss 提供两种权限模式，默认是更克制的**管家模式**（`steward`）：
+
+| 模式 | 配置值 | 能力与围栏 |
+|---|---|---|
+| **管家模式（默认）** | `steward` | 只关注会话管理。文件工具关闭，命令跑在沙箱内、不能联网、读不到其他会话对话记录；找回、结束、归档、重开、移入 tmux、发消息、新建等动作必须先经你点击确认按钮，不可逆清理更必须确认 |
+| **主人模式** | `host` | 面向远程托管与跨工作区协作：放开只读/读写文件工具和主机命令，同时保留防自我破坏围栏（仍禁止篡改 cc-moss 托管文件、人设文件和对话记录）；会话级动作可自动执行并全部写入 `audit.jsonl`，但**不可逆的清理归档（`purge`、`purge-archived`）在任何模式下都必须先向你确认** |
+
+切换命令：`cc-moss config set moss.mode host`（或 `steward`），也可以在 设置 ›「Moss」›「权限模式」里切换；切入主人模式前会弹出明确确认框，随时可以一键切回管家模式。
+
+**主人模式的 `moss status --json`（可选 `kube` 快照）。** Moss 处于主人模式（`mode = "host"`）时，`cc-moss moss status --json`（schema 1）除了基础字段（`backend`、`mode`、`activity`、`queued`、`home`、`tcc_documents_access`、`web_enabled` 等），还会附带一个可选的 `kube` 对象（管家模式下省略），让 macOS 主人状态卡和本地脚本只需调用一次 CLI 就能拿到完整运行快照，无需走 HTTP 认证，也不读取 `chat.jsonl`：
+
+| 分组 | 字段 | 说明 |
+|---|---|---|
+| **身份与头像缓存** | `bot_name`、`bot_avatar_path` | Slack 机器人显示名，以及本机缓存的头像文件路径（位于 `<state>/daemon/`，未就绪时省略） |
+| **Slack 连接状态** | `slack_enabled`、`slack_connected`、`slack_workspace`、`slack_file_scopes_ready`、`slack_keychain_locked`、`slack_error` | 桥接开关、在线状态、工作区名、文件权限就绪状态、钥匙串是否锁定与最近错误 |
+| **待办与待审批** | `todos_doing`、`todos_open`、`pending_approvals` | 正在做的任务数、未完成任务总数（`backlog + doing + review`），以及待批复的 Slack 审批与技能提案总数 |
+| **活跃频道分身池** | `warm_workers`、`warm_worker_max_mins` | 当前热驻留的频道分身数量，以及剩余最长存活时间（分钟） |
+| **巡检与活跃指标** | `patrol_last_at`、`patrol_quiet_hours`、`patrol_quiet_window`、`patrol_quota_state`、`tracked_sessions`、`nudged_count`、`archived_count`、`hourly_activity` | 最近一次巡检时间、是否处于安静时段与窗口配置、配额状态、纳管会话数、累计提醒/归档数，以及近 24 小时按小时活跃计数 |
+| **记忆与大脑健康度** | `has_memory_file`、`memory_pct`、`indexed_docs`、`journal_entries` | `MEMORY.md` 是否存在及其字符上限占用百分比、`brain.db` 已索引文档数，以及 `journal/` 下的日志篇数 |
+
+**macOS 文稿目录与完全磁盘访问权限（TCC）。** 后台的 launchd 守护进程和 Moss 在 macOS 隐私保护（TCC）下可能没有 `~/Documents` 的目录枚举权限（`stat` 能过，但实际 `readdir` 会返回 `EPERM`）。守护进程会主动探测并在 `moss status --json` 中汇报 `tcc_documents_access`；权限缺失时，设置 ›「Moss」会显示一条「需要允许访问文稿文件夹」提示，点「打开系统设置」直达 **系统设置 › 隐私与安全性 › 完全磁盘访问权限**。为避免没有 TCC 权限的后台进程拉起一个被 `EPERM` 污染的默认 tmux server，cc-moss 在检测到缺失时会先拦住并给出指引。
 
 Moss 开着却没在运行时，`--json` 能说明原因的会说明：`"daemon_running": false`（负责启动它的守护进程没开），或者 `"last_error"` 写着上次没能启动的原因。`moss stop` 如果没法确认 Moss 已经结束（tmux 没回应），会直说并以错误退出；开关照样已经关上，守护进程会继续去停。
 
@@ -385,7 +438,7 @@ cc-moss moss chat --json                    # 最近 200 条对话（--limit N �
 ```
 
 - **怎么送到它那里。** 你发的话先排进队，由守护进程等 Moss 闲下来、输入框是空的时候整段粘贴进它的终端，再读一下屏幕确认真的到了；三次都没到就标「没送到」，可以点重发，后面的照常送。Moss 正在忙一轮时，新发的话排着队，按顺序送。
-- **怎么拿到回复。** Moss 说完一轮，cc-moss 从它的对话记录里取回最后那段话。Claude Code 没有公开对话记录的格式，取不到时不会卡住，只写「Moss 收到了（没能取回回复，去终端看）」。一轮超过 5 分钟还在跑，就接着等它（最多 15 分钟）；它停在确认框上时，状态写「在等你确认」，cc-moss 不替你按键。
+- **怎么拿到回复。** Moss 说完一轮，cc-moss 从它的对话记录里取回最后那段话。Claude Code 没有公开对话记录的格式，取不到时不会卡住，只写「Moss 收到了（没能取回回复，去终端看）」。一轮超过 5 分钟还在跑，就接着等它（最多 30 分钟）；它停在确认框上时，状态写「在等你确认」，cc-moss 不替你按键。
 - **会话动态。** 哪个会话断了、做完了，守护进程会告诉 Moss（在等你的会话不告诉它，它们都在 Moss 页底部的「等你处理」卡里）：20 秒内的变化合成一条，同一个会话的同一件事 10 分钟内只说一次。发出前再对一遍：已经回来的「断了」就不说了，什么都不剩就不发。Moss 在忙或卡住、动态积压时，你的消息先送；同一个会话的同一件事只留最新一条，超过 6 小时的动态不再送，超过 15 分钟的会带上是多久以前的事（`[动态]（3 小时前）proj-a 做完了`）。对话里它是居中的一行灰字。只有「做完了一轮」这种日常动态时，Moss 的回答不显示、也不提醒你。不想让它知道，在配置里写 `[moss] digest = false`。
 - **回复提醒。** 你停在 Moss 页时不提醒；不在时，小莫在屏幕上就冒个气泡「Moss 回你了」，否则发一条系统通知，点开都回到 Moss 页。Moss 可以选择安静地记一笔不提醒你，也可以在回复下面放几个按钮，点一下就等于把那句话发给它。
 - **只有经面板或 `moss say` 发的话在对话里。** 你在 Moss 的终端里直接打的字只在终端里。
@@ -412,9 +465,150 @@ cc-moss moss chat --json                    # 最近 200 条对话（--limit N �
 
 配置里是 `[moss] daily_checkup`、`daily_brief`，也可以 `cc-moss config set moss.daily_checkup false`。
 
-**Moss 怎么动手。** Moss 在沙箱里够不着你的会话，所以它请守护进程代办（`cc-moss moss act`，给 Moss 用的，不在帮助里列出）。能代办的只有这几件：对齐 tmux 名、修安装、给会话改名、不再提示文件夹已经没了的断会话，这些不问你；找回、不再提示、结束会话、归档、清理归档这几件必须你点过头：Moss 先问你，「同意」按钮由 cc-moss 自己放在问题下面，写明同意的是什么，连同每个会话的文件夹（比如「结束 work · ~/code/work」）。两个开着的会话同名时，Moss 不能用这个名字问你，得先改掉一个。只有你点了这个按钮才算数，而且只管按钮上写的那几件事，10 分钟内有效，只能用一次；Moss 自己放的按钮不算，你打字说的也不算。守护进程会核对，对不上就拒绝。对话记录 Moss 写不了，所以它伪造不了你的点击。它不能对自己动手；会话的状态已经变了（比如你已经找回了），就跳过并说明。每一件都记在状态目录的 `audit.jsonl` 里（时间、动作、对象、凭的是哪条消息、结果）。只想让 Moss 说该怎么做、不让它动手，写 `[moss] actions = false`（或 `cc-moss config set moss.actions false`）。
+**Moss 怎么动手。** 管家模式下 Moss 在沙箱里够不着你的会话，所以它请守护进程代办（`cc-moss moss act`，给 Moss 用的，不在帮助里列出）。动作分三档：
+
+- **无需确认（所有模式自动执行）**：`setup-fix`（修安装）、`sync-names` / `sync-name`（对齐 tmux 名）、`name`（改名）、`forget-gone`（不再提示目录已删的断会话）、`archive-idle`（归档长期未动会话）、`unarchive`（取消归档）、`note`（更新备注）、`restart-cancel`（取消排队重开）、`inspect`（只读脱敏诊断，同 `cc-moss moss inspect`）、`find`（需开启 `moss.search_history`）。
+- **管家模式需确认，主人模式自动执行并审计**：`restore`（找回）、`forget`（不再提示）、`end`（结束会话）、`archive`（归档单个会话）、`restart`（原地重开）、`adopt`（移入 tmux）、`send`（发消息）、`new`（新建会话，先过工作目录保护）。
+- **任何模式都必须确认（不可逆）**：`purge`、`purge-archived`（清理归档并把对话记录移到废纸篓）。
+
+需要你点头时，Moss 先问你，「同意」按钮由 cc-moss 自己放在问题下面，写明同意的是什么，连同每个会话的文件夹（比如「结束 work · ~/code/work」）。两个开着的会话同名时，Moss 不能用这个名字问你，得先改掉一个。只有你点了这个按钮才算数，而且只管按钮上写的那几件事，10 分钟内有效，只能用一次；Moss 自己放的按钮不算，你打字说的也不算。守护进程会核对，对不上就拒绝。对话记录 Moss 写不了，所以它伪造不了你的点击。它不能对自己动手；会话的状态已经变了（比如你已经找回了），就跳过并说明。每一件都记在状态目录的 `audit.jsonl` 里（时间、动作、对象、凭的是哪条消息、结果）。只想让 Moss 说该怎么做、不让它动手，写 `[moss] actions = false`（或 `cc-moss config set moss.actions false`）。
+
+**脱敏只读排查（`cc-moss moss inspect`）。** 想快速看清一个会话为什么卡住，运行 `cc-moss moss inspect <会话> [--lines 30] [--json]`（最多 80 行）：它会汇总会话状态、最近事件、脱敏后的 tmux 窗格末尾内容和相关钩子错误，常见密钥与令牌格式会先遮成 `***`。Moss 也可以直接调用 `moss act inspect` 做只读排查。
 
 体检看的是 `cc-moss doctor --sessions --json` 给的事实：每个会话的名字是不是自动起的、文件夹在不在、断了多久、多久没动、在不在干活或等你、tmux 名对不对得上，以及建议的名字；还有钩子和别名链接好不好。判断不了的写 `"unknown"`，不当成坏了。里面没有会话的对话内容。
+
+#### Moss 大脑
+
+Moss 的家目录（默认 `~/.local/state/cc-moss/moss/`）按四支柱结构存放它的长期记忆与知识，切换 Claude Code / Antigravity 后端时共用同一份大脑：
+
+| 支柱 | 文件与目录 | 作用与隔离规则 |
+|---|---|---|
+| **1. 人设与角色** | `IDENTITY.md`、`SOUL.md`、`USER.md`、`roles/<channel_id>.md`、`decisions/YYYY-MM.md` | 身份、语气、对你的了解、按 Slack 频道定制的角色定位与月度决策记录 |
+| **2. 分层记忆 + FTS5** | `journal/YYYY-MM-DD.md`、`threads/<channel_id>/<root_ts>.md`、`memory/<topic>.md`、`brain.db` | 每日日志、频道线索摘要、主题记忆，增量索引到 SQLite FTS5 `brain.db`；按 `owner-private`、`shared`、`channel:<id>` 在 SQL 层强制隔离 |
+| **3. 知识库** | `knowledge/INDEX.md`、`knowledge/<slug>.md` | 沉淀复用的方案、排错指南和参考文档，支持按作用域可见性检索 |
+| **4. 通讯录** | `contacts/INDEX.md`、`contacts/<user_id>.md` | 记录 Slack 成员的角色、时区、偏好与公开备注；支持无损合并更新，其中 `## Private Notes` 小节严格仅限 `owner` 作用域，在频道查询和 FTS5 索引中自动剥离 |
+
+常用命令：
+
+```sh
+cc-moss moss brain init [--json]                                  # 初始化四支柱目录、索引页和 brain.db（不覆盖已有文件）
+cc-moss moss brain status [--json]                                # 查看各支柱文档数与 brain.db 索引状态
+cc-moss moss brain reindex [--json]                               # 从 Markdown 文件增量刷新 brain.db FTS5 索引
+cc-moss moss brain recall "部署" [--scope owner|channel:C0123] [--limit 10] [--json]
+cc-moss moss brain record --kind memory --topic deploy --scope owner-private --body "..." [--json]
+cc-moss moss brain record --kind decision --body "..." [--month 2026-12] [--json]
+cc-moss moss brain record --kind journal|thread|role ... --body "..." [--json]
+cc-moss moss brain kb add deploy-guide --title "发布指南" --scope shared --body "..." [--json]
+cc-moss moss brain kb get deploy-guide [--scope owner|channel:C0123] [--json]
+cc-moss moss brain kb list [--scope owner|channel:C0123] [--json]
+cc-moss moss brain contact upsert --user-id U0123456789 --display-name "Alice" --note "..." --private-note "..." [--json]
+cc-moss moss brain contact get U0123456789 [--scope owner|channel:C0123] [--json]
+cc-moss moss brain contact list [--scope owner|channel:C0123] [--json]
+```
+
+**严格作用域隔离：** 在频道上下文（`--scope channel:<id>`）调用 `recall`、`kb get/list`、`contact get/list` 时，系统在 SQL 和文档读取两层强制过滤：所有 `owner-private` 记忆/知识、其他频道的 `channel:<other>` 记录，以及通讯录里的 `## Private Notes` 都绝不会被返回或泄露到群聊。
+
+### Slack 本机直连
+
+macOS 上，守护进程内置了 Slack App **OAuth + Socket Mode** 本机直连桥：由你的 Mac 主动通过出站 WebSocket 连上 Slack，**不需要公网域名、不需要 Webhook，也没有任何第三方中转服务器**。
+
+#### 准备与连接
+
+完整图文步骤见 [4 步接入 Slack](slack-setup-guide.html)。
+
+1. **生成 Slack App**：运行 `cc-moss slack manifest`（或在 设置 ›「Slack」点「复制模板」），打开 [api.slack.com/apps](https://api.slack.com/apps?new_app=1) 选择 **From a manifest**，直接粘贴预填好的 JSON（已配好 Socket Mode、交互组件、事件订阅与最小权限）。
+2. **获取两个 Token**：把 App 安装到你的工作区，拿到 **Bot User OAuth Token（`xoxb-…`）**；再在 **Basic Information › App-Level Tokens** 生成带 `connections:write` 权限的 **App-Level Token（`xapp-…`）**。
+3. **保存凭据并连接**：在 设置 ›「Slack」点「连接…」，填入两个 Token 和你的 Slack 成员 ID（`Owner`，以 `U` 或 `W` 开头）；或在命令行通过标准输入传入（绝不走命令行参数，防止进入进程表）：
+
+```sh
+printf '{"bot_token":"xoxb-...","app_token":"xapp-...","owner_user_id":"U0123456789"}\n' \
+  | cc-moss slack connect --stdin-json
+cc-moss slack test [--json]      # 依次校验 auth.test、apps.connections.open 与 Owner users.info
+cc-moss slack status [--json]    # 查看连接状态、工作区、Owner 与钥匙串状态
+cc-moss slack disconnect         # 从钥匙串删除凭据并停止本机桥接（保留 Owner 与白名单设置）
+```
+
+> **重要提醒：请勿在两台 Mac 上同时共用同一个 Slack App。** Slack Socket Mode 会把同一 App 的事件轮流分发给多个连接，两台电脑共用会导致消息被拆散或丢失；每台需要连接的 Mac 请各自建一个 Slack App。
+
+- **钥匙串保管**：`xoxb-` 与 `xapp-` 只保存在 **macOS 钥匙串**，绝不写入 `config.toml` 或日志。如果 macOS 登录钥匙串处于锁定状态（`exit 36`），cc-moss 会提示「钥匙串已锁定」而不会清空已保存的凭据。
+- **默认拒绝（Fail-Closed）权限模型**：
+  - 未绑定合法的 `Owner`（`slack.owner_user_id`）时拒绝一切入站消息与交互。
+  - `slack.allow_dm`（默认 `true`）控制是否允许私信；`slack.allowed_user_ids` 留空表示**仅允许 Owner**；`slack.allowed_channel_ids` 留空表示**拒绝所有频道**。所有白名单只认稳定 ID（`U…`/`W…`、`C…`/`G…`），不认显示名。
+  - **在场路由（`slack.presence_route`）**：状态栏 App 监测 Mac 锁屏与空闲时长（`slack.away_after_minutes`，1–240 分钟），离开电脑时自动把管家模式的提醒和提问转推到 Slack；`slack.alert_target` 留空发往 Owner 私信，也可指定频道 ID。
+  - **远程主人模式总闸（`slack.allow_host_commands`）**：默认关闭。必须同时满足「已绑定 Owner」且「Moss 处于主人模式（`moss.mode = "host"`）」并再次确认后才可打开，且只对验证过的 Owner 生效。
+
+#### Slack 原生交互审批（Block Kit）
+
+当会话发起提问（`AskUserQuestion` / `ask_question`）或权限请求时，cc-moss 会把题目渲染成原生 Slack Block Kit 卡片发给 Owner：
+
+- **转发规则**：
+  - **主人模式（`moss.mode = "host"`）**：只要 Slack 已连接且已绑定合法 Owner，**所有会话提问与权限请求都会自动转发到 Owner 私信**（不受离开时长或 `slack.forward_ask` 限制），方便你在手机或远程随时拍板。
+  - **管家模式（`moss.mode = "steward"`）**：在 `slack.forward_ask = true` 且满足在场路由条件（离开/锁屏，或关闭了 `presence_route`）时转发。
+- **交互形态**：权限请求提供「允许 / 拒绝」按钮；单题单选直接点按钮；多选题与多题表单使用原生**单选框（radio buttons）**、**复选框（checkboxes）**加提交按钮；需要自己写回答时点按钮打开 Slack **弹窗（Modal）**输入提交。
+- **安全与回执**：每条交互回调都严格核对点击者是否为已绑定的 `Owner`；权限预览同样先遮住常见密钥格式；无论你在 Slack、桌面面板还是终端里先答了，原 Slack 卡片都会通过 `chat.update` 原地更新为只读回执，避免重复误点。
+
+#### 长任务进度与卡顿恢复
+
+在 Slack 里交代一项耗时较长的任务时，cc-moss 不会发「收到，正在查询…」这类假装真人的罐头回复，而是把运行状态交给 Slack 原生加载条，并在真的卡住时给出可操作的控制卡片。
+
+**原生加载条（`loading_messages`）与无打扰等待。**
+
+- 在支持 Slack 原生助手状态栏的对话（如私信助手线索）里，收到消息后先贴上 `:eyes:` 并启动原生 `assistant.threads.setStatus` 轮播提示（`loading_messages`），正常执行全程不发多余气泡。约 8 秒后（或 Moss 主动调用 `moss progress --status` 时）切换为更具体的阶段/状态说明，并每 75 秒保活刷新一次，避免 Slack 约 2 分钟自动清掉加载条。
+- 在不支持原生状态栏的普通频道里，前 90 秒保持安静；如果 Moss 已经通过 `moss progress --say` 发过自然进展，就跳过兜底占位；否则最多发一条简短占位（`⏳ 处理中…`），长任务期间原地更新不超过 2 次，最终回复到达时自动用 `chat.delete` 删掉。
+- 真正遇到阻塞（断线重连、终端确认框、输入框被未发出的文字占着或后端报错）时，12 秒后就会及时提示；共享频道里绝不泄露本机终端细节。
+
+**由 Moss 主动汇报进度（`cc-moss moss progress`）。**
+
+```sh
+cc-moss moss progress --status "核对发布配置中…"
+cc-moss moss progress --say "先核对完前两部分，正在看最后一项日志，马上给结论。"
+cc-moss moss progress --status "整理结果中…" --say "已经定位到原因，正在整理修复步骤。" --json
+cc-moss moss progress --say "已完成核查" --channel C0123456789 --thread 1700000000.000100
+```
+
+- `--status` 更新当前家目录的 `turn-progress.json`（先脱敏、去控制字符，上限 80 字），立刻反映到 Slack 原生加载条，**不发聊天气泡**。
+- `--say` 把一条真实的中间进展放进 `progress-say/`（先脱敏，上限 1,500 字），由守护进程直接发到当前 Slack 线索，同时重置卡顿与占位计时。`--channel`（`C…`/`G…`/`D…`）和 `--thread`（`thread_ts`）都可选，默认沿用当前轮次的活跃目标；没有活跃目标时需显式传 `--channel`。
+- 至少传 `--status` 或 `--say` 之一；`--json` 输出 `{"schema":1,"ok":true,"status":…,"said":true|false,"channel":…,"thread":…}`。
+- **作用域与权限隔离**：只读子任务（`CC_MOSS_ROLE=moss-subtask`）一律拒绝；绑定到单个频道的频道分身只能写自己的分身目录，且 `--say` 只能发往自己绑定的那个频道，跨频道投递与发往 Owner 私信在 CLI 和守护进程两层都会被拦截；未绑定频道的共享上下文同样拒绝。
+
+**30 分钟上限、卡顿卡片与带外中止。**
+
+- 只要任务还在产生真实推进（进入派发、对话记录增长、终端画面变化或调用 `moss progress`），Slack 端与本地回复跟踪最多可等待 **30 分钟**，不会把正常的慢任务提前砍掉。
+- 连续 **2 分钟（120 秒）**没有任何新推进时，加载条会提示「还在等结果，稍微有点慢…」。
+- 连续 **3 分钟（180 秒）**没有任何新推进时（排除已知的确认框等待），cc-moss 会发出一张（或原地更新为）带两个按钮的 Block Kit 卡顿卡片：**「继续等」**与**「先停掉」**。发出这张卡片**不会**丢弃等待中的回复，任务如果自己跑完了仍会正常回传结果。
+- 点**「继续等」**：删掉卡顿卡片、重置静默计时并刷新加载条。
+- 点**「先停掉」**：走**带外中止**路径——写入 `<home>/turn-abort.json`（绕开可能被堵住的 `inbox/` 队列）、清掉队列中尚未送出的副本、撤掉 Slack 状态与表情并原地更新卡片确认已停止；Owner Moss 和频道分身都会立刻读到中止信号，向对应的 tmux 窗格发送 `Escape` 解除卡死。
+- 卡片点击同样校验权限：拒绝外部 Slack Connect 频道；Owner 私信的卡片只能由已绑定的 `Owner` 操作；共享频道仅允许 `Owner` 或 `slack.allowed_user_ids` 中的成员点击。
+- 超过 **30 分钟**硬上限时，守护进程自动清理状态与占位，发出如实的超时提示，若此时处于卡顿状态也会同时触发带外中止。
+
+#### Owner 私信助手线索路由
+
+在 Slack 的 Agents & AI Apps 界面中，打开与机器人的私信时会进入独立的「Chat」助手线索。每当已绑定的 `Owner` 在私信里开启助手线索（`assistant_thread_started`）或在私信线索中回复时，守护进程会把最近活跃的私信 `thread_ts` 记在 `<state>/daemon/slack-owner-dm-thread.json`（`0600`；非 Owner 的事件绝不会覆盖它）。
+
+之后发往 Owner 私信、但未显式指定 `thread_ts` 的主动通知、重启恢复提示与审批卡片，都会自动投递到这条当前活跃的助手线索里，直接出现在你正在看的「Chat」页签，不会悄悄掉进历史列表。如果该线索已经失效（Slack 返回 `thread_not_found` 或 `cannot_reply_to_message`），守护进程会清掉过期指针并自动回退到私信根消息重试一次。
+
+### 本机内嵌 Web 控制台与 Todos 看板
+
+守护进程内置了一个纯同步、仅绑定本机回环地址（默认 `127.0.0.1:17420`）的 Web 控制台，静态界面编译内嵌在 `cc-moss` 单二进制内，运行时无需 Node.js：
+
+```sh
+cc-moss moss web                       # 在浏览器打开并自动完成一次性的本机认证
+cc-moss moss web --print-url           # 仅打印本机认证链接（不打开浏览器）
+cc-moss moss web --rotate-token        # 立即轮换本机 0600 令牌并失效旧会话
+cc-moss moss web --serve [--port 端口] # 前台独立运行本机 Web 控制台（可指定 1024–65535 端口或 0 随机端口）
+cc-moss moss todo list [--json]        # 查看四列任务看板（backlog / doing / review / done）
+cc-moss moss todo add "核对发布清单" --prio p1 --column doing
+cc-moss moss todo move TD-001 review
+cc-moss moss todo edit TD-001 --prio p0 --toggle-step 0   # 修改字段、关联会话/成品或勾选步骤
+cc-moss moss todo done TD-001          # 标记完成（移入 done 列并记下完成时间）
+cc-moss moss todo rm TD-001            # 永久删除该任务
+```
+
+- **六大视图**：**概览**（信号线路、分身队列、近 7 天趋势与 24h 节律）、**任务**（四列拖拽看板、成品画廊与入站资料箱灯箱）、**知识**（记忆图谱与人格双卡片瀑布流，支持切换「换位视角镜」验证群聊私密脱敏）、**通讯**（同事名片含拆封入审计的私密备注，以及白名单频道 Topic/Purpose 名片墙）、**审计**（纯只读高密度筛选表、事件解读抽屉、JSONL 导出与总览板）、**技能**（统一纳管 `~/.claude/skills`、`~/.gemini/skills`、`skills-user/` 与小莫内置托管技能）。
+- **三端单一真相源与安全边界**：
+  - 仅监听 `127.0.0.1`，开启 `Host` 白名单、`Origin`/`Sec-Fetch-Site`、`HttpOnly; SameSite=Strict` Cookie、`X-Moss-CSRF`、`CORP`/`COOP` 与无内联脚本 CSP。
+  - 本机令牌位于 `<state>/daemon/web-token`（`0600`），所有 Agent/分身与 `cc-moss moss web` 均受角色/目录守卫隔离。
+  - 控制台**物理不注册任何审批写接口**，所有 Step-Up、Ask 与技能提案只在 Slack 由 Owner 批复；macOS 客户端已管理的 24 项设置也不在 Web 重复暴露，仅在侧栏底角提供定时巡检、`join_intro` 与令牌轮换 3 项专属开关。
 
 ## 状态栏 App
 
@@ -538,13 +732,14 @@ Homebrew 和 macOS 的 Releases 下载包里都带着 App；从源码装（`carg
 
 | 页 | 有什么 |
 |---|---|
-| 通用 | 开机自动打开、界面语言、外观（跟随系统、浅色、深色）、新会话要不要直接放手干（bypass）、工作区、会话在哪个终端打开、新标签页还是新窗口 |
+| 通用 | 开机自动打开、界面语言、外观（跟随系统、浅色、深色）、新会话默认助手（Claude Code / Antigravity）、新会话要不要直接放手干（bypass）、工作区、会话在哪个终端打开、新标签页还是新窗口 |
 | 快捷键 | 唤出面板的快捷键；在终端里敲的短名字（打开会话列表、开新会话、找回断了的会话等），点一下键帽输入、回车保存，保存后会演示敲下去的效果，自己写的命令收在「自己写的」里，和 `cc-moss alias` 是同一份（见[别名](#别名)）；面板里的按键一览 |
 | 菜单栏 | 图标显示方式、动态效果 |
 | 小莫 | 开关、大小、互动方式、声音 |
 | 通知 | 谁来告诉你、替会话接住问题、提醒哪些事；通知被关掉时提示一句 |
 | 权限 | cc-moss 向 macOS 要的所有权限，一页看全：辅助功能、通知、控制你的终端（自动化），每项写着现在的状态和用途，缺了点「去允许」。有一项被关掉、又正好用得上时，侧栏这一页旁边会有个小圆点 |
-| Moss | Moss 的开关和状态（运行了多久、重启过几次，见 [Moss](#moss)）；守护进程在不在运行，没在运行时点「启动」（见[守护进程](#守护进程)）；「每天体检」和「每天发体检简报」（见[体检](#体检)） |
+| Moss | Moss 的开关和状态（运行了多久、重启过几次）、后端助手切换（Claude Code / Antigravity，切换自动重启并保留记忆）、权限模式（管家 / 主人）、文稿目录 TCC 权限提示（见 [Moss](#moss)）；「每天体检」和「每天发体检简报」（见[体检](#体检)）；「允许 Moss 搜索对话内容」；守护进程在不在运行，没在运行时点「启动」（见[守护进程](#守护进程)） |
+| Slack | 连接与授权（复制预填 Manifest、打开 Slack 后台、连接/测试/断开、钥匙串锁定提示）、身份与权限（`Owner`、允许私信、允许的成员与频道白名单）、在场路由与代答（离开电脑自动转推、离开判定时长、通知目标、转推审批）、远程主人模式总闸（见[Slack 本机直连](#slack-本机直连)） |
 | 关于 | App 和命令行的版本、检查更新、`cc-moss` 程序的位置、再看一遍欢迎引导 |
 
 侧栏顶上的搜索框能直接搜设置项。
@@ -647,19 +842,21 @@ cc-moss 只在本机运行，不往任何地方发送关于你的数据。它保
 
 - `~/.local/state/cc-moss/registry.db`：每个会话的 id、名字、目录、启动参数、进程 id、tmux 会话、你的备注，以及最近一次提问的前 200 个字符（在选择器里显示）；还有最近 7 天的会话事件，不含提示词，权限提示的说明文字最多存 200 个字符。
 - `~/.local/state/cc-moss/hook.log`：钩子的错误日志，最多 1 MB。
-- `~/.local/state/cc-moss/daemon/`：守护进程的状态、心跳和日志（macOS），每个最多 1 MB。
-- `~/.local/state/cc-moss/moss/`：[Moss](#moss) 的家：它的人设、每天的日志、记忆、给它读的会话一览，以及你和它的对话记录 `chat.jsonl`（超过 2000 行另存一份旧的）（macOS）。
+- `~/.local/state/cc-moss/daemon/`：守护进程的状态、心跳、日志、不含凭据的 Slack 状态快照（`slack-status.json`、在途回复 `slack-pending.json`、Owner 活跃私信线索 `slack-owner-dm-thread.json` 与本机缓存的机器人头像 `bot-avatar.*`），以及仅本机可读的 Web 控制台认证令牌 `web-token`（`0600`，macOS），日志各自最多 1 MB。
+- `~/.local/state/cc-moss/desktop/presence.json`：状态栏 App 写入的本机在场状态（是否锁屏或空闲，供 Slack 在场路由判断，不含按键记录）。
+- `~/.local/state/cc-moss/moss/`：[Moss](#moss) 的家：它的人设、角色、决策、每天的日志、记忆、知识库、通讯录、本地 FTS5 索引 `brain.db`、给它读的会话一览、对话记录 `chat.jsonl`（超过 2000 行另存一份旧的），以及任务看板 `todos/`、定时任务 `cron/`、用户托管技能 `skills-user/`、成品发件箱 `outbox/` 与入站资料箱 `media-inbox/`（macOS）。
 - `~/.local/state/cc-moss/audit.jsonl`：Moss 替你做过的事和 `cc-moss adopt` 的记录：时间、动作、对象、结果，只有你自己能读。
 - `~/.local/state/cc-moss/asks/`：会话正在等你回答的题目（题目原文和选项，或要批准的操作的前 300 个字符）和答案；过期一小时后删掉。
 - `~/.local/state/cc-moss/update.json`：上次检查新版本的时间和结果。
 - `~/.local/state/cc-moss/search.db`：按内容找会话用的索引（[`cc-moss find`](#按说过的话找会话)）：只收你打的字和回复的正文，不收工具的输入输出、`!` 命令和它的输出、思考过程和附件；存进去之前先遮掉常见格式的密钥和令牌（同[预览的规则](#替会话接住问题)），还有 `DB_PASSWORD=…`、`"api_key": "…"` 这类密码和密钥的值、网址里的密码（`postgres://用户:***@…`）和私钥块的正文（不保证认得出所有秘密）；会话被清理时一起删掉，删掉的内容在文件里也会被覆盖。
 
-状态目录只有你自己能读。它会读取 Claude Code 自己的会话文件，并在本机运行 `claude agents`、`ps` 和 `tmux`。只有两处会联网：
+状态目录只有你自己能读。它会读取 Claude Code 和 Antigravity 自己的会话文件，并在本机运行 `claude agents`、`ps` 和 `tmux`。默认只有两处会联网，外加一项由你主动开启的可选连接：
 
 - **检查新版本**：打开选择器或运行 `doctor` 时，每天最多一次，用 `curl` 向`https://github.com/larrykoo711/cc-moss/releases/latest` 问一下它指向哪个版本。就是一个普通的 HTTPS 请求，不带任何关于你、你的会话或你这台机器的信息；在后台进行，3 秒没回应就放弃。状态栏 App 通过 `cc-moss update --check` 问同一个问题，每 6 小时最多一次（启动后不久、打开面板时、以及每 6 小时一次）。钩子和 `ls --json` 从不联网。在配置文件里写 `[update] check = false`（App 也照做）或设置 `CC_MOSS_NO_UPDATE_CHECK=1`（只管终端）即可关闭；关闭后你自己运行`cc-moss update` 照样能用。
 - **安装你同意的东西**：`cc-moss install` 里的工具，以及 `cc-moss update` 下载的新版本。
+- **可选的 Slack 本机直连**：默认关闭。只有你在 设置 ›「Slack」或 `cc-moss slack connect` 填入你自己的 Slack App 凭据后，守护进程才会通过 Socket Mode 直接连接 Slack 官方接口（无第三方中转服务器；凭据只存 macOS 钥匙串）。
 
-[Moss](#moss) 是一个 Claude Code 会话，它用你的 Claude Code 登录跟 Anthropic 通信，和你自己开的会话一样；闲着的时候不发请求。它读不到别的会话的对话，除非你在设置 ›「Moss」里打开「允许 Moss 搜索对话内容」（`[moss] search_history = true`，默认关）：那时它按你的问题去搜，找到的每个结果的一小段原话会随你的问题发给模型。不想要它，运行 `cc-moss moss stop`。
+[Moss](#moss) 是一个由你选定后端（Claude Code 或 Antigravity）运行的常驻会话：它用你本机对应的账号登录与 Anthropic、Google 或你切换的 API 供应商通信，和你自己开的会话一样；闲着的时候不发请求。管家模式下它读不到别的会话的对话，除非你在设置 ›「Moss」里打开「允许 Moss 搜索对话内容」（`[moss] search_history = true`，默认关）：那时它按你的问题去搜，找到的每个结果的一小段原话会随你的问题发给模型。不想要它，运行 `cc-moss moss stop`。
 
 ## 配置
 
@@ -668,9 +865,14 @@ cc-moss 只在本机运行，不往任何地方发送关于你的数据。它保
 ```toml
 [claude]
 permission_mode = "bypass"   # 新会话默认 bypass；"default" 改回每一步都先问你
-default_args = ["--model", "opus"]   # 每次 `cc-moss new` 都会带上
+default_args = ["--model", "opus"]   # 每次 `cc-moss new`（claude）都会带上
 # config_dir = "~/.claude-work"   # 你在 shell 里设了 CLAUDE_CONFIG_DIR 时写这里：Moss 要避开的文件夹
 #                                   （守护进程启动时读不到你的 shell；两边不一致时 `cc-moss doctor` 会提醒）
+
+[agy]
+permission_mode = "bypass"   # `cc-moss new --agent agy` 默认 bypass；"default" 改回普通模式
+default_args = []            # 每次 `cc-moss new --agent agy` 都会带上
+# config_dir = "~/.gemini"   # 你在 shell 里设了 GEMINI_CONFIG_DIR 时写这里
 
 [naming]
 host_prefix = true        # 默认开启：tmux 会话名为 <主机名>_<名字>，在多台机器间 ssh 时更好区分
@@ -686,22 +888,50 @@ language = "auto"         # "auto"（跟随系统语言）、"en" 或 "zh"
 check = true              # 检查新版本（选择器和 doctor 每天一次，App 每 6 小时一次）；false 关闭
 
 [ask]
-enabled = true            # 会话问你问题时，别处（命令行、App）也能答；没人接手时等于没开
+enabled = true            # 会话问你问题时，别处（命令行、App、Slack）也能答；没人接手时等于没开
 wait_secs = 300           # 等别处的答案最多多少秒（1–590），等的时候终端里照样能答
 
 [moss]
 enabled = true            # Moss 一直开着（macOS）；false 关掉，cc-moss moss start|stop 改的就是它
+backend = "claude"        # Moss 使用的后端助手："claude" 或 "agy"（互斥，切换需重启 Moss）
+mode = "steward"          # 权限模式："steward"（管家，默认）或 "host"（主人，远程托管整机）
 digest = true             # 把会话动态（断了、做完了）告诉 Moss；false 不告诉
 actions = true            # Moss 可以请守护进程代办体检里的事；false 只说不做
 daily_checkup = true      # 每天自动体检一次
 daily_brief = true        # 每天的体检简报提醒你；false 只在要你拿主意时提醒
 search_history = false    # 让 Moss 按说过的话搜你的会话（找到的片段会发给模型）
 
+[host]
+prevent_sleep = false        # 守护进程运行时通过 caffeinate 防止这台 Mac 自动休眠（不需要 sudo）
+auto_restore_on_boot = false # 电脑重启登录后自动找回中断的会话（面向常开 Mac，默认关闭）
+auto_restore_limit = 8       # 重启后单次最多自动找回的会话数（1–32）
+
 [sessions]
+default_agent = "claude"  # `cc-moss new` 未指定 `--agent` 时的默认助手："claude" 或 "agy"
 archive_after_days = 30   # 结束了多少天没动静的会话自动归档；0 关掉
+
+[slack]
+enabled = false           # 默认关闭；开启前需通过 `cc-moss slack connect` 或设置页保存钥匙串凭据
+owner_user_id = ""        # 绑定唯一 Owner 的 Slack 成员 ID（U…/W…）；留空默认拒绝一切
+allow_dm = true           # 是否允许已授权成员与 Moss 私信
+allowed_user_ids = []     # 额外允许的成员 ID 列表；留空即仅允许 Owner
+allowed_channel_ids = []  # 允许 @ 提及的频道 ID 列表（C…/G…）；留空即拒绝所有频道
+alert_target = ""         # 主动通知目标频道 ID；留空发往 Owner 私信
+home_channel_id = ""      # 专属汇报频道 ID（C…/G…），用于日常汇报、日报与告警；留空回退到 alert_target → Owner 私信
+quiet_hours = ""          # 夜间安静时段（24 小时制 HH:MM-HH:MM，如 23:00-08:00），期间暂缓主动巡检打扰；留空关闭
+presence_route = true     # 管家模式下，仅在锁屏或离开 Mac 后自动转推到 Slack
+away_after_minutes = 10   # 判定离开的空闲分钟数（1–240）
+forward_ask = true        # 管家模式下把会话提问与审批发成 Slack Block Kit（主人模式始终自动转发）
+allow_host_commands = false  # 远程主人模式独立总闸（需已绑定 Owner 且 moss.mode = "host"）
+join_intro = false           # 新加入白名单频道时发送简短入群介绍
+
+[web]
+enabled = true               # 随守护进程启停本机内嵌 Web 控制台（仅绑定 127.0.0.1）
+port = 17420                 # 监听端口（1024–65535）
+auto_open = false            # 守护进程启动时是否自动在浏览器打开
 ```
 
-界面语言也可以用命令改，不用打开文件：`cc-moss config set ui.language zh`（设回 `auto` 就重新跟随系统），`cc-moss config get ui.language` 查看当前值。加上 `--json` 输出 `{"schema":1,"ok":true,"key":"ui.language","value":"zh"}`，出错时是 `{"schema":1,"ok":false,"code":"unknown_key","error":"…"}`（`code` 还可能是 `bad_value`、`config`）。
+界面语言和上面的常用项都可以用命令改，不用打开文件：`cc-moss config set ui.language zh`（设回 `auto` 就重新跟随系统），`cc-moss config get ui.language` 查看当前值。加上 `--json` 输出 `{"schema":1,"ok":true,"key":"ui.language","value":"zh"}`，出错时是 `{"schema":1,"ok":false,"code":"unknown_key","error":"…"}`（`code` 还可能是 `bad_value`、`config`）。
 
 <details>
 <summary>环境变量</summary>
@@ -714,6 +944,7 @@ archive_after_days = 30   # 结束了多少天没动静的会话自动归档；0
 | `CC_MOSS_TMUX_SOCKET` | 同 `[tmux] socket` |
 | `CC_MOSS_NO_UPDATE_CHECK` | 设为 `1` 关闭每天的新版本检查，同 `[update] check = false` |
 | `CLAUDE_CONFIG_DIR` | Claude Code 的 `settings.json` 所在目录（默认 `~/.claude`） |
+| `GEMINI_CONFIG_DIR` | Antigravity（`agy`）的配置目录（默认 `~/.gemini`，钩子位于 `<dir>/config/hooks.json`） |
 | `ZDOTDIR`、`STARSHIP_CONFIG`、`XDG_CONFIG_HOME` | 查找 `.zshrc`、starship 配置和 `~/.config` 时会遵循 |
 | `NO_COLOR` | 输出不带颜色 |
 

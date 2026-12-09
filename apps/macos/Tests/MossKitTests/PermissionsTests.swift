@@ -50,6 +50,24 @@ import Testing
         #expect(PermissionSummary.attention(accessibility: .allowed, accessibilityNeeded: true,
                                             notifications: .allowed, automation: []) == 0)
     }
+
+    @Test func attentionCountsFullDiskAccessOnlyInHostModeAndDocumentsFailure() {
+        // Steward mode: denied Full Disk Access does NOT nag the user.
+        #expect(PermissionSummary.attention(accessibility: .allowed, accessibilityNeeded: true,
+                                            notifications: .allowed, automation: [],
+                                            fullDiskAccess: .denied, fullDiskAccessNeeded: false,
+                                            documentsAccess: true) == 0)
+        // Host mode: denied Full Disk Access counts as 1.
+        #expect(PermissionSummary.attention(accessibility: .allowed, accessibilityNeeded: true,
+                                            notifications: .allowed, automation: [],
+                                            fullDiskAccess: .denied, fullDiskAccessNeeded: true,
+                                            documentsAccess: true) == 1)
+        // Denied Documents TCC probe also counts as 1.
+        #expect(PermissionSummary.attention(accessibility: .allowed, accessibilityNeeded: true,
+                                            notifications: .allowed, automation: [],
+                                            fullDiskAccess: .denied, fullDiskAccessNeeded: true,
+                                            documentsAccess: false) == 2)
+    }
 }
 
 @Suite struct AccessibilityMemoryTests {

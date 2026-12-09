@@ -468,7 +468,8 @@ public struct RestoreSourceTicket: Equatable, Sendable {
 
     fileprivate func matchesIdentity(_ session: Session?) -> Bool {
         guard let session else { return false }
-        return slotId == session.id && sessionId == session.sessionId && session.state == .interrupted && !session.isArchived
+        return slotId == session.id && sessionId == session.sessionId
+            && (session.state == .interrupted || session.state == .closed) && !session.isArchived
     }
 
     public func matches(_ session: Session?) -> Bool {
@@ -511,7 +512,7 @@ public struct RestoreSourceFlow: Equatable, Sendable {
     public subscript(_ id: String) -> RestoreSourceChoice? { choices[id] }
 
     public static func canOffer(_ session: Session, reason: RestoreReason?) -> Bool {
-        guard session.state == .interrupted, !session.isArchived else { return false }
+        guard session.state == .interrupted || session.state == .closed, !session.isArchived else { return false }
         let issue = reason ?? session.restoreSource?.issue
         if issue == .configSourceUnknown {
             return session.restoreSource == nil || session.restoreSource?.isUnknown == true

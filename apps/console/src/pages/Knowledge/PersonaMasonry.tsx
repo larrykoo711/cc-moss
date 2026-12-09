@@ -1,0 +1,669 @@
+import {
+  RiCheckboxCircleLine,
+  RiCloseCircleLine,
+  RiEditLine,
+  RiFileCopyLine,
+  RiFolder3Line,
+  RiFolderOpenLine,
+  RiHashtag,
+  RiLock2Line,
+  RiSave3Line,
+  RiShieldKeyholeLine,
+  RiUserHeartLine,
+} from '@remixicon/react'
+import { useCallback, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { toast } from 'sonner'
+import {
+  AdaptiveTabSwitch,
+  DetailSheet,
+  MARKDOWN_MODE_ITEMS,
+  MarkdownEditor,
+  MarkdownView,
+  MossTooltip,
+  StatusPill,
+  type MarkdownEditorMode,
+  type StatusPillTone,
+} from '../../components/larry-ui'
+import { api } from '../../lib/api'
+import type { KnowledgePersonaCard } from '../../lib/types'
+
+export interface PersonaMasonryProps {
+  botName?: string
+  cards: readonly KnowledgePersonaCard[]
+  loading?: boolean
+  error?: string | null
+  onDocSaved?: () => void
+}
+
+function isSecurityCard(card: KnowledgePersonaCard): boolean {
+  return card.kind.toUpperCase() === 'SECURITY.MD' || card.id.toLowerCase().includes('security')
+}
+
+function isVoiceCard(card: KnowledgePersonaCard): boolean {
+  return (
+    card.kind === 'moss-voice' ||
+    (Array.isArray(card.examples) && card.examples.length > 0)
+  )
+}
+
+function isWorkspaceIndexCard(card: KnowledgePersonaCard): boolean {
+  return (
+    card.kind === 'workspace-index' ||
+    card.kind === '<home>/' ||
+    (Array.isArray(card.entries) && card.entries.length > 0)
+  )
+}
+
+function isChannelRoleCard(card: KnowledgePersonaCard): boolean {
+  return card.kind === 'channel-role' || card.kind.startsWith('roles/')
+}
+
+function isEditablePersonaCard(card: KnowledgePersonaCard): boolean {
+  if (isSecurityCard(card) || isWorkspaceIndexCard(card) || isVoiceCard(card)) return false
+  return Boolean(card.editable && card.rel_path)
+}
+
+function safeTone(tone: KnowledgePersonaCard['tone'] | string): StatusPillTone {
+  if (
+    tone === 'primary' ||
+    tone === 'moss' ||
+    tone === 'amber' ||
+    tone === 'crimson' ||
+    tone === 'indigo' ||
+    tone === 'neutral'
+  ) {
+    return tone
+  }
+  return 'neutral'
+}
+
+function cardAccentBorder(card: KnowledgePersonaCard): string {
+  if (isSecurityCard(card)) return 'border-crimson-border/65 bg-crimson-soft/15'
+  if (isWorkspaceIndexCard(card)) return 'border-t-2 border-t-primary'
+  if (card.kind === 'IDENTITY.md') return 'border-t-2 border-t-primary/70'
+  if (card.kind === 'SOUL.md') return 'border-t-2 border-t-moss'
+  if (isChannelRoleCard(card)) return 'border-t-2 border-t-indigo'
+  return ''
+}
+
+export function PersonaMasonry({
+  botName = 'Moss',
+  cards,
+  loading = false,
+  error = null,
+  onDocSaved,
+}: Readonly<PersonaMasonryProps>) {
+  const [selectedCard, setSelectedCard] = useState<KnowledgePersonaCard | null>(null)
+  const [editorMode, setEditorMode] = useState<MarkdownEditorMode>('preview')
+  const [draft, setDraft] = useState<string>('')
+  const [saving, setSaving] = useState<boolean>(false)
+  const [openingFinder, setOpeningFinder] = useState<boolean>(false)
+
+  useEffect(() => {
+    if (!selectedCard) return
+    const refreshed = cards.find((c) => c.id === selectedCard.id)
+    if (refreshed && refreshed !== selectedCard) {
+      setSelectedCard(refreshed)
+      setDraft(refreshed.body)
+    }
+  }, [cards, selectedCard])
+
+  const openCard = (card: KnowledgePersonaCard) => {
+    setSelectedCard(card)
+    setEditorMode('preview')
+    setDraft(card.body ?? '')
+  }
+
+  const copyPath = (relPath: string) => {
+    if (navigator.clipboard) {
+      void navigator.clipboard.writeText(relPath).then(
+        () => toast.success(`已复制路径 ${relPath}`),
+        () => toast.error('复制失败'),
+      )
+    }
+  }
+
+  const handleCardKeyDown = (e: KeyboardEvent<HTMLElement>, card: KnowledgePersonaCard) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      openCard(card)
+    }
+  }
+
+  const handleOpenFinder = useCallback(
+    async (subdir?: string, e?: MouseEvent) => {
+      e?.stopPropagation()
+      if (openingFinder) return
+      setOpeningFinder(true)
+      try {
+        const res = await api.openKnowledgeFinder(subdir)
+        toast.success(`已在 Finder 中打开 ${res.target}`)
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '无法打开 Finder')
+      } finally {
+        setOpeningFinder(false)
+      }
+    },
+    [openingFinder],
+  )
+
+  const selectedEditable = selectedCard ? isEditablePersonaCard(selectedCard) : false
+  const isDirty = selectedCard !== null && selectedEditable && draft !== (selectedCard.body ?? '')
+
+  const handleSave = useCallback(async () => {
+    if (!selectedCard || !selectedEditable || !selectedCard.rel_path || saving) return
+    setSaving(true)
+    try {
+      const res = await api.saveKnowledgeDoc(selectedCard.rel_path, draft)
+      setSelectedCard((prev) => (prev ? { ...prev, body: res.body } : prev))
+      setDraft(res.body)
+      toast.success(`已保存 ${res.rel_path} 并刷新索引`)
+      onDocSaved?.()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存 Markdown 失败')
+    } finally {
+      setSaving(false)
+    }
+  }, [selectedCard, selectedEditable, draft, saving, onDocSaved])
+
+  if (error && cards.length === 0) {
+    return (
+      <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink">
+        <div className="font-semibold">人格档案加载失败</div>
+        <p className="mt-1 mb-0 opacity-90">{error}</p>
+      </div>
+    )
+  }
+
+  if (loading && cards.length === 0) {
+    return (
+      <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className={[
+              'larry-shimmer break-inside-avoid rounded-[var(--r-card)]',
+              i % 2 === 0 ? 'h-52' : 'h-40',
+            ].join(' ')}
+          />
+        ))}
+      </div>
+    )
+  }
+
+  if (cards.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
+        <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
+          <RiUserHeartLine className="size-5" aria-hidden="true" />
+        </span>
+        <h3 className="m-0 text-sm font-semibold text-foreground">暂无人格与骨架卡片</h3>
+        <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
+          初始化 {botName} 工作空间后，家目录索引、身份档案、语料对照与只读安全骨架会呈现在这里。
+        </p>
+      </div>
+    )
+  }
+
+  // Ensure workspace-index is ALWAYS Top-1 even in demo mode or older snapshots
+  const orderedCards = [...cards].sort((a, b) => {
+    const aHome = isWorkspaceIndexCard(a) ? 0 : 1
+    const bHome = isWorkspaceIndexCard(b) ? 0 : 1
+    return aHome - bHome
+  })
+
+  return (
+    <div className="space-y-4">
+      {/* 3-Column CSS Masonry Waterfall with Formatted Markdown Excerpts */}
+      <div
+        data-slot="persona-masonry"
+        className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4"
+      >
+        {orderedCards.map((card) => {
+          const security = isSecurityCard(card)
+          const voice = isVoiceCard(card)
+          const bookshelf = isWorkspaceIndexCard(card)
+          const channelRole = isChannelRoleCard(card)
+          const editable = isEditablePersonaCard(card)
+
+          return (
+            <article
+              key={card.id}
+              role="button"
+              tabIndex={0}
+              data-slot="persona-card"
+              data-kind={card.kind}
+              onClick={() => openCard(card)}
+              onKeyDown={(e) => handleCardKeyDown(e, card)}
+              className={[
+                'larry-craft-card flex break-inside-avoid cursor-pointer flex-col gap-2.5 p-4',
+                cardAccentBorder(card),
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              {/* Card Header */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <StatusPill tone={security ? 'crimson' : safeTone(card.tone)} size="xs">
+                    {security && <RiLock2Line className="size-2.5" aria-hidden="true" />}
+                    {channelRole && <RiHashtag className="size-2.5" aria-hidden="true" />}
+                    <span>{card.badge}</span>
+                  </StatusPill>
+                  {editable ? (
+                    <MossTooltip content="点击展开宽抽屉并编辑 Markdown">
+                      <span className="inline-flex size-5 items-center justify-center rounded-[var(--r-micro)] bg-primary-soft text-primary-ink">
+                        <RiEditLine className="size-3" aria-hidden="true" />
+                      </span>
+                    </MossTooltip>
+                  ) : (
+                    !bookshelf && (
+                      <MossTooltip content="受保护只读文档">
+                        <span className="inline-flex size-5 items-center justify-center rounded-[var(--r-micro)] bg-muted text-subtle">
+                          <RiLock2Line className="size-3" aria-hidden="true" />
+                        </span>
+                      </MossTooltip>
+                    )
+                  )}
+                </div>
+
+                {bookshelf ? (
+                  <button
+                    type="button"
+                    data-slot="open-finder-btn"
+                    disabled={openingFinder}
+                    onClick={(e) => void handleOpenFinder(undefined, e)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiFolderOpenLine className="size-3.5" aria-hidden="true" />
+                    <span>打开 Finder</span>
+                  </button>
+                ) : (
+                  <span className="truncate font-mono text-[11px] text-subtle">{card.kind}</span>
+                )}
+              </div>
+
+              {/* Prominent SECURITY.md Read-Only Lock Strip */}
+              {security && (
+                <div className="flex items-center gap-2 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-2.5 py-1.5 text-[11.5px] font-semibold text-crimson-ink">
+                  <RiShieldKeyholeLine className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>只读安全骨架 · 不可由 Web 或 Agent 改写</span>
+                </div>
+              )}
+
+              {/* Title + optional home path */}
+              <div className="space-y-0.5">
+                <h3 className="m-0 text-[14.5px] font-bold leading-snug text-foreground">
+                  {card.title}
+                </h3>
+                {bookshelf && card.home_display && (
+                  <div className="truncate font-mono text-[11px] text-subtle">
+                    {card.home_display}
+                  </div>
+                )}
+              </div>
+
+              {/* Formatted Markdown Preview Excerpt (clamped with bottom fade only when long) */}
+              {card.body && !bookshelf && (() => {
+                const isLong = card.body.length > 220 || card.body.split('\n').length > 6
+                return (
+                  <div className={isLong ? 'relative max-h-[152px] overflow-hidden' : undefined}>
+                    <MarkdownView
+                      content={card.body}
+                      compact
+                      maxBlocks={5}
+                      stripLeadingTitle={card.title}
+                    />
+                    {isLong && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-card via-card/80 to-transparent"
+                      />
+                    )}
+                  </div>
+                )
+              })()}
+
+              {/* moss-voice compact example preview */}
+              {voice && card.examples && card.examples.length > 0 && (
+                <div className="space-y-1.5">
+                  {card.examples.slice(0, 1).map((ex, idx) => (
+                    <div key={idx} className="space-y-1.5">
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-crimson-border/60 bg-crimson-soft px-2.5 py-1.5 text-xs leading-relaxed text-crimson-ink">
+                        <RiCloseCircleLine className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                        <span className="line-clamp-2">{ex.bad}</span>
+                      </div>
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-moss-border/60 bg-moss-soft px-2.5 py-1.5 text-xs leading-relaxed text-moss-ink">
+                        <RiCheckboxCircleLine
+                          className="mt-0.5 size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="line-clamp-2">{ex.good}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Top-1 Workspace Directory Bookshelf (compact preview of top folders + expandable drawer) */}
+              {bookshelf && card.entries && card.entries.length > 0 && (
+                <div className="space-y-1">
+                  {card.entries.slice(0, 8).map((entry) => {
+                    const subdir = entry.dir ?? entry.name.replace(/\/$/, '')
+                    return (
+                      <div
+                        key={entry.name}
+                        className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-1.5 text-xs transition-colors hover:bg-primary-soft/60"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-mono font-semibold text-foreground">
+                          <RiFolder3Line
+                            className="size-3.5 shrink-0 text-primary"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{entry.name}</span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+                          <span className="truncate">{entry.note}</span>
+                          <span className="rounded-full border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground tabular-nums">
+                            {entry.count}
+                          </span>
+                          <MossTooltip content={`在 Finder 中打开 ${entry.name}`}>
+                            <button
+                              type="button"
+                              aria-label={`在 Finder 中打开 ${entry.name}`}
+                              onClick={(e) => void handleOpenFinder(subdir, e)}
+                              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-card hover:text-primary"
+                            >
+                              <RiFolderOpenLine className="size-3" aria-hidden="true" />
+                            </button>
+                          </MossTooltip>
+                        </span>
+                      </div>
+                    )
+                  })}
+                  {card.entries.length > 8 && (
+                    <div className="pt-1 text-center text-[11px] font-medium text-brand-accent-text">
+                      点击查看全部 {card.entries.length} 个目录…
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Optional Compact Footer */}
+              {!bookshelf && (
+                <div className="flex items-center justify-between border-t border-border/80 pt-2 text-[11px] text-subtle">
+                  <span className="truncate">{card.meta || (editable ? '支持 Markdown 编辑' : '只读')}</span>
+                  <span className="shrink-0 font-medium text-brand-accent-text">
+                    {editable ? '阅读 / 编辑' : '阅读全文'}
+                  </span>
+                </div>
+              )}
+            </article>
+          )
+        })}
+      </div>
+
+      {/* Wide Markdown Reader & Editor DetailSheet (auto-expands in split mode) */}
+      <DetailSheet
+        open={selectedCard !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedCard(null)
+        }}
+        size={selectedEditable && editorMode === 'split' ? 'split' : 'wide'}
+        leadingIcon={
+          selectedCard && (
+            <span
+              className={[
+                'inline-flex size-9 items-center justify-center rounded-[var(--r-card)] border',
+                isSecurityCard(selectedCard)
+                  ? 'border-crimson-border bg-crimson-soft text-crimson-ink'
+                  : isWorkspaceIndexCard(selectedCard)
+                    ? 'border-primary-border bg-primary-soft text-primary-ink'
+                    : isChannelRoleCard(selectedCard)
+                      ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
+                      : 'border-moss-border bg-moss-soft text-moss-ink',
+              ].join(' ')}
+            >
+              {isSecurityCard(selectedCard) ? (
+                <RiShieldKeyholeLine className="size-4" aria-hidden="true" />
+              ) : isWorkspaceIndexCard(selectedCard) ? (
+                <RiFolder3Line className="size-4" aria-hidden="true" />
+              ) : isChannelRoleCard(selectedCard) ? (
+                <RiHashtag className="size-4" aria-hidden="true" />
+              ) : (
+                <RiUserHeartLine className="size-4" aria-hidden="true" />
+              )}
+            </span>
+          )
+        }
+        title={
+          selectedCard ? (
+            <>
+              <span className="truncate">{selectedCard.title}</span>
+              {isDirty && (
+                <StatusPill tone="amber" size="xs" dot>
+                  未保存
+                </StatusPill>
+              )}
+            </>
+          ) : (
+            ''
+          )
+        }
+        description={
+          selectedCard ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground">
+              <span className="font-medium text-foreground/85">{selectedCard.badge}</span>
+              <span aria-hidden="true" className="text-border-control">
+                ·
+              </span>
+              {selectedCard.rel_path ? (
+                <MossTooltip content="点击复制文档路径">
+                  <button
+                    type="button"
+                    onClick={() => copyPath(selectedCard.rel_path!)}
+                    className="inline-flex max-w-[220px] cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                  >
+                    <span className="truncate">{selectedCard.rel_path}</span>
+                    <RiFileCopyLine className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+                  </button>
+                </MossTooltip>
+              ) : (
+                <span className="font-mono text-[11px]">
+                  {selectedCard.home_display || selectedCard.kind}
+                </span>
+              )}
+              {!isWorkspaceIndexCard(selectedCard) && (
+                <>
+                  <span aria-hidden="true" className="text-border-control">
+                    ·
+                  </span>
+                  <span>{selectedEditable ? '可编辑 Markdown' : '只读受保护'}</span>
+                </>
+              )}
+            </div>
+          ) : undefined
+        }
+        headerExtra={
+          selectedCard && isWorkspaceIndexCard(selectedCard) ? (
+            <button
+              type="button"
+              disabled={openingFinder}
+              onClick={() => void handleOpenFinder(undefined)}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RiFolderOpenLine className="size-3.5" aria-hidden="true" />
+              <span>在 Finder 中打开</span>
+            </button>
+          ) : selectedEditable ? (
+            <div className="hidden sm:block">
+              <AdaptiveTabSwitch
+                size="sm"
+                variant="segmented"
+                label="文档视图模式"
+                items={MARKDOWN_MODE_ITEMS}
+                value={editorMode}
+                onChange={setEditorMode}
+              />
+            </div>
+          ) : undefined
+        }
+        footer={
+          selectedEditable ? (
+            <>
+              <button
+                type="button"
+                disabled={!isDirty || saving}
+                onClick={() => void handleSave()}
+                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RiSave3Line className="size-3.5" aria-hidden="true" />
+                <span>{saving ? '保存中…' : '保存更改'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCard(null)}
+                className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] border border-border bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                关闭
+              </button>
+              <span className="text-[11px] text-subtle">自动保留 YAML 前置元数据并重建索引</span>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSelectedCard(null)}
+              className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+            >
+              关闭
+            </button>
+          )
+        }
+      >
+        {selectedCard && (
+          <div className="space-y-4">
+            {isSecurityCard(selectedCard) && (
+              <div className="flex items-start gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft p-3 text-xs leading-relaxed text-crimson-ink">
+                <RiLock2Line className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <div>
+                  只读安全骨架 · 不可由 Web 或 Agent 改写。系统升级时自动保持最新，确保隔离与审批底线永不被篡改。
+                </div>
+              </div>
+            )}
+
+            {selectedEditable && (
+              <div className="sm:hidden">
+                <AdaptiveTabSwitch
+                  size="sm"
+                  variant="segmented"
+                  label="文档视图模式"
+                  items={MARKDOWN_MODE_ITEMS}
+                  value={editorMode}
+                  onChange={setEditorMode}
+                />
+              </div>
+            )}
+
+            {!isWorkspaceIndexCard(selectedCard) && (
+              <MarkdownEditor
+                value={draft}
+                onChange={setDraft}
+                editable={selectedEditable}
+                mode={editorMode}
+                onModeChange={setEditorMode}
+                hideModeBar
+                onSaveShortcut={() => void handleSave()}
+              />
+            )}
+
+            {selectedCard.examples && selectedCard.examples.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="text-xs font-semibold text-muted-foreground">
+                  正反语料对照（moss-voice）
+                </div>
+                <div className="space-y-3">
+                  {selectedCard.examples.map((ex, idx) => (
+                    <div
+                      key={idx}
+                      className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3"
+                    >
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-crimson-border/60 bg-crimson-soft px-3 py-2 text-xs leading-relaxed text-crimson-ink">
+                        <RiCloseCircleLine className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="mb-0.5 text-[11px] font-semibold">反例 · AI 客服腔</div>
+                          <div>{ex.bad}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-start gap-2 rounded-[var(--r-control-sm)] border border-moss-border/60 bg-moss-soft px-3 py-2 text-xs leading-relaxed text-moss-ink">
+                        <RiCheckboxCircleLine
+                          className="mt-0.5 size-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <div>
+                          <div className="mb-0.5 text-[11px] font-semibold">
+                            正例 · {botName} 口吻
+                          </div>
+                          <div>{ex.good}</div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {selectedCard.entries && selectedCard.entries.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="font-semibold">工作空间全部子目录</span>
+                  {selectedCard.home_display && (
+                    <span className="font-mono text-[11px] text-subtle">
+                      {selectedCard.home_display}
+                    </span>
+                  )}
+                </div>
+                <div className="divide-y divide-border overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
+                  {selectedCard.entries.map((entry) => {
+                    const subdir = entry.dir ?? entry.name.replace(/\/$/, '')
+                    return (
+                      <div
+                        key={entry.name}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-mono font-semibold text-foreground">
+                            <RiFolder3Line
+                              className="size-3.5 shrink-0 text-primary"
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{entry.name}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+                            {entry.note}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <StatusPill tone="neutral" size="xs" mono>
+                            {entry.count} 项
+                          </StatusPill>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenFinder(subdir)}
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                          >
+                            <RiFolderOpenLine className="size-3" aria-hidden="true" />
+                            <span>打开</span>
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+      </DetailSheet>
+    </div>
+  )
+}

@@ -13,11 +13,11 @@ import SwiftUI
 ///          [--said <find --json file>] [--expand-older] [--expand-archived] [--provider live|restart [--provider-host h]] [--restarting <id>] [--provider-plan SLOT] [--provider-card-width N] [--restart-result starting|queued|refused|restarted] [--restore working|done|partial] [--failure <id>:<reason>]
 ///          [--form new|note|close|message|rename|end-archive [--form-name <name>]]
 ///          [--access-lost] [--folders [query]] [--archive-action unarchive|clean-all|restart-stale [--action-session <id>]]
-///          [--settings general|menuBar|mo|notifications|shortcuts|permissions|moss|about [--daemon running|stopped|unknown] [--moss running|restarted|off|failing|nodaemon] [--grants mixed|allowed] [--aliases <alias ls --json file>] [--auth allowed|denied|unavailable] [--pet-on [--voice off|chime|speak]] [--height pt]]
+///          [--settings general|menuBar|mo|notifications|shortcuts|permissions|moss|slack|about [--daemon running|stopped|unknown] [--moss running|restarted|off|failing|nodaemon] [--moss-backend claude|agy] [--moss-mode steward|host] [--moss-tcc-missing] [--slack-connected|--slack-disconnected|--slack-keychain-locked] [--grants mixed|allowed] [--aliases <alias ls --json file>] [--auth allowed|denied|unavailable] [--pet-on [--voice off|chime|speak]] [--height pt]]
 ///          [--asks <ask list --json file> [--ask <id>[,<id>…]] [--choose <label>]… [--write [text]] [--focus <id>]
 ///                  [--page queue] [--waiting-input <session id>] [--bubble <id>] [--hover-option <label>] [--answer answered|late|not-waiting|refused]
 ///                  [--click x,y]] [--press x,y [--command k]]
-///          [--moss-guide] [--page moss [--moss-chat <moss chat --json file>] [--moss running|thinking|waiting|queued|stuck|blocked|api|off|offline|failing|nodaemon] [--moss-typing [text]]]
+///          [--moss-guide] [--page moss [--moss-chat <moss chat --json file>] [--moss running|thinking|waiting|queued|stuck|blocked|api|off|offline|failing|nodaemon] [--moss-backend claude|agy] [--moss-mode steward|host] [--moss-tcc-missing] [--moss-typing [text]]]
 ///
 /// `--asks`: the answer area from demo questions (`--ask` keeps one). `--click x,y` clicks the
 /// rendered panel at that point (points from its top-left corner) before the picture is taken, and
@@ -44,9 +44,18 @@ enum Render {
             icon(state, args: args, out: out)
             return
         }
-        guard let demo = value("--demo"), let data = FileManager.default.contents(atPath: demo) else {
+        if args.contains("--brand-showcase") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            drawBrandShowcase(dark: args.contains("--dark"), out: out)
+            exit(0)
+        }
+        guard let demo = value("--demo"), var data = FileManager.default.contents(atPath: demo) else {
             FileHandle.standardError.write(Data("--render needs --demo <ls --json file>\n".utf8))
             exit(2)
+        }
+        if args.contains("--mix-agents") {
+            data = DemoRunner.withMixedAgents(data)
         }
         if let now = value("--now"), let date = ISO8601DateFormatter().date(from: now) {
             L.clock = { date }
@@ -56,18 +65,25 @@ enum Render {
         var askData = value("--asks").flatMap { FileManager.default.contents(atPath: $0) }
         if let keep = value("--ask"), let data = askData { askData = DemoRunner.keep(keep, in: data) }
         let mossChat = value("--moss-chat").flatMap { FileManager.default.contents(atPath: $0) }
+        let mossBackend = AgentKind(config: value("--moss-backend"))
+        let mossMode = MossMode(config: value("--moss-mode"))
+        let mossTccAccess: Bool? = args.contains("--moss-tcc-missing") ? false : nil
         let runner = DemoRunner(sessions: value("--page") == "moss" || args.contains("--moss") ? DemoRunner.withMoss(data) : data, asks: askData,
-                                answer: value("--answer"), mossChat: mossChat, moss: value("--moss"), restartResult: value("--restart-result"), rebuildResult: value("--rebuild-result"),
+                                answer: value("--answer"), mossChat: mossChat, moss: value("--moss"),
+                                mossBackend: mossBackend.rawValue, mossMode: mossMode.rawValue, mossTccAccess: mossTccAccess,
+                                restartResult: value("--restart-result"), rebuildResult: value("--rebuild-result"),
                                 queueReason: value("--queue-reason"), cancelReason: value("--cancel-reason"),
                                 restartDelay: value("--restart-delay").flatMap(Double.init) ?? 0,
                                 rebuildDelay: value("--rebuild-delay").flatMap(Double.init) ?? 0,
                                 restoreReason: value("--restore-reason"),
-                                said: value("--said").flatMap { FileManager.default.contents(atPath: $0) })
+                                said: value("--said").flatMap { FileManager.default.contents(atPath: $0) },
+                                defaultAgent: value("--default-agent") ?? AgentKind.claude.rawValue)
         ClickTargets.shared.enabled = args.contains("--click")
         let model = AppModel(client: MossClient(executable: "/demo/cc-moss", runner: runner), terminals: terminals(args), providerDefaults: nil)
         let done = DispatchSemaphore(value: 0)
         Task { @MainActor in
             await model.loadNow()
+            await model.loadDefaultAgent()
             if let action = value("--directory-action"), let session = value("--action-session").flatMap(model.session) ?? model.sessions.first {
                 switch action {
                 case "restore": model.restore(session)
@@ -395,6 +411,10 @@ enum Render {
             case "new":
                 model.startNewSession(workspaceOverride: args.contains("--new-check") ? "" : nil)
                 if let name = value("--form-name") { model.newDraft.name = name; model.newDraft.nameEdited = true }
+                if let formAgent = value("--form-agent") {
+                    model.newDraft.agent = AgentKind(config: formAgent)
+                    model.newDraft.agentTouched = true
+                }
                 for _ in 0..<100 where model.newDraft.checkingDirectory { try? await Task.sleep(for: .milliseconds(20)) }
                 if args.contains("--new-submit") {
                     let opened = await model.submitNewSession()
@@ -462,7 +482,7 @@ enum Render {
                 let dark = args.contains("--dark")
                 let graphic = MossScreenCard.make(command: command, text: m.text)
                 let card = MossTerminalCard(command: command, text: m.text, graphic: graphic, raw: args.contains("--raw"))
-                    .frame(width: 362)
+                    .frame(width: Theme.pageWidth - 58)
                     .padding(16)
                     .background(Theme.surface(dark ? .dark : .light))
                 drawView(card.fixedSize(horizontal: false, vertical: true), dark: dark, out: out)
@@ -509,16 +529,94 @@ enum Render {
                 // `--moss running|restarted|off|failing|nodaemon`: the Moss card with that status.
                 let since = Date().addingTimeInterval(-2 * 3600 - 300)
                 let mossDemo: MossCheck? = switch value("--moss") {
-                case "running": .known(MossStatus(enabled: true, running: true, since: since, home: "/Users/demo/.local/state/cc-moss/moss"))
-                case "restarted": .known(MossStatus(enabled: true, running: true, since: since, restarts: 1, home: "/Users/demo/.local/state/cc-moss/moss"))
-                case "off": .known(MossStatus(enabled: false, running: false))
+                case "running": .known(MossStatus(enabled: true, running: true, since: since, home: "/Users/demo/.local/state/cc-moss/moss",
+                                                  backend: mossBackend, mode: mossMode, tccDocumentsAccess: mossTccAccess))
+                case "restarted": .known(MossStatus(enabled: true, running: true, since: since, restarts: 1, home: "/Users/demo/.local/state/cc-moss/moss",
+                                                    backend: mossBackend, mode: mossMode, tccDocumentsAccess: mossTccAccess))
+                case "off": .known(MossStatus(enabled: false, running: false,
+                                              backend: mossBackend, mode: mossMode, tccDocumentsAccess: mossTccAccess))
                 case "failing": .known(MossStatus(enabled: true, running: false,
-                                                  lastError: "Claude Code exited right after it started"))
-                case "nodaemon": .known(MossStatus(enabled: true, running: false, daemonRunning: false))
+                                                  lastError: "Claude Code exited right after it started",
+                                                  backend: mossBackend, mode: mossMode, tccDocumentsAccess: mossTccAccess))
+                case "nodaemon": .known(MossStatus(enabled: true, running: false, daemonRunning: false,
+                                                   backend: mossBackend, mode: mossMode, tccDocumentsAccess: mossTccAccess))
                 default: nil
                 }
+                // `--slack-connected` / `--slack-disconnected` / `--slack-keychain-locked`:
+                // demo fixtures for Settings › Slack (public-safe placeholder workspace & IDs only).
+                let slackDemo: SlackSettingsDemo? = {
+                    if args.contains("--slack-keychain-locked") {
+                        return SlackSettingsDemo(
+                            status: .known(SlackStatus(
+                                connected: false,
+                                workspaceName: "demo-workspace",
+                                ownerUserId: "U0123456789",
+                                ownerUsername: "alice",
+                                keychainLocked: true
+                            )),
+                            config: SlackConfigSnapshot(
+                                enabled: true,
+                                ownerUserId: "U0123456789",
+                                allowDm: true,
+                                allowedUserIds: [],
+                                allowedChannelIds: [],
+                                alertTarget: "",
+                                presenceRoute: true,
+                                awayAfterMinutes: 10,
+                                forwardAsk: true,
+                                allowHostCommands: false
+                            ),
+                            mossMode: mossMode
+                        )
+                    }
+                    if args.contains("--slack-disconnected") {
+                        return SlackSettingsDemo(
+                            status: .known(SlackStatus(connected: false)),
+                            config: SlackConfigSnapshot(
+                                enabled: false,
+                                ownerUserId: "",
+                                allowDm: true,
+                                allowedUserIds: [],
+                                allowedChannelIds: [],
+                                alertTarget: "",
+                                presenceRoute: false,
+                                awayAfterMinutes: 10,
+                                forwardAsk: false,
+                                allowHostCommands: false
+                            ),
+                            mossMode: mossMode
+                        )
+                    }
+                    if args.contains("--slack-connected") || page == .slack {
+                        return SlackSettingsDemo(
+                            status: .known(SlackStatus(
+                                connected: true,
+                                workspaceName: "demo-workspace",
+                                botUserId: "U0987654321",
+                                botName: "moss",
+                                ownerUserId: "U0123456789",
+                                ownerUsername: "alice",
+                                ownerDisplayName: "Alice"
+                            )),
+                            config: SlackConfigSnapshot(
+                                enabled: true,
+                                ownerUserId: "U0123456789",
+                                allowDm: true,
+                                allowedUserIds: [],
+                                allowedChannelIds: ["C0123456789"],
+                                alertTarget: "",
+                                presenceRoute: true,
+                                awayAfterMinutes: 10,
+                                forwardAsk: true,
+                                allowHostCommands: false
+                            ),
+                            mossMode: mossMode
+                        )
+                    }
+                    return nil
+                }()
                 drawSettings(model: model, tab: page, aliasDemo: aliasDemo, daemonDemo: daemonDemo, mossDemo: mossDemo,
-                             dark: args.contains("--dark"),
+                             slackDemo: slackDemo, dark: args.contains("--dark"),
                              height: value("--height").flatMap(Double.init), out: out)
             } else {
                 // `--hover`: the pointer on the selected row; `--menu`: a menu open
@@ -720,11 +818,23 @@ enum Render {
         app.run()
     }
 
+    /// Direction B visual showcase: optical size ladder (12–32 pt), brand tiles,
+    /// monochrome session badges, and both sliding switch styles.
+    @MainActor private static func drawBrandShowcase(dark: Bool, out: String) {
+        let showcase = BrandIconShowcase()
+            .padding(20)
+            .background(Theme.surface(dark ? .dark : .light))
+            .fixedSize()
+        drawView(showcase, dark: dark, out: out)
+    }
+
     /// `height`: a taller window than the default, to see a long page whole.
     @MainActor private static func drawSettings(model: AppModel, tab: SettingsView.Tab, aliasDemo: AliasList?,
-                                                daemonDemo: DaemonCheck? = nil, mossDemo: MossCheck? = nil, dark: Bool,
+                                                daemonDemo: DaemonCheck? = nil, mossDemo: MossCheck? = nil,
+                                                slackDemo: SlackSettingsDemo? = nil, dark: Bool,
                                                 height: Double?, out: String) {
-        let root = SettingsView(model: model, tab: tab, aliasDemo: aliasDemo, daemonDemo: daemonDemo, mossDemo: mossDemo)
+        let root = SettingsView(model: model, tab: tab, aliasDemo: aliasDemo, daemonDemo: daemonDemo,
+                                mossDemo: mossDemo, slackDemo: slackDemo)
             .environment(\.colorScheme, dark ? .dark : .light)
         let host = NSHostingView(rootView: root)
         var size = host.fittingSize
@@ -966,17 +1076,31 @@ actor DemoRunner: CommandRunner {
     var restoreReason: String?
     /// `--said <file>`: what `find --json` answers (F44); none: nothing found.
     var said: Data?
+    /// `--default-agent claude|agy`: what `config get sessions.default_agent` answers.
+    var defaultAgent: String = AgentKind.claude.rawValue
+    /// `--moss-backend claude|agy`: what `config get moss.backend` and `moss status` answer.
+    var mossBackend: String = AgentKind.claude.rawValue
+    /// `--moss-mode steward|host`: what `config get moss.mode` and `moss status` answer.
+    var mossMode: String = MossMode.steward.rawValue
+    /// `--moss-tcc-missing`: optional `tcc_documents_access` flag in `moss status --json`.
+    var mossTccAccess: Bool?
 
     init(sessions: Data, asks: Data? = nil, answer: String? = nil, mossChat: Data? = nil,
-         moss: String? = nil, restartResult: String? = nil, rebuildResult: String? = nil,
+         moss: String? = nil, mossBackend: String = AgentKind.claude.rawValue,
+         mossMode: String = MossMode.steward.rawValue, mossTccAccess: Bool? = nil,
+         restartResult: String? = nil, rebuildResult: String? = nil,
          queueReason: String? = nil, cancelReason: String? = nil,
-         restartDelay: Double = 0, rebuildDelay: Double = 0, restoreReason: String? = nil, said: Data? = nil) {
+         restartDelay: Double = 0, rebuildDelay: Double = 0, restoreReason: String? = nil,
+         said: Data? = nil, defaultAgent: String = AgentKind.claude.rawValue) {
         self.sessions = sessions
         self.said = said
         self.asks = asks
         self.answer = answer
         self.mossChat = mossChat
         self.moss = moss
+        self.mossBackend = mossBackend
+        self.mossMode = mossMode
+        self.mossTccAccess = mossTccAccess
         self.restartResult = restartResult
         self.rebuildResult = rebuildResult
         self.queueReason = queueReason
@@ -984,6 +1108,7 @@ actor DemoRunner: CommandRunner {
         self.restartDelay = restartDelay
         self.rebuildDelay = rebuildDelay
         self.restoreReason = restoreReason
+        self.defaultAgent = defaultAgent
     }
 
     func run(_ executable: String, _ arguments: [String], timeout: Double) async throws -> CommandResult {
@@ -1012,6 +1137,7 @@ actor DemoRunner: CommandRunner {
             newCalls.append(arguments)
             print("cc-moss " + arguments.map(Self.quoted).joined(separator: " "))
             let directory = arguments.firstIndex(of: "-C").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "/demo/project"
+            let agent = arguments.firstIndex(of: "--agent").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? defaultAgent
             let name = arguments.count > 1 ? arguments[1] : "demo"
             var top = try JSONSerialization.jsonObject(with: sessions) as? [String: Any] ?? [:]
             let mode = top["new_mode"] as? String ?? "starting"
@@ -1020,13 +1146,13 @@ actor DemoRunner: CommandRunner {
             let connection = ["session_id": "$123", "pane_id": "%123", "socket": "/demo/isolated-socket"]
             if mode == "registered" {
                 var rows = top["sessions"] as? [[String: Any]] ?? []
-                rows.append(["id": "FRESH", "session_id": identity, "name": name + "-2", "cwd": directory,
+                rows.append(["id": "FRESH", "agent": agent, "session_id": identity, "name": name + "-2", "cwd": directory,
                              "status": "running", "busy": false, "last_active_at": "2026-10-22T12:01:00Z", "notes": [:], "tmux": connection])
                 top["sessions"] = rows
                 sessions = try JSONSerialization.data(withJSONObject: top)
             }
             let receipt: [String: Any] = ["schema": 1, "result": mode == "unconfirmed" ? "unconfirmed" : "starting", "session_id": identity,
-                                           "name": name + "-2", "cwd": directory, "slot_id": NSNull(),
+                                           "agent": agent, "name": name + "-2", "cwd": directory, "slot_id": NSNull(),
                                            "tmux": mode == "unconfirmed" ? NSNull() : connection as Any]
             return CommandResult(status: 0, stdout: try JSONSerialization.data(withJSONObject: receipt), stderr: "")
         }
@@ -1111,6 +1237,21 @@ actor DemoRunner: CommandRunner {
             return ok(String(decoding: try JSONSerialization.data(withJSONObject: ["schema": 1, "results": results]), as: UTF8.self))
         }
         switch Array(arguments.prefix(2)) {
+        case ["config", "get"] where arguments.count >= 3 && arguments[2] == AgentKind.defaultAgentConfigKey:
+            return ok(#"{"schema":1,"ok":true,"key":"sessions.default_agent","value":"\#(defaultAgent)"}"#)
+        case ["config", "set"] where arguments.count >= 4 && arguments[2] == AgentKind.defaultAgentConfigKey:
+            defaultAgent = arguments[3]
+            return ok(#"{"schema":1,"ok":true,"key":"sessions.default_agent","value":"\#(defaultAgent)"}"#)
+        case ["config", "get"] where arguments.count >= 3 && arguments[2] == AgentKind.mossBackendConfigKey:
+            return ok(#"{"schema":1,"ok":true,"key":"moss.backend","value":"\#(mossBackend)"}"#)
+        case ["config", "set"] where arguments.count >= 4 && arguments[2] == AgentKind.mossBackendConfigKey:
+            mossBackend = arguments[3]
+            return ok(#"{"schema":1,"ok":true,"key":"moss.backend","value":"\#(mossBackend)"}"#)
+        case ["config", "get"] where arguments.count >= 3 && arguments[2] == MossMode.configKey:
+            return ok(#"{"schema":1,"ok":true,"key":"moss.mode","value":"\#(mossMode)"}"#)
+        case ["config", "set"] where arguments.count >= 4 && arguments[2] == MossMode.configKey:
+            mossMode = arguments[3]
+            return ok(#"{"schema":1,"ok":true,"key":"moss.mode","value":"\#(mossMode)"}"#)
         case ["ask", "list"]:
             return CommandResult(status: 0, stdout: asks ?? Data(#"{"schema":1,"asks":[]}"#.utf8), stderr: "")
         case ["ask", "take"]:
@@ -1126,7 +1267,9 @@ actor DemoRunner: CommandRunner {
             top["messages"] = Array(list.suffix(n))
             return CommandResult(status: 0, stdout: (try? JSONSerialization.data(withJSONObject: top)) ?? all, stderr: "")
         case ["moss", "status"]:
-            return ok(Self.mossStatus(moss))
+            return ok(Self.mossStatus(moss, backend: mossBackend, mode: mossMode, tccAccess: mossTccAccess))
+        case ["moss", "restart"]:
+            return ok("")
         case ["moss", "say"]:
             print("cc-moss " + arguments.map(Self.quoted).joined(separator: " "))
             fflush(stdout)
@@ -1168,10 +1311,21 @@ actor DemoRunner: CommandRunner {
     }
 
     /// `moss status --json` for a demo state, Moss started 2 hours 5 minutes before `L.clock()`.
-    static func mossStatus(_ state: String?) -> String {
+    static func mossStatus(_ state: String?, backend: String = AgentKind.claude.rawValue,
+                           mode: String = MossMode.steward.rawValue, tccAccess: Bool? = nil) -> String {
         let f = ISO8601DateFormatter()
         let since = f.string(from: L.clock().addingTimeInterval(-2 * 3600 - 300))
-        let up = #""schema":1,"enabled":true,"running":true,"since":"\#(since)","restarts":0,"daemon_running":true,"account":"subscription""#
+        let patrolAt = f.string(from: L.clock().addingTimeInterval(-4 * 60))
+        let tccField = tccAccess.map { #","tcc_documents_access":\#($0 ? "true" : "false")"# } ?? ""
+        let kubeField: String = {
+            guard mode == MossMode.host.rawValue else { return "" }
+            let approvals = state == "waiting" ? 2 : 0
+            let connected = state != "offline" && state != "off" && state != "nodaemon" && state != "failing"
+            let workers = connected ? 1 : 0
+            return #","kube":{"bot_name":"Moss","slack_enabled":true,"slack_connected":\#(connected ? "true" : "false"),"slack_workspace":"Acme Workspace","slack_file_scopes_ready":true,"slack_keychain_locked":false,"todos_doing":2,"todos_open":5,"pending_approvals":\#(approvals),"warm_workers":\#(workers),"warm_worker_max_mins":14,"patrol_last_at":"\#(patrolAt)","patrol_quiet_hours":false,"patrol_quiet_window":"23:00-08:00","patrol_quota_state":"ok","tracked_sessions":13,"nudged_count":148,"archived_count":32,"hourly_activity":[4,6,2,1,0,0,2,5,9,14,20,16,12,18,11,8,13,9,6,10,12,8,5,3],"has_memory_file":true,"memory_pct":34,"indexed_docs":27,"journal_entries":19}"#
+        }()
+        let meta = #","backend":"\#(backend)","mode":"\#(mode)"\#(tccField)\#(kubeField)"#
+        let up = #""schema":1,"enabled":true,"running":true,"since":"\#(since)","restarts":0,"daemon_running":true,"account":"subscription"\#(meta)"#
         return switch state {
         case "thinking": "{\(up),\"activity\":\"thinking\",\"queued\":0}"
         case "queued": "{\(up),\"activity\":\"thinking\",\"queued\":2}"
@@ -1179,10 +1333,10 @@ actor DemoRunner: CommandRunner {
         case "api": "{\(up.replacingOccurrences(of: "subscription", with: "api")),\"activity\":\"idle\",\"queued\":0}"
         case "stuck": "{\(up),\"activity\":\"idle\",\"queued\":1,\"input_busy\":true}"
         case "blocked": "{\(up),\"activity\":\"blocked\",\"blocked\":{\"kind\":\"bypass_warning\",\"since\":\"\(since)\"},\"queued\":2}"
-        case "off": #"{"schema":1,"enabled":false,"running":false,"activity":"off","queued":0}"#
-        case "offline": #"{"schema":1,"enabled":true,"running":false,"activity":"offline","queued":0}"#
-        case "failing": #"{"schema":1,"enabled":true,"running":false,"last_error":"Claude Code exited right after it started","activity":"offline","queued":0}"#
-        case "nodaemon": #"{"schema":1,"enabled":true,"running":false,"daemon_running":false,"activity":"offline","queued":0}"#
+        case "off": #"{"schema":1,"enabled":false,"running":false,"activity":"off","queued":0\#(meta)}"#
+        case "offline": #"{"schema":1,"enabled":true,"running":false,"activity":"offline","queued":0\#(meta)}"#
+        case "failing": #"{"schema":1,"enabled":true,"running":false,"last_error":"Claude Code exited right after it started","activity":"offline","queued":0\#(meta)}"#
+        case "nodaemon": #"{"schema":1,"enabled":true,"running":false,"daemon_running":false,"activity":"offline","queued":0\#(meta)}"#
         default: "{\(up),\"activity\":\"idle\",\"queued\":0}"
         }
     }
@@ -1218,10 +1372,89 @@ actor DemoRunner: CommandRunner {
         return (try? JSONSerialization.data(withJSONObject: top)) ?? data
     }
 
+    /// Mixes Claude Code and Antigravity (`agy`) sessions into a demo snapshot and enables
+    /// new-session capabilities so `--mix-agents` renders both mixed rows and the `+ New Session` form.
+    static func withMixedAgents(_ data: Data) -> Data {
+        guard var top = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var list = top["sessions"] as? [[String: Any]] else { return data }
+        for i in list.indices {
+            list[i]["agent"] = i.isMultiple(of: 2) ? AgentKind.claude.rawValue : AgentKind.agy.rawValue
+            if list[i]["working_directory"] == nil, let cwd = list[i]["cwd"] as? String {
+                list[i]["working_directory"] = ["ok": true, "canonical": cwd, "source_resolved": true]
+            }
+        }
+        top["sessions"] = list
+        if top["capabilities"] == nil {
+            top["capabilities"] = [
+                "working_directory": 1,
+                "new_receipt": 1,
+                "exact_restore": 1,
+                "record_target": 1,
+                "agents": [AgentKind.claude.rawValue, AgentKind.agy.rawValue],
+            ] as [String: Any]
+        }
+        return (try? JSONSerialization.data(withJSONObject: top)) ?? data
+    }
+
     /// As a shell would need it.
     static func quoted(_ arg: String) -> String {
         let plain = arg.allSatisfy { $0.isLetter || $0.isNumber || "-_./:=,".contains($0) }
         return plain && !arg.isEmpty ? arg : "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+/// Off-screen showcase for Direction B vector icons, tiles, monochrome badges, and sliding switches.
+private struct BrandIconShowcase: View {
+    @State private var formAgent: AgentKind = .agy
+    @State private var settingsAgent: AgentKind = .claude
+    private let sizes: [CGFloat] = [12, 14, 16, 18, 22, 32]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Direction B · Official Fill Vector Assets")
+                .font(.system(size: 14, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 16) {
+                    Text("Glyph").font(.system(size: 11, design: .monospaced)).foregroundStyle(.tertiary).frame(width: 56, alignment: .leading)
+                    ForEach(sizes, id: \.self) { size in
+                        Text("\(Int(size))pt").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary).frame(width: 36)
+                    }
+                    Text("22pt Tile").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary).frame(width: 58)
+                }
+                ForEach(BrandGlyph.allCases, id: \.self) { glyph in
+                    HStack(spacing: 16) {
+                        Text(glyph.rawValue).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                        ForEach(sizes, id: \.self) { size in
+                            BrandGlyphMark(glyph: glyph, size: size)
+                                .foregroundStyle(.primary)
+                                .frame(width: 36, height: 34)
+                        }
+                        BrandTile(glyph, size: 22)
+                            .frame(width: 58, height: 34)
+                    }
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.03)))
+
+            HStack(spacing: 10) {
+                Text("Row Badges").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                AgentMicroBadge(agent: .claude)
+                AgentMicroBadge(agent: .agy)
+                AgentMicroBadge(agent: .claude, showLabel: false)
+                AgentMicroBadge(agent: .agy, showLabel: false)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("New Session Sliding Switch").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                AgentSlidingSwitch(selection: $formAgent, style: .form)
+                    .frame(width: 280)
+                Text("Settings › General Compact Switch").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                AgentSlidingSwitch(selection: $settingsAgent, style: .compact)
+            }
+        }
+        .frame(width: 440, alignment: .leading)
     }
 }
 

@@ -28,6 +28,20 @@ fn old_path(home: &Path) -> PathBuf {
 pub const FROM_YOU: &str = "you";
 pub const FROM_MOSS: &str = "moss";
 pub const FROM_EVENTS: &str = "events";
+/// Inbound Slack messages: deliberately distinct from [`FROM_YOU`] so Slack
+/// messages can NEVER satisfy local `[[confirm:]]` / `purge` consent checks.
+pub const FROM_SLACK_OWNER: &str = "slack-owner";
+pub const FROM_SLACK_CHANNEL: &str = "slack-channel";
+
+/// Whether `from` represents a human-initiated turn (local desktop/CLI user or
+/// Slack Owner / Channel user) whose delivery state (`queued`/`sent`/`failed`/`replied`)
+/// and non-silent fallback receipts should be tracked.
+///
+/// SECURITY: Local consent verification (`cmd/act.rs::consent`) MUST continue
+/// checking `== FROM_YOU` strictly and NEVER use this helper.
+pub fn is_human_sender(from: &str) -> bool {
+    matches!(from, FROM_YOU | FROM_SLACK_OWNER | FROM_SLACK_CHANNEL)
+}
 
 /// One line of chat.jsonl: a message, or (with `state`) what became of an
 /// earlier message of yours. Unknown fields are ignored.
@@ -72,6 +86,9 @@ pub struct Line {
     /// That command is not run from the panel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// Slack emoji reactions requested by Moss (`[[react:]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<String>,
 }
 
 impl Line {
@@ -238,7 +255,7 @@ fn fold_lines(lines: &[Line], limit: usize) -> Vec<Shown> {
             refused: l.refused,
         });
     }
-    for s in shown.iter_mut().filter(|s| s.from == FROM_YOU) {
+    for s in shown.iter_mut().filter(|s| is_human_sender(&s.from)) {
         let (state, error) = match states.get(&s.id) {
             _ if replied.contains(&s.id) => ("replied".to_string(), None),
             Some((state, error)) => (state.clone(), error.clone()),
@@ -253,10 +270,19 @@ fn fold_lines(lines: &[Line], limit: usize) -> Vec<Shown> {
 
 /// Your messages that went in and got no reply (state `sent`).
 pub fn unanswered(home: &Path) -> Vec<String> {
+    unanswered_turns(home)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Human-initiated messages (`you`, `slack-owner`, `slack-channel`) that went
+/// in and got no reply (`state == "sent"`), preserving each message's original `from`.
+pub fn unanswered_turns(home: &Path) -> Vec<(String, String)> {
     fold(home, usize::MAX)
         .into_iter()
-        .filter(|m| m.from == FROM_YOU && m.state.as_deref() == Some("sent"))
-        .map(|m| m.id)
+        .filter(|m| is_human_sender(&m.from) && m.state.as_deref() == Some("sent"))
+        .map(|m| (m.id, m.from))
         .collect()
 }
 
@@ -595,5 +621,34 @@ mod tests {
         let shown = fold(h, 3);
         let ids: Vec<&str> = shown.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["01999", "02000", "new"]);
+    }
+
+    #[test]
+    fn chat_line_reactions_roundtrip_and_backwards_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+        let with_reactions = Line {
+            reactions: vec!["white_check_mark".into(), "rocket".into()],
+            ..moss("m1", "u1", "Shipped")
+        };
+        let without_reactions = moss("m2", "u2", "Plain");
+        append(h, &with_reactions).unwrap();
+        append(h, &without_reactions).unwrap();
+
+        // Empty reactions are omitted from serialized JSON.
+        let raw = std::fs::read_to_string(path(h)).unwrap();
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        assert!(raw_lines[0].contains("\"reactions\""));
+        assert!(!raw_lines[1].contains("\"reactions\""));
+
+        // Old JSON without `reactions` still deserializes cleanly with default empty Vec.
+        let legacy: Line =
+            serde_json::from_str(r#"{"schema":1,"id":"old","at":"t","from":"moss","text":"hi"}"#)
+                .unwrap();
+        assert!(legacy.reactions.is_empty());
+
+        let loaded = lines(h);
+        assert_eq!(loaded[0].reactions, ["white_check_mark", "rocket"]);
+        assert!(loaded[1].reactions.is_empty());
     }
 }

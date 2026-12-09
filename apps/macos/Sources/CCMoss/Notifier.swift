@@ -165,8 +165,11 @@ final class AlertCenter {
     }
 
     func handle(_ events: [SessionEvent]) {
+        // Moss is managed by the daemon (restarted automatically on backend/mode
+        // switches); never surface it as a user-facing "1 session stopped" alert.
+        let userEvents = events.filter { model.session($0.slotId)?.isMoss != true }
         let now = Date()
-        let alerts = plan.alerts(from: events, toggles: AlertToggles(defaults: defaults), now: now)
+        let alerts = plan.alerts(from: userEvents, toggles: AlertToggles(defaults: defaults), now: now)
         guard !alerts.isEmpty else { return }
         let ctx = context()
         // A question already told you about this session: no second alert.
@@ -206,7 +209,10 @@ final class AlertCenter {
     func handleMossReplies(_ replies: [MossMessage]) {
         guard let reply = replies.last else { return }
         let now = Date()
-        switch MossReplyRouter.destination(in: context(), onMossPage: model.page == .moss) {
+        // Host mode's Moss page shows the status dashboard rather than inline chat bubbles,
+        // so still surface a reply alert even if the user is looking at `.moss`.
+        let viewingChat = model.page == .moss && !model.isMossHostMode
+        switch MossReplyRouter.destination(in: context(), onMossPage: viewingChat) {
         case .pet:
             mossSerial += 1
             // Ids below every event's sequence number, the questions' and the startup reminder's.

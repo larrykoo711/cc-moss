@@ -344,7 +344,7 @@ struct PetMessageBox: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { closeHover = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { closeHover = inside } }
         .tip(text.secondary)
         .accessibilityLabel(L.t("Close", "关闭"))
     }
@@ -376,8 +376,7 @@ private struct FooterButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
-        .handCursor()
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
     }
 }
 
@@ -502,7 +501,7 @@ struct PetMenuBubble: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovered = inside ? c.id : (hovered == c.id ? nil : hovered) } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovered = inside ? c.id : (hovered == c.id ? nil : hovered) } }
         .accessibilityLabel(c.title)
     }
 }
@@ -551,6 +550,7 @@ struct PetBubbleRoot: View {
         // Until the window is fitted again, a bubble that got shorter stays
         // on Mo's side of it instead of floating off to the middle.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: stage.tail.anchorAlignment)
+        .environment(\.usesNonKeyCursor, true)
         .tooltipLayer()
         .followsLanguage()
     }
@@ -562,7 +562,13 @@ struct PetBubbleRoot: View {
 final class BubbleHost: NSHostingView<PetBubbleRoot> {
     var onPointer: ((Bool) -> Void)?
     /// The pointing hand over a box (everything in it does something); the arrow over a puff.
-    var clickable = false
+    var clickable = false {
+        didSet {
+            if inside && clickable != oldValue {
+                NonKeyCursorStack.shared.setHostCursor(clickable ? .pointingHand : .arrow)
+            }
+        }
+    }
     private var area: NSTrackingArea?
     private var inside = false
 
@@ -607,7 +613,7 @@ final class BubbleHost: NSHostingView<PetBubbleRoot> {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        (clickable && inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+        NonKeyCursorStack.shared.setHostCursor(clickable && inside ? .pointingHand : .arrow)
     }
 
     private func track(_ event: NSEvent) {
@@ -617,12 +623,16 @@ final class BubbleHost: NSHostingView<PetBubbleRoot> {
     private func set(_ now: Bool) {
         guard now != inside else { return }
         inside = now
-        (clickable && inside ? NSCursor.pointingHand : NSCursor.arrow).set()
+        NonKeyCursorStack.shared.setHostCursor(clickable && inside ? .pointingHand : .arrow)
         onPointer?(now)
     }
 
     func reset() {
-        if inside { set(false) }
+        if inside {
+            inside = false
+            onPointer?(false)
+        }
+        NonKeyCursorStack.shared.setHostCursor(.arrow)
     }
 }
 

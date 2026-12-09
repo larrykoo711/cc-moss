@@ -138,7 +138,7 @@ private struct TipLink: View {
         .buttonStyle(.plain)
         .focusable(false)
         .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .help(url.absoluteString)
     }
 }

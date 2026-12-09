@@ -126,7 +126,7 @@ struct StateFilterBar: View {
         .focusable(false)
         .tip(seg.title)
         .accessibilityLabel(seg.count.map { "\(seg.title) \($0)" } ?? seg.title)
-        .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
+        .delayedHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
     }
 
     /// Tab moves to the next segment, ⇧Tab to the previous one.
@@ -221,6 +221,8 @@ struct SessionRow: View {
     var recoveryOperation: RecoveryOperation?
     var recoveryExpanded = false
     var restoreSourceExpanded = false
+    /// Quiet monochrome Direction B assistant badge next to the title.
+    var showAgentBadge = true
     @Environment(\.colorScheme) private var scheme
 
     /// The name, with the matched characters in bold brand.
@@ -248,19 +250,30 @@ struct SessionRow: View {
                     Text(title)
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                    if showAgentBadge && !session.isMoss {
+                        AgentMicroBadge(agent: session.agentKind)
+                            .layoutPriority(3)
+                    }
                     if let folder {
                         Text(folder)
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     if let pin, pinned || hovered {
                         PinButton(pinned: pinned, action: pin)
+                            .fixedSize()
+                            .layoutPriority(3)
                     }
                     if !session.canOpen {
                         Image(systemName: Icons.outsideTmux)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
+                            .fixedSize()
+                            .layoutPriority(3)
                             .tip(L.t("Not in tmux: started outside tmux, so it can't be opened from here.",
                                       "不在 tmux 里：它不是在 tmux 里开的，没法从这里打开。"))
                             .accessibilityLabel(L.t("not in tmux", "不在 tmux 里"))
@@ -280,6 +293,7 @@ struct SessionRow: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(title + L.t(". Show details", "，展开说明"))
                         .fixedSize()
+                        .layoutPriority(2)
                     }
                 }
                 if let progress {
@@ -337,11 +351,13 @@ struct SessionRow: View {
                     .foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength: 8)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             ZStack(alignment: .trailing) {
                 Text(L.ago(session.lastActiveAt))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+                    .fixedSize()
                     .opacity(actions.isEmpty && !restoring ? 1 : 0)
                 if restoring {
                     ProgressView().controlSize(.small).scaleEffect(0.7)
@@ -359,6 +375,8 @@ struct SessionRow: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
             .animation(.easeOut(duration: 0.12), value: actions.isEmpty)
         }
         .padding(.horizontal, 10)
@@ -582,32 +600,64 @@ struct ActionsMenu: View {
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
     }
 
+    @ViewBuilder
     private func item(_ a: PanelAction, index: Int) -> some View {
-        Button {
-            close()
-            a.perform()
-        } label: {
-            HStack(spacing: 9) {
-                ActionIcon(action: a, symbolSize: 12).foregroundStyle(.secondary)
-                    .opacity(a.disabled ? 0.45 : 1)
-                Text(a.title).font(.system(size: 13)).lineLimit(1).fixedSize()
-                    .foregroundStyle(a.disabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
-                if a.dot { Circle().fill(Theme.brand).frame(width: 6, height: 6) }
-                Spacer(minLength: 16)
-                if let detail = a.detail {
-                    Text(detail).font(.system(size: 12)).monospacedDigit().foregroundStyle(.tertiary)
-                }
-                if !a.shortcut.isEmpty { KeyCap(text: a.shortcut) }
+        let row = HStack(spacing: 9) {
+            ActionIcon(action: a, symbolSize: 12).foregroundStyle(.secondary)
+                .opacity(a.disabled ? 0.4 : 1)
+            Text(a.title).font(.system(size: 13)).lineLimit(1).fixedSize()
+                .foregroundStyle(a.disabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
+            if a.dot { Circle().fill(Theme.brand).frame(width: 6, height: 6) }
+            Spacer(minLength: 16)
+            if let detail = a.detail {
+                Text(detail).font(.system(size: 12)).monospacedDigit().foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 10)
-            .frame(height: Self.rowHeight)
-            .background(RoundedRectangle(cornerRadius: 6).fill(highlighted == index ? Theme.selection(scheme) : .clear))
-            .contentShape(Rectangle())
+            if !a.shortcut.isEmpty {
+                KeyCap(text: a.shortcut)
+                    .opacity(a.disabled ? 0.45 : 1)
+            }
         }
-        .buttonStyle(.plain)
-        .handCursor()
-        .focusable(false)
-        .onHover { if $0 { highlighted = index } }
+        .padding(.horizontal, 10)
+        .frame(height: Self.rowHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(!a.blocksInteraction && highlighted == index ? Theme.selection(scheme) : .clear)
+        )
+        .contentShape(Rectangle())
+
+        if a.blocksInteraction {
+            if let help = a.help, !help.isEmpty {
+                row
+                    .opacity(0.62)
+                    .onHover { if $0 { highlighted = nil } }
+                    .tip(help)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(L.t("\(a.title), unavailable", "\(a.title)，不可用"))
+            } else {
+                row
+                    .opacity(0.62)
+                    .onHover { if $0 { highlighted = nil } }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(L.t("\(a.title), unavailable", "\(a.title)，不可用"))
+            }
+        } else {
+            let btn = Button {
+                close()
+                a.perform()
+            } label: {
+                row
+            }
+            .buttonStyle(.plain)
+            .handCursor()
+            .focusable(false)
+            .onHover { if $0 { highlighted = index } }
+
+            if let help = a.help, !help.isEmpty {
+                btn.tip(help)
+            } else {
+                btn
+            }
+        }
     }
 }
 
@@ -685,7 +735,7 @@ struct RowActionButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
         .tip(action.help ?? action.title)
         .accessibilityLabel(action.title)
     }
@@ -709,7 +759,7 @@ struct PinButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .tip(pinned ? L.t("Unpin", "取消置顶") : L.t("Pin to top", "置顶"))
         .accessibilityLabel(pinned ? L.t("Unpin", "取消置顶") : L.t("Pin to top", "置顶"))
     }

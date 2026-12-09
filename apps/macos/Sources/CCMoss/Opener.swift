@@ -111,6 +111,10 @@ enum Opener {
 
     /// The Automation pane of Privacy & Security.
     static let automationSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
+    /// The Full Disk Access pane of Privacy & Security (for ~/Documents TCC access).
+    static let fullDiskAccessSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    /// The Files & Folders pane of Privacy & Security (e.g. re-granting tmux after a Homebrew upgrade).
+    static let filesAndFoldersSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
 
     /// The user's login shell: `$SHELL`, else the account's, else zsh.
     static var loginShell: String {

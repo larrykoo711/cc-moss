@@ -37,30 +37,224 @@ pub fn custom_title_since(path: &Path, from: u64) -> (Option<String>, u64) {
     (scan_back(&mut file, from, size, custom_title), size)
 }
 
-/// Whether Claude Code is in the middle of a turn, judged by the last record
-/// that says so: `Some(false)` once the turn ended or the user interrupted
-/// it, `Some(true)` while it waits on the model or a tool, `None` when the
-/// transcript is missing or says nothing yet.
+/// Grace period before trusting AGY's `CASCADE_RUN_STATUS_IDLE` over a recent
+/// `USER_INPUT` JSONL line when `last_modified_time` has not yet moved past it.
+const AGY_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct TurnStateHit {
+    open: bool,
+    is_agy: bool,
+    at_ms: Option<i64>,
+}
+
+/// Whether Claude Code or Antigravity is in the middle of a turn, judged by
+/// the last record that says so: `Some(false)` once the turn ended or the user
+/// interrupted it, `Some(true)` while it waits on the model or a tool, `None`
+/// when the transcript is missing or says nothing yet.
+///
+/// For Antigravity (`agy`), if the transcript ends on an open `USER_INPUT` /
+/// `PLANNER_RESPONSE` (which happens when AGY hits a backend API error such as
+/// 404/429/500 and aborts to the prompt without appending `ERROR_MESSAGE` to
+/// `transcript_full.jsonl`), this cross-checks the sibling
+/// `conversation_summaries.db` and returns `Some(false)` when AGY itself
+/// already settled back to `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = 0`)
+/// or `killed = 1`.
 ///
 /// Unlike `claude agents`, background shells and agents still running after
 /// the turn do not count.
 pub fn turn_open(path: &Path) -> Option<bool> {
     let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    scan_back(&mut file, 0, size, turn_state)
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    let hit = scan_back(&mut file, 0, size, turn_state_hit)?;
+    if hit.open && hit.is_agy {
+        if let Some((db_path, cid)) = crate::agent::agy::summary_db_and_id_from_transcript(path) {
+            if let Some(summary) = crate::agent::agy::read_summary_by_id(&db_path, &cid) {
+                if summary.killed {
+                    return Some(false);
+                }
+                let db_idle = summary.status.as_deref() == Some("CASCADE_RUN_STATUS_IDLE")
+                    && !summary.not_fully_idle;
+                if db_idle {
+                    let db_updated_after_input = match (summary.last_modified_time, hit.at_ms) {
+                        (Some(db_ms), Some(in_ms)) => db_ms >= in_ms,
+                        _ => false,
+                    };
+                    let transcript_quiet = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age >= AGY_IDLE_GRACE);
+                    if db_updated_after_input || transcript_quiet || hit.at_ms.is_none() {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+    Some(hit.open)
 }
 
-fn turn_state(line: &[u8]) -> Option<bool> {
+/// Real-time execution phase inferred from the tail of a transcript file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptActivity {
+    /// Model is generating or thinking without a currently pending tool call.
+    Thinking,
+    /// Model requested a tool call (sanitized tool name only, never raw args).
+    Tool(String),
+    /// Transcript explicitly recorded an error response.
+    Error(String),
+    /// Turn ended cleanly.
+    Done,
+}
+
+/// Inspect the last 64 KiB of `path` to infer what the agent is currently
+/// doing (thinking, invoking a specific tool, errored, or finished).
+pub fn latest_activity(path: &Path) -> Option<TranscriptActivity> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    scan_back_at(&mut file, 0, size, CHUNK, |line, _| activity_of_line(line))
+        .ok()
+        .flatten()
+}
+
+fn sanitize_tool_name(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn activity_of_line(line: &[u8]) -> Option<TranscriptActivity> {
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    match v.get("type")?.as_str()? {
+        "system" => match v.get("subtype")?.as_str()? {
+            "turn_duration" | "stop_hook_summary" => Some(TranscriptActivity::Done),
+            _ => None,
+        },
+        "assistant" => {
+            if v.get("isApiErrorMessage").and_then(|b| b.as_bool()) == Some(true) {
+                let hint = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(first_text)
+                    .map(|s| s.trim().chars().take(120).collect::<String>())
+                    .unwrap_or_else(|| "API error".into());
+                return Some(TranscriptActivity::Error(hint));
+            }
+            let message = v.get("message")?;
+            let stop = message.get("stop_reason").and_then(|s| s.as_str());
+            if stop == Some("end_turn") {
+                return Some(TranscriptActivity::Done);
+            }
+            if let Some(parts) = message.get("content").and_then(|c| c.as_array()) {
+                if let Some(name) = parts.iter().rev().find_map(|p| {
+                    (p.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                        .then(|| p.get("name").and_then(|n| n.as_str()))
+                        .flatten()
+                        .and_then(sanitize_tool_name)
+                }) {
+                    return Some(TranscriptActivity::Tool(name));
+                }
+            }
+            Some(TranscriptActivity::Thinking)
+        }
+        "user" if v.get("isMeta").and_then(|m| m.as_bool()) == Some(true) => None,
+        "user" if v.get("isCompactSummary").and_then(|m| m.as_bool()) == Some(true) => None,
+        "user" => {
+            let text = first_text(v.get("message")?.get("content")?);
+            match text {
+                Some(t) if t.starts_with("[Request interrupted by user") => {
+                    Some(TranscriptActivity::Done)
+                }
+                Some(t) if LOCAL_COMMAND.iter().any(|tag| t.starts_with(tag)) => None,
+                _ => Some(TranscriptActivity::Thinking),
+            }
+        }
+        "api-request" => Some(TranscriptActivity::Thinking),
+        "USER_INPUT" => {
+            if matches!(
+                v.get("source").and_then(|s| s.as_str()),
+                Some("SYSTEM" | "SYSTEM_SDK")
+            ) {
+                None
+            } else {
+                Some(TranscriptActivity::Thinking)
+            }
+        }
+        "PLANNER_RESPONSE" => match v.get("status").and_then(|s| s.as_str()) {
+            Some("RUNNING") => {
+                if let Some(name) = v
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .and_then(|a| a.last())
+                    .and_then(|tc| tc.get("name").and_then(|n| n.as_str()))
+                    .and_then(sanitize_tool_name)
+                {
+                    Some(TranscriptActivity::Tool(name))
+                } else {
+                    Some(TranscriptActivity::Thinking)
+                }
+            }
+            Some("ERROR") => {
+                let hint = v
+                    .get("error")
+                    .and_then(agy_content_text)
+                    .or_else(|| v.get("content").and_then(agy_content_text))
+                    .map(|s| s.chars().take(120).collect())
+                    .unwrap_or_else(|| "planner error".into());
+                Some(TranscriptActivity::Error(hint))
+            }
+            Some("DONE") => {
+                if let Some(name) = v
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .and_then(|a| a.last())
+                    .and_then(|tc| tc.get("name").and_then(|n| n.as_str()))
+                    .and_then(sanitize_tool_name)
+                {
+                    Some(TranscriptActivity::Tool(name))
+                } else {
+                    Some(TranscriptActivity::Done)
+                }
+            }
+            _ => None,
+        },
+        "ERROR_MESSAGE" => {
+            let hint = v
+                .get("error")
+                .and_then(agy_content_text)
+                .or_else(|| v.get("content").and_then(agy_content_text))
+                .map(|s| s.chars().take(120).collect())
+                .unwrap_or_else(|| "backend error".into());
+            Some(TranscriptActivity::Error(hint))
+        }
+        _ => None,
+    }
+}
+
+fn turn_state_hit(line: &[u8]) -> Option<TurnStateHit> {
     let v: serde_json::Value = serde_json::from_slice(line).ok()?;
     let message = v.get("message");
     match v.get("type")?.as_str()? {
         "system" => match v.get("subtype")?.as_str()? {
-            "turn_duration" | "stop_hook_summary" => Some(false),
+            "turn_duration" | "stop_hook_summary" => Some(TurnStateHit {
+                open: false,
+                is_agy: false,
+                at_ms: None,
+            }),
             _ => None,
         },
         "assistant" => {
             let stop = message?.get("stop_reason")?.as_str()?;
-            Some(stop != "end_turn")
+            Some(TurnStateHit {
+                open: stop != "end_turn",
+                is_agy: false,
+                at_ms: None,
+            })
         }
         // Meta records and local slash commands (`/rename`) do not start a turn,
         // and neither does a compaction summary: Claude Code writes it as the
@@ -70,13 +264,66 @@ fn turn_state(line: &[u8]) -> Option<bool> {
         "user" if v.get("isCompactSummary").and_then(|m| m.as_bool()) == Some(true) => None,
         "user" => {
             let text = first_text(message?.get("content")?);
-            match text {
-                Some(t) if t.starts_with("[Request interrupted by user") => Some(false),
-                Some(t) if LOCAL_COMMAND.iter().any(|tag| t.starts_with(tag)) => None,
-                _ => Some(true),
+            let open = match text {
+                Some(t) if t.starts_with("[Request interrupted by user") => false,
+                Some(t) if LOCAL_COMMAND.iter().any(|tag| t.starts_with(tag)) => return None,
+                _ => true,
+            };
+            Some(TurnStateHit {
+                open,
+                is_agy: false,
+                at_ms: None,
+            })
+        }
+        "api-request" => Some(TurnStateHit {
+            open: true,
+            is_agy: false,
+            at_ms: None,
+        }),
+        // Antigravity CLI (`agy`) transcript records.
+        "USER_INPUT" => {
+            if matches!(
+                v.get("source").and_then(|s| s.as_str()),
+                Some("SYSTEM" | "SYSTEM_SDK")
+            ) {
+                None
+            } else {
+                Some(TurnStateHit {
+                    open: true,
+                    is_agy: true,
+                    at_ms: agy_timestamp_ms(&v),
+                })
             }
         }
-        "api-request" => Some(true),
+        "PLANNER_RESPONSE" => match v.get("status").and_then(|s| s.as_str()) {
+            Some("RUNNING") => Some(TurnStateHit {
+                open: true,
+                is_agy: true,
+                at_ms: agy_timestamp_ms(&v),
+            }),
+            Some("ERROR") => Some(TurnStateHit {
+                open: false,
+                is_agy: true,
+                at_ms: agy_timestamp_ms(&v),
+            }),
+            Some("DONE") => {
+                let has_tools = v
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                Some(TurnStateHit {
+                    open: has_tools,
+                    is_agy: true,
+                    at_ms: agy_timestamp_ms(&v),
+                })
+            }
+            _ => None,
+        },
+        "ERROR_MESSAGE" => Some(TurnStateHit {
+            open: false,
+            is_agy: true,
+            at_ms: agy_timestamp_ms(&v),
+        }),
         _ => None,
     }
 }
@@ -269,6 +516,13 @@ fn typed_command(line: &[u8]) -> bool {
 }
 
 fn prompt(line: &[u8]) -> Option<(String, i64)> {
+    if let Some(hit) = claude_prompt(line) {
+        return Some(hit);
+    }
+    agy_user_input(line)
+}
+
+fn claude_prompt(line: &[u8]) -> Option<(String, i64)> {
     let needle = b"\"user\"";
     if !line.windows(needle.len()).any(|w| w == needle) {
         return None;
@@ -305,6 +559,102 @@ fn prompt(line: &[u8]) -> Option<(String, i64)> {
     Some((text.to_string(), ms))
 }
 
+fn agy_user_input(line: &[u8]) -> Option<(String, i64)> {
+    let needle = b"\"USER_INPUT\"";
+    if !line.windows(needle.len()).any(|w| w == needle) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if v.get("type")?.as_str()? != "USER_INPUT" {
+        return None;
+    }
+    if matches!(
+        v.get("source").and_then(|s| s.as_str()),
+        Some("SYSTEM" | "SYSTEM_SDK")
+    ) {
+        return None;
+    }
+    let text = agy_content_text(v.get("content")?)?;
+    Some((text, agy_timestamp_ms(&v).unwrap_or(0)))
+}
+
+fn agy_planner_response(line: &[u8]) -> Option<(String, i64)> {
+    let needle = b"\"PLANNER_RESPONSE\"";
+    if !line.windows(needle.len()).any(|w| w == needle) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if v.get("type")?.as_str()? != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let text = agy_content_text(v.get("content")?)?;
+    Some((text, agy_timestamp_ms(&v).unwrap_or(0)))
+}
+
+/// Extract an `ERROR_MESSAGE` record from one AGY transcript line, if present.
+pub fn agy_error_message(line: &[u8]) -> Option<(String, i64)> {
+    let needle = b"\"ERROR_MESSAGE\"";
+    if !line.windows(needle.len()).any(|w| w == needle) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if v.get("type")?.as_str()? != "ERROR_MESSAGE" {
+        return None;
+    }
+    let text = v
+        .get("error")
+        .and_then(agy_content_text)
+        .or_else(|| v.get("content").and_then(agy_content_text))?;
+    Some((text, agy_timestamp_ms(&v).unwrap_or(0)))
+}
+
+/// The most recent `ERROR_MESSAGE` recorded in an AGY transcript.
+pub fn last_agy_error(path: &Path) -> Option<(String, i64)> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    scan_back(&mut file, 0, size, agy_error_message)
+}
+
+fn agy_content_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| {
+                    p.as_str()
+                        .or_else(|| p.get("text").and_then(|t| t.as_str()))
+                })
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        serde_json::Value::Object(map) => map
+            .get("text")
+            .or_else(|| map.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from),
+        _ => None,
+    }
+}
+
+fn agy_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
+    let raw = v.get("created_at").or_else(|| v.get("timestamp"))?;
+    if let Some(s) = raw.as_str() {
+        let at =
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+        i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+    } else {
+        raw.as_i64()
+    }
+}
+
 /// Who said something in a transcript, for the history index (F44).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speaker {
@@ -329,6 +679,9 @@ impl Speaker {
 pub fn said(line: &[u8]) -> Option<(Speaker, String, i64)> {
     if let Some((text, at)) = prompt(line) {
         return Some((Speaker::You, text, at));
+    }
+    if let Some((text, at)) = agy_planner_response(line) {
+        return Some((Speaker::Reply, text, at));
     }
     let needle = b"\"assistant\"";
     if !line.windows(needle.len()).any(|w| w == needle) {
@@ -357,6 +710,40 @@ pub fn said(line: &[u8]) -> Option<(Speaker, String, i64)> {
     .ok()?;
     let ms = i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()?;
     Some((Speaker::Reply, text.join("\n"), ms))
+}
+
+/// Extract all searchable user/reply messages from a Claude or AGY transcript.
+pub fn extract_messages(path: &Path) -> std::io::Result<Vec<(Speaker, String, i64)>> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take((MAX_LINE + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if n > MAX_LINE {
+            let mut sink = Vec::new();
+            loop {
+                sink.clear();
+                let m = (&mut reader)
+                    .take(MAX_LINE as u64)
+                    .read_until(b'\n', &mut sink)?;
+                if m == 0 || sink.last() == Some(&b'\n') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(msg) = said(&line) {
+            out.push(msg);
+        }
+    }
+    Ok(out)
 }
 
 /// 最近一条可信主会话响应使用的模型，仅在恢复时读取。
@@ -568,4 +955,122 @@ pub fn request_file_stamp(path: &Path) -> std::io::Result<String> {
         m.ctime(),
         m.ctime_nsec()
     ))
+}
+
+#[cfg(test)]
+mod agy_turn_and_activity_tests {
+    use super::*;
+
+    fn write_summaries_db(
+        db_path: &Path,
+        cid: &str,
+        status: &str,
+        not_fully_idle: i64,
+        modified: &str,
+    ) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                preview TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Test', ?2, ?3, 0, ?4, '[]', '', '', 0)",
+            rusqlite::params![cid, status, not_fully_idle, modified],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn turn_open_unblocks_agy_dangling_user_input_when_summary_db_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("antigravity-cli");
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let logs = data_dir
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let tp = logs.join("transcript_full.jsonl");
+        // Reproduce exact AGY 404 failure: transcript ends on USER_INPUT without ERROR_MESSAGE.
+        std::fs::write(
+            &tp,
+            "{\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T10:58:19Z\",\"content\":\"ping\"}\n",
+        )
+        .unwrap();
+
+        // Without summaries DB, JSONL alone still says open.
+        assert_eq!(turn_open(&tp), Some(true));
+
+        // When AGY summary DB reports CASCADE_RUN_STATUS_RUNNING, turn MUST stay open.
+        let db = data_dir.join("conversation_summaries.db");
+        write_summaries_db(
+            &db,
+            cid,
+            "CASCADE_RUN_STATUS_RUNNING",
+            1,
+            "2026-12-06 10:58:21.000000+00:00",
+        );
+        assert_eq!(turn_open(&tp), Some(true));
+
+        // Once AGY aborts to CASCADE_RUN_STATUS_IDLE (not_fully_idle=0) after USER_INPUT,
+        // `turn_open` MUST resolve to Some(false) so Moss never deadlocks forever.
+        std::fs::remove_file(&db).unwrap();
+        write_summaries_db(
+            &db,
+            cid,
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            "2026-12-06 10:58:23.293349+00:00",
+        );
+        assert_eq!(turn_open(&tp), Some(false));
+    }
+
+    #[test]
+    fn latest_activity_extracts_sanitized_tool_name_thinking_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tp = dir.path().join("t.jsonl");
+
+        std::fs::write(
+            &tp,
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            latest_activity(&tp),
+            Some(TranscriptActivity::Tool("run_command".into()))
+        );
+
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"secret\"}}]}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            latest_activity(&tp),
+            Some(TranscriptActivity::Tool("Bash".into()))
+        );
+
+        std::fs::write(
+            &tp,
+            "{\"type\":\"ERROR_MESSAGE\",\"error\":\"NOT_FOUND (code 404)\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            latest_activity(&tp),
+            Some(TranscriptActivity::Error("NOT_FOUND (code 404)".into()))
+        );
+    }
 }

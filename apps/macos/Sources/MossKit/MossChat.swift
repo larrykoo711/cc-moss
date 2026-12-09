@@ -63,6 +63,7 @@ extension MossStatus {
     func offlineReason(lang: Lang) -> String {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
         if !daemonRunning { return t("Not running in the background · start it in Settings", "后台没在运行 · 去设置里启动") }
+        if let friendly = friendlyBackendError(lang: lang) { return friendly }
         if let lastError { return t("Couldn't start: \(lastError)", "没能启动：\(lastError)") }
         return t("Restarting, try again in 30 seconds", "重启中，30 秒后再试")
     }

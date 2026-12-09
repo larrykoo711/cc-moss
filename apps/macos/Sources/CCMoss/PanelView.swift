@@ -9,6 +9,9 @@ struct PanelView: View {
     @Bindable var model: AppModel
     /// Off-screen checks use the same complete row composition as the live list.
     var renderedSession: Session? = nil
+    /// Unmount the heavy panel subtree while the menu bar window is ordered out
+    /// so background model updates never re-diff hidden SwiftUI views.
+    var hibernateWhenHidden = false
     @FocusState private var searchFocused: Bool
     @FocusState private var replyFocused: Bool
     /// The open menu: one session's, or cc-moss's own.
@@ -21,6 +24,11 @@ struct PanelView: View {
     @State private var litKey: String?
     /// The row under the pointer, which shows its buttons.
     @State var hoveredID: String?
+    /// Row currently under the pointer synchronously (for immediate right-click within hover dwell).
+    @State private var pointerRowID: String?
+    /// Row waiting for `HoverTiming.row` dwell before revealing inline buttons.
+    @State private var pendingHoverID: String?
+    @State private var hoverTask: Task<Void, Never>?
     /// The menu's items as they were when it opened. Rebuilding them while
     /// open moved items under the pointer: a click meant for "Write a Note"
     /// could land on something else.
@@ -32,19 +40,42 @@ struct PanelView: View {
     /// Hover waits while the list scrolls (user 2026-10-18).
     @State private var hoverGate = HoverGate()
 
+    /// Search field takes keyboard focus only on the Sessions page when no modal form,
+    /// inline reply line, or provider recovery card owns input.
+    private var shouldFocusSearch: Bool {
+        model.page == .sessions && model.form == nil && model.replyOpenID == nil && model.providerPlanID == nil
+    }
+
     var body: some View {
         Group {
             if let renderedSession {
                 row(renderedSession).padding(8).background(Theme.surface(scheme))
+            } else if hibernateWhenHidden && !model.panelShown {
+                Color.clear
+                    .frame(width: Theme.panelWidth, height: model.panelHeight)
             } else {
                 panel.environment(\.panelShown, model.panelShown)
             }
+        }
+        .onAppear {
+            guard renderedSession == nil else { return }
+            model.terminals.rescan()
+            model.checkForUpdate()
+            if !hibernateWhenHidden { model.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            // Only the panel's own window (not Settings, a dropdown or the
+            // folder picker); an open form or non-Sessions page keeps its own focus.
+            guard renderedSession == nil, note.object is KeyPanel else { return }
+            model.checkForUpdate()
+            if shouldFocusSearch { searchFocused = true }
+            model.refresh()
         }
     }
 
     private var panel: some View {
         HStack(spacing: 0) {
-            NavRail(model: model, appMenu: { toggleMenu(.app) }, appMenuOpen: menu == .app)
+            NavRail(model: model, openWebConsole: openWebConsole, appMenu: { toggleMenu(.app) }, appMenuOpen: menu == .app)
             page
         }
         .frame(width: Theme.panelWidth, height: model.panelHeight)
@@ -69,8 +100,15 @@ struct PanelView: View {
         }
         .background(Theme.surface(scheme))
         .onChange(of: model.queueItems.isEmpty) { _, empty in if empty { model.askQueue.emptied() } }
-        .onChange(of: model.providerPlanID) { _, id in searchFocused = id == nil }
-        .onChange(of: model.page) { _, page in if page == .sessions { searchFocused = true } }
+        .onChange(of: model.providerPlanID) { _, _ in searchFocused = shouldFocusSearch }
+        .onChange(of: model.page) { _, page in
+            if page == .sessions {
+                if shouldFocusSearch { searchFocused = true }
+            } else {
+                searchFocused = false
+                clearRowHover(dropPointer: true)
+            }
+        }
     }
 
     private var page: some View {
@@ -146,7 +184,9 @@ struct PanelView: View {
                     FormScrim { dismissForm() }
                     Group {
                         switch model.form {
-                        case .newSession: NewSessionForm(model: model) { s in open(s) }
+                        case .newSession:
+                            NewSessionForm(model: model) { s in open(s) }
+                                .padding(.horizontal, 14)
                         case .note(let s): NoteForm(model: model, session: s)
                         case .message(let s): MessageForm(model: model, session: s)
                         case .rename(let s): RenameForm(model: model, session: s)
@@ -185,7 +225,7 @@ struct PanelView: View {
         .animation(.easeOut(duration: 0.15), value: model.closeGate.asking)
         .animation(.easeOut(duration: 0.15), value: model.endArchiveGate.asking)
         // A form takes the keyboard from the search field, and gives it back when it closes.
-        .onChange(of: model.form) { _, form in searchFocused = form == nil }
+        .onChange(of: model.form) { _, _ in searchFocused = shouldFocusSearch }
         .animation(.easeOut(duration: 0.15), value: model.openProblem)
         .animation(.easeOut(duration: 0.2), value: RestoreBanner.shows(model))
         .animation(.easeOut(duration: 0.2), value: AccessLostBanner.shows())
@@ -198,22 +238,24 @@ struct PanelView: View {
             // Selecting another row (the keyboard, a click) closes a reply line.
             if let open = model.replyOpenID, open != id { model.closeReply() }
         }
-        .onChange(of: model.pins) { _, _ in hoveredID = nil }
+        .onChange(of: model.pins) { _, _ in clearRowHover(dropPointer: true) }
         .onChange(of: model.listItems.map(\.id)) { _, ids in
             // The hovered row went away (filtered, closed): drop its buttons.
-            if let h = hoveredID, !ids.contains(h) { hoveredID = nil }
+            if let p = pointerRowID, !ids.contains(p) { pointerRowID = nil }
+            if (hoveredID.map { !ids.contains($0) } ?? false) || (pendingHoverID.map { !ids.contains($0) } ?? false) {
+                clearRowHover()
+            }
         }
         .onChange(of: model.replyOpenID) { _, id in
-            if id != nil { replyFocused = true } else if model.form == nil { searchFocused = true }
+            if id != nil { replyFocused = true } else if shouldFocusSearch { searchFocused = true }
         }
         .onAppear {
-            searchFocused = true
-            model.terminals.rescan()
-            model.refresh()
+            if shouldFocusSearch { searchFocused = true }
             // Right-click a row: everything for that session, as in Finder.
             if rightClicks == nil {
                 rightClicks = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
-                    guard event.window is KeyPanel, model.form == nil, let id = hoveredID else { return event }
+                    guard event.window is KeyPanel, model.page == .sessions, model.form == nil,
+                          let id = pointerRowID ?? hoveredID else { return event }
                     model.selectedID = id
                     openMenu(.session(id, full: true))
                     return nil
@@ -225,20 +267,27 @@ struct PanelView: View {
                 scrolls = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
                     if event.window is KeyPanel {
                         hoverGate.scrolled(pointer: NSEvent.mouseLocation)
-                        if hoveredID != nil, menu == nil { hoveredID = nil }
+                        if menu == nil { clearRowHover(dropPointer: true) }
+                        if model.page == .moss && (model.mentionHover != nil || model.mentionMachine.lit != nil) {
+                            model.resetMentionHover()
+                        }
                     }
                     return event
                 }
             }
         }
-        .onAppear { model.checkForUpdate() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-            // Only the panel's own window (not Settings, a dropdown or the
-            // folder picker); an open form keeps the keyboard.
-            guard note.object is KeyPanel else { return }
-            model.checkForUpdate()
-            if model.form == nil { searchFocused = true }
-            model.refresh()
+        .onDisappear {
+            searchFocused = false
+            closeMenu()
+            clearRowHover(dropPointer: true)
+            if let monitor = rightClicks {
+                NSEvent.removeMonitor(monitor)
+                rightClicks = nil
+            }
+            if let monitor = scrolls {
+                NSEvent.removeMonitor(monitor)
+                scrolls = nil
+            }
         }
     }
 
@@ -322,8 +371,8 @@ struct PanelView: View {
             GuideCard(
                 symbol: "sparkles",
                 title: L.t("No sessions yet", "还没有会话"),
-                message: L.t("Start Claude Code as usual and it shows up here. Or start a named one:",
-                             "照常打开 Claude Code，它就会出现在这里。也可以开一个带名字的："),
+                message: L.t("Start Claude Code or Antigravity as usual and it shows up here. Or start a named one:",
+                             "照常打开 Claude Code 或 Antigravity，它就会出现在这里。也可以开一个带名字的："),
                 command: "cc-moss new my-first-session",
                 copy: copy
             )
@@ -370,9 +419,17 @@ struct PanelView: View {
                 .padding(.bottom, 6)
             }
             .scrollIndicators(.never)
-            .onChange(of: model.selectedID) { _, id in
+            .onChange(of: model.selectedID, initial: true) { old, id in
                 guard let id else { return }
-                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(id) }
+                if old == id {
+                    // Waking from hibernation with a pre-selected row (notification / Mo bubble):
+                    // wait one tick for LazyVStack to mount its rows before scrolling.
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(id)
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(id) }
+                }
             }
             // The row you just wrote to moved: bring it into view, once the
             // refreshed order is drawn.
@@ -410,7 +467,7 @@ struct PanelView: View {
         let note = rowNote?.text
         let asking = !closed && model.adoptAsk?.id == s.id
         let providerOpen = !closed && model.providerPlanID == s.id
-        let sourceOpen = !closed && model.restoreSourceExpanded(s)
+        let sourceOpen = model.restoreSourceExpanded(s)
         let open = lineOpen || asking || providerOpen || sourceOpen
         return VStack(spacing: 0) {
             rowButton(s, shownSession: shownSession, menuOpen: menuOpen, shown: shown, actions: actions,
@@ -469,9 +526,9 @@ struct PanelView: View {
             model.openReply(s)
         } label: {
             let moving = !closed && model.adopting.contains(s.id)
-            let sourceOpen = !closed && model.restoreSourceExpanded(s)
+            let sourceOpen = model.restoreSourceExpanded(s)
             SessionRow(session: shownSession, selected: !closed && s.id == model.selected?.id, hovered: shown,
-                       actions: closed ? [bringBackClosed(s)] : shown && !moving && !sourceOpen ? actions.inline.map { action($0, for: s) } : [],
+                       actions: sourceOpen ? [] : closed ? [bringBackClosed(s)] : shown && !moving ? actions.inline.map { action($0, for: s) } : [],
                        more: !closed && shown && !moving && !actions.more.isEmpty ? { toggleMenu(.session(s.id, full: false)) } : nil,
                        menuOpen: menuOpen,
                        perform: { perform($0) },
@@ -499,14 +556,28 @@ struct PanelView: View {
         .onContinuousHover { phase in
             switch phase {
             case .active:
+                pointerRowID = s.id
                 // Rows under an open menu stay put, and rows sliding
                 // under a still pointer during a scroll aren't hovered.
-                // Hover only shows the row's buttons; a click or the
-                // keyboard selects (user 2026-10-18: passing over rows on
-                // the way to a button changed what it would open).
-                guard menu == nil, hoveredID != s.id, hoverGate.allowsHover(pointer: NSEvent.mouseLocation) else { return }
-                hoveredID = s.id
+                // Dwell briefly (`HoverTiming.row`) so sweeping down the list
+                // never flickers inline action buttons on intermediate rows.
+                guard menu == nil, hoverGate.allowsHover(pointer: NSEvent.mouseLocation) else { return }
+                guard hoveredID != s.id, pendingHoverID != s.id else { return }
+                hoverTask?.cancel()
+                pendingHoverID = s.id
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: HoverTiming.row)
+                    guard !Task.isCancelled, menu == nil, pendingHoverID == s.id,
+                          hoverGate.allowsHover(pointer: NSEvent.mouseLocation) else { return }
+                    hoveredID = s.id
+                }
             case .ended:
+                if pointerRowID == s.id { pointerRowID = nil }
+                if pendingHoverID == s.id {
+                    hoverTask?.cancel()
+                    hoverTask = nil
+                    pendingHoverID = nil
+                }
                 if hoveredID == s.id { hoveredID = nil }
             }
         }
@@ -722,9 +793,22 @@ struct PanelView: View {
                         help: L.t("Settings › About shows whether a newer cc-moss is out.",
                                   "在 设置 › 关于 里查看有没有新版本。")) { showSettings(.about) }
         }
+        let webAvail = model.webConsoleAvailability
         return [
             [about, update],
-            [PanelAction(title: L.t("Settings…", "设置…"), icon: Icons.settings, shortcut: "⌘,") { showSettings() }],
+            [PanelAction(title: L.t("Open Web Console", "打开控制台"),
+                         icon: Icons.webConsole,
+                         shortcut: webAvail.enabled ? "⌘O" : "",
+                         help: webAvail.enabled
+                             ? L.t("See Moss's tasks, memory, and activity in your browser.",
+                                   "在浏览器里查看小莫的任务、记忆和记录。")
+                             : webAvail.reason,
+                         disabled: !webAvail.enabled,
+                         blocksInteraction: !webAvail.enabled) {
+                 guard webAvail.enabled else { return }
+                 openWebConsole()
+             },
+             PanelAction(title: L.t("Settings…", "设置…"), icon: Icons.settings, shortcut: "⌘,") { showSettings() }],
             [PanelAction(title: L.t("User Guide", "使用手册"), icon: Icons.guide, shortcut: "") {
                  open(L.t("https://github.com/larrykoo711/cc-moss/blob/main/docs/guide.en.md",
                           "https://github.com/larrykoo711/cc-moss/blob/main/docs/guide.md"))
@@ -763,7 +847,16 @@ struct PanelView: View {
         if case let .session(id, _) = menu { id } else { nil }
     }
 
+    private func clearRowHover(dropPointer: Bool = false) {
+        hoverTask?.cancel()
+        hoverTask = nil
+        pendingHoverID = nil
+        hoveredID = nil
+        if dropPointer { pointerRowID = nil }
+    }
+
     private func openMenu(_ next: PanelMenu, keyboard: Bool = false) {
+        clearRowHover()
         menuSections = sections(for: next)
         menuIndex = keyboard ? 0 : nil
         menu = next
@@ -789,14 +882,23 @@ struct PanelView: View {
     }
 
     private func moveInMenu(_ step: Int) {
-        let count = menuSections.joined().count
+        let items = Array(menuSections.joined())
+        let count = items.count
         guard count > 0 else { return }
-        menuIndex = ((menuIndex ?? (step > 0 ? -1 : count)) + step + count) % count
+        var next = ((menuIndex ?? (step > 0 ? -1 : count)) + step + count) % count
+        for _ in 0..<count {
+            if !items[next].blocksInteraction {
+                menuIndex = next
+                return
+            }
+            next = (next + (step >= 0 ? 1 : -1) + count) % count
+        }
+        menuIndex = nil
     }
 
     private func runMenuItem() {
         let items = Array(menuSections.joined())
-        guard let i = menuIndex, items.indices.contains(i) else { return }
+        guard let i = menuIndex, items.indices.contains(i), !items[i].blocksInteraction else { return }
         closeMenu()
         items[i].perform()
     }
@@ -853,6 +955,15 @@ struct PanelView: View {
         }
     }
 
+    private func openWebConsole() {
+        guard model.webConsoleAvailability.enabled else {
+            if let reason = model.webConsoleAvailability.reason { model.say(reason) }
+            return
+        }
+        closeMenu()
+        model.openWebConsole { closePanel() }
+    }
+
     private func showSettings(_ tab: SettingsView.Tab? = nil) {
         if let tab { SettingsView.show(tab) }
         closePanel()
@@ -882,6 +993,8 @@ struct PanelView: View {
             model.stateFilter = nil
         } else if !model.query.isEmpty {
             model.query = ""
+        } else if model.mentionHover != nil {
+            model.resetMentionHover()
         } else {
             closePanel()
         }
@@ -901,6 +1014,7 @@ struct PanelView: View {
                 Message.allowed(s) ? model.writeMessage(s) : model.editNote(s)
             }
         case "q": NSApplication.shared.terminate(nil)
+        case "o": openWebConsole()
         case ",": showSettings()
         case "c" where press.modifiers.contains(.shift):
             if let s = model.selected, model.permitsRecordTarget(s) {
@@ -943,6 +1057,8 @@ struct PanelAction: Identifiable {
     var detail: String?
     /// Shown dimmed; clicking it says why it waits instead.
     var disabled = false
+    /// Completely non-interactive (no hover highlight, no click action, tooltip still explains why).
+    var blocksInteraction = false
     let perform: () -> Void
 }
 
@@ -1024,7 +1140,7 @@ struct ReplyLineView: View {
                 .focusable(false)
                 .disabled(!hasText || sending)
                 .allowsHitTesting(!sending)
-                .onHover { hovering = $0 }
+                .delayedHover { hovering = $0 }
                 .tip(L.t("Send  ↵", "发送  ↵"))
                 .accessibilityLabel(L.t("Send", "发送"))
             }
@@ -1136,8 +1252,7 @@ struct AskMossCard: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .padding(.horizontal, 4)
         .padding(.top, 8)
         .accessibilityLabel(L.t("Ask Moss to find “\(query)”", "让 Moss 帮你找「\(query)」"))
@@ -1176,8 +1291,7 @@ struct AskMossLine: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .handCursor()
-        .onHover { hovering = $0 }
+        .delayedHover { hovering = $0 }
         .padding(.top, 4)
         .padding(.bottom, 2)
     }

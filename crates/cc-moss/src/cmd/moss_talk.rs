@@ -7,14 +7,25 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use moss_core::agent::AgentKind;
 use moss_core::moss::chat::{self, Line};
 use moss_core::moss::digest::{self, Change, Digest};
 use moss_core::moss::inbox::{self, InFlight, Outcome, Pane};
+use moss_core::moss::progress::{self, TurnPhase, TurnProgress, PROGRESS_SCHEMA};
 use moss_core::moss::reply::{self, Claim, Timing, Verdict};
 use moss_core::moss::slash::{self, Slash};
 use moss_core::moss::{self, markers};
+use moss_core::proactive::{
+    enqueue_notice, is_heartbeat_ok_or_silent, new_notice_id, ProactiveNotice, ProactiveNoticeKind,
+    PROACTIVE_NOTICE_SCHEMA,
+};
 use moss_core::registry::Registry;
+use moss_core::slack::policy::sanitize_outbound;
+use moss_core::slack::step_up::{
+    clear_turn_taint_for_plane, record_turn_taint_for_plane, TurnTaint, OWNER_MAIN_PLANE,
+};
 use moss_core::slot::{now_ms, rfc3339, Status};
+use moss_core::transcript::TranscriptActivity;
 
 use super::moss::{test_millis, tmux};
 
@@ -24,6 +35,29 @@ const INBOX_EVERY: Duration = Duration::from_millis(250);
 const REGISTRY_EVERY: Duration = Duration::from_secs(2);
 /// tmux buffer the daemon pastes from.
 const BUFFER: &str = "cc-moss-inbox";
+/// Minimum time a transcript must remain unmodified before a pane-verified
+/// idle empty prompt overrides a stale `turn_open == Some(true)` (defense in
+/// depth for aborted turns whose error never reached the JSONL transcript).
+const STALE_OPEN_TURN_GRACE: Duration = Duration::from_secs(15);
+/// How often live `<home>/turn-progress.json` is refreshed during an active turn.
+const PROGRESS_WRITE_EVERY: Duration = Duration::from_secs(2);
+/// Retry interval for `Escape` while unwinding an out-of-band abort.
+const ABORT_ESCAPE_RETRY_MS: i64 = 2_000;
+/// Maximum `Escape` key attempts during an out-of-band abort unwind.
+const ABORT_MAX_ESCAPES: u8 = 3;
+/// Grace period (15s) to wait for transcript/pane confirmation before releasing
+/// `aborting` (while keeping `turn-taint.json` armed if the backend turn is still open).
+const ABORT_GRACE_MS: i64 = 15_000;
+
+/// Active out-of-band abort unwind state: keeps `turn-taint.json` armed and
+/// blocks next-message dispatch until the backend turn actually closes/idles.
+#[derive(Debug, Clone)]
+struct AbortingTurn {
+    msg_id: String,
+    started_at_ms: i64,
+    last_escape_ms: i64,
+    escape_attempts: u8,
+}
 
 /// Moss's terminal through tmux, found by its role mark.
 pub struct TmuxPane<'a> {
@@ -183,6 +217,15 @@ struct Compacting {
 /// The longest a `/compact` is waited for.
 const COMPACT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
+/// Metadata tracked for an active `KIND_HEARTBEAT` / `KIND_CRON` / `KIND_DELEGATION` proactive turn.
+#[derive(Debug, Clone)]
+struct ProactiveTurnMeta {
+    kind: String,
+    title: Option<String>,
+    target_channel: Option<String>,
+    target_thread_ts: Option<String>,
+}
+
 /// The conversation with one running Moss.
 pub struct Talk {
     home: PathBuf,
@@ -201,13 +244,36 @@ pub struct Talk {
     next_registry: Instant,
     waiting_shown: bool,
     compacting: Option<Compacting>,
-    /// News lines (ids) that were only finished turns.
+    /// News lines (ids) that were only finished turns (or internal silent flushes).
     quiet: std::collections::HashSet<String>,
+    /// Message IDs of silent `memoryFlush` turns (always suppressed, zero outbound delivery).
+    memory_flushes: std::collections::HashSet<String>,
+    /// Metadata for proactive `KIND_HEARTBEAT` / `KIND_CRON` turns: `HEARTBEAT_OK` /
+    /// `[SILENT]` replies are muted, while non-silent replies are pushed as notices.
+    proactive_turns: std::collections::HashMap<String, ProactiveTurnMeta>,
+    /// Message ID of the currently dispatched turn on `OWNER_MAIN_PLANE`, used for
+    /// exact turn-ID-scoped taint clearing (never clearing un-dispatched queued turns).
+    active_turn_id: Option<String>,
+    /// Tracks whether the transcript previously showed an open turn so we can
+    /// clear daemon turn taint on genuine turn-finish transitions outside `claim`.
+    was_open_turn: bool,
+    /// Policy controlling transcript byte-size watermark for silent `memoryFlush`.
+    flush_policy: moss_core::brain::snapshot::MemoryFlushPolicy,
+    /// Message ID of a `/compact` command that has already queued its single pre-compaction flush.
+    flushed_for_compact: Option<String>,
+    /// Transcript byte size recorded when the last watermark-triggered flush was queued.
+    last_watermark_flush_size: u64,
     /// Per news line (id): what it said of each session (slot id → state).
     told: std::collections::HashMap<String, std::collections::BTreeMap<String, String>>,
     /// Claude Code shows a choice in place of its input box (F59): nothing
     /// is typed in, so no key ever lands on that choice.
     pub blocked: bool,
+    /// Last timestamp when `<home>/turn-progress.json` was written (for throttling).
+    last_progress_write_ms: i64,
+    /// Last stale transcript mtime already logged when unblocking an idle pane.
+    last_unblocked_mtime: Option<std::time::SystemTime>,
+    /// Out-of-band abort unwind waiting for backend turn close / pane idleness.
+    aborting: Option<AbortingTurn>,
 }
 
 /// Whether a change is still so: a session still dropped. Finished turns
@@ -219,7 +285,7 @@ fn still_so(c: &Change, slots: &[moss_core::slot::Slot]) -> bool {
     };
     match c.kind {
         digest::Kind::Disconnected => {
-            slot.effective_status(moss_core::proc::is_alive) != Status::Running
+            crate::reconcile::slot_effective_status(slot) != Status::Running
         }
         digest::Kind::Done => true,
     }
@@ -236,6 +302,9 @@ impl Talk {
             late: test_millis("CC_MOSS_MOSS_LATE_MS").unwrap_or(default.late),
         };
         let window = test_millis("CC_MOSS_DIGEST_WINDOW_MS").unwrap_or(digest::WINDOW);
+        let watermark = super::app::test_override("CC_MOSS_FLUSH_WATERMARK_BYTES")
+            .and_then(|v| v.to_str()?.trim().parse::<u64>().ok())
+            .unwrap_or(moss_core::brain::snapshot::DEFAULT_FLUSH_WATERMARK_BYTES);
         let now = Instant::now();
         Talk {
             home: moss::home_dir(state),
@@ -252,33 +321,78 @@ impl Talk {
             waiting_shown: true,
             compacting: None,
             quiet: Default::default(),
+            memory_flushes: Default::default(),
+            proactive_turns: Default::default(),
+            active_turn_id: None,
+            was_open_turn: false,
+            flush_policy: moss_core::brain::snapshot::MemoryFlushPolicy::new(watermark),
+            flushed_for_compact: None,
+            last_watermark_flush_size: 0,
             told: Default::default(),
             blocked: false,
+            last_progress_write_ms: 0,
+            last_unblocked_mtime: None,
+            aborting: None,
         }
+    }
+
+    /// Whether a user or internal turn (or `/compact`), including an attached
+    /// terminal turn or boot turn recorded in the transcript, is currently in flight.
+    pub fn has_in_flight(&self) -> bool {
+        self.claim.is_some()
+            || self.aborting.is_some()
+            || self.compacting.is_some()
+            || self
+                .transcript
+                .as_deref()
+                .and_then(moss_core::transcript::turn_open)
+                == Some(true)
     }
 
     /// A new Moss runs: the one that had the message in flight is gone,
     /// so its reply will not come.
     pub fn moss_restarted(&mut self, log: &dyn Fn(&str)) {
-        if let Some((sent, _)) = self.claim.take() {
-            self.received(&sent, now_ms(), "Moss restarted before it replied", log);
-        }
+        let restarted_turn_id = self
+            .claim
+            .take()
+            .map(|(sent, _)| {
+                self.received(&sent, now_ms(), "Moss restarted before it replied", log);
+                sent.id
+            })
+            .or_else(|| self.aborting.take().map(|ab| ab.msg_id))
+            .or_else(|| self.active_turn_id.take());
         self.courier.done();
         self.compacting = None;
+        self.aborting = None;
+        self.flushed_for_compact = None;
+        self.last_watermark_flush_size = 0;
+        self.proactive_turns.clear();
+        self.active_turn_id = None;
+        self.was_open_turn = false;
+        if let Some(turn_id) = restarted_turn_id {
+            let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&turn_id));
+        }
         self.transcript = None;
+        self.last_progress_write_ms = 0;
+        self.last_unblocked_mtime = None;
+        progress::clear(&self.home);
+        progress::clear_active_target(&self.home, None);
+        progress::clear_agent_status(&self.home, None);
         self.show_waiting(false);
     }
 
-    /// At daemon start: your messages a daemon before this one sent and
-    /// never saw answered get their "received".
+    /// At daemon start: human messages (`you`, `slack-owner`, `slack-channel`)
+    /// a daemon before this one sent and never saw answered get their recovery notice.
     pub fn recover(&self, log: &dyn Fn(&str)) {
         self.mark_legacy_checkups(log);
-        for id in chat::unanswered(&self.home) {
+        progress::clear(&self.home);
+        for (id, from) in chat::unanswered_turns(&self.home) {
             let sent = InFlight {
                 id,
-                from: chat::FROM_YOU.to_string(),
+                from,
                 tail: String::new(),
                 at_ms: 0,
+                ..InFlight::default()
             };
             self.received(
                 &sent,
@@ -319,27 +433,53 @@ impl Talk {
     /// The stand-in reply when Moss's own cannot be had.
     fn received(&self, sent: &InFlight, now_ms: i64, why: &str, log: &dyn Fn(&str)) {
         log(&format!("moss: no reply taken for {}: {why}", sent.id));
-        let text = tr!(
-            "Moss got it (its reply could not be read back; see its terminal).",
-            "Moss 收到了（没能取回回复，去终端看）。"
-        );
+        let text = if let Some(err) = why.strip_prefix(reply::BACKEND_ERROR_PREFIX) {
+            tr!(
+                format!("Backend returned an error ({err}) and couldn't finish this turn. The queue is clear — send it again or check the terminal."),
+                format!("刚后台模型返回了个报错（{err}），这条没能正常跑完。队列我已经疏通好了，可以再发一次试试，或在终端看一眼。")
+            )
+        } else if why.contains("restarted before") {
+            tr!(
+                "Background service restarted mid-turn before I finished this one. Send it again if you still need it.",
+                "刚后台刚好重启了一下，前面这条没接完。如果还需要处理，方便再发我一次。"
+            )
+            .to_string()
+        } else {
+            tr!(
+                "Moss got it (its reply could not be read back; see its terminal).",
+                "Moss 收到了（没能取回回复，去终端看）。"
+            )
+            .to_string()
+        };
         let line = Line {
             reply_to: Some(sent.id.clone()),
             fallback: true,
-            // Nobody waits on a reply to session news.
-            silent: sent.from != chat::FROM_YOU,
+            // Nobody waits on a reply to session news, silent memory flushes, or proactive turns.
+            // Human senders (`you`, `slack-owner`, `slack-channel`) ALWAYS receive a non-silent
+            // fallback notice so Slack never sits silently when a turn fails or times out.
+            silent: !chat::is_human_sender(&sent.from)
+                || self.quiet.contains(&sent.id)
+                || self.memory_flushes.contains(&sent.id)
+                || self.proactive_turns.contains_key(&sent.id),
             ..Line::message(
                 &inbox::new_id(now_ms),
                 &rfc3339(now_ms),
                 chat::FROM_MOSS,
-                text,
+                &text,
             )
         };
         self.record(&line, log);
     }
 
     /// One go of the daemon's loop, while Moss runs.
-    pub fn tick(&mut self, socket: &str, now: Instant, digest_on: bool, log: &dyn Fn(&str)) {
+    pub fn tick(
+        &mut self,
+        socket: &str,
+        backend: AgentKind,
+        now: Instant,
+        digest_on: bool,
+        log: &dyn Fn(&str),
+    ) {
         let now_ms = now_ms();
         if now >= self.next_registry {
             self.next_registry = now + self.registry_every;
@@ -353,23 +493,41 @@ impl Talk {
             let slots = self.slots();
             let still = |c: &Change| still_so(c, &slots);
             let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
-            if let Some((line, told)) = self.digest.due_checked(now_ms, zh, &still) {
-                if digest_on {
-                    self.tell_news(&line, &told, now_ms, log);
-                }
-            }
+            self.dispatch_due_digest(now_ms, zh, digest_on, &still, log);
         }
         let mut pane = TmuxPane::new(socket, &self.state);
+        self.tick_pane(&mut pane, backend, now, now_ms, log);
+    }
+
+    fn tick_pane(
+        &mut self,
+        pane: &mut dyn Pane,
+        backend: AgentKind,
+        now: Instant,
+        now_ms: i64,
+        log: &dyn Fn(&str),
+    ) {
+        if self.aborting.is_some() {
+            self.tick_aborting(pane, now_ms, log);
+            return;
+        }
         if self.claim.is_some() {
-            self.take_reply(&mut pane, now_ms, log);
+            self.take_reply(pane, now_ms, log);
             return;
         }
         if self.compacting.is_some() {
-            self.check_compact(&mut pane, now, now_ms, log);
+            self.check_compact(pane, now, now_ms, log);
             return;
         }
-        // Markers left from turns no message of ours started.
-        reply::take_stops(&self.home);
+        // Clean up any stale abort signal when no turn is in flight so it can
+        // never cancel a future turn.
+        let _ = progress::take_abort(&self.home);
+        // Markers left from turns no message of ours started; still harvest
+        // any transcript path reported by AGY's Stop hook.
+        let (_, stop_transcript) = reply::take_stops_with_transcript(&self.home);
+        if let Some(tp) = stop_transcript {
+            self.transcript = Some(tp);
+        }
         self.show_waiting(false);
         if now < self.next_inbox {
             return;
@@ -378,36 +536,135 @@ impl Talk {
         if self.blocked {
             return;
         }
+        let mut turn = self
+            .transcript
+            .as_deref()
+            .and_then(moss_core::transcript::turn_open);
+        // Defense-in-depth deadlock guard: if no claim is in flight yet the
+        // transcript still appears open, and the file has been quiet for
+        // STALE_OPEN_TURN_GRACE while the live terminal is sitting idle at an
+        // empty input box, unblock inbox delivery cleanly.
+        if turn == Some(true) {
+            if let Some(tp) = self.transcript.as_deref() {
+                let mtime = std::fs::metadata(tp).ok().and_then(|m| m.modified().ok());
+                let quiet = mtime
+                    .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age >= STALE_OPEN_TURN_GRACE);
+                if quiet
+                    && pane.screen().is_ok_and(|s| {
+                        inbox::input_empty(&s) && !reply::working(&s) && !reply::confirm_prompt(&s)
+                    })
+                {
+                    if self.last_unblocked_mtime != mtime {
+                        self.last_unblocked_mtime = mtime;
+                        log("moss: transcript reported open turn while pane is idle at prompt; unblocking inbox");
+                    }
+                    turn = Some(false);
+                }
+            }
+        }
+        let is_open_turn = match turn {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                self.was_open_turn
+                    && !pane
+                        .screen()
+                        .is_ok_and(|s| inbox::input_empty(&s) && !reply::working(&s))
+            }
+        };
+        if self.was_open_turn && !is_open_turn {
+            if let Some(turn_id) = self.active_turn_id.take() {
+                let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&turn_id));
+            }
+        }
+        self.was_open_turn = is_open_turn;
+        let transcript = self.transcript.clone().unwrap_or_default();
+        let from = if transcript.as_os_str().is_empty() {
+            0
+        } else {
+            std::fs::metadata(&transcript).map_or(0, |m| m.len())
+        };
+        if from < self.last_watermark_flush_size {
+            self.last_watermark_flush_size = if from < self.flush_policy.watermark_bytes {
+                0
+            } else {
+                from
+            };
+        }
+        // Watermark-triggered pre-compaction silent memoryFlush when the
+        // transcript grows past the configured watermark (and >= 25% since last flush).
+        // Skip while a `/compact` already triggered its pre-compaction flush.
+        if self.flushed_for_compact.is_none()
+            && ready_to_send_for(backend, self.transcript.as_deref(), turn)
+            && self
+                .flush_policy
+                .should_flush_watermark(from, self.last_watermark_flush_size)
+        {
+            let already_waiting = inbox::waiting(&self.home).into_iter().any(|(_, m)| {
+                m.is_some_and(|m| m.kind.as_deref() == Some(inbox::KIND_MEMORY_FLUSH))
+            });
+            if !already_waiting && self.enqueue_memory_flush(now_ms, log).is_some() {
+                self.last_watermark_flush_size = from;
+            }
+        }
         // The inbox is a real folder, never a link elsewhere.
         if moss_core::moss::dir::Dir::open(&self.home, "inbox").is_err()
             || inbox::count(&self.home) == 0
         {
             return;
         }
-        let turn = self
-            .transcript
-            .as_deref()
-            .and_then(moss_core::transcript::turn_open);
-        // Nothing goes in to a Moss whose transcript isn't known yet, or
-        // while its boot turn runs: its reply could not be taken.
-        let Some(transcript) = self
-            .transcript
-            .clone()
-            .filter(|t| ready_to_send(Some(t), turn))
-        else {
+        // Claude Moss waits for its boot transcript; AGY Moss has no boot turn
+        // and creates its conversation transcript on the first message.
+        if !ready_to_send_for(backend, self.transcript.as_deref(), turn) {
             return;
-        };
-        let from = std::fs::metadata(&transcript).map_or(0, |m| m.len());
-        // A command of yours at the head of the queue.
+        }
+        // A silent memoryFlush or slash command at the head of the queue.
         if let Some((path, Some(message))) = inbox::waiting(&self.home).into_iter().next() {
             if message.from == chat::FROM_YOU {
                 if let Some(command) = slash::classify(&message.text) {
-                    self.command(&path, &message, command, &mut pane, turn, now, log);
-                    return;
+                    if matches!(command, Slash::Compact)
+                        && self.flushed_for_compact.as_deref() != Some(message.id.as_str())
+                    {
+                        self.flushed_for_compact = Some(message.id.clone());
+                        if self.enqueue_memory_flush(now_ms, log).is_some() {
+                            self.last_watermark_flush_size = from;
+                            // Fall through to `courier.step` so the queued silent
+                            // memoryFlush (sorted ahead of /compact) dispatches first.
+                        } else {
+                            self.command(&path, &message, command, backend, pane, turn, now, log);
+                            return;
+                        }
+                    } else {
+                        self.command(&path, &message, command, backend, pane, turn, now, log);
+                        return;
+                    }
                 }
             }
         }
-        let outcomes = self.courier.step(&self.home, &mut pane, turn, now_ms);
+        let state = &self.state;
+        let no_active_turn = self.active_turn_id.is_none();
+        let outcomes = self
+            .courier
+            .step_with_hook(&self.home, pane, turn, now_ms, |msg| {
+                if let Some(sources) = msg.taint_sources.as_ref().filter(|s| !s.is_empty()) {
+                    let taint = TurnTaint {
+                        turn_id: msg.id.clone(),
+                        plane: OWNER_MAIN_PLANE.into(),
+                        tainted_at_ms: now_ms,
+                        sources: sources.clone(),
+                    };
+                    record_turn_taint_for_plane(state, OWNER_MAIN_PLANE, &taint)
+                        .map_err(|e| format!("failed to persist turn taint (fail-closed): {e:#}"))
+                } else {
+                    if no_active_turn && turn != Some(true) {
+                        // Recover cleanly from any stale taint left behind by a prior
+                        // crashed daemon turn once no tainted turn is executing.
+                        let _ = clear_turn_taint_for_plane(state, OWNER_MAIN_PLANE, None);
+                    }
+                    Ok(())
+                }
+            });
         self.show_input_busy(self.courier.input_busy());
         let expired = outcomes
             .iter()
@@ -421,7 +678,44 @@ impl Talk {
         for outcome in outcomes {
             match outcome {
                 Outcome::Sent(sent) => {
-                    if sent.from == chat::FROM_YOU {
+                    self.active_turn_id = Some(sent.id.clone());
+                    if let Some(ref ch) = sent.target_channel {
+                        let _ = progress::write_active_target(
+                            &self.home,
+                            &progress::ActiveSlackTarget {
+                                schema: PROGRESS_SCHEMA,
+                                msg_id: sent.id.clone(),
+                                channel_id: ch.clone(),
+                                thread_ts: sent.target_thread_ts.clone().unwrap_or_default(),
+                                updated_at_ms: now_ms,
+                            },
+                        );
+                    } else {
+                        progress::clear_active_target(&self.home, None);
+                    }
+                    progress::clear_agent_status(&self.home, None);
+                    match sent.kind.as_deref() {
+                        Some(inbox::KIND_MEMORY_FLUSH) => {
+                            self.track_memory_flush(&sent.id);
+                        }
+                        Some(
+                            kind @ (inbox::KIND_HEARTBEAT
+                            | inbox::KIND_CRON
+                            | inbox::KIND_DELEGATION),
+                        ) => {
+                            self.proactive_turns.insert(
+                                sent.id.clone(),
+                                ProactiveTurnMeta {
+                                    kind: kind.to_string(),
+                                    title: sent.proactive_title.clone(),
+                                    target_channel: sent.target_channel.clone(),
+                                    target_thread_ts: sent.target_thread_ts.clone(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                    if chat::is_human_sender(&sent.from) {
                         self.record(&Line::state(&sent.id, &rfc3339(now_ms), "sent", None), log);
                     }
                     let claim = Claim::new(
@@ -431,13 +725,15 @@ impl Talk {
                         sent.at_ms,
                         self.timing,
                     );
+                    self.write_progress_snapshot(&sent, &claim, now_ms, true);
                     self.claim = Some((sent, claim));
                 }
                 Outcome::Cleared => log("moss: cleared stale input"),
                 Outcome::Expired { .. } => {}
                 Outcome::Failed { id, from, error } => {
+                    let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&id));
                     log(&format!("moss: error: message {id} did not go in: {error}"));
-                    if from == chat::FROM_YOU {
+                    if chat::is_human_sender(&from) {
                         let line = Line::state(&id, &rfc3339(now_ms), "failed", Some(&error));
                         self.record(&line, log);
                     }
@@ -454,6 +750,7 @@ impl Talk {
         path: &Path,
         message: &inbox::Message,
         command: Slash,
+        backend: AgentKind,
         pane: &mut dyn Pane,
         turn: Option<bool>,
         now: Instant,
@@ -518,6 +815,21 @@ impl Talk {
             }
             Slash::Clear => match slash::run(pane, &inbox::printable(&message.text)) {
                 Ok(()) => {
+                    self.flushed_for_compact = None;
+                    self.last_watermark_flush_size = 0;
+                    self.was_open_turn = false;
+                    if let Some(turn_id) = self.active_turn_id.take() {
+                        let _ = clear_turn_taint_for_plane(
+                            &self.state,
+                            OWNER_MAIN_PLANE,
+                            Some(&turn_id),
+                        );
+                    }
+                    if backend == AgentKind::Agy {
+                        // AGY allocates a new conversation directory on the next
+                        // message; drop the old transcript path so we pick up the new one.
+                        self.transcript = None;
+                    }
                     let back = slash::Timing {
                         back: Duration::from_secs(10),
                         ..timing
@@ -535,15 +847,18 @@ impl Talk {
                 }
                 Err(e) => failed(self, &e),
             },
-            Slash::Compact => match slash::run(pane, &inbox::printable(&message.text)) {
-                Ok(()) => {
-                    self.compacting = Some(Compacting {
-                        id: message.id.clone(),
-                        since: now,
-                    })
+            Slash::Compact => {
+                self.flushed_for_compact = None;
+                match slash::run(pane, &inbox::printable(&message.text)) {
+                    Ok(()) => {
+                        self.compacting = Some(Compacting {
+                            id: message.id.clone(),
+                            since: now,
+                        })
+                    }
+                    Err(e) => failed(self, &e),
                 }
-                Err(e) => failed(self, &e),
-            },
+            }
             Slash::Refused(_) => {}
         }
     }
@@ -565,10 +880,33 @@ impl Talk {
         }
         self.next_inbox = now + INBOX_EVERY;
         let elapsed = now.duration_since(c.since);
-        let turn = self
+        let mut turn = self
             .transcript
             .as_deref()
             .and_then(moss_core::transcript::turn_open);
+        // Defense-in-depth deadlock guard: if no claim is in flight yet the
+        // transcript still appears open, and the file has been quiet for
+        // STALE_OPEN_TURN_GRACE while the live terminal is sitting idle at an
+        // empty input box, unblock inbox delivery cleanly.
+        if turn == Some(true) {
+            if let Some(tp) = self.transcript.as_deref() {
+                let mtime = std::fs::metadata(tp).ok().and_then(|m| m.modified().ok());
+                let quiet = mtime
+                    .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age >= STALE_OPEN_TURN_GRACE);
+                if quiet
+                    && pane.screen().is_ok_and(|s| {
+                        inbox::input_empty(&s) && !reply::working(&s) && !reply::confirm_prompt(&s)
+                    })
+                {
+                    if self.last_unblocked_mtime != mtime {
+                        self.last_unblocked_mtime = mtime;
+                        log("moss: transcript reported open turn while pane is idle at prompt; unblocking inbox");
+                    }
+                    turn = Some(false);
+                }
+            }
+        }
         let back = elapsed >= Duration::from_secs(2)
             && turn != Some(true)
             && pane
@@ -580,6 +918,11 @@ impl Talk {
         }
         let id = c.id.clone();
         self.compacting = None;
+        self.last_watermark_flush_size = self
+            .transcript
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
         let (text, fallback) = if back {
             (
                 tr!("Compacted Moss's conversation.", "已压缩 Moss 的对话。"),
@@ -608,16 +951,140 @@ impl Talk {
         self.record(&line, log);
     }
 
+    fn tick_aborting(&mut self, pane: &mut dyn Pane, now_ms: i64, log: &dyn Fn(&str)) {
+        let Some(mut ab) = self.aborting.take() else {
+            return;
+        };
+        let _ = progress::take_abort(&self.home);
+        let (stopped, stop_transcript) = reply::take_stops_with_transcript(&self.home);
+        if let Some(tp) = stop_transcript {
+            self.transcript = Some(tp);
+        }
+        let turn = self
+            .transcript
+            .as_deref()
+            .and_then(moss_core::transcript::turn_open);
+        let pane_idle = pane.screen().is_ok_and(|s| {
+            inbox::input_empty(&s) && !reply::working(&s) && !reply::confirm_prompt(&s)
+        });
+        let confirmed_closed = match turn {
+            Some(false) => pane_idle || stopped,
+            Some(true) => false,
+            None => pane_idle || stopped,
+        };
+        if confirmed_closed {
+            log(&format!(
+                "moss: out-of-band abort confirmed closed for {}",
+                ab.msg_id
+            ));
+            let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&ab.msg_id));
+            if self.active_turn_id.as_deref() == Some(ab.msg_id.as_str()) {
+                self.active_turn_id = None;
+            }
+            self.was_open_turn = false;
+            self.courier.done();
+            return;
+        }
+        if now_ms.saturating_sub(ab.started_at_ms) >= ABORT_GRACE_MS {
+            log(&format!(
+                "moss: abort grace ({ABORT_GRACE_MS}ms) expired for {} while backend turn may still be open; keeping turn taint armed until turn closes",
+                ab.msg_id
+            ));
+            // Keep `was_open_turn = true`, `active_turn_id`, and `turn-taint.json` armed so
+            // subsequent ticks clear taint ONLY once the backend actually closes the turn.
+            self.was_open_turn = true;
+            self.active_turn_id = Some(ab.msg_id);
+            self.courier.done();
+            return;
+        }
+        if ab.escape_attempts < ABORT_MAX_ESCAPES
+            && now_ms.saturating_sub(ab.last_escape_ms) >= ABORT_ESCAPE_RETRY_MS
+        {
+            if let Err(e) = pane.key("Escape") {
+                log(&format!(
+                    "moss: retry Escape failed during abort of {}: {e}",
+                    ab.msg_id
+                ));
+            }
+            ab.escape_attempts = ab.escape_attempts.saturating_add(1);
+            ab.last_escape_ms = now_ms;
+        }
+        self.aborting = Some(ab);
+    }
+
     fn take_reply(&mut self, pane: &mut dyn Pane, now_ms: i64, log: &dyn Fn(&str)) {
+        if let Some(abort) = progress::take_abort(&self.home) {
+            let matches_active = self
+                .claim
+                .as_ref()
+                .is_some_and(|(sent, _)| abort.msg_id == "*" || abort.msg_id == sent.id);
+            if matches_active {
+                if let Some((sent, claim)) = self.claim.take() {
+                    if !claim.transcript().as_os_str().is_empty() {
+                        self.transcript = Some(claim.transcript().to_path_buf());
+                    }
+                    log(&format!(
+                        "moss: out-of-band abort requested for {} ({}); sending Escape and awaiting turn close",
+                        sent.id, abort.reason
+                    ));
+                    if let Err(e) = pane.key("Escape") {
+                        log(&format!(
+                            "moss: failed sending Escape during abort of {}: {e}",
+                            sent.id
+                        ));
+                    }
+                    self.last_progress_write_ms = 0;
+                    progress::clear(&self.home);
+                    progress::clear_active_target(&self.home, Some(&sent.id));
+                    progress::clear_agent_status(&self.home, Some(&sent.id));
+                    self.memory_flushes.remove(&sent.id);
+                    self.quiet.remove(&sent.id);
+                    self.proactive_turns.remove(&sent.id);
+                    self.show_waiting(false);
+                    if chat::is_human_sender(&sent.from) {
+                        let line = Line::state(
+                            &sent.id,
+                            &rfc3339(now_ms),
+                            "failed",
+                            Some("aborted by user"),
+                        );
+                        self.record(&line, log);
+                    }
+                    // CRITICAL: keep `turn-taint.json`, `active_turn_id`, `was_open_turn`,
+                    // and `courier` locked until the backend actually exits the turn.
+                    self.was_open_turn = true;
+                    self.active_turn_id = Some(sent.id.clone());
+                    self.aborting = Some(AbortingTurn {
+                        msg_id: sent.id,
+                        started_at_ms: now_ms,
+                        last_escape_ms: now_ms,
+                        escape_attempts: 1,
+                    });
+                }
+                return;
+            }
+        }
         let Some((sent, claim)) = self.claim.as_mut() else {
             return;
         };
-        let stopped = reply::take_stops(&self.home);
+        let (stopped, stop_transcript) = reply::take_stops_with_transcript(&self.home);
+        if let Some(tp) = stop_transcript {
+            claim.set_transcript(tp.clone());
+            self.transcript = Some(tp);
+        } else if claim.transcript().as_os_str().is_empty() {
+            if let Some(tp) = self.transcript.clone() {
+                claim.set_transcript(tp);
+            }
+        }
         let verdict = claim.tick(now_ms, stopped, pane);
         let waiting = claim.waiting();
         let sent = sent.clone();
         let line = match verdict {
             Verdict::Wait => {
+                let claim_snapshot = self.claim.as_ref().map(|(_, c)| c.clone());
+                if let Some(c) = claim_snapshot {
+                    self.write_progress_snapshot(&sent, &c, now_ms, false);
+                }
                 self.show_waiting(waiting);
                 return;
             }
@@ -634,6 +1101,91 @@ impl Talk {
             }
         }
         self.claim = None;
+        self.last_progress_write_ms = 0;
+        progress::clear(&self.home);
+        progress::clear_active_target(&self.home, Some(&sent.id));
+        progress::clear_agent_status(&self.home, Some(&sent.id));
+        if self.memory_flushes.remove(&sent.id) {
+            if let Some(size) = self
+                .transcript
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+            {
+                self.last_watermark_flush_size = self.last_watermark_flush_size.max(size);
+            }
+        }
+        self.quiet.remove(&sent.id);
+        let proactive_meta = self.proactive_turns.remove(&sent.id);
+        if let (Some(meta), Some(ref reply_line)) = (proactive_meta, &line) {
+            if !reply_line.silent {
+                let raw_body = reply_line.text.as_deref().unwrap_or("");
+                if !is_heartbeat_ok_or_silent(raw_body) {
+                    let body = sanitize_outbound(raw_body);
+                    if !body.trim().is_empty() && !is_heartbeat_ok_or_silent(&body) {
+                        if meta.kind == inbox::KIND_DELEGATION {
+                            if let Some(ch) = meta.target_channel {
+                                let say_item = progress::ProgressSay {
+                                    schema: PROGRESS_SCHEMA,
+                                    id: inbox::new_id(now_ms),
+                                    channel_id: ch,
+                                    thread_ts: meta.target_thread_ts.unwrap_or_default(),
+                                    text: body,
+                                    created_at_ms: now_ms,
+                                    is_delegation: true,
+                                };
+                                if let Err(e) =
+                                    progress::enqueue_progress_say(&self.home, &say_item)
+                                {
+                                    log(&format!(
+                                        "moss: error enqueueing delegation reply for {}: {e:#}",
+                                        sent.id
+                                    ));
+                                }
+                            }
+                        } else {
+                            let notice_kind = if meta.kind == inbox::KIND_HEARTBEAT {
+                                ProactiveNoticeKind::Heartbeat
+                            } else {
+                                ProactiveNoticeKind::Cron
+                            };
+                            let title =
+                                meta.title
+                                    .filter(|t| !t.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        if notice_kind == ProactiveNoticeKind::Heartbeat {
+                                            "定时巡检（HEARTBEAT）".into()
+                                        } else {
+                                            "定时任务提醒".into()
+                                        }
+                                    });
+                            let notice = ProactiveNotice {
+                                schema: PROACTIVE_NOTICE_SCHEMA,
+                                id: new_notice_id(now_ms),
+                                kind: notice_kind,
+                                title,
+                                body,
+                                target_channel: meta.target_channel,
+                                target_thread_ts: meta.target_thread_ts,
+                                dedup_key: Some(format!("proactive:{}:{}", meta.kind, sent.id)),
+                                created_at_ms: now_ms,
+                            };
+                            if let Err(e) = enqueue_notice(&self.state, &notice) {
+                                log(&format!(
+                                    "moss: error enqueueing proactive reply notice for {}: {e:#}",
+                                    sent.id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.was_open_turn = false;
+        let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&sent.id));
+        if self.active_turn_id.as_deref() == Some(sent.id.as_str()) {
+            self.active_turn_id = None;
+        }
         self.courier.done();
         self.show_waiting(false);
         if let Some(line) = line {
@@ -669,15 +1221,39 @@ impl Talk {
                 sessions = markers::states_as_told(sessions, told);
             }
         }
+        let is_flush = self.memory_flushes.contains(&sent.id);
+        let is_proactive = self.proactive_turns.contains_key(&sent.id);
         let routine = sent.from == chat::FROM_EVENTS && self.quiet.contains(&sent.id);
+        let no_reply = moss_core::brain::snapshot::is_no_reply(&parsed.text);
+        let proactive_silent = is_proactive
+            && (parsed.silent
+                || no_reply
+                || moss_core::proactive::is_heartbeat_ok_or_silent(text)
+                || moss_core::proactive::is_heartbeat_ok_or_silent(&parsed.text));
+        if is_flush || proactive_silent {
+            // Strict silence invariant: pre-compaction / watermark memoryFlush turns
+            // and HEARTBEAT_OK / [SILENT] proactive turns NEVER emit outbound text,
+            // buttons, proposals, pins, cards, or reactions.
+            return Line {
+                reply_to: Some(sent.id.clone()),
+                silent: true,
+                ..Line::message(
+                    &inbox::new_id(now_ms),
+                    &rfc3339(now_ms),
+                    chat::FROM_MOSS,
+                    &parsed.text,
+                )
+            };
+        }
         Line {
             reply_to: Some(sent.id.clone()),
-            silent: parsed.silent || routine,
+            silent: parsed.silent || routine || no_reply,
             buttons,
             quick: parsed.quick,
             proposals,
             sessions: sessions.iter().map(|(id, _)| id.clone()).collect(),
             session_states: sessions.into_iter().collect(),
+            reactions: parsed.reactions,
             ..Line::message(
                 &inbox::new_id(now_ms),
                 &rfc3339(now_ms),
@@ -702,6 +1278,27 @@ impl Talk {
         // yes worded with their number; one archived later is not covered.
         let mut purge_all: Vec<String> = Vec::new();
         for c in &parsed.confirms {
+            if c.action == "new" {
+                let target = super::act::expand_tilde(&c.session);
+                let Ok(ctx) = super::working_directory::current_context() else {
+                    continue;
+                };
+                let Ok(validated) = moss_core::working_directory::check(&target, &ctx) else {
+                    continue;
+                };
+                let canonical = validated.canonical().to_string_lossy().into_owned();
+                let label = markers::short_folder(
+                    &canonical,
+                    std::env::var_os("HOME").as_deref().map(Path::new),
+                );
+                if !found
+                    .iter()
+                    .any(|(a, s, _)| *a == c.action && *s == canonical)
+                {
+                    found.push((c.action.clone(), canonical, label));
+                }
+                continue;
+            }
             if c.action == markers::PURGE_ARCHIVED {
                 // Only what the user or the daily tidy-up archived, or what
                 // was archived a day before: never a session Moss itself
@@ -834,7 +1431,7 @@ impl Talk {
             .into_iter()
             .filter_map(|id| {
                 let slot = slots.iter().find(|s| s.slot_id == id)?;
-                let status = slot.effective_status(moss_core::proc::is_alive);
+                let status = crate::reconcile::slot_effective_status(slot);
                 Some((id, markers::session_state(slot, status).to_string()))
             })
             .collect()
@@ -850,6 +1447,62 @@ impl Talk {
             }
         } else {
             let _ = moss::remove(&path);
+        }
+    }
+
+    fn write_progress_snapshot(
+        &mut self,
+        sent: &InFlight,
+        claim: &Claim,
+        now_ms: i64,
+        force: bool,
+    ) {
+        let interval_ms = i64::try_from(PROGRESS_WRITE_EVERY.as_millis()).unwrap_or(2_000);
+        if !force && now_ms.saturating_sub(self.last_progress_write_ms) < interval_ms {
+            return;
+        }
+        let (phase, tool_name, error_hint) = if claim.waiting() {
+            (TurnPhase::WaitingConfirm, None, None)
+        } else if self.blocked {
+            (TurnPhase::BlockedDialog, None, None)
+        } else if let Some(err) = claim.error_hint() {
+            (TurnPhase::BackendError, None, Some(err.to_string()))
+        } else if !claim.transcript().as_os_str().is_empty() {
+            match moss_core::transcript::latest_activity(claim.transcript()) {
+                Some(TranscriptActivity::Tool(name)) => (TurnPhase::Tool, Some(name), None),
+                Some(TranscriptActivity::Error(err)) => (TurnPhase::BackendError, None, Some(err)),
+                Some(TranscriptActivity::Thinking) => (TurnPhase::Thinking, None, None),
+                Some(TranscriptActivity::Done) | None => {
+                    if force {
+                        (TurnPhase::Starting, None, None)
+                    } else {
+                        (TurnPhase::Thinking, None, None)
+                    }
+                }
+            }
+        } else if force {
+            (TurnPhase::Starting, None, None)
+        } else {
+            (TurnPhase::Thinking, None, None)
+        };
+        let mut snap = TurnProgress {
+            schema: PROGRESS_SCHEMA,
+            updated_at_ms: now_ms,
+            active_msg_id: sent.id.clone(),
+            phase,
+            tool_name,
+            dispatched_at_ms: claim.sent_ms(),
+            last_progress_at_ms: claim.last_progress_ms(),
+            error_hint,
+            custom_status: None,
+            agent_progress_at_ms: None,
+            agent_say_at_ms: None,
+        };
+        if let Some(agent_st) = progress::read_agent_status(&self.home) {
+            snap.overlay_agent_status(&agent_st);
+        }
+        if progress::write(&self.home, &snap).is_ok() {
+            self.last_progress_write_ms = now_ms;
         }
     }
 
@@ -898,6 +1551,30 @@ impl Talk {
         self.tell(message, log).is_some()
     }
 
+    /// Drain any due digest window and enqueue it into Moss's inbox only when
+    /// at least one actionable interruption/disconnect is present.
+    ///
+    /// Pure routine single-turn completions (`finished_only`) never require
+    /// user action and previously woke Moss dozens of times a day just to reply
+    /// `[[silent]]` and flood `journal/` with repetitive turn-completion echoes.
+    fn dispatch_due_digest(
+        &mut self,
+        now_ms: i64,
+        zh: bool,
+        digest_on: bool,
+        still: &dyn Fn(&Change) -> bool,
+        log: &dyn Fn(&str),
+    ) -> bool {
+        let Some((line, told)) = self.digest.due_checked(now_ms, zh, still) else {
+            return false;
+        };
+        if !digest_on || self.digest.last_finished_only() {
+            return false;
+        }
+        self.tell_news(&line, &told, now_ms, log);
+        true
+    }
+
     /// Session news for Moss. Its answer to news that is only finished
     /// turns is kept quiet whatever it says: nothing there for the user.
     fn tell_news(&mut self, line: &str, told: &[Change], now_ms: i64, log: &dyn Fn(&str)) {
@@ -925,6 +1602,34 @@ impl Talk {
                 self.quiet.insert(id);
             }
         }
+    }
+
+    /// Enqueue a strictly silent internal `memoryFlush` turn into inbox without
+    /// writing any visible line to `chat.jsonl`.
+    fn enqueue_memory_flush(&mut self, now_ms: i64, log: &dyn Fn(&str)) -> Option<String> {
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+        let text = moss_core::brain::snapshot::build_memory_flush_prompt(zh);
+        let message = inbox::Message {
+            kind: Some(inbox::KIND_MEMORY_FLUSH.into()),
+            ..self.event(&text, now_ms)
+        };
+        if let Err(e) = inbox::put(&self.home, &message) {
+            log(&format!("moss: error: inbox memoryFlush: {e}"));
+            return None;
+        }
+        self.track_memory_flush(&message.id);
+        Some(message.id)
+    }
+
+    fn track_memory_flush(&mut self, id: &str) {
+        if self.quiet.len() > 100 {
+            self.quiet.clear();
+        }
+        if self.memory_flushes.len() > 100 {
+            self.memory_flushes.clear();
+        }
+        self.quiet.insert(id.to_string());
+        self.memory_flushes.insert(id.to_string());
     }
 
     /// A message of cc-moss's own for Moss, made now.
@@ -974,26 +1679,46 @@ impl Talk {
             .max_by_key(|s| s.last_active_at_ms)
             .and_then(|s| s.transcript_path.clone())
         {
-            // Not while a claim follows a /clear on its own.
-            if self.claim.is_none() {
+            // Not while a claim follows a /clear on its own (except when
+            // transcript was unknown at send time, e.g. AGY's first message).
+            if self.claim.is_none() || self.transcript.is_none() {
                 self.transcript = Some(PathBuf::from(path));
             }
         }
         // A second copy of a conversation that runs elsewhere is no news.
-        let superseded = registry.close_superseded_duplicates(
-            &|s| s.effective_status(moss_core::proc::is_alive),
-            now_ms,
-        )?;
+        let superseded = registry
+            .close_superseded_duplicates(&crate::reconcile::slot_effective_status, now_ms)?;
+        for slot_id in &superseded {
+            let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(&self.state, slot_id);
+        }
+        let mut agy_summaries = None;
         for s in slots.iter().filter(|s| !superseded.contains(&s.slot_id)) {
+            if s.status != Status::Running || s.is_moss() {
+                continue;
+            }
             // A cheap look first: only a process that seems gone (or a
             // zombie) costs a closer one (a `ps` on macOS).
-            let gone = s.status == Status::Running
-                && !s.is_moss()
-                && s.pid
-                    .is_some_and(|pid| !moss_core::proc::may_be_running(pid))
-                && s.effective_status(moss_core::proc::is_alive) == Status::Interrupted;
-            if gone {
-                registry.record_lost_of(&s.slot_id, s.pid, now_ms)?;
+            if s.pid.is_some_and(moss_core::proc::may_be_running) {
+                continue;
+            }
+            if crate::reconcile::slot_effective_status(s) == Status::Interrupted {
+                if s.agent == "agy" {
+                    // AGY emits no SessionEnd hook: classify cleanly via the
+                    // same P4 rule as `reconcile` so a manual `/exit` closes
+                    // quietly instead of firing a false "session stopped" alert.
+                    crate::reconcile::settle_dead_agy_slot(
+                        &registry,
+                        Some(&self.state),
+                        s,
+                        &mut agy_summaries,
+                        now_ms,
+                    )?;
+                } else if registry.record_lost_of(&s.slot_id, s.pid, now_ms)? {
+                    let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+                        &self.state,
+                        &s.slot_id,
+                    );
+                }
             }
         }
         let since = self.cursor.unwrap_or(0);
@@ -1031,6 +1756,16 @@ impl Talk {
 /// over.
 fn ready_to_send(transcript: Option<&Path>, turn: Option<bool>) -> bool {
     transcript.is_some() && turn != Some(true)
+}
+
+/// Backend-aware send readiness: Claude Moss waits for its boot transcript,
+/// while Antigravity Moss has no boot prompt and creates its conversation
+/// transcript only once the first message is sent.
+fn ready_to_send_for(backend: AgentKind, transcript: Option<&Path>, turn: Option<bool>) -> bool {
+    match backend {
+        AgentKind::Claude => ready_to_send(transcript, turn),
+        AgentKind::Agy => turn != Some(true),
+    }
 }
 
 #[cfg(test)]
@@ -1203,6 +1938,11 @@ mod tests {
         assert!(!ready_to_send(Some(t), Some(true)), "its boot turn runs");
         assert!(ready_to_send(Some(t), Some(false)));
         assert!(ready_to_send(Some(t), None));
+        // AGY Moss has no boot prompt and allocates its transcript on the first message.
+        assert!(ready_to_send_for(AgentKind::Agy, None, None));
+        assert!(!ready_to_send_for(AgentKind::Agy, Some(t), Some(true)));
+        assert!(ready_to_send_for(AgentKind::Agy, Some(t), Some(false)));
+        assert!(!ready_to_send_for(AgentKind::Claude, None, None));
     }
 
     #[test]
@@ -1273,6 +2013,7 @@ mod tests {
             from: chat::FROM_YOU.into(),
             tail: String::new(),
             at_ms: 1,
+            ..InFlight::default()
         }
     }
 
@@ -1492,6 +2233,7 @@ mod tests {
             from: chat::FROM_EVENTS.into(),
             tail: String::new(),
             at_ms: 1,
+            ..InFlight::default()
         };
         // Only "finished": Moss's answer is kept quiet, its pins stay.
         let done = news(
@@ -1529,6 +2271,7 @@ mod tests {
             from: chat::FROM_YOU.into(),
             tail: "x".into(),
             at_ms: 1,
+            ..InFlight::default()
         };
         let claim = Claim::new(PathBuf::new(), 0, "x", 1, talk.timing);
         talk.claim = Some((sent, claim));
@@ -1570,5 +2313,1011 @@ mod tests {
         assert_eq!(state("m3").as_deref(), Some("queued"), "still in the inbox");
         let fallbacks = shown.iter().filter(|m| m.fallback).count();
         assert_eq!(fallbacks, 1, "{shown:?}");
+    }
+
+    #[test]
+    fn react_marker_is_persisted_on_reply_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let talk = Talk::new(dir.path());
+        let line = talk.reply_line(
+            &sent_by_you(),
+            "All green! [[react: :white_check_mark: | rocket | bad/emoji]]",
+            10,
+        );
+        assert_eq!(line.text.as_deref(), Some("All green!"));
+        assert_eq!(line.reactions, ["white_check_mark", "rocket"]);
+    }
+
+    /// Minimal fake terminal pane for testing `Talk::tick_pane` without tmux.
+    #[derive(Default)]
+    struct TestPane {
+        input: String,
+        submitted: Vec<String>,
+        keys: Vec<String>,
+    }
+
+    impl Pane for TestPane {
+        fn paste(&mut self, text: &str) -> Result<(), String> {
+            self.input.push_str(text);
+            Ok(())
+        }
+
+        fn screen(&mut self) -> Result<String, String> {
+            let shown = self.input.replace('\n', "\n  ");
+            Ok(format!(
+                "Moss\n\u{1b}[2m────\u{1b}[0m\n❯ {shown}\u{1b}[7m \u{1b}[27m\n\u{1b}[2m────\u{1b}[0m\n"
+            ))
+        }
+
+        fn key(&mut self, key: &str) -> Result<(), String> {
+            self.keys.push(key.to_string());
+            if key == "Enter" {
+                let typed = std::mem::take(&mut self.input);
+                self.submitted.push(typed);
+            } else if key == "C-u" || key == "Escape" {
+                self.input.clear();
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn pre_compaction_memory_flush_is_strictly_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut talk = Talk::new(dir.path());
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        talk.flush_policy = moss_core::brain::snapshot::MemoryFlushPolicy::new(500);
+        let home = talk.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let transcript = dir.path().join("moss-transcript.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n").unwrap();
+        talk.transcript = Some(transcript.clone());
+
+        let mut pane = TestPane::default();
+        let t0 = Instant::now();
+        let now = 1_800_000_000_000i64;
+
+        // 1. User enqueues `/compact`.
+        say_into(&home, "/compact", now);
+        let compact_id = inbox::waiting(&home)[0].1.as_ref().unwrap().id.clone();
+
+        // 2. First tick MUST run a single silent memoryFlush BEFORE executing `/compact`.
+        talk.tick_pane(&mut pane, AgentKind::Claude, t0, now, &|_| {});
+        assert_eq!(
+            pane.submitted.len(),
+            1,
+            "expected memoryFlush to be submitted before /compact: {:?}",
+            pane.submitted
+        );
+        assert!(
+            pane.submitted[0].contains("NO_REPLY"),
+            "first turn must be the silent memoryFlush prompt, got: {:?}",
+            pane.submitted[0]
+        );
+        assert!(
+            talk.compacting.is_none(),
+            "/compact must wait until flush finishes"
+        );
+        assert!(talk.claim.is_some(), "flush turn should be in flight");
+        let flush_id = talk.claim.as_ref().unwrap().0.id.clone();
+
+        // Even before the reply arrives, zero visible lines were written to chat.jsonl.
+        assert!(
+            chat::fold(&home, 100).is_empty(),
+            "memoryFlush prompt must never leak into chat.jsonl: {:?}",
+            chat::fold(&home, 100)
+        );
+
+        // 3. Even if Moss answers with non-silent text, buttons, or reactions, the flush reply
+        //    MUST be recorded strictly `silent: true` with zero buttons/reactions/outbound!
+        let flush_sent = talk.claim.as_ref().unwrap().0.clone();
+        let loud_reply = talk.reply_line(
+            &flush_sent,
+            "Saved key decisions to journal/2026-12-06.md [[buttons: Ok]] [[react: white_check_mark]]",
+            now + 1_000,
+        );
+        assert!(
+            loud_reply.silent,
+            "flush reply must be unconditionally silent: {loud_reply:?}"
+        );
+        assert!(loud_reply.buttons.is_empty());
+        assert!(loud_reply.reactions.is_empty());
+        assert!(loud_reply.proposals.is_empty());
+
+        // Also verify `NO_REPLY` on any turn is strictly silent.
+        let no_reply_line = talk.reply_line(&sent_by_you(), "NO_REPLY", now + 1_500);
+        assert!(
+            no_reply_line.silent,
+            "NO_REPLY must be silent: {no_reply_line:?}"
+        );
+        let no_reply_marker = talk.reply_line(&sent_by_you(), "NO_REPLY [[silent]]", now + 1_600);
+        assert!(no_reply_marker.silent);
+
+        // Append the assistant's `NO_REPLY` turn to the transcript + fire Stop marker so `take_reply` settles.
+        let flush_prompt = &pane.submitted[0];
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": flush_prompt }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "NO_REPLY"}]
+                }
+            })
+        )
+        .unwrap();
+        drop(f);
+        moss_core::moss::reply::mark_stop(&home, now + 1_800).unwrap();
+
+        // Settle the flush turn.
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(1),
+            now + 2_000,
+            &|_| {},
+        );
+        assert!(talk.claim.is_none(), "flush claim should have settled");
+
+        // Verify ZERO visible lines in chat::fold, and the raw reply line in chat::lines is `silent: true`.
+        assert!(
+            chat::fold(&home, 100).is_empty(),
+            "zero visible lines may be emitted by memoryFlush: {:?}",
+            chat::fold(&home, 100)
+        );
+        let raw_lines = chat::lines(&home);
+        assert_eq!(
+            raw_lines.len(),
+            1,
+            "expected only the silent flush reply line: {raw_lines:?}"
+        );
+        assert!(
+            raw_lines[0].silent,
+            "flush reply line must be silent: {:?}",
+            raw_lines[0]
+        );
+        assert_eq!(raw_lines[0].reply_to.as_deref(), Some(flush_id.as_str()));
+
+        // 4. Next tick MUST execute `/compact` once without re-triggering memoryFlush!
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(2),
+            now + 3_000,
+            &|_| {},
+        );
+        assert_eq!(pane.submitted.len(), 2, "{:?}", pane.submitted);
+        assert_eq!(pane.submitted[1], "/compact");
+        assert!(talk.compacting.is_some());
+        assert_eq!(
+            talk.compacting.as_ref().unwrap().id,
+            compact_id,
+            "compacting should track the original /compact id"
+        );
+
+        // Complete `/compact` after 3s.
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(5),
+            now + 6_000,
+            &|_| {},
+        );
+        assert!(talk.compacting.is_none());
+        let post_compact_size = std::fs::metadata(&transcript).unwrap().len();
+        assert_eq!(
+            talk.last_watermark_flush_size, post_compact_size,
+            "post-compact watermark must track current append-only transcript length"
+        );
+
+        // 5. Immediately after `/compact` on an append-only transcript already past 500 bytes,
+        //    the next tick MUST NOT fire a redundant second memoryFlush.
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(6),
+            now + 6_500,
+            &|_| {},
+        );
+        assert_eq!(
+            pane.submitted.len(),
+            2,
+            "must not immediately re-trigger watermark flush after /compact"
+        );
+
+        // Growing transcript by >= 25% past post-compact size triggers ONE silent memoryFlush,
+        // and does NOT re-trigger until transcript grows by another >= 25%.
+        let trigger_size = post_compact_size
+            .max(500)
+            .saturating_add((post_compact_size / 4).max(1))
+            .saturating_add(50);
+        std::fs::write(&transcript, "x".repeat(trigger_size as usize)).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(7),
+            now + 7_000,
+            &|_| {},
+        );
+        assert_eq!(
+            pane.submitted.len(),
+            3,
+            "watermark should trigger one silent flush"
+        );
+        assert!(pane.submitted[2].contains("NO_REPLY"));
+        assert_eq!(talk.last_watermark_flush_size, trigger_size);
+
+        // Settle via restart fallback and verify fallback is ALSO strictly silent!
+        let wm_flush_id = talk.claim.as_ref().unwrap().0.id.clone();
+        talk.moss_restarted(&|_| {});
+        let wm_fallback = chat::lines(&home)
+            .into_iter()
+            .find(|l| l.reply_to.as_deref() == Some(wm_flush_id.as_str()))
+            .expect("fallback line recorded");
+        assert!(
+            wm_fallback.silent,
+            "interrupted memoryFlush fallback must be silent"
+        );
+
+        // Verify <25% growth does NOT re-trigger watermark flush, while >=25% growth DOES.
+        talk.transcript = Some(transcript.clone());
+        talk.last_watermark_flush_size = 600;
+        std::fs::write(&transcript, "x".repeat(700)).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(8),
+            now + 8_000,
+            &|_| {},
+        );
+        assert_eq!(
+            pane.submitted.len(),
+            3,
+            "growth under 25% must not re-trigger watermark flush"
+        );
+        std::fs::write(&transcript, "x".repeat(760)).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(9),
+            now + 9_000,
+            &|_| {},
+        );
+        assert_eq!(
+            pane.submitted.len(),
+            4,
+            "growth >= 25% past last watermark flush should enqueue one silent flush"
+        );
+        assert!(pane.submitted[3].contains("NO_REPLY"));
+    }
+
+    #[test]
+    fn has_in_flight_respects_open_transcript_turn_without_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut talk = Talk::new(dir.path());
+        let transcript = dir.path().join("moss-open-turn.jsonl");
+
+        // Open user turn (no assistant end_turn / turn_duration yet) -> in flight.
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"attached terminal turn\"}}\n",
+        )
+        .unwrap();
+        talk.transcript = Some(transcript.clone());
+        assert!(
+            talk.has_in_flight(),
+            "open transcript turn must count as in-flight during sentinel drain"
+        );
+
+        // Once the turn closes -> no longer in flight.
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"attached terminal turn\"}}\n\
+             {\"type\":\"system\",\"subtype\":\"turn_duration\"}\n",
+        )
+        .unwrap();
+        assert!(
+            !talk.has_in_flight(),
+            "closed transcript turn with no claim/compacting must not count as in-flight"
+        );
+    }
+
+    #[test]
+    fn proactive_heartbeat_and_cron_non_silent_replies_enqueue_notices_and_silent_stay_muted() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut talk = Talk::new(dir.path());
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        let home = talk.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let transcript = dir.path().join("moss-proactive.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n").unwrap();
+        talk.transcript = Some(transcript.clone());
+
+        let mut pane = TestPane::default();
+        let t0 = Instant::now();
+        let now = 1_800_000_000_000i64;
+
+        let append_turn = |prompt: &str, reply: &str, stop_at: i64| {
+            let ts = rfc3339(stop_at);
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": ts,
+                    "message": { "role": "user", "content": prompt }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": ts,
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": reply}]
+                    }
+                })
+            )
+            .unwrap();
+            drop(f);
+            moss_core::moss::reply::mark_stop(&home, stop_at).unwrap();
+        };
+
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |m: &str| logs.borrow_mut().push(m.to_string());
+        // 1. Silent HEARTBEAT_OK reply -> MUST enqueue ZERO ProactiveNotice.
+        let hb1 =
+            inbox::Message::heartbeat(inbox::new_id(now), rfc3339(now), "[Heartbeat] check 1")
+                .with_proactive_target(Some("C0OPS123456".into()), Some("Heartbeat".into()));
+        inbox::put(&home, &hb1).unwrap();
+        talk.tick_pane(&mut pane, AgentKind::Claude, t0, now, &log);
+        append_turn(&pane.submitted[0], "HEARTBEAT_OK", now + 500);
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(1),
+            now + 1_000,
+            &log,
+        );
+        assert!(
+            moss_core::proactive::list_pending_notices(dir.path())
+                .unwrap()
+                .is_empty(),
+            "HEARTBEAT_OK reply must never enqueue a ProactiveNotice"
+        );
+
+        // 2. Non-silent HEARTBEAT reply -> MUST enqueue a Heartbeat ProactiveNotice to target_channel!
+        let hb2 = inbox::Message::heartbeat(
+            inbox::new_id(now + 2_000),
+            rfc3339(now + 2_000),
+            "[Heartbeat] check 2",
+        )
+        .with_proactive_target(Some("C0OPS123456".into()), Some("Heartbeat Alert".into()));
+        inbox::put(&home, &hb2).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(2),
+            now + 2_000,
+            &log,
+        );
+        append_turn(
+            &pane.submitted[1],
+            "Disk /var usage is at 96% — please clean logs.",
+            now + 2_500,
+        );
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(3),
+            now + 3_000,
+            &log,
+        );
+
+        // 3. Non-silent CronMode::Agent reply -> MUST enqueue a Cron ProactiveNotice!
+        let cron = inbox::Message::cron(
+            inbox::new_id(now + 4_000),
+            rfc3339(now + 4_000),
+            "[Isolated Cron: nightly-check] verify backups",
+        )
+        .with_proactive_target(
+            Some("C0OPS123456".into()),
+            Some("定时任务：nightly-check".into()),
+        );
+        inbox::put(&home, &cron).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(4),
+            now + 4_000,
+            &log,
+        );
+        append_turn(
+            &pane.submitted[2],
+            "Backup job failed with exit code 2",
+            now + 4_500,
+        );
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(5),
+            now + 5_000,
+            &log,
+        );
+
+        let notices = moss_core::proactive::list_pending_notices(dir.path()).unwrap();
+        assert_eq!(
+            notices.len(),
+            2,
+            "notices={notices:?} chat={:?} logs={:?} claim={:?}",
+            chat::lines(&home),
+            logs.borrow(),
+            talk.claim.as_ref().map(|(s, _)| &s.id)
+        );
+        assert_eq!(notices[0].kind, ProactiveNoticeKind::Heartbeat);
+        assert_eq!(notices[0].title, "Heartbeat Alert");
+        assert_eq!(notices[0].target_channel.as_deref(), Some("C0OPS123456"));
+        assert!(notices[0].body.contains("96%"));
+        assert_eq!(notices[1].kind, ProactiveNoticeKind::Cron);
+        assert_eq!(notices[1].title, "定时任务：nightly-check");
+        assert!(notices[1].body.contains("exit code 2"));
+    }
+
+    #[test]
+    fn dispatch_time_turn_taint_records_on_send_and_clears_only_matching_turn_id() {
+        use moss_core::slack::step_up::read_turn_taint_for_plane;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut talk = Talk::new(dir.path());
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        let home = talk.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let transcript = dir.path().join("moss-taint.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n").unwrap();
+        talk.transcript = Some(transcript.clone());
+
+        let mut pane = TestPane::default();
+        let t0 = Instant::now();
+        let now = 1_800_000_000_000i64;
+
+        let msg_id = inbox::new_id(now);
+        let msg = inbox::Message {
+            schema: 1,
+            id: msg_id.clone(),
+            at: rfc3339(now),
+            from: chat::FROM_SLACK_OWNER.into(),
+            text: "please check external thread".into(),
+            ..inbox::Message::default()
+        }
+        .with_taint_sources(vec!["external_slack".into()]);
+        inbox::put(&home, &msg).unwrap();
+
+        // Queued in inbox BEFORE dispatch: taint MUST NOT be active yet.
+        assert!(
+            read_turn_taint_for_plane(dir.path(), OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_none(),
+            "queued message must not activate turn taint prior to dispatch"
+        );
+
+        // Dispatch into pane: taint MUST now be recorded with exact `turn_id == msg_id`.
+        talk.tick_pane(&mut pane, AgentKind::Claude, t0, now, &|_| {});
+        let active_taint = read_turn_taint_for_plane(dir.path(), OWNER_MAIN_PLANE)
+            .unwrap()
+            .expect("taint must be active immediately on dispatch");
+        assert_eq!(active_taint.turn_id, msg_id);
+        assert_eq!(active_taint.plane, OWNER_MAIN_PLANE);
+        assert_eq!(active_taint.sources, vec!["external_slack"]);
+
+        // Complete the turn: taint clears cleanly via `Some(&sent.id)`.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": pane.submitted[0] }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "Checked."}]
+                }
+            })
+        )
+        .unwrap();
+        drop(f);
+        moss_core::moss::reply::mark_stop(&home, now + 500).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(1),
+            now + 1_000,
+            &|_| {},
+        );
+        assert!(
+            read_turn_taint_for_plane(dir.path(), OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_none(),
+            "taint must clear once matching turn settles"
+        );
+
+        // An external/queued turn's taint MUST NOT be wiped by `moss_restarted` when no turn is active.
+        record_turn_taint_for_plane(
+            dir.path(),
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "unrelated-turn-99".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now + 2_000,
+                sources: vec!["external_url".into()],
+            },
+        )
+        .unwrap();
+        talk.moss_restarted(&|_| {});
+        let preserved = read_turn_taint_for_plane(dir.path(), OWNER_MAIN_PLANE)
+            .unwrap()
+            .expect("moss_restarted with no active turn must never wipe unrelated taint");
+        assert_eq!(preserved.turn_id, "unrelated-turn-99");
+
+        // Sticky taint recovery (P2-1): dispatching a clean message while no turn is
+        // executing (`active_turn_id.is_none() && turn != Some(true)`) clears leftover
+        // stale taint from a crashed daemon turn before pasting.
+        talk.transcript = Some(transcript);
+        let clean_msg = inbox::Message {
+            schema: 1,
+            id: inbox::new_id(now + 3_000),
+            at: rfc3339(now + 3_000),
+            from: chat::FROM_YOU.into(),
+            text: "clean owner prompt".into(),
+            ..inbox::Message::default()
+        };
+        inbox::put(&home, &clean_msg).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            t0 + Duration::from_secs(2),
+            now + 3_000,
+            &|_| {},
+        );
+        assert!(
+            read_turn_taint_for_plane(dir.path(), OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_none(),
+            "dispatching a clean turn when idle must clear stale crashed-daemon taint"
+        );
+        assert_eq!(pane.submitted.len(), 2);
+        assert_eq!(pane.submitted[1], "clean owner prompt");
+    }
+
+    #[test]
+    fn pre_paste_taint_failure_fails_closed_without_pasting_untrusted_message() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        // Plant a symlink at `<state>/daemon/taint` so `record_turn_taint_for_plane` fails closed.
+        symlink(&outside, state.join("daemon/taint")).unwrap();
+
+        let mut talk = Talk::new(&state);
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        let home = talk.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let transcript = dir.path().join("moss-fail-closed.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n").unwrap();
+        talk.transcript = Some(transcript);
+
+        let now = 1_800_000_000_000i64;
+        let msg = inbox::Message {
+            schema: 1,
+            id: inbox::new_id(now),
+            at: rfc3339(now),
+            from: chat::FROM_SLACK_OWNER.into(),
+            text: "untrusted message must not paste".into(),
+            ..inbox::Message::default()
+        }
+        .with_taint_sources(vec!["external_slack".into()]);
+        inbox::put(&home, &msg).unwrap();
+
+        let mut pane = TestPane::default();
+        talk.tick_pane(&mut pane, AgentKind::Claude, Instant::now(), now, &|_| {});
+
+        assert!(
+            pane.submitted.is_empty(),
+            "tainted message MUST NEVER be pasted if taint persistence fails: {:?}",
+            pane.submitted
+        );
+        assert!(talk.claim.is_none());
+        assert_eq!(
+            inbox::count(&home),
+            0,
+            "failed message must be removed from inbox to avoid infinite retry loop"
+        );
+    }
+
+    #[test]
+    fn slack_owner_turns_record_lifecycle_emit_non_silent_fallback_and_unblock_stale_open_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        let mut talk = Talk::new(&state);
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        let home = talk.home.clone();
+        std::fs::create_dir_all(&home).unwrap();
+
+        // 1. Stale transcript ending on USER_INPUT (mtime > 20s ago) while pane sits idle
+        //    at an empty prompt -> defense-in-depth MUST unblock inbox delivery!
+        let transcript = dir.path().join("stale-open.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-10-19T08:00:00Z\",\"content\":\"old\"}\n",
+        )
+        .unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        talk.transcript = Some(transcript.clone());
+
+        let now = 1_800_000_000_000i64;
+        let msg = inbox::Message {
+            schema: 1,
+            id: inbox::new_id(now),
+            at: rfc3339(now),
+            from: chat::FROM_SLACK_OWNER.into(),
+            text: "are you free now".into(),
+            ..inbox::Message::default()
+        };
+        chat::append(
+            &home,
+            &Line::message(&msg.id, &msg.at, chat::FROM_SLACK_OWNER, &msg.text),
+        )
+        .unwrap();
+        inbox::put(&home, &msg).unwrap();
+
+        let mut pane = TestPane::default();
+        talk.tick_pane(&mut pane, AgentKind::Agy, Instant::now(), now, &|_| {});
+        assert_eq!(
+            pane.submitted.len(),
+            1,
+            "stale open transcript with idle pane MUST NOT deadlock Slack inbox"
+        );
+        assert!(
+            progress::read(&home).is_some_and(|p| p.active_msg_id == msg.id),
+            "active turn MUST publish live turn-progress.json"
+        );
+
+        // Verify `sent` state was recorded for `slack-owner` in chat.jsonl!
+        let folded = chat::fold(&home, 20);
+        let sent_line = folded
+            .iter()
+            .find(|m| m.id == msg.id)
+            .expect("slack msg folded");
+        assert_eq!(sent_line.state.as_deref(), Some("sent"));
+
+        // 2. Simulate daemon restart recovery (`Talk::recover`): unanswered `slack-owner`
+        //    turn MUST get a non-silent recovery reply so Slack is never left silent!
+        talk.recover(&|_| {});
+        assert!(
+            progress::read(&home).is_none(),
+            "recover clears stale turn-progress.json"
+        );
+        let lines = chat::lines(&home);
+        let fallback = lines
+            .iter()
+            .find(|l| {
+                l.from.as_deref() == Some(chat::FROM_MOSS)
+                    && l.reply_to.as_deref() == Some(msg.id.as_str())
+            })
+            .expect("recover must append a fallback reply for unanswered slack-owner turn");
+        assert!(
+            !fallback.silent,
+            "slack-owner fallback MUST NEVER be muted (silent=false)"
+        );
+        assert!(fallback.fallback);
+    }
+
+    #[test]
+    fn dispatch_due_digest_skips_finished_only_but_wakes_on_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut talk = Talk::new(dir.path());
+        let home = moss::home_dir(dir.path());
+        std::fs::create_dir_all(&home).unwrap();
+
+        let t0 = 1_794_200_000_000;
+        let due_ms = t0 + digest::WINDOW.as_millis() as i64 + 1_000;
+
+        // 1. Pure finished-turn digest must NOT enqueue into inbox or chat.jsonl.
+        talk.digest.push(
+            Change {
+                slot_id: "slot-a".into(),
+                name: "proj-a".into(),
+                kind: digest::Kind::Done,
+            },
+            t0,
+        );
+        assert!(
+            !talk.dispatch_due_digest(due_ms, true, true, &|_| true, &|_| {}),
+            "finished_only digest must be suppressed without waking Moss"
+        );
+        assert!(texts(&home).is_empty());
+        assert!(chat::lines(&home).is_empty());
+
+        // 2. Crash/disconnect digest MUST still enqueue immediately.
+        let t1 = due_ms + 1_000;
+        let due2 = t1 + digest::WINDOW.as_millis() as i64 + 1_000;
+        talk.digest.push(
+            Change {
+                slot_id: "slot-b".into(),
+                name: "proj-b".into(),
+                kind: digest::Kind::Disconnected,
+            },
+            t1,
+        );
+        assert!(
+            talk.dispatch_due_digest(due2, true, true, &|_| true, &|_| {}),
+            "disconnected session MUST wake Moss"
+        );
+        assert_eq!(texts(&home), ["[动态] proj-b 断了"]);
+    }
+
+    #[test]
+    fn out_of_band_turn_abort_keeps_taint_until_turn_closes_and_writes_dispatch_target() {
+        use moss_core::slack::step_up::read_turn_taint_for_plane;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(home.join("inbox")).unwrap();
+
+        let tp = dir.path().join("t.jsonl");
+        std::fs::write(&tp, "").unwrap();
+        let mut talk = Talk::new(state);
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        talk.transcript = Some(tp.clone());
+
+        let mut pane = TestPane::default();
+        let now = Instant::now();
+        let t0 = 1_796_695_000_000i64;
+        inbox::put(
+            &home,
+            &inbox::Message {
+                schema: 1,
+                id: "m-stuck".into(),
+                at: rfc3339(t0),
+                from: chat::FROM_SLACK_OWNER.into(),
+                text: "long task".into(),
+                ..inbox::Message::default()
+            }
+            .with_taint_sources(vec!["slack:attachment".into()])
+            .with_slack_target(Some("D0123456789".into()), Some("1733000001.000100".into())),
+        )
+        .unwrap();
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0, &|_| {});
+        assert!(talk.has_in_flight(), "first message must enter claim");
+        assert!(
+            read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_some(),
+            "taint must be armed on dispatch"
+        );
+        let active_target =
+            progress::read_active_target(&home).expect("dispatch must write active-slack-target");
+        assert_eq!(active_target.msg_id, "m-stuck");
+        assert_eq!(active_target.channel_id, "D0123456789");
+        assert_eq!(active_target.thread_ts, "1733000001.000100");
+
+        // Backend records open user turn in transcript (mid-tool execution).
+        std::fs::write(
+            &tp,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"long task\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(moss_core::transcript::turn_open(&tp), Some(true));
+
+        // Write out-of-band abort signal while transcript turn is STILL open.
+        progress::write_abort(
+            &home,
+            &progress::TurnAbort {
+                schema: progress::PROGRESS_SCHEMA,
+                msg_id: "m-stuck".into(),
+                requested_at_ms: t0 + 5_000,
+                reason: "slack_button_abort".into(),
+            },
+        )
+        .unwrap();
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 5_000, &|_| {});
+
+        // First abort tick sends Escape and clears progress/target, but MUST keep taint armed
+        // and `has_in_flight() == true` while transcript turn is still open!
+        assert_eq!(
+            pane.keys.iter().filter(|k| k.as_str() == "Escape").count(),
+            1
+        );
+        assert!(
+            talk.has_in_flight(),
+            "abort must stay in-flight until transcript closes"
+        );
+        assert!(
+            read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_some(),
+            "taint MUST stay armed while backend turn is still open"
+        );
+        assert!(progress::read_active_target(&home).is_none());
+        assert!(
+            chat::lines(&home)
+                .iter()
+                .any(|l| l.id == "m-stuck" && l.state.as_deref() == Some("failed")),
+            "aborted turn must record failed state cleanly"
+        );
+
+        // +2.5s while transcript still open -> retries Escape, taint STILL armed!
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 7_500, &|_| {});
+        assert_eq!(
+            pane.keys.iter().filter(|k| k.as_str() == "Escape").count(),
+            2
+        );
+        assert!(
+            read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_some(),
+            "taint MUST remain armed during Escape retry"
+        );
+
+        // Backend closes the turn -> next tick clears taint and releases courier/aborting.
+        std::fs::write(
+            &tp,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"long task\"}}\n\
+             {\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"aborted\"}]}}\n",
+        )
+        .unwrap();
+        assert_eq!(moss_core::transcript::turn_open(&tp), Some(false));
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 8_000, &|_| {});
+        assert!(
+            !talk.has_in_flight(),
+            "abort must complete once transcript closes and pane is idle"
+        );
+        assert!(
+            read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_none(),
+            "taint must clear once backend turn closes"
+        );
+    }
+
+    #[test]
+    fn delegation_reply_completion_enqueues_progress_say_with_is_delegation_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(home.join("inbox")).unwrap();
+
+        let tp = dir.path().join("t-del.jsonl");
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n",
+        )
+        .unwrap();
+        let mut talk = Talk::new(state);
+        talk.timing.settle = Duration::ZERO;
+        talk.timing.look_every = Duration::ZERO;
+        talk.transcript = Some(tp.clone());
+
+        let mut pane = TestPane::default();
+        let now = Instant::now();
+        let t0 = 1_796_695_100_000i64;
+        let msg = inbox::Message::delegation(
+            "m-del-1",
+            rfc3339(t0),
+            "[同事交接] 结果已出",
+            "D0OWNERDM01",
+            Some("1733000100.000100".into()),
+        )
+        .with_taint_sources(vec!["delegation:del-1".into()]);
+        inbox::put(&home, &msg).unwrap();
+
+        // Dispatch the KIND_DELEGATION turn.
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0, &|_| {});
+        assert!(talk.has_in_flight());
+
+        // Append user prompt + assistant completion in transcript and signal stop hook.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": rfc3339(t0 + 200),
+                    "message": { "role": "user", "content": pane.submitted[0] }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": rfc3339(t0 + 400),
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{
+                            "type": "text",
+                            "text": "缓存未命中已经修好了，线上 P95 降回来了。"
+                        }]
+                    }
+                })
+            )
+            .unwrap();
+        }
+        moss_core::moss::reply::mark_stop(&home, t0 + 500).unwrap();
+
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 1_000, &|_| {});
+        assert!(!talk.has_in_flight());
+
+        let says = progress::list_progress_says(&home);
+        assert_eq!(says.len(), 1);
+        assert!(says[0].1.is_delegation);
+        assert_eq!(says[0].1.channel_id, "D0OWNERDM01");
+        assert_eq!(says[0].1.thread_ts, "1733000100.000100");
+        assert!(says[0].1.text.contains("缓存未命中已经修好了"));
     }
 }

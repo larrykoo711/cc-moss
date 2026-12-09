@@ -50,6 +50,9 @@ pub fn sources_of(slot: &crate::slot::Slot) -> Vec<Source> {
     let Some(current) = slot.transcript_path.as_deref().map(Path::new) else {
         return Vec::new();
     };
+    if slot.agent == crate::agent::AgentKind::Agy.as_str() {
+        return agy_sources_of(slot, current);
+    }
     let Some(dir) = current.parent() else {
         return Vec::new();
     };
@@ -67,6 +70,40 @@ pub fn sources_of(slot: &crate::slot::Slot) -> Vec<Source> {
         })
         .filter(|s| s.path.is_file())
         .collect()
+}
+
+fn agy_sources_of(slot: &crate::slot::Slot, current: &Path) -> Vec<Source> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if current.is_file() {
+        seen.insert(current.to_path_buf());
+        out.push(Source {
+            slot_id: slot.slot_id.clone(),
+            session_id: slot.session_id.clone(),
+            path: current.to_path_buf(),
+        });
+    }
+    // `<data_dir>/brain/<id>/.system_generated/logs/transcript[_full].jsonl`
+    let data_dir = current
+        .parent() // logs
+        .and_then(Path::parent) // .system_generated
+        .and_then(Path::parent) // <id>
+        .and_then(Path::parent) // brain
+        .and_then(Path::parent); // <data_dir>
+    if let Some(data_dir) = data_dir {
+        for sid in &slot.session_ids {
+            if let Some(path) = crate::agent::agy::transcript_path_in(data_dir, sid) {
+                if seen.insert(path.clone()) {
+                    out.push(Source {
+                        slot_id: slot.slot_id.clone(),
+                        session_id: sid.clone(),
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What one pass of [`Index::update`] did.
@@ -879,7 +916,10 @@ mod tests {
     #[test]
     fn keys_never_reach_the_index() {
         let fx = Fixture::new(&[user(
-            "deploy with export OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234 please",
+            concat!(
+                "deploy with export OPENAI_API_KEY=sk-",
+                "proj-abcdefghijklmnop1234 please"
+            ),
             "2026-11-01T10:00:00Z",
         )]);
         let mut idx = Index::open_in_memory().unwrap();

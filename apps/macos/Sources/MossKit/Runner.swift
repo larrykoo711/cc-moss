@@ -21,6 +21,13 @@ public enum RunError: Error, Equatable {
 /// swap in a fake.
 public protocol CommandRunner: Sendable {
     func run(_ executable: String, _ arguments: [String], timeout: Double) async throws -> CommandResult
+    func run(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) async throws -> CommandResult
+}
+
+public extension CommandRunner {
+    func run(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) async throws -> CommandResult {
+        try await run(executable, arguments, timeout: timeout)
+    }
 }
 
 /// The PATH a command gets: the executable's own folder, then Homebrew's,
@@ -43,6 +50,10 @@ public struct ProcessRunner: CommandRunner {
     }
 
     public func run(_ executable: String, _ arguments: [String], timeout: Double) async throws -> CommandResult {
+        try await run(executable, arguments, stdin: nil, timeout: timeout)
+    }
+
+    public func run(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) async throws -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -52,7 +63,16 @@ public struct ProcessRunner: CommandRunner {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        let inputPipe: Pipe?
+        if stdin != nil {
+            let pipe = Pipe()
+            _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = pipe
+            inputPipe = pipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            inputPipe = nil
+        }
 
         // Read both pipes while the process runs: a full pipe would block it.
         // On threads of their own: a blocking read on Swift's few shared
@@ -65,7 +85,15 @@ public struct ProcessRunner: CommandRunner {
         do {
             try process.run()
         } catch {
+            try? inputPipe?.fileHandleForWriting.close()
+            try? inputPipe?.fileHandleForReading.close()
             throw RunError.launchFailed("\(error.localizedDescription)")
+        }
+        if let stdin, let inputPipe {
+            Thread.detachNewThread {
+                try? inputPipe.fileHandleForWriting.write(contentsOf: stdin)
+                try? inputPipe.fileHandleForWriting.close()
+            }
         }
         // Too slow, or nobody wants the answer any more: stop the command, then
         // still wait for it to end. Asking a running process for its exit

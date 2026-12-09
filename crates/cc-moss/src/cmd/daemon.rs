@@ -80,6 +80,11 @@ pub fn run() -> Result<bool> {
 
     let pid = std::process::id();
     let started_ms = now_ms();
+    // Capture previous heartbeat BEFORE overwriting status.json so BootRecovery
+    // can distinguish a real OS reboot from a same-boot daemon restart.
+    let prev_heartbeat_ms = status::read(&paths.status)
+        .map(|s| s.heartbeat_ms)
+        .or_else(|| super::host::read_last_heartbeat_ms(&paths.dir));
     let mut stored = status::Stored {
         schema: 1,
         pid,
@@ -91,31 +96,103 @@ pub fn run() -> Result<bool> {
         heartbeat_ms: started_ms,
     };
     status::write(&paths.status, &stored).with_context(|| format!("{}", paths.status.display()))?;
+    super::host::write_last_heartbeat_ms(&paths.dir, started_ms);
     log(&paths, &format!("started: pid {pid}, version {VERSION}"));
 
+    let state_dir = moss_core::store_dir::state_dir();
+    let cfg_path = moss_core::config::config_path();
     let request_worker = super::api_failure::worker(Arc::clone(&stop));
     let search_worker = super::find::worker(Arc::clone(&stop));
+    let say = |line: &str| log(&paths, line);
+    let mut slack_supervisor =
+        super::slack::SlackSupervisor::new(state_dir.clone(), cfg_path.clone(), Arc::clone(&stop));
+    let mut proactive_supervisor = super::proactive::ProactiveSupervisor::new(
+        state_dir.clone(),
+        cfg_path.clone(),
+        Arc::clone(&stop),
+    );
+    let mut web_supervisor = super::web::WebConsoleSupervisor::new(
+        state_dir.clone(),
+        cfg_path.clone(),
+        Arc::clone(&stop),
+    );
     let beat = heartbeat();
     let mut next = Instant::now() + beat;
-    let say = |line: &str| log(&paths, line);
-    let mut moss = super::moss::Looker::new(&moss_core::store_dir::state_dir(), &say);
-    let mut tidy = super::archive::Tidy::new(&moss_core::store_dir::state_dir());
-    let mut provider = super::provider::Watcher::new(&moss_core::store_dir::state_dir());
+    let mut moss = super::moss::Looker::new(&state_dir, &say);
+    let mut worker_pool = super::moss_worker::ChannelWorkerPool::new(&state_dir, &say);
+    let mut tidy = super::archive::Tidy::new(&state_dir);
+    let mut provider = super::provider::Watcher::new(&state_dir);
+    let mut keep_awake = super::host::KeepAwake::new(&state_dir, cfg_path.clone(), pid);
+    let mut boot_recovery =
+        super::host::BootRecovery::new(&state_dir, cfg_path, prev_heartbeat_ms, Arc::clone(&stop));
+    const WORKERS_STATUS_EVERY: Duration = Duration::from_secs(60);
+    let mut next_workers_status = Instant::now();
+    let mut last_workers_semantic: Option<moss_core::proactive::WorkersStatusSnapshot> = None;
+    let mut had_active_workers_status = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
+        let now = Instant::now();
         if let Some(moss) = moss.as_mut() {
-            moss.tick(Instant::now(), &say);
+            moss.tick(now, &say);
         }
-        tidy.tick(Instant::now(), &say);
-        provider.tick(Instant::now(), &say);
+        slack_supervisor.tick(now, &say);
+        proactive_supervisor.tick(now, &say);
+        web_supervisor.tick(now, &say);
+        if let Some(pool) = worker_pool.as_mut() {
+            pool.tick(now, &say);
+        }
+        let workers_active = worker_pool.as_ref().is_some_and(|p| p.is_enabled());
+        if state_dir.is_absolute() && (workers_active || had_active_workers_status) {
+            let now_millis = now_ms();
+            let snap = match worker_pool.as_ref().filter(|p| p.is_enabled()) {
+                Some(pool) => pool.status_snapshot(now, now_millis),
+                None => moss_core::proactive::WorkersStatusSnapshot {
+                    schema: moss_core::proactive::WORKERS_STATUS_SCHEMA,
+                    updated_at: rfc3339(now_millis),
+                    workers: Vec::new(),
+                },
+            };
+            let semantic = snap.semantic_key();
+            let changed = last_workers_semantic.as_ref() != Some(&semantic);
+            if changed || (workers_active && now >= next_workers_status) {
+                if let Err(e) = moss_core::proactive::write_workers_status(&state_dir, &snap) {
+                    log(&paths, &format!("error: workers-status.json: {e:#}"));
+                } else {
+                    last_workers_semantic = Some(semantic);
+                    had_active_workers_status = workers_active;
+                }
+                next_workers_status = now + WORKERS_STATUS_EVERY;
+            }
+        }
+        tidy.tick(now, &say);
+        provider.tick(now, &say);
+        keep_awake.tick(now, &say);
+        boot_recovery.tick(now, &say);
         if Instant::now() >= next {
             stored.heartbeat_ms = now_ms();
             if let Err(e) = status::write(&paths.status, &stored) {
                 log(&paths, &format!("error: heartbeat: {e}"));
             }
+            super::host::write_last_heartbeat_ms(&paths.dir, stored.heartbeat_ms);
             next = Instant::now() + beat;
         }
     }
+    if let Some(pool) = worker_pool.as_mut() {
+        pool.shutdown(&say);
+    }
+    if state_dir.is_absolute() && had_active_workers_status {
+        let empty = moss_core::proactive::WorkersStatusSnapshot {
+            schema: moss_core::proactive::WORKERS_STATUS_SCHEMA,
+            updated_at: rfc3339(now_ms()),
+            workers: Vec::new(),
+        };
+        let _ = moss_core::proactive::write_workers_status(&state_dir, &empty);
+    }
+    keep_awake.stop(&say);
+    boot_recovery.join();
+    web_supervisor.stop_and_join();
+    proactive_supervisor.stop_and_join(&say);
+    slack_supervisor.stop_and_join(&say);
     search_worker.thread().unpark();
     if search_worker.join().is_err() {
         log(&paths, "error: search index worker stopped unexpectedly");

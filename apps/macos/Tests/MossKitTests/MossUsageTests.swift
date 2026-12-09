@@ -151,4 +151,89 @@ import Testing
     @Test func aStatusScreenIsNotUsage() {
         #expect(MossUsage.parse(statusScreen) == nil)
     }
+
+    @Test func parsesAntigravityModelsAndQuotaScreen() throws {
+        let agyScreen = """
+        >
+        ────────────────────────────────────────────────────────────────────────────────────────────────────
+        └ Models & Quota
+
+          Account: user@example.com
+
+        GEMINI MODELS
+          Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen,
+
+          Weekly Limit Remaining
+            [█████████████████████████████████████████████░░░░░] 90.77%
+            Refreshes in 6d 16h 6m
+
+          Five Hour Limit Remaining
+            [██████████████████████████████████████████████░░░░] 92.94%
+            Refreshes in 2h 6m
+
+
+        CLAUDE AND GPT MODELS
+          Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+          Weekly Limit Remaining
+            [██████████████████████████████████████████████████] 100.00%
+            Quota available
+
+          Five Hour Limit Remaining
+            [████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 16.00%
+            Refreshes in 1h 12m
+
+          ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+         ● \u{E0B0} ↑0 ↓0 \u{E0B0} 5h 93% · 7d 91% \u{E0B0} SBX \u{E0B0}
+        """
+        let u = try #require(MossUsage.parse(agyScreen))
+        #expect(u.plan == "Antigravity")
+        #expect(u.account == "user@example.com")
+        #expect(u.groupModels["GEMINI MODELS"] == "Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen")
+        #expect(u.groupModels["CLAUDE AND GPT MODELS"] == "Claude Opus 5.5, Claude Sonnet 5.5")
+        #expect(u.limits.count == 4)
+        #expect(u.limits[0].group == "GEMINI MODELS")
+        #expect(u.limits[0].remaining)
+        #expect(u.limits[0].percent == 91)
+        #expect(u.limits[0].percentText == "90.8")
+        #expect(u.limits[0].resets == "6d 16h 6m")
+        #expect(u.limits[0].level == .calm)
+        #expect(u.limits[0].title(.zh) == "本周剩余配额")
+        #expect(u.limits[1].title(.zh) == "5 小时剩余配额")
+        #expect(u.limits[0].compactTitle(.zh) == "本周")
+        #expect(u.limits[1].compactTitle(.zh) == "5 小时")
+        #expect(u.limits[1].isShortWindow && !u.limits[0].isShortWindow)
+        #expect(u.isRemainingMode)
+        #expect(u.compactGroupModels("GEMINI MODELS") == "4 Neon · 4 Carbon · 4 Hydrogen")
+        #expect(u.compactGroupModels("CLAUDE AND GPT MODELS") == "Opus 5.5 · Sonnet 5.5")
+        #expect(MossUsage.Limit.groupShortTitle("GEMINI MODELS") == "Gemini")
+        #expect(MossUsage.Limit.groupShortTitle("CLAUDE AND GPT MODELS") == "Claude & GPT")
+        #expect(MossUsage.Limit(label: "Current session", percent: 13).compactTitle(.zh) == "5 小时")
+        #expect(MossUsage.Limit(label: "Current week (all models)", percent: 52).compactTitle(.zh) == "本周 · 全部")
+        #expect(MossUsage.Limit(label: "Current week (Sonnet)", percent: 0).compactTitle(.zh) == "本周 · Sonnet")
+        #expect(u.limits[2].percent == 100 && u.limits[2].percentText == "100" && u.limits[2].resets == nil && u.limits[2].level == .calm)
+        #expect(u.limits[3].percent == 16 && u.limits[3].level == .hot)
+        #expect(MossUsage.Limit(label: "x", percent: 40, remaining: true).level == .warm)
+
+        let raw = MossScreenText.withoutChrome(agyScreen)
+        #expect(!raw.contains("esc Close") && !raw.contains("\u{E0B0}") && !raw.hasPrefix(">"))
+    }
+
+    @Test func agyFractionalPercentagesAlwaysUseDotDecimalSeparator() throws {
+        let screen = """
+        └ Models & Quota
+        GEMINI MODELS
+          Five Hour Limit Remaining
+            [██████████████████████████████████████████████░░░░] 42.36%
+            Refreshes in 1h 5m
+          Weekly Limit Remaining
+            [██████████████████████████████████████████████████] 99.98%
+            Quota available
+        """
+        let u = try #require(MossUsage.parse(screen))
+        #expect(u.limits.count == 2)
+        #expect(u.limits[0].percentText == "42.4")
+        #expect(u.limits[0].percentText?.contains(",") == false)
+        #expect(u.limits[1].percentText == "100")
+    }
 }

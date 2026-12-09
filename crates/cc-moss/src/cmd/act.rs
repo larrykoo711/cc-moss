@@ -18,13 +18,20 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use moss_core::config::Config;
+use moss_core::agent::AgentKind;
+use moss_core::config::{Config, MossMode};
 use moss_core::moss::act::{audit_path, dir, result_path, Outcome, Request};
 use moss_core::moss::chat::{self, Line};
 use moss_core::moss::dir::Dir;
+use moss_core::moss::grants::{GrantCapability, GrantDecision, GrantStore};
 use moss_core::moss::inbox::{self, Pane, Typed};
+use moss_core::moss::orchestrator::{self, DelegatedTask, DelegationRegistry};
+use moss_core::proactive::{
+    enqueue_notice, new_notice_id, ProactiveNotice, ProactiveNoticeKind, PROACTIVE_NOTICE_SCHEMA,
+};
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, rfc3339, Slot, Status};
+use moss_core::slack::step_up::{self, StepUpActionKind, StepUpStore};
+use moss_core::slot::{now_ms, rfc3339, Notes, Slot, Status};
 use moss_core::tmux::{Socket, Tmux};
 use moss_core::{moss, store_dir};
 
@@ -33,6 +40,23 @@ const CONSENT_MS: i64 = 10 * 60 * 1000;
 
 /// How long `--wait` waits for the daemon.
 const WAIT: Duration = Duration::from_secs(120);
+
+/// Maximum character length of a note set via `moss act note`.
+const NOTE_MAX_CHARS: usize = 240;
+
+/// Maximum character length of text sent via `moss act send`.
+const SEND_MAX_CHARS: usize = 1000;
+
+/// How an action is gated across Moss permission modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentTier {
+    /// Safe read-only or reversible housekeeping: runs automatically in all modes.
+    Never,
+    /// Requires explicit user confirmation in Steward mode (T3.2 may relax in Host mode).
+    StewardGated,
+    /// Irreversible destructive action: always requires user confirmation in every mode.
+    AlwaysGated,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -50,15 +74,157 @@ pub enum Action {
     PurgeArchived,
     /// Sessions by what was said in them (F44); only with `[moss] search_history` on.
     Find(String),
+    /// Sanitized read-only diagnosis of a session (T3.1).
+    Inspect {
+        session: String,
+        lines: usize,
+    },
+    /// Take an archived session back into the active list.
+    Unarchive(String),
+    /// Update a session's free-form note (`slot.notes.note`).
+    Note(String, String),
+    /// Cancel a queued restart for a session.
+    RestartCancel(String),
+    /// Restart a running session in place (consent-gated in Steward mode).
+    Restart(String),
+    /// Move a session running outside tmux into tmux (consent-gated in Steward mode).
+    Adopt(String),
+    /// Send text into a running tmux session's pane (consent-gated in Steward mode).
+    Send(String, String),
+    /// Start a new detached session in a validated working directory (consent-gated in Steward mode).
+    New {
+        dir: String,
+        agent: Option<AgentKind>,
+        name: Option<String>,
+    },
+}
+
+/// Expand leading `~` or `~/` against `$HOME`; otherwise return `dir` as-is.
+pub fn expand_tilde(dir: &str) -> PathBuf {
+    if let Some(rest) = dir.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('/') {
+            if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                return PathBuf::from(home).join(rest.trim_start_matches('/'));
+            }
+        }
+    }
+    PathBuf::from(dir)
+}
+
+/// Optional Slack thread callback metadata attached to `moss act new|send|restore`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DelegationMeta {
+    pub origin_channel: Option<String>,
+    pub origin_thread: Option<String>,
+    pub summary: Option<String>,
+}
+
+/// Extract optional `--origin-channel`, `--origin-thread`, and `--summary`
+/// delegation flags for `new`, `send`, and `restore`, returning the remaining
+/// action arguments and validated metadata.
+fn extract_delegation_flags(
+    action: &str,
+    args: &[String],
+) -> Result<(Vec<String>, DelegationMeta), String> {
+    let supports_delegation = matches!(action, "new" | "send" | "restore");
+    if !supports_delegation {
+        if args.iter().any(|a| {
+            a == "--origin-channel"
+                || a.starts_with("--origin-channel=")
+                || a == "--origin-thread"
+                || a.starts_with("--origin-thread=")
+                || a == "--summary"
+                || a.starts_with("--summary=")
+        }) {
+            return Err(format!(
+                "delegation flags (--origin-channel/--origin-thread/--summary) are only supported for new, send, and restore (not `{action}`)"
+            ));
+        }
+        return Ok((args.to_vec(), DelegationMeta::default()));
+    }
+    let mut rest = Vec::with_capacity(args.len());
+    let mut meta = DelegationMeta::default();
+    let mut i = 0;
+    let mut end_of_flags = false;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if end_of_flags {
+            rest.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if arg == "--origin-channel" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("{action} --origin-channel requires a Slack channel ID"))?;
+            i += 1;
+            let trimmed = val.trim();
+            orchestrator::validate_origin_channel(trimmed).map_err(|e| format!("{e:#}"))?;
+            meta.origin_channel = Some(trimmed.to_string());
+        } else if let Some(val) = arg.strip_prefix("--origin-channel=") {
+            let trimmed = val.trim();
+            orchestrator::validate_origin_channel(trimmed).map_err(|e| format!("{e:#}"))?;
+            meta.origin_channel = Some(trimmed.to_string());
+        } else if arg == "--origin-thread" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("{action} --origin-thread requires a Slack thread ts"))?;
+            i += 1;
+            let trimmed = val.trim();
+            orchestrator::validate_origin_thread_ts(trimmed).map_err(|e| format!("{e:#}"))?;
+            meta.origin_thread = Some(trimmed.to_string());
+        } else if let Some(val) = arg.strip_prefix("--origin-thread=") {
+            let trimmed = val.trim();
+            orchestrator::validate_origin_thread_ts(trimmed).map_err(|e| format!("{e:#}"))?;
+            meta.origin_thread = Some(trimmed.to_string());
+        } else if arg == "--summary" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("{action} --summary requires a summary text"))?;
+            i += 1;
+            let clean = orchestrator::sanitize_summary(val);
+            if clean.is_empty() {
+                return Err(format!("{action} --summary must be non-empty"));
+            }
+            meta.summary = Some(clean);
+        } else if let Some(val) = arg.strip_prefix("--summary=") {
+            let clean = orchestrator::sanitize_summary(val);
+            if clean.is_empty() {
+                return Err(format!("{action} --summary must be non-empty"));
+            }
+            meta.summary = Some(clean);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    if (meta.origin_thread.is_some() || meta.summary.is_some()) && meta.origin_channel.is_none() {
+        return Err(format!(
+            "{action} --origin-thread and --summary require --origin-channel"
+        ));
+    }
+    Ok((rest, meta))
 }
 
 impl Action {
     pub fn parse(action: &str, args: &[String]) -> Result<Action, String> {
+        Self::parse_with_delegation(action, args).map(|(parsed, _)| parsed)
+    }
+
+    pub fn parse_with_delegation(
+        action: &str,
+        args: &[String],
+    ) -> Result<(Action, DelegationMeta), String> {
+        let (clean_args, delegation) = extract_delegation_flags(action, args)?;
+        let args = clean_args.as_slice();
         let one = |make: fn(String) -> Action| match args {
             [s] => Ok(make(s.clone())),
             _ => Err(format!("{action} takes one session")),
         };
-        match action {
+        let parsed = match action {
             "setup-fix" if args.is_empty() => Ok(Action::SetupFix),
             "setup-fix" => Err("setup-fix takes nothing".into()),
             "sync-names" if args.is_empty() => Ok(Action::SyncNames),
@@ -70,6 +236,10 @@ impl Action {
             "end" => one(Action::End),
             "archive" => one(Action::Archive),
             "purge" => one(Action::Purge),
+            "unarchive" => one(Action::Unarchive),
+            "restart-cancel" => one(Action::RestartCancel),
+            "restart" => one(Action::Restart),
+            "adopt" => one(Action::Adopt),
             "archive-idle" if args.is_empty() => Ok(Action::ArchiveIdle),
             "archive-idle" => Err("archive-idle takes nothing: it looks at every session".into()),
             "purge-archived" if args.is_empty() => Ok(Action::PurgeArchived),
@@ -77,6 +247,10 @@ impl Action {
                 "purge-archived takes nothing: it covers the archived sessions the user agreed to"
                     .into(),
             ),
+            "inspect" => parse_inspect(args),
+            "note" => parse_note(args),
+            "send" => parse_send(args),
+            "new" => parse_new(args),
             "find" => {
                 let words = args.join(" ");
                 let words = words.trim();
@@ -111,20 +285,70 @@ impl Action {
                 _ => Err("name takes a session and a name".into()),
             },
             other => Err(format!("`{other}` is not an action Moss can take")),
+        }?;
+        Ok((parsed, delegation))
+    }
+
+    /// Consent tier for this action (Steward vs Host mode gating).
+    pub fn consent_tier(&self) -> ConsentTier {
+        match self {
+            Action::SetupFix
+            | Action::SyncNames
+            | Action::SyncName(_)
+            | Action::Name(..)
+            | Action::ForgetGone(_)
+            | Action::ArchiveIdle
+            | Action::Find(_)
+            | Action::Inspect { .. }
+            | Action::Unarchive(_)
+            | Action::Note(..)
+            | Action::RestartCancel(_) => ConsentTier::Never,
+
+            Action::Restore(_)
+            | Action::Forget(_)
+            | Action::End(_)
+            | Action::Archive(_)
+            | Action::Restart(_)
+            | Action::Adopt(_)
+            | Action::Send(..)
+            | Action::New { .. } => ConsentTier::StewardGated,
+
+            Action::Purge(_) | Action::PurgeArchived => ConsentTier::AlwaysGated,
         }
     }
 
-    /// Whether the user has to have said yes.
+    /// Whether the user has to have said yes under `mode`.
+    ///
+    /// - `Steward`: both `StewardGated` and `AlwaysGated` require `--because`.
+    /// - `Host` (Q1 = A): `Never` and `StewardGated` execute automatically (audited);
+    ///   ONLY `AlwaysGated` (`purge`, `purge-archived`) still require `--because`.
+    pub fn needs_consent_in(&self, mode: MossMode) -> bool {
+        match (self.consent_tier(), mode) {
+            (ConsentTier::Never, _) => false,
+            (ConsentTier::StewardGated, MossMode::Steward) => true,
+            (ConsentTier::StewardGated, MossMode::Host) => false,
+            (ConsentTier::AlwaysGated, _) => true,
+        }
+    }
+
+    /// Whether the user has to have said yes (Steward mode default).
+    #[cfg(test)]
     pub fn needs_consent(&self) -> bool {
-        matches!(
-            self,
-            Action::Restore(_)
-                | Action::Forget(_)
-                | Action::End(_)
-                | Action::Archive(_)
-                | Action::Purge(_)
-                | Action::PurgeArchived
-        )
+        self.needs_consent_in(MossMode::Steward)
+    }
+
+    /// Whether this action requires single-turn Step-Up approval whenever
+    /// `OWNER_MAIN_PLANE` is tainted by untrusted content.
+    ///
+    /// Returns `true` for every `Action` variant (including `Note`,
+    /// `ForgetGone`, `Unarchive`, `RestartCancel`, `SyncName`, `SyncNames`,
+    /// `SetupFix`, `Find`, `Inspect`, `Name`, `ArchiveIdle`, and all
+    /// `StewardGated` / `AlwaysGated` actions) so a tainted turn can NEVER read
+    /// sensitive host/session state or mutate `registry.db` metadata without
+    /// explicit Owner Step-Up approval.
+    fn requires_step_up_when_tainted(&self) -> bool {
+        let _ = self;
+        true
     }
 
     fn session(&self) -> Option<&str> {
@@ -133,16 +357,163 @@ impl Action {
             | Action::SyncNames
             | Action::ArchiveIdle
             | Action::PurgeArchived
-            | Action::Find(_) => None,
-            Action::Archive(s) | Action::Purge(s) => Some(s),
-            Action::SyncName(s)
+            | Action::Find(_)
+            | Action::New { .. } => None,
+            Action::Archive(s)
+            | Action::Purge(s)
+            | Action::SyncName(s)
             | Action::Name(s, _)
             | Action::ForgetGone(s)
             | Action::Restore(s)
             | Action::Forget(s)
-            | Action::End(s) => Some(s),
+            | Action::End(s)
+            | Action::Inspect { session: s, .. }
+            | Action::Unarchive(s)
+            | Action::Note(s, _)
+            | Action::RestartCancel(s)
+            | Action::Restart(s)
+            | Action::Adopt(s)
+            | Action::Send(s, _) => Some(s),
         }
     }
+}
+
+fn parse_inspect(args: &[String]) -> Result<Action, String> {
+    let mut session: Option<String> = None;
+    let mut lines = moss::inspect::DEFAULT_LINES;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--lines" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| "inspect --lines requires a number".to_string())?;
+            i += 1;
+            let n: usize = val
+                .parse()
+                .map_err(|_| "inspect --lines expects a positive integer".to_string())?;
+            lines = moss::inspect::clamp_lines(n);
+        } else if let Some(val) = arg.strip_prefix("--lines=") {
+            let n: usize = val
+                .parse()
+                .map_err(|_| "inspect --lines expects a positive integer".to_string())?;
+            lines = moss::inspect::clamp_lines(n);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for inspect"));
+        } else if session.is_none() {
+            session = Some(arg.clone());
+        } else {
+            return Err("inspect takes one session and optional --lines <N>".into());
+        }
+    }
+    let session = session.ok_or_else(|| "inspect takes one session".to_string())?;
+    Ok(Action::Inspect { session, lines })
+}
+
+fn parse_note(args: &[String]) -> Result<Action, String> {
+    if args.len() < 2 {
+        return Err("note takes a session and note text".into());
+    }
+    let session = args[0].clone();
+    let raw = args[1..].join(" ");
+    let text = raw.trim();
+    if text.is_empty()
+        || text.chars().count() > NOTE_MAX_CHARS
+        || text.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "a note is one line of at most {NOTE_MAX_CHARS} characters without control characters"
+        ));
+    }
+    Ok(Action::Note(session, text.to_string()))
+}
+
+fn parse_send(args: &[String]) -> Result<Action, String> {
+    if args.len() < 2 {
+        return Err("send takes a session and text to send".into());
+    }
+    let session = args[0].clone();
+    let raw = args[1..].join(" ");
+    if raw
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err("send text cannot contain control characters (except newline and tab)".into());
+    }
+    let trimmed = raw.trim_end_matches('\n');
+    if trimmed.trim().is_empty() || trimmed.chars().count() > SEND_MAX_CHARS {
+        return Err(format!(
+            "send text must be non-empty and at most {SEND_MAX_CHARS} characters"
+        ));
+    }
+    Ok(Action::Send(session, trimmed.to_string()))
+}
+
+fn parse_new(args: &[String]) -> Result<Action, String> {
+    let mut dir: Option<String> = None;
+    let mut agent: Option<AgentKind> = None;
+    let mut name: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--agent" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| "new --agent requires `claude` or `agy`".to_string())?;
+            i += 1;
+            agent = Some(
+                AgentKind::parse(val)
+                    .ok_or_else(|| format!("unknown agent `{val}`; expected `claude` or `agy`"))?,
+            );
+        } else if let Some(val) = arg.strip_prefix("--agent=") {
+            agent = Some(
+                AgentKind::parse(val)
+                    .ok_or_else(|| format!("unknown agent `{val}`; expected `claude` or `agy`"))?,
+            );
+        } else if arg == "--name" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| "new --name requires a name".to_string())?;
+            i += 1;
+            name = Some(validate_session_name(val)?);
+        } else if let Some(val) = arg.strip_prefix("--name=") {
+            name = Some(validate_session_name(val)?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for new"));
+        } else if dir.is_none() {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(
+                    "new requires a valid working directory without control characters".into(),
+                );
+            }
+            dir = Some(trimmed.to_string());
+        } else {
+            return Err("new takes a directory and optional --agent / --name".into());
+        }
+    }
+    let dir = dir.ok_or_else(|| "new takes a working directory".to_string())?;
+    Ok(Action::New { dir, agent, name })
+}
+
+fn validate_session_name(given: &str) -> Result<String, String> {
+    let name = given.trim();
+    if name.is_empty()
+        || name.chars().count() > 60
+        || name.chars().any(char::is_control)
+        || name.starts_with('-')
+    {
+        return Err("a name is one line of at most 60 characters and cannot start with `-`".into());
+    }
+    if moss_core::naming::has_hidden_chars(given) {
+        return Err(
+            "a name has no invisible characters (direction marks, zero-width spaces, line separators)"
+                .into(),
+        );
+    }
+    Ok(name.to_string())
 }
 
 /// The key a used go-ahead is remembered by.
@@ -233,11 +604,18 @@ pub fn check(
         | Action::SyncNames
         | Action::ArchiveIdle
         | Action::PurgeArchived
-        | Action::Find(_) => true,
+        | Action::Find(_)
+        | Action::New { .. }
+        | Action::Inspect { .. }
+        | Action::Note(..)
+        | Action::RestartCancel(_) => true,
         Action::Archive(_) => now != Status::Running && !slot.is_archived(),
+        Action::Unarchive(_) => slot.is_archived(),
         Action::Purge(_) => now != Status::Running && slot.is_archived(),
         Action::SyncName(_) => now != Status::Closed,
-        Action::Name(..) | Action::End(_) => now == Status::Running,
+        Action::Name(..) | Action::End(_) | Action::Restart(_) => now == Status::Running,
+        Action::Adopt(_) => now == Status::Running && slot.tmux.is_none(),
+        Action::Send(..) => now == Status::Running && slot.tmux.is_some(),
         Action::Restore(_) | Action::Forget(_) => now == Status::Interrupted,
         Action::ForgetGone(_) => now == Status::Interrupted && folder_gone(slot),
     };
@@ -248,10 +626,13 @@ pub fn check(
                 "it is running; it can't be archived".to_string()
             }
             (Action::Archive(_), _) => "it is archived already".to_string(),
+            (Action::Unarchive(_), _) => "it is not archived".to_string(),
             (Action::Purge(_), Status::Running) => "it is running again".to_string(),
             (Action::Purge(_), _) => {
                 "it is not archived; only archived sessions can be deleted".to_string()
             }
+            (Action::Adopt(_), Status::Running) => "it is in tmux already".to_string(),
+            (Action::Send(..), Status::Running) => "it is not running in tmux".to_string(),
             (_, s) => format!("it is {} now", s.as_str()),
         };
         return Check::Skip(why);
@@ -259,12 +640,60 @@ pub fn check(
     Check::Go(Box::new(slot.clone()))
 }
 
+/// Configured `[moss] mode` from the daemon's config file, failing safe to
+/// `MossMode::Steward` if the file cannot be read.
+fn current_mode() -> MossMode {
+    Config::load_from(&super::moss::config_file())
+        .map(|c| c.moss.mode)
+        .unwrap_or(MossMode::Steward)
+}
+
+/// Guardrail for daemon-initiated session launches (`new`, `restore`, `restart`):
+/// refuse to start the *default* tmux server for a directory under `~/Documents`
+/// when this process lacks macOS TCC Documents access and no default server is
+/// already running.
+pub(super) fn check_tcc_tmux_guardrail(target_cwd: &Path) -> Result<(), String> {
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    let config = Config::load_from(&super::moss::config_file()).unwrap_or_default();
+    let custom_socket = config.tmux_socket().is_some();
+    if custom_socket {
+        return Ok(());
+    }
+    let tcc_access = moss::tcc::probe_documents_access(&home);
+    if tcc_access != Some(false) {
+        return Ok(());
+    }
+    if !moss::tcc::path_is_under_documents(&home, target_cwd) {
+        return Ok(());
+    }
+    let default_server_running = Tmux::with_socket(Socket::Default).panes_checked().is_some();
+    moss::tcc::daemon_tmux_launch_allowed(
+        &home,
+        target_cwd,
+        custom_socket,
+        default_server_running,
+        tcc_access,
+    )
+}
+
 // ---------------------------------------------------------------- the command
 
 /// `cc-moss moss act <action> [args] [--because id] [--wait]`.
 pub fn run(action: &str, args: &[String], because: Option<&str>, wait: bool) -> Result<bool> {
+    if super::moss_worker::is_worker_context() {
+        bail!("channel workers cannot run moss act");
+    }
+    if orchestrator::is_subtask_env() {
+        bail!("read-only subtasks cannot run moss act");
+    }
     let parsed = Action::parse(action, args).map_err(anyhow::Error::msg)?;
-    if parsed.needs_consent() && because.is_none() {
+    let mode = current_mode();
+    if parsed.needs_consent_in(mode) && because.is_none() {
         bail!("{action} needs the user's go-ahead: --because <their message id>");
     }
     let home = moss::home_dir(&super::daemon::state());
@@ -321,6 +750,8 @@ pub struct Hands {
     next: Instant,
     /// Where purged transcripts go; none without a home folder.
     trash: Option<super::archive::Disposal>,
+    #[cfg(test)]
+    mode_override: Option<MossMode>,
 }
 
 impl Hands {
@@ -331,7 +762,17 @@ impl Hands {
             exe: exe.to_string(),
             next: Instant::now(),
             trash: super::archive::Disposal::current(),
+            #[cfg(test)]
+            mode_override: None,
         }
+    }
+
+    fn resolve_mode(&self) -> MossMode {
+        #[cfg(test)]
+        if let Some(mode) = self.mode_override {
+            return mode;
+        }
+        current_mode()
     }
 
     /// Carry out what waits. `enabled` is `[moss] actions`.
@@ -363,13 +804,14 @@ impl Hands {
                 .ok()
                 .and_then(|t| serde_json::from_str::<Request>(&t).ok());
             let _ = actions.remove(&name);
+            let mode = self.resolve_mode();
             let (outcome, message) = match &request {
                 None => ("refused", "the request could not be read".to_string()),
                 Some(_) if !enabled => (
                     "refused",
                     "the user switched Moss's actions off ([moss] actions = false)".to_string(),
                 ),
-                Some(r) => self.carry_out(r),
+                Some(r) => self.carry_out(r, mode),
             };
             let out = Outcome {
                 schema: 1,
@@ -381,13 +823,15 @@ impl Hands {
                 &format!("{id}.result.json"),
                 &serde_json::to_string(&out).unwrap_or_default(),
             );
-            // What a search found is words from the user's conversations:
-            // the records keep how many, not the words.
+            // What a search or inspect found is multi-line detail:
+            // audit records keep the summary line, not the full body.
             let recorded = match &request {
-                Some(r) if r.action == "find" => message.lines().next().unwrap_or_default(),
+                Some(r) if matches!(r.action.as_str(), "find" | "inspect") => {
+                    message.lines().next().unwrap_or_default()
+                }
                 _ => message.as_str(),
             };
-            self.audit(&id, request.as_ref(), outcome, recorded);
+            self.audit(&id, request.as_ref(), mode, outcome, recorded);
             log(&format!(
                 "moss: act {}: {outcome}: {recorded}",
                 request.as_ref().map_or("?", |r| r.action.as_str())
@@ -401,6 +845,25 @@ impl Hands {
         moss_core::daemon::Paths::new(&self.state)
             .dir
             .join("consents.txt")
+    }
+
+    /// `<state>/daemon/user-say.txt`: genuine user message IDs written by
+    /// `cc-moss moss say` (outside Moss's workspace). When present, `--because`
+    /// must match an ID recorded here so forged `chat.jsonl` lines cannot
+    /// authorize gated actions.
+    fn is_genuine_user_say(&self, because: Option<&str>) -> Result<(), String> {
+        let path = user_say_path(&self.state);
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let Some(id) = because else {
+            return Err("this needs the user's go-ahead (--because <their message id>)".into());
+        };
+        if content.lines().any(|line| line.trim() == id) {
+            Ok(())
+        } else {
+            Err(format!("{id} is not a verified message from the user"))
+        }
     }
 
     fn used_consents(&self) -> Vec<String> {
@@ -431,11 +894,19 @@ impl Hands {
         }
     }
 
-    fn audit(&self, id: &str, request: Option<&Request>, outcome: &str, message: &str) {
+    fn audit(
+        &self,
+        id: &str,
+        request: Option<&Request>,
+        mode: MossMode,
+        outcome: &str,
+        message: &str,
+    ) {
         let line = serde_json::json!({
             "schema": 1,
             "at": rfc3339(now_ms()),
             "by": "moss",
+            "mode": mode.as_str(),
             "id": id,
             "action": request.map(|r| r.action.clone()),
             "args": request.map(|r| r.args.clone()),
@@ -446,11 +917,191 @@ impl Hands {
         let _ = moss_core::moss::act::append_audit(&audit_path(&self.state), &line.to_string());
     }
 
-    fn carry_out(&self, r: &Request) -> (&'static str, String) {
-        let action = match Action::parse(&r.action, &r.args) {
-            Ok(a) => a,
+    /// Enforce single-turn Step-Up approval for sensitive `moss act` operations
+    /// when `OWNER_MAIN_PLANE`'s daemon turn taint marks the active turn tainted.
+    fn check_step_up(
+        &self,
+        r: &Request,
+        action: &Action,
+        delegation: &DelegationMeta,
+    ) -> Result<(), (&'static str, String)> {
+        if !action.requires_step_up_when_tainted() {
+            return Ok(());
+        }
+        let taint = match step_up::read_turn_taint_for_plane(&self.state, step_up::OWNER_MAIN_PLANE)
+        {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                return Err((
+                    "refused",
+                    format!("step-up taint verification failed (fail-closed): {e:#}"),
+                ));
+            }
+        };
+        let now = now_ms();
+        let canonical_payload = serde_json::json!({
+            "action": r.action,
+            "args": r.args,
+        })
+        .to_string();
+        match StepUpStore::consume_approved_for_action(
+            &self.state,
+            &taint.turn_id,
+            StepUpActionKind::MossAct,
+            &canonical_payload,
+            now,
+        ) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => {
+                return Err((
+                    "refused",
+                    format!("step-up approval check failed (fail-closed): {e:#}"),
+                ));
+            }
+        }
+        let expected_digest = StepUpStore::compute_action_digest(
+            &taint.turn_id,
+            StepUpActionKind::MossAct,
+            &canonical_payload,
+        );
+        let existing_id = StepUpStore::list_pending(&self.state, now)
+            .ok()
+            .and_then(|pending| {
+                pending.into_iter().find(|req| {
+                    req.turn_id == taint.turn_id
+                        && req.action_kind == StepUpActionKind::MossAct
+                        && req.action_digest.eq_ignore_ascii_case(&expected_digest)
+                })
+            })
+            .map(|req| req.id);
+        let req_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let summary = format!("moss act {} {}", r.action, r.args.join(" "))
+                    .trim()
+                    .to_string();
+                match StepUpStore::create_request(
+                    &self.state,
+                    &taint.turn_id,
+                    StepUpActionKind::MossAct,
+                    &summary,
+                    &canonical_payload,
+                    taint.sources,
+                    delegation.origin_channel.as_deref(),
+                    delegation.origin_thread.as_deref(),
+                    now,
+                ) {
+                    Ok(req) => req.id,
+                    Err(e) => {
+                        return Err((
+                            "refused",
+                            format!(
+                                "step-up approval required but request could not be recorded: {e:#}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        Err((
+            "refused",
+            format!(
+                "step-up approval required (request `{req_id}`): current turn is tainted by \
+                 untrusted content; wait for the Owner to approve in Slack or the cc-moss app"
+            ),
+        ))
+    }
+
+    /// Check (and atomically consume if `single_use`) an Owner-issued ephemeral
+    /// per-session [`GrantCapability::ExternalAction`] grant for a Steward-gated
+    /// session action when no chat `--because` button tap was supplied.
+    fn check_ephemeral_grant(
+        &self,
+        slot_id: &str,
+        action_name: &str,
+    ) -> Result<bool, (&'static str, String)> {
+        let now = now_ms();
+        for label in [format!("moss_act:{action_name}"), action_name.to_string()] {
+            let cap = GrantCapability::ExternalAction { action: label };
+            match GrantStore::check_or_consume(&self.state, slot_id, &cap, now) {
+                Ok(GrantDecision::Granted { .. }) => return Ok(true),
+                Ok(GrantDecision::NeedsGrant { .. }) => {}
+                Err(e) => {
+                    return Err((
+                        "refused",
+                        format!("ephemeral grant verification failed (fail-closed): {e:#}"),
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record a delegated task in `<state>/daemon/delegations.json` and enqueue
+    /// a stage-progress notice back to the originating Slack thread when
+    /// `--origin-channel` was provided on `new`, `send`, or `restore`.
+    fn record_delegation(
+        &self,
+        slot_id: &str,
+        slot_name: Option<String>,
+        tmux_pane_id: Option<String>,
+        action_label: &str,
+        delegation: &DelegationMeta,
+    ) -> Option<String> {
+        let origin_channel = delegation.origin_channel.as_deref()?;
+        let now = now_ms();
+        let label = slot_name.as_deref().unwrap_or(slot_id);
+        let summary = delegation
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("{action_label} {label}"));
+        let task = DelegatedTask::new(
+            slot_id,
+            slot_name,
+            origin_channel,
+            delegation.origin_thread.clone(),
+            summary,
+            now,
+        )
+        .with_tmux_pane_id(tmux_pane_id);
+        let saved = DelegationRegistry::register(&self.state, task).ok()?;
+        let moss_live = moss::read(&moss::status_path(&self.state)).is_some()
+            && moss::read_error(&self.state).is_none()
+            && moss::read_blocked(&self.state).is_none()
+            && moss::home_dir(&self.state).join("inbox").is_dir();
+        // When Moss is live and handling the turn itself, suppress the robotic
+        // `*已派给 <slot> 执行*` notice so it does not duplicate Moss's own reply.
+        if !moss_live {
+            let title = format!(
+                "已派给 {} 执行",
+                saved.slot_name.as_deref().unwrap_or(&saved.slot_id)
+            );
+            let notice = ProactiveNotice {
+                schema: PROACTIVE_NOTICE_SCHEMA,
+                id: new_notice_id(now),
+                kind: ProactiveNoticeKind::DelegationStarted,
+                title,
+                body: saved.summary.clone(),
+                target_channel: Some(saved.origin_channel.clone()),
+                target_thread_ts: saved.origin_thread_ts.clone(),
+                dedup_key: Some(format!("delegation-start:{}", saved.id)),
+                created_at_ms: now,
+            };
+            let _ = enqueue_notice(&self.state, &notice);
+        }
+        Some(saved.id)
+    }
+
+    fn carry_out(&self, r: &Request, mode: MossMode) -> (&'static str, String) {
+        let (action, delegation) = match Action::parse_with_delegation(&r.action, &r.args) {
+            Ok(parsed) => parsed,
             Err(e) => return ("refused", e),
         };
+        if let Err(denied) = self.check_step_up(r, &action, &delegation) {
+            return denied;
+        }
         if action == Action::SetupFix {
             return self.setup_fix();
         }
@@ -463,6 +1114,9 @@ impl Hands {
                 Err(e) => ("failed", format!("{e:#}")),
             };
         }
+        if let Action::New { dir, agent, name } = &action {
+            return self.carry_out_new(dir, *agent, name.as_deref(), r, &action, mode, &delegation);
+        }
         let db = self.state.join("registry.db");
         let registry = match Registry::open(&db) {
             Ok(r) => r,
@@ -473,7 +1127,7 @@ impl Hands {
             Err(e) => return ("failed", format!("{e:#}")),
         };
         if action == Action::ArchiveIdle {
-            return archive_idle(&registry, Config::load());
+            return archive_idle(&self.state, &registry, Config::load());
         }
         if action == Action::PurgeArchived {
             return self.purge_archived(&registry, &slots, r);
@@ -487,54 +1141,154 @@ impl Hands {
         let slot = match check(
             &action,
             &slots,
-            &|s| s.effective_status(moss_core::proc::is_alive),
+            &crate::reconcile::slot_effective_status,
             &gone,
         ) {
             Check::Go(slot) => slot,
             Check::Refuse(why) => return ("refused", why),
             Check::Skip(why) => return ("skipped", why),
         };
-        if action.needs_consent() {
-            let used = self.used_consents();
-            if let Err(e) = consent(
-                &chat::lines(&self.home),
-                r.because.as_deref(),
-                &r.action,
-                &slot.slot_id,
-                now_ms(),
-                &|key| used.iter().any(|u| u == key),
-            ) {
+        // Renaming an already-named session always requires explicit user consent
+        // (`--because`), even during autonomous checkups or in Host mode; automatic
+        // `name` without consent is strictly for filling in unnamed sessions.
+        let needs_consent = action.needs_consent_in(mode)
+            || (matches!(action, Action::Name(..)) && slot.name.is_some());
+        let mut spend_chat_consent = false;
+        if needs_consent {
+            let granted_by_ephemeral =
+                if r.because.is_none() && action.consent_tier() == ConsentTier::StewardGated {
+                    match self.check_ephemeral_grant(&slot.slot_id, &r.action) {
+                        Ok(granted) => granted,
+                        Err(denied) => return denied,
+                    }
+                } else {
+                    false
+                };
+            if !granted_by_ephemeral {
+                if let Err(e) = self.is_genuine_user_say(r.because.as_deref()) {
+                    return ("refused", e);
+                }
+                let used = self.used_consents();
+                if let Err(e) = consent(
+                    &chat::lines(&self.home),
+                    r.because.as_deref(),
+                    &r.action,
+                    &slot.slot_id,
+                    now_ms(),
+                    &|key| used.iter().any(|u| u == key),
+                ) {
+                    return ("refused", e);
+                }
+                spend_chat_consent = true;
+            }
+        }
+        if matches!(action, Action::Restore(_) | Action::Restart(_)) {
+            if let Err(e) = check_tcc_tmux_guardrail(Path::new(&slot.cwd)) {
                 return ("refused", e);
             }
         }
         let result = match &action {
             Action::SyncName(_) => sync_name(&registry, &slot),
             Action::Name(_, name) => name_it(&registry, &slot, name),
-            Action::ForgetGone(_) | Action::Forget(_) => registry
-                .close_by_user(&slot.slot_id, now_ms())
-                .map(|()| "it won't be offered for restore again".to_string()),
-            Action::End(_) => end(&registry, &slot),
-            Action::Restore(_) => self.restore(&slot),
+            Action::ForgetGone(_) | Action::Forget(_) => {
+                registry.close_by_user(&slot.slot_id, now_ms()).map(|()| {
+                    let _ = GrantStore::revoke_all_for_slot(&self.state, &slot.slot_id);
+                    "it won't be offered for restore again".to_string()
+                })
+            }
+            Action::End(_) => end(&registry, &slot).inspect(|_| {
+                let _ = GrantStore::revoke_all_for_slot(&self.state, &slot.slot_id);
+            }),
+            Action::Restore(_) => self.restore(&slot).map(|mut msg| {
+                // Never bind the pre-restore (dead/possibly recycled) tmux pane_id;
+                // `restore` already targets the exact immutable `slot.slot_id`.
+                if let Some(del_id) = self.record_delegation(
+                    &slot.slot_id,
+                    slot.name.clone(),
+                    None,
+                    "restore",
+                    &delegation,
+                ) {
+                    msg.push_str(&format!(" (delegation {del_id})"));
+                }
+                msg
+            }),
             Action::Archive(_) => registry
                 .archive(
                     std::slice::from_ref(&slot.slot_id),
                     "moss",
-                    &|s| s.effective_status(moss_core::proc::is_alive) == Status::Running,
+                    &|s| crate::reconcile::slot_effective_status(s) == Status::Running,
                     now_ms(),
                 )
                 .and_then(|done| match done.is_empty() {
-                    false => Ok("archived; `cc-moss unarchive` brings it back".to_string()),
+                    false => {
+                        let _ = GrantStore::revoke_all_for_slot(&self.state, &slot.slot_id);
+                        Ok("archived; `cc-moss unarchive` brings it back".to_string())
+                    }
                     true => Err(anyhow::anyhow!("it could not be archived")),
                 }),
-            Action::Purge(_) => self.purge_one(&registry, &slot),
+            Action::Purge(_) => self.purge_one(&registry, &slot).inspect(|_| {
+                let _ = GrantStore::revoke_all_for_slot(&self.state, &slot.slot_id);
+            }),
+            Action::Inspect { lines, .. } => {
+                super::moss::collect_inspect(&self.state, &slot, &registry, *lines)
+                    .map(|report| moss::inspect::format_text(&report))
+            }
+            Action::Unarchive(_) => registry
+                .unarchive(std::slice::from_ref(&slot.slot_id), "moss", now_ms())
+                .and_then(|done| match done.is_empty() {
+                    false => Ok("unarchived; it is back in the list".to_string()),
+                    true => Err(anyhow::anyhow!("it could not be unarchived")),
+                }),
+            Action::Note(_, text) => {
+                let notes = Notes {
+                    goal: slot.notes.goal.clone(),
+                    state: slot.notes.state.clone(),
+                    note: Some(text.clone()),
+                };
+                registry
+                    .set_notes(&slot.slot_id, &notes)
+                    .map(|()| "note updated".to_string())
+            }
+            Action::RestartCancel(_) => match super::provider::cancel(&self.state, &slot.slot_id) {
+                Ok(super::provider::CancelOutcome::Removed) => {
+                    Ok("cancelled the queued restart".to_string())
+                }
+                Ok(super::provider::CancelOutcome::NotQueued) => {
+                    Err(Busy("there is no queued restart for this session").into())
+                }
+                Ok(super::provider::CancelOutcome::InProgress) => Err(anyhow::anyhow!(
+                    "the restart has already started; it cannot be cancelled"
+                )),
+                Err(e) => Err(e.into()),
+            },
+            Action::Restart(_) => self.restart(&slot),
+            Action::Adopt(_) => self.adopt(&slot),
+            Action::Send(_, text) => {
+                super::send::send_to_slot(&self.state, &slot, text).map(|()| {
+                    let mut msg = "sent".to_string();
+                    let pane_id = slot.tmux.as_ref().map(|t| t.pane_id.clone());
+                    if let Some(del_id) = self.record_delegation(
+                        &slot.slot_id,
+                        slot.name.clone(),
+                        pane_id,
+                        "send",
+                        &delegation,
+                    ) {
+                        msg.push_str(&format!(" (delegation {del_id})"));
+                    }
+                    msg
+                })
+            }
             Action::SetupFix
             | Action::SyncNames
             | Action::ArchiveIdle
             | Action::PurgeArchived
-            | Action::Find(_) => unreachable!(),
+            | Action::Find(_)
+            | Action::New { .. } => unreachable!(),
         };
         settle(result, || {
-            if action.needs_consent() {
+            if spend_chat_consent {
                 self.use_consent(&consent_key(
                     r.because.as_deref().unwrap_or_default(),
                     &r.action,
@@ -611,10 +1365,13 @@ impl Hands {
         let archived: Vec<&Slot> = slots
             .iter()
             .filter(|s| s.is_archived() && !s.is_moss())
-            .filter(|s| s.effective_status(moss_core::proc::is_alive) != Status::Running)
+            .filter(|s| crate::reconcile::slot_effective_status(s) != Status::Running)
             .collect();
         if archived.is_empty() {
             return ("skipped", "there are no archived sessions".into());
+        }
+        if let Err(e) = self.is_genuine_user_say(r.because.as_deref()) {
+            return ("refused", e);
         }
         let lines = chat::lines(&self.home);
         let used = self.used_consents();
@@ -651,6 +1408,7 @@ impl Hands {
             Err(e) => return ("failed", format!("{e:#}")),
         };
         for id in &done.removed {
+            let _ = GrantStore::revoke_all_for_slot(&self.state, id);
             self.use_consent(&consent_key(
                 r.because.as_deref().unwrap_or_default(),
                 &r.action,
@@ -722,11 +1480,236 @@ impl Hands {
             None => bail!("there was nothing to restore (it left nothing to resume)"),
         }
     }
+
+    fn restart(&self, slot: &Slot) -> Result<String> {
+        let out = moss_core::command::run_with_timeout(
+            Command::new(&self.exe).args(["restart", "--json", "--", &slot.slot_id]),
+            Duration::from_secs(90),
+        )
+        .map_err(|e| anyhow::anyhow!("restart did not finish: {e:?}"))?;
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).with_context(|| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            format!("restart said something unreadable: {}", stderr.trim())
+        })?;
+        let results = said["results"].as_array().cloned().unwrap_or_default();
+        match results.first() {
+            Some(r)
+                if matches!(
+                    r["result"].as_str(),
+                    Some("restarted" | "starting" | "queued")
+                ) =>
+            {
+                Ok(r["message"].as_str().unwrap_or("restarted").to_string())
+            }
+            Some(r) => bail!(
+                "restart: {}",
+                r["message"].as_str().unwrap_or("it could not be restarted")
+            ),
+            None if !out.status.success() => {
+                bail!("restart: {}", String::from_utf8_lossy(&out.stderr).trim())
+            }
+            None => bail!("restart returned no result"),
+        }
+    }
+
+    fn adopt(&self, slot: &Slot) -> Result<String> {
+        let out = moss_core::command::run_with_timeout(
+            Command::new(&self.exe).args(["adopt", "--json", "--", &slot.slot_id]),
+            Duration::from_secs(90),
+        )
+        .map_err(|e| anyhow::anyhow!("adopt did not finish: {e:?}"))?;
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).with_context(|| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            format!("adopt said something unreadable: {}", stderr.trim())
+        })?;
+        match said["result"].as_str() {
+            Some("moved") => {
+                let tmux_session = said["tmux_session"].as_str().unwrap_or("tmux");
+                Ok(format!("moved into tmux session {tmux_session}"))
+            }
+            _ => bail!(
+                "adopt: {}",
+                said["message"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("it could not be moved into tmux")
+            ),
+        }
+    }
+
+    /// Validate `dir` via `working_directory::check`, enforce TCC default-tmux
+    /// guardrail, check consent in Steward mode, and launch a detached session
+    /// via `cc-moss new --detach --json`.
+    #[allow(clippy::too_many_arguments)]
+    fn carry_out_new(
+        &self,
+        dir: &str,
+        agent: Option<AgentKind>,
+        name: Option<&str>,
+        r: &Request,
+        action: &Action,
+        mode: MossMode,
+        delegation: &DelegationMeta,
+    ) -> (&'static str, String) {
+        let resolved_agent = agent.unwrap_or_else(|| {
+            Config::load()
+                .map(|c| c.sessions.default_agent)
+                .unwrap_or_default()
+        });
+        let target_path = expand_tilde(dir);
+        let wd_context = match resolved_agent {
+            AgentKind::Claude => super::working_directory::current_context(),
+            AgentKind::Agy => super::working_directory::agy_context(),
+        };
+        let validated = match wd_context
+            .and_then(|ctx| Ok(moss_core::working_directory::check(&target_path, &ctx)?))
+        {
+            Ok(v) => v,
+            Err(e) => return ("refused", format!("{e:#}")),
+        };
+        if let Ok(canon_state) = std::fs::canonicalize(&self.state) {
+            if validated.canonical().starts_with(&canon_state) {
+                return (
+                    "refused",
+                    "cannot start a user session inside cc-moss's own state directory".into(),
+                );
+            }
+        }
+        if let Err(e) = check_tcc_tmux_guardrail(validated.canonical()) {
+            return ("refused", e);
+        }
+        let canonical_dir = validated.canonical().to_string_lossy().into_owned();
+        let mut matched_target = canonical_dir.clone();
+        let needs_consent = action.needs_consent_in(mode);
+        if needs_consent {
+            if let Err(e) = self.is_genuine_user_say(r.because.as_deref()) {
+                return ("refused", e);
+            }
+            let lines = chat::lines(&self.home);
+            let used = self.used_consents();
+            let now = now_ms();
+            let is_used = |key: &str| used.iter().any(|u| u == key);
+            if let Err(err) = consent(
+                &lines,
+                r.because.as_deref(),
+                &r.action,
+                &canonical_dir,
+                now,
+                &is_used,
+            ) {
+                let raw_ok = canonical_dir != dir
+                    && consent(&lines, r.because.as_deref(), &r.action, dir, now, &is_used).is_ok();
+                if raw_ok {
+                    matched_target = dir.to_string();
+                } else {
+                    return ("refused", err);
+                }
+            }
+        }
+        let outcome = self.new_session(&canonical_dir, agent, name).map(
+            |(mut msg, slot_id, started_name, tmux_pane_id)| {
+                if let Some(del_id) =
+                    self.record_delegation(&slot_id, started_name, tmux_pane_id, "new", delegation)
+                {
+                    msg.push_str(&format!(" (delegation {del_id})"));
+                }
+                msg
+            },
+        );
+        settle(outcome, || {
+            if needs_consent {
+                self.use_consent(&consent_key(
+                    r.because.as_deref().unwrap_or_default(),
+                    &r.action,
+                    &matched_target,
+                ));
+            }
+        })
+    }
+
+    fn new_session(
+        &self,
+        canonical_dir: &str,
+        agent: Option<AgentKind>,
+        name: Option<&str>,
+    ) -> Result<(String, String, Option<String>, Option<String>)> {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["new", "--detach", "--json", "--dir", canonical_dir]);
+        if let Some(a) = agent {
+            cmd.args(["--agent", a.as_str()]);
+        }
+        if let Some(n) = name {
+            cmd.arg(n);
+        }
+        let out = moss_core::command::run_with_timeout(&mut cmd, Duration::from_secs(30))
+            .map_err(|e| anyhow::anyhow!("new did not finish: {e:?}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(
+                "new: {}",
+                if stderr.is_empty() {
+                    "could not start session".to_string()
+                } else {
+                    stderr
+                }
+            );
+        }
+        let said: serde_json::Value =
+            serde_json::from_slice(&out.stdout).context("new said something unreadable")?;
+        match said["result"].as_str() {
+            Some("starting") => {
+                let started_name = said["name"].as_str().unwrap_or("session");
+                let started_agent = said["agent"].as_str().unwrap_or("claude");
+                let sid = said["session_id"].as_str().unwrap_or("");
+                let resolved_slot_id = said["slot_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        if sid.is_empty() {
+                            return None;
+                        }
+                        Registry::open(&self.state.join("registry.db"))
+                            .ok()
+                            .and_then(|reg| reg.slots().ok())
+                            .and_then(|slots| {
+                                slots
+                                    .into_iter()
+                                    .find(|s| s.session_id == sid)
+                                    .map(|s| s.slot_id)
+                            })
+                    })
+                    .unwrap_or_else(|| sid.to_string());
+                let opt_name = if started_name.is_empty() {
+                    name.map(String::from)
+                } else {
+                    Some(started_name.to_string())
+                };
+                let tmux_pane_id = said["tmux"]["pane_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                Ok((
+                    format!("started {started_name} ({started_agent}, {sid}) in {canonical_dir}"),
+                    resolved_slot_id,
+                    opt_name,
+                    tmux_pane_id,
+                ))
+            }
+            Some(other) => bail!("new: launch result was {other}"),
+            None => bail!("new returned no result"),
+        }
+    }
 }
 
 /// `archive-idle`: what the daily tidy-up does, now. Never on a guess: an
 /// unreadable config archives nothing.
-fn archive_idle(registry: &Registry, config: Result<Config>) -> (&'static str, String) {
+fn archive_idle(
+    state: &Path,
+    registry: &Registry,
+    config: Result<Config>,
+) -> (&'static str, String) {
     let days = match config {
         Ok(c) => c.sessions.archive_after_days,
         Err(e) => {
@@ -741,15 +1724,44 @@ fn archive_idle(registry: &Registry, config: Result<Config>) -> (&'static str, S
             "skipped",
             "archiving is off ([sessions] archive_after_days = 0)".to_string(),
         ),
-        Ok(done) => (
-            "done",
-            format!(
-                "archived {} session(s) not used for over {days} days",
-                done.len()
-            ),
-        ),
+        Ok(done) => {
+            for slot_id in &done {
+                let _ = GrantStore::revoke_all_for_slot(state, slot_id);
+            }
+            (
+                "done",
+                format!(
+                    "archived {} session(s) not used for over {days} days",
+                    done.len()
+                ),
+            )
+        }
         Err(e) => ("failed", format!("{e:#}")),
     }
+}
+
+fn user_say_path(state: &Path) -> PathBuf {
+    moss_core::daemon::Paths::new(state)
+        .dir
+        .join("user-say.txt")
+}
+
+/// Record a genuine user message ID written by `cc-moss moss say` into
+/// `<state>/daemon/user-say.txt` (last 500 IDs, outside Moss's workspace).
+pub(super) fn record_user_say(state: &Path, id: &str) {
+    let path = user_say_path(state);
+    if let Some(dir) = path.parent() {
+        let _ = store_dir::ensure_private_dir(dir);
+    }
+    let mut all: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    all.push(id.to_string());
+    let keep = all.len().saturating_sub(500);
+    let text = all[keep..].join("\n") + "\n";
+    let _ = moss::home::write_if_changed(&path, &text);
 }
 
 /// Every running session whose tmux name is not its derived name (a `-2`
@@ -761,7 +1773,7 @@ fn sync_names(state: &Path) -> Result<usize> {
     let mut servers = std::collections::HashMap::new();
     let mut renamed = 0;
     for slot in registry.slots()? {
-        if slot.is_moss() || slot.effective_status(moss_core::proc::is_alive) != Status::Running {
+        if slot.is_moss() || crate::reconcile::slot_effective_status(&slot) != Status::Running {
             continue;
         }
         let Some(loc) = slot.tmux.as_ref() else {
@@ -805,15 +1817,35 @@ impl std::fmt::Display for Busy {
 
 impl std::error::Error for Busy {}
 
-/// The name from the session's transcript (its last `/rename`), and the
-/// tmux name after it.
+/// The name from the session's transcript (Claude's last `/rename`) or
+/// Antigravity's `conversation_summaries.db`, and the tmux name after it.
 fn sync_name(registry: &Registry, slot: &Slot) -> Result<String> {
     let mut slot = slot.clone();
-    if let Some(name) = slot
-        .transcript_path
-        .as_deref()
-        .and_then(|p| moss_core::transcript::last_custom_title(Path::new(p)))
-    {
+    let discovered = if slot.agent == "agy" {
+        moss_core::agent::agy::data_dir().and_then(|dir| {
+            moss_core::agent::agy::read_summary_by_id(
+                &dir.join("conversation_summaries.db"),
+                &slot.session_id,
+            )
+            .and_then(|s| s.effective_title(slot.name.is_some()).map(str::to_string))
+            .or_else(|| {
+                moss_core::agent::agy::read_explicit_rename_for(&dir, &slot.session_id).or_else(
+                    || {
+                        if slot.name.is_none() {
+                            moss_core::agent::agy::read_annotation_title(&dir, &slot.session_id)
+                        } else {
+                            None
+                        }
+                    },
+                )
+            })
+        })
+    } else {
+        slot.transcript_path
+            .as_deref()
+            .and_then(|p| moss_core::transcript::last_custom_title(Path::new(p)))
+    };
+    if let Some(name) = discovered {
         slot.name = registry.take_name(&slot.slot_id, &name)?;
     }
     super::hook::sync_tmux_name_of(registry, &slot)?;
@@ -858,14 +1890,9 @@ fn name_it(registry: &Registry, slot: &Slot, name: &str) -> Result<String> {
 }
 
 /// End a running session: closed first (never offered for restore), then
-/// its tmux session.
+/// its tmux session and any SIGHUP-ignoring pane process.
 fn end(registry: &Registry, slot: &Slot) -> Result<String> {
-    registry.close_by_user(&slot.slot_id, now_ms())?;
-    if let Some(loc) = slot.tmux.as_ref() {
-        if let Some(id) = loc.session_id.as_deref() {
-            Tmux::with_socket(Socket::Path(loc.socket.clone())).kill_session(id)?;
-        }
-    }
+    super::end::end_slot(registry, slot)?;
     Ok("ended".into())
 }
 
@@ -1058,6 +2085,16 @@ mod tests {
             Action::SyncName("Moss".into()),
             Action::Forget("Moss".into()),
             Action::Restore("Moss".into()),
+            Action::Inspect {
+                session: "Moss".into(),
+                lines: 30,
+            },
+            Action::Unarchive("Moss".into()),
+            Action::Note("Moss".into(), "hi".into()),
+            Action::RestartCancel("Moss".into()),
+            Action::Restart("Moss".into()),
+            Action::Adopt("Moss".into()),
+            Action::Send("Moss".into(), "hello".into()),
         ] {
             assert!(
                 matches!(
@@ -1212,9 +2249,12 @@ mod tests {
     fn archive_idle_refuses_on_an_unreadable_config() {
         let dir = tempfile::tempdir().unwrap();
         let r = Registry::open(&dir.path().join("registry.db")).unwrap();
-        let (outcome, said) = archive_idle(&r, Err(anyhow::anyhow!("bad toml")));
+        let (outcome, said) = archive_idle(dir.path(), &r, Err(anyhow::anyhow!("bad toml")));
         assert_eq!(outcome, "refused", "{said}");
-        assert_eq!(archive_idle(&r, Ok(Config::default())).0, "done");
+        assert_eq!(
+            archive_idle(dir.path(), &r, Ok(Config::default())).0,
+            "done"
+        );
     }
 
     #[test]
@@ -1253,6 +2293,93 @@ mod tests {
         // (purge-archived could otherwise follow right away).
         assert!(Action::Archive("x".into()).needs_consent());
         assert!(!Action::ArchiveIdle.needs_consent());
+        assert_eq!(
+            Action::Purge("x".into()).consent_tier(),
+            ConsentTier::AlwaysGated
+        );
+        assert_eq!(
+            Action::PurgeArchived.consent_tier(),
+            ConsentTier::AlwaysGated
+        );
+
+        // New T3.1 safe auto-run actions
+        assert_eq!(
+            Action::parse("inspect", &a(&["api"])),
+            Ok(Action::Inspect {
+                session: "api".into(),
+                lines: moss::inspect::DEFAULT_LINES,
+            })
+        );
+        assert_eq!(
+            Action::parse("inspect", &a(&["api", "--lines", "120"])),
+            Ok(Action::Inspect {
+                session: "api".into(),
+                lines: moss::inspect::MAX_LINES,
+            })
+        );
+        assert!(!Action::Inspect {
+            session: "api".into(),
+            lines: 30
+        }
+        .needs_consent());
+        assert_eq!(
+            Action::parse("unarchive", &a(&["api"])),
+            Ok(Action::Unarchive("api".into()))
+        );
+        assert!(!Action::Unarchive("api".into()).needs_consent());
+        assert_eq!(
+            Action::parse("note", &a(&["api", "waiting", "on", "review"])),
+            Ok(Action::Note("api".into(), "waiting on review".into()))
+        );
+        assert!(Action::parse("note", &a(&["api", "bad\nline"])).is_err());
+        assert!(Action::parse("note", &a(&["api", &"x".repeat(241)])).is_err());
+        assert!(!Action::Note("api".into(), "ok".into()).needs_consent());
+        assert_eq!(
+            Action::parse("restart-cancel", &a(&["api"])),
+            Ok(Action::RestartCancel("api".into()))
+        );
+        assert!(!Action::RestartCancel("api".into()).needs_consent());
+
+        // New T3.1 Steward-gated actions
+        for (name, action) in [
+            ("restart", Action::Restart("api".into())),
+            ("adopt", Action::Adopt("api".into())),
+        ] {
+            assert_eq!(Action::parse(name, &a(&["api"])), Ok(action.clone()));
+            assert!(action.needs_consent());
+            assert_eq!(action.consent_tier(), ConsentTier::StewardGated);
+        }
+        assert_eq!(
+            Action::parse("send", &a(&["api", "run", "tests"])),
+            Ok(Action::Send("api".into(), "run tests".into()))
+        );
+        assert!(Action::parse("send", &a(&["api", "ctrl\x03c"])).is_err());
+        assert!(Action::parse("send", &a(&["api", &"a".repeat(1001)])).is_err());
+        assert_eq!(
+            Action::Send("api".into(), "hi".into()).consent_tier(),
+            ConsentTier::StewardGated
+        );
+        assert_eq!(
+            Action::parse(
+                "new",
+                &a(&["/work/proj", "--agent", "agy", "--name", "demo"])
+            ),
+            Ok(Action::New {
+                dir: "/work/proj".into(),
+                agent: Some(AgentKind::Agy),
+                name: Some("demo".into()),
+            })
+        );
+        assert!(Action::parse("new", &a(&["/work/proj", "--agent", "bogus"])).is_err());
+        assert_eq!(
+            Action::New {
+                dir: "/work/proj".into(),
+                agent: None,
+                name: None,
+            }
+            .consent_tier(),
+            ConsentTier::StewardGated
+        );
     }
 
     // ------------------------------------------------------------ purge
@@ -1265,10 +2392,15 @@ mod tests {
 
     impl World {
         fn new() -> World {
+            Self::in_mode(MossMode::Steward)
+        }
+
+        fn in_mode(mode: MossMode) -> World {
             let dir = tempfile::tempdir().unwrap();
             let state = dir.path().join("state");
             std::fs::create_dir_all(moss::home_dir(&state)).unwrap();
             let mut hands = Hands::new(&state, "/nonexistent/cc-moss");
+            hands.mode_override = Some(mode);
             hands.trash = Some(super::super::archive::Disposal {
                 trash: Trash::Folder(dir.path().join("Trash")),
                 claude_dirs: vec![dir.path().join("claude")],
@@ -1373,14 +2505,18 @@ mod tests {
             args: &[&str],
             because: Option<&str>,
         ) -> (&'static str, String) {
-            self.hands.carry_out(&Request {
-                schema: 1,
-                id: "r".into(),
-                at: rfc3339(now_ms()),
-                action: action.into(),
-                args: args.iter().map(|a| a.to_string()).collect(),
-                because: because.map(String::from),
-            })
+            let mode = self.hands.resolve_mode();
+            self.hands.carry_out(
+                &Request {
+                    schema: 1,
+                    id: "r".into(),
+                    at: rfc3339(now_ms()),
+                    action: action.into(),
+                    args: args.iter().map(|a| a.to_string()).collect(),
+                    because: because.map(String::from),
+                },
+                mode,
+            )
         }
 
         fn in_trash(&self, name: &str) -> bool {
@@ -1470,5 +2606,318 @@ mod tests {
         assert!(w.registry().purge(&[live.clone(), late.clone()]).unwrap() == [late.clone()]);
         assert!(w.id("live").is_some());
         assert!(w.transcript("live").exists());
+    }
+
+    #[test]
+    fn host_mode_relaxes_steward_gated_but_still_gates_purge_and_writes_mode_in_audit() {
+        // ConsentTier behavior across Steward vs Host mode (Q1 = A).
+        for action in [
+            Action::Restore("api".into()),
+            Action::Forget("api".into()),
+            Action::End("api".into()),
+            Action::Archive("api".into()),
+            Action::Restart("api".into()),
+            Action::Adopt("api".into()),
+            Action::Send("api".into(), "hi".into()),
+            Action::New {
+                dir: "/work".into(),
+                agent: None,
+                name: None,
+            },
+        ] {
+            assert!(
+                action.needs_consent_in(MossMode::Steward),
+                "{action:?} must need consent in Steward"
+            );
+            assert!(
+                !action.needs_consent_in(MossMode::Host),
+                "{action:?} must NOT need consent in Host"
+            );
+        }
+        for action in [Action::Purge("api".into()), Action::PurgeArchived] {
+            assert!(action.needs_consent_in(MossMode::Steward));
+            assert!(
+                action.needs_consent_in(MossMode::Host),
+                "{action:?} must STILL need consent in Host"
+            );
+        }
+
+        // End-to-end Hands::tick in Host mode: `archive` runs without `--because`,
+        // `purge` and `purge-archived` still refuse without `--because`, and every
+        // audit.jsonl line records `"mode": "host"`.
+        let mut w = World::in_mode(MossMode::Host);
+        let api = w.session("api", false);
+        let actions_dir = moss::home_dir(&w.hands.state).join("actions");
+        std::fs::create_dir_all(&actions_dir).unwrap();
+
+        // 1. StewardGated `archive` without `--because` succeeds in Host mode.
+        std::fs::write(
+            actions_dir.join("0000000000001-host01.json"),
+            r#"{"schema":1,"id":"0000000000001-host01","at":"t","action":"archive","args":["api"]}"#,
+        )
+        .unwrap();
+        w.hands.next = Instant::now();
+        w.hands.tick(Instant::now(), true, &|_| {});
+        let res1: Outcome = serde_json::from_str(
+            &std::fs::read_to_string(actions_dir.join("0000000000001-host01.result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res1.outcome, "done", "{res1:?}");
+
+        // 2. AlwaysGated `purge` without `--because` is STILL refused in Host mode!
+        std::fs::write(
+            actions_dir.join("0000000000002-host02.json"),
+            r#"{"schema":1,"id":"0000000000002-host02","at":"t","action":"purge","args":["api"]}"#,
+        )
+        .unwrap();
+        w.hands.next = Instant::now();
+        w.hands.tick(Instant::now(), true, &|_| {});
+        let res2: Outcome = serde_json::from_str(
+            &std::fs::read_to_string(actions_dir.join("0000000000002-host02.result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res2.outcome, "refused", "{res2:?}");
+        assert!(
+            w.id("api").is_some(),
+            "api must NOT be purged without consent"
+        );
+
+        // 3. AlwaysGated `purge-archived` without `--because` is STILL refused in Host mode!
+        std::fs::write(
+            actions_dir.join("0000000000003-host03.json"),
+            r#"{"schema":1,"id":"0000000000003-host03","at":"t","action":"purge-archived","args":[]}"#,
+        )
+        .unwrap();
+        w.hands.next = Instant::now();
+        w.hands.tick(Instant::now(), true, &|_| {});
+        let res3: Outcome = serde_json::from_str(
+            &std::fs::read_to_string(actions_dir.join("0000000000003-host03.result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res3.outcome, "refused", "{res3:?}");
+
+        // 4. With valid `--because`, `purge` succeeds in Host mode.
+        let yes = w.asked("purge", &[&api], "Delete api", "Delete api");
+        std::fs::write(
+            actions_dir.join("0000000000004-host04.json"),
+            serde_json::json!({
+                "schema": 1,
+                "id": "0000000000004-host04",
+                "at": "t",
+                "action": "purge",
+                "args": ["api"],
+                "because": yes,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        w.hands.next = Instant::now();
+        w.hands.tick(Instant::now(), true, &|_| {});
+        let res4: Outcome = serde_json::from_str(
+            &std::fs::read_to_string(actions_dir.join("0000000000004-host04.result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res4.outcome, "done", "{res4:?}");
+        assert!(w.id("api").is_none(), "api purged after explicit consent");
+
+        // Every audit.jsonl line carries `"mode": "host"`.
+        let audit_lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(audit_path(&w.hands.state))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        assert_eq!(audit_lines.len(), 4, "{audit_lines:?}");
+        for line in &audit_lines {
+            assert_eq!(line["mode"], "host", "missing mode in audit line: {line}");
+        }
+    }
+
+    #[test]
+    fn act_parses_delegation_flags_for_new_send_restore() {
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (action, meta) = Action::parse_with_delegation(
+            "send",
+            &a(&[
+                "api",
+                "run",
+                "tests",
+                "--origin-channel",
+                "C0123456789",
+                "--origin-thread",
+                "1700000000.000100",
+                "--summary",
+                "Run API test suite",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(action, Action::Send("api".into(), "run tests".into()));
+        assert_eq!(meta.origin_channel.as_deref(), Some("C0123456789"));
+        assert_eq!(meta.origin_thread.as_deref(), Some("1700000000.000100"));
+        assert_eq!(meta.summary.as_deref(), Some("Run API test suite"));
+
+        let (action, meta) = Action::parse_with_delegation(
+            "new",
+            &a(&[
+                "/work/proj",
+                "--agent",
+                "claude",
+                "--name",
+                "demo",
+                "--origin-channel=C0123456789",
+                "--summary=Bootstrap project",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            Action::New {
+                dir: "/work/proj".into(),
+                agent: Some(AgentKind::Claude),
+                name: Some("demo".into()),
+            }
+        );
+        assert_eq!(meta.origin_channel.as_deref(), Some("C0123456789"));
+        assert_eq!(meta.origin_thread, None);
+        assert_eq!(meta.summary.as_deref(), Some("Bootstrap project"));
+
+        // Thread/summary without origin_channel is refused.
+        assert!(Action::parse_with_delegation(
+            "restore",
+            &a(&["api", "--origin-thread", "1700000000.000100"]),
+        )
+        .is_err());
+
+        // Unsupported action rejects delegation flags.
+        assert!(Action::parse_with_delegation(
+            "archive",
+            &a(&["api", "--origin-channel", "C0123456789"]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tainted_turn_blocks_steward_gated_and_sensitive_never_actions_until_step_up_approved() {
+        let w = World::in_mode(MossMode::Host);
+        let _api = w.session("api", false);
+        step_up::record_turn_taint_for_plane(
+            &w.hands.state,
+            step_up::OWNER_MAIN_PLANE,
+            &step_up::TurnTaint {
+                turn_id: "turn-tainted-1".into(),
+                plane: step_up::OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now_ms(),
+                sources: vec!["external_slack".into()],
+            },
+        )
+        .unwrap();
+
+        // ALL `ConsentTier::Never` actions (`setup-fix`, `find`, `inspect`,
+        // `name`, `archive-idle`, `note`, `forget-gone`, `unarchive`,
+        // `restart-cancel`, `sync-name`, `sync-names`) MUST require Step-Up
+        // while tainted so registry metadata cannot be mutated without approval.
+        for (action, args) in [
+            ("setup-fix", vec![]),
+            ("find", vec!["secret"]),
+            ("inspect", vec!["api"]),
+            ("name", vec!["api", "renamed"]),
+            ("archive-idle", vec![]),
+            ("note", vec!["api", "tainted note"]),
+            ("forget-gone", vec!["api"]),
+            ("unarchive", vec!["api"]),
+            ("restart-cancel", vec!["api"]),
+            ("sync-name", vec!["api"]),
+            ("sync-names", vec![]),
+        ] {
+            let (outcome, msg) = w.act(action, &args, None);
+            assert_eq!(outcome, "refused", "{action} must be refused: {msg}");
+            assert!(
+                msg.contains("step-up approval required"),
+                "{action} must require step-up when tainted: {msg}"
+            );
+        }
+
+        // Blocked while tainted even in Host mode, creating a pending Step-Up request.
+        let (outcome, msg) = w.act("archive", &["api"], None);
+        assert_eq!(outcome, "refused", "{msg}");
+        assert!(msg.contains("step-up approval required"), "{msg}");
+
+        let pending = StepUpStore::list_pending(&w.hands.state, now_ms()).unwrap();
+        let req = pending
+            .iter()
+            .find(|r| r.action_summary == "moss act archive api")
+            .expect("pending step-up for archive");
+        assert_eq!(req.action_kind, StepUpActionKind::MossAct);
+
+        // Once Owner approves, the exact same action succeeds and consumes the approval.
+        StepUpStore::approve_verified(
+            &w.hands.state,
+            &req.id,
+            Some(&req.digest_prefix()),
+            "U0123456789",
+            "U0123456789",
+            now_ms(),
+        )
+        .unwrap();
+        let (outcome2, msg2) = w.act("archive", &["api"], None);
+        assert_eq!(outcome2, "done", "{msg2}");
+    }
+
+    #[test]
+    fn ephemeral_session_grant_authorizes_steward_gated_act_and_consumes_single_use() {
+        let w = World::in_mode(MossMode::Steward);
+        let api = w.session("api", false);
+
+        // Without `--because` or an ephemeral grant, Steward mode refuses `archive`.
+        let (denied, msg) = w.act("archive", &["api"], None);
+        assert_eq!(denied, "refused", "{msg}");
+
+        // Grant single-use `ExternalAction("moss_act:archive")` to `api`.
+        GrantStore::grant_capability(
+            &w.hands.state,
+            &api,
+            GrantCapability::ExternalAction {
+                action: "moss_act:archive".into(),
+            },
+            "U0OWNER1234",
+            600,
+            true,
+            Some("allow one archive"),
+            now_ms(),
+        )
+        .unwrap();
+
+        let (ok, ok_msg) = w.act("archive", &["api"], None);
+        assert_eq!(ok, "done", "{ok_msg}");
+
+        // Unarchive so we can test replay: the single-use grant was atomically consumed!
+        let (unarch, unarch_msg) = w.act("unarchive", &["api"], None);
+        assert_eq!(unarch, "done", "{unarch_msg}");
+        let (replay, replay_msg) = w.act("archive", &["api"], None);
+        assert_eq!(
+            replay, "refused",
+            "single-use grant must not replay: {replay_msg}"
+        );
+
+        // Even with an ephemeral grant, `AlwaysGated` `purge` MUST NEVER bypass `--because`.
+        let archived = w.session("old-arch", true);
+        GrantStore::grant_capability(
+            &w.hands.state,
+            &archived,
+            GrantCapability::ExternalAction {
+                action: "moss_act:purge".into(),
+            },
+            "U0OWNER1234",
+            600,
+            false,
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        let (purge_res, purge_msg) = w.act("purge", &["old-arch"], None);
+        assert_eq!(
+            purge_res, "refused",
+            "AlwaysGated purge must still require explicit consent: {purge_msg}"
+        );
     }
 }

@@ -1,0 +1,997 @@
+import AppKit
+import Darwin
+import ImageIO
+import MossKit
+import SwiftUI
+
+/// Visual `moss-kube` Host Mode dashboard with a bottom-pinned full-width
+/// terminal guide bar.
+///
+/// Uses a scrollable telemetry stack (Hero identity + icon KPIs & live session
+/// gauge, 24-hour activity rhythm bar chart, and a 2×2 icon subsystem grid)
+/// above a permanently docked Terminal tips row so the canvas feels balanced
+/// across both compact (540pt) and tall (850pt+) panels.
+struct MossHostWorkspace: View {
+    @Bindable var model: AppModel
+    let status: MossStatus
+    let settings: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.closePanel) private var closePanel
+
+    private var liveSessions: [Session] {
+        model.sessions.filter { $0.state == .working || $0.state == .waiting }
+    }
+
+    private var waitingCount: Int {
+        liveSessions.filter(\.needsYou).count
+    }
+
+    private var workingCount: Int {
+        liveSessions.filter { $0.state == .working && !$0.needsYou }.count
+    }
+
+    private var card: MossHostCard {
+        MossHostCard.make(
+            status: status,
+            liveSessions: liveSessions.count,
+            busySessions: workingCount + waitingCount,
+            waitingSessions: waitingCount
+        )
+    }
+
+    var body: some View {
+        let modelCard = card
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    MossKubeHeroCard(card: modelCard, stateDir: model.stateDir)
+                    if let rhythm = modelCard.rhythm {
+                        MossRhythmChartCard(rhythm: rhythm)
+                    }
+                    MossSubsystemGrid(signals: modelCard.signals)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 14)
+            }
+            .scrollIndicators(.never)
+            .clipped()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let notice = model.notice {
+                Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                    Text(notice)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(Theme.brand.opacity(scheme == .dark ? 0.10 : 0.06))
+                .transition(.opacity)
+            }
+
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+            MossTerminalGuideRow(
+                guide: modelCard.guide,
+                terminalName: model.terminals.current?.terminal.displayName ?? L.t("Terminal", "终端")
+            ) {
+                performGuideAction(modelCard.guide.action)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .animation(.easeOut(duration: 0.15), value: model.notice)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func performGuideAction(_ action: MossHostCard.GuideAction) {
+        switch action {
+        case .openTerminal:
+            let onOpened: @MainActor (Bool) -> Void = { opened in
+                if opened { closePanel() }
+            }
+            if model.canOpenMoss {
+                model.openMoss(done: onOpened)
+            } else {
+                model.openMossWindow(done: onOpened)
+            }
+        case .openSettings:
+            settings()
+        }
+    }
+}
+
+// MARK: - Block 1: Hero Identity & Core KPIs
+
+private struct MossKubeHeroCard: View {
+    let card: MossHostCard
+    let stateDir: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private var cardFill: Color {
+        scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
+    }
+
+    private var cardBorder: Color {
+        scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+    }
+
+    private var headerTint: Color {
+        switch card.tone {
+        case .warn: Theme.amber.opacity(scheme == .dark ? 0.08 : 0.06)
+        case .error: Theme.red.opacity(scheme == .dark ? 0.09 : 0.06)
+        default: .clear
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+            metricsStrip
+        }
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardFill))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.04), radius: 8, y: 2)
+        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.02), radius: 1, y: 0.5)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            HostBotAvatar(path: card.botAvatarPath, stateDir: stateDir, tone: card.tone, breathing: card.breathing)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(card.headline)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(card.title)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(MossModeTone.hostInk(scheme))
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(MossModeTone.hostFill(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(MossModeTone.hostBorder(scheme), lineWidth: 0.5)
+                        )
+                }
+                Text(card.detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let uptime = card.uptime {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text(uptime)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.045))
+                )
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .background(headerTint)
+    }
+
+    private var metricsStrip: some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(card.metrics.enumerated()), id: \.element.id) { idx, metric in
+                if idx > 0 {
+                    Rectangle()
+                        .fill(Theme.hairline(scheme))
+                        .frame(width: 1)
+                        .padding(.vertical, 10)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(metricIconFill(metric.tone))
+                            Image(systemName: metric.icon)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(metricIconColor(metric.tone))
+                        }
+                        .frame(width: 18, height: 18)
+                        .accessibilityHidden(true)
+                        Text(metric.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(metric.value)
+                        .font(.system(size: 20, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(metricValueColor(metric.tone))
+                        .lineLimit(1)
+                        .padding(.top, 2)
+                    if metric.id == "sessions" && card.sessionGauge.total > 0 {
+                        SessionSegmentedBar(gauge: card.sessionGauge)
+                            .padding(.top, 2)
+                    }
+                    Text(metric.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.caption)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func metricIconColor(_ tone: MossHostCard.Tone) -> Color {
+        switch tone {
+        case .busy: Theme.brand
+        case .warn: Theme.amberText(scheme)
+        case .error: Theme.red
+        case .ok, .off: .secondary
+        }
+    }
+
+    private func metricIconFill(_ tone: MossHostCard.Tone) -> Color {
+        switch tone {
+        case .busy: Theme.brand.opacity(scheme == .dark ? 0.20 : 0.11)
+        case .warn: Theme.amber.opacity(scheme == .dark ? 0.20 : 0.13)
+        case .error: Theme.red.opacity(scheme == .dark ? 0.20 : 0.11)
+        case .ok, .off: Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)
+        }
+    }
+
+    private func metricValueColor(_ tone: MossHostCard.Tone) -> Color {
+        switch tone {
+        case .warn: Theme.amberText(scheme)
+        case .error: Theme.red
+        case .busy: Theme.brand
+        case .ok, .off: .primary
+        }
+    }
+}
+
+/// Real cached bot avatar (when available) with a live status dot cutout,
+/// falling back gracefully to `MossAvatar`.
+private struct HostBotAvatar: View {
+    private struct LoadKey: Equatable {
+        let path: String?
+        let stateDir: String?
+    }
+
+    let path: String?
+    let stateDir: String?
+    let tone: MossHostCard.Tone
+    let breathing: Bool
+    @State private var avatar: NSImage?
+    @State private var rejectedPath: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private var dotColor: Color {
+        switch tone {
+        case .ok: .green
+        case .busy: Theme.brand
+        case .warn: Theme.amber
+        case .error: Theme.red
+        case .off: Color.secondary.opacity(0.6)
+        }
+    }
+
+    var body: some View {
+        let shownImage = avatar ?? (rejectedPath == path ? nil : path.flatMap { HostAvatarMemory.image(for: $0) })
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let img = shownImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(
+                                    scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10),
+                                    lineWidth: 1
+                                )
+                        )
+                } else {
+                    MossAvatar(size: 40, muted: tone == .off)
+                }
+            }
+            MossDot(color: dotColor, breathing: breathing, size: 8)
+                .padding(2.5)
+                .background(Circle().fill(scheme == .dark ? Color(red: 0.16, green: 0.16, blue: 0.18) : .white))
+                .offset(x: 3, y: 3)
+        }
+        .frame(width: 40, height: 40)
+        .accessibilityHidden(true)
+        .task(id: LoadKey(path: path, stateDir: stateDir)) {
+            guard let path else {
+                avatar = nil
+                rejectedPath = nil
+                return
+            }
+            let cgImage = await HostAvatarCache.shared.load(path: path, stateDir: stateDir)
+            guard !Task.isCancelled else { return }
+            if let cgImage {
+                let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                HostAvatarMemory.store(image, for: path)
+                rejectedPath = nil
+                avatar = image
+            } else {
+                HostAvatarMemory.clear(ifPath: path)
+                rejectedPath = path
+                avatar = nil
+            }
+        }
+    }
+}
+
+/// Main-actor in-memory cache of the most recently verified avatar image so
+/// waking from panel hibernation avoids a 1-frame fallback flash without
+/// touching the filesystem on `@MainActor`.
+@MainActor
+private enum HostAvatarMemory {
+    private static var path: String?
+    private static var image: NSImage?
+
+    static func image(for path: String) -> NSImage? {
+        self.path == path ? image : nil
+    }
+
+    static func store(_ image: NSImage, for path: String) {
+        self.path = path
+        self.image = image
+    }
+
+    static func clear(ifPath path: String) {
+        if self.path == path {
+            self.path = nil
+            self.image = nil
+        }
+    }
+}
+
+/// Hardened off-main-actor loader and cache for `<stateDir>/daemon/bot-avatar.*`.
+/// Validates path containment and filename allowlist, refuses symlinks on the
+/// state dir, daemon dir, and avatar file (`O_NOFOLLOW | O_NONBLOCK`), enforces
+/// regular file + 2 MiB size cap via `fstat`, keys cache on `(path, ino, size, mtime)`,
+/// verifies raster UTI allowlist, and downsamples to 128px via ImageIO.
+private actor HostAvatarCache {
+    static let shared = HostAvatarCache()
+
+    private struct Stamp: Equatable {
+        let path: String
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private static let allowedFilenames: Set<String> = [
+        "bot-avatar.png",
+        "bot-avatar.jpg",
+        "bot-avatar.jpeg",
+        "bot-avatar.webp",
+    ]
+    private static let allowedUTIs: Set<String> = [
+        "public.png",
+        "public.jpeg",
+        "org.webmproject.webp",
+    ]
+    private static let maxBytes = 2 * 1024 * 1024
+    private static let maxPixelSize = 128
+
+    private var cachedStamp: Stamp?
+    private var cachedImage: CGImage?
+
+    func load(path: String, stateDir: String?) -> CGImage? {
+        guard let validated = Self.validate(path: path, stateDir: stateDir) else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+
+        let stateFD = Darwin.open(validated.stateDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+        guard stateFD >= 0 else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+        defer { _ = Darwin.close(stateFD) }
+
+        let daemonFD = Darwin.openat(stateFD, "daemon", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+        guard daemonFD >= 0 else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+        defer { _ = Darwin.close(daemonFD) }
+
+        let fd = Darwin.openat(daemonFD, validated.fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st: Darwin.stat = .init()
+        guard Darwin.fstat(fd, &st) == 0,
+              (mode_t(st.st_mode) & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              st.st_size > 0,
+              st.st_size <= Int64(Self.maxBytes) else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+
+        let stamp = Stamp(
+            path: path,
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int(st.st_mtimespec.tv_nsec)
+        )
+        if cachedStamp == stamp, let cachedImage {
+            return cachedImage
+        }
+
+        guard let data = Self.readAll(fd: fd, expectedSize: Int(st.st_size), maxBytes: Self.maxBytes),
+              let cgImage = Self.decodeThumbnail(from: data) else {
+            clearCacheIfMatching(path)
+            return nil
+        }
+
+        cachedStamp = stamp
+        cachedImage = cgImage
+        return cgImage
+    }
+
+    private func clearCacheIfMatching(_ path: String) {
+        if cachedStamp?.path == path {
+            cachedStamp = nil
+            cachedImage = nil
+        }
+    }
+
+    private static func validate(path: String, stateDir: String?) -> (stateDir: String, fileName: String)? {
+        guard let stateDir, !stateDir.isEmpty,
+              path.hasPrefix("/"), stateDir.hasPrefix("/") else { return nil }
+        let rawComponents = (path as NSString).pathComponents
+        guard !rawComponents.contains("..") else { return nil }
+        let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+        let fileName = fileURL.lastPathComponent
+        guard allowedFilenames.contains(fileName) else { return nil }
+        let daemonURL = fileURL.deletingLastPathComponent()
+        guard daemonURL.lastPathComponent == "daemon" else { return nil }
+        let parentStateURL = daemonURL.deletingLastPathComponent()
+        let expectedStateURL = URL(fileURLWithPath: stateDir).standardizedFileURL
+        if parentStateURL.path != expectedStateURL.path {
+            guard let parentReal = realPath(parentStateURL.path),
+                  let expectedReal = realPath(expectedStateURL.path),
+                  parentReal == expectedReal else {
+                return nil
+            }
+        }
+        return (expectedStateURL.path, fileName)
+    }
+
+    private static func realPath(_ path: String) -> String? {
+        guard let resolved = Darwin.realpath(path, nil) else { return nil }
+        defer { Darwin.free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private static func readAll(fd: Int32, expectedSize: Int, maxBytes: Int) -> Data? {
+        var data = Data()
+        data.reserveCapacity(min(expectedSize, maxBytes))
+        var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+        while data.count <= maxBytes {
+            let remainingCap = maxBytes - data.count + 1
+            let n = chunk.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, min(buf.count, remainingCap))
+            }
+            if n > 0 {
+                data.append(contentsOf: chunk[0..<n])
+                if data.count > maxBytes { return nil }
+            } else if n == 0 {
+                break
+            } else if Darwin.errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return data.isEmpty ? nil : data
+    }
+
+    private static func decodeThumbnail(from data: Data) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+              let uti = CGImageSourceGetType(source) as String?,
+              allowedUTIs.contains(uti) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+    }
+}
+
+/// Proportional 3-state micro-bar under the Sessions KPI (working / waiting / standby).
+private struct SessionSegmentedBar: View {
+    let gauge: MossHostCard.SessionGauge
+    @Environment(\.colorScheme) private var scheme
+
+    private static let spacing: CGFloat = 1.5
+    private static let minSegmentWidth: CGFloat = 4
+
+    private var segments: [(count: Int, color: Color)] {
+        var out: [(Int, Color)] = []
+        if gauge.working > 0 { out.append((gauge.working, Theme.brand)) }
+        if gauge.waiting > 0 { out.append((gauge.waiting, Theme.amber)) }
+        if gauge.standby > 0 {
+            out.append((gauge.standby, Color.green.opacity(scheme == .dark ? 0.55 : 0.45)))
+        }
+        return out
+    }
+
+    private func widths(for segments: [(count: Int, color: Color)], in totalWidth: CGFloat) -> [CGFloat] {
+        guard !segments.isEmpty, totalWidth > 0 else { return [] }
+        let gapTotal = CGFloat(max(0, segments.count - 1)) * Self.spacing
+        let available = max(0, totalWidth - gapTotal)
+        guard available > 0 else { return Array(repeating: 0, count: segments.count) }
+        let floor = min(Self.minSegmentWidth, available / CGFloat(segments.count))
+        let remainder = max(0, available - floor * CGFloat(segments.count))
+        let countTotal = CGFloat(max(1, segments.reduce(0) { $0 + $1.count }))
+        return segments.map { floor + remainder * CGFloat($0.count) / countTotal }
+    }
+
+    var body: some View {
+        let active = segments
+        GeometryReader { geo in
+            let segWidths = widths(for: active, in: geo.size.width)
+            HStack(spacing: Self.spacing) {
+                ForEach(Array(active.enumerated()), id: \.offset) { idx, seg in
+                    Capsule()
+                        .fill(seg.color)
+                        .frame(width: segWidths[idx])
+                }
+            }
+        }
+        .frame(height: 4.5)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Block 2: 24-Hour Activity Rhythm Bar Chart
+
+private struct MossRhythmChartCard: View {
+    let rhythm: MossHostCard.Rhythm
+    @State private var hoveredHour: Int?
+    @Environment(\.colorScheme) private var scheme
+
+    private var cardFill: Color {
+        scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
+    }
+
+    private var cardBorder: Color {
+        scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+    }
+
+    private var headerRightText: String {
+        if let h = hoveredHour, h < rhythm.hours.count {
+            let count = rhythm.hours[h]
+            let label = String(format: "%02d:00", h)
+            return L.t("\(label) · \(count) \(count == 1 ? "event" : "events")", "\(label) · \(count) 次活跃")
+        }
+        return rhythm.summary
+    }
+
+    var body: some View {
+        let maxVal = max(1, rhythm.peakEvents)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "chart.bar.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                    .accessibilityHidden(true)
+                Text(L.t("24h Activity Rhythm", "24h 运行节律"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 6)
+                Text(headerRightText)
+                    .font(.system(size: 11, weight: hoveredHour != nil ? .medium : .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(hoveredHour != nil ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+            }
+
+            // 24 local-hour bars with subtle midpoint reference guide.
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    Spacer()
+                    Rectangle()
+                        .fill(Theme.hairline(scheme).opacity(0.6))
+                        .frame(height: 0.5)
+                    Spacer()
+                    Rectangle()
+                        .fill(Theme.hairline(scheme))
+                        .frame(height: 0.5)
+                }
+                .allowsHitTesting(false)
+
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(0..<24, id: \.self) { hour in
+                        let value = hour < rhythm.hours.count ? rhythm.hours[hour] : 0
+                        let ratio = Double(value) / Double(maxVal)
+                        let isCurrent = hour == rhythm.currentHour
+                        let isHovered = hoveredHour == hour
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .fill(barStyle(value: value, ratio: ratio, current: isCurrent, hovered: isHovered))
+                                .frame(height: value == 0 ? 3 : max(6, CGFloat(ratio) * 58))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onHover { inside in
+                            if inside {
+                                hoveredHour = hour
+                            } else if hoveredHour == hour {
+                                hoveredHour = nil
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 1)
+            }
+            .frame(height: 62)
+
+            HStack {
+                ForEach(["00:00", "06:00", "12:00", "18:00", "23:00"], id: \.self) { tick in
+                    if tick != "00:00" { Spacer() }
+                    Text(tick)
+                        .font(.system(size: 9.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardFill))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.035), radius: 7, y: 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L.t("24 hour activity rhythm: \(rhythm.summary)", "24 小时运行节律：\(rhythm.summary)"))
+    }
+
+    private func barStyle(value: Int, ratio: Double, current: Bool, hovered: Bool) -> AnyShapeStyle {
+        if current {
+            return AnyShapeStyle(
+                LinearGradient(
+                    colors: [Color(red: 1.0, green: 0.48, blue: 0.35), Theme.brand],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+        }
+        if hovered {
+            return AnyShapeStyle(Theme.brand.opacity(0.85))
+        }
+        if value == 0 {
+            return AnyShapeStyle(Color.primary.opacity(scheme == .dark ? 0.09 : 0.07))
+        }
+        let alpha = scheme == .dark ? (0.30 + 0.45 * ratio) : (0.24 + 0.46 * ratio)
+        return AnyShapeStyle(Theme.brand.opacity(alpha))
+    }
+}
+
+// MARK: - Block 3: 2×2 Subsystem Icon Tile Grid
+
+private struct MossSubsystemGrid: View {
+    let signals: [MossHostCard.Signal]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(signals) { signal in
+                MossSubsystemTile(signal: signal)
+            }
+        }
+    }
+}
+
+private struct MossSubsystemTile: View {
+    let signal: MossHostCard.Signal
+    @Environment(\.colorScheme) private var scheme
+
+    private var tileFill: Color {
+        scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
+    }
+
+    private var tileBorder: Color {
+        switch signal.tone {
+        case .warn: Theme.amber.opacity(scheme == .dark ? 0.32 : 0.35)
+        case .error: Theme.red.opacity(scheme == .dark ? 0.35 : 0.35)
+        default: scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(iconFill)
+                    Image(systemName: signal.icon)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(iconColor)
+                }
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+
+                Text(signal.name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                badge
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(signal.primary)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(signal.summary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if let progress = signal.progress {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.07))
+                        Capsule()
+                            .fill(signal.tone == .warn ? Theme.amber : Theme.brand)
+                            .frame(width: max(4, geo.size.width * CGFloat(progress)))
+                    }
+                }
+                .frame(height: 4)
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 94, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tileFill))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tileBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.03), radius: 6, y: 1.5)
+        .tip("\(signal.name) · \(signal.primary) — \(signal.summary)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(signal.name), \(signal.primary), \(signal.summary), \(signal.trailing)")
+    }
+
+    private var badge: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 5.5, height: 5.5)
+            Text(signal.trailing)
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(badgeTextColor)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 2.5)
+        .background(Capsule().fill(badgeFill))
+        .fixedSize()
+    }
+
+    private var iconColor: Color {
+        switch signal.tone {
+        case .ok: Theme.okText(scheme)
+        case .busy: Theme.brand
+        case .warn: Theme.amberText(scheme)
+        case .error: Theme.red
+        case .off: .secondary
+        }
+    }
+
+    private var iconFill: Color {
+        switch signal.tone {
+        case .ok: Color.green.opacity(scheme == .dark ? 0.16 : 0.10)
+        case .busy: Theme.brand.opacity(scheme == .dark ? 0.20 : 0.11)
+        case .warn: Theme.amber.opacity(scheme == .dark ? 0.20 : 0.13)
+        case .error: Theme.red.opacity(scheme == .dark ? 0.20 : 0.11)
+        case .off: Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)
+        }
+    }
+
+    private var dotColor: Color {
+        switch signal.tone {
+        case .ok: .green
+        case .busy: Theme.brand
+        case .warn: Theme.amber
+        case .error: Theme.red
+        case .off: Color.secondary.opacity(0.55)
+        }
+    }
+
+    private var badgeTextColor: Color {
+        switch signal.tone {
+        case .ok: Theme.okText(scheme)
+        case .busy: Theme.brand
+        case .warn: Theme.amberText(scheme)
+        case .error: Theme.red
+        case .off: .secondary
+        }
+    }
+
+    private var badgeFill: Color {
+        switch signal.tone {
+        case .ok: Color.green.opacity(scheme == .dark ? 0.14 : 0.09)
+        case .busy: Theme.brand.opacity(scheme == .dark ? 0.18 : 0.10)
+        case .warn: Theme.amber.opacity(scheme == .dark ? 0.18 : 0.12)
+        case .error: Theme.red.opacity(scheme == .dark ? 0.18 : 0.11)
+        case .off: Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)
+        }
+    }
+}
+
+// MARK: - Block 4: Pinned Full-Width Terminal Guide Row
+
+private struct MossTerminalGuideRow: View {
+    let guide: MossHostCard.Guide
+    let terminalName: String
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var isTerminal: Bool { guide.action == .openTerminal }
+
+    private var rowFill: Color {
+        if isTerminal {
+            if hovering {
+                return Theme.brand.opacity(scheme == .dark ? 0.18 : 0.11)
+            }
+            return MossModeTone.hostFill(scheme)
+        }
+        return hovering ? Theme.selection(scheme) : (scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme))
+    }
+
+    private var rowBorder: Color {
+        if isTerminal {
+            if hovering {
+                return Theme.brand.opacity(scheme == .dark ? 0.40 : 0.30)
+            }
+            return MossModeTone.hostBorder(scheme)
+        }
+        return scheme == .dark ? Color.white.opacity(0.10) : Theme.hairline(scheme)
+    }
+
+    private var tooltipText: String {
+        if isTerminal {
+            return L.t("Open Moss's session in \(terminalName)", "在 \(terminalName) 中打开 Moss 终端会话")
+        }
+        return L.t("Open Settings › Moss", "打开 设置 › Moss")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isTerminal
+                              ? Theme.brand.opacity(scheme == .dark ? 0.24 : 0.14)
+                              : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06))
+                    Image(systemName: isTerminal ? "terminal.fill" : Icons.settings)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(isTerminal ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(guide.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(guide.subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 3) {
+                    Text(guide.cta)
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .offset(x: hovering ? 1 : 0, y: hovering ? -1 : 0)
+                }
+                .foregroundStyle(isTerminal
+                                 ? AnyShapeStyle(hovering ? Theme.brand : MossModeTone.hostInk(scheme))
+                                 : AnyShapeStyle(hovering ? .primary : .secondary))
+                .padding(.leading, 9)
+                .padding(.trailing, 7.5)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Theme.raised(scheme).opacity(hovering ? 1.0 : (scheme == .dark ? 0.65 : 0.85)))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(isTerminal ? MossModeTone.hostBorder(scheme) : Theme.hairline(scheme), lineWidth: 0.5)
+                )
+                .fixedSize()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(rowFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(rowBorder, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(PressStyle())
+        .focusable(false)
+        .delayedHover { inside in
+            withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+        }
+        .tip(tooltipText)
+        .accessibilityLabel("\(guide.title). \(guide.subtitle)")
+    }
+}

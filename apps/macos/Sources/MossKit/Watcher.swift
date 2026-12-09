@@ -9,17 +9,17 @@ import Foundation
 public final class DirectoryWatcher: @unchecked Sendable {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "cc-moss.watcher")
-    private let onChange: @Sendable () -> Void
-    private let filter: @Sendable (String) -> Bool
+    private let onEvents: @Sendable ([String], Bool) -> Void
     /// The folder as given, and as FSEvents names it (symlinks resolved:
-    /// /var is /private/var). Event paths are handed to `filter` as given.
+    /// /var is /private/var). Event paths are handed to callbacks as given.
     private let given: String
     private let real: String
 
-    public init?(path: String, latency: Double = 1.0, filter: @escaping @Sendable (String) -> Bool = { _ in true },
-                 onChange: @escaping @Sendable () -> Void) {
-        self.onChange = onChange
-        self.filter = filter
+    /// Reports each coalesced batch of rebased paths and whether FSEvents
+    /// flagged dropped/merged events requiring a full rescan.
+    public init?(path: String, latency: Double = 1.0,
+                 onPaths: @escaping @Sendable (_ paths: [String], _ rescan: Bool) -> Void) {
+        self.onEvents = onPaths
         given = path
         real = Self.realPath(path)
         var context = FSEventStreamContext(
@@ -34,8 +34,8 @@ public final class DirectoryWatcher: @unchecked Sendable {
                 .map { DirectoryWatcher.rebase($0, real: watcher.real, given: watcher.given) }
             // Events were dropped or merged into "look the folder over": it
             // may have changed in any way.
-            let rescan = (0..<count).contains { DirectoryWatcher.mustRescan(flags[$0]) }
-            if rescan || changed.count < count || changed.contains(where: watcher.filter) { watcher.onChange() }
+            let rescan = (0..<count).contains { DirectoryWatcher.mustRescan(flags[$0]) } || changed.count < count
+            watcher.onEvents(changed, rescan)
         }
         guard let stream = FSEventStreamCreate(
             nil, callback, &context, [path] as CFArray,
@@ -50,6 +50,13 @@ public final class DirectoryWatcher: @unchecked Sendable {
             FSEventStreamRelease(stream)
             self.stream = nil
             return nil
+        }
+    }
+
+    public convenience init?(path: String, latency: Double = 1.0, filter: @escaping @Sendable (String) -> Bool = { _ in true },
+                             onChange: @escaping @Sendable () -> Void) {
+        self.init(path: path, latency: latency) { changed, rescan in
+            if rescan || changed.contains(where: filter) { onChange() }
         }
     }
 

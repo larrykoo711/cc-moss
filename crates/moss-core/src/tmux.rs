@@ -371,7 +371,7 @@ impl<R: Runner> Tmux<R> {
 
     /// Rename by session id (`$N`), never by name, so we cannot hit another session.
     pub fn rename_session(&self, session_id: &str, new_name: &str) -> Result<()> {
-        self.run(&["rename-session", "-t", session_id, new_name])
+        self.run(&["rename-session", "-t", session_id, "--", new_name])
             .map(drop)
     }
 
@@ -512,7 +512,7 @@ impl<R: Runner> Tmux<R> {
 
     /// Type `text` into pane `%N` as it is, then Enter.
     pub fn type_line(&self, pane_id: &str, text: &str) -> Result<()> {
-        self.run(&["send-keys", "-t", pane_id, "-l", text])?;
+        self.run(&["send-keys", "-t", pane_id, "-l", "--", text])?;
         self.run(&["send-keys", "-t", pane_id, "Enter"]).map(drop)
     }
 }

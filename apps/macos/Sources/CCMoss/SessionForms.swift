@@ -14,6 +14,9 @@ enum PanelForm: Equatable {
 struct NewDraft: Equatable {
     var id = UUID()
     var directory = ""
+    var agent: AgentKind = .claude
+    /// The user explicitly toggled the agent switch: async default sync leaves it alone.
+    var agentTouched = false
     var name = ""
     /// The user edited the name: picking another folder leaves it alone.
     var nameEdited = false
@@ -35,10 +38,20 @@ struct NewDraft: Equatable {
 extension AppModel {
     func startNewSession(workspaceOverride: String? = nil) {
         let workspace = workspaceOverride ?? UserDefaults.standard.string(forKey: NewSession.workspaceKey)
-        newDraft = NewDraft()
+        newDraft = NewDraft(agent: defaultAgent)
         closeGate.cancel()
         endArchiveGate.cancel()
         form = .newSession
+        if let client {
+            let syncDraftID = newDraft.id
+            Task {
+                let latest = await client.defaultAgent()
+                defaultAgent = latest
+                if form == .newSession, newDraft.id == syncDraftID, !newDraft.agentTouched {
+                    newDraft.agent = latest
+                }
+            }
+        }
         guard let client, cliCapabilities.checksWorkingDirectory, cliCapabilities.returnsNewReceipt else {
             newDraft.error = L.t("Update cc-moss in Terminal before creating a session.", "请先更新终端里的 cc-moss，再新建会话。")
             return
@@ -140,6 +153,7 @@ extension AppModel {
         let draftID = newDraft.id
         let name = newDraft.name.trimmingCharacters(in: .whitespaces)
         let directory = newDraft.directory
+        let agent = newDraft.agent
         let capabilities = cliCapabilities
         newDraft.working = true
         newDraft.error = nil
@@ -154,7 +168,7 @@ extension AppModel {
             }
             newDraft.directory = canonical
             newDraft.attempted = true
-            let receipt = try await client.createNewSession(name: name, directory: canonical, capabilities: capabilities)
+            let receipt = try await client.createNewSession(name: name, directory: canonical, agent: agent, capabilities: capabilities)
             guard form == .newSession, newDraft.id == draftID else { return nil }
             newDraft.receipt = receipt
             newDraft.name = receipt.name
@@ -238,7 +252,6 @@ extension AppModel {
         replyFlow = .idle
         // Mid-turn Claude Code shows no suggestion: nothing to ask for.
         guard !ReplyLine.busy(s) else { return }
-        let handle = s.handle
         Task {
             let guess = if let demo = demoSuggestion { demo } else { await suggestion(for: s) }
             guard replyOpenID == s.id, let fill = replyField.offer(guess, text: replyDraft) else { return }
@@ -478,10 +491,23 @@ struct NewSessionForm: View {
                                 Text(parent).foregroundStyle(.secondary).truncationMode(.middle)
                             }
                         }
-                        .frame(maxWidth: 240, alignment: .leading)
                     }
                     .tip(draft.directory)
                     Spacer(minLength: 0)
+                }
+                FormRow(title: L.t("Agent", "助手")) {
+                    AgentSlidingSwitch(
+                        selection: Binding(
+                            get: { model.newDraft.agent },
+                            set: { new in
+                                guard new != model.newDraft.agent else { return }
+                                model.newDraft.agent = new
+                                model.newDraft.agentTouched = true
+                                model.newDraft.error = nil
+                            }
+                        ),
+                        style: .form
+                    )
                 }
                 FormRow(title: L.t("Name", "名字"), divider: false) {
                     FilledField(placeholder: L.t("e.g. login-page", "比如 登录页"),
@@ -567,7 +593,6 @@ struct NewSessionForm: View {
             SoftButton(title: draft.attempted ? L.t("Dismiss", "收起") : L.t("Cancel", "取消"), icon: "xmark", shortcut: "esc") { model.form = nil }
             SoftButton(title: primaryTitle, icon: primaryIcon, prominent: true, shortcut: "↵", action: submit)
                 .disabled(!primaryEnabled)
-                .opacity(primaryEnabled ? 1 : 0.45)
         }
     }
 
@@ -607,9 +632,9 @@ struct NoteForm: View {
 
     var body: some View {
         FormCard(title: L.t("Note for “\(session.title)”", "给「\(session.title)」写便条"), icon: Icons.note,
-                 aside: ("lock", L.t("Claude doesn't see it", "Claude 看不到"))) {
+                 aside: ("lock", L.t("\(session.agentKind.shortName) doesn't see it", "\(session.agentKind.shortName) 看不到"))) {
             MultilineField(placeholder: L.t("Where it stopped, what's next…", "停在哪里、下一步做什么…"),
-                           text: $text) { model.saveNote(session, text: text) }
+                           text: $text, onSubmit: { model.saveNote(session, text: text) })
             HStack(spacing: 8) {
                 Spacer()
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark", shortcut: "esc") { model.form = nil }
@@ -640,8 +665,8 @@ struct MessageForm: View {
     var body: some View {
         FormCard(title: L.t("Message to “\(session.title)”", "给「\(session.title)」发消息"), icon: Icons.message,
                  aside: ("terminal", L.t("Typed into it", "像在终端里打字"))) {
-            MultilineField(placeholder: L.t("What should Claude do next?", "想让 Claude 接下来做什么？"), text: $text,
-                           locked: sending, quiet: field.untouched, onEngage: engage) { send() }
+            MultilineField(placeholder: L.t("What should \(session.agentKind.shortName) do next?", "想让 \(session.agentKind.shortName) 接下来做什么？"), text: $text,
+                           locked: sending, quiet: field.untouched, onEngage: engage, onSubmit: { send() })
                 .onChange(of: text) { _, new in
                     let was = field.untouched
                     field.changed(to: new)
@@ -667,7 +692,6 @@ struct MessageForm: View {
                 Spacer()
                 SoftButton(title: L.t("Cancel", "取消"), icon: "xmark", shortcut: "esc") { model.form = nil }
                     .disabled(sending)
-                    .opacity(sending ? 0.5 : 1)
                 // Locked while sending, but still the Send button.
                 SoftButton(title: L.t("Send", "发送"), icon: Icons.message, prominent: true, shortcut: "⌘↩") { send() }
                     .disabled(empty || sending)
@@ -718,8 +742,8 @@ struct RenameForm: View {
     private var status: (icon: String, text: String, tint: Color) {
         switch check {
         case .ok:
-            return ("checkmark.circle.fill", L.t("Claude Code renames it; the panel and tmux follow.",
-                                                 "由 Claude Code 改名，面板和 tmux 跟着变。"), .green)
+            return ("checkmark.circle.fill", L.t("\(session.agentKind.displayName) renames it; the panel and tmux follow.",
+                                                 "由 \(session.agentKind.displayName) 改名，面板和 tmux 跟着变。"), .green)
         case .unchanged:
             return ("equal.circle", L.t("That's its name already.", "现在就叫这个。"), .secondary)
         case .empty:
@@ -926,7 +950,7 @@ struct NewSessionButton: View {
         }
         .buttonStyle(PressStyle())
         .focusable(false)
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
         .tip(L.t("New Session  ⌘N", "新会话  ⌘N"))
         .accessibilityLabel(L.t("New Session", "新会话"))
     }
@@ -957,6 +981,6 @@ struct SuggestionChip: View {
         .buttonStyle(PressStyle())
         .focusable(false)
         .handCursor()
-        .onHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
+        .delayedHover { inside in withAnimation(.easeOut(duration: 0.1)) { hovering = inside } }
     }
 }

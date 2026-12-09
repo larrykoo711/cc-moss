@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 pub const JSON_SCHEMA: u32 = 1;
 
 pub fn run(since: Option<i64>, limit: usize, as_json: bool) -> Result<()> {
+    if super::moss::is_worker_context() || super::moss::is_subtask_context() {
+        anyhow::bail!("channel workers and subtasks cannot run `cc-moss events`");
+    }
     let path = store_dir::registry_path();
     let (events, last_seq) = if path.exists() {
         let registry = Registry::open(&path)?;
