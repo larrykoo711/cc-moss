@@ -363,6 +363,7 @@ pub fn plan_json(opts: &Options) -> Result<()> {
 const AGENT_AUTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3500);
 
 struct CommandResult {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     status_code: Option<i32>,
     success: bool,
     stdout: String,
