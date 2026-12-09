@@ -1,6 +1,6 @@
 /* ---------------------------------------------------------------------------
  * Moss-Kube Embedded Web Console — Typed API Contract (SSOT)
- * Mirrors .sdd/007-moss-kube-agent/notes/web-api-contract.md
+ * Mirrors .sdd/archive/20261209-007-moss-kube-agent/notes/web-api-contract.md
  * ZERO Web approval write types by design.
  * --------------------------------------------------------------------------- */
 
