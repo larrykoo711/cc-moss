@@ -25,6 +25,21 @@ fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// On Linux, executing a freshly written script from a multi-threaded test
+/// binary can transiently hit `ETXTBSY` while a sibling thread forks a child.
+fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
+    for _ in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => panic!("failed to run command: {e}"),
+        }
+    }
+    cmd.output().unwrap()
+}
+
 fn agy_hook(
     state: &Path,
     home: &Path,
@@ -292,8 +307,8 @@ printf 'START=%s\nPRE=%s\nTOOL_LEN=%d\n' "$out_start" "$out_pre" "${#out_tool}"
         vec!["mcp", "list"],
     ] {
         let conv_id = "22222222-2222-4222-8222-222222222222";
-        let out = Command::new(&fake_agy)
-            .args(&argv)
+        let mut cmd = Command::new(&fake_agy);
+        cmd.args(&argv)
             .env("HOME", &home)
             .env("CC_MOSS_STATE_DIR", &state)
             .env("CC_MOSS_BIN", env!("CARGO_BIN_EXE_cc-moss"))
@@ -316,9 +331,8 @@ printf 'START=%s\nPRE=%s\nTOOL_LEN=%d\n' "$out_start" "$out_pre" "${#out_tool}"
             )
             .env_remove("CC_MOSS_AGY_PID")
             .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output()
-            .unwrap();
+            .env_remove("TMUX_PANE");
+        let out = output_retry_etxtbsy(&mut cmd);
         assert!(
             out.status.success(),
             "fake agy {argv:?} failed: {}",
