@@ -1,0 +1,1440 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>moss-kube Embedded Console — 视觉方向比选板 (larry-design × larry-ui)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    font-family: "PingFang SC", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0e1014; color: #f2f4f8;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+  }
+  button { font: inherit; cursor: pointer; }
+  code, .mono {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Top Meta Bar (Picker Chrome) ─────────────────────────────────────── */
+  .picker-header {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(14, 16, 20, 0.92);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid rgba(255,255,255,0.09);
+    padding: 14px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .picker-brand { display: flex; align-items: center; gap: 12px; }
+  .picker-logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, #d97757 0%, #3370ff 100%);
+    display: grid; place-items: center; font-weight: 700; font-size: 14px; color: #fff;
+    box-shadow: 0 2px 10px rgba(51,112,255,0.28);
+  }
+  .picker-title { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.015em; }
+  .picker-sub { font-size: 12px; color: #9aa3b2; margin-top: 2px; }
+
+  .picker-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .seg {
+    display: inline-flex; padding: 3px; border-radius: 9px;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.09);
+    gap: 2px;
+  }
+  .seg button {
+    border: 0; background: transparent; color: #b5bece;
+    padding: 6px 12px; border-radius: 6px; font-size: 12.5px; font-weight: 500;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .seg button:hover { color: #fff; }
+  .seg button.active {
+    background: #fff; color: #111318; font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.28);
+  }
+  .mode-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06);
+    color: #e6ebf5; padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .mode-btn:hover { background: rgba(255,255,255,0.12); border-color: rgba(255,255,255,0.24); }
+
+  /* ── Comparison Matrix View ───────────────────────────────────────────── */
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 24px 24px 96px; }
+  .intro-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 18px; border-radius: 12px; margin-bottom: 20px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+    font-size: 13px; color: #c7d0df;
+  }
+  .intro-strip strong { color: #fff; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .meta-chip {
+    font-size: 11.5px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(255,255,255,0.07); color: #d6deec; border: 1px solid rgba(255,255,255,0.1);
+  }
+
+  .compare-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px;
+    margin-bottom: 28px;
+  }
+  @media (max-width: 1180px) { .compare-grid { grid-template-columns: 1fr; } }
+
+  .dir-card {
+    border-radius: 14px; overflow: hidden;
+    background: #161920; border: 1.5px solid rgba(255,255,255,0.1);
+    display: flex; flex-direction: column;
+    transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+  }
+  .dir-card:hover { border-color: rgba(255,255,255,0.24); transform: translateY(-1px); }
+  .dir-card.selected {
+    border-color: #60a5fa;
+    box-shadow: 0 0 0 3px rgba(96,165,250,0.22), 0 18px 40px -16px rgba(0,0,0,0.65);
+  }
+
+  .dir-head {
+    padding: 16px 18px 14px;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .dir-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dir-badge {
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+    letter-spacing: 0.02em;
+  }
+  .dir-badge.rec { background: rgba(51,112,255,0.18); color: #93c5fd; border: 1px solid rgba(51,112,255,0.36); }
+  .dir-badge.brand { background: rgba(217,119,87,0.18); color: #fdba74; border: 1px solid rgba(217,119,87,0.38); }
+  .dir-badge.ops { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.34); }
+  .dir-name { margin: 0; font-size: 16px; font-weight: 650; color: #fff; letter-spacing: -0.015em; }
+  .dir-vibe { margin: 0; font-size: 12.5px; color: #9fa9ba; line-height: 1.5; }
+
+  .swatches { display: flex; gap: 6px; align-items: center; margin-top: 2px; }
+  .swatch {
+    width: 24px; height: 18px; border-radius: 5px;
+    border: 1px solid rgba(255,255,255,0.22); position: relative;
+  }
+  .swatch-label { font-size: 11px; color: #8c96a8; margin-left: 4px; }
+
+  /* Embedded miniature console stage inside compare cards */
+  .mini-frame {
+    padding: 14px; background: #0b0d11;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .mini-console {
+    border-radius: var(--c-r-panel);
+    background: var(--c-stage);
+    color: var(--c-ink);
+    border: 1px solid var(--c-border);
+    overflow: hidden;
+    font-family: var(--c-font-body);
+    box-shadow: var(--c-shell-shadow);
+  }
+  .mini-layout { display: grid; grid-template-columns: 106px minmax(0, 1fr); min-height: 230px; }
+  .mini-side {
+    background: var(--c-sidebar);
+    border-right: 1px solid var(--c-sidebar-border);
+    padding: 10px 8px; display: flex; flex-direction: column; gap: 3px;
+  }
+  .mini-brand-row {
+    display: flex; align-items: center; gap: 6px; padding: 3px 5px 8px;
+    font-size: 11.5px; font-weight: 700; color: var(--c-ink);
+    border-bottom: 1px solid var(--c-border); margin-bottom: 4px;
+  }
+  .mini-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--c-ok); flex: none; }
+  .mini-nav-item {
+    font-size: 10.5px; padding: 5px 7px; border-radius: var(--c-r-ctrl);
+    color: var(--c-muted); display: flex; align-items: center; justify-content: space-between;
+  }
+  .mini-nav-item.active {
+    background: var(--c-side-active-bg); color: var(--c-side-active-fg);
+    font-weight: 600; box-shadow: var(--c-nav-shadow);
+  }
+  .mini-pill {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 999px;
+    background: var(--c-warn-bg); color: var(--c-warn-fg); font-weight: 600;
+  }
+  .mini-main { padding: 11px 12px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+  .mini-h1 {
+    font-family: var(--c-font-display); font-size: 13px; font-weight: var(--c-h-weight);
+    letter-spacing: var(--c-h-track); color: var(--c-ink); margin: 0;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .mini-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .mini-kpi {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 7px 8px;
+    box-shadow: var(--c-card-shadow);
+  }
+  .mini-kpi-l { font-size: 9.5px; color: var(--c-muted); }
+  .mini-kpi-v { font-size: 14px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .mini-kanban { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .mini-col {
+    background: var(--c-col-bg); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 6px;
+  }
+  .mini-col-hd { font-size: 9.5px; font-weight: 650; color: var(--c-muted); margin-bottom: 5px; display: flex; justify-content: space-between; }
+  .mini-task {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-ctrl); padding: 5px 6px; font-size: 10px;
+    line-height: 1.35; margin-bottom: 4px; box-shadow: var(--c-card-shadow);
+  }
+  .mini-task:last-child { margin-bottom: 0; }
+  .mini-tag {
+    display: inline-block; font-size: 8.5px; font-weight: 600;
+    padding: 1px 4px; border-radius: var(--c-r-micro); margin-top: 3px;
+    background: var(--c-accent-bg); color: var(--c-accent-fg);
+  }
+
+  .dir-specs {
+    padding: 14px 18px; display: flex; flex-direction: column; gap: 8px;
+    font-size: 12px; color: #b7c1d2; flex: 1;
+  }
+  .spec-row { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 8px; line-height: 1.45; }
+  .spec-k { color: #7e889b; font-weight: 500; }
+  .spec-v { color: #dbe2ee; }
+  .dir-actions {
+    padding: 12px 18px 16px; display: flex; gap: 8px;
+    border-top: 1px solid rgba(255,255,255,0.07);
+  }
+  .btn-pick {
+    flex: 1; border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.06);
+    color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .btn-pick:hover { background: rgba(255,255,255,0.13); }
+  .dir-card.selected .btn-pick {
+    background: #3370ff; border-color: #3370ff; color: #fff;
+  }
+  .btn-open {
+    border: 1px solid rgba(255,255,255,0.16); background: transparent;
+    color: #c5cedf; padding: 8px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .btn-open:hover { background: rgba(255,255,255,0.08); color: #fff; }
+
+  /* ── Comparison Table ─────────────────────────────────────────────────── */
+  .matrix-box {
+    background: #161920; border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 14px; padding: 18px 20px; overflow-x: auto;
+  }
+  .matrix-box h2 { margin: 0 0 12px; font-size: 14.5px; font-weight: 650; color: #fff; }
+  table.matrix { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.matrix th, table.matrix td {
+    text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.07);
+    vertical-align: top; line-height: 1.5;
+  }
+  table.matrix th { color: #8c97aa; font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  table.matrix td:first-child { color: #9ea8ba; font-weight: 600; width: 120px; }
+  table.matrix tr:last-child td { border-bottom: 0; }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+   * DIRECTION THEME TOKENS (Strictly aligned to larry-ui CSS custom vars)
+   * ═══════════════════════════════════════════════════════════════════════ */
+
+  /* Direction A: Crisp Feishu Workspace (Light + Dark) */
+  .theme-feishu[data-mode="light"] {
+    --c-bg: #ffffff;
+    --c-stage: #f5f6f7;
+    --c-card: #ffffff;
+    --c-col-bg: #eff1f4;
+    --c-sidebar: #f5f6f7;
+    --c-sidebar-border: #dee0e3;
+    --c-ink: #1f2329;
+    --c-muted: #646a73;
+    --c-subtle: #8f959e;
+    --c-border: #dee0e3;
+    --c-border-hover: #bbbfc4;
+    --c-primary: #3370ff;
+    --c-primary-hover: #245bdb;
+    --c-primary-fg: #ffffff;
+    --c-accent-bg: rgba(51, 112, 255, 0.10);
+    --c-accent-fg: #245bdb;
+    --c-side-active-bg: rgba(51, 112, 255, 0.11);
+    --c-side-active-fg: #245bdb;
+    --c-nav-shadow: inset 3px 0 0 #3370ff;
+    --c-ok: #2ea121;
+    --c-ok-bg: #eef9ec;
+    --c-ok-fg: #1d7a13;
+    --c-warn: #de7802;
+    --c-warn-bg: #fff7e6;
+    --c-warn-fg: #ad5900;
+    --c-danger: #f54a45;
+    --c-danger-bg: #fff0f0;
+    --c-danger-fg: #c92a2a;
+    --c-font-display: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-font-body: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-h-weight: 650;
+    --c-h-track: -0.02em;
+    --c-r-micro: 4px;
+    --c-r-ctrl: 6px;
+    --c-r-card: 8px;
+    --c-r-panel: 12px;
+    --c-card-shadow: 0 1px 2px rgba(31, 35, 41, 0.04);
+    --c-card-hover-shadow: 0 6px 16px -6px rgba(31, 35, 41, 0.10);
+    --c-shell-shadow: 0 16px 40px -18px rgba(0, 0, 0, 0.45);
+    --c-card-top-hl: none;
+  }
+  .theme-feishu[data-mode="dark"] {
+    --c-bg: #141519;
+    --c-stage: #1a1c22;
+    --c-card: #21232a;
+    --c-col-bg: #191b20;
+    --c-sidebar: #1d1f23;
+    --c-sidebar-border: #353840;
+    --c-ink: #ebecef;
+    --c-muted: #a6aab3;
+    --c-subtle: #787e8a;
+    --c-border: #353840;
+    --c-border-hover: #4e5361;
+    --c-primary: #4e83fd;
+    --c-primary-hover: #6996ff;
+    --c-primary-fg: #ffffff;
+    --c-accent-bg: rgba(78, 131, 253, 0.18);
+    --c-accent-fg: #82a7fc;
+    --c-side-active-bg: rgba(78, 131, 253, 0.20);
+    --c-side-active-fg: #a6c4ff;
+    --c-nav-shadow: inset 3px 0 0 #6996ff;
+    --c-ok: #4ade80;
+    --c-ok-bg: rgba(74, 222, 128, 0.14);
+    --c-ok-fg: #86efac;
+    --c-warn: #facc15;
+    --c-warn-bg: rgba(250, 204, 21, 0.14);
+    --c-warn-fg: #fde047;
+    --c-danger: #f76964;
+    --c-danger-bg: rgba(247, 105, 100, 0.15);
+    --c-danger-fg: #fca5a5;
+    --c-font-display: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-font-body: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-h-weight: 650;
+    --c-h-track: -0.02em;
+    --c-r-micro: 4px;
+    --c-r-ctrl: 6px;
+    --c-r-card: 8px;
+    --c-r-panel: 12px;
+    --c-card-shadow: none;
+    --c-card-hover-shadow: 0 10px 24px -8px rgba(0, 0, 0, 0.48);
+    --c-shell-shadow: 0 18px 44px -16px rgba(0, 0, 0, 0.65);
+    --c-card-top-hl: none;
+  }
+
+  /* Direction B: Warm Moss Studio (Light + Warm Espresso Dark) */
+  .theme-moss[data-mode="light"] {
+    --c-bg: #ffffff;
+    --c-stage: #f9f7f4;
+    --c-card: #ffffff;
+    --c-col-bg: #f1ede6;
+    --c-sidebar: #f3efe8;
+    --c-sidebar-border: #e5dfd5;
+    --c-ink: #1c1917;
+    --c-muted: #675f56;
+    --c-subtle: #968c80;
+    --c-border: #e7e1d8;
+    --c-border-hover: #cfc6b8;
+    --c-primary: #d97757;
+    --c-primary-hover: #c46242;
+    --c-primary-fg: #ffffff;
+    --c-accent-bg: rgba(217, 119, 87, 0.12);
+    --c-accent-fg: #b85333;
+    --c-side-active-bg: #ffffff;
+    --c-side-active-fg: #b85333;
+    --c-nav-shadow: 0 1px 3px rgba(28, 25, 23, 0.08), inset 0 0 0 1px #e7e1d8;
+    --c-ok: #2f7d57;
+    --c-ok-bg: #eaf5ef;
+    --c-ok-fg: #216142;
+    --c-warn: #c27803;
+    --c-warn-bg: #fef6e4;
+    --c-warn-fg: #945800;
+    --c-danger: #c94a3d;
+    --c-danger-bg: #fdf0ee;
+    --c-danger-fg: #a43227;
+    --c-font-display: Georgia, "Songti SC", "Noto Serif SC", serif;
+    --c-font-body: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-h-weight: 600;
+    --c-h-track: -0.01em;
+    --c-r-micro: 5px;
+    --c-r-ctrl: 8px;
+    --c-r-card: 12px;
+    --c-r-panel: 16px;
+    --c-card-shadow: 0 1px 3px rgba(68, 52, 36, 0.05);
+    --c-card-hover-shadow: 0 8px 20px -10px rgba(68, 52, 36, 0.16);
+    --c-shell-shadow: 0 20px 48px -20px rgba(20, 15, 10, 0.55);
+    --c-card-top-hl: none;
+  }
+  .theme-moss[data-mode="dark"] {
+    --c-bg: #161412;
+    --c-stage: #1c1917;
+    --c-card: #24201d;
+    --c-col-bg: #1e1b18;
+    --c-sidebar: #181513;
+    --c-sidebar-border: #332d28;
+    --c-ink: #f4efe8;
+    --c-muted: #b0a69b;
+    --c-subtle: #82786e;
+    --c-border: #352f29;
+    --c-border-hover: #4f463d;
+    --c-primary: #e08262;
+    --c-primary-hover: #eb9375;
+    --c-primary-fg: #1a120e;
+    --c-accent-bg: rgba(224, 130, 98, 0.17);
+    --c-accent-fg: #f3a68b;
+    --c-side-active-bg: rgba(224, 130, 98, 0.16);
+    --c-side-active-fg: #f7b69f;
+    --c-nav-shadow: inset 0 0 0 1px rgba(224, 130, 98, 0.32);
+    --c-ok: #4eb883;
+    --c-ok-bg: rgba(78, 184, 131, 0.14);
+    --c-ok-fg: #86dfb2;
+    --c-warn: #eab308;
+    --c-warn-bg: rgba(234, 179, 8, 0.14);
+    --c-warn-fg: #fde047;
+    --c-danger: #f06e62;
+    --c-danger-bg: rgba(240, 110, 98, 0.15);
+    --c-danger-fg: #fda4af;
+    --c-font-display: Georgia, "Songti SC", "Noto Serif SC", serif;
+    --c-font-body: "PingFang SC", "Inter", system-ui, sans-serif;
+    --c-h-weight: 600;
+    --c-h-track: -0.01em;
+    --c-r-micro: 5px;
+    --c-r-ctrl: 8px;
+    --c-r-card: 12px;
+    --c-r-panel: 16px;
+    --c-card-shadow: none;
+    --c-card-hover-shadow: 0 12px 26px -10px rgba(0, 0, 0, 0.52);
+    --c-shell-shadow: 0 22px 50px -18px rgba(0, 0, 0, 0.72);
+    --c-card-top-hl: none;
+  }
+
+  /* Direction C: Nocturnal Mission Control (Obsidian Dark primary + Daylight Slate) */
+  .theme-noc[data-mode="dark"] {
+    --c-bg: #080b10;
+    --c-stage: #0d1119;
+    --c-card: #131926;
+    --c-col-bg: #101521;
+    --c-sidebar: #0b0f17;
+    --c-sidebar-border: #1e293b;
+    --c-ink: #e6edf7;
+    --c-muted: #93a3bc;
+    --c-subtle: #64748b;
+    --c-border: #233046;
+    --c-border-hover: #384c6d;
+    --c-primary: #38bdf8;
+    --c-primary-hover: #7dd3fc;
+    --c-primary-fg: #07131d;
+    --c-accent-bg: rgba(56, 189, 248, 0.14);
+    --c-accent-fg: #7dd3fc;
+    --c-side-active-bg: rgba(56, 189, 248, 0.14);
+    --c-side-active-fg: #bae6fd;
+    --c-nav-shadow: inset 2px 0 0 #38bdf8, inset 0 0 0 1px rgba(56, 189, 248, 0.24);
+    --c-ok: #34d399;
+    --c-ok-bg: rgba(52, 211, 153, 0.13);
+    --c-ok-fg: #6ee7b7;
+    --c-warn: #fbbf24;
+    --c-warn-bg: rgba(251, 191, 36, 0.14);
+    --c-warn-fg: #fde68a;
+    --c-danger: #fb7185;
+    --c-danger-bg: rgba(251, 113, 133, 0.15);
+    --c-danger-fg: #fda4af;
+    --c-font-display: "Inter", "PingFang SC", system-ui, sans-serif;
+    --c-font-body: "Inter", "PingFang SC", system-ui, sans-serif;
+    --c-h-weight: 700;
+    --c-h-track: -0.025em;
+    --c-r-micro: 3px;
+    --c-r-ctrl: 5px;
+    --c-r-card: 6px;
+    --c-r-panel: 10px;
+    --c-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --c-card-hover-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.25), 0 10px 24px -10px rgba(0, 0, 0, 0.65);
+    --c-shell-shadow: 0 24px 56px -18px rgba(0, 0, 0, 0.85);
+    --c-card-top-hl: 1px solid rgba(56, 189, 248, 0.18);
+  }
+  .theme-noc[data-mode="light"] {
+    --c-bg: #f1f5f9;
+    --c-stage: #f8fafc;
+    --c-card: #ffffff;
+    --c-col-bg: #eef2f7;
+    --c-sidebar: #0f172a;
+    --c-sidebar-border: #1e293b;
+    --c-ink: #0f172a;
+    --c-muted: #475569;
+    --c-subtle: #64748b;
+    --c-border: #cbd5e1;
+    --c-border-hover: #94a3b8;
+    --c-primary: #0284c7;
+    --c-primary-hover: #0369a1;
+    --c-primary-fg: #ffffff;
+    --c-accent-bg: rgba(2, 132, 199, 0.11);
+    --c-accent-fg: #0369a1;
+    --c-side-active-bg: rgba(56, 189, 248, 0.18);
+    --c-side-active-fg: #e0f2fe;
+    --c-nav-shadow: inset 2px 0 0 #38bdf8;
+    --c-ok: #059669;
+    --c-ok-bg: #ecfdf5;
+    --c-ok-fg: #047857;
+    --c-warn: #d97706;
+    --c-warn-bg: #fffbeb;
+    --c-warn-fg: #b45309;
+    --c-danger: #e11d48;
+    --c-danger-bg: #fff1f2;
+    --c-danger-fg: #be123c;
+    --c-font-display: "Inter", "PingFang SC", system-ui, sans-serif;
+    --c-font-body: "Inter", "PingFang SC", system-ui, sans-serif;
+    --c-h-weight: 700;
+    --c-h-track: -0.025em;
+    --c-r-micro: 3px;
+    --c-r-ctrl: 5px;
+    --c-r-card: 6px;
+    --c-r-panel: 10px;
+    --c-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --c-card-hover-shadow: 0 6px 16px -6px rgba(15, 23, 42, 0.12);
+    --c-shell-shadow: 0 20px 48px -18px rgba(0, 0, 0, 0.5);
+    --c-card-top-hl: none;
+  }
+
+  /* ── Full Interactive Live Console Prototype ──────────────────────────── */
+  .live-stage-wrap { display: none; }
+  .live-stage-wrap.active { display: block; }
+  .compare-wrap.hidden { display: none; }
+
+  .live-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+  }
+  .live-meta { font-size: 12.5px; color: #b9c3d4; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .live-meta strong { color: #fff; }
+
+  .console-shell {
+    border-radius: var(--c-r-panel);
+    background: var(--c-stage);
+    color: var(--c-ink);
+    border: 1px solid var(--c-border);
+    box-shadow: var(--c-shell-shadow);
+    overflow: hidden;
+    font-family: var(--c-font-body);
+    display: grid;
+    grid-template-columns: 236px minmax(0, 1fr);
+    min-height: 700px;
+  }
+  @media (max-width: 900px) { .console-shell { grid-template-columns: 1fr; } }
+
+  /* Sidebar */
+  .c-sidebar {
+    background: var(--c-sidebar);
+    border-right: 1px solid var(--c-sidebar-border);
+    padding: 16px 12px;
+    display: flex; flex-direction: column; gap: 14px;
+    overscroll-behavior: contain;
+  }
+  .theme-noc[data-mode="light"] .c-sidebar { color: #e2e8f0; }
+  .theme-noc[data-mode="light"] .c-sidebar .c-nav-group { color: #64748b; }
+  .theme-noc[data-mode="light"] .c-sidebar .c-nav-btn { color: #94a3b8; }
+  .theme-noc[data-mode="light"] .c-sidebar .c-nav-btn:hover { background: rgba(255,255,255,0.06); color: #f8fafc; }
+  .theme-noc[data-mode="light"] .c-sidebar .c-brand-sub { color: #94a3b8; }
+
+  .c-brand {
+    display: flex; align-items: center; gap: 10px; padding: 2px 6px 12px;
+    border-bottom: 1px solid var(--c-sidebar-border);
+  }
+  .c-avatar {
+    width: 34px; height: 34px; border-radius: var(--c-r-card);
+    background: var(--c-primary); color: var(--c-primary-fg);
+    display: grid; place-items: center; font-weight: 700; font-size: 14px; flex: none;
+  }
+  .c-brand-name { font-size: 14px; font-weight: 700; letter-spacing: -0.015em; }
+  .c-brand-sub { font-size: 11px; color: var(--c-muted); display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+  .live-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--c-ok); display: inline-block; }
+
+  .c-nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+  .c-nav-group {
+    font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--c-subtle); padding: 10px 8px 4px;
+  }
+  .c-nav-group:first-child { padding-top: 2px; }
+  .c-nav-btn {
+    width: 100%; text-align: left; border: 0; background: transparent;
+    color: var(--c-muted); padding: 7px 10px; border-radius: var(--c-r-ctrl);
+    font-size: 13px; font-weight: 500;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+  .c-nav-btn:hover { background: var(--c-accent-bg); color: var(--c-ink); }
+  .c-nav-btn.active {
+    background: var(--c-side-active-bg); color: var(--c-side-active-fg);
+    font-weight: 600; box-shadow: var(--c-nav-shadow);
+  }
+  .c-nav-btn.muted-demo { opacity: 0.68; }
+  .c-badge {
+    font-size: 11px; font-weight: 650; padding: 1px 7px; border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+  .c-badge.warn { background: var(--c-warn-bg); color: var(--c-warn-fg); }
+  .c-badge.ok { background: var(--c-ok-bg); color: var(--c-ok-fg); }
+  .c-badge.accent { background: var(--c-accent-bg); color: var(--c-accent-fg); }
+  .c-badge.danger { background: var(--c-danger-bg); color: var(--c-danger-fg); }
+
+  .c-side-foot {
+    border-top: 1px solid var(--c-sidebar-border); padding-top: 10px;
+    font-size: 11.5px; color: var(--c-muted); display: flex; flex-direction: column; gap: 4px;
+  }
+  .c-side-foot .mono { font-size: 11px; }
+
+  /* Main Area */
+  .c-main { display: flex; flex-direction: column; min-width: 0; background: var(--c-stage); }
+  .c-topbar {
+    height: 54px; padding: 0 22px;
+    background: var(--c-bg); border-bottom: 1px solid var(--c-border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .c-topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .c-page-title {
+    margin: 0; font-family: var(--c-font-display);
+    font-size: 17px; font-weight: var(--c-h-weight); letter-spacing: var(--c-h-track);
+  }
+  .c-topbar-right { display: flex; align-items: center; gap: 8px; }
+  .c-island {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    background: var(--c-warn-bg); color: var(--c-warn-fg);
+    border: 1px solid var(--c-border);
+  }
+  .c-btn {
+    border: 1px solid var(--c-border); background: var(--c-card); color: var(--c-ink);
+    padding: 6px 12px; border-radius: var(--c-r-ctrl); font-size: 12.5px; font-weight: 550;
+    transition: background-color 130ms ease, border-color 130ms ease;
+  }
+  .c-btn:hover { border-color: var(--c-border-hover); background: var(--c-stage); }
+  .c-btn.primary {
+    background: var(--c-primary); border-color: var(--c-primary); color: var(--c-primary-fg);
+  }
+  .c-btn.primary:hover { background: var(--c-primary-hover); border-color: var(--c-primary-hover); }
+  .c-btn.danger-outline { color: var(--c-danger-fg); border-color: var(--c-danger); background: var(--c-danger-bg); }
+
+  .c-content { padding: 20px 22px 28px; display: flex; flex-direction: column; gap: 18px; flex: 1; }
+
+  /* 1+N MetricSparkCards */
+  .kpi-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1100px) { .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .metric-card {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-top: var(--c-card-top-hl, 1px solid var(--c-border));
+    border-radius: var(--c-r-card); padding: 14px 16px;
+    box-shadow: var(--c-card-shadow);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  .metric-card:hover { border-color: var(--c-border-hover); box-shadow: var(--c-card-hover-shadow); }
+  .metric-label { font-size: 12px; color: var(--c-muted); display: flex; justify-content: space-between; align-items: center; }
+  .metric-val { font-size: 24px; font-weight: 700; margin: 6px 0 4px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .metric-sub { font-size: 11.5px; color: var(--c-muted); display: flex; justify-content: space-between; align-items: center; }
+  .spark { width: 64px; height: 20px; }
+
+  .two-col { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+  @media (max-width: 1100px) { .two-col { grid-template-columns: 1fr; } }
+
+  .panel-card {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 16px;
+    box-shadow: var(--c-card-shadow);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .panel-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .panel-hd h3 { margin: 0; font-size: 14px; font-weight: 650; }
+  .panel-note { font-size: 12px; color: var(--c-muted); }
+
+  .plane-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .plane-box {
+    border: 1px solid var(--c-border); border-radius: var(--c-r-ctrl);
+    padding: 12px; background: var(--c-stage);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .plane-title { font-size: 12.5px; font-weight: 650; display: flex; align-items: center; justify-content: space-between; }
+  .plane-meta { font-size: 11.5px; color: var(--c-muted); line-height: 1.5; }
+
+  .list-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 10px; border-radius: var(--c-r-ctrl);
+    border: 1px solid var(--c-border); background: var(--c-stage);
+    font-size: 12.5px;
+  }
+  .list-item strong { font-weight: 600; }
+  .list-sub { font-size: 11.5px; color: var(--c-muted); margin-top: 2px; }
+
+  /* ── 4-Column Todos Kanban ────────────────────────────────────────────── */
+  .kanban-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .f-pill {
+    border: 1px solid var(--c-border); background: var(--c-card); color: var(--c-muted);
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+  }
+  .f-pill.active { background: var(--c-accent-bg); color: var(--c-accent-fg); border-color: var(--c-primary); font-weight: 600; }
+
+  .kanban-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+  @media (max-width: 1180px) { .kanban-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .k-col {
+    background: var(--c-col-bg); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 10px;
+    display: flex; flex-direction: column; gap: 8px; min-height: 440px;
+  }
+  .k-col-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 2px 4px 6px; font-size: 12.5px; font-weight: 650;
+  }
+  .k-count {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px;
+    background: var(--c-card); border: 1px solid var(--c-border); color: var(--c-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .todo-card {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 11px 12px;
+    box-shadow: var(--c-card-shadow);
+    display: flex; flex-direction: column; gap: 8px;
+    transition: border-color 130ms ease, box-shadow 130ms ease;
+  }
+  .todo-card:hover { border-color: var(--c-border-hover); box-shadow: var(--c-card-hover-shadow); }
+  .todo-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .prio {
+    font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: var(--c-r-micro);
+  }
+  .prio.P0 { background: var(--c-danger-bg); color: var(--c-danger-fg); }
+  .prio.P1 { background: var(--c-warn-bg); color: var(--c-warn-fg); }
+  .prio.P2 { background: var(--c-accent-bg); color: var(--c-accent-fg); }
+  .todo-title { font-size: 13px; font-weight: 600; line-height: 1.4; }
+  .todo-meta { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--c-muted); }
+  .link-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 6px; border-radius: var(--c-r-micro);
+    background: var(--c-stage); border: 1px solid var(--c-border);
+    font-size: 10.5px; color: var(--c-ink);
+  }
+  .todo-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-top: 6px; border-top: 1px solid var(--c-border);
+  }
+  .move-btn {
+    border: 1px solid var(--c-border); background: var(--c-stage); color: var(--c-ink);
+    padding: 3px 8px; border-radius: var(--c-r-micro); font-size: 11px; font-weight: 550;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .move-btn:hover { background: var(--c-accent-bg); border-color: var(--c-primary); color: var(--c-accent-fg); }
+
+  /* ── 4-in-1 Approval Inbox ────────────────────────────────────────────── */
+  .approval-list { display: flex; flex-direction: column; gap: 10px; }
+  .appr-card {
+    background: var(--c-card); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-card); padding: 14px 16px;
+    box-shadow: var(--c-card-shadow);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .appr-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .appr-title { font-size: 14px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+  .appr-body {
+    font-size: 12.5px; color: var(--c-muted); line-height: 1.55;
+    background: var(--c-stage); border: 1px solid var(--c-border);
+    border-radius: var(--c-r-ctrl); padding: 10px 12px;
+  }
+  .appr-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .appr-btns { display: flex; gap: 8px; }
+
+  /* ── Bottom Decision Dock ─────────────────────────────────────────────── */
+  .decision-dock {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 45;
+    background: rgba(14, 16, 20, 0.94); backdrop-filter: blur(14px);
+    border-top: 1px solid rgba(255,255,255,0.1);
+    padding: 12px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .dock-info { font-size: 13px; color: #c7d1e2; }
+  .dock-info strong { color: #fff; }
+  .dock-actions { display: flex; align-items: center; gap: 10px; }
+  .copy-btn {
+    background: #3370ff; color: #fff; border: 0;
+    padding: 8px 16px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    transition: background-color 140ms ease;
+  }
+  .copy-btn:hover { background: #245bdb; }
+  .toast-msg { font-size: 12px; color: #86efac; }
+</style>
+</head>
+<body>
+
+<header class="picker-header">
+  <div class="picker-brand">
+    <div class="picker-logo">M</div>
+    <div>
+      <h1 class="picker-title">moss-kube Embedded Console — 视觉方向比选板</h1>
+      <div class="picker-sub">007-moss-kube-agent · Phase 5–8 · larry-design × larry-ui 单引擎（4 域 × 10 模块 + Todos 标准看板）</div>
+    </div>
+  </div>
+  <div class="picker-controls">
+    <div class="seg" role="tablist" aria-label="视图切换">
+      <button type="button" id="tabCompare" class="active" onclick="setView('compare')">三方案同屏对比</button>
+      <button type="button" id="tabLive" onclick="setView('live')">全屏沉浸试玩</button>
+    </div>
+    <div class="seg" id="dirSwitcher" aria-label="选择方向" style="display:none">
+      <button type="button" data-dir="feishu" onclick="selectDir('feishu', true)">A · Crisp Feishu</button>
+      <button type="button" data-dir="moss" onclick="selectDir('moss', true)">B · Warm Moss</button>
+      <button type="button" data-dir="noc" onclick="selectDir('noc', true)">C · Nocturnal Ops</button>
+    </div>
+    <button type="button" class="mode-btn" id="modeToggle" onclick="toggleMode()">明暗切换：浅色</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <!-- ═══════════════ VIEW 1: SIDE-BY-SIDE COMPARISON ═══════════════ -->
+  <div class="compare-wrap" id="compareWrap">
+    <div class="intro-strip">
+      <div><strong>比选说明：</strong>三套方案共用同一套 <code>larry-ui</code> CSS 变量语义与 React 19 / Tailwind v4 / Radix 单引擎，在<strong>基底气质、字体性格、圆角深度、信息密度</strong> 4 个维度呈现真实分野。点击「全屏沉浸试玩」可真实操作总览、Todos 四列看板与四合一审批箱。</div>
+      <div class="chip-row">
+        <span class="meta-chip">零运行时 Node</span>
+        <span class="meta-chip">127.0.0.1:17420</span>
+        <span class="meta-chip">4 域 × 10 模块</span>
+        <span class="meta-chip">支持混搭某一维</span>
+      </div>
+    </div>
+
+    <div class="compare-grid" id="compareGrid"></div>
+
+    <div class="matrix-box">
+      <h2>四维差异矩阵（按 larry-design 硬标准对照）</h2>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>A · Crisp Feishu Workspace（推荐基线）</th>
+            <th>B · Warm Moss Studio（品牌一体）</th>
+            <th>C · Nocturnal Mission Control（24/7 值守）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>基底气质</strong></td>
+            <td>冷中性白底 <code>#FFFFFF</code> + <code>#F5F6F7</code> 舞台 + 1px 清晰细线；支持完整明暗双模</td>
+            <td>暖纸白 <code>#F9F7F4</code> + 暖石细线 + <code>#D97757</code> Mo 陶土橙与苔藓绿；支持暖咖暗色双模</td>
+            <td>深黑曜石 <code>#0B0E14</code> 暗色主导 + 顶部 1px 荧光边线 + 遥测青 <code>#38BDF8</code>；可选高对比日间 Slate</td>
+          </tr>
+          <tr>
+            <td><strong>字体性格</strong></td>
+            <td><code>PingFang SC / Inter</code> 全无衬线，<code>-0.02em</code> 紧凑字距，强扫描效率</td>
+            <td>页面主标题采用温和人文衬线 <code>Georgia / Songti SC</code>，正文无衬线，有「人味数字同事」温度</td>
+            <td>全无衬线 + 重度 <code>JetBrains Mono</code> 等宽遥测徽章，硬核运维驾驶舱气质</td>
+          </tr>
+          <tr>
+            <td><strong>圆角与深度</strong></td>
+            <td>克制 <code>6px / 8px</code>，极轻阴影，左侧 3px 飞书蓝选中导轨</td>
+            <td>温润 <code>8px / 12px</code> 同心圆角，暖调轻浮起卡，与 <code>slack-setup-guide.html</code> 高度同源</td>
+            <td>利落 <code>4px / 6px</code> 硬件直角感，取消厚投影，用极细内高光线区分层级</td>
+          </tr>
+          <tr>
+            <td><strong>最适合场景</strong></td>
+            <td>高频日常办公：快速切看板、查审计表格、管 31 项配置与 Diff 审批，久看不累</td>
+            <td>品牌辨识度最高：与 macOS 浮窗、官网和 <code>moss-voice</code> 人格形成完整数字员工工作室体验</td>
+            <td>常驻 Mac mini 副屏 / 夜间 24/7 值守盯盘：状态灯、Step-Up 倒计时与温池一眼锁定</td>
+          </tr>
+          <tr>
+            <td><strong>主要取舍</strong></td>
+            <td>企业效率工具气质强，独立品牌识别度较 B 弱半档</td>
+            <td>在超高密度审计日志表格下需要收紧留白以维持信息吞吐</td>
+            <td>长时间在明亮自然光办公桌上读长 Markdown / 记忆文档不如亮色纸面舒适</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ═══════════════ VIEW 2: FULL LIVE INTERACTIVE CONSOLE ═══════════════ -->
+  <div class="live-stage-wrap" id="liveWrap">
+    <div class="live-toolbar">
+      <div class="live-meta">
+        <span>当前沉浸预览：<strong id="liveDirName">A · Crisp Feishu Workspace</strong></span>
+        <span>·</span>
+        <span>点击左侧导航切换「总览 / Todos 看板 / 四合一审批箱」，卡片上的流转与审批按钮均可真实点击。</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="mode-btn" onclick="setView('compare')">← 返回三方案对比</button>
+      </div>
+    </div>
+
+    <div id="liveConsoleMount"></div>
+  </div>
+</div>
+
+<footer class="decision-dock">
+  <div class="dock-info">
+    已选定方向：<strong id="dockSelected">A · Crisp Feishu Workspace</strong>
+    <span style="color:#8d98ab;margin-left:8px" id="dockHint">（在终端回复「选 A / 选 B / 选 C」或「B 品牌色 + A 精密度」即可锁定并启动 Phase 5–8 编码）</span>
+  </div>
+  <div class="dock-actions">
+    <span class="toast-msg" id="copyToast" aria-live="polite"></span>
+    <button type="button" class="copy-btn" onclick="copyDecision()">复制决策摘要</button>
+  </div>
+</footer>
+
+<script>
+const DIRECTIONS = [
+  {
+    id: 'feishu',
+    code: 'A',
+    name: 'A · Crisp Feishu Workspace',
+    badge: '推荐基线 · 效率优先',
+    badgeClass: 'rec',
+    themeClass: 'theme-feishu',
+    defaultMode: 'light',
+    vibe: '复刻 larry-ui 默认 Feishu 皮肤：高精密 1px 细线、三级中性灰墨色、清晰飞书蓝焦点，兼顾看板密度与审批零误触。',
+    palette: ['#ffffff', '#f5f6f7', '#1f2329', '#3370ff', '#2ea121'],
+    fontSpec: 'PingFang SC / Inter · JetBrains Mono (tabular-nums)',
+    radiusSpec: '6px 控件 / 8px 卡片 / 12px 面板 · 左侧 3px 导轨',
+    motionSpec: '130–185ms ease-out 纯 CSS · 单层 3 级 Hover-Intent',
+    bestFor: '高频任务看板流转、审计表格检索与 31 键 Read-First 配置管理',
+  },
+  {
+    id: 'moss',
+    code: 'B',
+    name: 'B · Warm Moss Studio',
+    badge: '品牌一体 · 人味温度',
+    badgeClass: 'brand',
+    themeClass: 'theme-moss',
+    defaultMode: 'light',
+    vibe: '延续 cc-moss 温暖纸面 #F9F7F4 与 Mo 品牌陶土橙 #D97757、苔藓绿状态灯；人文衬线标题配利落无衬线操作区，像真实数字同事的工位。',
+    palette: ['#f9f7f4', '#f3efe8', '#1c1917', '#d97757', '#2f7d57'],
+    fontSpec: 'Georgia / Songti SC (H1) + PingFang SC / Inter (UI)',
+    radiusSpec: '8px 控件 / 12px 卡片 / 16px 面板 · 柔和暖石投影',
+    motionSpec: '150–210ms 温润过渡 · 极克制微抬升（零弹跳）',
+    bestFor: '与 macOS App / 向导页 / moss-voice 高度统一的数字员工工作室',
+  },
+  {
+    id: 'noc',
+    code: 'C',
+    name: 'C · Nocturnal Mission Control',
+    badge: '24/7 值守 · 运维驾驶舱',
+    badgeClass: 'ops',
+    themeClass: 'theme-noc',
+    defaultMode: 'dark',
+    vibe: '深黑曜石 Slate 暗色基座 + 顶部 1px 荧光边线 + 高信噪比遥测青与语义信号灯，面向常驻 Host Mac 与副屏全天候监控。',
+    palette: ['#0d1119', '#131926', '#e6edf7', '#38bdf8', '#34d399'],
+    fontSpec: 'Inter + 重度 JetBrains Mono 遥测徽章与等宽数字',
+    radiusSpec: '4px–6px 硬件级利落圆角 · 内高光线替代厚阴影',
+    motionSpec: '110ms 干脆机械切换 · 高对比实时脉搏信号灯',
+    bestFor: '24/7 无人值守主机副屏、双平面温池与 Step-Up 安全事件盯盘',
+  },
+];
+
+let state = {
+  view: 'compare',
+  selectedDir: 'feishu',
+  modeOverride: null, // null = follow each card's natural defaultMode in compare; 'light' | 'dark'
+  livePage: 'overview', // 'overview' | 'todos' | 'approvals'
+  todoFilter: 'ALL',
+  stepUpSec: 268,
+  todos: [
+    { id: 'TD-104', col: 'backlog', prio: 'P1', title: '整理 v0.4.0 中英文 Release Notes 与升级指南', origin: 'Owner DM', link: 'outbox/draft-notes.md', agent: '待派发' },
+    { id: 'TD-105', col: 'backlog', prio: 'P2', title: '同步本周 #eng-ops 渠道常见排查项到 skills-user/', origin: 'HEARTBEAT', link: 'skills-user/.proposals/03', agent: '待派发' },
+    { id: 'TD-102', col: 'doing', prio: 'P0', title: '修复多租户网关超时重试逻辑并补齐单测', origin: '#eng-release', link: 'slot:api-gateway (agy)', agent: '运行中 · 6m' },
+    { id: 'TD-103', col: 'doing', prio: 'P1', title: '生成本周服务稳定性趋势图与 Canvas 简报', origin: 'Cron 晚报', link: 'slot:ops-digest (claude)', agent: '运行中 · 2m' },
+    { id: 'TD-101', col: 'review', prio: 'P0', title: '审核 PR #284 依赖安全更新并回复结论到线程', origin: 'Owner DM', link: 'outbox/pr-284-audit.html', agent: '待 Owner 确认' },
+    { id: 'TD-099', col: 'done', prio: 'P1', title: '完成 Slack 17 项权限校验与 Free 套餐 .md 降级自检', origin: 'Owner DM', link: 'outbox/scope-report.md', agent: '已交付 Slack' },
+  ],
+  approvals: [
+    {
+      id: 'AP-01',
+      kind: 'Step-Up',
+      badgeClass: 'danger',
+      title: 'Step-Up 敏感写盘确认（本轮曾读取频道不可信附件）',
+      meta: 'Plane A · Owner 主脑 · 关联任务 TD-102 · 同步 Slack 卡片',
+      body: '触发原因：本轮读取了 #eng-release 上传的日志附件（已加 <<<EXTERNAL_UNTRUSTED_CONTENT>>> 壳），随后请求向工作区执行 `git apply` 补丁。超时自动 Fail-Closed 拒绝。',
+      countdown: true,
+      status: 'pending',
+    },
+    {
+      id: 'AP-02',
+      kind: 'Skill Diff',
+      badgeClass: 'accent',
+      title: 'skills-user/ 技能变更提案：release-checklist v1.2',
+      meta: 'Linter: 0 告警 · skills_guard: Safe · 将自动写入 .snapshots/',
+      body: '变更摘要：补充「发版前核对 17 项 Slack OAuth 权限清单与 CHANGELOG 同步」两条步骤，正文总长 48 行（未触发 oversized-body）。',
+      countdown: false,
+      status: 'pending',
+    },
+    {
+      id: 'AP-03',
+      kind: 'Ask',
+      badgeClass: 'warn',
+      title: '托管会话 api-gateway 请求确认：运行全量集成测试？',
+      meta: 'Plane C · slot:api-gateway (agy) · 等待回答 42s',
+      body: '提示原文：「已修复重试退避，接下来将执行 cargo test --test gateway_e2e（预计 35s），是否继续？」',
+      countdown: false,
+      status: 'pending',
+    },
+    {
+      id: 'AP-04',
+      kind: 'Grant',
+      badgeClass: 'ok',
+      title: '临时会话授权（NEEDS_GRANT）活跃中 · slot:ops-digest',
+      meta: 'grants/slot-ops-digest.json · 作用域：只读 logs/ · 归档即销毁',
+      body: '该临时授权将于会话归档或关闭时自动擦除；若需提前收回权限，点击右侧即可立即吊销。',
+      countdown: false,
+      isGrant: true,
+      status: 'pending',
+    },
+  ],
+};
+
+function getDir(id) { return DIRECTIONS.find(d => d.id === id) || DIRECTIONS[0]; }
+function getModeFor(dir) { return state.modeOverride || dir.defaultMode; }
+function pendingCount() { return state.approvals.filter(a => a.status === 'pending').length; }
+
+function renderCompare() {
+  const grid = document.getElementById('compareGrid');
+  grid.innerHTML = DIRECTIONS.map(d => {
+    const mode = getModeFor(d);
+    const isSel = state.selectedDir === d.id;
+    return `
+      <article class="dir-card ${isSel ? 'selected' : ''}">
+        <div class="dir-head">
+          <div class="dir-top">
+            <h2 class="dir-name">${d.name}</h2>
+            <span class="dir-badge ${d.badgeClass}">${d.badge}</span>
+          </div>
+          <p class="dir-vibe">${d.vibe}</p>
+          <div class="swatches">
+            ${d.palette.map(c => `<span class="swatch" style="background:${c}" title="${c}"></span>`).join('')}
+            <span class="swatch-label mono">${mode === 'dark' ? 'Dark' : 'Light'} 预览</span>
+          </div>
+        </div>
+
+        <div class="mini-frame">
+          <div class="mini-console ${d.themeClass}" data-mode="${mode}">
+            <div class="mini-layout">
+              <div class="mini-side">
+                <div class="mini-brand-row"><span class="mini-dot"></span>moss-kube</div>
+                <div class="mini-nav-item active">总览 Overview</div>
+                <div class="mini-nav-item">任务 Todos <span class="mini-pill">6</span></div>
+                <div class="mini-nav-item">会话 Sessions</div>
+                <div class="mini-nav-item">记忆 Brain</div>
+                <div class="mini-nav-item">审批 Audit <span class="mini-pill">${pendingCount()}</span></div>
+                <div class="mini-nav-item">设置 Settings</div>
+              </div>
+              <div class="mini-main">
+                <div class="mini-h1">
+                  <span>工作台 · 运行脉搏</span>
+                  <span class="mono" style="font-size:9.5px;color:var(--c-muted)">127.0.0.1:17420</span>
+                </div>
+                <div class="mini-kpis">
+                  <div class="mini-kpi"><div class="mini-kpi-l">活跃会话</div><div class="mini-kpi-v">4</div></div>
+                  <div class="mini-kpi"><div class="mini-kpi-l">进行中任务</div><div class="mini-kpi-v" style="color:var(--c-primary)">2</div></div>
+                  <div class="mini-kpi"><div class="mini-kpi-l">待审批</div><div class="mini-kpi-v" style="color:var(--c-warn)">${pendingCount()}</div></div>
+                </div>
+                <div class="mini-kanban">
+                  <div class="mini-col">
+                    <div class="mini-col-hd"><span>Doing</span><span>2</span></div>
+                    <div class="mini-task">修复网关重试并补单测<div><span class="mini-tag">slot:api-gw</span></div></div>
+                  </div>
+                  <div class="mini-col">
+                    <div class="mini-col-hd"><span>Review</span><span>1</span></div>
+                    <div class="mini-task">PR #284 安全审计回执<div><span class="mini-tag">outbox.html</span></div></div>
+                  </div>
+                  <div class="mini-col">
+                    <div class="mini-col-hd"><span>Done</span><span>1</span></div>
+                    <div class="mini-task">Slack 17 权限体检<div><span class="mini-tag">已交付</span></div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dir-specs">
+          <div class="spec-row"><span class="spec-k">字体栈</span><span class="spec-v">${d.fontSpec}</span></div>
+          <div class="spec-row"><span class="spec-k">圆角/层级</span><span class="spec-v">${d.radiusSpec}</span></div>
+          <div class="spec-row"><span class="spec-k">动效预算</span><span class="spec-v">${d.motionSpec}</span></div>
+          <div class="spec-row"><span class="spec-k">最佳契合</span><span class="spec-v">${d.bestFor}</span></div>
+        </div>
+
+        <div class="dir-actions">
+          <button type="button" class="btn-pick" onclick="selectDir('${d.id}', false)">${isSel ? '✓ 已选中此方向' : '选择方向 ' + d.code}</button>
+          <button type="button" class="btn-open" onclick="openLive('${d.id}')">沉浸试玩 →</button>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+function sparkSvg(points, color) {
+  return `<svg class="spark" viewBox="0 0 64 20" fill="none"><polyline points="${points}" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function renderLiveOverview() {
+  const doingCount = state.todos.filter(t => t.col === 'doing').length;
+  const reviewCount = state.todos.filter(t => t.col === 'review').length;
+  const pCount = pendingCount();
+  return `
+    <div class="kpi-row">
+      <div class="metric-card">
+        <div class="metric-label"><span>托管活跃会话</span><span class="c-badge ok">0-Token 巡检正常</span></div>
+        <div class="metric-val">4 <span style="font-size:13px;font-weight:500;color:var(--c-muted)">/ 12 槽位</span></div>
+        <div class="metric-sub"><span>2 agy · 2 claude</span>${sparkSvg('2,16 14,13 26,15 38,8 50,10 62,5', 'var(--c-ok)')}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label"><span>Todos 看板脉搏</span><span class="c-badge accent">4 列同步</span></div>
+        <div class="metric-val">${doingCount} <span style="font-size:13px;font-weight:500;color:var(--c-muted)">进行中 · ${reviewCount} 待审</span></div>
+        <div class="metric-sub"><span>双向关联 CLI &amp; 委托</span>${sparkSvg('2,15 14,12 26,10 38,11 50,7 62,4', 'var(--c-primary)')}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label"><span>四合一待审批</span><span class="c-badge ${pCount ? 'warn' : 'ok'}">${pCount ? '需处理' : '已清零'}</span></div>
+        <div class="metric-val">${pCount}</div>
+        <div class="metric-sub"><span>含 1 条 Step-Up (<span data-stepup-sec>${state.stepUpSec}</span>s)</span>${sparkSvg('2,12 14,14 26,9 38,13 50,8 62,6', 'var(--c-warn)')}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label"><span>记忆与缓存命中</span><span class="c-badge ok">3-Tier Cache</span></div>
+        <div class="metric-val">91.4%</div>
+        <div class="metric-sub"><span>MEMORY 1,420 / 2,200 字</span>${sparkSvg('2,14 14,11 26,9 38,8 50,6 62,5', 'var(--c-ok)')}</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="panel-card">
+        <div class="panel-hd">
+          <h3>双平面隔离实况（Plane A / B / C）</h3>
+          <span class="panel-note mono">daemon v0.4.0 · Socket Mode Connected</span>
+        </div>
+        <div class="plane-grid">
+          <div class="plane-box">
+            <div class="plane-title"><span>Plane A · Owner 主脑</span><span class="c-badge ok">在线 · Host 模式</span></div>
+            <div class="plane-meta">后端：<code>agy</code>（互斥锁已持）<br/>记忆范围：完整 4 支柱 + Private Notes<br/>污点状态：<strong style="color:var(--c-warn)">tainted (需 Step-Up)</strong></div>
+          </div>
+          <div class="plane-box">
+            <div class="plane-title"><span>Plane B · 频道温池</span><span class="c-badge accent">2 个隔离窗</span></div>
+            <div class="plane-meta">活跃频道：<code>#eng-release</code>（回收倒计时 7m）<br/>记忆范围：仅 <code>shared + channel</code><br/>物理隔离：禁读 <code>USER.md</code> 与私密笔记</div>
+          </div>
+        </div>
+        <div class="panel-hd" style="margin-top:4px">
+          <h3>重活委托链路（Plane C 托管会话）</h3>
+          <button type="button" class="c-btn" onclick="setLivePage('todos')">打开 Todos 看板 →</button>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>TD-102 · 修复多租户网关超时重试逻辑</strong>
+            <div class="list-sub mono">slot:api-gateway (agy) → 原线程 #eng-release · 5s 完结推已挂接</div>
+          </div>
+          <span class="c-badge accent">Doing</span>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>TD-103 · 生成本周服务稳定性趋势图与 Canvas 简报</strong>
+            <div class="list-sub mono">slot:ops-digest (claude) → Cron 晚报 · 预计交付 Canvas/.md</div>
+          </div>
+          <span class="c-badge accent">Doing</span>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-hd">
+          <h3>最新产物交付（outbox/）与待审批入口</h3>
+          <button type="button" class="c-btn primary" onclick="setLivePage('approvals')">处理审批 (${pCount})</button>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>pr-284-audit.html + preview.png</strong>
+            <div class="list-sub">3 行摘要 + 首屏预览图 + HTML 附件 · Owner DM</div>
+          </div>
+          <span class="c-badge ok">已投递</span>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>scope-report.md</strong>
+            <div class="list-sub">Canvas 自动降级 .md（Free 套餐检测）· #ops-alerts</div>
+          </div>
+          <span class="c-badge ok">已投递</span>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>0-Token 巡检（上次 18 秒前）</strong>
+            <div class="list-sub">完结推 0 待发 · 卡死指纹 0 异常 · 夜间静默 23:00–08:00</div>
+          </div>
+          <span class="c-badge ok">健康</span>
+        </div>
+        <div class="list-item">
+          <div>
+            <strong>skills-user/ 技能库</strong>
+            <div class="list-sub">6 个自定义技能 · 1 个提案待审 · 0 隔离</div>
+          </div>
+          <span class="c-badge warn">1 待审</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderLiveTodos() {
+  const cols = [
+    { key: 'backlog', label: 'Backlog · 待排期', next: 'doing', nextLabel: '开工 →' },
+    { key: 'doing', label: 'Doing · 执行中', next: 'review', nextLabel: '送审 →' },
+    { key: 'review', label: 'Review · 待验收', next: 'done', nextLabel: '完成 ✓' },
+    { key: 'done', label: 'Done · 已交付', next: 'backlog', nextLabel: '重开 ↺' },
+  ];
+  const filters = ['ALL', 'P0', 'P1', 'P2'];
+  const visible = state.todos.filter(t => state.todoFilter === 'ALL' || t.prio === state.todoFilter);
+
+  return `
+    <div class="kanban-bar">
+      <div class="filter-pills">
+        ${filters.map(f => `<button type="button" class="f-pill ${state.todoFilter === f ? 'active' : ''}" onclick="setTodoFilter('${f}')">${f === 'ALL' ? '全部优先级 (' + state.todos.length + ')' : f}</button>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="panel-note mono">&lt;home&gt;/todos/tasks.json · 与 cc-moss moss todo 双向实时同步</span>
+        <button type="button" class="c-btn primary" onclick="addDemoTodo()">+ 新建任务</button>
+      </div>
+    </div>
+
+    <div class="kanban-4">
+      ${cols.map(c => {
+        const items = visible.filter(t => t.col === c.key);
+        return `
+          <div class="k-col">
+            <div class="k-col-hd">
+              <span>${c.label}</span>
+              <span class="k-count">${items.length}</span>
+            </div>
+            ${items.map(t => `
+              <div class="todo-card">
+                <div class="todo-top">
+                  <span class="mono" style="font-size:11px;color:var(--c-muted)">${t.id}</span>
+                  <span class="prio ${t.prio}">${t.prio}</span>
+                </div>
+                <div class="todo-title">${t.title}</div>
+                <div class="todo-meta">
+                  <span class="link-chip">${t.origin}</span>
+                  <span class="link-chip mono">${t.link}</span>
+                </div>
+                <div class="todo-foot">
+                  <span style="font-size:11px;color:var(--c-muted)">${t.agent}</span>
+                  <button type="button" class="move-btn" onclick="moveTodo('${t.id}', '${c.next}')">${c.nextLabel}</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+function renderLiveApprovals() {
+  return `
+    <div class="panel-hd">
+      <div>
+        <h3 style="margin:0;font-size:15px">四合一审批收件箱（Web 操作与 Slack Block Kit 双向同步）</h3>
+        <div class="panel-note" style="margin-top:3px">聚合 Ask 提问 · 300s Fail-Closed Step-Up · skills-user/ Diff 提案 · 会话临时授权 grants/&lt;slot_id&gt;.json</div>
+      </div>
+      <button type="button" class="c-btn" onclick="resetApprovals()">重置演示项</button>
+    </div>
+
+    <div class="approval-list">
+      ${state.approvals.map(a => `
+        <div class="appr-card" style="${a.status !== 'pending' ? 'opacity:0.62' : ''}">
+          <div class="appr-head">
+            <div class="appr-title">
+              <span class="c-badge ${a.badgeClass}">${a.kind}</span>
+              <span>${a.title}</span>
+            </div>
+            ${a.countdown && a.status === 'pending' ? `<span class="c-badge danger mono">Fail-Closed 倒计时 <span data-stepup-sec>${state.stepUpSec}</span>s</span>` : ''}
+            ${a.status !== 'pending' ? `<span class="c-badge ${a.status === 'approved' ? 'ok' : 'danger'}">${a.status === 'approved' ? '已批准 · 已回写 Slack' : '已拒绝 / 已吊销'}</span>` : ''}
+          </div>
+          <div class="panel-note mono">${a.meta}</div>
+          <div class="appr-body">${a.body}</div>
+          <div class="appr-actions">
+            <span class="panel-note">${a.status === 'pending' ? '操作将写入 audit.jsonl 并同步更新对应 Slack 卡片' : '审计记录已落盘 audit.jsonl'}</span>
+            ${a.status === 'pending' ? `
+              <div class="appr-btns">
+                ${a.isGrant
+                  ? `<button type="button" class="c-btn danger-outline" onclick="resolveApproval('${a.id}', 'denied')">立即吊销授权</button>`
+                  : `<button type="button" class="c-btn danger-outline" onclick="resolveApproval('${a.id}', 'denied')">拒绝</button>
+                     <button type="button" class="c-btn primary" onclick="resolveApproval('${a.id}', 'approved')">批准执行</button>`
+                }
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function renderLive() {
+  const d = getDir(state.selectedDir);
+  const mode = getModeFor(d);
+  document.getElementById('liveDirName').textContent = `${d.name}（${mode === 'dark' ? '暗色' : '浅色'}）`;
+
+  const pCount = pendingCount();
+  const pageTitle = state.livePage === 'overview'
+    ? '工作台 · 总览 Overview'
+    : state.livePage === 'todos'
+      ? '工作台 · 数字员工任务看板 Todos'
+      : '治理 · 四合一审批收件箱 Approvals';
+
+  const bodyHtml = state.livePage === 'overview'
+    ? renderLiveOverview()
+    : state.livePage === 'todos'
+      ? renderLiveTodos()
+      : renderLiveApprovals();
+
+  document.getElementById('liveConsoleMount').innerHTML = `
+    <div class="console-shell ${d.themeClass}" data-mode="${mode}">
+      <aside class="c-sidebar">
+        <div class="c-brand">
+          <div class="c-avatar">Mo</div>
+          <div>
+            <div class="c-brand-name">moss-kube</div>
+            <div class="c-brand-sub"><span class="live-dot"></span>Host · agy 互斥运行</div>
+          </div>
+        </div>
+
+        <nav class="c-nav">
+          <div class="c-nav-group">工作台</div>
+          <button type="button" class="c-nav-btn ${state.livePage === 'overview' ? 'active' : ''}" onclick="setLivePage('overview')">
+            <span>01 总览 Overview</span>
+          </button>
+          <button type="button" class="c-nav-btn ${state.livePage === 'todos' ? 'active' : ''}" onclick="setLivePage('todos')">
+            <span>02 任务看板 Todos</span><span class="c-badge accent">${state.todos.length}</span>
+          </button>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')" title="正式版为独立模块">
+            <span>03 会话中心 Sessions</span><span class="c-badge ok">4</span>
+          </button>
+
+          <div class="c-nav-group">大脑与资产</div>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')"><span>04 空间文件 Workspace</span></button>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')"><span>05 记忆与知识 Brain</span></button>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')"><span>06 通讯录与频道 Org</span></button>
+
+          <div class="c-nav-group">能力与治理</div>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('approvals')"><span>07 技能中心 Skills</span><span class="c-badge warn">1</span></button>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')"><span>08 主动值守 Automation</span></button>
+          <button type="button" class="c-nav-btn ${state.livePage === 'approvals' ? 'active' : ''}" onclick="setLivePage('approvals')">
+            <span>09 审批与审计 Audit</span><span class="c-badge ${pCount ? 'warn' : 'ok'}">${pCount}</span>
+          </button>
+
+          <div class="c-nav-group">系统</div>
+          <button type="button" class="c-nav-btn muted-demo" onclick="setLivePage('overview')"><span>10 设置与接入 Settings</span></button>
+        </nav>
+
+        <div class="c-side-foot">
+          <div class="mono">127.0.0.1:17420 · SSE OK</div>
+          <div>令牌保护：web-token (0600)</div>
+        </div>
+      </aside>
+
+      <section class="c-main">
+        <div class="c-topbar">
+          <div class="c-topbar-left">
+            <h2 class="c-page-title">${pageTitle}</h2>
+          </div>
+          <div class="c-topbar-right">
+            ${pCount ? `<button type="button" class="c-island" onclick="setLivePage('approvals')">● ActivityIsland：${pCount} 项待批 · Step-Up <span data-stepup-sec>${state.stepUpSec}</span>s</button>` : `<span class="c-badge ok">所有审批已清零</span>`}
+            <button type="button" class="c-btn" onclick="toggleMode()">${mode === 'dark' ? '切浅色' : '切暗色'}</button>
+          </div>
+        </div>
+        <div class="c-content">${bodyHtml}</div>
+      </section>
+    </div>
+  `;
+}
+
+function syncChrome() {
+  const d = getDir(state.selectedDir);
+  document.getElementById('tabCompare').classList.toggle('active', state.view === 'compare');
+  document.getElementById('tabLive').classList.toggle('active', state.view === 'live');
+  document.getElementById('compareWrap').classList.toggle('hidden', state.view !== 'compare');
+  document.getElementById('liveWrap').classList.toggle('active', state.view === 'live');
+  document.getElementById('dirSwitcher').style.display = state.view === 'live' ? 'inline-flex' : 'none';
+
+  document.querySelectorAll('#dirSwitcher button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.dir === state.selectedDir);
+  });
+
+  const modeLabel = state.modeOverride === null
+    ? '默认（A/B 浅 · C 暗）'
+    : state.modeOverride === 'dark' ? '全部暗色' : '全部浅色';
+  document.getElementById('modeToggle').textContent = '明暗切换：' + modeLabel;
+  document.getElementById('dockSelected').textContent = d.name;
+
+  renderCompare();
+  if (state.view === 'live') renderLive();
+}
+
+function setView(v) { state.view = v; syncChrome(); }
+function selectDir(id, stayLive) {
+  state.selectedDir = id;
+  if (stayLive) state.view = 'live';
+  syncChrome();
+}
+function openLive(id) {
+  state.selectedDir = id;
+  state.view = 'live';
+  state.modeOverride = null;
+  syncChrome();
+}
+function toggleMode() {
+  if (state.view === 'live') {
+    const cur = getModeFor(getDir(state.selectedDir));
+    state.modeOverride = cur === 'dark' ? 'light' : 'dark';
+  } else {
+    state.modeOverride = state.modeOverride === null ? 'dark' : state.modeOverride === 'dark' ? 'light' : null;
+  }
+  syncChrome();
+}
+function setLivePage(p) { state.livePage = p; renderLive(); }
+function setTodoFilter(f) { state.todoFilter = f; renderLive(); }
+function moveTodo(id, nextCol) {
+  const item = state.todos.find(t => t.id === id);
+  if (item) {
+    item.col = nextCol;
+    item.agent = nextCol === 'done' ? '已交付 Slack' : nextCol === 'review' ? '待 Owner 确认' : nextCol === 'doing' ? '执行中 · 刚刚' : '待派发';
+  }
+  syncChrome();
+}
+function addDemoTodo() {
+  const num = 106 + state.todos.length;
+  state.todos.unshift({
+    id: 'TD-' + num,
+    col: 'backlog',
+    prio: 'P1',
+    title: '新增示例任务：巡检本周 Slack 频道角色覆写配置',
+    origin: 'Web Console',
+    link: 'roles/#eng-ops.md',
+    agent: '待派发',
+  });
+  syncChrome();
+}
+function resolveApproval(id, verdict) {
+  const a = state.approvals.find(x => x.id === id);
+  if (a) a.status = verdict;
+  syncChrome();
+}
+function resetApprovals() {
+  state.approvals.forEach(a => a.status = 'pending');
+  state.stepUpSec = 268;
+  syncChrome();
+}
+async function copyDecision() {
+  const d = getDir(state.selectedDir);
+  const txt = `moss-kube Embedded Console 视觉方向拍板：${d.name}（${d.badge}），基于 larry-ui 单引擎与明暗双模实施 Phase 5–8。`;
+  try { await navigator.clipboard.writeText(txt); } catch {}
+  const el = document.getElementById('copyToast');
+  el.textContent = '已复制决策摘要';
+  setTimeout(() => { el.textContent = ''; }, 2400);
+}
+
+setInterval(() => {
+  if (state.approvals[0].status === 'pending' && state.stepUpSec > 1) {
+    state.stepUpSec -= 1;
+    document.querySelectorAll('[data-stepup-sec]').forEach(el => {
+      el.textContent = String(state.stepUpSec);
+    });
+  }
+}, 1000);
+
+syncChrome();
+</script>
+</body>
+</html>

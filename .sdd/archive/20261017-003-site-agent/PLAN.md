@@ -93,6 +93,7 @@ and the discovery files returns 200.
 - 2026-10-17 用户反馈：中文页通知图标裂图 → F2；新增「每个链接与图片都能解析」构建测试，变异（改回相对路径）可被抓到
 - DEVIATION: 本迭代按阶段计划直接实施，没有逐任务 spec、未过 sdd-gate；用户在过程中逐项定调与验收，如实记录
 - ARCHIVE: 原地标记收尾，不移入 archive/（同 002，宿主约定）
+- ARCHIVE-MOVE 2026-12-01: 经用户批准统一迁入 `.sdd/archive/20261017-003-site-agent/`。
 E2E: assertion=site 32/32 + 线上冒烟 46/46 green, console clean feel=done（用户线上查看并反馈 F1、F2，均已修复）
 DISTILL: CLAUDE.md items=5（与 002 共用一次沉淀，见 002 PLAN 同名行）
 REPORT: playground=n/a（本迭代无 playground，报告即 reports/delivery.md）buckets=[delivered:7 new:2 sub:1 deferred:3]

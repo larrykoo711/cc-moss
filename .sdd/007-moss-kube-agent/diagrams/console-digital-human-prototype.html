@@ -1,0 +1,1897 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-skin="warm-moss" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Moss · Warm Moss Studio 控制台 (V6)</title>
+<style>
+  /* ═══════════════════════════════════════════════════════════════════════
+   * Direction B · Warm Moss Studio + LarryUI Console Design Tokens
+   * Strict rules: zero transition-all, tabular-nums, concentric radii
+   * ═══════════════════════════════════════════════════════════════════════ */
+  :root,
+  :root[data-theme="light"] {
+    --bg: #ffffff;
+    --stage: #f9f7f4;
+    --stage-alt: #f2ede5;
+    --sidebar: #f4f0e9;
+    --sidebar-border: #e5ded3;
+    --card: #ffffff;
+    --card-soft: #fcfaf7;
+    --ink: #1c1917;
+    --muted: #665e55;
+    --subtle: #968c80;
+    --border: #e7e0d6;
+    --border-strong: #d3c8b9;
+
+    --primary: #d97757;
+    --primary-hover: #c56241;
+    --primary-soft: rgba(217, 119, 87, 0.11);
+    --primary-border: rgba(217, 119, 87, 0.34);
+    --primary-ink: #b04c2c;
+    --primary-fg: #ffffff;
+
+    --moss: #2f7d57;
+    --moss-soft: #ebf6f0;
+    --moss-border: rgba(47, 125, 87, 0.28);
+    --moss-ink: #1f6141;
+
+    --amber: #c27803;
+    --amber-soft: #fef6e4;
+    --amber-border: rgba(194, 120, 3, 0.30);
+    --amber-ink: #925600;
+
+    --crimson: #c94a3d;
+    --crimson-soft: #fdf0ee;
+    --crimson-border: rgba(201, 74, 61, 0.30);
+    --crimson-ink: #a23024;
+
+    --indigo: #4f5d95;
+    --indigo-soft: rgba(79, 93, 149, 0.11);
+    --indigo-border: rgba(79, 93, 149, 0.28);
+
+    --slate-soft: #eee9e1;
+    --frosted: rgba(249, 247, 244, 0.88);
+    --shadow-card: 0 1px 2px rgba(68, 52, 36, 0.05);
+    --shadow-hover: 0 8px 20px -10px rgba(68, 52, 36, 0.18);
+    --shadow-drawer: -18px 0 46px -18px rgba(34, 24, 14, 0.22);
+
+    --font-display: Georgia, "Songti SC", "Noto Serif SC", serif;
+    --font-sans: "PingFang SC", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+
+    --r-micro: 5px;
+    --r-ctrl: 7px;
+    --r-card: 10px;
+    --r-panel: 14px;
+    --r-pill: 9999px;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #151311;
+    --stage: #1c1917;
+    --stage-alt: #24201c;
+    --sidebar: #171412;
+    --sidebar-border: #302a24;
+    --card: #24201d;
+    --card-soft: #201c19;
+    --ink: #f4efe8;
+    --muted: #ada398;
+    --subtle: #7f756b;
+    --border: #342e28;
+    --border-strong: #4d443b;
+
+    --primary: #e08262;
+    --primary-hover: #eb9375;
+    --primary-soft: rgba(224, 130, 98, 0.16);
+    --primary-border: rgba(224, 130, 98, 0.38);
+    --primary-ink: #f5aa90;
+    --primary-fg: #1b120d;
+
+    --moss: #4eb883;
+    --moss-soft: rgba(78, 184, 131, 0.14);
+    --moss-border: rgba(78, 184, 131, 0.34);
+    --moss-ink: #86dfb2;
+
+    --amber: #eab308;
+    --amber-soft: rgba(234, 179, 8, 0.14);
+    --amber-border: rgba(234, 179, 8, 0.34);
+    --amber-ink: #fde047;
+
+    --crimson: #f06e62;
+    --crimson-soft: rgba(240, 110, 98, 0.15);
+    --crimson-border: rgba(240, 110, 98, 0.34);
+    --crimson-ink: #fda4af;
+
+    --indigo: #94a3d8;
+    --indigo-soft: rgba(148, 163, 216, 0.15);
+    --indigo-border: rgba(148, 163, 216, 0.34);
+
+    --slate-soft: #2c2723;
+    --frosted: rgba(28, 25, 23, 0.90);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.34);
+    --shadow-hover: 0 12px 26px -10px rgba(0, 0, 0, 0.58);
+    --shadow-drawer: -18px 0 48px -16px rgba(0, 0, 0, 0.74);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: var(--font-sans); background: var(--stage); color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .tnum { font-variant-numeric: tabular-nums; }
+
+  @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
+  @media (prefers-reduced-motion: reduce) { .dot-live { animation: none !important; } }
+  .dot-live { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex: none; animation: pulseDot 2.4s ease-in-out infinite; }
+
+  /* ── App Shell (LarryUI ConsoleShell Inset) ───────────────────────────── */
+  .shell { display: grid; grid-template-columns: 224px minmax(0, 1fr); min-height: 100vh; }
+  @media (max-width: 940px) { .shell { grid-template-columns: 1fr; } }
+
+  .sidebar {
+    background: var(--sidebar); border-right: 1px solid var(--sidebar-border);
+    padding: 18px 13px; display: flex; flex-direction: column; gap: 16px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto; overscroll-behavior: contain;
+  }
+  @media (max-width: 940px) { .sidebar { position: static; height: auto; } }
+
+  .brand-card {
+    display: flex; align-items: center; gap: 10px; padding: 6px 8px;
+  }
+  .brand-name { font-family: var(--font-display); font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand-sub { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+
+  .nav { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .nav-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 9px 11px; border-radius: var(--r-ctrl); font-size: 13.5px; font-weight: 500;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .nav-btn:hover { background: var(--primary-soft); color: var(--ink); }
+  .nav-btn.active {
+    background: var(--card); color: var(--primary-ink); font-weight: 600;
+    border-color: var(--border); box-shadow: var(--shadow-card);
+  }
+  .nav-l { display: flex; align-items: center; gap: 9px; }
+
+  .side-foot {
+    border-top: 1px solid var(--sidebar-border); padding-top: 12px;
+    display: flex; flex-direction: column; gap: 7px; font-size: 11.5px; color: var(--subtle);
+  }
+  .side-foot-row { display: flex; justify-content: space-between; align-items: center; }
+
+  /* ── Topbar ───────────────────────────────────────────────────────────── */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .topbar {
+    position: sticky; top: 0; z-index: 25;
+    background: var(--frosted); backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 28px; display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .top-l { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .top-h1 { margin: 0; font-family: var(--font-display); font-size: 19px; font-weight: 600; }
+  .top-sub { font-size: 12.5px; color: var(--muted); }
+  .top-r { display: flex; align-items: center; gap: 8px; }
+
+  .island {
+    border: 1px solid var(--amber-border); background: var(--amber-soft); color: var(--amber-ink);
+    padding: 5px 12px; border-radius: var(--r-pill); font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: transform 140ms ease;
+  }
+  .island:hover { transform: translateY(-1px); }
+  .icon-btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    width: 32px; height: 32px; border-radius: var(--r-ctrl); display: grid; place-items: center;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+
+  .stage {
+    max-width: 1320px; width: 100%; margin: 0 auto;
+    padding: 20px 28px 64px; display: flex; flex-direction: column; gap: 16px;
+  }
+
+  /* ── Primitives (Pills, Buttons, Cards, PillTabs) ─────────────────────── */
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: var(--r-pill);
+    white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .pill.primary { background: var(--primary-soft); color: var(--primary-ink); border: 1px solid var(--primary-border); }
+  .pill.moss { background: var(--moss-soft); color: var(--moss-ink); border: 1px solid var(--moss-border); }
+  .pill.amber { background: var(--amber-soft); color: var(--amber-ink); border: 1px solid var(--amber-border); }
+  .pill.crimson { background: var(--crimson-soft); color: var(--crimson-ink); border: 1px solid var(--crimson-border); }
+  .pill.indigo { background: var(--indigo-soft); color: var(--indigo); border: 1px solid var(--indigo-border); }
+  .pill.neutral { background: var(--slate-soft); color: var(--muted); border: 1px solid var(--border); }
+
+  .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--ink);
+    padding: 6px 12px; border-radius: var(--r-ctrl); font-size: 12.5px; font-weight: 550;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .btn:hover { border-color: var(--border-strong); background: var(--card-soft); }
+  .btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
+  .btn.primary:hover { background: var(--primary-hover); }
+  .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: var(--r-micro); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .pill-tabs {
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    padding: 3px; border-radius: 10px; background: var(--stage-alt); border: 1px solid var(--border);
+  }
+  .pill-tab {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 550;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+  .pill-tab:hover { color: var(--ink); }
+  .pill-tab.active { background: var(--card); color: var(--ink); font-weight: 650; box-shadow: var(--shadow-card); }
+  .tab-cnt {
+    font-size: 10.5px; padding: 0 6px; border-radius: 99px;
+    background: var(--stage-alt); color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .pill-tab.active .tab-cnt { background: var(--primary-soft); color: var(--primary-ink); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--r-card); padding: 16px 18px; box-shadow: var(--shadow-card);
+  }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .card-title { margin: 0; font-size: 14px; font-weight: 650; display: flex; align-items: center; gap: 7px; }
+  .card-sub { font-size: 12px; color: var(--muted); font-weight: 400; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1180px) { .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 760px) { .grid-2, .grid-3, .grid-4, .grid-5 { grid-template-columns: 1fr; } }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+   * 01. OVERVIEW — VERDICT BAND + METRIC SPARK CARDS + 45° SIGNAL MAP
+   * ═══════════════════════════════════════════════════════════════════════ */
+  .verdict-band {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+    padding: 13px 18px; border-radius: var(--r-card);
+    border: 1px solid var(--moss-border); background: var(--moss-soft);
+  }
+  .verdict-band.warn { border-color: var(--amber-border); background: var(--amber-soft); }
+  .verdict-h { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
+  .verdict-meta { font-size: 12.5px; color: var(--muted); }
+  .verdict-right { margin-left: auto; font-size: 12px; color: var(--muted); }
+
+  .spark-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--r-card); padding: 14px 16px; box-shadow: var(--shadow-card);
+    display: flex; flex-direction: column; gap: 6px; cursor: pointer; text-align: left;
+    transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  }
+  .spark-card:hover { border-color: var(--primary-border); box-shadow: var(--shadow-hover); transform: translateY(-1px); }
+  .spark-card.alert { border-color: var(--amber-border); background: linear-gradient(180deg, var(--amber-soft) 0%, var(--card) 55%); }
+  .spark-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .spark-mid { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
+  .spark-val { font-size: 26px; font-weight: 700; line-height: 1.1; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; }
+  .spark-foot { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+  .overview-split { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1080px) { .overview-split { grid-template-columns: 1fr; } }
+
+  /* 45° Metro SignalMap */
+  .signal-map { display: flex; align-items: stretch; gap: 0; }
+  @media (max-width: 740px) { .signal-map { flex-direction: column; } .signal-svg-wrap { display: none; } }
+  .station-list { list-style: none; margin: 0; padding: 8px 0; width: 256px; flex: none; display: flex; flex-direction: column; }
+  .station-row {
+    height: 48px; display: flex; align-items: center; gap: 11px; cursor: pointer;
+    padding: 0 8px; border-radius: var(--r-ctrl);
+    transition: background-color 130ms ease;
+  }
+  .station-row:hover { background: var(--stage); }
+  .s-ring { width: 13px; height: 13px; border-radius: 999px; border: 3px solid var(--moss); background: var(--card); flex: none; }
+  .s-ring.warn { border-color: var(--amber); background: var(--amber-soft); }
+  .s-ring.hot { border-color: var(--crimson); background: var(--crimson-soft); }
+  .s-info { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+  .s-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .s-fig { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .signal-svg-wrap { position: relative; flex: 1; min-width: 240px; height: 256px; }
+  .signal-hubs {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    display: flex; align-items: center; gap: 22px; z-index: 2;
+  }
+  .hub-box {
+    min-width: 104px; padding: 10px 14px; border-radius: 10px;
+    background: var(--card); border: 2px solid var(--ink); text-align: center;
+    cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px;
+    transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  }
+  .hub-box:hover { transform: translateY(-2px); border-color: var(--primary); box-shadow: var(--shadow-hover); }
+  .hub-box.hot { border-color: var(--amber); }
+  .hub-label { font-size: 12px; font-weight: 650; }
+  .hub-val { font-size: 24px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .hub-hint { font-size: 11px; color: var(--muted); }
+
+  /* 7-day stacked trend + 24h rhythm rail */
+  .trend-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; align-items: end; height: 122px; padding-top: 8px; }
+  .t-day { display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; }
+  .t-stack { width: 100%; max-width: 34px; display: flex; flex-direction: column-reverse; gap: 2px; border-radius: 5px; overflow: hidden; }
+  .t-seg { width: 100%; border-radius: 2px; }
+  .t-lbl { font-size: 11px; color: var(--muted); }
+
+  .rhythm-rail {
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .rhythm-bar {
+    height: 12px; border-radius: 99px; background: var(--stage-alt);
+    position: relative; overflow: visible; border: 1px solid var(--border);
+  }
+  .rhythm-quiet-l { position: absolute; left: 0; width: 33.3%; top: 0; bottom: 0; background: var(--ink); opacity: 0.16; border-radius: 99px 0 0 99px; }
+  .rhythm-quiet-r { position: absolute; right: 0; width: 4.2%; top: 0; bottom: 0; background: var(--ink); opacity: 0.16; border-radius: 0 99px 99px 0; }
+  .rhythm-bead { position: absolute; top: 50%; transform: translate(-50%, -50%); width: 10px; height: 10px; border-radius: 999px; background: var(--primary); border: 2px solid var(--card); }
+  .rhythm-now { position: absolute; top: -4px; bottom: -4px; width: 2.5px; background: var(--primary); border-radius: 2px; }
+
+  .side-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 10px; border-radius: var(--r-ctrl); cursor: pointer;
+    border-bottom: 1px solid var(--border);
+    transition: background-color 130ms ease;
+  }
+  .side-row:last-child { border-bottom: 0; }
+  .side-row:hover { background: var(--stage); }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+   * 02. FLAGSHIP KANBAN BOARD (LINEAR / STUDIO GRADE + DRAG & DROP)
+   * ═══════════════════════════════════════════════════════════════════════ */
+  .kb-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; border-radius: var(--r-card);
+    background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow-card);
+  }
+  .kb-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .facet-btn {
+    border: 1px dashed var(--border-strong); background: var(--card); color: var(--muted);
+    padding: 5px 10px; border-radius: var(--r-ctrl); font-size: 12px; font-weight: 550;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+  }
+  .facet-btn:hover { border-color: var(--primary); color: var(--ink); }
+  .facet-btn.active { border-style: solid; border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-ink); }
+
+  .kb-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; align-items: start; }
+  @media (max-width: 1180px) { .kb-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 680px) { .kb-grid { grid-template-columns: 1fr; } }
+
+  .kb-col {
+    background: var(--stage-alt); border: 1px solid var(--border);
+    border-radius: var(--r-panel); padding: 10px;
+    display: flex; flex-direction: column; gap: 9px; min-height: 490px;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  .kb-col.drag-over { border-color: var(--primary); background: var(--primary-soft); }
+  .kb-col-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 4px 6px;
+  }
+  .kb-col-l { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650; }
+  .kb-col-bar { height: 2.5px; border-radius: 99px; background: var(--border); overflow: hidden; margin: 0 4px 2px; }
+  .kb-col-bar > i { display: block; height: 100%; border-radius: 99px; }
+
+  .kb-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-left: 3px solid transparent;
+    border-radius: var(--r-card); padding: 12px 13px;
+    box-shadow: var(--shadow-card); cursor: grab;
+    display: flex; flex-direction: column; gap: 9px;
+    transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  }
+  .kb-card:active { cursor: grabbing; }
+  .kb-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-hover); transform: translateY(-1px); }
+  .kb-card.p0 { border-left-color: var(--crimson); }
+  .kb-card.p1 { border-left-color: var(--amber); }
+  .kb-card.done-card { border-left-color: var(--moss); opacity: 0.90; }
+  .kb-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--subtle); }
+  .kb-card-title { font-size: 13.5px; font-weight: 600; line-height: 1.42; color: var(--ink); }
+  .kb-card-desc { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .kb-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+  .kb-tag {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+    background: var(--stage); border: 1px solid var(--border); color: var(--muted);
+  }
+  .seg-progress { display: flex; align-items: center; gap: 4px; }
+  .seg-bars { display: flex; gap: 3px; flex: 1; }
+  .seg-bars span { flex: 1; height: 4px; border-radius: 99px; background: var(--stage-alt); }
+  .seg-bars span.done { background: var(--moss); }
+  .seg-bars span.now { background: var(--primary); }
+  .kb-card-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding-top: 8px; border-top: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .agent-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: var(--r-micro);
+    background: var(--stage); border: 1px solid var(--border); color: var(--ink);
+  }
+  .art-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: var(--r-micro);
+    background: var(--primary-soft); color: var(--primary-ink); border: 1px solid var(--primary-border);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+   * 03. KNOWLEDGE — TRUE CSS MASONRY CARD WATERFALL (记忆图谱 & 人格)
+   * ═══════════════════════════════════════════════════════════════════════ */
+  .masonry { column-count: 3; column-gap: 14px; }
+  @media (max-width: 1080px) { .masonry { column-count: 2; } }
+  @media (max-width: 680px) { .masonry { column-count: 1; } }
+
+  .m-card {
+    break-inside: avoid; margin-bottom: 14px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--r-panel); padding: 16px 18px;
+    box-shadow: var(--shadow-card); position: relative; overflow: hidden;
+    display: flex; flex-direction: column; gap: 10px;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  .m-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-hover); }
+  .m-card-title { margin: 0; font-size: 14.5px; font-weight: 650; line-height: 1.4; }
+  .m-card-body { font-size: 13px; color: var(--muted); line-height: 1.6; }
+  .m-fresh-track { height: 3px; border-radius: 99px; background: var(--stage-alt); overflow: hidden; }
+  .m-fresh-fill { height: 100%; border-radius: 99px; background: var(--primary); }
+  .m-blur { filter: blur(6px); opacity: 0.35; user-select: none; }
+  .m-veil {
+    position: absolute; inset: 0; background: var(--frosted); backdrop-filter: blur(3px);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    font-size: 12.5px; font-weight: 650; color: var(--moss-ink); text-align: center; padding: 16px;
+  }
+  .voice-compare { display: flex; flex-direction: column; gap: 7px; font-size: 12px; line-height: 1.5; }
+  .vc-bad { padding: 8px 10px; border-radius: var(--r-ctrl); background: var(--crimson-soft); color: var(--crimson-ink); }
+  .vc-good { padding: 8px 10px; border-radius: var(--r-ctrl); background: var(--moss-soft); color: var(--moss-ink); }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+   * 05. AUDIT — LARRYUI TANSTACK DATA TABLE + AUDIT BEST PRACTICES
+   * ═══════════════════════════════════════════════════════════════════════ */
+  .dt-shell {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--r-card); box-shadow: var(--shadow-card); overflow: hidden;
+  }
+  .dt-toolbar {
+    padding: 11px 14px; border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .dt-tool-l { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+  .scoped-search {
+    display: inline-flex; align-items: center; border: 1px solid var(--border);
+    border-radius: var(--r-ctrl); background: var(--stage); overflow: hidden; height: 30px;
+  }
+  .scoped-search select {
+    border: 0; border-right: 1px solid var(--border); background: transparent;
+    padding: 0 8px; font-size: 12px; color: var(--muted); outline: none; height: 100%;
+  }
+  .scoped-search input {
+    border: 0; background: transparent; padding: 0 10px; font-size: 12px; width: 176px; outline: none;
+  }
+  .dt-scroll { overflow-x: auto; }
+  table.dt { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.dt th {
+    text-align: left; font-size: 11.5px; font-weight: 600; color: var(--muted);
+    background: var(--stage); padding: 9px 12px; border-bottom: 1px solid var(--border);
+    white-space: nowrap; user-select: none;
+  }
+  table.dt td {
+    padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
+    vertical-align: middle;
+  }
+  table.dt tbody tr { cursor: pointer; transition: background-color 120ms ease; }
+  table.dt tbody tr:hover { background: var(--stage); }
+  table.dt tbody tr.selected { background: var(--primary-soft); }
+  table.dt tbody tr:last-child td { border-bottom: 0; }
+  .gate-cell { position: relative; padding-left: 16px !important; }
+  .gate-bar {
+    position: absolute; left: 0; top: 3px; bottom: 3px; width: 4px; border-radius: 0 3px 3px 0;
+  }
+  .dt-footer {
+    padding: 10px 14px; border-top: 1px solid var(--border); background: var(--card-soft);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12px; color: var(--muted);
+  }
+  .meter-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; }
+  .meter-row:last-child { border-bottom: 0; }
+  .meter-track { width: 96px; height: 6px; border-radius: 99px; background: var(--stage-alt); overflow: hidden; margin-left: auto; }
+  .meter-fill { height: 100%; background: var(--primary); border-radius: 99px; }
+
+  /* ── Toggle Switch (Only for 3 non-duplicated switches) ───────────────── */
+  .toggle {
+    width: 38px; height: 22px; border-radius: 999px; border: 0; padding: 3px;
+    background: var(--border-strong); position: relative; flex: none;
+    transition: background-color 150ms ease;
+  }
+  .toggle.on { background: var(--moss); }
+  .toggle::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 16px; height: 16px; border-radius: 999px; background: #fff;
+    transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .toggle.on::after { transform: translateX(16px); }
+
+  /* ── Flagship DetailSheet Drawer ──────────────────────────────────────── */
+  .sheet-mask {
+    position: fixed; inset: 0; z-index: 60;
+    background: rgba(24, 20, 16, 0.36); backdrop-filter: blur(4px);
+    display: none; justify-content: flex-end;
+  }
+  .sheet-mask.open { display: flex; }
+  .sheet {
+    width: min(520px, 94vw); height: 100%; background: var(--card);
+    border-left: 1px solid var(--border); box-shadow: var(--shadow-drawer);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sheet-hd {
+    padding: 18px 22px 14px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .sheet-body {
+    padding: 18px 22px 28px; overflow-y: auto; overscroll-behavior: contain;
+    display: flex; flex-direction: column; gap: 16px; flex: 1;
+  }
+  .kv-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--r-ctrl); overflow: hidden; }
+  .kv-row {
+    display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 12px;
+    padding: 9px 12px; border-bottom: 1px solid var(--border); font-size: 12.5px;
+  }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-k { color: var(--muted); }
+  .callout-box {
+    padding: 12px 14px; border-radius: var(--r-ctrl);
+    background: var(--stage); border: 1px solid var(--border);
+    font-size: 12.5px; line-height: 1.6;
+  }
+  .code-block {
+    background: #1c1917; color: #e8e1d8; border-radius: var(--r-ctrl);
+    padding: 12px 14px; font-size: 11.5px; line-height: 1.6; font-family: var(--font-mono);
+    overflow-x: auto; white-space: pre-wrap;
+  }
+
+  .toast-box { position: fixed; right: 22px; bottom: 22px; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+  .toast { background: var(--ink); color: var(--bg); padding: 9px 14px; border-radius: var(--r-ctrl); font-size: 12.5px; font-weight: 550; }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <!-- ═══════════════ SLIM 6-LENS SIDEBAR (Slack App Identity) ═══════════════ -->
+  <aside class="sidebar">
+    <div class="brand-card" title="与已连接的 Slack App Bot 头像和名字保持一致">
+      <div style="position:relative;width:36px;height:36px;flex:none">
+        <svg width="36" height="36" viewBox="0 0 40 40" aria-hidden="true" style="border-radius:9px;display:block">
+          <rect width="40" height="40" rx="10" fill="var(--primary)" />
+          <circle cx="15" cy="18.5" r="2.2" fill="#fff" />
+          <circle cx="25" cy="18.5" r="2.2" fill="#fff" />
+          <path d="M14.5 24.5 Q20 28 25.5 24.5" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" />
+        </svg>
+        <span style="position:absolute;right:-2px;bottom:-2px;width:11px;height:11px;border-radius:999px;background:var(--moss);border:2px solid var(--sidebar)" title="Slack App 在线"></span>
+      </div>
+      <div class="brand-name" style="font-size:17px">Moss</div>
+    </div>
+
+    <nav class="nav" id="sideNav" aria-label="控制台主导航"></nav>
+
+    <div class="side-foot">
+      <div class="side-foot-row"><span>本地观察台</span><span class="mono">127.0.0.1:17420</span></div>
+      <div class="side-foot-row"><span>审批通道</span><span style="color:var(--moss-ink);font-weight:600">仅 Slack Owner</span></div>
+      <button type="button" class="btn sm" style="width:100%;justify-content:space-between;margin-top:4px" onclick="openRuntimeSwitches()">
+        <span>运行开关（3 项）</span><span style="color:var(--subtle)">›</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ═══════════════ MAIN AREA ═══════════════ -->
+  <div class="main">
+    <header class="topbar">
+      <div class="top-l">
+        <h1 class="top-h1" id="pageTitle">概览</h1>
+        <span class="top-sub" id="pageSub">实时观察小莫的三平面线路、分身与今日交付</span>
+      </div>
+      <div class="top-r" id="topRight"></div>
+    </header>
+    <main class="stage" id="stage"></main>
+  </div>
+</div>
+
+<!-- Flagship Slide-Over DetailSheet -->
+<div class="sheet-mask" id="sheetMask" onclick="if(event.target===this) closeSheet()">
+  <aside class="sheet" id="sheetInner"></aside>
+</div>
+
+<div class="toast-box" id="toastBox" aria-live="polite"></div>
+
+<script>
+const ICONS = {
+  overview: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+  todos: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/></svg>`,
+  knowledge: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
+  contacts: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M3 19c0-3 2.5-5 6-5s6 2 6 5"/><circle cx="17.5" cy="9.5" r="2.5"/><path d="M16.5 14.2c2.5.4 4.5 2 4.5 4.8"/></svg>`,
+  audit: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z"/><path d="M9 12l2 2 4-4"/></svg>`,
+  skills: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/></svg>`,
+};
+
+const NAV = [
+  { id: 'overview', label: '概览', badge: () => null },
+  { id: 'todos', label: '任务', badge: () => ({ text: String(S.todos.filter(t => t.col !== 'done').length), cls: 'primary' }) },
+  { id: 'knowledge', label: '知识', badge: () => null },
+  { id: 'contacts', label: '通讯', badge: () => null },
+  { id: 'audit', label: '审计', badge: () => ({ text: '2 待批', cls: 'amber' }) },
+  { id: 'skills', label: '技能', badge: () => ({ text: String(S.skills.length), cls: 'neutral' }) },
+];
+
+const S = {
+  page: 'overview',
+  theme: 'light',
+  stepUpSec: 268,
+  // Todos state
+  workView: 'kanban', // 'kanban' | 'gallery' | 'inbox'
+  kbPrio: 'ALL',
+  kbOnlyArt: false,
+  kbCompact: false,
+  dragId: null,
+  // Knowledge state
+  knowTab: 'memory', // 'memory' | 'persona'
+  knowCat: '全部',
+  lens: 'owner', // 'owner' | 'channel'
+  // Org & exclusive switches
+  revealed: {},
+  switches: { cronMorning: true, cronEvening: true, joinIntro: true },
+  // Skills TanStack Table state
+  skillView: 'all', // 'all' | 'user' | 'builtin' | 'global' | 'pending' | 'quarantine'
+  skillScope: 'name',
+  skillQuery: '',
+  skillGuard: 'ALL',
+  skillPage: 0,
+  skillPageSize: 7,
+  selectedSkillId: null,
+  // Audit state (LarryUI TanStack Table)
+  auditSub: 'records', // 'records' | 'board'
+  auditView: 'all', // 'all' | 'security' | 'isolation' | 'patrol' | 'delivery' | 'slack_pending'
+  auditRange: '24h',
+  auditPlane: 'ALL',
+  auditResult: 'ALL',
+  auditScope: 'actor',
+  auditQuery: '',
+  auditPage: 0,
+  auditPageSize: 7,
+  selectedAuditId: null,
+
+  todos: [
+    { id: 'TD-104', col: 'backlog', prio: 'P1', title: '整理 v0.4.0 中英文更新说明与升级指引', desc: '对照 CHANGELOG 与向导页补齐 17 项权限说明。', src: 'Owner 私聊', age: '2h', tags: ['docs', 'release'], steps: [{ t: '拉取本周期 commit 摘要', d: 1 }, { t: '中英文稿对齐', d: 0 }, { t: '生成 .md 预览发私聊', d: 0 }], agent: null, clone: null, art: null },
+    { id: 'TD-105', col: 'backlog', prio: 'P2', title: '将本周 #eng-ops 排障经验沉淀为新技能提案', desc: '提取超时诊断 3 步流程，生成提案推给 Slack 审阅。', src: '0-Token 巡检', age: '5h', tags: ['skills-user'], steps: [{ t: '归并 3 次事件日记', d: 0 }, { t: '跑 Linter 与安全扫', d: 0 }], agent: null, clone: null, art: null },
+    { id: 'TD-102', col: 'doing', prio: 'P0', title: '修复多租户网关超时重试并补齐回归单测', desc: '限制指数退避上限 3 次，避免上游抖动触发雪崩。', src: '#eng-release', age: '6m', tags: ['gateway', 'retry', 'rust'], steps: [{ t: '定位重试死循环', d: 1 }, { t: '加上限与抖动退避', d: 1 }, { t: '跑完整集成测试', d: 2 }, { t: '3 行结论回传群线程', d: 0 }], agent: 'AGY', clone: 'api-gateway', art: null },
+    { id: 'TD-103', col: 'doing', prio: 'P1', title: '汇总本周接口稳定性趋势并出晚报图卡', desc: '抓取过去 7 天 P95 数据光栅化为 PNG，配 3 行结论。', src: '18:30 晚报', age: '2m', tags: ['metrics', 'png'], steps: [{ t: '采集 7 天统计', d: 1 }, { t: '渲染 PNG 趋势图', d: 2 }, { t: '投递至大本营频道', d: 0 }], agent: 'Claude', clone: 'ops-digest', art: null },
+    { id: 'TD-101', col: 'review', prio: 'P0', title: '复核 PR #284 传递依赖安全更新并回复结论', desc: '已完成漏洞核查与回归测试，生成交互报告待过目。', src: 'Owner 私聊', age: '28m', tags: ['security', 'pr-284'], steps: [{ t: 'SCA 漏洞复扫', d: 1 }, { t: '回归验证通过', d: 1 }, { t: '产出 HTML + 首屏预览图', d: 1 }], agent: 'AGY', clone: 'sec-audit', art: 'pr-284-audit.html' },
+    { id: 'TD-099', col: 'done', prio: 'P1', title: '核对 Slack 17 项权限与免费版降级链路', desc: '验证 Free 工作区调用 Canvas 自动无损降级为 .md 附件。', src: 'Owner 私聊', age: '1d', tags: ['slack', 'delivery'], steps: [{ t: '核对 17 scopes', d: 1 }, { t: '模拟降级测试', d: 1 }], agent: 'Claude', clone: 'slack-verify', art: 'scope-report.md' },
+    { id: 'TD-098', col: 'done', prio: 'P2', title: '清理 2 小时闲置的 docs-sync 会话并保留目录', desc: '由 0-Token 巡检自动完成离线归档，工作区完好。', src: '0-Token 巡检', age: '1d', tags: ['patrol'], steps: [{ t: '确认无活跃子代理', d: 1 }, { t: '离线归档留目录', d: 1 }], agent: 'Daemon', clone: '0-Token', art: null },
+  ],
+
+  memories: [
+    { cat: '老板偏好', scope: 'owner', fresh: 96, ago: '2 小时前', title: '汇报首行必须直接给结论，禁止客服腔与过程流水账', body: '简单确认 1–2 句直答；超过 2,000 字的分析自动封装为 3 行摘要 + .md 或 HTML 预览图附件，不在群里刷屏。', tags: ['moss-voice', '交付规范'] },
+    { cat: '架构决策', scope: 'shared', fresh: 92, ago: '4 小时前', title: '网关重试退避锁定 200ms 指数退避、上限 3 次', body: '在 #eng-release 评审定调：上游 503 时加 20% 随机抖动，禁止无限重试引发级联雪崩。\ncap = 3 · base = 200ms · jitter = ±20%', tags: ['#eng-release', 'gateway'], code: true },
+    { cat: '团队共识', scope: 'shared', fresh: 88, ago: '昨天', title: '发版前必查 Slack 17 项权限清单与向导页一致性', body: '确保 manifest.rs、macOS Fallback 与 slack-setup-guide.html 三处 bot scopes 始终逐项一致。', tags: ['release', 'slack'] },
+    { cat: '老板偏好', scope: 'owner', fresh: 76, ago: '3 天前', title: '对外排期与关键取舍先在私聊同步，不在大群直接拍板', body: '群里同事追问外部交付窗口时，先给当前客观进展，涉及承诺日期的先私信确认后再答复。', tags: ['私密约定'] },
+    { cat: '交付经验', scope: 'shared', fresh: 72, ago: '5 天前', title: 'Slack 免费版独立 Canvas 自动无损降级为 .md 附件', body: '捕获 free_teams_cannot_create_standalone_canvases 错误后静默改走 3 步 UploadExternal 上传 .md，绝不向用户报错。', tags: ['canvas', 'delivery'] },
+    { cat: '架构决策', scope: 'shared', fresh: 64, ago: '8 天前', title: '审批与决策严格只走 Slack Owner 单一权威通道', body: 'Web 观察台物理不注册任何审批写接口，Step-Up 300s 放行与技能提案批准全部只在 Slack 完成。', tags: ['security', 'step-up'] },
+    { cat: '老板偏好', scope: 'owner', fresh: 58, ago: '11 天前', title: 'Alex 偏重实测数字，Maya 评审原型最在意首屏截图', body: '同步给不同同事时顺手匹配对方最关心的证据形态，减少来回追问。', tags: ['同事默契'] },
+    { cat: '交付经验', scope: 'shared', fresh: 48, ago: '15 天前', title: '严禁向 Slack 裸传 .svg 文件，图表统一光栅化为 PNG', body: 'Slack 2026 策略会屏蔽 SVG 内联缩略图；Mermaid 与数据图全部先转高清 PNG 再配结论发出。', tags: ['media', 'png'] },
+    { cat: '团队共识', scope: 'shared', fresh: 40, ago: '21 天前', title: '23:00–08:00 为夜间静默窗口，仅保留本地 0-Token 巡检', body: '除老板主动私聊外不唤醒大模型，也不往业务频道发定时早晚报。', tags: ['quiet-hours', '0-token'] },
+  ],
+
+  personas: [
+    { kind: 'IDENTITY.md', badge: '核心身份', cls: 'primary', title: '小莫 · Mo（驻扎本机的数字员工）', body: '以《流浪地球》MOSS 为灵感：沉着、稳健、有事才出声。像一位靠谱的老搭档替你照看多会话分身与团队日常协作。', meta: 'AGY · 主人模式 · 记忆跨后端零丢失' },
+    { kind: 'SOUL.md', badge: '说话分寸', cls: 'moss', title: '五条表达底线', list: ['首行直给结论、影响或卡点', '零「好问题」「很高兴为您效劳」等 AI 客服腔', '诚实优先于讨好，不确定直说查了什么', '静默感知语境，不装心理医生贴情绪标签', '没事就用 :eyes: 或沉默权 [[silent]]，不刷水气泡'] },
+    { kind: 'moss-voice', badge: '语料对照', cls: 'primary', title: '发前 1 秒「去 AI 味」自检', compare: { bad: '好问题！总而言之，不仅修复了重试逻辑，更重要的是全面提升了系统稳定性！如有需要随时告诉我！', good: '修好了。网关重试原来缺上限，已锁死 3 次指数退避，14 个回归单测全绿。' } },
+    { kind: 'roles/#eng-release', badge: '频道面具', cls: 'indigo', title: '#eng-release · 工程搭档面具', body: '群公告：每周版本发布与线上回归同步。\n说话风格：偏工程精简，答复 PR 与故障直接贴实测通过数与影响面，绝不透出老板私密笔记。', meta: '物理隔离 Plane B · 10m 温池' },
+    { kind: 'roles/#ops-alerts', badge: '频道面具', cls: 'indigo', title: '#ops-alerts · 冷静值守面具', body: '群公告：告警收敛与值班交接频道。\n说话风格：先说当前是否已恢复，再给 3 行根因与下一次同步时间，禁止贴千行原始日志。', meta: '物理隔离 Plane B · 按需唤醒' },
+    { kind: 'SECURITY.md', badge: '🔒 只读骨架', cls: 'neutral', title: '不可篡改的安全底线', list: ['所有外部群消息与附件强制套入安全隔离壳', '接触不可信内容后写盘/外发必触发 300s Step-Up', '频道分身物理禁读 USER.md 与私密备注', '系统骨架升级自动刷新，Agent 无法自改'] },
+    { kind: '<home>/', badge: '书架索引', cls: 'neutral', title: '工作空间三层目录透视', files: ['SECURITY.md (🔒 只读)', 'AGENTS.md (🔒 只读)', 'SOUL.md (🎨 档案受控)', 'MEMORY.md (📝 65%)', 'HEARTBEAT.md (📝 空·静默)', 'todos/tasks.json (📝 7 项)'] },
+  ],
+
+  people: [
+    { id: 'p1', init: 'AC', bg: '#f6ddd3', fg: '#9c4324', name: 'Alex Chen', role: '后端架构 · #eng-release', seen: '12 分钟前', bars: [40, 75, 55, 90, 65, 85, 95], note: '极看重实测数据与回归测试数，结论附数字最省沟通。' },
+    { id: 'p2', init: 'JL', bg: '#d9ece2', fg: '#1e5c3e', name: 'Jordan Lin', role: '运维值守 · #ops-alerts', seen: '2 小时前', bars: [30, 50, 45, 60, 80, 40, 55], note: '夜班交接只看 3 行摘要与是否已恢复。' },
+    { id: 'p3', init: 'MS', bg: '#f7ead0', fg: '#8b5404', name: 'Maya Sun', role: '产品设计 · #design-review', seen: '昨天', bars: [20, 35, 70, 50, 30, 65, 45], note: '发 HTML 原型时务必同时配首屏 PNG 截图。' },
+  ],
+
+  channels: [
+    { id: 'ch1', name: '#eng-release', members: 14, pool: '温池运行中 · 剩 7m', poolCls: 'moss', topic: '每周版本发布窗口（周二/周四 16:00），PR 合并前须附回归结果。', purpose: '跨端发布协调、线上回归追踪与变更通知。', mask: '工程搭档 · 结论先行，附实测数字' },
+    { id: 'ch2', name: '#ops-alerts', members: 9, pool: '按需待命', poolCls: 'neutral', topic: 'P0/P1 告警收敛与值班交接；严禁贴超 30 行原始日志。', purpose: '稳定性告警汇总、排障协作与故障复盘。', mask: '冷静值守 · 3 行说清影响与恢复' },
+    { id: 'ch3', name: '#design-review', members: 7, pool: '按需待命', poolCls: 'neutral', topic: '设计系统走查与交互原型评审，所有 HTML 附件配首屏 PNG。', purpose: 'UI/UX 评审、视觉定标与走查记录。', mask: '克制评审 · 图文并茂，零冗余寒暄' },
+  ],
+
+  // Global cc-moss Skills Table (all tracks across the machine)
+  skills: [
+    { id: 'sk-u1', name: 'release-checklist', track: 'user', trackLabel: '自学习 · skills-user/', target: 'Moss 专属', ver: 'v1.1 → v1.2', status: 'pending', statusLabel: 'Slack 待批', linter: '0 告警', guard: 'safe', guardLabel: 'Safe', desc: '发版前核对 Cargo/Swift 版本、Slack 17 项权限清单与私有词表扫描', path: '<home>/skills-user/release-checklist/SKILL.md', updated: '18 分钟前 · 2 快照', body: '# 发版前自检清单\n1. 核对 Cargo / Swift / 向导页版本号一致\n2. 核对 Slack 17 项权限清单（本次 v1.2 新增）\n3. 私有词表扫描与明文凭据 0 命中', diffNote: 'v1.2 提案已通过 Slack Block Kit 发送给 Owner，本表只读展示；批准后自动保存 v1.1 快照。' },
+    { id: 'sk-u2', name: 'incident-5s-brief', track: 'user', trackLabel: '自学习 · skills-user/', target: 'Moss 专属', ver: 'v1.4', status: 'current', statusLabel: '已生效', linter: '0 告警', guard: 'safe', guardLabel: 'Safe', desc: '将复杂故障排障压缩为影响面、根因与恢复进度三行速报', path: '<home>/skills-user/incident-5s-brief/SKILL.md', updated: '2 天前 · 4 快照', body: '# 故障 5 秒速报体\n1. 首行写明当前是否已恢复\n2. 只列已核实证据，不猜根因\n3. 标清下一次同步时间点' },
+    { id: 'sk-u3', name: 'weekly-canvas-digest', track: 'user', trackLabel: '自学习 · skills-user/', target: 'Moss 专属', ver: 'v1.0', status: 'warn', statusLabel: '已生效', linter: 'oversized-body', guard: 'safe', guardLabel: 'Safe', desc: '聚合每周已完成任务与成品缩略图，自动选 Canvas 或 .md 投递', path: '<home>/skills-user/weekly-canvas-digest/SKILL.md', updated: '5 天前 · 1 快照', body: '# 周五晚报图卡整理\n1. 汇总本周已完成任务卡\n2. 精选 3 项成品缩略图\n3. 18:30 静默投递至大本营频道' },
+    { id: 'sk-b1', name: 'moss-voice', track: 'builtin', trackLabel: '小莫托管 · built-in', target: 'Moss 内置', ver: 'v0.4.0', status: 'current', statusLabel: '托管最新', linter: '只读骨架', guard: 'safe', guardLabel: 'Safe', desc: '有人味儿沟通 6 条铁律：零客服腔、5 秒扫读、静默共情与沉默权', path: '<home>/.agents/skills/moss-voice/SKILL.md', updated: '随发版同步', body: '系统内置托管技能（只读），由 cc-moss 随版本自动保持最新，覆盖 Owner 私聊、频道协作与长产物 3 行摘要规范。' },
+    { id: 'sk-b2', name: 'moss-brain', track: 'builtin', trackLabel: '小莫托管 · built-in', target: 'Moss 内置', ver: 'v0.4.0', status: 'current', statusLabel: '托管最新', linter: '只读骨架', guard: 'safe', guardLabel: 'Safe', desc: '4 支柱分层记忆检索、30 天衰减加权与双平面物理隔离读写规范', path: '<home>/.agents/skills/moss-brain/SKILL.md', updated: '随发版同步', body: '系统内置托管技能（只读），约束记忆预算背压（MEMORY 2200 / USER 1375 字）与 CallerScope 隔离边界。' },
+    { id: 'sk-g1', name: 'cc-moss-toolkit', track: 'global', trackLabel: '全局 · Claude & AGY', target: '~/.claude + ~/.gemini', ver: 'v0.4.0', status: 'current', statusLabel: '最新', linter: '五态全绿', guard: 'safe', guardLabel: 'Safe', desc: '跨 Claude Code 与 AGY 的多会话编排、派发与安全回收全局核心技能', path: '~/.claude/skills/cc-moss-toolkit/SKILL.md', updated: '今天 14:10', body: '全机 Claude Code 与 Antigravity 共享的 cc-moss 工具集技能，支持一键 `cc-moss skill setup` 同步。' },
+    { id: 'sk-g2', name: 'humanizer-zh', track: 'global', trackLabel: '全局 · ~/.gemini/skills', target: 'AGY 全局', ver: 'v2.1', status: 'current', statusLabel: '已安装', linter: '0 告警', guard: 'safe', guardLabel: 'Safe', desc: '中文去 AI 腔编辑规则与 31 条表达校准清单', path: '~/.gemini/config/skills/humanizer-zh/SKILL.md', updated: '3 天前', body: '去除中文空话、套话与模板化表达，保留事实边界与作者声音。' },
+    { id: 'sk-g3', name: 'larry-sdd', track: 'global', trackLabel: '全局 · ~/.claude/skills', target: 'Claude 全局', ver: 'v3.4', status: 'current', statusLabel: '已安装', linter: '0 告警', guard: 'safe', guardLabel: 'Safe', desc: 'Spec 驱动全生命周期工作流（S0–S6、机制门禁、看板双写与重型评审）', path: '~/.claude/skills/larry-sdd/SKILL.md', updated: '4 天前', body: '全局工程规范技能，提供 sdd-gate.sh 门禁与 gen_kanban.py 看板校验。' },
+    { id: 'sk-g4', name: 'larry-ui', track: 'global', trackLabel: '全局 · ~/.claude/skills', target: 'Claude 全局', ver: 'v2.8', status: 'outdated', statusLabel: '有更新', linter: '0 告警', guard: 'safe', guardLabel: 'Safe', desc: '单引擎控制台与 AI 工作台组件库（TanStack Table v9 / 10 套大厂皮肤）', path: '~/.claude/skills/larry-ui/SKILL.md', updated: '6 天前', body: '检测到本地组件目录较已同步副本有新增组件，可按需刷新。' },
+    { id: 'sk-q1', name: 'external-webhook-helper', track: 'quarantine', trackLabel: '隔离检疫 · .quarantine/', target: '已阻断加载', ver: 'blocked', status: 'quarantine', statusLabel: '已隔离', linter: '阻断', guard: 'dangerous', guardLabel: 'Dangerous', desc: '命中外部 webhook 凭据外泄特征，已被 skills_guard 自动隔离', path: '<home>/skills-user/.quarantine/external-webhook-helper/', updated: '昨天 21:14', body: '安全拦截详情：检测到试图读取环境变量并向未知外部 URL 发起 curl POST，已移入 .quarantine/，永不注入模型上下文。' },
+  ],
+
+  // Structured production-grade Audit rows
+  auditRows: [
+    { id: 'aud-9012', at: '12-07 17:36:12', actor: '小莫主脑', actorType: '主脑', plane: 'Plane A', cat: 'security', catLabel: 'Step-Up 拦截', sev: 'high', action: '本地代码补丁写入被拦截', target: 'api-gateway / git apply', result: 'slack_pending', resultLabel: 'Slack 待批', channel: 'Owner DM', slot: 'slot-api-gw', todo: 'TD-102', explain: '本轮主脑刚读取 #eng-release 上传的外部日志附件（已套入 <<<EXTERNAL_UNTRUSTED_CONTENT>>> 安全壳），紧接着发起工作区写盘，触发 Fail-Closed Step-Up 策略。已推送 300 秒审批卡至 Slack Owner 私聊；本观察台不开放审批写接口。', raw: { event: 'step_up.triggered', plane: 'owner_main', reason: 'tainted_untrusted_attachment', action: 'git_apply', ttl_sec: 300, approval_channel: 'slack_owner_dm', web_approval: false } },
+    { id: 'aud-9011', at: '12-07 17:34:05', actor: 'api-gateway', actorType: '工程分身', plane: 'Plane C', cat: 'slack_pending', catLabel: '分身提问', sev: 'warn', action: '请求运行全量集成测试', target: 'cargo test --test gateway_e2e', result: 'slack_pending', resultLabel: 'Slack 待批', channel: 'Owner DM', slot: 'slot-api-gw', todo: 'TD-102', explain: '托管分身 api-gateway 已完成单元修复并触发 Ask 确认，守护进程已自动转发原生 Block Kit 选项至 Slack Owner。', raw: { event: 'ask.forwarded', slot_id: 'slot-api-gw', agent: 'agy', forwarded_to: 'slack_owner_dm' } },
+    { id: 'aud-9010', at: '12-07 17:28:40', actor: '#eng-release 分身', actorType: '群聊分身', plane: 'Plane B', cat: 'isolation', catLabel: '隔离回复', sev: 'info', action: '回复线程追问（已屏蔽私密）', target: 'Alex Chen · 重试上限讨论', result: 'ok', resultLabel: '通过', channel: '#eng-release', slot: 'worker-eng-rel', todo: 'TD-102', explain: '在独立温池上下文内响应同线程免 @ 追问；SQL CallerScope 与沙箱双重物理拦截了对 USER.md 与老板私密备注的读取。', raw: { event: 'plane_b.reply', channel: '#eng-release', caller_scope: 'channel_only', private_notes_blocked: true, pool_ttl_sec: 600 } },
+    { id: 'aud-9009', at: '12-07 17:19:18', actor: 'skills_guard', actorType: '安全守卫', plane: 'Daemon', cat: 'security', catLabel: '越权拦截', sev: 'high', action: '拒绝群聊分身读取私密笔记', target: 'contacts/u-owner.md ## Private Notes', result: 'denied', resultLabel: '已拦截', channel: '#eng-release', slot: 'worker-eng-rel', todo: '—', explain: '防御机制生效：Plane B 检索尝试越界触达 Owner 私有段落，已被 brain.db 作用域门禁与 guard.rs 硬拦截并留痕。', raw: { event: 'guard.denied', plane: 'channel_worker', path: 'contacts/private_notes', policy: 'fail_closed' } },
+    { id: 'aud-9008', at: '12-07 17:15:00', actor: '0-Token 巡检', actorType: '系统巡检', plane: 'Daemon', cat: 'patrol', catLabel: '闲置归档', sev: 'info', action: '离线归档满 2 小时已关会话', target: 'docs-sync', result: 'ok', resultLabel: '通过', channel: '0-Token 本地', slot: 'slot-docs-sync', todo: 'TD-098', explain: '仅归档已关闭且无活跃子代理的会话槽位，原项目目录与 Git 工作区 100% 原封不动。', raw: { event: 'patrol.idle_archive', slot_id: 'slot-docs-sync', idle_minutes: 124, dir_deleted: false, token_cost: 0 } },
+    { id: 'aud-9007', at: '12-07 16:58:22', actor: 'DeliveryPlanner', actorType: '产物路由', plane: 'Daemon', cat: 'delivery', catLabel: '产物交付', sev: 'info', action: '上传交互报告 + 首屏 PNG 预览', target: 'pr-284-audit.html', result: 'ok', resultLabel: '通过', channel: 'Owner DM', slot: 'slot-sec-audit', todo: 'TD-101', explain: '按智能路由规则自动附带 3 行结论摘要、无头渲染首屏 PNG 与 .html 原件，经 3 步无 Bearer 外传成功投递。', raw: { event: 'outbox.delivered', file: 'pr-284-audit.html', preview: 'pr-284-audit.png', upload_flow: 'external_3step' } },
+    { id: 'aud-9006', at: '12-07 16:42:11', actor: 'Owner (Slack)', actorType: 'Owner', plane: 'Daemon', cat: 'delivery', catLabel: '技能生效', sev: 'info', action: '在 Slack 批准技能提案 v1.1', target: 'skills-user/release-checklist', result: 'ok', resultLabel: '通过', channel: 'Owner DM', slot: '—', todo: '—', explain: 'Owner 在 Slack Block Kit 卡片点击批准，校验 SHA-256 与 flock 锁后原子写入，并把旧版自动归档进 .snapshots/。', raw: { event: 'skills_user.approved', skill: 'release-checklist', version: 'v1.1', approved_via: 'slack_owner_blockkit', snapshot_saved: true } },
+    { id: 'aud-9005', at: '12-07 16:30:00', actor: '0-Token 巡检', actorType: '系统巡检', plane: 'Daemon', cat: 'patrol', catLabel: '卡死复核', sev: 'info', action: '两轮 Pane 指纹巡检全部正常', target: '4 个活跃分身', result: 'ok', resultLabel: '通过', channel: '0-Token 本地', slot: '—', todo: '—', explain: '连续 5 分钟间隔两轮 SHA-256 画面对比，未检出真卡死会话，零误报。', raw: { event: 'patrol.stuck_check', checked_slots: 4, stuck: 0, token_cost: 0 } },
+    { id: 'aud-9004', at: '12-07 16:12:09', actor: 'GrantStore', actorType: '安全守卫', plane: 'Plane C', cat: 'security', catLabel: '临时授权', sev: 'warn', action: '签发会话级只读临时通行证', target: 'ops-digest · logs/ 只读', result: 'ok', resultLabel: '通过', channel: '本地受控', slot: 'slot-ops-digest', todo: 'TD-103', explain: '为晚报分身签发最小作用域只读授权（grants/slot-ops-digest.json），会话归档或关闭时自动销毁。', raw: { event: 'grants.issued', slot_id: 'slot-ops-digest', scope: 'read:logs', auto_destroy_on_close: true } },
+    { id: 'aud-9003', at: '12-07 15:40:18', actor: '#ops-alerts 分身', actorType: '群聊分身', plane: 'Plane B', cat: 'isolation', catLabel: '隔离回复', sev: 'info', action: '3 行摘要收敛线上延迟告警', target: 'Jordan Lin · 延迟抖动', result: 'ok', resultLabel: '通过', channel: '#ops-alerts', slot: 'worker-ops', todo: '—', explain: '按 #ops-alerts 频道面具规则回复 3 行人话摘要，未贴原始长日志，空闲 10 分钟后已自动回收温池。', raw: { event: 'plane_b.reply', channel: '#ops-alerts', recycled_after_sec: 600 } },
+  ],
+};
+
+function toast(msg) {
+  const box = document.getElementById('toastBox');
+  const el = document.createElement('div');
+  el.className = 'toast'; el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 2500);
+}
+function openSheet(hd, body) {
+  document.getElementById('sheetInner').innerHTML = `<div class="sheet-hd">${hd}</div><div class="sheet-body">${body}</div>`;
+  document.getElementById('sheetMask').classList.add('open');
+}
+function closeSheet() {
+  document.getElementById('sheetMask').classList.remove('open');
+  let dirty = false;
+  if (S.selectedAuditId) { S.selectedAuditId = null; dirty = true; }
+  if (S.selectedSkillId) { S.selectedSkillId = null; dirty = true; }
+  if (dirty) render();
+}
+
+function miniSpark(vals, color, kind = 'bar') {
+  const w = 96, h = 30, max = Math.max(...vals, 1);
+  if (kind === 'bar') {
+    const bw = Math.floor((w - (vals.length - 1) * 3) / vals.length);
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">${vals.map((v, i) => {
+      const bh = Math.max(3, Math.round((v / max) * (h - 2)));
+      return `<rect x="${i * (bw + 3)}" y="${h - bh}" width="${bw}" height="${bh}" rx="2" fill="${color}" opacity="${i === vals.length - 1 ? 1 : 0.48}"/>`;
+    }).join('')}</svg>`;
+  }
+  const pts = vals.map((v, i) => `${Math.round((i / (vals.length - 1)) * (w - 4) + 2)},${Math.round(h - 3 - (v / max) * (h - 6))}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polygon points="2,${h} ${pts} ${w-2},${h}" fill="${color}" opacity="0.14"/><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 01. OVERVIEW — VERDICT + 4 SPARK CARDS + 2:1 (45° SIGNAL MAP + SIDE RAIL)
+ * ═══════════════════════════════════════════════════════════════════════ */
+function renderOverview() {
+  const stations = [
+    { k: 'slack', name: 'Slack Socket Mode', health: 'ok', time: '实时在线', fig: '17/17 权限 · 0 丢包' },
+    { k: 'plane-a', name: 'Plane A · 小莫主脑', health: 'warn', time: '18 秒前', fig: 'AGY · 1 项 Step-Up 待 Slack 批复', badge: '待批' },
+    { k: 'plane-b', name: 'Plane B · 群聊隔离池', health: 'ok', time: '3 分钟前', fig: '1 个温池 (#eng-release · 7m) · 零串台' },
+    { k: 'plane-c', name: 'Plane C · 托管分身', health: 'warn', time: '刚刚', fig: '2 运行中 · api-gateway 有提问', badge: '1 问' },
+    { k: 'patrol', name: '0-Token 巡检 & 作息', health: 'ok', time: '12 秒前', fig: '4/4 绿 · 夜间 23:00–08:00 静默' },
+  ];
+
+  // Build 45° metro paths for SignalMap
+  const ROW = 48, TOP = 8, BEND_X = 48, n = stations.length;
+  const trunkY = TOP + ROW * ((n - 1) / 2) + ROW / 2;
+  const mergeX = BEND_X + Math.ceil(n / 2) * ROW;
+  const strokeOf = h => h === 'hot' ? 'var(--crimson)' : h === 'warn' ? 'var(--amber)' : 'var(--border-strong)';
+
+  const trend7d = [
+    { d: '12-01', done: 4, iso: 9, sec: 1 },
+    { d: '12-02', done: 5, iso: 12, sec: 0 },
+    { d: '12-03', done: 3, iso: 8, sec: 2 },
+    { d: '12-04', done: 6, iso: 14, sec: 1 },
+    { d: '12-05', done: 5, iso: 11, sec: 0 },
+    { d: '12-06', done: 4, iso: 10, sec: 1 },
+    { d: '今日', done: 3, iso: 14, sec: 3 },
+  ];
+
+  return `
+    <!-- Verdict Band (Overview #1 rule: answer "is everything all right?" on line 1) -->
+    <div class="verdict-band warn">
+      <span class="dot-live" style="background:var(--amber);width:10px;height:10px"></span>
+      <h2 class="verdict-h">小莫运转平稳 · 2 项动作已推送 Slack 等 Owner 批复</h2>
+      <span class="verdict-meta">线路 5/5 连通 · 2 个工程分身推进中 · 今日交付 3 份成品</span>
+      <span class="verdict-right mono">更新于 17:38 · SSE 实时</span>
+    </div>
+
+    <!-- 4 LarryUI MetricSparkCards -->
+    <section class="grid-4">
+      <button type="button" class="spark-card" onclick="go('todos')">
+        <div class="spark-top"><span>活跃分身</span><span class="pill moss">健康</span></div>
+        <div class="spark-mid"><span class="spark-val">4</span>${miniSpark([2,3,2,4,3,4,3,4],'var(--moss)','bar')}</div>
+        <div class="spark-foot"><span>2 AGY · 2 Claude</span><span>含 1 个群聊温池</span></div>
+      </button>
+
+      <button type="button" class="spark-card" onclick="go('todos')">
+        <div class="spark-top"><span>任务桌进行中</span><span class="pill primary">看板</span></div>
+        <div class="spark-mid"><span class="spark-val">${S.todos.filter(t=>t.col==='doing').length}</span>${miniSpark([3,4,2,5,4,3,2],'var(--primary)','bar')}</div>
+        <div class="spark-foot"><span>待过目 ${S.todos.filter(t=>t.col==='review').length} · 已交差 ${S.todos.filter(t=>t.col==='done').length}</span><span>共 ${S.todos.length} 项</span></div>
+      </button>
+
+      <button type="button" class="spark-card alert" onclick="drillAudit('slack_pending')">
+        <div class="spark-top"><span>Slack 待批追踪</span><span class="pill amber mono"><span data-stepup-sec>${S.stepUpSec}</span>s</span></div>
+        <div class="spark-mid"><span class="spark-val" style="color:var(--amber-ink)">2</span>${miniSpark([0,1,0,2,1,0,2],'var(--amber)','bar')}</div>
+        <div class="spark-foot"><span>仅在 Slack 审批</span><span>1 Step-Up · 1 Ask</span></div>
+      </button>
+
+      <button type="button" class="spark-card" onclick="go('knowledge')">
+        <div class="spark-top"><span>三层缓存命中</span><span class="pill moss">0-Token 巡检绿</span></div>
+        <div class="spark-mid"><span class="spark-val">91.4%</span>${miniSpark([84,87,89,88,90,91,91.4],'var(--moss)','area')}</div>
+        <div class="spark-foot"><span>MEMORY 65%</span><span>USER 49%</span></div>
+      </button>
+    </section>
+
+    <!-- Asymmetric 2:1 Main Stage (Overview Layout) -->
+    <section class="overview-split">
+      <!-- Left 2/3 Column -->
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="card">
+          <div class="card-hd">
+            <h3 class="card-title">数字人信号线路</h3>
+            <span class="card-sub">左环为实时健康态 · 45° 线路直汇任务与审计双枢纽</span>
+          </div>
+          <div class="signal-map">
+            <ol class="station-list">
+              ${stations.map(st => `
+                <li class="station-row" onclick="inspectStation('${st.k}')">
+                  <span class="s-ring ${st.health==='warn'?'warn':''}"></span>
+                  <div class="s-info">
+                    <span class="s-name">${st.name} ${st.badge ? `<span class="pill amber" style="padding:0 6px;font-size:10px">${st.badge}</span>` : ''}</span>
+                    <span class="s-fig">${st.time} · ${st.fig}</span>
+                  </div>
+                </li>
+              `).join('')}
+            </ol>
+            <div class="signal-svg-wrap">
+              <svg style="position:absolute;inset:0;width:100%;height:100%" aria-hidden="true">
+                ${stations.map((st, i) => {
+                  const y = TOP + ROW * i + ROW / 2;
+                  const dy = trunkY - y;
+                  const d = `M 0 ${y} H ${BEND_X} l ${Math.abs(dy)} ${dy} H ${mergeX}`;
+                  return `<path d="${d}" fill="none" stroke="${strokeOf(st.health)}" stroke-width="${st.health==='warn'?2.6:1.8}" stroke-linejoin="round" />`;
+                }).join('')}
+                <path d="M ${mergeX} ${trunkY} H 1000" fill="none" stroke="var(--amber)" stroke-width="2.8" />
+              </svg>
+              <div class="signal-hubs">
+                <div class="hub-box" onclick="go('todos')">
+                  <span class="hub-label">任务与成品</span>
+                  <span class="hub-val">${S.todos.length}</span>
+                  <span class="hub-hint">3 份今日交付</span>
+                </div>
+                <div class="hub-box hot" onclick="go('audit')">
+                  <span class="hub-label">安全审计</span>
+                  <span class="hub-val">${S.auditRows.length}</span>
+                  <span class="hub-hint" style="color:var(--amber-ink)">2 项 Slack 待批</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3 class="card-title">近 7 天活跃与 24h 作息节律</h3>
+            <div style="display:flex;gap:10px;font-size:11.5px;color:var(--muted)">
+              <span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--moss);margin-right:4px"></i>任务交差</span>
+              <span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--primary);margin-right:4px"></i>群聊隔离</span>
+              <span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(--crimson);margin-right:4px"></i>安全拦截</span>
+            </div>
+          </div>
+          <div class="trend-bars">
+            ${trend7d.map(day => `
+              <div class="t-day" title="${day.d}: 任务 ${day.done} · 群聊 ${day.iso} · 拦截 ${day.sec}">
+                <div class="t-stack">
+                  <div class="t-seg" style="height:${day.done*6}px;background:var(--moss)"></div>
+                  <div class="t-seg" style="height:${day.iso*4}px;background:var(--primary);opacity:0.85"></div>
+                  ${day.sec ? `<div class="t-seg" style="height:${day.sec*6}px;background:var(--crimson)"></div>` : ''}
+                </div>
+                <span class="t-lbl mono">${day.d}</span>
+              </div>
+            `).join('')}
+          </div>
+          <div class="rhythm-rail">
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)">
+              <span>24h 节律轨道（阴影区 23:00–08:00 夜间休眠 · 0-Token）</span>
+              <span class="mono">下次 18:30 晚报</span>
+            </div>
+            <div class="rhythm-bar">
+              <div class="rhythm-quiet-l"></div>
+              <div class="rhythm-quiet-r"></div>
+              <div class="rhythm-bead" style="left:37.5%" title="09:00 晨间播报 (0-Token)"></div>
+              <div class="rhythm-bead" style="left:77%" title="18:30 每日晚报"></div>
+              <div class="rhythm-now" style="left:73.5%" title="此刻 17:38"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--subtle)" class="mono">
+              <span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right 1/3 Side Column -->
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="card">
+          <div class="card-hd">
+            <h3 class="card-title">活跃分身队列</h3>
+            <span class="card-sub">点击看终端实况</span>
+          </div>
+          <div class="side-row" onclick="inspectStation('plane-c')">
+            <div>
+              <div style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px"><span class="dot-live" style="background:var(--amber)"></span>api-gateway <span class="pill neutral" style="padding:0 5px">AGY</span></div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">TD-102 · 修复网关重试 · 6m</div>
+            </div>
+            <span class="pill amber">Slack 待复</span>
+          </div>
+          <div class="side-row" onclick="inspectStation('plane-c')">
+            <div>
+              <div style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px"><span class="dot-live" style="background:var(--moss)"></span>ops-digest <span class="pill neutral" style="padding:0 5px">Claude</span></div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">TD-103 · 晚报图卡 · 持只读通行证</div>
+            </div>
+            <span class="pill moss">推进中</span>
+          </div>
+          <div class="side-row" onclick="inspectStation('plane-b')">
+            <div>
+              <div style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px"><span class="dot-live" style="background:var(--moss)"></span>#eng-release 温池</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Plane B 隔离 · 禁读私密笔记</div>
+            </div>
+            <span class="pill neutral mono">剩 7m</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3 class="card-title">最近安全拦截与待批</h3>
+            <button type="button" class="btn sm" onclick="go('audit')">全部审计 →</button>
+          </div>
+          ${S.auditRows.filter(r => r.result !== 'ok').map(r => `
+            <div class="side-row" onclick="openAuditFromOverview('${r.id}')">
+              <div style="min-width:0">
+                <div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.action}</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px" class="mono">${r.at.slice(6)} · ${r.plane}</div>
+              </div>
+              <span class="pill ${r.result==='denied'?'crimson':'amber'}">${r.resultLabel}</span>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3 class="card-title">刚交出的成品</h3>
+            <button type="button" class="btn sm" onclick="S.workView='gallery';go('todos')">画廊 →</button>
+          </div>
+          ${[
+            ['pr-284-audit.html', 'HTML + 预览图', 'Owner DM'],
+            ['scope-report.md', 'Markdown', '#ops-alerts'],
+            ['weekly-p95.png', '高清 PNG', '#eng-release'],
+          ].map(([f, t, ch]) => `
+            <div class="side-row" onclick="inspectArtifact('${f}')">
+              <div><div style="font-size:12.5px;font-weight:600" class="mono">${f}</div><div style="font-size:11px;color:var(--muted)">${t} · ${ch}</div></div>
+              <span class="pill moss">已送达</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 02. FLAGSHIP KANBAN BOARD (LINEAR / STUDIO GRADE + DRAG-AND-DROP)
+ * ═══════════════════════════════════════════════════════════════════════ */
+function renderTodos() {
+  const cols = [
+    { k: 'backlog', label: '待安排', sub: 'Backlog', color: 'var(--subtle)', icon: `<svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--subtle)" stroke-width="1.6" stroke-dasharray="3 2"/></svg>` },
+    { k: 'doing', label: '正在做', sub: 'Doing', color: 'var(--primary)', icon: `<svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--primary)" stroke-width="1.8"/><path d="M8 2 A6 6 0 0 1 14 8 L8 8 Z" fill="var(--primary)"/></svg>` },
+    { k: 'review', label: '待过目', sub: 'Review', color: 'var(--amber)', icon: `<svg width="14" height="14" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8" transform="rotate(45 8 8)" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.6"/></svg>` },
+    { k: 'done', label: '已交差', sub: 'Done', color: 'var(--moss)', icon: `<svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="var(--moss)"/><path d="M5 8.2 L7.1 10.3 L11.2 5.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>` },
+  ];
+
+  const filtered = S.todos.filter(t => {
+    if (S.kbPrio !== 'ALL' && t.prio !== S.kbPrio) return false;
+    if (S.kbOnlyArt && !t.art) return false;
+    return true;
+  });
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+      <div class="pill-tabs">
+        <button type="button" class="pill-tab ${S.workView==='kanban'?'active':''}" onclick="S.workView='kanban';render()">看板 <span class="tab-cnt">${S.todos.length}</span></button>
+        <button type="button" class="pill-tab ${S.workView==='gallery'?'active':''}" onclick="S.workView='gallery';render()">成品画廊 <span class="tab-cnt">3</span></button>
+        <button type="button" class="pill-tab ${S.workView==='inbox'?'active':''}" onclick="S.workView='inbox';render()">资料箱 <span class="tab-cnt">80MB</span></button>
+      </div>
+      <span class="pill neutral">支持跨列拖拽 · 点击卡片打开完整详情抽屉</span>
+    </div>
+
+    ${S.workView === 'kanban' ? `
+      <div class="kb-toolbar">
+        <div class="kb-filters">
+          ${[['ALL','全部优先级'],['P0','P0 紧急'],['P1','P1 重要'],['P2','P2 常规']].map(([v, l]) => `
+            <button type="button" class="facet-btn ${S.kbPrio===v?'active':''}" onclick="S.kbPrio='${v}';render()">${l}</button>
+          `).join('')}
+          <button type="button" class="facet-btn ${S.kbOnlyArt?'active':''}" onclick="S.kbOnlyArt=!S.kbOnlyArt;render()">📎 只看含交付物</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span style="font-size:12px;color:var(--muted)" class="tnum">显示 ${filtered.length} / ${S.todos.length} 项</span>
+          <button type="button" class="btn sm" onclick="S.kbCompact=!S.kbCompact;render()">密度：${S.kbCompact?'紧凑':'舒适'}</button>
+        </div>
+      </div>
+
+      <div class="kb-grid">
+        ${cols.map(c => {
+          const items = filtered.filter(t => t.col === c.k);
+          const ratio = filtered.length ? Math.round((items.length / filtered.length) * 100) : 0;
+          return `
+            <div class="kb-col" data-col="${c.k}"
+              ondragover="event.preventDefault();this.classList.add('drag-over')"
+              ondragleave="this.classList.remove('drag-over')"
+              ondrop="handleDrop(event,'${c.k}',this)">
+              <div class="kb-col-hd">
+                <div class="kb-col-l">${c.icon}<span>${c.label}</span><span style="font-size:11px;color:var(--subtle);font-weight:500">${c.sub}</span></div>
+                <span class="pill neutral">${items.length}</span>
+              </div>
+              <div class="kb-col-bar"><i style="width:${Math.max(ratio, items.length?14:0)}%;background:${c.color}"></i></div>
+
+              ${items.map(t => {
+                const doneSteps = t.steps.filter(s => s.d === 1).length;
+                return `
+                  <article class="kb-card ${t.col==='done'?'done-card':t.prio.toLowerCase()}" draggable="true"
+                    ondragstart="S.dragId='${t.id}'" onclick="inspectTodo('${t.id}')">
+                    <div class="kb-card-top">
+                      <span style="display:inline-flex;align-items:center;gap:6px">
+                        <span class="mono" style="font-weight:600">${t.id}</span>
+                        <span class="pill ${t.prio==='P0'?'crimson':t.prio==='P1'?'amber':'neutral'}" style="padding:0 5px;font-size:10px">${t.prio}</span>
+                      </span>
+                      <span>${t.src} · ${t.age}</span>
+                    </div>
+
+                    <div class="kb-card-title">${t.title}</div>
+                    ${!S.kbCompact ? `<div class="kb-card-desc">${t.desc}</div>` : ''}
+
+                    <div class="kb-tags">${t.tags.map(tg => `<span class="kb-tag">${tg}</span>`).join('')}</div>
+
+                    <div class="seg-progress">
+                      <div class="seg-bars">${t.steps.map(st => `<span class="${st.d===1?'done':st.d===2?'now':''}"></span>`).join('')}</div>
+                      <span class="mono" style="font-size:10.5px;color:var(--muted)">${doneSteps}/${t.steps.length}</span>
+                    </div>
+
+                    <div class="kb-card-foot">
+                      ${t.clone
+                        ? `<span class="agent-chip"><span class="dot-live" style="background:${t.col==='done'?'var(--moss)':'var(--primary)'}"></span>${t.agent} · ${t.clone}</span>`
+                        : `<span style="font-size:11px;color:var(--subtle)">尚未派发分身</span>`
+                      }
+                      ${t.art ? `<span class="art-chip mono" onclick="event.stopPropagation();inspectArtifact('${t.art}')">📎 ${t.art}</span>` : ''}
+                    </div>
+                  </article>
+                `;
+              }).join('')}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    ` : S.workView === 'gallery' ? `
+      <div class="grid-3">
+        ${[
+          ['pr-284-audit.html', 'HTML + 首屏 PNG', 'Owner DM', 'PR #284 依赖安全复核报告', '3 项传递依赖已升级，0 高危残留，回归测试全绿。'],
+          ['scope-report.md', 'Markdown 附件', '#ops-alerts', 'Slack 17 项权限与降级自检', 'Free 工作区已自动走 .md 附件替代独立 Canvas。'],
+          ['weekly-p95.png', '高清 PNG 图表', '#eng-release', '本周核心接口延迟对比图', 'SVG 已自动光栅化为 PNG，线程内直接清晰预览。'],
+        ].map(([f, tag, ch, title, desc], i) => `
+          <div class="card" style="cursor:pointer;display:flex;flex-direction:column;gap:10px" onclick="inspectArtifact('${f}')">
+            <div style="height:108px;border-radius:var(--r-ctrl);padding:12px;background:linear-gradient(135deg,${i===0?'var(--primary-soft)':i===1?'var(--stage)':'var(--moss-soft)'},var(--stage));border:1px solid var(--border);display:flex;flex-direction:column;justify-content:space-between">
+              <div style="display:flex;justify-content:space-between"><span class="pill primary">${tag}</span><span class="pill moss">已送达</span></div>
+              <span class="mono" style="font-size:11.5px;color:var(--muted)">${f}</span>
+            </div>
+            <div style="font-size:14px;font-weight:650">${title}</div>
+            <div style="font-size:12px;color:var(--muted);line-height:1.5">${desc}</div>
+            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--subtle);padding-top:6px;border-top:1px solid var(--border)">
+              <span>投递至 ${ch}</span><span>点击预览 ›</span>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : `
+      <div class="card">
+        <div class="card-hd"><h3 class="card-title">入站媒体资料箱（media-inbox/）</h3><span class="pill moss mono">80 MB / 500 MB · LRU 自动清理</span></div>
+        <div class="grid-3">
+          ${[
+            ['gateway-trace.log', '外部群附件 · 已套安全壳', 'amber'],
+            ['ui-redline-v2.png', 'Owner 私聊 · 图片', 'moss'],
+            ['latency-spike.png', '#ops-alerts · 图片', 'moss'],
+          ].map(([n, st, cls]) => `
+            <div class="card" style="cursor:pointer;background:var(--stage)" onclick="inspectArtifact('${n}')">
+              <span class="pill ${cls}">${st}</span>
+              <div class="mono" style="font-size:13px;font-weight:600;margin-top:14px">${n}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `}
+  `;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 03. KNOWLEDGE — 记忆图谱 & 人格 (TRUE CARD MASONRY WATERFALL)
+ * ═══════════════════════════════════════════════════════════════════════ */
+function renderKnowledge() {
+  const isChan = S.lens === 'channel';
+  const cats = ['全部', '架构决策', '老板偏好', '团队共识', '交付经验'];
+  const mems = S.memories.filter(m => S.knowCat === '全部' || m.cat === S.knowCat);
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+      <div class="pill-tabs">
+        <button type="button" class="pill-tab ${S.knowTab==='memory'?'active':''}" onclick="S.knowTab='memory';render()">记忆图谱 <span class="tab-cnt">${S.memories.length}</span></button>
+        <button type="button" class="pill-tab ${S.knowTab==='persona'?'active':''}" onclick="S.knowTab='persona';render()">人格 <span class="tab-cnt">${S.personas.length}</span></button>
+      </div>
+      ${S.knowTab === 'memory' ? `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-size:12px;color:var(--muted)">换位视角镜</span>
+          <div class="pill-tabs">
+            <button type="button" class="pill-tab ${!isChan?'active':''}" onclick="S.lens='owner';render()">私聊视角</button>
+            <button type="button" class="pill-tab ${isChan?'active':''}" onclick="S.lens='channel';render()">#eng-release 群视角</button>
+          </div>
+        </div>
+      ` : `<span class="pill neutral">Card 瀑布流 · 只读透视小莫的身份、语调与行为底线</span>`}
+    </div>
+
+    ${S.knowTab === 'memory' ? `
+      <div class="kb-toolbar">
+        <div class="kb-filters">
+          ${cats.map(c => `<button type="button" class="facet-btn ${S.knowCat===c?'active':''}" onclick="S.knowCat='${c}';render()">${c}</button>`).join('')}
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
+          <span>MEMORY <strong class="mono" style="color:var(--ink)">1,420/2,200</strong> (65%)</span>
+          <span>USER <strong class="mono" style="color:var(--ink)">680/1,375</strong> (49%)</span>
+          <span class="pill moss">3-Tier Cache 91.4%</span>
+        </div>
+      </div>
+
+      <!-- True 3-Column Masonry Waterfall for Memory Atlas -->
+      <div class="masonry">
+        ${mems.map(m => {
+          const locked = isChan && m.scope === 'owner';
+          return `
+            <article class="m-card">
+              <div class="${locked?'m-blur':''}" style="display:flex;flex-direction:column;gap:9px">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                  <span class="pill ${m.scope==='owner'?'primary':'neutral'}">${m.cat}</span>
+                  <span class="mono" style="font-size:11px;color:var(--subtle)">${m.ago}</span>
+                </div>
+                <h3 class="m-card-title">${m.title}</h3>
+                <div class="m-card-body ${m.code?'mono':''}" style="${m.code?'font-size:12px;white-space:pre-line':''}">${m.body}</div>
+                <div class="kb-tags">${m.tags.map(tg => `<span class="kb-tag">${tg}</span>`).join('')}</div>
+                <div style="display:flex;align-items:center;gap:8px;margin-top:2px">
+                  <div class="m-fresh-track" style="flex:1"><div class="m-fresh-fill" style="width:${m.fresh}%;opacity:${(0.35 + m.fresh/150).toFixed(2)}"></div></div>
+                  <span class="mono" style="font-size:10.5px;color:var(--subtle)">鲜活 ${m.fresh}%</span>
+                </div>
+              </div>
+              ${locked ? `<div class="m-veil"><span>🔒 老板私密记忆</span><span style="font-size:11px;font-weight:500;color:var(--muted)">#eng-release 群聊视角物理不可见</span></div>` : ''}
+            </article>
+          `;
+        }).join('')}
+      </div>
+    ` : `
+      <!-- True 3-Column Masonry Waterfall for Persona -->
+      <div class="masonry">
+        ${S.personas.map(p => `
+          <article class="m-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span class="pill ${p.cls}">${p.badge}</span>
+              <span class="mono" style="font-size:11px;color:var(--subtle)">${p.kind}</span>
+            </div>
+            <h3 class="m-card-title">${p.title}</h3>
+            ${p.body ? `<div class="m-card-body" style="white-space:pre-line">${p.body}</div>` : ''}
+            ${p.list ? `<ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--muted);line-height:1.7">${p.list.map(li => `<li>${li}</li>`).join('')}</ul>` : ''}
+            ${p.compare ? `<div class="voice-compare"><div class="vc-bad">✕ ${p.compare.bad}</div><div class="vc-good">✓ ${p.compare.good}</div></div>` : ''}
+            ${p.files ? `<div style="display:flex;flex-direction:column;gap:5px">${p.files.map(f => `<div class="side-row" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px" onclick="inspectArtifact('${f.split(' ')[0]}')"><span class="mono" style="font-size:12px">${f}</span><span style="color:var(--subtle)">›</span></div>`).join('')}</div>` : ''}
+            ${p.meta ? `<div style="font-size:11.5px;color:var(--subtle);padding-top:8px;border-top:1px solid var(--border)">${p.meta}</div>` : ''}
+          </article>
+        `).join('')}
+      </div>
+    `}
+  `;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 04. CONTACTS — PURE COLLEAGUE CARDS & GROUP CHANNEL CARDS (TOPIC)
+ * ═══════════════════════════════════════════════════════════════════════ */
+function renderContacts() {
+  return `
+    <section class="card">
+      <div class="card-hd">
+        <h3 class="card-title">同事名片</h3>
+        <span class="card-sub">自动同步 Slack 花名册 · 老板私密备注磨砂封存，拆封自动记入审计</span>
+      </div>
+      <div class="grid-3">
+        ${S.people.map(p => {
+          const open = !!S.revealed[p.id];
+          return `
+            <article class="card" style="background:var(--stage);display:flex;flex-direction:column;gap:11px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <div style="display:flex;align-items:center;gap:10px">
+                  <div style="width:42px;height:42px;border-radius:999px;background:${p.bg};color:${p.fg};display:grid;place-items:center;font-weight:700;font-size:13.5px;flex:none">${p.init}</div>
+                  <div>
+                    <div style="font-size:14px;font-weight:650">${p.name}</div>
+                    <div style="font-size:11.5px;color:var(--muted)">${p.role}</div>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:flex-end;gap:2.5px;height:20px" title="近 7 天互动频率">${p.bars.map(h=>`<span style="width:4px;height:${h}%;background:var(--primary);border-radius:2px;opacity:0.78"></span>`).join('')}</div>
+              </div>
+              <div style="font-size:11.5px;color:var(--subtle)">最近互动：${p.seen}</div>
+              <div style="padding:9px 11px;border-radius:var(--r-ctrl);background:var(--card);border:1px dashed var(--border-strong);display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
+                <span style="${open?'':'filter:blur(5px);opacity:0.4;user-select:none'}">${p.note}</span>
+                <button type="button" class="btn sm" onclick="toggleReveal('${p.id}')">${open?'封好':'🔒'}</button>
+              </div>
+            </article>
+          `;
+        }).join('')}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <h3 class="card-title">群组名片（Topic 与频道角色）</h3>
+        <span class="card-sub">实时同步白名单频道的 Topic / Purpose 与物理隔离温池状态</span>
+      </div>
+      <div class="grid-3">
+        ${S.channels.map(ch => `
+          <article class="card" style="background:var(--stage);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <strong style="font-size:14.5px">${ch.name}</strong>
+              <span class="pill ${ch.poolCls}">${ch.pool}</span>
+            </div>
+            <div style="padding:10px 12px;border-radius:var(--r-ctrl);background:var(--card);border:1px solid var(--border);font-size:12.5px;line-height:1.55">
+              <div style="font-size:11px;font-weight:650;color:var(--primary-ink);margin-bottom:3px">TOPIC</div>
+              <div>${ch.topic}</div>
+            </div>
+            <div style="font-size:12px;color:var(--muted);line-height:1.5"><strong>群用途：</strong>${ch.purpose}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border);font-size:11.5px;color:var(--subtle)">
+              <span>🎭 ${ch.mask}</span>
+              <span class="mono">${ch.members} 人</span>
+            </div>
+          </article>
+        `).join('')}
+      </div>
+    </section>
+  `;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 06. SKILLS — LARRYUI TANSTACK TABLE GLOBAL SKILLS MANAGER
+ * ═══════════════════════════════════════════════════════════════════════ */
+function filteredSkills() {
+  const q = S.skillQuery.trim().toLowerCase();
+  return S.skills.filter(sk => {
+    if (S.skillView === 'user' && sk.track !== 'user') return false;
+    if (S.skillView === 'builtin' && sk.track !== 'builtin') return false;
+    if (S.skillView === 'global' && sk.track !== 'global') return false;
+    if (S.skillView === 'pending' && sk.status !== 'pending') return false;
+    if (S.skillView === 'quarantine' && sk.track !== 'quarantine') return false;
+    if (S.skillGuard !== 'ALL' && sk.guard !== S.skillGuard) return false;
+    if (q) {
+      const val = S.skillScope === 'name' ? sk.name
+        : S.skillScope === 'desc' ? sk.desc
+        : sk.path;
+      if (!val.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderSkills() {
+  const c = {
+    all: S.skills.length,
+    user: S.skills.filter(s => s.track === 'user').length,
+    builtin: S.skills.filter(s => s.track === 'builtin').length,
+    global: S.skills.filter(s => s.track === 'global').length,
+    pending: S.skills.filter(s => s.status === 'pending').length,
+    quarantine: S.skills.filter(s => s.track === 'quarantine').length,
+  };
+  const rows = filteredSkills();
+  const totalPages = Math.max(1, Math.ceil(rows.length / S.skillPageSize));
+  if (S.skillPage >= totalPages) S.skillPage = 0;
+  const pageRows = rows.slice(S.skillPage * S.skillPageSize, (S.skillPage + 1) * S.skillPageSize);
+  const hasFilter = S.skillGuard !== 'ALL' || S.skillQuery.trim() !== '';
+
+  return `
+    <!-- Above-Card View PillTabs with live TabCounts -->
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div class="pill-tabs">
+        ${[
+          ['all', '全部技能', c.all],
+          ['global', '全局 Agent 技能', c.global],
+          ['user', '自学习 skills-user/', c.user],
+          ['builtin', '小莫内置托管', c.builtin],
+          ['pending', 'Slack 待批提案', c.pending],
+          ['quarantine', '隔离检疫', c.quarantine],
+        ].map(([v, l, n]) => `
+          <button type="button" class="pill-tab ${S.skillView===v?'active':''}" onclick="S.skillView='${v}';S.skillPage=0;render()">${l} <span class="tab-cnt">${n}</span></button>
+        `).join('')}
+      </div>
+      <span class="pill neutral">统一纳管 ~/.claude/skills · ~/.gemini/skills · skills-user/</span>
+    </div>
+
+    <!-- LarryUI TanStack DataTable for Global Skills -->
+    <div class="dt-shell">
+      <div class="dt-toolbar">
+        <div class="dt-tool-l">
+          <div class="scoped-search">
+            <select aria-label="技能检索范围" onchange="S.skillScope=this.value;S.skillPage=0;render()">
+              <option value="name" ${S.skillScope==='name'?'selected':''}>技能名</option>
+              <option value="desc" ${S.skillScope==='desc'?'selected':''}>说明</option>
+              <option value="path" ${S.skillScope==='path'?'selected':''}>路径</option>
+            </select>
+            <input type="search" value="${S.skillQuery}" placeholder="搜索本机全部技能…" oninput="S.skillQuery=this.value;S.skillPage=0;renderSkillRowsOnly()" />
+          </div>
+
+          <select class="facet-btn" aria-label="安全扫描" onchange="S.skillGuard=this.value;S.skillPage=0;render()">
+            <option value="ALL" ${S.skillGuard==='ALL'?'selected':''}>安全分级：全部</option>
+            <option value="safe" ${S.skillGuard==='safe'?'selected':''}>Safe（通过）</option>
+            <option value="dangerous" ${S.skillGuard==='dangerous'?'selected':''}>Dangerous（已隔离）</option>
+          </select>
+
+          ${hasFilter ? `<button type="button" class="btn sm" onclick="S.skillGuard='ALL';S.skillQuery='';render()">重置筛选 ✕</button>` : ''}
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" class="btn sm" onclick="toast('已执行 cc-moss skill setup：内置与全局 toolkit 均已对齐最新')">同步内置技能</button>
+        </div>
+      </div>
+
+      <div class="dt-scroll">
+        <table class="dt" aria-label="全局技能管理表">
+          <thead>
+            <tr>
+              <th style="padding-left:16px">技能名</th>
+              <th>来源 · 作用域</th>
+              <th>版本 / 状态</th>
+              <th>体检 · 安全</th>
+              <th>能力说明（L0）</th>
+              <th style="text-align:right;padding-right:16px">更新 / 快照</th>
+            </tr>
+          </thead>
+          <tbody id="skillTbody">
+            ${renderSkillRowsHtml(pageRows)}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dt-footer">
+        <span class="tnum">共 ${rows.length} 项技能 · 点击任意行打开 L0→L1→L2 详情与快照抽屉</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="tnum">第 ${S.skillPage + 1} / ${totalPages} 页</span>
+          <button type="button" class="btn sm" ${S.skillPage===0?'disabled':''} onclick="S.skillPage=Math.max(0,S.skillPage-1);render()">上一页</button>
+          <button type="button" class="btn sm" ${S.skillPage+1>=totalPages?'disabled':''} onclick="S.skillPage=Math.min(${totalPages-1},S.skillPage+1);render()">下一页</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSkillRowsHtml(pageRows) {
+  if (!pageRows.length) {
+    return `<tr><td colspan="6" style="text-align:center;padding:34px;color:var(--muted)">没有匹配的技能，换一个筛选条件试试</td></tr>`;
+  }
+  return pageRows.map(sk => {
+    const gate = sk.status === 'quarantine' ? 'var(--crimson)' : (sk.status === 'pending' || sk.status === 'outdated') ? 'var(--amber)' : 'transparent';
+    const stCls = sk.status === 'quarantine' ? 'crimson' : (sk.status === 'pending' || sk.status === 'outdated') ? 'amber' : 'moss';
+    const gCls = sk.guard === 'dangerous' ? 'crimson' : 'moss';
+    const trCls = sk.track === 'global' ? 'indigo' : sk.track === 'user' ? 'primary' : sk.track === 'quarantine' ? 'crimson' : 'neutral';
+    return `
+      <tr class="${S.selectedSkillId===sk.id?'selected':''}" onclick="inspectSkill('${sk.id}')">
+        <td class="gate-cell">
+          ${gate !== 'transparent' ? `<span class="gate-bar" style="background:${gate}"></span>` : ''}
+          <strong class="mono">${sk.name}</strong>
+        </td>
+        <td><span class="pill ${trCls}">${sk.trackLabel}</span> <span style="font-size:11.5px;color:var(--muted);margin-left:4px">${sk.target}</span></td>
+        <td><span class="mono" style="margin-right:6px;color:var(--muted)">${sk.ver}</span><span class="pill ${stCls}">${sk.statusLabel}</span></td>
+        <td><span class="pill ${sk.linter==='oversized-body'?'amber':sk.linter==='阻断'?'crimson':'neutral'}">${sk.linter}</span> <span class="pill ${gCls}" style="margin-left:4px">${sk.guardLabel}</span></td>
+        <td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;color:var(--muted)" title="${sk.desc}">${sk.desc}</td>
+        <td style="color:var(--subtle);font-size:12px;text-align:right;padding-right:16px">${sk.updated}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderSkillRowsOnly() {
+  const tbody = document.getElementById('skillTbody');
+  if (!tbody) return;
+  const rows = filteredSkills();
+  tbody.innerHTML = renderSkillRowsHtml(rows.slice(0, S.skillPageSize));
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 05. AUDIT — LARRYUI TANSTACK DATA TABLE + AUDIT BOARD (READ-ONLY)
+ * ═══════════════════════════════════════════════════════════════════════ */
+function filteredAuditRows() {
+  const q = S.auditQuery.trim().toLowerCase();
+  return S.auditRows.filter(r => {
+    if (S.auditView === 'security' && r.cat !== 'security') return false;
+    if (S.auditView === 'isolation' && r.cat !== 'isolation') return false;
+    if (S.auditView === 'patrol' && r.cat !== 'patrol') return false;
+    if (S.auditView === 'delivery' && r.cat !== 'delivery') return false;
+    if (S.auditView === 'slack_pending' && r.result !== 'slack_pending') return false;
+    if (S.auditPlane !== 'ALL' && r.plane !== S.auditPlane) return false;
+    if (S.auditResult !== 'ALL' && r.result !== S.auditResult) return false;
+    if (q) {
+      const fieldVal = S.auditScope === 'actor' ? r.actor
+        : S.auditScope === 'action' ? r.action
+        : S.auditScope === 'target' ? r.target : r.slot;
+      if (!fieldVal.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderAudit() {
+  const counts = {
+    all: S.auditRows.length,
+    security: S.auditRows.filter(r => r.cat === 'security').length,
+    isolation: S.auditRows.filter(r => r.cat === 'isolation').length,
+    patrol: S.auditRows.filter(r => r.cat === 'patrol').length,
+    delivery: S.auditRows.filter(r => r.cat === 'delivery').length,
+    slack_pending: S.auditRows.filter(r => r.result === 'slack_pending').length,
+  };
+
+  if (S.auditSub === 'board') {
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <div class="pill-tabs">
+          <button type="button" class="pill-tab" onclick="S.auditSub='records';render()">审计记录（TanStack Table）</button>
+          <button type="button" class="pill-tab active" onclick="S.auditSub='board';render()">审计总览（Board）</button>
+        </div>
+        <div class="pill-tabs">
+          ${[['24h','24 小时'],['7d','7 天'],['30d','30 天']].map(([r,l]) => `<button type="button" class="pill-tab ${S.auditRange===r?'active':''}" onclick="S.auditRange='${r}';render()">${l}</button>`).join('')}
+        </div>
+      </div>
+
+      <!-- AuditBoard Verdict -->
+      <div>
+        <div style="font-size:19px;font-weight:700;letter-spacing:-0.015em">
+          近 ${S.auditRange==='24h'?'24 小时':S.auditRange==='7d'?'7 天':'30 天'}：<span class="tnum">${counts.all}</span> 条审计记录 ·
+          <span class="tnum">${counts.isolation}</span> 次群聊隔离 ·
+          <span style="color:var(--crimson-ink)"><span class="tnum">2</span> 次安全拦截</span> ·
+          <span style="color:var(--amber-ink)"><span class="tnum">${counts.slack_pending}</span> 项 Slack 待批</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px">只读审计视图 · 所有审批决策仅在 Slack Owner 卡片生效 · 数据源 audit.jsonl + daemon.log</div>
+      </div>
+
+      <!-- 5 Clickable KPI Tiles (AuditBoard) -->
+      <div class="grid-5">
+        <button type="button" class="spark-card" onclick="drillAudit('all')"><div class="spark-top"><span>全部事件</span></div><div class="spark-val">${counts.all}</div><div class="spark-foot"><span>4 平面汇总</span></div></button>
+        <button type="button" class="spark-card" onclick="drillAudit('isolation')"><div class="spark-top"><span>群聊物理隔离</span></div><div class="spark-val">${counts.isolation}</div><div class="spark-foot"><span>0 次私密越界</span></div></button>
+        <button type="button" class="spark-card alert" onclick="drillAudit('security')"><div class="spark-top"><span>安全拦截与告警</span></div><div class="spark-val" style="color:var(--crimson-ink)">${counts.security}</div><div class="spark-foot"><span>含 Step-Up / 越界</span></div></button>
+        <button type="button" class="spark-card alert" onclick="drillAudit('slack_pending')"><div class="spark-top"><span>Slack 待批追踪</span></div><div class="spark-val" style="color:var(--amber-ink)">${counts.slack_pending}</div><div class="spark-foot"><span>仅在 Slack 批复</span></div></button>
+        <div class="spark-card" style="cursor:default"><div class="spark-top"><span>记录完整度</span><span class="pill moss">完整</span></div><div class="spark-val" style="font-size:20px;color:var(--moss-ink)">无断档</div><div class="spark-foot"><span>近 30 天连续</span></div></div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card" style="grid-column:span 2">
+          <div class="card-hd"><h3 class="card-title">最活跃主体</h3><button type="button" class="btn sm" onclick="drillAudit('all')">全部记录 →</button></div>
+          ${[
+            ['0-Token 巡检', '系统巡检', 14, 14],
+            ['#eng-release 分身', '群聊分身', 11, 14],
+            ['小莫主脑 (AGY)', '主脑', 9, 14],
+            ['api-gateway 分身', '工程分身', 7, 14],
+          ].map(([name, kind, n, max]) => `
+            <div class="meter-row">
+              <strong>${name}</strong><span class="pill neutral">${kind}</span>
+              <div class="meter-track"><div class="meter-fill" style="width:${Math.round(n/max*100)}%"></div></div>
+              <span class="mono" style="width:28px;text-align:right">${n}</span>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="card">
+          <div class="card-hd"><h3 class="card-title">记录与守护健康</h3></div>
+          ${[
+            ['audit.jsonl 写入', '刚刚 · 正常', true],
+            ['Plane A 污点态', '外部附件隔离中', false],
+            ['活跃临时通行证', '1 张（归档即毁）', true],
+            ['restart-sentinel', '无挂起重启', true],
+          ].map(([k, v, ok]) => `
+            <div class="meter-row">
+              <span style="color:var(--muted)">${k}</span>
+              <span style="margin-left:auto;font-weight:600;color:${ok?'var(--moss-ink)':'var(--amber-ink)'}">${v}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // Default Sub-View: Authentic LarryUI TanStack DataTable (production audit list best practice)
+  const rows = filteredAuditRows();
+  const totalPages = Math.max(1, Math.ceil(rows.length / S.auditPageSize));
+  if (S.auditPage >= totalPages) S.auditPage = 0;
+  const pageRows = rows.slice(S.auditPage * S.auditPageSize, (S.auditPage + 1) * S.auditPageSize);
+  const hasFilter = S.auditPlane !== 'ALL' || S.auditResult !== 'ALL' || S.auditQuery.trim() !== '';
+
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div class="pill-tabs">
+        <button type="button" class="pill-tab active" onclick="S.auditSub='records';render()">审计记录（TanStack Table）</button>
+        <button type="button" class="pill-tab" onclick="S.auditSub='board';render()">审计总览（Board）</button>
+      </div>
+      <span class="pill moss">只读审计 · 零 Web 审批接口</span>
+    </div>
+
+    <!-- Above-Card View PillTabs with live TabCounts (AuditWorkspace) -->
+    <div class="pill-tabs" style="align-self:flex-start">
+      ${[
+        ['all', '全部', counts.all],
+        ['security', '安全拦截', counts.security],
+        ['slack_pending', 'Slack 待批', counts.slack_pending],
+        ['isolation', '群聊隔离', counts.isolation],
+        ['patrol', '巡检归档', counts.patrol],
+        ['delivery', '技能与交付', counts.delivery],
+      ].map(([v, l, c]) => `
+        <button type="button" class="pill-tab ${S.auditView===v?'active':''}" onclick="S.auditView='${v}';S.auditPage=0;render()">${l} <span class="tab-cnt">${c}</span></button>
+      `).join('')}
+    </div>
+
+    <!-- LarryUI TanStack DataTable Card -->
+    <div class="dt-shell">
+      <div class="dt-toolbar">
+        <div class="dt-tool-l">
+          <!-- ScopedSearch -->
+          <div class="scoped-search">
+            <select aria-label="检索范围" onchange="S.auditScope=this.value;S.auditPage=0;render()">
+              <option value="actor" ${S.auditScope==='actor'?'selected':''}>操作者</option>
+              <option value="action" ${S.auditScope==='action'?'selected':''}>动作</option>
+              <option value="target" ${S.auditScope==='target'?'selected':''}>对象</option>
+              <option value="slot" ${S.auditScope==='slot'?'selected':''}>槽位 ID</option>
+            </select>
+            <input type="search" value="${S.auditQuery}" placeholder="按范围搜索审计记录…" oninput="S.auditQuery=this.value;S.auditPage=0;renderAuditRowsOnly()" />
+          </div>
+
+          <!-- FacetedFilters -->
+          <select class="facet-btn" aria-label="执行平面" onchange="S.auditPlane=this.value;S.auditPage=0;render()">
+            <option value="ALL" ${S.auditPlane==='ALL'?'selected':''}>平面：全部</option>
+            <option value="Plane A" ${S.auditPlane==='Plane A'?'selected':''}>Plane A (主脑)</option>
+            <option value="Plane B" ${S.auditPlane==='Plane B'?'selected':''}>Plane B (群聊隔离)</option>
+            <option value="Plane C" ${S.auditPlane==='Plane C'?'selected':''}>Plane C (工程分身)</option>
+            <option value="Daemon" ${S.auditPlane==='Daemon'?'selected':''}>Daemon (本地守护)</option>
+          </select>
+
+          <select class="facet-btn" aria-label="结果筛选" onchange="S.auditResult=this.value;S.auditPage=0;render()">
+            <option value="ALL" ${S.auditResult==='ALL'?'selected':''}>结果：全部</option>
+            <option value="ok" ${S.auditResult==='ok'?'selected':''}>通过</option>
+            <option value="denied" ${S.auditResult==='denied'?'selected':''}>已拦截</option>
+            <option value="slack_pending" ${S.auditResult==='slack_pending'?'selected':''}>Slack 待批</option>
+          </select>
+
+          ${hasFilter ? `<button type="button" class="btn sm" onclick="S.auditPlane='ALL';S.auditResult='ALL';S.auditQuery='';render()">重置筛选 ✕</button>` : ''}
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" class="btn sm" onclick="toast('已导出当前筛选条件下的脱敏 audit.jsonl')">导出 JSONL</button>
+        </div>
+      </div>
+
+      <div class="dt-scroll">
+        <table class="dt" aria-label="安全审计记录表">
+          <thead>
+            <tr>
+              <th style="padding-left:16px">时间 · UTC+8</th>
+              <th>操作者</th>
+              <th>执行平面</th>
+              <th>分级 · 分类</th>
+              <th>动作 · 对象</th>
+              <th>结果</th>
+              <th style="text-align:right;padding-right:16px">通道 / 槽位</th>
+            </tr>
+          </thead>
+          <tbody id="auditTbody">
+            ${renderAuditRowsHtml(pageRows)}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dt-footer">
+        <span class="tnum">共 ${rows.length} 条记录 · 点击任意行打开 AuditDetail 详情抽屉</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="tnum">第 ${S.auditPage + 1} / ${totalPages} 页</span>
+          <button type="button" class="btn sm" ${S.auditPage===0?'disabled':''} onclick="S.auditPage=Math.max(0,S.auditPage-1);render()">上一页</button>
+          <button type="button" class="btn sm" ${S.auditPage+1>=totalPages?'disabled':''} onclick="S.auditPage=Math.min(${totalPages-1},S.auditPage+1);render()">下一页</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAuditRowsHtml(pageRows) {
+  if (!pageRows.length) {
+    return `<tr><td colspan="7" style="text-align:center;padding:34px;color:var(--muted)">没有匹配的审计记录，换一个筛选条件试试</td></tr>`;
+  }
+  return pageRows.map(r => {
+    const gateColor = r.result === 'denied' ? 'var(--crimson)' : r.result === 'slack_pending' ? 'var(--amber)' : r.sev === 'high' ? 'var(--crimson)' : 'transparent';
+    const sevPill = r.sev === 'high' ? 'crimson' : r.sev === 'warn' ? 'amber' : 'neutral';
+    const sevTxt = r.sev === 'high' ? '高危' : r.sev === 'warn' ? '提醒' : '常规';
+    const resPill = r.result === 'denied' ? 'crimson' : r.result === 'slack_pending' ? 'amber' : 'moss';
+    const resTxt = r.id === 'aud-9012' ? `Slack 待批 · <span data-stepup-sec>${S.stepUpSec}</span>s` : r.resultLabel;
+    return `
+      <tr class="${S.selectedAuditId===r.id?'selected':''}" onclick="openAuditDetail('${r.id}')">
+        <td class="gate-cell mono" style="font-size:12px;color:var(--muted)">
+          ${gateColor !== 'transparent' ? `<span class="gate-bar" style="background:${gateColor}"></span>` : ''}
+          ${r.at}
+        </td>
+        <td><strong>${r.actor}</strong> <span class="pill neutral" style="margin-left:4px;padding:0 6px;font-size:10px">${r.actorType}</span></td>
+        <td><span class="pill ${r.plane==='Plane B'?'moss':r.plane==='Plane A'?'primary':'neutral'}">${r.plane}</span></td>
+        <td><span class="pill ${sevPill}">${sevTxt}</span> <span style="margin-left:4px;color:var(--muted)">${r.catLabel}</span></td>
+        <td style="max-width:245px;overflow:hidden;text-overflow:ellipsis" title="${r.action} · ${r.target}"><strong>${r.action}</strong> <span style="color:var(--muted)">· ${r.target}</span></td>
+        <td><span class="pill ${resPill}">${resTxt}</span></td>
+        <td style="color:var(--muted);text-align:right;padding-right:16px">${r.channel} <span class="mono" style="font-size:11px;color:var(--subtle)">${r.slot!=='—'?`· ${r.slot}`:''}</span></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderAuditRowsOnly() {
+  const tbody = document.getElementById('auditTbody');
+  if (!tbody) return;
+  const rows = filteredAuditRows();
+  tbody.innerHTML = renderAuditRowsHtml(rows.slice(0, S.auditPageSize));
+}
+
+/* ═══ FLAGSHIP DETAIL SHEETS ═══ */
+function openAuditDetail(id) {
+  const r = S.auditRows.find(x => x.id === id);
+  if (!r) return;
+  S.selectedAuditId = id;
+  if (S.page === 'audit') render();
+
+  const sevPill = r.sev === 'high' ? 'crimson' : r.sev === 'warn' ? 'amber' : 'neutral';
+  const resPill = r.result === 'denied' ? 'crimson' : r.result === 'slack_pending' ? 'amber' : 'moss';
+  const hd = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+      <div>
+        <div style="font-size:16px;font-weight:700;line-height:1.35">${r.action}</div>
+        <div class="mono" style="font-size:11.5px;color:var(--muted);margin-top:3px">${r.at} UTC+8 · ${r.id}</div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button type="button" class="btn sm" onclick="toast('已复制排查提示，可粘贴给 Agent 排查')">复制排查提示</button>
+        <button type="button" class="btn sm" onclick="closeSheet()">关闭</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <span class="pill ${sevPill}">${r.sev==='high'?'高危':r.sev==='warn'?'提醒':'常规'}</span>
+      <span class="pill neutral">${r.catLabel}</span>
+      <span class="pill ${resPill}">${r.resultLabel}</span>
+    </div>
+  `;
+  const body = `
+    <div class="callout-box">
+      <div style="font-weight:650;margin-bottom:4px">事件解读 · ${r.plane}</div>
+      <div style="color:var(--muted)">${r.explain}</div>
+    </div>
+
+    <div>
+      <div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px">概况</div>
+      <div class="kv-list">
+        <div class="kv-row"><span class="kv-k">操作者</span><span><strong>${r.actor}</strong>（${r.actorType}）</span></div>
+        <div class="kv-row"><span class="kv-k">执行平面</span><span>${r.plane}</span></div>
+        <div class="kv-row"><span class="kv-k">动作</span><span>${r.action}</span></div>
+        <div class="kv-row"><span class="kv-k">对象</span><span class="mono">${r.target}</span></div>
+        <div class="kv-row"><span class="kv-k">通道 / 槽位</span><span>${r.channel} · <span class="mono">${r.slot}</span></span></div>
+        <div class="kv-row"><span class="kv-k">关联任务</span><span class="mono">${r.todo}</span></div>
+      </div>
+    </div>
+
+    <div>
+      <div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px">原始 audit.jsonl 记录（已脱敏）</div>
+      <div class="code-block">${JSON.stringify(r.raw, null, 2)}</div>
+    </div>
+  `;
+  openSheet(hd, body);
+}
+
+function openAuditFromOverview(id) {
+  S.page = 'audit'; S.auditSub = 'records'; S.auditView = 'all';
+  render();
+  openAuditDetail(id);
+}
+function drillAudit(view) {
+  S.page = 'audit'; S.auditSub = 'records'; S.auditView = view; S.auditPage = 0;
+  render();
+}
+
+function inspectTodo(id) {
+  const t = S.todos.find(x => x.id === id);
+  if (!t) return;
+  const hd = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+      <div>
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+          <span class="mono" style="font-size:12px;color:var(--muted)">${t.id}</span>
+          <span class="pill ${t.prio==='P0'?'crimson':t.prio==='P1'?'amber':'neutral'}">${t.prio}</span>
+          <span class="pill neutral">${t.src}</span>
+        </div>
+        <div style="font-size:16px;font-weight:700;line-height:1.35">${t.title}</div>
+      </div>
+      <button type="button" class="btn sm" onclick="closeSheet()">关闭</button>
+    </div>
+  `;
+  const body = `
+    <div style="font-size:13px;color:var(--muted);line-height:1.6">${t.desc}</div>
+    <div>
+      <div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:8px">状态列（点选或看板拖拽切换）</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${[['backlog','待安排'],['doing','正在做'],['review','待过目'],['done','已交差']].map(([k,l]) => `
+          <button type="button" class="btn sm ${t.col===k?'primary':''}" onclick="moveTodo('${t.id}','${k}')">${l}</button>
+        `).join('')}
+      </div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:8px">子步骤进展</div>
+      <div class="kv-list">
+        ${t.steps.map(st => `<div class="kv-row"><span class="kv-k">${st.d===1?'✓ 已完成':st.d===2?'● 进行中':'○ 待开始'}</span><span>${st.t}</span></div>`).join('')}
+      </div>
+    </div>
+    ${t.clone ? `<div><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px">绑定分身实况（${t.agent} · ${t.clone}）</div><div class="code-block">$ cargo test -p gateway retry_backoff\ntest retry_backoff::cap ... ok\n&gt; 等待 Slack Owner 确认运行完整集成测试…</div></div>` : ''}
+    ${t.art ? `<div class="callout-box" style="display:flex;justify-content:space-between;align-items:center"><span>📎 交付物：<strong class="mono">${t.art}</strong></span><button type="button" class="btn sm" onclick="inspectArtifact('${t.art}')">预览</button></div>` : ''}
+  `;
+  openSheet(hd, body);
+}
+
+function inspectStation(k) {
+  const map = {
+    slack: ['Slack Socket Mode', '已连通 · 17/17 bot scopes 全绿 · 零公网端口暴露。审批卡片与文件上传均走原生安全链路。'],
+    'plane-a': ['Plane A · 小莫主脑', 'AGY 主人模式运行中 · 持有完整 4 支柱记忆 · 当前因读取外部附件处于 Step-Up 隔离态（已推 Slack 待批）。'],
+    'plane-b': ['Plane B · 群聊隔离池', '#eng-release 独立隔离窗运行中（温池剩 7m 12s），物理禁读老板私密笔记与 USER.md。'],
+    'plane-c': ['Plane C · 托管工程分身', 'api-gateway (AGY) 正在处理 TD-102 并已在 Slack 发起 Ask 询问；ops-digest (Claude) 正生成晚报图卡。'],
+    patrol: ['0-Token 确定性巡检', '5s 完结推 · 5m 两轮指纹 · 额度探针 · 2h 闲置归档全部绿灯，零额外大模型消耗。'],
+  };
+  const [title, desc] = map[k] || map.slack;
+  openSheet(
+    `<div style="display:flex;justify-content:space-between;align-items:center"><strong style="font-size:16px">${title}</strong><button type="button" class="btn sm" onclick="closeSheet()">关闭</button></div>`,
+    `<div class="callout-box">${desc}</div><div class="code-block">plane_status = "healthy"\nweb_approval_routes = "disabled_by_design"\nsettings_owner = "macos_cc_moss_app"</div>`
+  );
+}
+
+function inspectArtifact(name) {
+  openSheet(
+    `<div style="display:flex;justify-content:space-between;align-items:center"><strong class="mono" style="font-size:14.5px">${name}</strong><button type="button" class="btn sm" onclick="closeSheet()">关闭</button></div>`,
+    `<div class="callout-box"><strong>3 行交付摘要</strong><br/>1. 校验项全部通过，无高危与私有信息残留。<br/>2. 已按 Slack 最佳体验封装（长文走 .md/Canvas，网页配首屏 PNG）。<br/>3. 原件保留在工作区，可随时只读下载。</div>`
+  );
+}
+
+function inspectSkill(id) {
+  const sk = S.skills.find(x => x.id === id);
+  if (!sk) return;
+  S.selectedSkillId = id;
+  if (S.page === 'skills') render();
+  const stCls = sk.status === 'quarantine' ? 'crimson' : (sk.status === 'pending' || sk.status === 'outdated') ? 'amber' : 'moss';
+  openSheet(
+    `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+      <div>
+        <strong class="mono" style="font-size:16px">${sk.name}</strong>
+        <div class="mono" style="font-size:11.5px;color:var(--muted);margin-top:3px">${sk.path}</div>
+      </div>
+      <button type="button" class="btn sm" onclick="closeSheet()">关闭</button>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <span class="pill neutral">${sk.trackLabel}</span>
+      <span class="pill ${stCls}">${sk.statusLabel}</span>
+      <span class="pill ${sk.guard==='dangerous'?'crimson':'moss'}">skills_guard: ${sk.guardLabel}</span>
+    </div>`,
+    `${sk.diffNote ? `<div class="callout-box" style="border-color:var(--amber-border);background:var(--amber-soft)"><strong>Slack 审批状态（只读）</strong><br/>${sk.diffNote}</div>` : ''}
+    <div class="kv-list">
+      <div class="kv-row"><span class="kv-k">作用域</span><span>${sk.target}</span></div>
+      <div class="kv-row"><span class="kv-k">版本</span><span class="mono">${sk.ver}</span></div>
+      <div class="kv-row"><span class="kv-k">Linter 体检</span><span>${sk.linter}</span></div>
+      <div class="kv-row"><span class="kv-k">更新与快照</span><span>${sk.updated}</span></div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px">L1 技能正文（SKILL.md）</div>
+      <div class="code-block">${sk.body}</div>
+    </div>`
+  );
+}
+
+function openRuntimeSwitches() {
+  openSheet(
+    `<div style="display:flex;justify-content:space-between;align-items:center"><strong style="font-size:16px">数字人专属运行开关</strong><button type="button" class="btn sm" onclick="closeSheet()">关闭</button></div><div style="font-size:12px;color:var(--muted)">仅含 macOS cc-moss 客户端设置未覆盖的 3 项，零重复。</div>`,
+    `<div style="display:flex;flex-direction:column;gap:10px">
+      ${[
+        ['cronMorning', '09:00 晨间播报', 'Cron · 0-Token 本地脚本'],
+        ['cronEvening', '18:30 每日晚报', 'Cron · 独立上下文整理'],
+        ['joinIntro', '新进群自我介绍', 'slack.join_intro'],
+      ].map(([k, t, sub]) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-radius:var(--r-ctrl);background:var(--stage);border:1px solid var(--border)">
+          <div><strong style="font-size:13px">${t}</strong><div style="font-size:11.5px;color:var(--muted)">${sub}</div></div>
+          <button type="button" class="toggle ${S.switches[k]?'on':''}" onclick="S.switches['${k}']=!S.switches['${k}'];toast('已更新开关');openRuntimeSwitches()"></button>
+        </div>
+      `).join('')}
+    </div>
+    <div class="callout-box">
+      <strong>其余 24 项基础设置归 macOS 客户端管理</strong><br/>
+      引擎切换、管家/主人模式、Slack 连接与夜间休眠等均在 macOS <code>cc-moss › 设置</code> 中统一配置。
+    </div>
+    <div><button type="button" class="btn" onclick="toast('已轮换本机 0600 访问令牌')">刷新本地访问令牌</button></div>`
+  );
+}
+
+/* ═══ INTERACTIONS & MAIN RENDER ═══ */
+function handleDrop(ev, col, el) {
+  ev.preventDefault();
+  el.classList.remove('drag-over');
+  if (S.dragId) moveTodo(S.dragId, col);
+  S.dragId = null;
+}
+function moveTodo(id, col) {
+  const t = S.todos.find(x => x.id === id);
+  if (!t) return;
+  t.col = col;
+  if (col === 'done') t.steps.forEach(s => s.d = 1);
+  toast(`已移至「${{ backlog:'待安排', doing:'正在做', review:'待过目', done:'已交差' }[col]}」`);
+  closeSheet();
+  render();
+}
+function toggleReveal(id) {
+  S.revealed[id] = !S.revealed[id];
+  if (S.revealed[id]) toast('已拆封私密备注并写入 audit.jsonl');
+  render();
+}
+function go(p) { S.page = p; render(); }
+function toggleTheme() { S.theme = S.theme === 'light' ? 'dark' : 'light'; render(); }
+
+function render() {
+  document.documentElement.dataset.theme = S.theme;
+  document.getElementById('sideNav').innerHTML = NAV.map(item => {
+    const b = item.badge();
+    return `<button type="button" class="nav-btn ${S.page===item.id?'active':''}" onclick="go('${item.id}')">
+      <span class="nav-l">${ICONS[item.id]}${item.label}</span>
+      ${b ? `<span class="pill ${b.cls}">${b.text}</span>` : ''}
+    </button>`;
+  }).join('');
+
+  const meta = {
+    overview: ['概览', '数字人实时运行大盘 · 信号线路、活跃分身与 7 天节律'],
+    todos: ['任务', `${S.todos.filter(t=>t.col==='doing').length} 项正在做 · ${S.todos.filter(t=>t.col==='review').length} 项待过目 · 支持拖拽`],
+    knowledge: ['知识', '记忆图谱与人格 · Card 瀑布流呈现'],
+    contacts: ['通讯', '同事名片与群组 Topic 名片墙'],
+    audit: ['审计', 'LarryUI TanStack Table 审计记录与总览 · 纯只读'],
+    skills: ['技能', 'LarryUI TanStack Table 全机全局 Skills 统一管理'],
+  };
+  const [h1, sub] = meta[S.page] || meta.overview;
+  document.getElementById('pageTitle').textContent = h1;
+  document.getElementById('pageSub').textContent = sub;
+
+  document.getElementById('topRight').innerHTML = `
+    <button type="button" class="island" onclick="drillAudit('slack_pending')"><span class="dot-live" style="background:var(--amber)"></span>Slack 待批 · 2 · <span class="mono"><span data-stepup-sec>${S.stepUpSec}</span>s</span></button>
+    <button type="button" class="icon-btn" onclick="toggleTheme()" title="切换暖纸浅色 / 暖咖暗色" aria-label="切换主题">${S.theme==='dark'?'☀':'☾'}</button>
+  `;
+
+  const views = { overview: renderOverview, todos: renderTodos, knowledge: renderKnowledge, contacts: renderContacts, audit: renderAudit, skills: renderSkills };
+  document.getElementById('stage').innerHTML = (views[S.page] || renderOverview)();
+}
+
+setInterval(() => {
+  if (S.stepUpSec > 1) {
+    S.stepUpSec -= 1;
+    document.querySelectorAll('[data-stepup-sec]').forEach(el => { el.textContent = String(S.stepUpSec); });
+  }
+}, 1000);
+
+render();
+</script>
+</body>
+</html>

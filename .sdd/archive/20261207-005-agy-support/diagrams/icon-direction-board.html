@@ -1,0 +1,2655 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>cc-moss · 图标视觉方向比选（SDD 005）</title>
+<style>
+  /* ==========================================================================
+     cc-moss Native macOS Design Tokens (Theme.swift + design-voice.md)
+     ========================================================================== */
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+    /* Brand & Status (exact Theme.swift values) */
+    --brand: #FF5A3C;
+    --brand-top: #FF7557;
+    --mo-orange: #D97757;
+    --mo-orange-top: #E58C6E;
+    --amber: #E6AD4D;
+    --red: #ED4D4D;
+    --green: #249A52;
+
+    /* Agent accent palettes */
+    --claude-hue: #D97757;
+    --claude-hue-top: #E48B6E;
+    --agy-hue: #3B7AF5;
+    --agy-hue-top: #5C95FA;
+
+    /* Light Mode Surfaces */
+    --page-bg: #F3F3F5;
+    --card-bg: #FFFFFF;
+    --panel-surface: rgba(251, 251, 252, 0.96);
+    --panel-raised: #FFFFFF;
+    --sidebar-glass: rgba(244, 244, 247, 0.88);
+    --settings-card-bg: rgba(0, 0, 0, 0.028);
+    --track-bg: rgba(0, 0, 0, 0.055);
+    --selection: rgba(0, 0, 0, 0.075);
+    --hover-wash: rgba(0, 0, 0, 0.04);
+    --hairline: rgba(0, 0, 0, 0.08);
+    --divider: rgba(0, 0, 0, 0.055);
+
+    /* Text */
+    --ink: #17171A;
+    --ink-secondary: rgba(23, 23, 26, 0.62);
+    --ink-tertiary: rgba(23, 23, 26, 0.42);
+    --ink-quaternary: rgba(23, 23, 26, 0.24);
+    --ok-text: #1A8038;
+
+    /* Shadows */
+    --shadow-window: 0 12px 34px rgba(0, 0, 0, 0.09), 0 1px 3px rgba(0, 0, 0, 0.06);
+    --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+    --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.04);
+
+    /* Status tile alpha */
+    --status-tile-alpha: 0.14;
+    --grid-dot: rgba(0, 0, 0, 0.07);
+
+    /* Accent tint for recommended state */
+    --rec-ring: rgba(217, 119, 87, 0.55);
+    --rec-wash: rgba(217, 119, 87, 0.06);
+  }
+
+  [data-theme="dark"] {
+    --page-bg: #111114;
+    --card-bg: #19191D;
+    --panel-surface: rgba(28, 28, 31, 0.94);
+    --panel-raised: #343439;
+    --sidebar-glass: rgba(34, 34, 39, 0.88);
+    --settings-card-bg: rgba(255, 255, 255, 0.032);
+    --track-bg: rgba(255, 255, 255, 0.075);
+    --selection: rgba(255, 255, 255, 0.10);
+    --hover-wash: rgba(255, 255, 255, 0.05);
+    --hairline: rgba(255, 255, 255, 0.09);
+    --divider: rgba(255, 255, 255, 0.06);
+
+    --ink: #F2F2F5;
+    --ink-secondary: rgba(242, 242, 245, 0.64);
+    --ink-tertiary: rgba(242, 242, 245, 0.42);
+    --ink-quaternary: rgba(242, 242, 245, 0.22);
+    --ok-text: #4CD97B;
+    --green: #38C96B;
+    --agy-hue: #639BFF;
+    --agy-hue-top: #7EADFF;
+
+    --shadow-window: 0 18px 46px rgba(0, 0, 0, 0.52), 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-thumb: 0 1.5px 4px rgba(0, 0, 0, 0.42);
+    --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.28);
+
+    --status-tile-alpha: 0.22;
+    --grid-dot: rgba(255, 255, 255, 0.08);
+    --rec-ring: rgba(255, 90, 60, 0.52);
+    --rec-wash: rgba(255, 90, 60, 0.07);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background: var(--page-bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    line-height: 1.45;
+  }
+
+  button {
+    font-family: inherit;
+    color: inherit;
+    cursor: pointer;
+    border: none;
+    background: none;
+    padding: 0;
+  }
+
+  /* ==========================================================================
+     Top Sticky Control Bar
+     ========================================================================== */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    background: color-mix(in srgb, var(--page-bg) 82%, transparent);
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .topbar-inner {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 18px;
+  }
+
+  .brand-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .app-mini-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(180deg, #26282F 0%, #121317 100%);
+    box-shadow: inset 0 0 0 0.75px rgba(255,255,255,0.10), 0 3px 8px rgba(0,0,0,0.22);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .brand-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brand-badge {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--track-bg);
+    color: var(--ink-secondary);
+    font-family: var(--font-mono);
+  }
+
+  .brand-sub {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    margin-top: 1px;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Native macOS Sliding Segmented Control */
+  .seg-control {
+    display: inline-flex;
+    align-items: center;
+    background: var(--track-bg);
+    padding: 2.5px;
+    border-radius: 9px;
+    gap: 2px;
+  }
+
+  .seg-btn {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    padding: 5px 11px;
+    border-radius: 6.5px;
+    transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .seg-btn:hover {
+    color: var(--ink);
+  }
+
+  .seg-btn.active {
+    background: var(--panel-raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-thumb);
+  }
+
+  .pill-btn {
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: var(--card-bg);
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: transform 120ms ease, border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .pill-btn:hover {
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--ink) 18%, transparent);
+  }
+
+  .pill-btn:active {
+    transform: scale(0.98);
+  }
+
+  .pill-btn.active-rec {
+    background: color-mix(in srgb, var(--mo-orange) 14%, var(--card-bg));
+    border-color: var(--rec-ring);
+    color: var(--ink);
+  }
+
+  .rec-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--mo-orange);
+  }
+
+  /* ==========================================================================
+     Main Layout Container
+     ========================================================================== */
+  .wrap {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 20px 24px 96px;
+  }
+
+  /* Recommendation Callout Strip */
+  .rec-banner {
+    display: none;
+    margin-bottom: 18px;
+    padding: 13px 16px;
+    border-radius: 12px;
+    background: var(--rec-wash);
+    border: 1px solid var(--rec-ring);
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    font-size: 13px;
+  }
+
+  .rec-banner.visible {
+    display: flex;
+  }
+
+  .rec-banner strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .rec-banner p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
+  /* Quick Comparison Summary Strip */
+  .matrix-bar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .dir-summary {
+    background: var(--card-bg);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: border-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease;
+    position: relative;
+  }
+
+  .dir-summary.is-recommended.rec-lit {
+    border-color: var(--rec-ring);
+    box-shadow: 0 0 0 2px var(--rec-wash), var(--shadow-card);
+  }
+
+  .dir-summary.dimmed {
+    opacity: 0.56;
+  }
+
+  .dir-summary.selected {
+    border-color: var(--brand);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 18%, transparent), var(--shadow-card);
+  }
+
+  .dir-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .dir-code {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-tertiary);
+    font-family: var(--font-mono);
+  }
+
+  .dir-name {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    margin-top: 2px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .tag-rec {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--mo-orange) 16%, transparent);
+    color: var(--mo-orange);
+    border: 1px solid color-mix(in srgb, var(--mo-orange) 32%, transparent);
+  }
+
+  .dir-desc {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    margin: 0;
+  }
+
+  .dir-preview-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--settings-card-bg);
+    border: 1px solid var(--divider);
+  }
+
+  .preview-icons-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dir-meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .dir-meta-cell {
+    background: var(--settings-card-bg);
+    border-radius: 8px;
+    padding: 7px 9px;
+  }
+
+  .dir-meta-label {
+    color: var(--ink-tertiary);
+    font-size: 10.5px;
+    margin-bottom: 2px;
+  }
+
+  .dir-meta-val {
+    color: var(--ink-secondary);
+    font-weight: 500;
+  }
+
+  .dir-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: auto;
+    padding-top: 4px;
+  }
+
+  .choose-btn {
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 7px;
+    background: var(--track-bg);
+    color: var(--ink);
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .choose-btn:hover {
+    background: var(--selection);
+  }
+
+  .dir-summary.selected .choose-btn {
+    background: var(--brand);
+    color: #fff;
+  }
+
+  .inspect-link {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    padding: 5px 8px;
+    border-radius: 6px;
+  }
+
+  .inspect-link:hover {
+    color: var(--ink);
+    background: var(--hover-wash);
+  }
+
+  /* ==========================================================================
+     Surface Sections (5 Real cc-moss Surfaces)
+     ========================================================================== */
+  .surface-block {
+    margin-top: 26px;
+  }
+
+  .surface-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+    padding: 0 2px;
+  }
+
+  .surface-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .surface-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-tertiary);
+    background: var(--track-bg);
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+
+  .surface-note {
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
+  .surface-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    align-items: stretch;
+  }
+
+  .surface-grid.single-col {
+    grid-template-columns: minmax(0, 860px);
+    justify-content: center;
+  }
+
+  .surface-col {
+    background: var(--card-bg);
+    border: 1px solid var(--hairline);
+    border-radius: 16px;
+    padding: 14px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: border-color 180ms ease, opacity 180ms ease, box-shadow 180ms ease;
+  }
+
+  .surface-col.hidden-col {
+    display: none;
+  }
+
+  .surface-col.is-recommended.rec-lit {
+    border-color: var(--rec-ring);
+    box-shadow: 0 0 0 2px var(--rec-wash), var(--shadow-card);
+  }
+
+  .surface-col.dimmed {
+    opacity: 0.56;
+  }
+
+  .col-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    padding: 0 2px 8px;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .col-label-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .col-sub {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--ink-tertiary);
+  }
+
+  /* ==========================================================================
+     22×22pt macOS Settings Icon Tile (design-voice.md §3.1)
+     ========================================================================== */
+  .mac-tile {
+    width: var(--tile-size, 22px);
+    height: var(--tile-size, 22px);
+    border-radius: calc(var(--tile-size, 22px) * 0.273);
+    background: linear-gradient(180deg, var(--t-top) 0%, var(--t-bot) 100%);
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--t-ink, #FFFFFF);
+    position: relative;
+  }
+
+  .mac-tile svg {
+    width: calc(var(--tile-size, 22px) * 0.60);
+    height: calc(var(--tile-size, 22px) * 0.60);
+    display: block;
+  }
+
+  .mac-tile.tile-moss-dark {
+    --t-top: #292B33;
+    --t-bot: #15161B;
+    --t-ink: #FF5A3C;
+    box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.12);
+  }
+
+  .mac-tile.tile-moss-coral {
+    --t-top: #FF7557;
+    --t-bot: #FF5A3C;
+    --t-ink: #FFFFFF;
+  }
+
+  /* ==========================================================================
+     Surface 1: Optical Size Ladder (12 / 14 / 16 / 22 / 32pt)
+     ========================================================================== */
+  .ladder-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ladder-row {
+    display: grid;
+    grid-template-columns: 74px repeat(5, 1fr);
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--settings-card-bg);
+    border: 1px solid var(--divider);
+  }
+
+  .ladder-head {
+    background: transparent;
+    border: none;
+    padding: 0 10px 2px;
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    color: var(--ink-tertiary);
+  }
+
+  .ladder-name {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+
+  .ladder-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 40px;
+    border-radius: 7px;
+    position: relative;
+  }
+
+  .ladder-cell.show-grid {
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 6px 6px;
+  }
+
+  .ladder-cell svg {
+    display: block;
+  }
+
+  .ladder-tile-note {
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    padding: 2px 4px 0;
+  }
+
+  /* ==========================================================================
+     Surface 2: Raycast-Style Menubar Panel Session Rows
+     ========================================================================== */
+  .panel-frame {
+    background: var(--panel-surface);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    padding: 10px;
+    box-shadow: var(--shadow-window);
+  }
+
+  .panel-filter {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--track-bg);
+    padding: 3px;
+    border-radius: 9px;
+    margin-bottom: 10px;
+  }
+
+  .pf-item {
+    flex: 1;
+    height: 24px;
+    border-radius: 6.5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+
+  .pf-item.active {
+    background: var(--panel-raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-thumb);
+  }
+
+  .pf-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+
+  .sec-header {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-tertiary);
+    padding: 6px 8px 4px;
+  }
+
+  .session-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 9px;
+    min-height: 48px;
+    border-radius: 8px;
+    transition: background-color 120ms ease;
+  }
+
+  .session-row:hover {
+    background: var(--hover-wash);
+  }
+
+  .session-row.is-selected {
+    background: var(--selection);
+  }
+
+  .state-tile {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .state-tile.st-working {
+    background: color-mix(in srgb, var(--brand) calc(var(--status-tile-alpha) * 100%), transparent);
+    color: var(--brand);
+  }
+
+  .state-tile.st-waiting {
+    background: color-mix(in srgb, var(--amber) calc(var(--status-tile-alpha) * 100%), transparent);
+    color: var(--amber);
+  }
+
+  .state-tile.st-stopped {
+    background: color-mix(in srgb, var(--red) calc(var(--status-tile-alpha) * 100%), transparent);
+    color: var(--red);
+  }
+
+  .state-tile.st-idle {
+    background: color-mix(in srgb, var(--green) calc(var(--status-tile-alpha) * 100%), transparent);
+    color: var(--green);
+  }
+
+  @keyframes spinRing {
+    to { transform: rotate(360deg); }
+  }
+
+  .working-ring {
+    width: 11px;
+    height: 11px;
+    animation: spinRing 1.15s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .working-ring { animation: none; }
+  }
+
+  .session-main {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .session-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .session-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .session-sub {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 1px;
+  }
+
+  .session-time {
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* Agent badges per direction in SessionRow */
+  .agent-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3.5px;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+    padding: 2.5px 5.5px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    letter-spacing: 0.01em;
+  }
+
+  .agent-chip svg {
+    width: 11px;
+    height: 11px;
+    display: block;
+  }
+
+  /* Dir A: Soft brand-tinted micro-chip */
+  .chip-a-claude {
+    background: color-mix(in srgb, var(--claude-hue) 12%, transparent);
+    color: color-mix(in srgb, var(--claude-hue) 88%, var(--ink));
+  }
+  .chip-a-agy {
+    background: color-mix(in srgb, var(--agy-hue) 12%, transparent);
+    color: color-mix(in srgb, var(--agy-hue) 88%, var(--ink));
+  }
+
+  /* Dir B: Quiet native macOS monochrome micro-pill (zero hue clash!) */
+  .chip-b {
+    background: var(--track-bg);
+    color: var(--ink-secondary);
+    border: 0.5px solid var(--divider);
+  }
+  .chip-b.icon-only {
+    padding: 3px;
+    background: transparent;
+    border-color: transparent;
+    color: var(--ink-tertiary);
+  }
+
+  /* Dir C: Dual-tone continuum whisper pill */
+  .chip-c-claude {
+    background: var(--settings-card-bg);
+    border: 0.5px solid color-mix(in srgb, var(--claude-hue) 24%, var(--hairline));
+    color: var(--ink-secondary);
+  }
+  .chip-c-claude svg { color: var(--claude-hue); }
+  .chip-c-agy {
+    background: var(--settings-card-bg);
+    border: 0.5px solid color-mix(in srgb, var(--agy-hue) 24%, var(--hairline));
+    color: var(--ink-secondary);
+  }
+  .chip-c-agy svg { color: var(--agy-hue); }
+
+  /* ==========================================================================
+     Surface 3: New Session Picker & Settings › General
+     ========================================================================== */
+  .picker-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .mac-form-card {
+    background: var(--panel-raised);
+    border: 1px solid var(--hairline);
+    border-radius: 13px;
+    padding: 12px;
+    box-shadow: var(--shadow-card);
+  }
+
+  .form-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .form-card-title {
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .form-group {
+    background: var(--settings-card-bg);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .form-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 11px;
+    min-height: 42px;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .form-row:last-child {
+    border-bottom: none;
+  }
+
+  .form-lbl {
+    width: 40px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    flex-shrink: 0;
+  }
+
+  .form-field {
+    flex: 1;
+    height: 27px;
+    padding: 0 9px;
+    border-radius: 6.5px;
+    background: var(--selection);
+    border: 1px solid var(--hairline);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--ink);
+  }
+
+  /* Native macOS Sliding Segmented Switch inside New Session */
+  .agent-switch {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    flex: 1;
+    padding: 3px;
+    border-radius: 9.5px;
+    background: var(--track-bg);
+    box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.08);
+    user-select: none;
+  }
+
+  .agent-switch-thumb {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: calc(50% - 3px);
+    height: calc(100% - 6px);
+    border-radius: 7px;
+    background: var(--panel-raised);
+    box-shadow: var(--shadow-thumb), 0 0 0 0.5px var(--hairline);
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .agent-switch[data-picked="agy"] .agent-switch-thumb {
+    transform: translateX(100%);
+  }
+
+  .agent-switch-opt {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    transition: color 180ms ease;
+    white-space: nowrap;
+  }
+
+  .agent-switch-opt:hover {
+    color: var(--ink);
+  }
+
+  .agent-switch[data-picked="claude"] .agent-switch-opt[data-picker-val="claude"],
+  .agent-switch[data-picked="agy"] .agent-switch-opt[data-picker-val="agy"] {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .agent-switch-opt .sw-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: opacity 180ms ease, transform 180ms ease;
+  }
+
+  .agent-switch[data-picked="claude"] .agent-switch-opt[data-picker-val="agy"] .sw-ico,
+  .agent-switch[data-picked="agy"] .agent-switch-opt[data-picker-val="claude"] .sw-ico {
+    opacity: 0.62;
+  }
+
+  /* Settings › General Card */
+  .settings-mini-card {
+    background: var(--settings-card-bg);
+    border: 1px solid var(--divider);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+
+  .settings-sec-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    margin: 0 0 6px 4px;
+  }
+
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .settings-row-text strong {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .settings-row-text span {
+    display: block;
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    margin-top: 1px;
+  }
+
+  .mini-seg {
+    display: inline-flex;
+    background: var(--track-bg);
+    padding: 2px;
+    border-radius: 7.5px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .mini-seg-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 8px;
+    border-radius: 5.5px;
+    color: var(--ink-secondary);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .mini-seg-opt.active {
+    background: var(--panel-raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-thumb);
+  }
+
+  .mini-seg-opt svg {
+    width: 13px;
+    height: 13px;
+    display: block;
+  }
+
+  /* ==========================================================================
+     Surface 4: Settings Sidebar (8 Tabs) + Settings › Moss / Slack Pane
+     ========================================================================== */
+  .settings-window {
+    display: grid;
+    grid-template-columns: 162px 1fr;
+    gap: 10px;
+    background: var(--panel-surface);
+    border: 1px solid var(--hairline);
+    border-radius: 15px;
+    padding: 8px;
+    box-shadow: var(--shadow-window);
+    min-height: 368px;
+  }
+
+  .mac-sidebar {
+    background: var(--sidebar-glass);
+    border: 1px solid var(--divider);
+    border-radius: 11px;
+    padding: 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .traffic-lights {
+    display: flex;
+    gap: 5px;
+    padding: 2px 6px 8px;
+  }
+
+  .tl {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+  }
+  .tl-r { background: #FF5F57; }
+  .tl-y { background: #FEBC2E; }
+  .tl-g { background: #28C840; }
+
+  .sb-search {
+    height: 25px;
+    border-radius: 99px;
+    background: var(--track-bg);
+    padding: 0 9px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    margin-bottom: 6px;
+  }
+
+  .sb-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4.5px 6px;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    text-align: left;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .sb-item:hover {
+    background: var(--hover-wash);
+    color: var(--ink);
+  }
+
+  .sb-item.active {
+    background: var(--selection);
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .sb-divider {
+    height: 1px;
+    background: var(--divider);
+    margin: 4px 6px;
+  }
+
+  .sb-new-dot {
+    margin-left: auto;
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--brand) 14%, transparent);
+    color: var(--brand);
+  }
+
+  .settings-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 4px 4px 2px;
+    min-width: 0;
+  }
+
+  .detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 2px 4px;
+  }
+
+  .detail-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .detail-tab-pills {
+    display: inline-flex;
+    background: var(--track-bg);
+    padding: 2px;
+    border-radius: 6.5px;
+    gap: 2px;
+  }
+
+  .detail-tab-btn {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2.5px 7px;
+    border-radius: 5px;
+    color: var(--ink-secondary);
+  }
+
+  .detail-tab-btn.active {
+    background: var(--panel-raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-thumb);
+  }
+
+  .detail-card {
+    background: var(--settings-card-bg);
+    border-radius: 10px;
+    padding: 2px 10px;
+    border: 1px solid var(--divider);
+  }
+
+  .detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .detail-row:last-child {
+    border-bottom: none;
+  }
+
+  .detail-row-l strong {
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .detail-row-l span {
+    display: block;
+    font-size: 10.5px;
+    color: var(--ink-tertiary);
+    margin-top: 1px;
+  }
+
+  .mac-switch {
+    width: 30px;
+    height: 17px;
+    border-radius: 99px;
+    background: #34C759;
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .mac-switch::after {
+    content: "";
+    position: absolute;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #fff;
+    top: 2px;
+    right: 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+  }
+
+  .mac-switch.off {
+    background: var(--ink-quaternary);
+  }
+  .mac-switch.off::after {
+    right: auto;
+    left: 2px;
+  }
+
+  .status-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--ok-text);
+    font-weight: 500;
+  }
+
+  .status-inline-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+  }
+
+  .mono-code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--track-bg);
+    color: var(--ink-secondary);
+  }
+
+  /* ==========================================================================
+     Surface 5: Moss Chat Header (Claude·管家 vs AGY·主人)
+     ========================================================================== */
+  .moss-headers-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .moss-header-bar {
+    background: var(--panel-surface);
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    box-shadow: var(--shadow-card);
+  }
+
+  .moss-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 8.5px;
+    background: linear-gradient(180deg, var(--brand-top) 0%, var(--brand) 100%);
+    display: grid;
+    place-items: center;
+    color: #fff;
+    flex-shrink: 0;
+  }
+
+  .moss-header-mid {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .moss-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .moss-name {
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .moss-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4.5px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2.5px 7px;
+    border-radius: 6px;
+    line-height: 1.2;
+  }
+
+  .moss-pill svg {
+    width: 11.5px;
+    height: 11.5px;
+    display: block;
+  }
+
+  .moss-pill-sep {
+    opacity: 0.4;
+  }
+
+  .moss-pill.mode-steward {
+    background: var(--track-bg);
+    color: var(--ink-secondary);
+  }
+
+  .moss-pill.mode-host {
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    color: color-mix(in srgb, var(--amber) 82%, var(--ink));
+    border: 0.5px solid color-mix(in srgb, var(--amber) 34%, transparent);
+  }
+
+  .moss-pill.tint-claude-a {
+    background: color-mix(in srgb, var(--claude-hue) 13%, transparent);
+    color: color-mix(in srgb, var(--claude-hue) 86%, var(--ink));
+  }
+
+  .moss-pill.tint-agy-a {
+    background: color-mix(in srgb, var(--agy-hue) 13%, transparent);
+    color: color-mix(in srgb, var(--agy-hue) 86%, var(--ink));
+  }
+
+  .moss-status-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--ink-secondary);
+    margin-top: 2px;
+  }
+
+  .quiet-btn {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: var(--track-bg);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* ==========================================================================
+     Sticky Bottom Decision Bar
+     ========================================================================== */
+  .decision-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    z-index: 60;
+    background: color-mix(in srgb, var(--panel-raised) 92%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--hairline);
+    border-radius: 13px;
+    padding: 9px 12px 9px 16px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    max-width: calc(100vw - 32px);
+  }
+
+  .decision-text {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .decision-text strong {
+    color: var(--ink);
+  }
+
+  .copy-btn {
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--brand);
+    color: #fff;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .copy-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  /* Responsive */
+  @media (max-width: 1160px) {
+    .matrix-bar,
+    .surface-grid {
+      grid-template-columns: 1fr;
+    }
+    .settings-window {
+      grid-template-columns: 185px 1fr;
+    }
+  }
+
+  /* Full-color brand icon squircle tile (Direction A: macOS Settings multi-color app icon style) */
+  .mac-tile.tile-brand-card {
+    background: linear-gradient(180deg, #FFFFFF 0%, #F1F1F4 100%);
+    box-shadow: inset 0 0 0 0.75px rgba(0, 0, 0, 0.10), 0 1px 2.5px rgba(0, 0, 0, 0.08);
+    color: inherit;
+  }
+  [data-theme="dark"] .mac-tile.tile-brand-card {
+    background: linear-gradient(180deg, #35363D 0%, #26272C 100%);
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 0.75px rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.35);
+    color: inherit;
+  }
+  .mac-tile.tile-brand-card svg {
+    width: calc(var(--tile-size, 22px) * 0.68);
+    height: calc(var(--tile-size, 22px) * 0.68);
+  }
+  .source-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--ink-secondary);
+    background: var(--track-bg);
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  .source-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 18px;
+    padding: 10px 14px;
+    border-radius: 11px;
+    background: var(--card-bg);
+    border: 1px solid var(--hairline);
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .source-strip strong { color: var(--ink); font-weight: 600; }
+
+</style>
+</head>
+<body>
+
+<!-- ========================================================================
+     Hidden SVG Symbol Definitions (3 Complete Optical Icon Systems)
+     ======================================================================== -->
+<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+  <defs>
+    <!-- cc-moss Continuum ∞ (derived from docs/assets/icon.svg) -->
+    <symbol id="ico-continuum" viewBox="0 0 24 24">
+      <path d="M12 12 C14.1 8.5, 17.2 7.4, 19.3 8.4 C21.2 9.3, 21.7 11.1, 21.5 12.6 C21.2 14.7, 19.2 16.3, 16.8 16.1 C14.9 15.9, 13.4 14.2, 12 12 C10.6 9.8, 9.1 8.1, 7.2 7.9 C4.8 7.7, 2.8 9.3, 2.5 11.4 C2.3 12.9, 2.8 14.7, 4.7 15.6 C6.8 16.6, 9.9 15.5, 12 12 Z"
+            fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"
+            pathLength="100" stroke-dasharray="69.5 11 100"/>
+    </symbol>
+
+    <!-- ============================================================
+         AUTHENTIC BRAND SVG SYMBOLS
+         Sources:
+           - Claude: RemixIcon icons/Logos/claude-fill.svg & claude-line.svg (Apache-2.0)
+           - Antigravity: Official antigravity.google/favicon.svg (24x24 normalized, MIT via lobe-icons)
+           - Slack: RemixIcon icons/Logos/slack-fill.svg & slack-line.svg (Apache-2.0)
+         ============================================================ -->
+
+    <!-- Official Antigravity 4-color gradient meshes (exact Google palette, zero blur clipping at 12pt) -->
+    <clipPath id="ag-clip">
+      <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>
+    </clipPath>
+    <radialGradient id="ag-g-blue" cx="0.62" cy="0.82" r="0.65">
+      <stop offset="0%" stop-color="#3186FF"/>
+      <stop offset="100%" stop-color="#3186FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ag-g-green" cx="0.18" cy="0.44" r="0.52">
+      <stop offset="0%" stop-color="#00B95C"/>
+      <stop offset="100%" stop-color="#00B95C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ag-g-yellow" cx="0.44" cy="0.10" r="0.48">
+      <stop offset="0%" stop-color="#FBBC04"/>
+      <stop offset="55%" stop-color="#FFE432" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ag-g-red" cx="0.86" cy="0.28" r="0.52">
+      <stop offset="0%" stop-color="#FC413D"/>
+      <stop offset="100%" stop-color="#FC413D" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- DIRECTION A — Authentic Official Full-Color (Fill) -->
+    <symbol id="ico-a-claude" viewBox="0 0 24 24">
+      <path d="M5.92 15.3L9.86 13.1L9.92 12.9L9.86 12.8H9.66L9 12.76L6.76 12.7L4.8 12.6L2.9 12.5L2.42 12.4L2 11.8L2.04 11.5L2.44 11.24L3.02 11.28L4.28 11.38L6.18 11.5L7.56 11.58L9.6 11.82H9.92L9.96 11.68L9.86 11.6L9.78 11.52L7.8 10.2L5.68 8.8L4.56 7.98L3.96 7.58L3.66 7.18L3.54 6.34L4.08 5.74L4.82 5.8L5 5.84L5.74 6.42L7.34 7.64L9.4 9.2L9.7 9.44L9.82 9.36L9.84 9.3L9.7 9.08L8.6 7L7.4 4.92L6.86 4.06L6.72 3.54C6.66 3.34 6.64 3.14 6.64 2.94L7.24 2.1L7.6 2L8.44 2.12L8.76 2.4L9.28 3.6L10.1 5.46L11.4 7.98L11.8 8.74L12 9.42L12.06 9.62H12.2V9.52L12.3 8.08L12.5 6.34L12.7 4.1L12.76 3.46L13.08 2.7L13.68 2.3L14.2 2.52L14.6 3.1L14.54 3.46L14.32 5L13.8 7.42L13.5 9.06H13.68L13.88 8.84L14.7 7.76L16.08 6.04L16.68 5.34L17.4 4.6L17.86 4.24H18.72L19.34 5.18L19.06 6.16L18.18 7.28L17.44 8.22L16.38 9.64L15.74 10.78L15.8 10.86H15.94L18.34 10.34L19.62 10.12L21.14 9.86L21.84 10.18L21.92 10.5L21.64 11.18L20 11.58L18.08 11.98L15.22 12.64L15.18 12.66L15.22 12.72L16.5 12.84L17.06 12.88H18.42L20.94 13.08L21.6 13.48L21.98 14.02L21.92 14.42L20.9 14.94L19.54 14.62L16.34 13.86L15.26 13.6H15.1V13.68L16.02 14.58L17.68 16.08L19.8 18.02L19.9 18.5L19.64 18.9L19.36 18.86L17.52 17.46L16.8 16.86L15.2 15.5H15.1V15.64L15.46 16.18L17.42 19.12L17.52 20.02L17.38 20.3L16.86 20.5L16.32 20.38L15.16 18.78L13.96 16.98L13.02 15.34L12.92 15.42L12.34 21.46L12.08 21.76L11.48 22L10.98 21.6L10.7 21L10.98 19.76L11.3 18.16L11.56 16.88L11.8 15.3L11.94 14.78V14.74H11.8L10.6 16.4L8.8 18.86L7.36 20.38L7.02 20.52L6.42 20.22L6.48 19.66L6.8 19.2L8.8 16.64L10 15.06L10.8 14.14L10.78 14.04H10.72L5.44 17.48L4.5 17.6L4.1 17.2L4.14 16.6L4.34 16.4L5.94 15.3H5.92Z" fill="#D97757"/>
+    </symbol>
+
+    <symbol id="ico-a-agy" viewBox="0 0 24 24">
+      <g transform="translate(1.8 1.5) scale(0.85)" clip-path="url(#ag-clip)">
+        <rect x="0" y="0" width="24" height="24" fill="#3186FF"/>
+        <rect x="0" y="0" width="24" height="24" fill="url(#ag-g-green)"/>
+        <rect x="0" y="0" width="24" height="24" fill="url(#ag-g-yellow)"/>
+        <rect x="0" y="0" width="24" height="24" fill="url(#ag-g-red)"/>
+        <rect x="0" y="0" width="24" height="24" fill="url(#ag-g-blue)"/>
+      </g>
+    </symbol>
+
+    <symbol id="ico-a-slack" viewBox="0 0 24 24">
+      <path d="M6.52739 14.5136C6.52739 15.5966 5.64264 16.4814 4.55959 16.4814C3.47654 16.4814 2.5918 15.5966 2.5918 14.5136C2.5918 13.4305 3.47654 12.5458 4.55959 12.5458H6.52739V14.5136ZM7.51892 14.5136C7.51892 13.4305 8.40366 12.5458 9.48671 12.5458C10.5698 12.5458 11.4545 13.4305 11.4545 14.5136V19.4407C11.4545 20.5238 10.5698 21.4085 9.48671 21.4085C8.40366 21.4085 7.51892 20.5238 7.51892 19.4407V14.5136Z" fill="#E01E5A"/>
+      <path d="M9.48671 6.52715C8.40366 6.52715 7.51892 5.6424 7.51892 4.55935C7.51892 3.4763 8.40366 2.59155 9.48671 2.59155C10.5698 2.59155 11.4545 3.4763 11.4545 4.55935V6.52715H9.48671ZM9.48671 7.51867C10.5698 7.51867 11.4545 8.40342 11.4545 9.48647C11.4545 10.5695 10.5698 11.4543 9.48671 11.4543H4.55959C3.47654 11.4543 2.5918 10.5695 2.5918 9.48647C2.5918 8.40342 3.47654 7.51867 4.55959 7.51867H9.48671Z" fill="#36C5F0"/>
+      <path d="M17.4732 9.48647C17.4732 8.40342 18.3579 7.51867 19.4409 7.51867C20.524 7.51867 21.4087 8.40342 21.4087 9.48647C21.4087 10.5695 20.524 11.4543 19.4409 11.4543H17.4732V9.48647ZM16.4816 9.48647C16.4816 10.5695 15.5969 11.4543 14.5138 11.4543C13.4308 11.4543 12.546 10.5695 12.546 9.48647V4.55935C12.546 3.4763 13.4308 2.59155 14.5138 2.59155C15.5969 2.59155 16.4816 3.4763 16.4816 4.55935V9.48647Z" fill="#2EB67D"/>
+      <path d="M14.5138 17.4729C15.5969 17.4729 16.4816 18.3577 16.4816 19.4407C16.4816 20.5238 15.5969 21.4085 14.5138 21.4085C13.4308 21.4085 12.546 20.5238 12.546 19.4407V17.4729H14.5138ZM14.5138 16.4814C13.4308 16.4814 12.546 15.5966 12.546 14.5136C12.546 13.4305 13.4308 12.5458 14.5138 12.5458H19.4409C20.524 12.5458 21.4087 13.4305 21.4087 14.5136C21.4087 15.5966 20.524 16.4814 19.4409 16.4814H14.5138Z" fill="#ECB22E"/>
+    </symbol>
+
+    <!-- DIRECTION B — Authentic Official Fill (Monochrome Template + Native Brand Tiles) -->
+    <symbol id="ico-b-claude" viewBox="0 0 24 24">
+      <path d="M5.92 15.3L9.86 13.1L9.92 12.9L9.86 12.8H9.66L9 12.76L6.76 12.7L4.8 12.6L2.9 12.5L2.42 12.4L2 11.8L2.04 11.5L2.44 11.24L3.02 11.28L4.28 11.38L6.18 11.5L7.56 11.58L9.6 11.82H9.92L9.96 11.68L9.86 11.6L9.78 11.52L7.8 10.2L5.68 8.8L4.56 7.98L3.96 7.58L3.66 7.18L3.54 6.34L4.08 5.74L4.82 5.8L5 5.84L5.74 6.42L7.34 7.64L9.4 9.2L9.7 9.44L9.82 9.36L9.84 9.3L9.7 9.08L8.6 7L7.4 4.92L6.86 4.06L6.72 3.54C6.66 3.34 6.64 3.14 6.64 2.94L7.24 2.1L7.6 2L8.44 2.12L8.76 2.4L9.28 3.6L10.1 5.46L11.4 7.98L11.8 8.74L12 9.42L12.06 9.62H12.2V9.52L12.3 8.08L12.5 6.34L12.7 4.1L12.76 3.46L13.08 2.7L13.68 2.3L14.2 2.52L14.6 3.1L14.54 3.46L14.32 5L13.8 7.42L13.5 9.06H13.68L13.88 8.84L14.7 7.76L16.08 6.04L16.68 5.34L17.4 4.6L17.86 4.24H18.72L19.34 5.18L19.06 6.16L18.18 7.28L17.44 8.22L16.38 9.64L15.74 10.78L15.8 10.86H15.94L18.34 10.34L19.62 10.12L21.14 9.86L21.84 10.18L21.92 10.5L21.64 11.18L20 11.58L18.08 11.98L15.22 12.64L15.18 12.66L15.22 12.72L16.5 12.84L17.06 12.88H18.42L20.94 13.08L21.6 13.48L21.98 14.02L21.92 14.42L20.9 14.94L19.54 14.62L16.34 13.86L15.26 13.6H15.1V13.68L16.02 14.58L17.68 16.08L19.8 18.02L19.9 18.5L19.64 18.9L19.36 18.86L17.52 17.46L16.8 16.86L15.2 15.5H15.1V15.64L15.46 16.18L17.42 19.12L17.52 20.02L17.38 20.3L16.86 20.5L16.32 20.38L15.16 18.78L13.96 16.98L13.02 15.34L12.92 15.42L12.34 21.46L12.08 21.76L11.48 22L10.98 21.6L10.7 21L10.98 19.76L11.3 18.16L11.56 16.88L11.8 15.3L11.94 14.78V14.74H11.8L10.6 16.4L8.8 18.86L7.36 20.38L7.02 20.52L6.42 20.22L6.48 19.66L6.8 19.2L8.8 16.64L10 15.06L10.8 14.14L10.78 14.04H10.72L5.44 17.48L4.5 17.6L4.1 17.2L4.14 16.6L4.34 16.4L5.94 15.3H5.92Z" fill="currentColor"/>
+    </symbol>
+
+    <symbol id="ico-b-agy" viewBox="0 0 24 24">
+      <g transform="translate(1.8 1.5) scale(0.85)">
+        <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="currentColor" fill-rule="evenodd"/>
+      </g>
+    </symbol>
+
+    <symbol id="ico-b-slack" viewBox="0 0 24 24">
+      <path d="M6.52739 14.5136C6.52739 15.5966 5.64264 16.4814 4.55959 16.4814C3.47654 16.4814 2.5918 15.5966 2.5918 14.5136C2.5918 13.4305 3.47654 12.5458 4.55959 12.5458H6.52739V14.5136ZM7.51892 14.5136C7.51892 13.4305 8.40366 12.5458 9.48671 12.5458C10.5698 12.5458 11.4545 13.4305 11.4545 14.5136V19.4407C11.4545 20.5238 10.5698 21.4085 9.48671 21.4085C8.40366 21.4085 7.51892 20.5238 7.51892 19.4407V14.5136ZM9.48671 6.52715C8.40366 6.52715 7.51892 5.6424 7.51892 4.55935C7.51892 3.4763 8.40366 2.59155 9.48671 2.59155C10.5698 2.59155 11.4545 3.4763 11.4545 4.55935V6.52715H9.48671ZM9.48671 7.51867C10.5698 7.51867 11.4545 8.40342 11.4545 9.48647C11.4545 10.5695 10.5698 11.4543 9.48671 11.4543H4.55959C3.47654 11.4543 2.5918 10.5695 2.5918 9.48647C2.5918 8.40342 3.47654 7.51867 4.55959 7.51867H9.48671ZM17.4732 9.48647C17.4732 8.40342 18.3579 7.51867 19.4409 7.51867C20.524 7.51867 21.4087 8.40342 21.4087 9.48647C21.4087 10.5695 20.524 11.4543 19.4409 11.4543H17.4732V9.48647ZM16.4816 9.48647C16.4816 10.5695 15.5969 11.4543 14.5138 11.4543C13.4308 11.4543 12.546 10.5695 12.546 9.48647V4.55935C12.546 3.4763 13.4308 2.59155 14.5138 2.59155C15.5969 2.59155 16.4816 3.4763 16.4816 4.55935V9.48647ZM14.5138 17.4729C15.5969 17.4729 16.4816 18.3577 16.4816 19.4407C16.4816 20.5238 15.5969 21.4085 14.5138 21.4085C13.4308 21.4085 12.546 20.5238 12.546 19.4407V17.4729H14.5138ZM14.5138 16.4814C13.4308 16.4814 12.546 15.5966 12.546 14.5136C12.546 13.4305 13.4308 12.5458 14.5138 12.5458H19.4409C20.524 12.5458 21.4087 13.4305 21.4087 14.5136C21.4087 15.5966 20.524 16.4814 19.4409 16.4814H14.5138Z" fill="currentColor"/>
+    </symbol>
+
+    <!-- DIRECTION C — Authentic Official Line (RemixIcon claude-line / slack-line + Antigravity Outline) -->
+    <symbol id="ico-c-claude" viewBox="0 0 24 24">
+      <path d="M8.64445 2.55279C8.39746 2.05881 7.79679 1.85859 7.30281 2.10558C6.80883 2.35257 6.60861 2.95324 6.8556 3.44722L9.68128 9.09859L5.06655 5.92596C4.61145 5.61308 3.98887 5.72837 3.67598 6.18348C3.3631 6.63858 3.47839 7.26116 3.9335 7.57405L9.40503 11.3357L3.05258 11.0014C2.50106 10.9724 2.03043 11.3959 2.00141 11.9474C1.97238 12.499 2.39594 12.9696 2.94747 12.9986L8.74187 13.3036L4.44532 16.168C3.9858 16.4743 3.86162 17.0952 4.16797 17.5547C4.47433 18.0142 5.0952 18.1384 5.55473 17.8321L9.19687 15.404L6.68629 18.9188C6.36528 19.3682 6.46937 19.9927 6.91879 20.3137C7.3682 20.6347 7.99275 20.5307 8.31376 20.0812L11.3471 15.8345L10.5136 20.8356C10.4228 21.3804 10.7909 21.8956 11.3356 21.9864C11.8804 22.0772 12.3956 21.7092 12.4864 21.1644L13.2883 16.3532L15.6588 20.0408C15.9575 20.5053 16.5762 20.6398 17.0408 20.3412C17.5054 20.0425 17.6399 19.4238 17.3412 18.9592L15.5553 16.1812L18.3217 18.7348C18.7276 19.1094 19.3602 19.0841 19.7348 18.6783C20.1094 18.2725 20.0841 17.6398 19.6783 17.2652L16.6427 14.4631L20.876 14.9923C21.424 15.0608 21.9238 14.6721 21.9923 14.124C22.0608 13.576 21.6721 13.0762 21.1241 13.0077L16.9342 12.484L21.2291 11.4734C21.7667 11.3469 22.0999 10.8086 21.9734 10.271C21.8469 9.73336 21.3086 9.40009 20.771 9.52659L15.1819 10.8417L19.2863 5.61783C19.6276 5.18356 19.5521 4.5549 19.1178 4.21369C18.6836 3.87247 18.0549 3.94791 17.7137 4.38218L13.8574 9.29015L14.738 3.65438C14.8233 3.10872 14.4501 2.59725 13.9044 2.51199C13.3587 2.42673 12.8473 2.79996 12.762 3.34563L11.876 9.01594L8.64445 2.55279Z" fill="currentColor"/>
+    </symbol>
+
+    <symbol id="ico-c-agy" viewBox="0 0 24 24">
+      <g transform="translate(2.2 1.9) scale(0.82)">
+        <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+      </g>
+    </symbol>
+
+    <symbol id="ico-c-slack" viewBox="0 0 24 24">
+      <path d="M14.501 3C15.3294 3 16.001 3.67157 16.001 4.5V9.5C16.001 10.3284 15.3294 11 14.501 11C13.6725 11 13.001 10.3284 13.001 9.5V4.5C13.001 3.67157 13.6725 3 14.501 3ZM4.50098 13H6.00098V14.5C6.00098 15.3284 5.3294 16 4.50098 16C3.67255 16 3.00098 15.3284 3.00098 14.5C3.00098 13.6716 3.67255 13 4.50098 13ZM13.001 18H14.501C15.3294 18 16.001 18.6716 16.001 19.5C16.001 20.3284 15.3294 21 14.501 21C13.6725 21 13.001 20.3284 13.001 19.5V18ZM14.501 13H19.501C20.3294 13 21.001 13.6716 21.001 14.5C21.001 15.3284 20.3294 16 19.501 16H14.501C13.6725 16 13.001 15.3284 13.001 14.5C13.001 13.6716 13.6725 13 14.501 13ZM19.501 8C20.3294 8 21.001 8.67157 21.001 9.5C21.001 10.3284 20.3294 11 19.501 11H18.001V9.5C18.001 8.67157 18.6725 8 19.501 8ZM4.50098 8H9.50098C10.3294 8 11.001 8.67157 11.001 9.5C11.001 10.3284 10.3294 11 9.50098 11H4.50098C3.67255 11 3.00098 10.3284 3.00098 9.5C3.00098 8.67157 3.67255 8 4.50098 8ZM9.50098 3C10.3294 3 11.001 3.67157 11.001 4.5V6H9.50098C8.67255 6 8.00098 5.32843 8.00098 4.5C8.00098 3.67157 8.67255 3 9.50098 3ZM9.50098 13C10.3294 13 11.001 13.6716 11.001 14.5V19.5C11.001 20.3284 10.3294 21 9.50098 21C8.67255 21 8.00098 20.3284 8.00098 19.5V14.5C8.00098 13.6716 8.67255 13 9.50098 13Z" fill="currentColor"/>
+    </symbol>
+
+    <!-- ============================================================
+         Native macOS Settings Sidebar SF-Style Monochrome Icons
+         ============================================================ -->
+    <symbol id="sf-gear" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="3.4" fill="none" stroke="currentColor" stroke-width="2"/>
+      <path d="M12 3.2V5.3M12 18.7V20.8M3.2 12H5.3M18.7 12H20.8M5.8 5.8L7.3 7.3M16.7 16.7L18.2 18.2M18.2 5.8L16.7 7.3M7.3 16.7L5.8 18.2"
+            fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="sf-menubar" viewBox="0 0 24 24">
+      <rect x="3" y="4.5" width="18" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="2"/>
+      <line x1="3" y1="9" x2="21" y2="9" stroke="currentColor" stroke-width="2"/>
+      <circle cx="17" cy="6.8" r="1" fill="currentColor"/>
+    </symbol>
+    <symbol id="sf-mo" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.4" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="9.2" cy="10.3" r="1.2" fill="currentColor"/>
+      <circle cx="14.8" cy="10.3" r="1.2" fill="currentColor"/>
+      <path d="M8.6 14.4 C9.6 16, 14.4 16, 15.4 14.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="sf-bell" viewBox="0 0 24 24">
+      <path d="M12 3.5 C8.6 3.5 6.5 6 6.5 9.2 V13.5 L4.8 16.2 H19.2 L17.5 13.5 V9.2 C17.5 6 15.4 3.5 12 3.5 Z" fill="currentColor"/>
+      <path d="M9.8 18.2 A2.2 2.2 0 0 0 14.2 18.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="sf-tag" viewBox="0 0 24 24">
+      <path d="M4.2 11.4 V5.6 A1.4 1.4 0 0 1 5.6 4.2 H11.4 L19.6 12.4 A1.4 1.4 0 0 1 19.6 14.4 L14.4 19.6 A1.4 1.4 0 0 1 12.4 19.6 Z"
+            fill="currentColor"/>
+      <circle cx="8.3" cy="8.3" r="1.35" fill="#AF52DE"/>
+    </symbol>
+    <symbol id="sf-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/>
+      <line x1="12" y1="11" x2="12" y2="16.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+      <circle cx="12" cy="7.8" r="1.25" fill="currentColor"/>
+    </symbol>
+    <symbol id="sf-hand" viewBox="0 0 24 24">
+      <path d="M8.5 12.2 V6.2 A1.2 1.2 0 0 1 10.9 6.2 V10.5 M10.9 10.5 V4.8 A1.2 1.2 0 0 1 13.3 4.8 V10.5 M13.3 10.5 V6 A1.2 1.2 0 0 1 15.7 6 V11.2 M15.7 10.2 V8.3 A1.15 1.15 0 0 1 18 8.3 V14.2 C18 17.7 15.6 20 12.2 20 C9.4 20 7.6 18.4 6.2 15.8 L4.7 12.8 A1.2 1.2 0 0 1 6.8 11.6 L8.5 13.5"
+            fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="sf-restore" viewBox="0 0 24 24">
+      <path d="M5.5 9.5 A7.5 7.5 0 1 1 6.3 16.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+      <polyline points="5.2 4.8 5.2 9.8 10.2 9.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="sf-check" viewBox="0 0 24 24">
+      <polyline points="5.5 12.5 10 17 18.8 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="sf-folder" viewBox="0 0 24 24">
+      <path d="M3.5 6.8 A2 2 0 0 1 5.5 4.8 H9.4 L11.4 7 H18.5 A2 2 0 0 1 20.5 9 V17.2 A2 2 0 0 1 18.5 19.2 H5.5 A2 2 0 0 1 3.5 17.2 Z"
+            fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+    </symbol>
+  </defs>
+</svg>
+
+<!-- ========================================================================
+     Sticky Top Controls
+     ======================================================================== -->
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-head">
+      <div class="app-mini-icon">
+        <svg width="22" height="22" style="color:#FF5A3C"><use href="#ico-continuum"/></svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          cc-moss 图标视觉方向比选
+          <span class="brand-badge">SDD 005 · T4.1</span>
+        </div>
+        <div class="brand-sub">全部采用官方原版 SVG（RemixIcon claude / slack + antigravity.google 官方路径）· 对比 3 种 macOS 原生落法</div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <!-- Layout / Focus Mode -->
+      <div class="seg-control" role="tablist" aria-label="视图模式">
+        <button class="seg-btn active" data-view="all">并列对比 A/B/C</button>
+        <button class="seg-btn" data-view="a">只看 A</button>
+        <button class="seg-btn" data-view="b">只看 B</button>
+        <button class="seg-btn" data-view="c">只看 C</button>
+      </div>
+
+      <!-- 1-click Recommend Highlight -->
+      <button class="pill-btn" id="btnRec" title="一键高亮推荐方案并展开推荐理由">
+        <span class="rec-dot"></span>
+        <span>推荐高亮</span>
+      </button>
+
+      <!-- Optical Pixel Grid toggle -->
+      <button class="pill-btn" id="btnGrid" title="在字号阶梯显示参考网格">
+        <span>光学网格</span>
+      </button>
+
+      <!-- Light / Dark macOS Theme Toggle -->
+      <div class="seg-control" role="group" aria-label="外观主题">
+        <button class="seg-btn active" data-theme-btn="light">浅色</button>
+        <button class="seg-btn" data-theme-btn="dark">深色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <!-- Authentic SVG Source Attribution Bar -->
+  <div class="source-strip">
+    <strong>官方原版 SVG 资产（零自造图形）</strong>
+    <span class="source-pill">Claude · RemixIcon claude-fill / claude-line (Apache-2.0)</span>
+    <span class="source-pill">Antigravity · antigravity.google 官方路径 (24×24 归一化)</span>
+    <span class="source-pill">Slack · RemixIcon slack-fill / slack-line (Apache-2.0)</span>
+  </div>
+
+  <!-- 1-Click Recommendation Rationale Banner -->
+  <section class="rec-banner" id="recBanner" aria-live="polite">
+    <div>
+      <strong>推荐方案 B · 原版 Fill · 原生单色微标 + 品牌色块</strong>
+      <p>三个图标 100% 沿用 RemixIcon（claude-fill / slack-fill）与 Google Antigravity 官方原版轮廓：会话行里用安静的单色模板微标，绝不和「在忙橙 / 在等你黄 / 断了红 / 空闲绿」抢注意力；设置侧栏与新建卡片则用 22×22pt macOS 系统圆角品牌色块（Claude 暖陶 / AGY 蓝 / Slack 深梅紫）+ 白色原版剪影，一眼认出是谁又完全像 Apple 原生软件。</p>
+    </div>
+    <button class="choose-btn" id="btnPickB" style="background:var(--brand);color:#fff;flex-shrink:0">采用方案 B</button>
+  </section>
+
+  <!-- Direction Overview Cards -->
+  <section class="matrix-bar" id="summaryBar">
+    <!-- Direction A -->
+    <article class="dir-summary" data-dir="a">
+      <div class="dir-head">
+        <div>
+          <div class="dir-code">DIRECTION A</div>
+          <div class="dir-name">方案 A · 原版全彩品牌（Official Color）</div>
+        </div>
+      </div>
+      <p class="dir-desc">100% 保留官方原彩：Claude 暖陶星标（#D97757）、Antigravity Google 四色拱翼、Slack 官方四色风车；设置页用白/深灰原生应用卡片托底展示全彩 Logo。</p>
+      <div class="dir-preview-strip">
+        <div class="preview-icons-group">
+          <span class="mac-tile tile-brand-card" style="--tile-size:26px"><svg><use href="#ico-a-claude"/></svg></span>
+          <span class="mac-tile tile-brand-card" style="--tile-size:26px"><svg><use href="#ico-a-agy"/></svg></span>
+          <span class="mac-tile tile-brand-card" style="--tile-size:26px"><svg><use href="#ico-a-slack"/></svg></span>
+        </div>
+        <span style="font-size:11px;color:var(--ink-tertiary)">原版 Fill · 官方全彩</span>
+      </div>
+      <div class="dir-meta-grid">
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">会话行表现</div>
+          <div class="dir-meta-val">原彩小标 + 轻磨砂胶囊</div>
+        </div>
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">取舍权衡</div>
+          <div class="dir-meta-val">品牌识别最快，但行内多组彩色</div>
+        </div>
+      </div>
+      <div class="dir-actions">
+        <button class="choose-btn" data-select="a">选定方案 A</button>
+        <button class="inspect-link" data-jump="a">单独聚焦 →</button>
+      </div>
+    </article>
+
+    <!-- Direction B (Recommended) -->
+    <article class="dir-summary is-recommended selected" data-dir="b">
+      <div class="dir-head">
+        <div>
+          <div class="dir-code">DIRECTION B</div>
+          <div class="dir-name">方案 B · 原版 Fill · 单色微标 + 品牌色块 <span class="tag-rec">推荐</span></div>
+        </div>
+      </div>
+      <p class="dir-desc">同一套官方原版 Fill 轮廓，严格遵循 macOS 原生克制感：会话行用纯单色模板微标把色彩让给状态点；设置侧栏与新建弹窗用 22×22pt 品牌色块 + 白色原版剪影。</p>
+      <div class="dir-preview-strip">
+        <div class="preview-icons-group">
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#E58C6E;--t-bot:#D97757"><svg><use href="#ico-b-claude"/></svg></span>
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#4F96FF;--t-bot:#2675EB"><svg><use href="#ico-b-agy"/></svg></span>
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#6B2A75;--t-bot:#4A154B"><svg><use href="#ico-b-slack"/></svg></span>
+        </div>
+        <span style="font-size:11px;color:var(--ink-tertiary)">原版 Fill · 单色克制</span>
+      </div>
+      <div class="dir-meta-grid">
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">会话行表现</div>
+          <div class="dir-meta-val">纯单色原版徽标，状态色绝对主角</div>
+        </div>
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">取舍权衡</div>
+          <div class="dir-meta-val">辨识度与原生感兼得，长看不花</div>
+        </div>
+      </div>
+      <div class="dir-actions">
+        <button class="choose-btn" data-select="b">已选定方案 B</button>
+        <button class="inspect-link" data-jump="b">单独聚焦 →</button>
+      </div>
+    </article>
+
+    <!-- Direction C -->
+    <article class="dir-summary" data-dir="c">
+      <div class="dir-head">
+        <div>
+          <div class="dir-code">DIRECTION C</div>
+          <div class="dir-name">方案 C · 原版 Line · 轻着色线框</div>
+        </div>
+      </div>
+      <p class="dir-desc">使用 RemixIcon 原版 claude-line / slack-line 与 Antigravity 等宽线框版，会话行用单色品牌轻着色（暖陶 / 谷歌蓝），比 Fill 更通透、比全彩更克制。</p>
+      <div class="dir-preview-strip">
+        <div class="preview-icons-group">
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#E58C6E;--t-bot:#D97757"><svg><use href="#ico-c-claude"/></svg></span>
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#4F96FF;--t-bot:#2675EB"><svg><use href="#ico-c-agy"/></svg></span>
+          <span class="mac-tile" style="--tile-size:26px;--t-top:#34BE95;--t-bot:#1F9E78"><svg><use href="#ico-c-slack"/></svg></span>
+        </div>
+        <span style="font-size:11px;color:var(--ink-tertiary)">原版 Line · 单色轻染</span>
+      </div>
+      <div class="dir-meta-grid">
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">会话行表现</div>
+          <div class="dir-meta-val">单色品牌轻染线标（无四彩干扰）</div>
+        </div>
+        <div class="dir-meta-cell">
+          <div class="dir-meta-label">取舍权衡</div>
+          <div class="dir-meta-val">视觉轻盈，但 12pt 下线框略细</div>
+        </div>
+      </div>
+      <div class="dir-actions">
+        <button class="choose-btn" data-select="c">选定方案 C</button>
+        <button class="inspect-link" data-jump="c">单独聚焦 →</button>
+      </div>
+    </article>
+  </section>
+
+  <!-- ========================================================================
+       SURFACE 1: Optical Size Ladder (12 / 14 / 16 / 22 / 32pt)
+       ======================================================================== -->
+  <section class="surface-block">
+    <div class="surface-header">
+      <div class="surface-title">
+        <span class="surface-num">01</span>
+        光学字号阶梯（12pt · 14pt · 16pt · 22pt · 32pt）
+      </div>
+      <div class="surface-note">实测菜单栏微标（12–14pt）、表单选择器（16pt）到设置方块与展示头（22–32pt）的边缘清晰度</div>
+    </div>
+    <div class="surface-grid" id="grid-ladder"></div>
+  </section>
+
+  <!-- ========================================================================
+       SURFACE 2: Menubar Panel Session Rows
+       ======================================================================== -->
+  <section class="surface-block">
+    <div class="surface-header">
+      <div class="surface-title">
+        <span class="surface-num">02</span>
+        菜单栏面板 · 混合会话列表（SessionRow）
+      </div>
+      <div class="surface-note" style="display:flex;align-items:center;gap:10px">
+        <span>验证 Agent 标识绝不与状态色（在忙橙 / 在等你黄 / 断了红 / 空闲绿）冲突</span>
+        <span class="seg-control" style="padding:2px">
+          <button class="seg-btn active" data-chip-mode="pill" style="padding:3px 8px;font-size:11px">图标 + 短名</button>
+          <button class="seg-btn" data-chip-mode="icon" style="padding:3px 8px;font-size:11px">仅图标</button>
+        </span>
+      </div>
+    </div>
+    <div class="surface-grid" id="grid-sessions"></div>
+  </section>
+
+  <!-- ========================================================================
+       SURFACE 3: New Session Picker & Settings › General
+       ======================================================================== -->
+  <section class="surface-block">
+    <div class="surface-header">
+      <div class="surface-title">
+        <span class="surface-num">03</span>
+        新建会话弹窗 &amp; 设置 › 通用（「新会话默认用」）
+      </div>
+      <div class="surface-note">点击「助手」左右滑动 Switch 控件，可实时体验原生 macOS 滑块切换手势</div>
+    </div>
+    <div class="surface-grid" id="grid-picker"></div>
+  </section>
+
+  <!-- ========================================================================
+       SURFACE 4: Settings Sidebar (8 Tabs) + Settings › Moss / Slack
+       ======================================================================== -->
+  <section class="surface-block">
+    <div class="surface-header">
+      <div class="surface-title">
+        <span class="surface-num">04</span>
+        设置侧栏 8 组色相和谐度 &amp; Moss / Slack 详情页
+      </div>
+      <div class="surface-note">22×22pt 连续圆角（6pt）+ 顶部 8% 浅渐变 + 白色单色符号；可点击侧栏或页签切换查看 Moss / Slack</div>
+    </div>
+    <div class="surface-grid" id="grid-settings"></div>
+  </section>
+
+  <!-- ========================================================================
+       SURFACE 5: Moss Chat Header
+       ======================================================================== -->
+  <section class="surface-block">
+    <div class="surface-header">
+      <div class="surface-title">
+        <span class="surface-num">05</span>
+        Moss 对话页顶栏（后端 × 模式双状态胶囊）
+      </div>
+      <div class="surface-note">对比「Moss · Claude · 管家（默认受控）」与「Moss · AGY · 主人（远程完全控制）」的视觉层级</div>
+    </div>
+    <div class="surface-grid" id="grid-moss-header"></div>
+  </section>
+
+</main>
+
+<!-- Sticky Decision Bar -->
+<div class="decision-bar" role="region" aria-label="方案拍板">
+  <div class="decision-text" id="decisionText">当前选定：<strong>方案 B · 原版 Fill · 单色微标 + 品牌色块</strong>（推荐）</div>
+  <button class="copy-btn" id="btnCopyDecision">复制拍板摘要</button>
+</div>
+
+<script>
+(() => {
+  /* ========================================================================
+     Direction Definitions
+     ======================================================================== */
+  const DIRS = [
+    {
+      id: 'a',
+      code: 'A',
+      name: '方案 A · 原版全彩品牌',
+      shortName: '原版全彩品牌',
+      recommended: false,
+      brandCardTile: true,
+      icons: { claude: '#ico-a-claude', agy: '#ico-a-agy', slack: '#ico-a-slack' },
+      tiles: {
+        claude: { top: '#FFFFFF', bot: '#F1F1F4' },
+        agy:    { top: '#FFFFFF', bot: '#F1F1F4' },
+        slack:  { top: '#FFFFFF', bot: '#F1F1F4', hueLabel: '白底全彩应用卡' },
+        moss:   'tile-moss-dark'
+      },
+      ladderInk: { claude: '#D97757', agy: '#3186FF', slack: '#4A154B' },
+      ladderNote: '100% 官方全彩原标（RemixIcon claude-fill / slack-fill + Google Antigravity 四色拱翼），设置页用白/深灰应用方块托底。',
+      summaryCopy: '选定方案 A（原版全彩品牌）：使用 RemixIcon claude-fill（#D97757）+ Official Antigravity 四色 + RemixIcon slack-fill 四色，设置侧栏与新建卡片用白/深灰应用方块承载全彩图标。'
+    },
+    {
+      id: 'b',
+      code: 'B',
+      name: '方案 B · 原版 Fill · 单色微标 + 品牌色块',
+      shortName: '原版 Fill 单色 + 色块',
+      recommended: true,
+      brandCardTile: false,
+      icons: { claude: '#ico-b-claude', agy: '#ico-b-agy', slack: '#ico-b-slack' },
+      tiles: {
+        claude: { top: '#E58C6E', bot: '#D97757' },
+        agy:    { top: '#4F96FF', bot: '#2675EB' },
+        slack:  { top: '#6B2A75', bot: '#4A154B', hueLabel: 'Slack 深梅紫' },
+        moss:   'tile-moss-coral'
+      },
+      ladderInk: { claude: 'var(--ink)', agy: 'var(--ink)', slack: 'var(--ink)' },
+      ladderNote: '原版 Fill 实心轮廓，12–16pt 会话行走纯单色模板绝不抢状态色；22pt 设置页落品牌色块 + 白色原版剪影，锐度最高。',
+      summaryCopy: '选定方案 B（推荐 · 原版 Fill 单色微标 + 品牌色块）：使用 RemixIcon claude-fill / slack-fill 与 Official Antigravity 轮廓；会话行纯单色零撞色，设置侧栏与新建卡片采用 22×22pt 品牌色块（Claude 暖陶 / AGY 谷歌蓝 / Slack 深梅紫）+ 白色剪影。'
+    },
+    {
+      id: 'c',
+      code: 'C',
+      name: '方案 C · 原版 Line · 轻着色线框',
+      shortName: '原版 Line 轻着色',
+      recommended: false,
+      brandCardTile: false,
+      icons: { claude: '#ico-c-claude', agy: '#ico-c-agy', slack: '#ico-c-slack' },
+      tiles: {
+        claude: { top: '#E58C6E', bot: '#D97757' },
+        agy:    { top: '#4F96FF', bot: '#2675EB' },
+        slack:  { top: '#34BE95', bot: '#1F9E78', hueLabel: '系统薄荷青' },
+        moss:   'tile-moss-dark'
+      },
+      ladderInk: { claude: 'var(--claude-hue)', agy: 'var(--agy-hue)', slack: '#1F9E78' },
+      ladderNote: 'RemixIcon claude-line / slack-line + Antigravity 线框版，会话行用单一品牌色轻染，兼顾识别度与通透感。',
+      summaryCopy: '选定方案 C（原版 Line 轻着色线框）：使用 RemixIcon claude-line / slack-line + Official Antigravity 线框，会话行单色轻染（#D97757 / #3186FF），设置侧栏用品牌色块（Slack 薄荷青）+ 白色线标。'
+    }
+  ];
+
+  const SIZES = [12, 14, 16, 22, 32];
+
+  const SESSIONS = [
+    {
+      id: 's1',
+      agent: 'claude',
+      agentShort: 'Claude',
+      state: 'working',
+      title: 'fix-auth-flow',
+      sub: '正在核对 token 刷新与超时重试边界…',
+      time: '刚刚',
+      selected: true
+    },
+    {
+      id: 's2',
+      agent: 'agy',
+      agentShort: 'AGY',
+      state: 'waiting',
+      title: 'api-rate-limit',
+      sub: '在等你 · 是否允许把窗口限流调整为 120 req/min？',
+      time: '2 分钟前',
+      selected: false
+    },
+    {
+      id: 's3',
+      agent: 'claude',
+      agentShort: 'Claude',
+      state: 'stopped',
+      title: 'upgrade-router',
+      sub: '断了 · 进度都在，点一下就找回',
+      time: '14 分钟前',
+      selected: false
+    },
+    {
+      id: 's4',
+      agent: 'agy',
+      agentShort: 'AGY',
+      state: 'idle',
+      title: 'landing-copy',
+      sub: '这一轮做完了 · 已完成首页中文文案润色',
+      time: '28 分钟前',
+      selected: false
+    }
+  ];
+
+  const state = {
+    view: 'all',        // 'all' | 'a' | 'b' | 'c'
+    theme: 'light',     // 'light' | 'dark'
+    recLit: false,
+    showGrid: false,
+    chipMode: 'pill',   // 'pill' | 'icon'
+    selectedDir: 'b',
+    pickerChoice: { a: 'agy', b: 'agy', c: 'agy' },
+    generalChoice: { a: 'claude', b: 'claude', c: 'claude' },
+    settingsTab: { a: 'slack', b: 'slack', c: 'slack' },
+    mossBackend: { a: 'agy', b: 'agy', c: 'agy' }
+  };
+
+  function colHeader(d, rightText) {
+    return `
+      <div class="col-label">
+        <span class="col-label-left">
+          <span>${d.name}</span>
+          ${d.recommended ? '<span class="tag-rec">推荐</span>' : ''}
+        </span>
+        <span class="col-sub">${rightText}</span>
+      </div>`;
+  }
+
+  function svgUse(id, size, colorStyle = '') {
+    return `<svg width="${size}" height="${size}" style="${colorStyle}"><use href="${id}"/></svg>`;
+  }
+
+  /* ========================================================================
+     1. Optical Size Ladder
+     ======================================================================== */
+  function renderLadder() {
+    const root = document.getElementById('grid-ladder');
+    root.innerHTML = DIRS.map(d => {
+      const rows = [
+        { label: 'Claude', id: d.icons.claude, ink: d.ladderInk.claude, tile: d.tiles.claude },
+        { label: 'AGY',    id: d.icons.agy,    ink: d.ladderInk.agy,    tile: d.tiles.agy },
+        { label: 'Slack',  id: d.icons.slack,  ink: d.ladderInk.slack,  tile: d.tiles.slack },
+        { label: 'Moss ∞', id: '#ico-continuum', ink: 'var(--brand)',   tile: null }
+      ];
+      return `
+        <div class="surface-col ${d.recommended ? 'is-recommended' : ''}" data-col="${d.id}">
+          ${colHeader(d, '纯矢量 · 实测 px')}
+          <div class="ladder-wrap">
+            <div class="ladder-row ladder-head">
+              <span>图标</span>
+              ${SIZES.map(s => `<span style="text-align:center">${s}pt</span>`).join('')}
+            </div>
+            ${rows.map(r => `
+              <div class="ladder-row">
+                <span class="ladder-name">${r.label}</span>
+                ${SIZES.map(s => {
+                  const isTile = s === 22 && r.tile;
+                  if (isTile) {
+                    const tileCls = d.brandCardTile ? 'mac-tile tile-brand-card' : 'mac-tile';
+                    const tileStyle = d.brandCardTile ? '--tile-size:22px' : `--tile-size:22px;--t-top:${r.tile.top};--t-bot:${r.tile.bot}`;
+                    return `<div class="ladder-cell ${state.showGrid ? 'show-grid' : ''}" title="22×22pt 设置方块">
+                      <span class="${tileCls}" style="${tileStyle}">
+                        <svg><use href="${r.id}"/></svg>
+                      </span>
+                    </div>`;
+                  }
+                  return `<div class="ladder-cell ${state.showGrid ? 'show-grid' : ''}" title="${r.label} ${s}pt">
+                    ${svgUse(r.id, s, `color:${r.ink}`)}
+                  </div>`;
+                }).join('')}
+              </div>
+            `).join('')}
+            <div class="ladder-tile-note">${d.ladderNote}（22pt 列直接展示带圆角色块的设置实效）</div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  /* ========================================================================
+     2. Menubar Panel Session Rows
+     ======================================================================== */
+  function stateTileHtml(st) {
+    if (st === 'working') {
+      return `<div class="state-tile st-working" title="在忙">
+        <svg class="working-ring" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="2.1"
+                  stroke-linecap="round" stroke-dasharray="25 14"/>
+        </svg>
+      </div>`;
+    }
+    if (st === 'waiting') {
+      return `<div class="state-tile st-waiting" title="在等你">
+        <svg width="12" height="12"><use href="#sf-hand"/></svg>
+      </div>`;
+    }
+    if (st === 'stopped') {
+      return `<div class="state-tile st-stopped" title="断了">
+        <svg width="12" height="12"><use href="#sf-restore"/></svg>
+      </div>`;
+    }
+    return `<div class="state-tile st-idle" title="空闲 / 已完成">
+      <svg width="12" height="12"><use href="#sf-check"/></svg>
+    </div>`;
+  }
+
+  function agentChipHtml(d, session) {
+    const ico = d.icons[session.agent];
+    const iconOnly = state.chipMode === 'icon';
+    let cls = 'agent-chip ';
+    if (d.id === 'a') cls += session.agent === 'claude' ? 'chip-a-claude' : 'chip-a-agy';
+    else if (d.id === 'b') cls += 'chip-b' + (iconOnly ? ' icon-only' : '');
+    else cls += session.agent === 'claude' ? 'chip-c-claude' : 'chip-c-agy';
+    if (iconOnly && d.id !== 'b') cls += ' icon-only';
+    return `<span class="${cls}" title="${session.agent === 'claude' ? 'Claude Code' : 'Antigravity (agy)'}">
+      <svg><use href="${ico}"/></svg>
+      ${iconOnly ? '' : `<span>${session.agentShort}</span>`}
+    </span>`;
+  }
+
+  function renderSessions() {
+    const root = document.getElementById('grid-sessions');
+    root.innerHTML = DIRS.map(d => `
+      <div class="surface-col ${d.recommended ? 'is-recommended' : ''}" data-col="${d.id}">
+        ${colHeader(d, d.id === 'b' ? '原版 Fill · 纯单色零撞色' : d.id === 'a' ? '原版 Fill · 官方全彩' : '原版 Line · 单色轻染')}
+        <div class="panel-frame">
+          <div class="panel-filter">
+            <div class="pf-item active">全部</div>
+            <div class="pf-item"><span class="pf-dot" style="background:var(--brand)"></span>1</div>
+            <div class="pf-item"><span class="pf-dot" style="background:var(--amber)"></span>1</div>
+            <div class="pf-item"><span class="pf-dot" style="background:var(--red)"></span>1</div>
+          </div>
+          <div class="sec-header">
+            <svg width="11" height="11"><use href="#sf-folder"/></svg>
+            <span>acme-web</span>
+          </div>
+          ${SESSIONS.map(s => `
+            <div class="session-row ${s.selected ? 'is-selected' : ''}">
+              ${stateTileHtml(s.state)}
+              <div class="session-main">
+                <div class="session-top">
+                  <span class="session-title">${s.title}</span>
+                  ${agentChipHtml(d, s)}
+                </div>
+                <div class="session-sub">${s.sub}</div>
+              </div>
+              <span class="session-time">${s.time}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `).join('');
+  }
+
+  /* ========================================================================
+     3. New Session Picker & Settings › General
+     ======================================================================== */
+  function renderPicker() {
+    const root = document.getElementById('grid-picker');
+    root.innerHTML = DIRS.map(d => {
+      const picked = state.pickerChoice[d.id];
+      const defAgent = state.generalChoice[d.id];
+      const iconForSwitch = (agent) => {
+        if (d.id === 'a') {
+          return svgUse(d.icons[agent], 15);
+        }
+        if (d.id === 'b') {
+          const t = d.tiles[agent];
+          return `<span class="mac-tile" style="--tile-size:18px;--t-top:${t.top};--t-bot:${t.bot};border-radius:5px"><svg><use href="${d.icons[agent]}"/></svg></span>`;
+        }
+        return svgUse(d.icons[agent], 15, `color:${d.ladderInk[agent]}`);
+      };
+
+      const segIconColor = (agent, active) => {
+        if (d.id === 'b') return active ? 'color:var(--ink)' : 'color:var(--ink-tertiary)';
+        return `color:${d.ladderInk[agent]};opacity:${active ? 1 : 0.72}`;
+      };
+
+      return `
+        <div class="surface-col ${d.recommended ? 'is-recommended' : ''}" data-col="${d.id}">
+          ${colHeader(d, '可点击切换体验')}
+          <div class="picker-stack">
+            <!-- New Session FormCard -->
+            <div class="mac-form-card">
+              <div class="form-card-head">
+                <span class="form-card-title">＋ 新会话</span>
+                <span style="font-size:11px;color:var(--ink-tertiary)">⌘N</span>
+              </div>
+              <div class="form-group">
+                <div class="form-row">
+                  <span class="form-lbl">目录</span>
+                  <div class="form-field">
+                    <span>acme-web</span>
+                    <span style="font-size:10.5px;color:var(--ink-tertiary)">~/Projects ▾</span>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <span class="form-lbl">助手</span>
+                  <div class="agent-switch" data-switch-dir="${d.id}" data-picked="${picked}" role="radiogroup" aria-label="选择助手">
+                    <span class="agent-switch-thumb" aria-hidden="true"></span>
+                    <button class="agent-switch-opt" role="radio" aria-checked="${picked === 'claude'}" data-picker-dir="${d.id}" data-picker-val="claude">
+                      <span class="sw-ico">${iconForSwitch('claude')}</span>
+                      <span>Claude Code</span>
+                    </button>
+                    <button class="agent-switch-opt" role="radio" aria-checked="${picked === 'agy'}" data-picker-dir="${d.id}" data-picker-val="agy">
+                      <span class="sw-ico">${iconForSwitch('agy')}</span>
+                      <span>Antigravity</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <span class="form-lbl">名字</span>
+                  <div class="form-field">
+                    <span>api-rate-limit</span>
+                    <span style="font-size:10.5px;color:var(--ink-tertiary)">↵ 启动</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Settings › General: Default Agent -->
+            <div>
+              <div class="settings-sec-lbl">设置 › 通用 · 新会话</div>
+              <div class="settings-mini-card">
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>新会话默认用</strong>
+                    <span>新建会话时默认启动的助手。</span>
+                  </div>
+                  <div class="mini-seg">
+                    <button class="mini-seg-opt ${defAgent === 'claude' ? 'active' : ''}" data-gen-dir="${d.id}" data-gen-val="claude">
+                      ${svgUse(d.icons.claude, 13, segIconColor('claude', defAgent === 'claude'))}
+                      <span>Claude</span>
+                    </button>
+                    <button class="mini-seg-opt ${defAgent === 'agy' ? 'active' : ''}" data-gen-dir="${d.id}" data-gen-val="agy">
+                      ${svgUse(d.icons.agy, 13, segIconColor('agy', defAgent === 'agy'))}
+                      <span>Antigravity</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  /* ========================================================================
+     4. Settings Sidebar (8 Tabs) + Settings › Moss / Slack
+     ======================================================================== */
+  function sidebarTabsFor(d) {
+    return [
+      { key: 'general', title: '通用',   icon: '#sf-gear',      top: '#2C93FF', bot: '#007AFF' },
+      { key: 'menubar', title: '菜单栏', icon: '#sf-menubar',   top: '#716FE2', bot: '#5856D6' },
+      { key: 'mo',      title: '小莫',   icon: '#sf-mo',        top: '#E58C6E', bot: '#D97757' },
+      { key: 'moss',    title: 'Moss',  icon: '#ico-continuum', specialClass: d.tiles.moss },
+      { key: 'slack',   title: 'Slack', icon: d.icons.slack,    top: d.tiles.slack.top, bot: d.tiles.slack.bot, specialClass: d.brandCardTile ? 'tile-brand-card' : null, isNew: true },
+      { key: 'notif',   title: '通知',   icon: '#sf-bell',      top: '#FF5C52', bot: '#FF3B30' },
+      { key: 'alias',   title: '别名',   icon: '#sf-tag',       top: '#C16AE8', bot: '#AF52DE' },
+      { key: 'about',   title: '关于',   icon: '#sf-info',      top: '#9E9EA4', bot: '#828288', groupStart: true }
+    ];
+  }
+
+  function renderSettings() {
+    const root = document.getElementById('grid-settings');
+    root.innerHTML = DIRS.map(d => {
+      const tabs = sidebarTabsFor(d);
+      const activePane = state.settingsTab[d.id]; // 'moss' | 'slack'
+      const backend = state.mossBackend[d.id];
+      const slackTile = d.tiles.slack;
+
+      const detailContent = activePane === 'slack' ? `
+        <div class="detail-head">
+          <div class="detail-title">
+            <span class="${d.brandCardTile ? 'mac-tile tile-brand-card' : 'mac-tile'}" style="${d.brandCardTile ? '--tile-size:20px' : `--tile-size:20px;--t-top:${slackTile.top};--t-bot:${slackTile.bot}`}">
+              <svg><use href="${d.icons.slack}"/></svg>
+            </span>
+            <span>Slack</span>
+          </div>
+          <div class="detail-tab-pills">
+            <button class="detail-tab-btn" data-stab-dir="${d.id}" data-stab-val="moss">Moss</button>
+            <button class="detail-tab-btn active" data-stab-dir="${d.id}" data-stab-val="slack">Slack</button>
+          </div>
+        </div>
+        <div class="detail-card">
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>连接状态</strong>
+              <span>Socket Mode 本机直连 · demo-workspace</span>
+            </div>
+            <span class="status-inline"><span class="status-inline-dot"></span>已连接</span>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>Owner</strong>
+              <span>仅此成员可私信或使用远程控制。</span>
+            </div>
+            <span class="mono-code">@alice · U0123456789</span>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>允许私信（DM）</strong>
+              <span>允许在 Slack 私信里和 Moss 对话。</span>
+            </div>
+            <span class="mac-switch"></span>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>离开电脑自动转到 Slack</strong>
+              <span>锁屏或离开 10 分钟后自动转推提醒。</span>
+            </div>
+            <span class="mac-switch"></span>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>允许从 Slack 使用主人模式</strong>
+              <span>默认关闭，需先在 Moss 页开启主人模式。</span>
+            </div>
+            <span class="mac-switch off"></span>
+          </div>
+        </div>
+      ` : `
+        <div class="detail-head">
+          <div class="detail-title">
+            <span class="mac-tile ${d.tiles.moss}" style="--tile-size:20px">
+              <svg><use href="#ico-continuum"/></svg>
+            </span>
+            <span>Moss</span>
+          </div>
+          <div class="detail-tab-pills">
+            <button class="detail-tab-btn active" data-stab-dir="${d.id}" data-stab-val="moss">Moss</button>
+            <button class="detail-tab-btn" data-stab-dir="${d.id}" data-stab-val="slack">Slack</button>
+          </div>
+        </div>
+        <div class="detail-card">
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>Moss 使用的助手</strong>
+              <span>切换会自动重启 Moss，记忆都会保留。</span>
+            </div>
+            <div class="mini-seg">
+              <button class="mini-seg-opt ${backend === 'claude' ? 'active' : ''}" data-mb-dir="${d.id}" data-mb-val="claude">
+                ${svgUse(d.icons.claude, 12, d.id === 'b' ? '' : `color:${d.ladderInk.claude}`)}
+                <span>Claude</span>
+              </button>
+              <button class="mini-seg-opt ${backend === 'agy' ? 'active' : ''}" data-mb-dir="${d.id}" data-mb-val="agy">
+                ${svgUse(d.icons.agy, 12, d.id === 'b' ? '' : `color:${d.ladderInk.agy}`)}
+                <span>AGY</span>
+              </button>
+            </div>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>权限模式</strong>
+              <span>管家只管会话；主人可远程托管整机。</span>
+            </div>
+            <div class="mini-seg">
+              <span class="mini-seg-opt active">管家</span>
+              <span class="mini-seg-opt">主人</span>
+            </div>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>每天体检</strong>
+              <span>首次打开面板时自动检查会话健康。</span>
+            </div>
+            <span class="mac-switch"></span>
+          </div>
+          <div class="detail-row">
+            <div class="detail-row-l">
+              <strong>后台服务</strong>
+              <span>登录时自动启动，意外退出会自己回来。</span>
+            </div>
+            <span class="status-inline"><span class="status-inline-dot"></span>运行中</span>
+          </div>
+        </div>
+      `;
+
+      return `
+        <div class="surface-col ${d.recommended ? 'is-recommended' : ''}" data-col="${d.id}">
+          ${colHeader(d, `Slack 色相：${slackTile.hueLabel}`)}
+          <div class="settings-window">
+            <aside class="mac-sidebar">
+              <div class="traffic-lights">
+                <span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span>
+              </div>
+              <div class="sb-search">⌕ 搜索设置…</div>
+              ${tabs.map(t => `
+                ${t.groupStart ? '<div class="sb-divider"></div>' : ''}
+                <button class="sb-item ${t.key === activePane ? 'active' : ''}"
+                        ${t.key === 'moss' || t.key === 'slack' ? `data-stab-dir="${d.id}" data-stab-val="${t.key}"` : ''}>
+                  ${t.specialClass
+                    ? `<span class="mac-tile ${t.specialClass}" style="--tile-size:22px"><svg><use href="${t.icon}"/></svg></span>`
+                    : `<span class="mac-tile" style="--tile-size:22px;--t-top:${t.top};--t-bot:${t.bot}"><svg><use href="${t.icon}"/></svg></span>`
+                  }
+                  <span>${t.title}</span>
+                  ${t.isNew ? '<span class="sb-new-dot">新</span>' : ''}
+                </button>
+              `).join('')}
+            </aside>
+            <div class="settings-detail">
+              ${detailContent}
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  /* ========================================================================
+     5. Moss Chat Header (Claude · 管家 vs AGY · 主人)
+     ======================================================================== */
+  function renderMossHeaders() {
+    const root = document.getElementById('grid-moss-header');
+    root.innerHTML = DIRS.map(d => {
+      const claudePillClass = d.id === 'a' ? 'moss-pill tint-claude-a' : 'moss-pill mode-steward';
+      const agyPillClass = 'moss-pill mode-host';
+      const claudeIconStyle = d.id === 'c' ? `color:${d.ladderInk.claude}` : '';
+      const agyIconStyle = d.id === 'c' ? `color:${d.ladderInk.agy}` : (d.id === 'a' ? `color:${d.ladderInk.agy}` : '');
+
+      return `
+        <div class="surface-col ${d.recommended ? 'is-recommended' : ''}" data-col="${d.id}">
+          ${colHeader(d, '管家 vs 主人顶栏')}
+          <div class="moss-headers-stack">
+            <!-- Header 1: Moss · Claude · 管家 -->
+            <div class="moss-header-bar">
+              <div class="moss-avatar">
+                <svg width="21" height="21"><use href="#ico-continuum"/></svg>
+              </div>
+              <div class="moss-header-mid">
+                <div class="moss-title-row">
+                  <span class="moss-name">Moss</span>
+                  <span class="${claudePillClass}">
+                    ${svgUse(d.icons.claude, 12, claudeIconStyle)}
+                    <span>Claude</span>
+                    <span class="moss-pill-sep">·</span>
+                    <span>管家</span>
+                  </span>
+                </div>
+                <div class="moss-status-line">
+                  <span class="status-inline-dot"></span>
+                  <span>在线 · 正在照看 4 个会话</span>
+                </div>
+              </div>
+              <span class="quiet-btn">在终端打开</span>
+            </div>
+
+            <!-- Header 2: Moss · AGY · 主人 -->
+            <div class="moss-header-bar">
+              <div class="moss-avatar">
+                <svg width="21" height="21"><use href="#ico-continuum"/></svg>
+              </div>
+              <div class="moss-header-mid">
+                <div class="moss-title-row">
+                  <span class="moss-name">Moss</span>
+                  <span class="${agyPillClass}">
+                    ${svgUse(d.icons.agy, 12, agyIconStyle)}
+                    <span>AGY</span>
+                    <span class="moss-pill-sep">·</span>
+                    <span>主人</span>
+                  </span>
+                </div>
+                <div class="moss-status-line">
+                  <span class="status-inline-dot" style="background:var(--brand)"></span>
+                  <span>思考中 · Slack 远程托管已就绪</span>
+                </div>
+              </div>
+              <span class="quiet-btn">在终端打开</span>
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  /* ========================================================================
+     State Sync & Event Wiring
+     ======================================================================== */
+  function syncVisibilityAndHighlights() {
+    // Grids single-col vs 3-col
+    document.querySelectorAll('.surface-grid').forEach(g => {
+      g.classList.toggle('single-col', state.view !== 'all');
+    });
+
+    // Columns
+    document.querySelectorAll('[data-col]').forEach(col => {
+      const id = col.dataset.col;
+      col.classList.toggle('hidden-col', state.view !== 'all' && state.view !== id);
+      col.classList.toggle('rec-lit', state.recLit && id === 'b');
+      col.classList.toggle('dimmed', state.recLit && id !== 'b' && state.view === 'all');
+    });
+
+    // Summary cards
+    document.querySelectorAll('.dir-summary').forEach(card => {
+      const id = card.dataset.dir;
+      const isSel = state.selectedDir === id;
+      card.classList.toggle('selected', isSel);
+      card.classList.toggle('rec-lit', state.recLit && id === 'b');
+      card.classList.toggle('dimmed', state.recLit && id !== 'b');
+      const btn = card.querySelector('[data-select]');
+      if (btn) btn.textContent = isSel ? `已选定方案 ${id.toUpperCase()}` : `选定方案 ${id.toUpperCase()}`;
+    });
+
+    // Topbar buttons
+    document.querySelectorAll('[data-view]').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === state.view);
+    });
+    document.querySelectorAll('[data-theme-btn]').forEach(b => {
+      b.classList.toggle('active', b.dataset.themeBtn === state.theme);
+    });
+    document.querySelectorAll('[data-chip-mode]').forEach(b => {
+      b.classList.toggle('active', b.dataset.chipMode === state.chipMode);
+    });
+
+    document.getElementById('btnRec').classList.toggle('active-rec', state.recLit);
+    document.getElementById('recBanner').classList.toggle('visible', state.recLit);
+    document.getElementById('btnGrid').classList.toggle('active-rec', state.showGrid);
+
+    const chosen = DIRS.find(d => d.id === state.selectedDir);
+    document.getElementById('decisionText').innerHTML =
+      `当前选定：<strong>${chosen.name}</strong>${chosen.recommended ? '（推荐）' : ''}`;
+  }
+
+  function renderAll() {
+    renderLadder();
+    renderSessions();
+    renderPicker();
+    renderSettings();
+    renderMossHeaders();
+    syncVisibilityAndHighlights();
+  }
+
+  // Global delegated click handler
+  document.addEventListener('click', e => {
+    const viewBtn = e.target.closest('[data-view]');
+    if (viewBtn) {
+      state.view = viewBtn.dataset.view;
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const jumpBtn = e.target.closest('[data-jump]');
+    if (jumpBtn) {
+      state.view = jumpBtn.dataset.jump;
+      syncVisibilityAndHighlights();
+      document.getElementById('grid-ladder').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+
+    const themeBtn = e.target.closest('[data-theme-btn]');
+    if (themeBtn) {
+      state.theme = themeBtn.dataset.themeBtn;
+      document.documentElement.setAttribute('data-theme', state.theme);
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const chipBtn = e.target.closest('[data-chip-mode]');
+    if (chipBtn) {
+      state.chipMode = chipBtn.dataset.chipMode;
+      renderSessions();
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const selBtn = e.target.closest('[data-select]');
+    if (selBtn) {
+      state.selectedDir = selBtn.dataset.select;
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const pickerBtn = e.target.closest('[data-picker-dir]');
+    if (pickerBtn) {
+      const dirId = pickerBtn.dataset.pickerDir;
+      const val = pickerBtn.dataset.pickerVal;
+      state.pickerChoice[dirId] = val;
+      const sw = document.querySelector(`.agent-switch[data-switch-dir="${dirId}"]`);
+      if (sw) {
+        sw.setAttribute('data-picked', val);
+        sw.querySelectorAll('[data-picker-val]').forEach(btn => {
+          btn.setAttribute('aria-checked', String(btn.dataset.pickerVal === val));
+        });
+      }
+      return;
+    }
+
+    const genBtn = e.target.closest('[data-gen-dir]');
+    if (genBtn) {
+      state.generalChoice[genBtn.dataset.genDir] = genBtn.dataset.genVal;
+      renderPicker();
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const stabBtn = e.target.closest('[data-stab-dir]');
+    if (stabBtn) {
+      state.settingsTab[stabBtn.dataset.stabDir] = stabBtn.dataset.stabVal;
+      renderSettings();
+      syncVisibilityAndHighlights();
+      return;
+    }
+
+    const mbBtn = e.target.closest('[data-mb-dir]');
+    if (mbBtn) {
+      state.mossBackend[mbBtn.dataset.mbDir] = mbBtn.dataset.mbVal;
+      renderSettings();
+      syncVisibilityAndHighlights();
+      return;
+    }
+  });
+
+  document.getElementById('btnRec').addEventListener('click', () => {
+    state.recLit = !state.recLit;
+    syncVisibilityAndHighlights();
+  });
+
+  document.getElementById('btnPickB').addEventListener('click', () => {
+    state.selectedDir = 'b';
+    syncVisibilityAndHighlights();
+  });
+
+  document.getElementById('btnGrid').addEventListener('click', () => {
+    state.showGrid = !state.showGrid;
+    renderLadder();
+    syncVisibilityAndHighlights();
+  });
+
+  document.getElementById('btnCopyDecision').addEventListener('click', async () => {
+    const chosen = DIRS.find(d => d.id === state.selectedDir);
+    const btn = document.getElementById('btnCopyDecision');
+    try {
+      await navigator.clipboard.writeText(chosen.summaryCopy);
+      btn.textContent = '已复制拍板摘要 ✓';
+      setTimeout(() => { btn.textContent = '复制拍板摘要'; }, 1800);
+    } catch {
+      prompt('复制以下拍板摘要：', chosen.summaryCopy);
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

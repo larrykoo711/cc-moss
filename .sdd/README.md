@@ -8,11 +8,15 @@ If you are curious how it works inside, three files are worth reading:
 
 | File | What it holds |
 |------|---------------|
-| [`001-cli/DESIGN-cli.md`](001-cli/DESIGN-cli.md) | The design of the terminal edition: data model, session state machine, commands, risks |
-| [`001-cli/notes/hook-probe.md`](001-cli/notes/hook-probe.md) | What Claude Code's hooks actually do, measured (the facts the state machine rests on) |
-| [`001-cli/LESSONS.md`](001-cli/LESSONS.md) | Mistakes made along the way and how the project now avoids them |
+| [`archive/20261016-001-cli/DESIGN-cli.md`](archive/20261016-001-cli/DESIGN-cli.md) | The design of the terminal edition: data model, session state machine, commands, risks |
+| [`archive/20261016-001-cli/notes/hook-probe.md`](archive/20261016-001-cli/notes/hook-probe.md) | What Claude Code's hooks actually do, measured (the facts the state machine rests on) |
+| [`archive/20261016-001-cli/LESSONS.md`](archive/20261016-001-cli/LESSONS.md) | Mistakes made along the way and how the project now avoids them |
+| [`design-voice.md`](design-voice.md) | Copy and settings voice rules (living standard) |
 
-`001-cli/` is Stage 1, the terminal edition. `002-menubar/` is Stage 2, the macOS menu bar app (0.2.0), and
-`003-site-agent/` is the website at cc-moss.larrykoo.com, readable by search engines and AI assistants. Each task's spec lives in `001-cli/tasks/<state>/`, where the folder
-is its state (draft, todo, in-progress, done). Code comments that mention a task id (for example `T1.5`) point at
-these specs.
+Completed iterations live under `archive/YYYYMMDD-<ID>-<slug>/` (immutable):
+- `archive/20261016-001-cli/`: Stage 1, the terminal edition (0.1.x)
+- `archive/20261017-002-menubar/`: Stage 2, the macOS menu bar app and Mo (0.2.x)
+- `archive/20261017-003-site-agent/`: the website at cc-moss.larrykoo.com
+- `archive/20261201-004-moss-agent/`: Stage 3, Moss resident agent, ask broker, provider recovery and session ops (0.3.0–0.3.17)
+
+Active iterations live directly under `.sdd/<ID>-<slug>/`. Each task's spec lives in `tasks/<state>/`, where the folder is its state (draft, todo, in-progress, done). Code comments that mention a task id (for example `T1.5`) point at these specs.

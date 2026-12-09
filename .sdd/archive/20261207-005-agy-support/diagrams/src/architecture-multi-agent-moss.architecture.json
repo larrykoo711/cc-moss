@@ -1,0 +1,200 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "cc-moss 多 Agent 与 Moss 双后端互斥 / 双模式架构",
+    "locale": "zh-CN",
+    "output": ".sdd/005-agy-support/diagrams/architecture-multi-agent-moss.html",
+    "quality_profile": "showcase"
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "surfaces",
+      "type": "frontend",
+      "label": "交互入口",
+      "sublabel": "CLI · TUI · macOS App"
+    },
+    {
+      "id": "slack",
+      "type": "external",
+      "label": "Slack OAuth Agent",
+      "sublabel": "Bot · Socket Mode · 独立设置页",
+      "tag": "Stage 5"
+    },
+    {
+      "id": "claude-sessions",
+      "type": "external",
+      "label": "Claude 会话群",
+      "sublabel": "settings.json hooks"
+    },
+    {
+      "id": "agy-sessions",
+      "type": "external",
+      "label": "AGY 会话群",
+      "sublabel": "hooks.json · presence"
+    },
+    {
+      "id": "hook-ingest",
+      "type": "backend",
+      "label": "多 Agent 适配器",
+      "sublabel": "ClaudeAgent · AgyAgent"
+    },
+    {
+      "id": "registry",
+      "type": "database",
+      "label": "状态与索引库",
+      "sublabel": "registry.db · search.db"
+    },
+    {
+      "id": "daemon",
+      "type": "backend",
+      "label": "cc-moss Daemon",
+      "sublabel": "Looker · Reconcile · TCC 探测"
+    },
+    {
+      "id": "broker",
+      "type": "security",
+      "label": "诊断与代办中枢",
+      "sublabel": "inspect · act · audit.jsonl"
+    },
+    {
+      "id": "moss-home",
+      "type": "database",
+      "label": "Moss 共用家目录",
+      "sublabel": "记忆共享 · 配置互斥"
+    },
+    {
+      "id": "moss-runtime",
+      "type": "backend",
+      "label": "Moss 常驻槽位",
+      "sublabel": "Claude XOR AGY",
+      "tag": "Steward | Host"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "受信任控制面（单一写入方）",
+      "wraps": ["hook-ingest", "registry", "daemon", "broker"]
+    },
+    {
+      "kind": "security-group",
+      "label": "独占 tmux -L cc-moss-moss（严格二选一）",
+      "wraps": ["moss-home", "moss-runtime"]
+    }
+  ],
+  "connections": [
+    {
+      "id": "surfaces-to-daemon",
+      "from": "surfaces",
+      "to": "daemon",
+      "label": "切换后端/模式 · 对话",
+      "variant": "emphasis"
+    },
+    {
+      "id": "slack-to-daemon",
+      "from": "slack",
+      "to": "daemon",
+      "label": "OAuth/Socket Mode · 在场路由",
+      "variant": "emphasis"
+    },
+    {
+      "id": "claude-to-ingest",
+      "from": "claude-sessions",
+      "to": "hook-ingest",
+      "label": "hooks 事件"
+    },
+    {
+      "id": "agy-to-ingest",
+      "from": "agy-sessions",
+      "to": "hook-ingest",
+      "label": "hooks.json 事件"
+    },
+    {
+      "id": "ingest-to-registry",
+      "from": "hook-ingest",
+      "to": "registry",
+      "label": "写入槽位与事件",
+      "variant": "emphasis"
+    },
+    {
+      "id": "daemon-to-registry",
+      "from": "daemon",
+      "to": "registry",
+      "label": "对账与索引"
+    },
+    {
+      "id": "daemon-to-broker",
+      "from": "daemon",
+      "to": "broker",
+      "label": "驱动代办与审计",
+      "variant": "security"
+    },
+    {
+      "id": "broker-to-claude",
+      "from": "broker",
+      "to": "claude-sessions",
+      "label": "tmux/恢复/派发",
+      "variant": "dashed"
+    },
+    {
+      "id": "broker-to-agy",
+      "from": "broker",
+      "to": "agy-sessions",
+      "label": "tmux/恢复/派发",
+      "variant": "dashed"
+    },
+    {
+      "id": "daemon-to-home",
+      "from": "daemon",
+      "to": "moss-home",
+      "label": "互斥铺家 · 写快照"
+    },
+    {
+      "id": "daemon-to-moss",
+      "from": "daemon",
+      "to": "moss-runtime",
+      "label": "拉起/停旧/投递",
+      "variant": "emphasis"
+    },
+    {
+      "id": "moss-to-broker",
+      "from": "moss-runtime",
+      "to": "broker",
+      "label": "inspect / act 请求",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "严格互斥（Claude XOR AGY）",
+      "items": [
+        "单守护进程 + 独占 tmux -L cc-moss-moss + 单槽位",
+        "切换先确证旧进程退出，再清理对端托管目录",
+        "共用 SOUL/USER/journal/memory 与 chat.jsonl"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "管家模式 vs 主人模式",
+      "items": [
+        "Steward：OS 沙箱 + 仅通过 inspect/act 与确认按钮操作",
+        "Host：解除工作区沙箱，保留防自毁/防伪造对话护栏",
+        "TCC 主动探测与引导，防止 daemon 污染默认 tmux"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "运维增强 + Slack OAuth Agent",
+      "items": [
+        "新增 moss inspect 脱敏查看窗格/事件/错误，扩展 moss act",
+        "Slack OAuth + Keychain + Socket Mode 本机直连（零中转）",
+        "独立设置页管 Owner ID / DM 开关 / 频道白名单 / 在场路由"
+      ]
+    }
+  ]
+}

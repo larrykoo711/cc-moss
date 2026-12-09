@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Moss 后端 / 权限模式互斥切换与自动重启时序",
+    "locale": "zh-CN",
+    "output": ".sdd/005-agy-support/diagrams/sequence-moss-switch.html",
+    "quality_profile": "showcase"
+  },
+  "participants": [
+    { "id": "user", "type": "external", "label": "用户", "sublabel": "设置页 / CLI" },
+    { "id": "app", "type": "frontend", "label": "App / CLI", "sublabel": "配置写入与提示" },
+    { "id": "daemon", "type": "backend", "label": "Daemon Looker", "sublabel": "互斥状态机" },
+    { "id": "old", "type": "security", "label": "旧 Moss 进程", "sublabel": "Claude 或 AGY" },
+    { "id": "home", "type": "database", "label": "Moss 家目录", "sublabel": ".claude XOR .agents" },
+    { "id": "new", "type": "backend", "label": "新 Moss 进程", "sublabel": "目标后端与模式" }
+  ],
+  "segments": [
+    { "from": 150, "to": 265, "label": "1. 确认与落盘" },
+    { "from": 275, "to": 415, "label": "2. 停旧并确证退出（零并发）" },
+    { "from": 425, "to": 605, "label": "3. 互斥铺家与拉起新后端" }
+  ],
+  "messages": [
+    {
+      "id": "m1",
+      "from": "user",
+      "to": "app",
+      "y": 170,
+      "label": "选择新后端或切换主人模式",
+      "variant": "emphasis"
+    },
+    {
+      "id": "m2",
+      "from": "app",
+      "to": "user",
+      "y": 205,
+      "label": "提示将自动重启 Moss（主人模式含风险与 TCC 检查）",
+      "variant": "security"
+    },
+    {
+      "id": "m3",
+      "from": "app",
+      "to": "daemon",
+      "y": 245,
+      "label": "config set moss.agent / moss.mode",
+      "variant": "emphasis"
+    },
+    {
+      "id": "m4",
+      "from": "daemon",
+      "to": "old",
+      "y": 295,
+      "label": "停止旧 tmux 会话并关闭旧槽位（switched）",
+      "variant": "security"
+    },
+    {
+      "id": "m5",
+      "from": "old",
+      "to": "daemon",
+      "y": 345,
+      "label": "liveness == Dead 且旧 PID 确证退出",
+      "variant": "return",
+      "note": "未确证退出前绝不启动新后端"
+    },
+    {
+      "id": "m6",
+      "from": "daemon",
+      "to": "home",
+      "y": 445,
+      "label": "清除旧后端托管目录并按新模式重铺配置",
+      "variant": "default",
+      "note": "保留 IDENTITY / SOUL / USER / journal / memory / chat.jsonl"
+    },
+    {
+      "id": "m7",
+      "from": "daemon",
+      "to": "new",
+      "y": 530,
+      "label": "在 cc-moss-moss 上拉起新后端并写 moss.json",
+      "variant": "emphasis"
+    },
+    {
+      "id": "m8",
+      "from": "new",
+      "to": "app",
+      "y": 575,
+      "label": "moss status 返回新 agent 与 mode（就绪）",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    { "participant": "daemon", "from": 240, "to": 565, "type": "backend" },
+    { "participant": "old", "from": 290, "to": 350, "type": "security" },
+    { "participant": "new", "from": 525, "to": 580, "type": "backend" }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "零双活硬不变量",
+      "items": [
+        "停旧超时则记 moss-error.txt 并中止，绝不并存两个 Moss",
+        "旧槽位标记 end_reason = switched，不误报断了"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "无缝记忆交接",
+      "items": [
+        "切换后自动投递唤醒提示，新后端立即读 SESSIONS.md 与今日 journal",
+        "面板对话历史 chat.jsonl 连续展示，标注切换分隔行"
+      ]
+    }
+  ]
+}

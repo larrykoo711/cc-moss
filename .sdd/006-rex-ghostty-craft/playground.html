@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<!--
+  larry-sdd playground 模板（通用骨架，自包含单文件）
+
+  ═══ 占位符清单（cp 后必须全部替换；一个都不许留到读者面前）═══
+    006 · Ghostty & Rex 最佳实践     页面标题，同时用于 <title> 与侧栏 h1。写「卡 <n> · <一句话主题>」
+    006-rex-ghostty-craft · 5 Phase × 12 Task  侧栏副标题一行，写档案目录名或迭代口径
+  新增占位符一律写进本清单——`gen_kanban.py --check` 与 `stage_clean_check.sh` 会扫
+  `__[A-Z_]+__`，命中即红，清单是给人看的对照表，扫描是机制兜底。
+
+  用法：
+    1. cp 本文件到 {ISSUE_DIR}/<n>/playground.html
+    2. 全局替换上表占位符（`grep -n '__[A-Z_]*__' playground.html` 应无输出）
+    3. 填 <section> 业务板块（占位注释标了填什么）。涉 DDL/数据模型的需求必须加「Schema 变更」
+       板块：ER 图 + 字段清单 + DDL 草案 + 迁移路径/发版顺序/回滚 + 明确不做的变更（防误扩 scope）——
+       schema 是 review 时最先被追问的部分，散在方案小字里等于没写（实证：case-studies）
+    4. Kanban 的 TASKS/PHASES 数组：手填，或跑 scripts/gen_kanban.py 从 PLAN 生成后粘进来
+    5. 侧栏 nav 的 data-sec 与各 section id 一一对应
+
+  ═══ 密度纪律：playground 是读者界面，不是作者的盘点草稿 ═══
+  作者天然会把调研结论原样粘进来——「A · B · C · D · E」串成一行、一个单元格塞三个分句。
+  读者拿到的是没有落点的一堵字（用户 2026-09-13：「密密麻麻的文字描述，如果是给人类看的，
+  那就糟糕的交互」）。下面四条是硬约束，写完自检：
+    1. **并列事实用 `<ul class="chips">`，不用 `·` 串句**。一片一个短名词（≤12 字），
+       状态色用 `.ok/.warn/.bad`。盘点、缺口、清单类内容一律如此。
+    2. **表格单元格 ≤ 一句话（约 40 字）**。塞不下说明该拆列、拆行，或把细节挪进折叠。
+    3. **每个 section 开头一行 `<p class="lede">` 结论**——读者只读这行也不该误解本板块。
+    4. **方法论、基线说明、逐条证据收进 `<details class="fold">`**，summary 写成能独立成句的
+       一行摘要。默认收起；展开是补证据，不是补语义。
+  反例（本模板 2026-09-13 之前的实例卡）：一个「今天没有什么」单元格 213 字、
+  一段「横切缝隙」把 12 条并列项用 `·` 连成 210 字，读者无从下眼。
+
+  ═══ 空 section 的处理（无需手工删）═══
+  没填内容的 section 在加载时**自动隐藏**，连同它的侧栏菜单项一起——读者永远看不到光秃秃的标题。
+  想有意展示空态（告诉读者「这块本迭代不适用」或「另见别处」），给 section 加 data-empty 属性，
+  形如 &lt;section id="gaps" data-empty="本迭代无历史包袱，根因见 DESIGN.md"&gt;
+  🔴 上面这行**刻意写成转义形式**：本注释块里曾放过一行真标签样式的示例，
+     填模板的人顺着它往下写、内容落进注释里，顶部那个注释开标记因此从未闭合 ——
+     <head>/<style>/<body> 连同数个 section 全被吞掉，整页渲染成无样式裸文字
+     （2026-09-16 卡 836 实证；机制兜底见 gen_kanban.py --check-structure）。
+     **注释块里永远不要出现看起来可以直接往下填的开标签。**
+  会渲染统一的空态块（淡色边框 + 这句原因 + 指向 PLAN/DESIGN 的指针），而不是隐藏。
+  判空规则：除 <h2> 外无可见内容即为空；「待填」类 badge 视为空信号，不算内容。
+
+  技术约束（勿破坏）：单文件无外链 CDN · 深浅主题切换 + localStorage 记忆（切换器固定 sidebar 左下角，
+  绝不与标题同行——同行会挤压 h1 换行，2026-08-20 用户定标）· Kanban 与 PLAN 双写同源。
+  读者/作者分界（2026-09-08 用户定标）：页面上只放读者要看的东西。双写纪律、总数核对这类**作者操作
+  纪律**一律写 HTML 注释，不写进正文 lead——「糟糕的 Tips 提示交互」。
+-->
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>006 · Ghostty & Rex 最佳实践</title>
+<style>
+  :root{
+    --mono:"SF Mono",ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  }
+  :root,[data-theme="dark"]{
+    --bg:#0b0e14; --bg2:#11161f; --panel:#151b26; --panel2:#1a212e; --panel3:#202938;
+    --border:#26303f; --border2:#324155;
+    --txt:#e4e9f0; --txt2:#9aa7b8; --txt3:#5e6b7d;
+    --accent:#4f9cf9; --accent2:#7c5cfc;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --info:#38bdf8;
+    --ok-bg:rgba(52,211,153,.12); --warn-bg:rgba(251,191,36,.12); --bad-bg:rgba(248,113,113,.12); --info-bg:rgba(56,189,248,.12);
+    --code-bg:#0a0d13; --code-txt:#cdd9e5; --code-inline:#a8d5ff;
+    --track:#1c2433; --shadow:rgba(0,0,0,.4);
+  }
+  [data-theme="light"]{
+    --bg:#f6f8fb; --bg2:#eef2f7; --panel:#ffffff; --panel2:#f4f7fb; --panel3:#eaf0f7;
+    --border:#dde4ec; --border2:#c4cfdc;
+    --txt:#1a2230; --txt2:#445166; --txt3:#6b7a8f;
+    --accent:#2563eb; --accent2:#7c3aed;
+    --ok:#059669; --warn:#d97706; --bad:#dc2626; --info:#0284c7;
+    --ok-bg:rgba(5,150,105,.10); --warn-bg:rgba(217,119,6,.10); --bad-bg:rgba(220,38,38,.10); --info-bg:rgba(2,132,199,.10);
+    --code-bg:#1a212e; --code-txt:#e4e9f0; --code-inline:#0b5cad;
+    --track:#e3e9f1; --shadow:rgba(20,40,80,.10);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg);color:var(--txt);font-family:var(--sans);font-size:14px;line-height:1.6;display:flex}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-track{background:var(--bg)}
+  ::-webkit-scrollbar-thumb{background:var(--border2);border-radius:5px}
+  a{color:var(--accent);text-decoration:none}
+  code{font-family:var(--mono);font-size:.86em;background:var(--panel3);padding:1px 5px;border-radius:4px;color:var(--code-inline)}
+  aside{width:228px;min-width:228px;height:100vh;position:sticky;top:0;background:var(--bg2);
+    border-right:1px solid var(--border);padding:20px 0 0;z-index:10;display:flex;flex-direction:column}
+  nav{flex:1;overflow-y:auto}
+  /* 主题切换器固定左下角：与标题同行会挤压 h1 导致换行（2026-08-20 用户定标） */
+  .side-foot{padding:12px 20px;border-top:1px solid var(--border);display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .side-foot .foot-label{font-size:10.5px;color:var(--txt3);font-family:var(--mono)}
+  .brand{padding:0 20px 16px;border-bottom:1px solid var(--border);margin-bottom:8px}
+  .brand h1{font-size:16px;font-weight:700;line-height:1.35;overflow-wrap:anywhere;
+    background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .brand .sub{font-size:10.5px;color:var(--txt3);margin-top:4px;font-family:var(--mono);overflow-wrap:anywhere}
+  nav a{display:flex;align-items:center;gap:9px;padding:8px 20px;color:var(--txt2);
+    font-size:12.5px;border-left:2px solid transparent;transition:all .15s;cursor:pointer}
+  nav a:hover{background:var(--panel);color:var(--txt)}
+  nav a.active{background:var(--panel2);color:var(--accent);border-left-color:var(--accent);font-weight:600}
+  nav a .ic{font-size:14px;width:16px;text-align:center;opacity:.85}
+  nav .group{font-size:9.5px;text-transform:uppercase;letter-spacing:1px;color:var(--txt3);padding:14px 20px 5px;font-weight:700}
+  /* 空 section 与其菜单项由 initSections() 打 hidden；分组标题在整组隐藏时一并收起 */
+  nav a[hidden],nav .group[hidden],section[hidden]{display:none!important}
+  main{flex:1;min-width:0;height:100vh;overflow-y:auto;padding:0 clamp(16px,4vw,40px) 80px}
+  section{padding:32px 0 8px;max-width:1400px}
+  h2{font-size:20px;margin-bottom:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .lead{color:var(--txt2);margin-bottom:16px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:14px;overflow-x:auto}
+  .badge{display:inline-block;font-size:10px;padding:2px 8px;border-radius:6px;font-family:var(--mono);font-weight:600}
+  .badge.ok{background:var(--ok-bg);color:var(--ok)} .badge.warn{background:var(--warn-bg);color:var(--warn)}
+  .badge.bad{background:var(--bad-bg);color:var(--bad)} .badge.info{background:var(--info-bg);color:var(--info)}
+  .badge.mut{background:var(--panel3);color:var(--txt3)}
+  pre{background:var(--code-bg);color:var(--code-txt);padding:14px;border-radius:8px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.55;margin:10px 0}
+  .theme-switch{display:inline-flex;align-items:center;background:var(--panel2);border:1px solid var(--border2);border-radius:999px;padding:2px;cursor:pointer;position:relative;width:36px;height:19px;flex-shrink:0}
+  .theme-switch .knob{position:absolute;top:1px;left:1px;width:15px;height:15px;border-radius:50%;background:var(--accent);transition:transform .25s;display:flex;align-items:center;justify-content:center;font-size:9px;color:#fff}
+  [data-theme="dark"] .theme-switch .knob{transform:translateX(17px)}
+
+  /* ── 清单化原语：给「一串并列事实」用，替代 `·` 串起来的长句 ──
+     作者习惯把盘点结果写成「A · B · C · D · E」塞进一个单元格，读者拿到的是
+     一堵没有落点的墙（用户 2026-09-13：「密密麻麻的文字描述…糟糕的交互」）。
+     并列事实一律拆成 chip，每片一个短名词，长度不齐也不折磨眼睛。 */
+  .chips{display:flex;flex-wrap:wrap;gap:5px;margin:0}
+  .chips li{list-style:none;font-size:11px;line-height:1.5;padding:3px 9px;border-radius:999px;
+    border:1px solid var(--border);background:var(--panel2);color:var(--txt2);font-family:var(--mono)}
+  .chips li.ok{border-color:var(--ok);color:var(--ok)}
+  .chips li.warn{border-color:var(--warn);color:var(--warn)}
+  .chips li.bad{border-color:var(--bad);color:var(--bad)}
+  ul.tight{margin:0;padding-left:17px} ul.tight li{font-size:12.5px;line-height:1.6;margin:2px 0}
+
+  /* 折叠：背景、方法论、逐条清单这类「读者多半不看、但必须可查」的正文收进来，
+     默认收起。摘要行本身要能独立成句，展开只是补证据。 */
+  details.fold{border:1px solid var(--border);border-radius:9px;background:var(--panel2);
+    padding:9px 13px;margin:10px 0}
+  details.fold>summary{cursor:pointer;font-size:12px;color:var(--txt2);font-weight:600;
+    list-style:none;display:flex;align-items:center;gap:7px}
+  details.fold>summary::-webkit-details-marker{display:none}
+  details.fold>summary::before{content:'▸';color:var(--txt3);font-size:10px;transition:transform .15s}
+  details.fold[open]>summary::before{transform:rotate(90deg)}
+  details.fold>summary:hover{color:var(--txt)}
+  details.fold .fb{padding-top:10px;margin-top:9px;border-top:1px solid var(--border);font-size:12.5px;line-height:1.65}
+  details.fold .fb>*:first-child{margin-top:0} details.fold .fb>*:last-child{margin-bottom:0}
+
+  /* 摘要行：一句话结论 + 右侧计量，放在密集表格之前当「先读这行」 */
+  .lede{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;font-size:13px;line-height:1.6;margin:0 0 12px}
+
+  /* ── 有意空态块（section[data-empty]）：不隐藏，但明确告诉读者「这块是空的、去哪看」── */
+  .empty-state{border:1px dashed var(--border2);border-radius:10px;padding:18px 20px;color:var(--txt2);
+    background:var(--panel2);display:flex;flex-direction:column;gap:6px;margin-top:10px}
+  .empty-state .es-why{font-size:13px}
+  .empty-state .es-ptr{font-size:11.5px;color:var(--txt3);font-family:var(--mono)}
+
+  /* ── Kanban 图例：读者要的是「现在各态各多少」，不是作者的双写纪律 ── */
+  .kb-legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 14px}
+  .kb-legend .lg{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-family:var(--mono);
+    padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);color:var(--txt2);white-space:nowrap}
+  .kb-legend .lg .n{font-weight:700;color:var(--txt)}
+  .kb-legend .lg[data-zero="1"]{opacity:.45}
+  .kb-legend .sep{width:1px;height:16px;background:var(--border2);margin:0 2px}
+  .kb-legend .tot{font-size:11px;font-family:var(--mono);color:var(--txt3)}
+
+  /* ── Kanban 栅格：列保底宽度 + 横向滚动 ──
+     列宽曾是 minmax(0,1fr)，Phase 多时（六列）每列被压到 ~150px，
+     标题、dep、验收锚点三处同时省略号，看板退化成只剩 ID 可读（用户 2026-09-13）。
+     现在列宽下限 var(--kb-colw)，装不下就横向滚——挤压换成滚动，信息不再丢。
+     列数少时仍用 1fr 铺满：auto-fit 在总宽够时把余量平分给各列。 */
+  .kb-scroll{margin-top:14px;overflow-x:auto;overflow-y:hidden;padding-bottom:8px;
+    scrollbar-width:thin;overscroll-behavior-x:contain}
+  #kanban-grid{--kb-colw:230px;display:grid;gap:12px;align-items:start;
+    grid-template-columns:repeat(var(--kb-cols,1),minmax(var(--kb-colw),1fr))}
+  .kb-col{min-width:0;display:flex;flex-direction:column;gap:10px}
+  .kb-head{display:flex;align-items:center;gap:8px;min-height:34px;padding:6px 10px;
+    background:var(--panel2);border:1px solid var(--border);border-radius:7px;
+    font-size:11px;font-weight:700;color:var(--txt2)}
+  .kb-head .pk{color:var(--accent2);flex-shrink:0}
+  .kb-head .pn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kb-head .pc{flex-shrink:0;color:var(--txt3);font-family:var(--mono);font-weight:600}
+  .kb-card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:11px 12px;
+    display:flex;flex-direction:column;gap:5px;min-height:112px;min-width:0;overflow-wrap:anywhere}
+  /* ── 状态一眼可辨（卡 97 AMEND-97-board-3，2026-09-30）──
+     只靠一个 emoji badge 时，一屏卡片里 Ready / Backlog / Doing 分不开。
+     规范：顶边 3px 状态色条 + 右上实心状态签；Doing 卡底微染 + 签上呼吸点；Done 整卡降噪；
+     Backlog 无色条、签为描边（最安静）。左缘留给宿主自定义语义（如依赖三色），两种语义不共用一条边。 */
+  .kb-card{position:relative;overflow:hidden}
+  .kb-card::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--st-c,transparent)}
+  .kb-card.st-backlog::before{background:transparent}
+  .kb-card.st-ready{--st-c:#3B82F6}
+  .kb-card.st-doing{--st-c:#F59E0B;background:color-mix(in oklab,#F59E0B 7%,var(--panel))}
+  .kb-card.st-review{--st-c:#8B5CF6}
+  .kb-card.st-done{--st-c:#22C55E;opacity:.62}
+  .st-pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;letter-spacing:.02em;
+    padding:2px 8px;border-radius:999px;white-space:nowrap;color:#fff;background:var(--st-c,#94A3B8)}
+  .st-pill.st-backlog{background:transparent;color:var(--txt3);box-shadow:inset 0 0 0 1px var(--border2)}
+  .st-pill.st-ready{--st-c:#3B82F6}
+  .st-pill.st-doing{--st-c:#D97706}
+  .st-pill.st-review{--st-c:#7C3AED}
+  .st-pill.st-done{--st-c:#16A34A}
+  .st-pill.st-doing::before{content:"";width:6px;height:6px;border-radius:50%;background:#fff;animation:stpulse 1.4s ease-in-out infinite}
+  @keyframes stpulse{0%,100%{opacity:1}50%{opacity:.25}}
+  @media (prefers-reduced-motion:reduce){.st-pill.st-doing::before{animation:none}}
+  .kb-card .r1{display:flex;justify-content:space-between;align-items:center;gap:6px}
+  .kb-card .tid{font-family:var(--mono);font-size:12px;color:var(--accent);font-weight:700}
+  .kb-card .tt{font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  /* meta 单行不折：dep 文本长短不一时折行会让同列卡片高矮参差（用户 2026-09-08 指出「大大小小」），
+     溢出交给 badge 自身的省略号，全文在 title */
+  .kb-card .meta{display:flex;gap:5px;min-width:0;overflow:hidden}
+  .kb-card .ac{font-size:10px;color:var(--txt3);font-family:var(--mono);line-height:1.45;
+    display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;margin-top:auto}
+  /* badge 不换行是为了不让「🟨 In Progress」断成两行；但长 SDD slug 会顶破列宽——
+     故只保证不折行，超出列宽时省略号截断，全文在 title 里（2026-09-08 实证：SDD-T5.16-… 撑列 18px） */
+  .kb-card .badge{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  .kb-card .meta .badge{flex-shrink:0}
+  .kb-card .meta .b-dep{flex-shrink:1;min-width:0}  /* 挤压优先落在 dep 上，仓名保持可读 */
+  .kb-card{cursor:pointer;transition:border-color .12s,transform .12s}
+  .kb-card:hover{border-color:var(--accent2)}
+  .kb-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+  /* ── 任务抽屉：卡面只放摘要，全文在这里 ── */
+  .kb-drawer{position:fixed;inset:0;z-index:50;display:none}
+  .kb-drawer[open]{display:block}
+  .kb-drawer .scrim{position:absolute;inset:0;background:rgba(0,0,0,.45)}
+  .kb-panel{position:absolute;top:0;right:0;height:100%;width:min(440px,92vw);
+    background:var(--panel);border-left:1px solid var(--border);
+    display:flex;flex-direction:column;box-shadow:-12px 0 32px rgba(0,0,0,.28)}
+  .kb-panel .dh{display:flex;align-items:center;gap:10px;padding:16px 18px;
+    border-bottom:1px solid var(--border);flex-shrink:0}
+  .kb-panel .dh .tid{font-family:var(--mono);font-size:15px;font-weight:700;color:var(--accent)}
+  .kb-panel .dx{margin-left:auto;background:none;border:1px solid var(--border);color:var(--txt2);
+    border-radius:6px;width:28px;height:28px;cursor:pointer;font-size:15px;line-height:1}
+  .kb-panel .dx:hover{color:var(--txt);border-color:var(--txt3)}
+  .kb-panel .db{flex:1;overflow-y:auto;padding:16px 18px 28px}
+  .kb-panel .dt{font-size:15px;font-weight:600;line-height:1.45;margin-bottom:16px;overflow-wrap:anywhere}
+  .kb-panel dl{display:grid;grid-template-columns:auto 1fr;gap:9px 14px;margin:0 0 18px;align-items:baseline}
+  .kb-panel dt{font-size:11px;color:var(--txt3);font-family:var(--mono);white-space:nowrap}
+  .kb-panel dd{margin:0;font-size:12.5px;line-height:1.5;overflow-wrap:anywhere}
+  .kb-panel .dsec{font-size:11px;color:var(--txt3);font-family:var(--mono);
+    text-transform:uppercase;letter-spacing:.04em;margin:0 0 7px}
+  .kb-panel .dac{font-size:12.5px;line-height:1.65;color:var(--txt2);
+    background:var(--panel2);border:1px solid var(--border);border-radius:8px;
+    padding:11px 13px;overflow-wrap:anywhere;white-space:pre-wrap}
+  /* Step todo：卡面放不下的工作项清单。编号用计数器而非 <ol> 的默认序号，
+     免得长条目换行后数字与文字对不齐。 */
+  .kb-panel .dsteps{list-style:none;counter-reset:kbs;margin:0 0 18px;padding:0}
+  .kb-panel .dsteps li{counter-increment:kbs;position:relative;
+    padding:0 0 0 26px;margin-bottom:9px;font-size:12.5px;line-height:1.6;
+    color:var(--txt2);overflow-wrap:anywhere}
+  .kb-panel .dsteps li::before{content:counter(kbs);position:absolute;left:0;top:1px;
+    width:17px;height:17px;border-radius:4px;background:var(--panel2);
+    border:1px solid var(--border);color:var(--txt3);
+    font-family:var(--mono);font-size:10px;line-height:17px;text-align:center}
+  .kb-panel .dsteps code{font-family:var(--mono);font-size:11.5px;
+    background:var(--panel2);border-radius:3px;padding:1px 4px}
+  .kb-panel .dsteps strong{color:var(--txt);font-weight:600}
+  .kb-panel .dnav{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--border);flex-shrink:0}
+  .kb-panel .dnav button{flex:1;background:var(--panel2);border:1px solid var(--border);color:var(--txt2);
+    border-radius:7px;padding:7px;cursor:pointer;font-size:11.5px;font-family:var(--mono)}
+  .kb-panel .dnav button:hover:not(:disabled){color:var(--txt);border-color:var(--txt3)}
+  .kb-panel .dnav button:disabled{opacity:.35;cursor:default}
+
+  /* ── 响应式（2026-08-31 实证补入；2026-09-08 补 Kanban 降列）──
+     窄屏不再降列数：列已有保底宽度、外层可横滚，降列只会让列再次被压扁。 */
+  @media (max-width:720px){ #kanban-grid{--kb-colw:200px} }
+  @media (max-width: 900px){
+    body{flex-direction:column}
+    aside{position:static;width:100%;min-width:0;height:auto;border-right:none;border-bottom:1px solid var(--border);padding:10px 0 0}
+    .brand{padding:0 16px 10px;margin-bottom:0;border-bottom:none;padding-right:60px}
+    nav{display:flex;overflow-x:auto;white-space:nowrap;padding:0 8px 8px}
+    nav .group{display:none}
+    nav a{border-left:none;border-bottom:2px solid transparent;padding:6px 10px;flex-shrink:0}
+    nav a.active{border-left-color:transparent;border-bottom-color:var(--accent)}
+    .side-foot{position:absolute;top:12px;right:12px;border-top:none;padding:0}
+    main{height:auto;overflow-y:visible}
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>006 · Ghostty & Rex 最佳实践</h1>
+    <div class="sub">006-rex-ghostty-craft · 5 Phase × 12 Task</div>
+  </div>
+  <nav id="nav">
+    <div class="group">为什么</div>
+    <a data-sec="background" class="active"><span class="ic">▤</span>背景 / 铁证</a>
+    <a data-sec="gaps"><span class="ic">⚠</span>根因 / 缺口</a>
+    <div class="group">怎么做</div>
+    <a data-sec="design"><span class="ic">⟳</span>方案核心</a>
+    <a data-sec="anchors"><span class="ic">⚿</span>代码锚点</a>
+    <div class="group">实施</div>
+    <a data-sec="kanban"><span class="ic">☑</span>Kanban 推进</a>
+    <!-- 需交互模拟器的需求（决策/参数类）在此加板块，如 <a data-sec="simulator">模拟器</a> -->
+  </nav>
+  <div class="side-foot">
+    <div class="theme-switch" id="themeBtn" title="切换主题"><span class="knob" id="knob">☾</span></div>
+    <span class="foot-label">theme</span>
+  </div>
+</aside>
+<main>
+  <section id="background">
+    <h2>背景 / 铁证</h2>
+    <!-- 填：背景铁证（数据/事件/现状证据）+ 一句话触发事件。数据类需求可放静态表格；有量化证据的贴数字。
+         不填就别留空标题——不填时本 section 自动隐藏；要显式说明为什么空，用 <section data-empty="…">。 -->
+  </section>
+
+  <section id="gaps">
+    <h2>根因 / 缺口</h2>
+    <!-- 填：根因列表，每项三档判定 ✅ 已实现生效 / ⚠️ 已实现未接通 / ❌ 完全没有（对齐 notes/current-state-baseline.md）。 -->
+  </section>
+
+  <section id="design">
+    <h2>方案核心</h2>
+    <!-- 填：方案核心图/链路（对齐 DESIGN-<slug>.md）。ASCII 图放 <pre>；关键决策标「已拍板」。 -->
+  </section>
+
+  <section id="anchors">
+    <h2>代码锚点校准 <span class="badge mut" id="anchorDate">核实日期：待填</span></h2>
+    <!-- 填：锚点核实结果（精确命中/行号漂移/语义变化/新发现四档，对齐 notes/code-anchors-verified.md）。
+         锚点重核后把上方 badge 换成真实日期——只剩「待填」badge 视同空，本 section 会被隐藏。 -->
+  </section>
+
+  <section id="kanban">
+    <h2>Kanban 推进 <span class="badge info" id="kbCount">— Phase × — Task</span></h2>
+    <!-- 作者纪律（不写进页面正文）：五态 ⬜ Backlog · 🟦 Ready · 🟨 In Progress · 🟩 Review · ✅ Done。
+         状态是跨 session 真相源，改动须与 PLAN Kanban 表双写同步并数一遍总数（gen_kanban.py --check 兜底）。
+         读者只需要下面这行带实时计数的图例，纪律留在这里。 -->
+    <div class="kb-legend" id="kbLegend"></div>
+    <!-- 卡片点开抽屉看全文：卡面的标题/dep/验收锚点都是截断显示的 -->
+    <div class="kb-scroll"><div id="kanban-grid"></div></div>
+  </section>
+</main>
+
+<!-- 任务抽屉：内容由 openDrawer 填充 -->
+<div class="kb-drawer" id="kbDrawer" role="dialog" aria-modal="true" aria-labelledby="kbdTid">
+  <div class="scrim" data-close></div>
+  <div class="kb-panel">
+    <div class="dh">
+      <span class="tid" id="kbdTid"></span>
+      <span id="kbdSt"></span>
+      <button class="dx" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="db">
+      <div class="dt" id="kbdTitle"></div>
+      <dl id="kbdMeta"></dl>
+      <div id="kbdStepsBox" hidden>
+        <p class="dsec">工作项</p>
+        <ol class="dsteps" id="kbdSteps"></ol>
+      </div>
+      <p class="dsec">验收锚点</p>
+      <div class="dac" id="kbdAc"></div>
+    </div>
+    <div class="dnav">
+      <button id="kbdPrev">← 上一个</button>
+      <button id="kbdNext">下一个 →</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ═══ Kanban 数据（与 PLAN-<slug>.md 双写同源；改一处必改另一处并数总数）═══
+   st ∈ backlog | ready | doing | review | done
+   手填，或跑 skill 的 scripts/gen_kanban.py 从 PLAN 生成 TASKS 粘进来。 */
+const TASKS = [
+  {id:'T1.1', t:'macOS 接入 Rex.app 终端与自动化权限', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`Terminal.rex` + `LaunchPlan` (`run command`/`new session`) + `Permissions` 单测绿，真机可选 Rex', steps:['在 `MossKit/Terminal.swift` 新增 `Terminal.rex`（`com.superlogical.rex`，支持 tabs）','在 `MossKit/LaunchPlan.swift` 实现 `.rex` 的 AppleScript 启动方案（`.tab` 走 `Rex.sdef` `run command`，`.window` 走 `new session running`）','在 `MossKit/Permissions.swift` 纳入 Automation 权限检查，并在 `SettingsView.swift` 补充 `"rex"` 搜索关键词','补齐 `TerminalTests`、`LaunchPlanTests`、`PermissionsTests` 单测']},
+  {id:'T1.2', t:'修复 `needsYou` 分诊与助手技能 UI 暴露', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`busy+permission` 归「需要你」+ 置顶分诊区 + `InstallPlan`/设置页技能状态与更新按钮绿', steps:['修复 `MossKit/SessionState.swift` 中 `busy=true && attention!=nil` 被错算为 `.working` 的缺陷，统一按 `needsYou > working > waiting > interrupted` 分类','升级 `Filter.swift`、`SessionList.swift`、`Components.swift` 在面板顶栏与列表顶部增加自动浮出的「需要你」分诊区并区分 `等你同意` / `有个问题` / `等你回话` 直白提示','将 `"skills"` 纳入 `InstallPlan.shown` 与 `WelcomeView.parts`，并在 `SettingsView.swift` 新增「助手内置技能」状态行与一键「更新」按钮（调用 `cc-moss setup --skills-only --yes`，遵循 `.sdd/design-voice.md` 字符上限与零术语规范）']},
+  {id:'T1.3', t:'拖拽图标到系统设置完成授权（Drag-to-Settings）', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`PermissionDragTarget` 精确区分 App/CLI 路径 + 欢迎页/权限页/主人弹窗拖入系统设置生效', steps:['借鉴 Rex Onboarding 体验，新增可复用 `DraggablePermissionTargetView` 组件（展示 App / 二进制图标并通过 `.onDrag { NSItemProvider(object: url as NSURL) }` 导出标准 `public.file-url`）','在 `MossKit` 提供纯函数 `PermissionDragTarget.resolve(for:bundleURL:cliPath:)` 精确区分辅助功能目标（`cc-moss.app`）与完全磁盘访问目标（守护进程实际运行的规范 CLI 路径，若 CLI 内置进 App Bundle 则自动归一）','统一接入 `WelcomeView.swift`、`PermissionsSettings.swift` 与 `HostModeSetupSheet.swift`，保留一键打开系统设置按钮兜底并严守 `.sdd/design-voice.md` 文案规范']},
+  {id:'T2.1', t:'零轮询监听 + `events --follow` + `cc-moss wait`', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`kqueue/inotify` 只读监听 + NDJSON 流 + `wait --until/--timeout` 命中/124 超时集成测试绿', steps:['在 `moss-core/src/watch.rs` 基于 `libc::kqueue`（macOS）/ `libc::inotify`（Linux）实现零新增依赖的 `registry.changed` 监听（附 1s 兜底滴答与信号退出，降级 200ms `stat`）','扩展 `cmd/events.rs` 与 `registry.rs` 支持 `--follow`（NDJSON 实时流，强制 `Registry::open_read_only()` 防自触发）与 `--slot <target>`','新增 `cmd/wait.rs` 实现 `cc-moss wait <target> --until idle|stopped|attention|any --timeout Ns --json`（先检后等防竞态、组合 `provider::in_turn` 判 idle、超时返回 124）','同步 `help_zh.rs` 与集成测试']},
+  {id:'T2.2', t:'零漂移 `skill` 子命令 + 双引擎 env 注入 + `whoami`', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'`skill {setup,status,show,remove}` 五态 JSON + `CC_MOSS_SLOT_ID` 防劫持 + `whoami` e2e 绿', steps:['将 `cmd/skills.rs` 升格为独立 `cc-moss skill {setup,status,show,remove}` 子命令（保留 `setup --skills-only` 兼容），`status --json` 输出精确五态（`current|outdated|missing|foreign|unsupported`），升级 `cc-moss-toolkit` 模板为精简核心铁律 + `cc-moss skill show` 自解释模式','在 `new.rs`/`restore.rs`/`restart.rs` 为 Claude 与 AGY 统一注入 `CC_MOSS_SLOT_ID`、`CC_MOSS_SESSION_NAME`、`CC_MOSS_SESSION_ID`，并在 `registry.rs` 对 `hint_slot_id` 施加强绑定校验防子进程继承劫持','新增 `cmd/whoami.rs`（`env → pane → pid` 三级定位，输出 JSON）','同步 `tests/common/mod.rs` 环境变量擦除清单']},
+  {id:'T3.1', t:'全局键盘优先与可搜索命令面板（`⌘K`/`⌘⇧P`）', repo:'cc-moss', dep:'T1.2', st:'backlog', sdd:'—', ac:'面板根级快捷键跨页生效 + `CommandRegistry` 复用 `DropdownList` + `design-voice` 零术语绿', steps:['将面板级快捷键（`⌘K`、`⌘⇧P`、`⌘N`、`⌘R`、`⌘,`）上移至 `KeyPanel` / 面板根视图，确保在 `QueuePage`、`ReplyLineView`、`MossPage` 全域可用','新增轻量 `CommandRegistry` 复用现有 `DropdownList` 毛玻璃浮层：升级 `⌘K` 支持顶部过滤当前会话动作，新增 `⌘⇧P` 聚合全局动作（跳到任意会话、跳到下一个「需要你」、新建会话、全部找回、安全结束并归档、切换默认助手、同步助手技能、打开设置）','全部动作标签遵守 `.sdd/design-voice.md` 纯动词规范']},
+  {id:'T3.2', t:'消除冗余轮询与零阻塞加固', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'`readMoss` 并行 + `HotKeyCenter` 停表 + `Opener` 15s 超时 + `EventFeed` 流式接入单测绿', steps:['将 `MossModel.readMoss()` 的 `mossStatus()` 与 `mossChat()` 改为 `async let` 并行','`AppModel.load()` 仅在 `moss/chat.jsonl` 变更或 Moss 页可见时刷新 Moss','`HotKeyCenter.refreshTrust()` 拿到 `allowed == true` 后立即停掉 2s `trustTimer`','为 `Opener.runBlocking` 增加 15s 子进程超时兜底','升级 `EventFeed` 接入 `cc-moss events --follow --json`（断线指数退避重连），消减 `MossPage` / `MossSettings` / `HostModeSetupSheet` 冗余定时器并让 `MossSettings` 共享 `AppModel.mossDesk`']},
+  {id:'T4.1', t:'零信任 `[restore]` 恢复规则与外部沙箱探测', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'目录策略 + `only_in_sandbox` 剥离 bypass + `extra_keep_flags` 不可突破安全底线变异必红', steps:['在 `moss-core/src/config.rs` 新增 `[restore]` 配置节（`allowed_dirs`、`denied_dirs`、`bypass_policy = allow|strip|only_in_sandbox`、`extra_keep_flags`、`drop_flags`）并接入 `config get/set`','新增 `moss-core/src/sandbox.rs` 只读探测外部容器/沙箱标记并暴露于 `doctor --json`','在 `working_directory.rs`、`launch_args.rs` 与 `cmd/restore.rs` 统一强制执行目录策略与参数过滤（确保 `extra_keep_flags` 不可突破安全底线与 `SECRET_HINTS`），覆盖 `restore --dry-run`、`restore --yes` 与 `host.auto_restore_on_boot`']},
+  {id:'T4.2', t:'协议优先状态分层（OSC 7501）与 `ActivityState`', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'OSC 7501 严格解析 + `Hook > OSC7501 > Heuristic` 矩阵 + `ls/inspect/wait` 增量字段绿', steps:['新增 `moss-core/src/status.rs` 定义 `ActivityState`（`idle|working|blocked(reason)|done|failed`）、`StatusSource`（`hook|osc7501|heuristic`）、OSC 7501 严格解析器（含字符集/base64 控制字符/长度校验）与纯函数状态裁决器（含陈旧 `Hook::Working` 降级机制）','通过 `registry.rs::ensure_columns` 增量新增 `osc_state`、`osc_updated_at` 列与 `apply_osc_status()` 接口','在 `ls --json`、`moss inspect --json`、`wait --json` 增量输出 `activity` 字段，保留全部既有 schema-1 字段向后兼容']},
+  {id:'T4.3', t:'会话活跃后台/subagent/cron 识别与大图标角标', repo:'cc-moss', dep:'T1.2', st:'backlog', sdd:'—', ac:'双引擎三类任务探测（降噪无误报）+ `ls --json` `active_tasks` + `stateIcon` 右下角重叠小角标与离屏绿', steps:['先做只读隔离探针固化 Claude Code 与 AGY 的三类活跃后台任务信号（AGY `conversation_summaries.db` `parent_id` 活跃子代理 + `schedule` 定时任务 + 后台命令子进程','Claude Code `SubagentStart/Stop` 或活跃 `Agent` 调用 + `/loop`/`CronCreate` 定时任务 + 后台命令进程，严格过滤 LSP/MCP 等常驻辅助进程避免误报）','在 `moss-core` 与 `reconcile`/`ls --json` 增量输出 `active_tasks: { background, subagent, cron }`（向后兼容 schema 1）','在 `MossKit/Snapshot.swift` 解析并在 `CCMoss/Components.swift` `SessionRow.stateIcon`（`24×24` 状态大图标）右下角叠加带底色镂空描边的迷你角标（优先级 `subagent > cron > background`），悬停 tooltip 与无障碍标签完整展示人话明细（严守 `.sdd/design-voice.md`）']},
+  {id:'T5.1', t:'收敛裸 `tmux` 调用并抽离 `HostBackend` trait', repo:'cc-moss', dep:'T2.2,T4.1,T4.2', st:'backlog', sdd:'—', ac:'9 处裸 tmux 清零 + `HostBackend`/`TmuxBackend` + 增量列，全量既有 e2e 零回归', steps:['先将全仓 9 处绕过 `Tmux<R>` 的裸 `tmux` 调用（`send.rs`、`archive.rs`、`suggest.rs`、`moss.rs:1479`、`end.rs:64`、`act.rs:1492`、`checkup.rs:149` 等）收口到 `moss-core/src/tmux.rs` 类型化方法','再新增 `moss-core/src/host.rs` 定义 `HostBackend` trait（`spawn`/`attach`/`send_text`/`send_key`/`capture`/`kill`/`list`/`locate_from_env` + `Capabilities`）与 `TmuxBackend` 实现','SQLite 通过 `ensure_columns` 增量新增 `backend DEFAULT \'tmux\'` 与 `host_handle TEXT` 列']},
+  {id:'T5.2', t:'实验性 `RexBackend` + 文档同步与重型评审', repo:'cc-moss', dep:'T5.1', st:'backlog', sdd:'—', ac:'假 `rex` stub 覆盖 `new/send/wait/end/osc7501` + 中英文档 + 重型评审清零 + L3 全绿', steps:['在 `moss-core/src/host_rex.rs` 实现 opt-in `RexBackend`（对接 `rex run/send/capture/kill/ls/events/attach`，并将 `rex events` 中的 `terminal.program_status_changed` 写入 `StatusSource::Osc7501`','配置 `[host] backend = "tmux"|"rex"`，默认 `tmux`，Moss 守护会话保持 tmux 隔离）','中英同步更新 `README*.md`、`docs/guide*.md` 与 `cc-moss-toolkit`','执行整迭代安全/架构重型评审（重点审计：环境变量防继承劫持、`[restore]` 零信任边界、OSC 7501 解析防注入、公开仓零私有信息）并跑通全量 L3']},
+];
+const PHASES = [
+  {k:'P1', name:'MVP：Rex.app 终端、needsYou 分诊、技能 UI 与拖拽授权', ids:['T1.1','T1.2','T1.3']},
+  {k:'P2', name:'Agent 编排闭环：events --follow、wait、skill 与 whoami', ids:['T2.1','T2.2']},
+  {k:'P3', name:'macOS 原生工艺：全局命令面板与零冗余轮询', ids:['T3.1','T3.2']},
+  {k:'P4', name:'零信任恢复规则 + OSC 7501 状态层 + 活跃子任务角标', ids:['T4.1','T4.2','T4.3']},
+  {k:'P5', name:'可插拔宿主复用器（HostBackend）与收口', ids:['T5.1','T5.2']},
+];
+
+/* ═══ 以下为通用渲染 + 空态/主题/导航逻辑，无需改 ═══ */
+const KB_ST = {
+  backlog:['○','Backlog','mut'], ready:['●','Ready','ok'], doing:['','Doing','warn'],
+  review:['◆','Review','info'], done:['✓','Done','ok'],
+};
+const KB_ORDER = ['backlog','ready','doing','review','done'];
+const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function renderLegend(){
+  const host=document.getElementById('kbLegend'); if(!host) return;
+  const shown=new Set(PHASES.flatMap(p=>p.ids));
+  const rows=TASKS.filter(t=>shown.has(t.id));
+  const chips=KB_ORDER.map(st=>{
+    const [ic,label]=KB_ST[st]; const n=rows.filter(t=>t.st===st).length;
+    return `<span class="lg" data-zero="${n?0:1}"><span class="st-pill st-${st}">${ic?ic+' ':''}${label}</span><span class="n">${n}</span></span>`;
+  }).join('');
+  host.innerHTML=chips+`<span class="sep"></span><span class="tot">共 ${rows.length} Task · ${PHASES.length} Phase</span>`;
+}
+function renderKanban(){
+  const host=document.getElementById('kanban-grid'); if(!host) return;
+  host.style.setProperty('--kb-cols', Math.max(PHASES.length,1));
+  host.innerHTML=PHASES.map(p=>{
+    const doneN=p.ids.filter(id=>(TASKS.find(x=>x.id===id)||{}).st==='done').length;
+    const cards=p.ids.map(id=>{
+      const t=TASKS.find(x=>x.id===id); if(!t) return '';
+      const [ic,label,cls]=KB_ST[t.st]||KB_ST.backlog;
+      const sddB=t.sdd&&t.sdd!=='—'
+        ? `<span class="badge info" title="${esc(t.sdd)}">📄 ${esc(t.sdd)}</span>`
+        : `<span class="badge mut">SDD 待产</span>`;
+      return `<div class="kb-card st-${esc(t.st)}" data-tid="${esc(t.id)}"
+          role="button" tabindex="0" aria-label="查看 ${esc(t.id)} 详情">
+        <div class="r1"><span class="tid">${esc(t.id)}</span><span class="st-pill st-${esc(t.st)}">${ic?ic+' ':''}${label}</span></div>
+        <div class="tt" title="${esc(t.t)}">${esc(t.t)}</div>
+        <div class="meta"><span class="badge mut" title="仓：${esc(t.repo)}">${esc(t.repo)}</span><span class="badge mut b-dep" title="依赖：${esc(t.dep)}">dep:${esc(t.dep)}</span></div>
+        <div class="meta">${sddB}</div>
+        <div class="ac" title="${esc(t.ac)}">✓ ${esc(t.ac)}</div></div>`;
+    }).join('');
+    return `<div class="kb-col"><div class="kb-head" title="${esc(p.k+' '+p.name)}">
+      <span class="pk">${esc(p.k)}</span><span class="pn">${esc(p.name)}</span>
+      <span class="pc">${doneN}/${p.ids.length}</span></div>${cards}</div>`;
+  }).join('');
+  const totalTasks=PHASES.reduce((n,p)=>n+p.ids.length,0);
+  const c=document.getElementById('kbCount');
+  if(c) c.textContent=`${PHASES.length} Phase × ${totalTasks} Task`;
+}
+
+/* ── 任务抽屉 ──
+   卡面受列宽约束，标题 2 行、验收锚点 3 行截断，长依赖链只剩省略号；
+   全文只在 title 属性里，触屏读不到。抽屉给出未截断的全字段。
+   顺序按看板阅读顺序（Phase 内 ids 顺序）展平，前后键沿此顺序走。 */
+const KB_FLAT = PHASES.flatMap(p=>p.ids.map(id=>({id,phase:p})));
+let kbIdx = -1;
+function openDrawer(tid){
+  const i=KB_FLAT.findIndex(x=>x.id===tid); if(i<0) return;
+  kbIdx=i;
+  const {phase}=KB_FLAT[i];
+  const t=TASKS.find(x=>x.id===tid); if(!t) return;
+  const [ic,label,cls]=KB_ST[t.st]||KB_ST.backlog;
+  document.getElementById('kbdTid').textContent=t.id;
+  document.getElementById('kbdSt').innerHTML=`<span class="st-pill st-${esc(t.st)}">${ic?ic+' ':''}${label}</span>`;
+  document.getElementById('kbdTitle').textContent=t.t;
+  const rows=[
+    ['阶段', `${phase.k} ${phase.name}`],
+    ['仓', t.repo],
+    ['依赖', t.dep],
+    ['SDD', t.sdd && t.sdd!=='—' ? t.sdd : 'SDD 待产'],
+  ];
+  document.getElementById('kbdMeta').innerHTML=
+    rows.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+  // PLAN 的步骤文本带 markdown 的 `code` 与 **强调**，原样显示会露出星号。
+  // 先转义再放行这两种行内标记 —— 顺序不能反，否则等于开了 XSS 口子。
+  const md = v => esc(v)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  const steps = t.steps || [];
+  document.getElementById('kbdStepsBox').hidden = steps.length === 0;
+  document.getElementById('kbdSteps').innerHTML =
+    steps.map(x => `<li>${md(x)}</li>`).join('');
+  document.getElementById('kbdAc').innerHTML=t.ac?md(t.ac):'—';
+  document.getElementById('kbdPrev').disabled = i<=0;
+  document.getElementById('kbdNext').disabled = i>=KB_FLAT.length-1;
+  const d=document.getElementById('kbDrawer');
+  d.setAttribute('open','');
+  d.querySelector('.dx').focus();
+}
+function closeDrawer(){
+  const d=document.getElementById('kbDrawer');
+  d.removeAttribute('open');
+  // 焦点还给来源卡片，键盘用户不会被丢回文档开头
+  if(kbIdx>=0) document.querySelector(`.kb-card[data-tid="${CSS.escape(KB_FLAT[kbIdx].id)}"]`)?.focus();
+  kbIdx=-1;
+}
+function stepDrawer(delta){
+  const i=kbIdx+delta;
+  if(i>=0 && i<KB_FLAT.length) openDrawer(KB_FLAT[i].id);
+}
+function initDrawer(){
+  const grid=document.getElementById('kanban-grid'), d=document.getElementById('kbDrawer');
+  if(!grid||!d) return;
+  grid.addEventListener('click',e=>{
+    const card=e.target.closest('.kb-card'); if(card) openDrawer(card.dataset.tid);
+  });
+  grid.addEventListener('keydown',e=>{
+    if(e.key!=='Enter'&&e.key!==' ') return;
+    const card=e.target.closest('.kb-card'); if(!card) return;
+    e.preventDefault(); openDrawer(card.dataset.tid);
+  });
+  d.querySelectorAll('[data-close]').forEach(el=>el.onclick=closeDrawer);
+  document.getElementById('kbdPrev').onclick=()=>stepDrawer(-1);
+  document.getElementById('kbdNext').onclick=()=>stepDrawer(1);
+  document.addEventListener('keydown',e=>{
+    if(!d.hasAttribute('open')) return;
+    if(e.key==='Escape') closeDrawer();
+    else if(e.key==='ArrowLeft') stepDrawer(-1);
+    else if(e.key==='ArrowRight') stepDrawer(1);
+  });
+}
+
+/* 空 section 自愈：除 h2 外没有可见内容的 section 连同其菜单项一起隐藏；
+   data-empty 的 section 改渲染统一空态块。只剩「待填」类 badge 视为空信号。 */
+const EMPTY_BADGE = /待填|TBD|待补|—\s*$/;
+function sectionIsEmpty(sec){
+  for(const el of sec.children){
+    if(el.tagName==='H2'){
+      // h2 里除标题文字外若挂了实义 badge（如真实核实日期），算内容
+      const badges=[...el.querySelectorAll('.badge')];
+      if(badges.some(b=>b.textContent.trim() && !EMPTY_BADGE.test(b.textContent.trim()))) return false;
+      continue;
+    }
+    if(el.textContent.trim()) return false;
+    if(el.querySelector('img,svg,canvas,table,pre,iframe,input,button')) return false;
+  }
+  return true;
+}
+function initSections(){
+  const links=[...document.querySelectorAll('nav a[data-sec]')];
+  for(const sec of document.querySelectorAll('main section')){
+    const why=sec.getAttribute('data-empty');
+    const empty=sectionIsEmpty(sec);
+    if(why!==null){
+      if(empty && !sec.querySelector('.empty-state')){
+        const box=document.createElement('div');
+        box.className='empty-state';
+        box.innerHTML=`<div class="es-why">${esc(why)}</div>`
+          +`<div class="es-ptr">本板块本迭代无内容 · 详见 PLAN.md / DESIGN.md</div>`;
+        sec.appendChild(box);
+      }
+      continue;                       // 有意空态：显示，不隐藏
+    }
+    if(!empty) continue;
+    sec.hidden=true;
+    links.filter(a=>a.dataset.sec===sec.id).forEach(a=>a.hidden=true);
+  }
+  // 一个 group 下的菜单项全隐藏时，收起该组标题（否则留下悬空的分组名）
+  let group=null, groupHasVisible=false;
+  const flush=()=>{ if(group) group.hidden=!groupHasVisible; };
+  for(const el of document.querySelectorAll('#nav > *')){
+    if(el.classList.contains('group')){ flush(); group=el; groupHasVisible=false; }
+    else if(el.tagName==='A' && !el.hidden) groupHasVisible=true;
+  }
+  flush();
+}
+function initNav(){
+  const links=[...document.querySelectorAll('nav a[data-sec]')].filter(a=>!a.hidden);
+  links.forEach(a=>a.onclick=()=>{ const el=document.getElementById(a.dataset.sec); if(el) el.scrollIntoView({behavior:'smooth',block:'start'}); });
+  const secs=links.map(a=>document.getElementById(a.dataset.sec)).filter(Boolean);
+  // 首屏激活第一个可见 section——隐藏了首个板块时不该留一个指向空处的高亮
+  document.querySelectorAll('nav a').forEach(a=>a.classList.remove('active'));
+  links[0]?.classList.add('active');
+  const main=document.querySelector('main');
+  main.addEventListener('scroll',()=>{
+    let cur=secs[0]?.id;
+    for(const s of secs){ if(s.getBoundingClientRect().top<200) cur=s.id; }
+    links.forEach(a=>a.classList.toggle('active', a.dataset.sec===cur));
+  });
+}
+function initTheme(){
+  const root=document.documentElement, knob=document.getElementById('knob');
+  const KEY='larrysdd-theme';
+  const saved=localStorage.getItem(KEY)||'light';
+  root.setAttribute('data-theme',saved); knob.textContent=saved==='dark'?'☾':'☀';
+  document.getElementById('themeBtn').onclick=()=>{
+    const next=root.getAttribute('data-theme')==='dark'?'light':'dark';
+    root.setAttribute('data-theme',next); knob.textContent=next==='dark'?'☾':'☀';
+    localStorage.setItem(KEY,next);
+  };
+}
+renderKanban(); renderLegend(); initDrawer(); initSections(); initNav(); initTheme();
+</script>
+</body>
+</html>

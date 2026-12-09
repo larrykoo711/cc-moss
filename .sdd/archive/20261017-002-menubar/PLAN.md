@@ -259,6 +259,7 @@ P1–P3 全部 ─> T4.1 打包与分发 ─> T4.2 首次启动引导 ─> T4.3 
 - DEVIATION: T4.3 没有 spec、未过 G3 就实施，也没有用户批准的 SKIP-GATE 行；工作在用户逐条验收下完成，如实记录，不补写批准
 - 2026-10-17 收尾全量（main `ae0286b`）：fmt、clippy 通过；Rust 首轮 `restore_regressions` 2 条红（当时负载 12–16，clippy 与测试并行），单独复跑 5/5 绿、全量复跑 45 组全绿，main 上 CI 绿 → 判为负载下的偶发，测试稳定性进子任务桶；Swift 258 通过
 - ARCHIVE: 原地标记收尾，不移入 archive/。理由：宿主约定，`.sdd/README.md` 直接链接各阶段目录，`001-cli` 收尾后同样留在原位
+- ARCHIVE-MOVE 2026-12-01: 经用户批准统一迁入 `.sdd/archive/20261017-002-menubar/`；活正本 `notes/design-voice.md` 已提升至 `.sdd/design-voice.md` 并同步更新引用。
 E2E: assertion=Swift 258/258 + Rust 45 组 + site 32/32 green, console clean feel=done（用户逐页走查设置、引导、小莫，中英各一遍）
 DISTILL: CLAUDE.md items=5 (plain-copy-for-everyday-users, site-shows-faq-agents-get-guide, claims-match-the-guide, root-absolute-site-paths, structured-data-from-what-is-shown)；与 003 共用一次沉淀
 REPORT: playground=refreshed buckets=[delivered:16 new:3 sub:2 deferred:3]（`reports/delivery.md`）

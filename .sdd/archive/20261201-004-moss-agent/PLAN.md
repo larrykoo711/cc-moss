@@ -567,3 +567,11 @@ R1 ◄── 全部
 - T2.33 2026-11-24 完成：tmux server 重启后会话编号重用（`$0` 等），旧死记录在库里仍为 `running`，导致 `label_tmux`/`mark_tmux` 误标无关会话、旧死记录还压住新活会话的标题同步。改为统一 `sync_tmux_marks`：核对进程存活且在对应会话窗格树内才认领；无活 Claude 归属时自动撤掉过期 `@managed-by cc-moss` 与 `@cc-moss-name`（不动其他工具的 `@managed-by`）；`sync_tmux_name_of` 仅在活会话间选主。新增 `tmux_runner` 与 server 重启重用 `$0`/`$1` 端到端测试。
 - T2.32 2026-11-23 完成：用户批准独立 tmux 工具 ta 的标识方案「都按建议执行」。cc-moss 新建、恢复的 tmux 会话设会话级选项 `@managed-by cc-moss`；reconcile 给运行中缺标记的会话补上（每个 server 一次读）。ta 看到它只进入、不改名不关闭。Rust 全量 1253/0/8。
 - T2.31 2026-11-22 完成：用户「把 ls --json 慢的问题也修了」。一次 `ls --json` 起 `ps` 186 次（107 次存活检查 + 79 次读已结束会话旧 pid 的启动参数）。`model_plan` 只读仍在运行的会话进程的参数（顺带修正 pid 被复用时读错进程）；macOS 存活检查改问内核（`proc_pidinfo`），启动时间按 `ps` 原样格式化。89 条会话 1.55 秒→0.05 秒；连带修好工作目录检查 200 ms 预算被拖光、59 条误报「无法检查」。Rust 全量 1248/0/8。
+
+## Round 0.3.14–0.3.17 & 归档收口（2026-12-01）
+
+- 发布汇总：v0.3.14（#89/#90，T2.30 工作小环隐藏零 CPU）、v0.3.15（#91/#92，T2.31 `ls --json` 单次内核判活提速 30×）、v0.3.16（#93/#94，T2.32 tmux 会话 `@managed-by cc-moss` 标记）、v0.3.17（#95/#96，T2.33 核实活进程归属再打标并清理过期标记）；四版均完成 Release、Homebrew 与站点部署。
+- E2E: v0.3.14–v0.3.17 合并树 CI（Rust / Swift / site）与多机实机升级核验全绿；33/33 已落 spec 全在 `tasks/done/`，`draft`/`todo`/`in-progress` 均为空。
+- DISTILL: (1) 面板隐藏时必须移除持续动画（Core Animation + 显式启停），不可留空转 `TimelineView`；(2) `ls --json` 热路径禁止按会话数线性拉起外部 `ps`，用内核 API + 仅查活进程；(3) 跨工具共享 tmux server 时，会话标记须基于当前活进程窗格归属实时核验并回收过期标记。
+- REPORT: 完成 = P1（T1.1–T1.4）、P2（T2.1–T2.25、T2.29–T2.33）、反馈 F1–F74，交付至 v0.3.17；新独立 = `005-agy-support`（Google `agy` 支持、守护进程 Moss `claude`/`agy` 互斥切换、管家/主人双模式与诊断修复能力增强）；子任务 = `picomatch` 限时豁免复查（2026-12-18 前）；延后 = 原 P3/P4（T3.1 派发、T4.1 Slack、T4.2 在场路由，归入后续主机/Slack 渠道迭代）、T2.26–T2.28（记录定位边界技术债）、R1 随各后续迭代收口。
+- ARCHIVE: 2026-12-01 经用户批准关闭滚动卡并迁入 `.sdd/archive/20261201-004-moss-agent/`。
