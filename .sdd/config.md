@@ -9,8 +9,8 @@
 ## {EDITION}
 - 当前无 tracker：用三位自增序号（`001`、`002`…）。仓库公开到 GitHub 后改用 GitHub issue，
   届时由用户拍板是否把既有档案映射到 issue 号
-- 已归档（`archive/`）：`001-cli` = Stage 1 终端版；`002-menubar` = Stage 2 macOS 状态栏 App（含小莫）；`003-site-agent` = 网站；`004-moss-agent` = Stage 3 Moss 常驻与会话运维（v0.3.0–v0.3.17）；`005-agy-support` = Google `agy` 接入、守护进程 Moss 双后端互斥切换、管家/主人双模式、排障与 TCC 护栏、Slack App OAuth Agent 与 Moss 真人级大脑（12/12 Done，代码线性承接于 `007-moss-kube-agent`）；`007-moss-kube-agent` = 主人 Agent 模式（`moss-kube agent`）数字人员工全栈升级与内嵌 Warm Moss Web 控制台（8 Phase × 21 Task 21/21 Done + post-merge Console/Slack/macOS 打磨与四轮安全评审 PASS，已合入 `main` 且 CI 7/7 全绿）
-- 进行中 / 规划：`006-rex-ghostty-craft` = 吸收 Ghostty 与 Rex 最佳实践（Rex.app 接入、活动分诊、零轮询 `events --follow`/`wait`、零漂移 `skill`/`whoami`、全局命令面板、零信任 `[restore]`、OSC 7501 状态层与可插拔 `HostBackend`）；后续 `008-voice` = 语音对话
+- 已归档（`archive/`）：`001-cli` = Stage 1 终端版；`002-menubar` = Stage 2 macOS 状态栏 App（含小莫）；`003-site-agent` = 网站；`004-moss-agent` = Stage 3 Moss 常驻与会话运维（v0.3.0–v0.3.17）；`005-agy-support` = Google `agy` 接入、守护进程 Moss 双后端互斥切换、管家/主人双模式、排障与 TCC 护栏、Slack App OAuth Agent 与 Moss 真人级大脑（12/12 Done，代码线性承接于 `007-moss-kube-agent`）；`007-moss-kube-agent` = 主人 Agent 模式（`moss-kube agent`）数字人员工全栈升级与内嵌 Warm Moss Web 控制台（8 Phase × 21 Task 21/21 Done + post-merge Console/Slack/macOS 打磨与四轮安全评审 PASS，已合入 `main` 且 CI 7/7 全绿）；`006-rex-ghostty-craft` = 吸收 Ghostty 与 Rex 最佳实践（Rex.app 接入、Needs You 分诊与助手技能 UI、Drag-to-Settings 权限引导、零轮询 `events --follow`/`wait`、零漂移 `skill`/`whoami`、全局命令面板与去轮询加固、零信任 `[restore]` 与沙箱探测、OSC 7501 协议状态层与活跃任务角标、全仓裸 `tmux` 收敛与 `HostBackend`/实验性 `RexBackend`；5 Phase × 12 Task 12/12 Done + R1 双评审员审计清零 + 全量 L3 绿，已合入 `main`）
+- 规划中：`008-voice` = 语音对话；Apple Developer ID 签名/公证与外部分发工作流
 
 ## {REPOS}
 | 子项目 | 语言 | 完整 CI 命令（L3 的组成） |

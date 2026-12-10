@@ -18,5 +18,8 @@ Completed iterations live under `archive/YYYYMMDD-<ID>-<slug>/` (immutable):
 - `archive/20261017-002-menubar/`: Stage 2, the macOS menu bar app and Mo (0.2.x)
 - `archive/20261017-003-site-agent/`: the website at cc-moss.larrykoo.com
 - `archive/20261201-004-moss-agent/`: Stage 3, Moss resident agent, ask broker, provider recovery and session ops (0.3.0–0.3.17)
+- `archive/20261207-005-agy-support/`: AGY dual-agent support, dual-mode Moss, Slack OAuth & TCC guardrails
+- `archive/20261209-007-moss-kube-agent/`: Moss Host digital teammate & Warm Moss Web Console
+- `archive/20261210-006-rex-ghostty-craft/`: Rex/Ghostty craft, zero-polling events, zero-trust restore, OSC 7501 & pluggable HostBackend
 
 Active iterations live directly under `.sdd/<ID>-<slug>/`. Each task's spec lives in `tasks/<state>/`, where the folder is its state (draft, todo, in-progress, done). Code comments that mention a task id (for example `T1.5`) point at these specs.
