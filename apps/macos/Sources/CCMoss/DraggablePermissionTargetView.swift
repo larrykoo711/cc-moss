@@ -65,12 +65,14 @@ enum PermissionDragCache {
     }
 }
 
-/// Tactile drag-to-System-Settings stage showing the coral `cc-moss` app icon
-/// on an elevated pedestal with a subtle leftward drag cue, exporting a
-/// standard `public.file-url` via `.onDrag`.
+/// Tactile drag-to-System-Settings stage with a clear animated directional arrow
+/// pointing toward the adjacent System Settings list, exporting a standard
+/// `public.file-url` via `.onDrag`.
 struct DraggablePermissionTargetView: View {
     enum Style {
-        /// Hero Drag Stage for Settings › Permissions and Host Mode setup.
+        /// Spacious centered drag theatre for the standalone Host Mode setup window.
+        case hero
+        /// Horizontal guided card for Settings › Permissions.
         case card
         /// Sleek compact stage for Welcome Step 5 and Step 6 (760×560 frame).
         case compact
@@ -78,7 +80,11 @@ struct DraggablePermissionTargetView: View {
 
     let target: PermissionDragTarget
     var style: Style = .card
-    /// Optional action rendered directly inside Step 1 of the `.card` guide.
+    /// Relative side of our window vs System Settings (`rightOfAnchor` => arrow points LEFT).
+    var dockSide: PermissionWindowLayout.RelativeSide = .rightOfAnchor
+    /// True once System Settings is confirmed open & snapped right beside this window.
+    var settingsAdjacent: Bool = false
+    /// Optional action rendered inside `.card` when the parent delegates Settings launch.
     var onOpenSettings: (() -> Void)? = nil
     var fallbackTitle: String? = nil
     var fallbackAction: (() -> Void)? = nil
@@ -86,6 +92,10 @@ struct DraggablePermissionTargetView: View {
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var pointsLeft: Bool {
+        dockSide == .rightOfAnchor
+    }
 
     var body: some View {
         switch target.availability {
@@ -99,56 +109,228 @@ struct DraggablePermissionTargetView: View {
             }
         case let .draggable(url):
             switch style {
+            case .hero:
+                heroTheatreStage(for: url)
             case .card:
-                heroCardStage(for: url)
+                cardStage(for: url)
             case .compact:
                 compactStage(for: url)
             }
         }
     }
 
-    // MARK: - Hero Drag Stage (.card)
+    // MARK: - 1. Hero Drag Theatre (.hero — Focused Host Mode Setup Window)
 
-    private func heroCardStage(for url: URL) -> some View {
-        let stageShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    private func heroTheatreStage(for url: URL) -> some View {
+        let stageShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let stageFill = scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.025)
+
+        return VStack(spacing: 14) {
+            // Spatial mini-diagram: System Settings list ◀━━━ animated arrow ━━━ [cc-moss icon]
+            HStack(alignment: .center, spacing: 14) {
+                if pointsLeft {
+                    miniSettingsDropZone(highlighted: hovering || settingsAdjacent)
+                    AnimatedDragArrowTrack(
+                        pointsLeft: true,
+                        hovering: hovering,
+                        emphasized: settingsAdjacent,
+                        width: 78
+                    )
+                    draggableHeroIcon(for: url)
+                } else {
+                    draggableHeroIcon(for: url)
+                    AnimatedDragArrowTrack(
+                        pointsLeft: false,
+                        hovering: hovering,
+                        emphasized: settingsAdjacent,
+                        width: 78
+                    )
+                    miniSettingsDropZone(highlighted: hovering || settingsAdjacent)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
+
+            // Crisp single-line directional instruction.
+            HStack(spacing: 6) {
+                Image(systemName: pointsLeft ? "hand.draw.fill" : "hand.draw.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                    .accessibilityHidden(true)
+                Text(
+                    pointsLeft
+                        ? L.t("Drag cc-moss into System Settings on the left, then turn it on.",
+                              "按住 cc-moss 图标拖进左侧系统设置列表，并打开开关。")
+                        : L.t("Drag cc-moss into System Settings on the right, then turn it on.",
+                              "按住 cc-moss 图标拖进右侧系统设置列表，并打开开关。")
+                )
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .background(stageShape.fill(stageFill))
+        .overlay(
+            stageShape.strokeBorder(
+                hovering ? Theme.brand.opacity(0.45) : Theme.hairline(scheme),
+                lineWidth: hovering ? 1.25 : 0.75
+            )
+        )
+    }
+
+    private func draggableHeroIcon(for url: URL) -> some View {
+        VStack(spacing: 6) {
+            targetIcon(for: url, size: 60)
+                .padding(4)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.16 : 0.09) : .clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            hovering ? Theme.brand.opacity(0.75) : Theme.brand.opacity(0.28),
+                            style: StrokeStyle(lineWidth: hovering ? 1.75 : 1, dash: hovering ? [] : [4, 3])
+                        )
+                )
+                .shadow(
+                    color: .black.opacity(scheme == .dark ? (hovering ? 0.48 : 0.28) : (hovering ? 0.22 : 0.11)),
+                    radius: hovering ? 10 : 4,
+                    y: hovering ? 4 : 2
+                )
+                .scaleEffect(hovering && !reduceMotion ? 1.07 : 1.0)
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: hovering)
+
+            Text(target.displayName())
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.primary))
+                .lineLimit(1)
+        }
+        .frame(width: 96)
+        .contentShape(Rectangle())
+        .cursor(.openHand)
+        .delayedHover(HoverTiming.control, animation: reduceMotion ? nil : .easeOut(duration: 0.14)) { inside in
+            hovering = inside
+        }
+        .onDrag {
+            target.makeItemProvider() ?? NSItemProvider()
+        } preview: {
+            dragPreview(for: url)
+        }
+        .tip(Grouping.tilde(url.path, home: NSHomeDirectory()))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(target.displayName())
+        .accessibilityHint(target.accessibilityHint())
+    }
+
+    /// Miniature visual cue representing the macOS System Settings Privacy list
+    /// with a toggle switch so users immediately recognize where to drop the icon.
+    private func miniSettingsDropZone(highlighted: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return VStack(spacing: 6) {
+            VStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(Theme.brand.opacity(highlighted ? 0.85 : 0.55))
+                        .frame(width: 14, height: 14)
+                        .overlay(
+                            Continuum(phase: 0.25)
+                                .stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+                                .foregroundStyle(.white)
+                                .frame(width: 10, height: 10)
+                        )
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.primary.opacity(scheme == .dark ? 0.28 : 0.22))
+                        .frame(width: 30, height: 5)
+                    Spacer(minLength: 2)
+                    // Mini macOS blue "on" toggle
+                    Capsule()
+                        .fill(Color.accentColor.opacity(highlighted ? 0.95 : 0.72))
+                        .frame(width: 20, height: 11)
+                        .overlay(alignment: .trailing) {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 8.5, height: 8.5)
+                                .padding(.trailing, 1.25)
+                        }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Theme.brand.opacity(scheme == .dark ? 0.12 : 0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            Theme.brand.opacity(highlighted ? 0.55 : 0.28),
+                            style: StrokeStyle(lineWidth: 1, dash: [3, 2.5])
+                        )
+                )
+
+                // Quiet placeholder second row
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(Color.primary.opacity(0.10))
+                        .frame(width: 12, height: 12)
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.primary.opacity(0.10))
+                        .frame(width: 26, height: 4)
+                    Spacer(minLength: 2)
+                    Capsule()
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(width: 18, height: 9)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+            }
+            .padding(7)
+            .frame(width: 112, height: 68)
+            .background(shape.fill(Theme.raised(scheme).opacity(scheme == .dark ? 0.7 : 0.95)))
+            .overlay(
+                shape.strokeBorder(
+                    highlighted ? Theme.brand.opacity(0.42) : Theme.hairline(scheme),
+                    lineWidth: 1
+                )
+            )
+
+            Text(L.t("System Settings", "系统设置列表"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - 2. Guided Card Stage (.card — Settings › Permissions)
+
+    private func cardStage(for url: URL) -> some View {
+        let stageShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let stageFill = scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
 
-        return HStack(alignment: .center, spacing: 14) {
-            // Left focal drag well: real macOS app icon (no clunky double-frame) + leftward drag cue.
-            VStack(spacing: 4) {
-                HStack(spacing: 5) {
-                    DragCueHint(hovering: hovering, compact: false)
+        return HStack(alignment: .center, spacing: 12) {
+            HStack(spacing: 8) {
+                AnimatedDragArrowTrack(
+                    pointsLeft: pointsLeft,
+                    hovering: hovering,
+                    emphasized: settingsAdjacent,
+                    width: 44
+                )
 
-                    targetIcon(for: url, size: 52)
-                        .padding(3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.14 : 0.08) : .clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(
-                                    hovering ? Theme.brand.opacity(0.65) : .clear,
-                                    lineWidth: 1.5
-                                )
-                        )
-                        .shadow(
-                            color: .black.opacity(scheme == .dark ? (hovering ? 0.45 : 0.25) : (hovering ? 0.20 : 0.10)),
-                            radius: hovering ? 8 : 3,
-                            y: hovering ? 3 : 1.5
-                        )
-                        .scaleEffect(hovering && !reduceMotion ? 1.05 : 1.0)
-                        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.76), value: hovering)
-                        .accessibilityHidden(true)
-                }
-
-                Text(target.displayName())
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
-                    .lineLimit(1)
-                    .padding(.leading, 18)
+                targetIcon(for: url, size: 44)
+                    .shadow(
+                        color: .black.opacity(scheme == .dark ? (hovering ? 0.45 : 0.24) : (hovering ? 0.18 : 0.09)),
+                        radius: hovering ? 7 : 3,
+                        y: hovering ? 3 : 1
+                    )
+                    .scaleEffect(hovering && !reduceMotion ? 1.06 : 1.0)
+                    .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.76), value: hovering)
+                    .accessibilityHidden(true)
             }
-            .frame(width: 90)
             .contentShape(Rectangle())
             .cursor(.openHand)
             .delayedHover(HoverTiming.control, animation: reduceMotion ? nil : .easeOut(duration: 0.14)) { inside in
@@ -164,87 +346,57 @@ struct DraggablePermissionTargetView: View {
             .accessibilityLabel(target.displayName())
             .accessibilityHint(target.accessibilityHint())
 
-            Rectangle()
-                .fill(Theme.hairline(scheme))
-                .frame(width: 1)
-                .padding(.vertical, 4)
-
-            // Right side: clean numbered 2-step guide.
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .top, spacing: 8) {
-                    stepBadge(1, highlighted: false)
-                        .padding(.top, 0.5)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(L.t(
-                            "Open System Settings (windows arrange side by side)",
-                            "打开系统设置（窗口会自动并排）"
-                        ))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                        if let onOpenSettings {
-                            SoftButton(
-                                title: L.t("Open System Settings", "打开系统设置"),
-                                icon: Icons.open,
-                                prominent: true,
-                                action: onOpenSettings
-                            )
-                        }
-                    }
-                }
-
-                HStack(alignment: .top, spacing: 8) {
-                    stepBadge(2, highlighted: hovering)
-                        .padding(.top, 0.5)
-                    Text(L.t(
-                        "Drag the cc-moss icon into the list and turn it on",
-                        "按住左侧 cc-moss 图标，拖进列表并打开开关"
-                    ))
-                    .font(.system(size: 12))
-                    .foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(target.displayName())
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.primary))
+                    .lineLimit(1)
+                Text(L.t(
+                    "Drag this icon into System Settings and turn it on.",
+                    "按住图标拖进系统设置列表，并打开开关。"
+                ))
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.caption)
+                .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let onOpenSettings {
+                SoftButton(
+                    title: L.t("Open Settings", "打开设置"),
+                    icon: Icons.open,
+                    prominent: true,
+                    action: onOpenSettings
+                )
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 11)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
         .background(stageShape.fill(stageFill))
         .overlay(
             stageShape.strokeBorder(
-                hovering ? Theme.brand.opacity(0.38) : Theme.hairline(scheme),
+                hovering ? Theme.brand.opacity(0.42) : Theme.hairline(scheme),
                 lineWidth: hovering ? 1 : 0.75
             )
         )
     }
 
-    private func stepBadge(_ number: Int, highlighted: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(highlighted
-                      ? Theme.brand.opacity(scheme == .dark ? 0.26 : 0.16)
-                      : Color.primary.opacity(scheme == .dark ? 0.09 : 0.065))
-            Text("\(number)")
-                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(highlighted ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
-        }
-        .frame(width: 19, height: 19)
-        .accessibilityHidden(true)
-    }
-
-    // MARK: - Sleek Compact Stage (.compact — Welcome Steps 5 & 6)
+    // MARK: - 3. Sleek Compact Stage (.compact — Welcome Steps 5 & 6)
 
     private func compactStage(for url: URL) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let restingFill = scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.032)
 
         return HStack(alignment: .center, spacing: 9) {
-            HStack(spacing: 4) {
-                DragCueHint(hovering: hovering, compact: true)
+            HStack(spacing: 5) {
+                AnimatedDragArrowTrack(
+                    pointsLeft: pointsLeft,
+                    hovering: hovering,
+                    emphasized: settingsAdjacent,
+                    width: 30,
+                    compact: true
+                )
 
                 targetIcon(for: url, size: 38)
                     .shadow(
@@ -358,46 +510,84 @@ struct DraggablePermissionTargetView: View {
     }
 }
 
-/// Subtle leftward chevron motion cue pointing toward macOS System Settings on
-/// the left. Uses pure SwiftUI `.animation` (zero background `Timer`s), pauses
-/// cleanly on hover, and stays static when Reduce Motion is enabled.
-private struct DragCueHint: View {
+/// Rex-inspired animated directional drag arrow: a crisp dashed trajectory rail
+/// with a bold gliding arrow & trailing pulse sliding cleanly toward the adjacent
+/// System Settings window. Driven by `TimelineView` only while mounted and active
+/// (zero background `Timer`s), pauses cleanly on hover, and falls back to a crisp
+/// static arrow when Reduce Motion is enabled.
+private struct AnimatedDragArrowTrack: View {
+    let pointsLeft: Bool
     let hovering: Bool
-    let compact: Bool
-    @State private var gliding = false
+    let emphasized: Bool
+    let width: CGFloat
+    var compact: Bool = false
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var shouldAnimate: Bool {
-        !reduceMotion && !hovering
+    private var paused: Bool {
+        reduceMotion || hovering
     }
 
     var body: some View {
-        HStack(spacing: compact ? -2.5 : -2) {
-            Image(systemName: "chevron.left")
-                .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
-                .opacity(hovering ? 0.95 : (gliding ? 0.92 : 0.34))
-            Image(systemName: "chevron.left")
-                .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
-                .opacity(hovering ? 0.55 : (gliding ? 0.40 : 0.78))
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
+            let progress = phase(at: context.date)
+            trackCanvas(progress: progress)
         }
-        .foregroundStyle(Theme.brand.opacity(hovering ? 1.0 : 0.85))
-        .offset(x: shouldAnimate && gliding ? (compact ? -3.5 : -4.5) : 0)
-        .frame(width: compact ? 13 : 16)
-        .onAppear { syncAnimation() }
-        .onDisappear { gliding = false }
-        .onChange(of: shouldAnimate) { _, _ in syncAnimation() }
+        .frame(width: width, height: compact ? 22 : 34)
         .accessibilityHidden(true)
     }
 
-    private func syncAnimation() {
-        if shouldAnimate {
-            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
-                gliding = true
+    private func phase(at date: Date) -> Double {
+        if paused { return 0.55 }
+        let cycle = 1.9
+        let raw = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycle) / cycle
+        // Smooth ease-in-out glide for the first 78% of the cycle, then gentle breath.
+        let t = min(1.0, raw / 0.78)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private func trackCanvas(progress: Double) -> some View {
+        let travel = max(12, width - (compact ? 14 : 22))
+        // Move from right (+travel/2) to left (-travel/2) when pointing left.
+        let dir: CGFloat = pointsLeft ? -1 : 1
+        let startX = -dir * (travel * 0.48)
+        let currentX = startX + dir * CGFloat(progress) * travel
+        let fadeIn = min(1.0, progress / 0.18)
+        let fadeOut = progress > 0.82 ? max(0.0, (1.0 - progress) / 0.18) : 1.0
+        let pulseAlpha = paused ? 1.0 : (0.28 + 0.72 * fadeIn * fadeOut)
+        let tintOpacity = (hovering || emphasized) ? 1.0 : 0.88
+
+        return ZStack {
+            // Crisp dashed trajectory guide rail
+            Path { path in
+                let y: CGFloat = compact ? 11 : 17
+                path.move(to: CGPoint(x: 6, y: y))
+                path.addLine(to: CGPoint(x: width - 6, y: y))
             }
-        } else {
-            withAnimation(.easeOut(duration: 0.16)) {
-                gliding = false
+            .stroke(
+                Theme.brand.opacity(emphasized ? 0.52 : 0.38),
+                style: StrokeStyle(lineWidth: compact ? 1.5 : 2, lineCap: .round, dash: [4, 4])
+            )
+
+            // Static directional anchor head at the target end
+            Image(systemName: pointsLeft ? "chevron.left" : "chevron.right")
+                .font(.system(size: compact ? 10 : 12, weight: .bold))
+                .foregroundStyle(Theme.brand.opacity(0.75))
+                .offset(x: dir * (travel * 0.46))
+
+            // Gliding prominent arrow + soft glow halo traveling along the rail
+            ZStack {
+                if !compact {
+                    Circle()
+                        .fill(Theme.brand.opacity(0.24 * pulseAlpha))
+                        .frame(width: 26, height: 26)
+                }
+                Image(systemName: pointsLeft ? "arrow.left.circle.fill" : "arrow.right.circle.fill")
+                    .font(.system(size: compact ? 13 : 18, weight: .semibold))
+                    .foregroundStyle(Theme.brand.opacity(tintOpacity * pulseAlpha))
+                    .shadow(color: Theme.brand.opacity(0.35 * pulseAlpha), radius: 5, y: 1)
             }
+            .offset(x: currentX)
         }
     }
 }

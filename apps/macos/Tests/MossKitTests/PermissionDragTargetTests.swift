@@ -220,6 +220,57 @@ import UniformTypeIdentifiers
         #expect(narrowOrigin.y == 66)
     }
 
+    @Test func adjacentPlacementSnapsBesideSystemSettingsAcrossDisplays() {
+        // Quartz -> AppKit coordinate conversion on primary (height 982) and negative-origin secondary monitor.
+        let primaryConverted = PermissionWindowLayout.appKitRect(
+            fromQuartz: CGRect(x: 29, y: 62, width: 715, height: 780),
+            primaryScreenHeight: 982
+        )
+        #expect(primaryConverted == CGRect(x: 29, y: 140, width: 715, height: 780))
+
+        let secondaryConverted = PermissionWindowLayout.appKitRect(
+            fromQuartz: CGRect(x: -1706, y: -428, width: 715, height: 800),
+            primaryScreenHeight: 982
+        )
+        #expect(secondaryConverted == CGRect(x: -1706, y: 610, width: 715, height: 800))
+
+        // Wide 2560×1410 display: System Settings on far left (x=20..735) -> our 480×560 window
+        // snaps 16 pt right beside it at x=751 (NOT stranded at x=2052!) and top-aligns cleanly.
+        let wideFrame = CGRect(x: 0, y: 0, width: 2560, height: 1410)
+        let settingsLeft = CGRect(x: 20, y: 400, width: 715, height: 820) // maxX=735, maxY=1220
+        let besideRight = PermissionWindowLayout.adjacentToAnchor(
+            windowSize: CGSize(width: 480, height: 560),
+            anchorFrame: settingsLeft,
+            visibleFrame: wideFrame
+        )
+        #expect(besideRight.side == .rightOfAnchor)
+        #expect(besideRight.origin.x == 751) // 735 + 16
+        #expect(besideRight.origin.y == 660) // 1220 - 560 (top aligned)
+
+        // When System Settings sits on the far right edge, snap 16 pt to its LEFT and flip arrow right.
+        let settingsRight = CGRect(x: 1800, y: 400, width: 715, height: 820)
+        let besideLeft = PermissionWindowLayout.adjacentToAnchor(
+            windowSize: CGSize(width: 480, height: 560),
+            anchorFrame: settingsRight,
+            visibleFrame: wideFrame
+        )
+        #expect(besideLeft.side == .leftOfAnchor)
+        #expect(besideLeft.origin.x == 1304) // 1800 - 16 - 480
+        #expect(besideLeft.origin.y == 660)
+
+        // Compact 1280×800 MacBook Air: 715 + 16 + 480 = 1211 fits cleanly side-by-side!
+        let airFrame = CGRect(x: 0, y: 36, width: 1280, height: 739)
+        let settingsAir = CGRect(x: 20, y: 60, width: 715, height: 690)
+        let besideAir = PermissionWindowLayout.adjacentToAnchor(
+            windowSize: CGSize(width: 480, height: 560),
+            anchorFrame: settingsAir,
+            visibleFrame: airFrame
+        )
+        #expect(besideAir.side == .rightOfAnchor)
+        #expect(besideAir.origin.x == 751)
+        #expect(besideAir.origin.x + 480 <= airFrame.maxX - 14)
+    }
+
     @Test func degradesGracefullyWhenPathMissingOrBrokenSymlink() throws {
         let fm = FileManager.default
         let root = try makeSandbox()

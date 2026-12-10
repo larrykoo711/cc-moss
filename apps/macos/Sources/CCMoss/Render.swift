@@ -581,6 +581,8 @@ enum Render {
             }
             if args.contains("--host-sheet") {
                 let dark = args.contains("--dark")
+                let fdaAllowed = args.contains("--fda-allowed")
+                let slackConnected = args.contains("--slack-connected")
                 let readiness = HostReadiness(
                     mode: .steward,
                     preventSleep: true,
@@ -590,12 +592,12 @@ enum Render {
                         .init(id: "power", status: .warn, summary: "2 pmset flags differ"),
                         .init(id: "daemon_launchd", status: .ok, summary: "LaunchAgent running"),
                         .init(id: "filevault_autologin", status: .ok, summary: "Ready"),
-                        .init(id: "full_disk_access", status: .warn, summary: "Denied"),
+                        .init(id: "full_disk_access", status: fdaAllowed ? .ok : .warn, summary: fdaAllowed ? "Allowed" : "Denied"),
                         .init(id: "documents_access", status: .ok, summary: "Allowed"),
                         .init(id: "agents", status: .ok, summary: "claude, agy", detail: "claude=/usr/local/bin/claude, agy=/opt/homebrew/bin/agy"),
                     ]
                 )
-                let demoSlack = args.contains("--slack-connected")
+                let demoSlack = slackConnected
                     ? SlackStatus(connected: true, workspaceName: "demo-workspace", ownerUserId: "U0123456789", ownerUsername: "alice")
                     : SlackStatus(connected: false)
                 let sheet = HostModeSetupSheet(
@@ -604,9 +606,9 @@ enum Render {
                     initialAutoRestore: true,
                     standalone: true,
                     demoReadiness: readiness,
-                    demoFullDiskAccess: .denied,
+                    demoFullDiskAccess: fdaAllowed ? .allowed : .denied,
                     demoSlackStatus: demoSlack,
-                    demoSlackOwnerUserId: args.contains("--slack-connected") ? "U0123456789" : nil,
+                    demoSlackOwnerUserId: slackConnected ? "U0123456789" : nil,
                     fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

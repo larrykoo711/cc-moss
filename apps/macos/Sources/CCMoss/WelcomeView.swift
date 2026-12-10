@@ -963,7 +963,12 @@ private struct ShortcutChoice: View {
             HotKeyRecorder(onSave: { shortcut = $0 }, large: true)
             if shortcut.tapKey != nil, !trustAllowed {
                 if dragTarget.isDraggable {
-                    DraggablePermissionTargetView(target: dragTarget, style: .compact)
+                    DraggablePermissionTargetView(
+                        target: dragTarget,
+                        style: .compact,
+                        dockSide: PermissionDockState.shared.side,
+                        settingsAdjacent: PermissionDockState.shared.settingsAdjacent
+                    )
                         .transition(.opacity)
                 } else {
                     Label(L.t("macOS asks you to allow this once.", "macOS 需要你允许一次，点下面的按钮就好。"),
@@ -1085,7 +1090,12 @@ private struct StartupChoice: View {
                             }
                         }
                         if let fdaDragTarget {
-                            DraggablePermissionTargetView(target: fdaDragTarget, style: .compact)
+                            DraggablePermissionTargetView(
+                                target: fdaDragTarget,
+                                style: .compact,
+                                dockSide: PermissionDockState.shared.side,
+                                settingsAdjacent: PermissionDockState.shared.settingsAdjacent
+                            )
                         }
                         Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
                         HStack(spacing: 8) {

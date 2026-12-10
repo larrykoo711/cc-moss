@@ -258,7 +258,12 @@ struct PermissionRow: View {
                 }
             }
             if let dragTarget {
-                DraggablePermissionTargetView(target: dragTarget, style: .card)
+                DraggablePermissionTargetView(
+                    target: dragTarget,
+                    style: .card,
+                    dockSide: PermissionDockState.shared.side,
+                    settingsAdjacent: PermissionDockState.shared.settingsAdjacent
+                )
                     .padding(.horizontal, 12)
                     .padding(.top, -4)
                     .padding(.bottom, 12)

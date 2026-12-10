@@ -2,13 +2,12 @@ import AppKit
 import MossKit
 import SwiftUI
 
-/// Dedicated standalone window for the Host-mode readiness gate (`540 × 650`).
-/// Keeps all four prerequisites, the drag-to-System-Settings stage, and always-on
-/// toggles spacious, scrollable when advisories appear, and able to tile neatly
-/// beside System Settings without being crushed inside a 560 pt parent sheet.
+/// Dedicated standalone window for the Host-mode setup wizard (`480 × 560`).
+/// Compact enough to snap `16 pt` right beside macOS System Settings even on a
+/// 13" MacBook Air, with progressive focus on one unfinished step at a time.
 @MainActor
 enum HostModeSetupWindow {
-    static let size = CGSize(width: 540, height: 690)
+    static let size = CGSize(width: 480, height: 620)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -28,6 +27,8 @@ enum HostModeSetupWindow {
             bringForward()
             return
         }
+
+        PermissionWindowArranger.resetDockState()
 
         let w = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -72,6 +73,7 @@ enum HostModeSetupWindow {
                     NotificationCenter.default.removeObserver(observer)
                     closeObserver = nil
                 }
+                PermissionWindowArranger.resetDockState()
                 window = nil
                 onEnabledHandler = nil
             }
@@ -93,9 +95,9 @@ enum HostModeSetupWindow {
     }
 }
 
-/// Dedicated readiness gate view presented before switching Moss from Steward to Host mode.
-/// Enforces mandatory prerequisites (coding assistant, Full Disk Access, background service,
-/// and Slack + Owner) and offers optional always-on Mac toggles without blocking enablement.
+/// Focused Host-mode readiness view: a calm 4-item readiness summary paired with
+/// a single progressive Active Stage card (Full Disk Access drag theatre → Slack
+/// setup → Always-On confirmation), eliminating visual clutter and competing CTAs.
 struct HostModeSetupSheet: View {
     let model: AppModel
     var initialPreventSleep: Bool? = nil
@@ -126,6 +128,7 @@ struct HostModeSetupSheet: View {
     @State private var preventSleep = false
     @State private var autoRestoreOnBoot = false
     @State private var flagsInitialized = false
+    @State private var showAlwaysOnOptions = false
 
     @State private var startingDaemon = false
     @State private var applying = false
@@ -136,6 +139,8 @@ struct HostModeSetupSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.demoPermissionDragTargets) private var demoDragTargets
+
+    private var dockState: PermissionDockState { PermissionDockState.shared }
 
     init(
         model: AppModel,
@@ -198,6 +203,27 @@ struct HostModeSetupSheet: View {
         )
     }
 
+    private var satisfiedCount: Int {
+        gate.requirements.filter(\.satisfied).count
+    }
+
+    /// The single highest-priority unfinished prerequisite shown in the focused Active Stage.
+    private var activeRequirement: HostModeGate.Requirement? {
+        guard hasLoaded else { return nil }
+        let priority: [HostModeGate.RequirementID] = [
+            .codingAssistant,
+            .backgroundService,
+            .fullDiskAccess,
+            .slackConnected,
+        ]
+        for id in priority {
+            if let req = gate.requirements.first(where: { $0.id == id && !$0.satisfied }) {
+                return req
+            }
+        }
+        return nil
+    }
+
     private var canEnable: Bool {
         hasLoaded && gate.isReady
     }
@@ -206,7 +232,7 @@ struct HostModeSetupSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .padding(.top, standalone ? 32 : 20)
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 20)
                 .padding(.bottom, 14)
 
             Rectangle()
@@ -217,10 +243,10 @@ struct HostModeSetupSheet: View {
                 if isDemo && !standalone {
                     contentStack
                 } else {
-                    ScrollView {
+                    ScrollView(.vertical) {
                         contentStack
                     }
-                    .scrollIndicators(.automatic)
+                    .scrollIndicators(.never)
                 }
             }
 
@@ -229,7 +255,7 @@ struct HostModeSetupSheet: View {
                 .frame(height: 1)
 
             footer
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 20)
                 .padding(.vertical, 14)
         }
         .frame(
@@ -277,12 +303,27 @@ struct HostModeSetupSheet: View {
         }
     }
 
-    // MARK: - Content Stack
+    // MARK: - Content Stack (Explicit Width Prevents Right-Edge Clipping in ScrollView)
 
     private var contentStack: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            mandatorySection
-            alwaysOnSection
+        VStack(alignment: .leading, spacing: 14) {
+            readinessSummaryCard
+
+            if !hasLoaded {
+                loadingStageCard
+            } else if let current = activeRequirement {
+                activeStageCard(for: current)
+                    .transition(.opacity)
+            } else {
+                readyStageCard
+                    .transition(.opacity)
+            }
+
+            if !hasLoaded || activeRequirement != nil {
+                alwaysOnDisclosure
+            } else {
+                alwaysOnSection
+            }
 
             if let problem {
                 Text(problem)
@@ -291,9 +332,12 @@ struct HostModeSetupSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // Explicit width equal to the window width guarantees ScrollView never
+        // widens contentStack past the viewport and clips trailing text.
+        .frame(width: HostModeSetupWindow.size.width, alignment: .leading)
+        .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
     }
 
     // MARK: - Header
@@ -301,7 +345,7 @@ struct HostModeSetupSheet: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(MossModeTone.hostFill(scheme))
                 Image(systemName: "macmini.fill")
                     .font(.system(size: 14, weight: .semibold))
@@ -309,7 +353,7 @@ struct HostModeSetupSheet: View {
             }
             .frame(width: 32, height: 32)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(MossModeTone.hostBorder(scheme), lineWidth: 0.5)
             )
             .accessibilityHidden(true)
@@ -317,227 +361,439 @@ struct HostModeSetupSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(L.t("Turn On Host Mode", "开启主人模式"))
                     .font(.system(size: 15, weight: .semibold))
-                Text(L.t("Make sure this Mac is ready before turning on Host mode.",
-                         "开启前，先确认这台 Mac 已准备好。"))
+                Text(L.t("Complete each check below so this Mac is ready.",
+                         "按步骤完成检查，确认这台 Mac 已就绪。"))
                     .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            progressPill
+        }
+    }
+
+    private var progressPill: some View {
+        let total = gate.requirements.count
+        let text: String = if !hasLoaded {
+            L.t("Checking…", "检查中…")
+        } else if gate.isReady {
+            L.t("All ready", "全部就绪")
+        } else {
+            "\(satisfiedCount)/\(total)"
+        }
+        let pillColor: Color = (!hasLoaded)
+            ? .secondary
+            : (gate.isReady ? Theme.okText(scheme) : Theme.brand)
+
+        return HStack(spacing: 5) {
+            if !hasLoaded {
+                ProgressView().controlSize(.mini)
+            } else {
+                Circle()
+                    .fill(pillColor)
+                    .frame(width: 6, height: 6)
+            }
+            Text(text)
+                .font(.system(size: 11.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(pillColor)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(pillColor.opacity(scheme == .dark ? 0.16 : 0.10)))
+        .fixedSize()
+    }
+
+    // MARK: - 1. Quiet Compact Readiness Strip (4 Crisp 1-Line Rows)
+
+    private var readinessSummaryCard: some View {
+        let items = gate.requirements
+        let currentID = activeRequirement?.id
+
+        return VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, req in
+                let isCurrent = req.id == currentID
+                HStack(spacing: 10) {
+                    statusIcon(for: req, isCurrent: isCurrent)
+                        .frame(width: 16, height: 16)
+
+                    Text(req.title)
+                        .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                        .foregroundStyle(req.satisfied ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    Text(hasLoaded ? req.statusText : L.t("Checking…", "检查中…"))
+                        .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                        .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(isCurrent ? Theme.brand.opacity(scheme == .dark ? 0.08 : 0.05) : .clear)
+
+                if index < items.count - 1 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.05))
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.045 : 0.028))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private func statusIcon(for req: HostModeGate.Requirement, isCurrent: Bool) -> some View {
+        if !hasLoaded {
+            ProgressView().controlSize(.mini)
+        } else if req.satisfied {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Theme.okText(scheme))
+        } else if isCurrent {
+            Circle()
+                .fill(Theme.brand)
+                .frame(width: 8, height: 8)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Theme.brand.opacity(0.32), lineWidth: 3)
+                        .frame(width: 14, height: 14)
+                )
+        } else {
+            Image(systemName: "circle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func statusTextColor(for req: HostModeGate.Requirement, isCurrent: Bool) -> Color {
+        if !hasLoaded { return .secondary }
+        if req.satisfied { return .secondary }
+        if isCurrent { return Theme.brand }
+        return .secondary
+    }
+
+    // MARK: - 2. Single Focused Active Stage Card
+
+    private var loadingStageCard: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(L.t("Checking this Mac's readiness…", "正在检查这台 Mac 的就绪状态…"))
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageCardBackground)
+        .overlay(stageCardBorder)
+    }
+
+    @ViewBuilder
+    private func activeStageCard(for req: HostModeGate.Requirement) -> some View {
+        switch req.id {
+        case .fullDiskAccess:
+            fdaActiveStage(req)
+        case .slackConnected:
+            slackActiveStage(req)
+        case .backgroundService:
+            daemonActiveStage(req)
+        case .codingAssistant:
+            assistantActiveStage(req)
+        }
+    }
+
+    private func fdaActiveStage(_ req: HostModeGate.Requirement) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L.t("Allow Full Disk Access", "授权完全磁盘访问权限"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(req.reason ?? L.t(
+                        "Lets Moss reach Documents and Desktop without system popups.",
+                        "让 Moss 顺畅访问文稿和桌面，不卡系统弹窗。"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let target = fdaDragTarget {
+                DraggablePermissionTargetView(
+                    target: target,
+                    style: .hero,
+                    dockSide: dockState.side,
+                    settingsAdjacent: dockState.settingsAdjacent
+                )
+            }
+
+            HStack(spacing: 10) {
+                if dockState.settingsAdjacent {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(L.t("Waiting for switch…", "等待打开开关，允许后自动继续…"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.brand)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    SoftButton(title: L.t("Align Again", "重新并排"), icon: Icons.open) {
+                        openFullDiskAccessBeside()
+                    }
+                } else {
+                    SoftButton(
+                        title: L.t("Open System Settings", "打开系统设置"),
+                        icon: Icons.open,
+                        prominent: true
+                    ) {
+                        openFullDiskAccessBeside()
+                    }
+                    Text(L.t("Snaps right beside System Settings.", "会自动贴边并排，拖入更顺手。"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageCardBackground)
+        .overlay(stageCardBorder)
+    }
+
+    private func slackActiveStage(_ req: HostModeGate.Requirement) -> some View {
+        let locked = slackStatus?.keychainLocked == true
+        let needsOwnerOnly = slackStatus?.connected == true && !locked
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                BrandTile(.slack, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(
+                        locked
+                            ? L.t("Unlock Login Keychain", "解锁登录钥匙串")
+                            : (needsOwnerOnly
+                                ? L.t("Bind Your Slack Owner ID", "绑定你的 Slack Owner")
+                                : L.t("Connect Slack", "连接 Slack"))
+                    )
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                    Text(req.reason ?? L.t(
+                        "Host mode talks to you and asks for approvals in Slack.",
+                        "主人模式通过 Slack 与你沟通和审批，3 步就能完成连接。"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 10) {
+                if locked {
+                    SoftButton(title: L.t("Refresh", "刷新状态"), icon: Icons.refresh, prominent: true) {
+                        if !isDemo { pollTrigger += 1 }
+                    }
+                } else {
+                    SoftButton(
+                        title: needsOwnerOnly
+                            ? L.t("Open Slack Setup", "去绑定 Owner")
+                            : L.t("Open Slack Setup Wizard", "打开 Slack 连接向导"),
+                        icon: "link",
+                        prominent: true
+                    ) {
+                        guard !isDemo else { return }
+                        SlackSetupWindow.show(
+                            model: model,
+                            initialOwnerId: slackOwnerUserId ?? slackStatus?.ownerUserId
+                        ) {
+                            pollTrigger += 1
+                            HostModeSetupWindow.bringForward()
+                        }
+                    }
+                    .disabled(model.client == nil && !isDemo)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageCardBackground)
+        .overlay(stageCardBorder)
+    }
+
+    private func daemonActiveStage(_ req: HostModeGate.Requirement) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L.t("Start Background Service", "启动后台服务"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(req.reason ?? L.t(
+                    "Keeps Moss and your sessions alive in the background.",
+                    "在后台替你守着 Moss 和会话。"
+                ))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                if startingDaemon {
+                    ProgressView().controlSize(.small)
+                } else {
+                    SoftButton(title: L.t("Start Service", "启动后台服务"), icon: "play.fill", prominent: true) {
+                        startDaemon()
+                    }
+                    .disabled(model.client == nil)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageCardBackground)
+        .overlay(stageCardBorder)
+    }
+
+    private func assistantActiveStage(_ req: HostModeGate.Requirement) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L.t("Install a Coding Assistant", "安装编码助手"))
+                .font(.system(size: 13.5, weight: .semibold))
+            Text(req.reason ?? L.t(
+                "Install Claude Code or Antigravity first.",
+                "先安装 Claude Code 或 Antigravity。"
+            ))
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageCardBackground)
+        .overlay(stageCardBorder)
+    }
+
+    private var readyStageCard: some View {
+        HStack(spacing: 11) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Theme.okText(scheme))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L.t("Ready for Host Mode", "这台 Mac 已就绪"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.okText(scheme))
+                Text(L.t("All four checks passed. Review always-on options below and turn it on.",
+                         "四项检查全部通过。确认下方常开建议后即可开启。"))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.green.opacity(scheme == .dark ? 0.14 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.green.opacity(scheme == .dark ? 0.30 : 0.24), lineWidth: 1)
+        )
     }
 
-    // MARK: - Mandatory Section
+    // MARK: - 3. Optional Always-On Mac Section (Collapsed While Fixing Blockers)
 
-    private var mandatorySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L.t("Required Before Enabling", "开启前必须就绪"))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-
-            VStack(spacing: 0) {
-                let items = gate.requirements
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, req in
-                    requirementRow(req)
-                    if index < items.count - 1 {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.06))
-                            .frame(height: 1)
-                            .padding(.horizontal, 12)
-                    }
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Theme.hairline(scheme), lineWidth: 0.5)
-            )
-        }
-    }
-
-    private func requirementRow(_ req: HostModeGate.Requirement) -> some View {
+    private var alwaysOnDisclosure: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                Group {
-                    if !hasLoaded {
-                        ProgressView().controlSize(.mini)
-                    } else if req.satisfied {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.okText(scheme))
-                    } else {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.amber)
-                    }
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showAlwaysOnOptions.toggle()
                 }
-                .frame(width: 18, height: 18)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(req.title)
-                        .font(.system(size: 13, weight: .medium))
-                    if hasLoaded, !req.satisfied, let reason = req.reason {
-                        Text(reason)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.caption)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(showAlwaysOnOptions ? 90 : 0))
+                    Text(L.t("Always-on Mac options", "常开 Mac 可选项"))
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 0)
                 }
-
-                Spacer(minLength: 8)
-
-                if !hasLoaded {
-                    Text(L.t("Checking…", "检查中…"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                } else if req.satisfied {
-                    Text(req.statusText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    requirementAction(for: req)
-                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
             }
-            if req.id == .fullDiskAccess, hasLoaded, !req.satisfied, let target = fdaDragTarget {
-                DraggablePermissionTargetView(
-                    target: target,
-                    style: .card,
-                    onOpenSettings: {
-                        PermissionWindowArranger.openSettingsBesideCurrentWindow(
-                            url: Opener.fullDiskAccessSettings,
-                            preferredWindow: HostModeSetupWindow.currentWindow
-                        )
-                    }
-                )
-                .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(minHeight: 44)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .contain)
-    }
+            .buttonStyle(.plain)
+            .handCursor()
 
-    @ViewBuilder
-    private func requirementAction(for req: HostModeGate.Requirement) -> some View {
-        switch req.id {
-        case .fullDiskAccess:
-            if fdaDragTarget != nil {
-                Text(req.statusText)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.amberText(scheme))
-            } else {
-                SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
-                    PermissionWindowArranger.openSettingsBesideCurrentWindow(
-                        url: Opener.fullDiskAccessSettings,
-                        preferredWindow: HostModeSetupWindow.currentWindow
-                    )
-                }
-                .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
-            }
-
-        case .backgroundService:
-            if startingDaemon {
-                ProgressView().controlSize(.small)
-            } else {
-                SoftButton(title: L.t("Start", "启动"), icon: "play.fill", prominent: true) {
-                    startDaemon()
-                }
-                .disabled(model.client == nil)
-            }
-
-        case .codingAssistant:
-            Text(req.statusText)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.amberText(scheme))
-
-        case .slackConnected:
-            if slackStatus?.keychainLocked == true {
-                SoftButton(title: L.t("Refresh", "刷新"), icon: Icons.refresh, prominent: true) {
-                    if !isDemo { pollTrigger += 1 }
-                }
-            } else {
-                let needsOwnerOnly = slackStatus?.connected == true
-                SoftButton(
-                    title: needsOwnerOnly
-                        ? L.t("Bind Owner", "绑定 Owner")
-                        : L.t("Connect Slack", "去连接 Slack"),
-                    icon: needsOwnerOnly ? "person.badge.key" : "link",
-                    prominent: true
-                ) {
-                    guard !isDemo else { return }
-                    SlackSetupWindow.show(
-                        model: model,
-                        initialOwnerId: slackOwnerUserId ?? slackStatus?.ownerUserId
-                    ) {
-                        pollTrigger += 1
-                        HostModeSetupWindow.bringForward()
-                    }
-                }
-                .disabled(model.client == nil && !isDemo)
+            if showAlwaysOnOptions {
+                alwaysOnSection
+                    .transition(.opacity)
             }
         }
     }
-
-    // MARK: - Optional Always-On Section
 
     private var alwaysOnSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L.t("For Always-On Macs", "常开 Mac 建议"))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-
-            VStack(spacing: 0) {
-                optionalToggleRow(
-                    title: L.t("Keep Mac awake", "防止 Mac 休眠"),
-                    detail: L.t("Keeps this Mac awake while cc-moss runs.", "运行时不让电脑自动休眠。"),
-                    isOn: $preventSleep
-                )
-                Rectangle()
-                    .fill(Color.primary.opacity(0.06))
-                    .frame(height: 1)
-                    .padding(.horizontal, 12)
-                optionalToggleRow(
-                    title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
-                    detail: L.t("Great for always-on Mac minis; brings sessions back after restart.",
-                                "适合常开 Mac mini，重启登录后自动找回会话。"),
-                    isOn: $autoRestoreOnBoot
-                )
-                if hasLoaded, !gate.advisories.isEmpty {
-                    ForEach(gate.advisories) { advisory in
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.06))
-                            .frame(height: 1)
-                            .padding(.horizontal, 12)
-                        advisoryRow(advisory)
-                    }
+        VStack(spacing: 0) {
+            optionalToggleRow(
+                title: L.t("Keep Mac awake", "防止 Mac 休眠"),
+                detail: L.t("Keeps this Mac awake while cc-moss runs.", "运行时不让电脑自动休眠。"),
+                isOn: $preventSleep
+            )
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 1)
+                .padding(.horizontal, 12)
+            optionalToggleRow(
+                title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
+                detail: L.t("Great for always-on Mac minis; brings sessions back after restart.",
+                            "适合常开 Mac mini，重启登录后自动找回会话。"),
+                isOn: $autoRestoreOnBoot
+            )
+            if hasLoaded, !gate.advisories.isEmpty {
+                ForEach(gate.advisories) { advisory in
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
+                    advisoryRow(advisory)
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Theme.hairline(scheme), lineWidth: 0.5)
-            )
         }
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.045 : 0.028))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        )
     }
 
     private func optionalToggleRow(title: String, detail: String, isOn: Binding<Bool>) -> some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                 Text(detail)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(Theme.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -552,7 +808,6 @@ struct HostModeSetupSheet: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .frame(minHeight: 44)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func advisoryRow(_ advisory: HostModeGate.Advisory) -> some View {
@@ -561,13 +816,13 @@ struct HostModeSetupSheet: View {
                 .fill(Theme.amber.opacity(0.85))
                 .frame(width: 6, height: 6)
             Text(advisory.text)
-                .font(.system(size: 11.5))
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if let cmd = advisory.powerCommand, !cmd.isEmpty {
                 SoftButton(
-                    title: copiedPower ? L.t("Copied", "已复制") : L.t("Copy Power Command", "复制电源命令"),
+                    title: copiedPower ? L.t("Copied", "已复制") : L.t("Copy Command", "复制命令"),
                     icon: copiedPower ? Icons.copied : Icons.copy
                 ) {
                     copyPowerCommand(cmd)
@@ -586,7 +841,7 @@ struct HostModeSetupSheet: View {
             HStack(spacing: 6) {
                 if !hasLoaded {
                     ProgressView().controlSize(.mini)
-                    Text(L.t("Checking this Mac…", "正在检查这台 Mac…"))
+                    Text(L.t("Checking…", "检查中…"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
@@ -616,10 +871,27 @@ struct HostModeSetupSheet: View {
                 .disabled(!canEnable || applying)
             }
         }
-        .padding(.top, 2)
+    }
+
+    private var stageCardBackground: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
+    }
+
+    private var stageCardBorder: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
     }
 
     // MARK: - Live Probing & Actions
+
+    private func openFullDiskAccessBeside() {
+        guard !isDemo else { return }
+        PermissionWindowArranger.openSettingsBesideCurrentWindow(
+            url: Opener.fullDiskAccessSettings,
+            preferredWindow: HostModeSetupWindow.currentWindow
+        )
+    }
 
     private func refresh() async {
         refreshGeneration &+= 1
@@ -648,8 +920,13 @@ struct HostModeSetupSheet: View {
 
         guard let fda = await FullDiskAccess.probeEffective(readiness: freshReadiness),
               !Task.isCancelled, gen == refreshGeneration else { return }
+        let previouslyDenied = liveFullDiskAccess != .allowed
         liveFullDiskAccess = fda.grant
         PermissionCenter.shared.syncFullDiskAccess(fda.grant)
+        if previouslyDenied && fda.grant == .allowed {
+            PermissionWindowArranger.resetDockState()
+            HostModeSetupWindow.bringForward()
+        }
         readiness = freshReadiness
         slackStatus = freshSlackStatus
         slackOwnerUserId = freshSlackOwner
@@ -661,8 +938,6 @@ struct HostModeSetupSheet: View {
                 flagsInitialized = true
             }
         } else if let client {
-            // Fallback when `host check` isn't available yet on an older CLI:
-            // fetch installPlan & config until `installPlan()` succeeds, then only poll daemon status.
             if !legacyFallbackLoaded {
                 async let daemon = try? client.daemonStatus()
                 async let install = try? client.installPlan()
