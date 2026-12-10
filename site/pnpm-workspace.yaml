@@ -5,3 +5,5 @@ allowBuilds:
 overrides:
   # miniflare@5.x (via wrangler) pins ws@8.21.0 (GHSA-37g9-w4hg-h9qr, fixed in >=8.23.0).
   ws: ">=8.23.0"
+  # linkedom > css-select pins css-what@8.0.0 (GHSA-4x64-245j-54h4 / GHSA-2xp8-p559-r942 / GHSA-9j36-46c5-8qff, fixed in >=8.1.0).
+  css-what: ">=8.1.0"

@@ -119,9 +119,17 @@ jobs:
           targets: ${{ matrix.target }}
       - name: musl toolchain (Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
+          sudo apt-get install -y -qq musl-tools perl make
+          arch="$(uname -m)"
+          musl_inc="/usr/include/${arch}-linux-musl"
+          gnu_inc="/usr/include/${arch}-linux-gnu"
+          sudo ln -sfn /usr/include/linux "${musl_inc}/linux"
+          sudo ln -sfn /usr/include/asm-generic "${musl_inc}/asm-generic"
+          sudo ln -sfn "${gnu_inc}/asm" "${musl_inc}/asm"
       - name: Check the tag matches Cargo.toml
         if: github.event_name == 'push'
         shell: bash

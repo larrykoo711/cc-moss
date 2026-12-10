@@ -30,3 +30,6 @@ ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
