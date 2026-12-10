@@ -275,17 +275,26 @@ final class AppModel {
         }
     }
 
-    /// How tall the panel is: one of three sizes, picked as it opens.
+    /// How tall the panel is: one of three sizes by session count, raised to a
+    /// comfortable workspace floor on the Moss page.
     var panelHeight: CGFloat = Theme.panelHeight
     @ObservationIgnored var panelTier: PanelTier?
+    /// Invoked when page or Moss mode changes while the panel is open so
+    /// `PanelController` smoothly adapts height without moving the top edge.
+    @ObservationIgnored var onPanelResizeNeeded: (() -> Void)?
 
-    /// The panel is about to open on a screen with `visible` points of height:
-    /// pick its size from how many sessions you have (not Moss, not closed).
+    /// The panel is about to open (or switched page) on a screen with `visible`
+    /// points of height: pick its size from session count plus the active page.
     func sizePanel(visible: CGFloat) -> CGFloat {
         let count = sessions.filter { $0.state != .closed }.count
         let tier = PanelSize.tier(count: count, previous: panelTier)
         panelTier = tier
-        panelHeight = CGFloat(PanelSize.height(tier, visible: Double(visible)))
+        panelHeight = CGFloat(PanelSize.height(
+            tier,
+            visible: Double(visible),
+            onMossPage: page == .moss,
+            isMossHostMode: isMossHostMode
+        ))
         return panelHeight
     }
 
@@ -368,6 +377,9 @@ final class AppModel {
                 }
             }
             if page == .moss && panelShown && !isMossHostMode { mossDesk.markRead() }
+            if panelShown, page != oldValue {
+                onPanelResizeNeeded?()
+            }
         }
     }
     /// The panel is on screen (the Moss page counts as read only then).

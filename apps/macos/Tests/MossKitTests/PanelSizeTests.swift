@@ -40,4 +40,21 @@ import Testing
         #expect(PanelSize.height(.regular, visible: 600) == 520)
         #expect(PanelSize.height(.compact, visible: 450) == 420, "never below 420")
     }
+
+    @Test func mossPageAdaptsCompactPanelHeightForStewardAndHost() {
+        // Compact panel (few sessions) stays compact on Sessions, expands on Moss.
+        #expect(PanelSize.height(.compact, visible: 1000, onMossPage: false, isMossHostMode: true) == 460)
+        #expect(PanelSize.height(.compact, visible: 1000, onMossPage: true, isMossHostMode: false) == 580)
+        #expect(PanelSize.height(.compact, visible: 1000, onMossPage: true, isMossHostMode: true) == 700)
+
+        // Regular panel expands to 700 for Host mode, stays 580 for Steward.
+        #expect(PanelSize.height(.regular, visible: 1000, onMossPage: true, isMossHostMode: false) == 580)
+        #expect(PanelSize.height(.regular, visible: 1000, onMossPage: true, isMossHostMode: true) == 700)
+
+        // Tall panel already exceeds the Moss floor and never shrinks.
+        #expect(PanelSize.height(.tall, visible: 1200, onMossPage: true, isMossHostMode: true) == 840)
+
+        // Small laptop screen caps safely at visible - 80.
+        #expect(PanelSize.height(.compact, visible: 720, onMossPage: true, isMossHostMode: true) == 640)
+    }
 }

@@ -73,8 +73,12 @@ extension AppModel {
         lastMossLoad = Date()
         if outcome.statusAttempted {
             if let status = outcome.status {
+                let wasHost = isMossHostMode
                 lastMossStatusError = nil
                 mossDesk.update(status: status)
+                if panelShown, page == .moss, wasHost != isMossHostMode {
+                    onPanelResizeNeeded?()
+                }
             } else if let error = outcome.statusError {
                 lastMossStatusError = error
             }

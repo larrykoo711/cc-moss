@@ -30,6 +30,11 @@ public enum PanelSize {
     public static let compact: Double = 460
     public static let regular: Double = 580
     public static let lowest: Double = 420
+    /// Minimum comfortable heights when viewing the Moss workspace so Host mode's
+    /// Hero KPIs, 24h activity rhythm chart, 2×2 subsystem grid, and terminal bar
+    /// never feel cramped on Macs with few active sessions.
+    public static let mossStewardMin: Double = regular
+    public static let mossHostMin: Double = 700
 
     /// The height in points on a screen with `visible` points of height to
     /// spare: the tall size is 70% of it, between 720 and 900; no size is
@@ -40,6 +45,22 @@ public enum PanelSize {
         case .regular: regular
         case .tall: min(900, max(720, visible * 0.7))
         }
+        return max(lowest, min(wanted, visible - 80))
+    }
+
+    /// Effective panel height accounting for the active page. Sessions/To-Do use
+    /// the session-count tier; switching to the Moss page expands compact panels
+    /// to a comfortable workspace height (clamped to `visible - 80` and `>= lowest`).
+    public static func height(
+        _ tier: PanelTier,
+        visible: Double,
+        onMossPage: Bool,
+        isMossHostMode: Bool
+    ) -> Double {
+        let base = height(tier, visible: visible)
+        guard onMossPage else { return base }
+        let floor = isMossHostMode ? mossHostMin : mossStewardMin
+        let wanted = max(base, floor)
         return max(lowest, min(wanted, visible - 80))
     }
 }

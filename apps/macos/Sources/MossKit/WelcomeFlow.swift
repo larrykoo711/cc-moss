@@ -377,4 +377,67 @@ public enum StartupPreflight {
             missing: missing
         )
     }
+
+    /// True when a returning Host-mode Mac has Slack configured (enabled, valid
+    /// Owner ID, and Keychain unlocked) while the daemon may still be completing
+    /// its post-boot / post-restart Slack Socket Mode handshake (typically 2–6s).
+    public static func shouldWaitForSlackHandshake(
+        slackEnabled: Bool,
+        slackStatus: SlackStatus?,
+        configuredOwnerUserId: String?
+    ) -> Bool {
+        guard slackEnabled else { return false }
+        if slackStatus?.connected == true { return false }
+        if slackStatus?.keychainLocked == true { return false }
+        let trimmedConfigured = configuredOwnerUserId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOwner = (trimmedConfigured?.isEmpty == false)
+            ? trimmedConfigured
+            : slackStatus?.ownerUserId
+        guard let effectiveOwner, SlackPolicyGuard.isValidUserId(effectiveOwner) else { return false }
+        return true
+    }
+
+    /// Polls `fetchStatus` briefly during restart preflight so a healthy Host-mode
+    /// Mac is never falsely gated into onboarding while `daemon` finishes its initial
+    /// Slack Socket Mode handshake. Stops immediately once connected, Keychain-locked,
+    /// disabled, or `maxWaitAttempts` elapses.
+    public static func pollSlackStatusForBootHandshake(
+        initial: SlackStatus?,
+        slackEnabled: Bool,
+        configuredOwnerUserId: String?,
+        maxWaitAttempts: Int = 10,
+        sleep: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(1)) },
+        fetchStatus: @Sendable () async -> SlackStatus?
+    ) async -> SlackStatus? {
+        var latest = initial
+        guard maxWaitAttempts > 0,
+              shouldWaitForSlackHandshake(
+                  slackEnabled: slackEnabled,
+                  slackStatus: latest,
+                  configuredOwnerUserId: configuredOwnerUserId
+              )
+        else {
+            return latest
+        }
+
+        for _ in 0..<maxWaitAttempts {
+            do {
+                try await sleep()
+            } catch {
+                return latest
+            }
+            guard !Task.isCancelled else { return latest }
+            if let fresh = await fetchStatus() {
+                latest = fresh
+                if !shouldWaitForSlackHandshake(
+                    slackEnabled: slackEnabled,
+                    slackStatus: latest,
+                    configuredOwnerUserId: configuredOwnerUserId
+                ) {
+                    return latest
+                }
+            }
+        }
+        return latest
+    }
 }

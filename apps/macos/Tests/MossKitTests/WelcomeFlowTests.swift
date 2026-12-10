@@ -346,4 +346,84 @@ import Testing
             Issue.record("Expected first-run to stay locked in onboarding even if tools are ready")
         }
     }
+
+    @Test func startupPreflightWaitsForSlackBootHandshakeWithoutFalseGating() async {
+        // 1. Daemon completes Socket Mode handshake on attempt #4 -> returns connected without gating.
+        actor Counter {
+            var count = 0
+            func next() -> Int {
+                count += 1
+                return count
+            }
+        }
+        let counter = Counter()
+        let settled = await StartupPreflight.pollSlackStatusForBootHandshake(
+            initial: SlackStatus(connected: false, workspaceName: "demo", ownerUserId: "U0123456789"),
+            slackEnabled: true,
+            configuredOwnerUserId: "U0123456789",
+            maxWaitAttempts: 8,
+            sleep: {}
+        ) {
+            let n = await counter.next()
+            return SlackStatus(connected: n >= 4, workspaceName: "demo", ownerUserId: "U0123456789")
+        }
+        #expect(settled?.connected == true)
+        #expect(await counter.count == 4)
+
+        // 2. Disabled Slack / missing Owner / locked Keychain never wait (0 polls).
+        let zeroCounter = Counter()
+        let disabled = await StartupPreflight.pollSlackStatusForBootHandshake(
+            initial: SlackStatus(connected: false),
+            slackEnabled: false,
+            configuredOwnerUserId: "U0123456789",
+            maxWaitAttempts: 8,
+            sleep: {}
+        ) {
+            _ = await zeroCounter.next()
+            return SlackStatus(connected: true)
+        }
+        #expect(disabled?.connected == false)
+        #expect(await zeroCounter.count == 0)
+
+        let locked = await StartupPreflight.pollSlackStatusForBootHandshake(
+            initial: SlackStatus(connected: false, keychainLocked: true),
+            slackEnabled: true,
+            configuredOwnerUserId: "U0123456789",
+            maxWaitAttempts: 8,
+            sleep: {}
+        ) {
+            _ = await zeroCounter.next()
+            return SlackStatus(connected: true)
+        }
+        #expect(locked?.keychainLocked == true)
+        #expect(await zeroCounter.count == 0)
+
+        let noOwner = await StartupPreflight.pollSlackStatusForBootHandshake(
+            initial: SlackStatus(connected: false),
+            slackEnabled: true,
+            configuredOwnerUserId: nil,
+            maxWaitAttempts: 8,
+            sleep: {}
+        ) {
+            _ = await zeroCounter.next()
+            return SlackStatus(connected: true)
+        }
+        #expect(noOwner?.connected == false)
+        #expect(await zeroCounter.count == 0)
+
+        // 3. Stops early if Keychain becomes locked mid-poll.
+        let lockMidCounter = Counter()
+        let lockedMid = await StartupPreflight.pollSlackStatusForBootHandshake(
+            initial: SlackStatus(connected: false, ownerUserId: "U0123456789"),
+            slackEnabled: true,
+            configuredOwnerUserId: "U0123456789",
+            maxWaitAttempts: 8,
+            sleep: {}
+        ) {
+            let n = await lockMidCounter.next()
+            return SlackStatus(connected: false, ownerUserId: "U0123456789", keychainLocked: n == 2)
+        }
+        #expect(lockedMid?.keychainLocked == true)
+        #expect(await lockMidCounter.count == 2)
+    }
 }

@@ -151,6 +151,26 @@ final class PanelController {
 
     init(model: AppModel) {
         self.model = model
+        self.model.onPanelResizeNeeded = { [weak self] in
+            self?.resizeToFit(animated: true)
+        }
+    }
+
+    /// Smoothly adapts the open panel's height (e.g. switching between compact
+    /// Sessions and the Moss Host dashboard) while keeping the top edge anchored
+    /// beneath the menu bar.
+    func resizeToFit(animated: Bool = true) {
+        guard isShown, let panel = window, let visible = screen()?.visibleFrame else { return }
+        let targetHeight = model.sizePanel(visible: visible.height)
+        guard abs(panel.frame.height - targetHeight) > 0.5 else { return }
+        let topY = panel.frame.maxY
+        let idealY = topY - targetHeight
+        let minY = visible.minY + 12
+        let maxY = max(minY, visible.maxY - targetHeight)
+        let clampedY = min(max(idealY, minY), maxY)
+        let nextFrame = NSRect(x: panel.frame.origin.x, y: clampedY, width: Theme.panelWidth, height: targetHeight)
+        panel.setFrame(nextFrame, display: true, animate: animated)
+        panel.invalidateShadow()
     }
 
     func toggle() {
@@ -590,11 +610,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if mode == .host {
             async let readinessTask: HostReadiness? = try? client.hostCheck()
             async let slackStatusTask: SlackStatus? = try? client.slackStatus()
+            async let slackEnabledTask: String? = try? client.config(SlackConfigSnapshot.enabledKey)
             async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
 
             let readiness = await readinessTask
-            let slackStatus = await slackStatusTask
+            let initialSlackStatus = await slackStatusTask
+            let slackEnabled = HostReadiness.boolValue(await slackEnabledTask, default: false)
             let slackOwner = await slackOwnerTask
+            let slackStatus = await StartupPreflight.pollSlackStatusForBootHandshake(
+                initial: initialSlackStatus,
+                slackEnabled: slackEnabled,
+                configuredOwnerUserId: slackOwner,
+                maxWaitAttempts: 10
+            ) {
+                try? await client.slackStatus()
+            }
             let fda = await FullDiskAccess.probeEffective(readiness: readiness)
             if let fda {
                 PermissionCenter.shared.syncFullDiskAccess(fda.grant)
