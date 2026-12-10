@@ -135,6 +135,68 @@ jobs:
           path: apps/console/dist
       - name: Build
         run: cargo build --release --locked -p cc-moss --target ${{ matrix.target }}
+      - name: Set up Apple Developer ID signing (macOS)
+        id: sign_setup
+        if: matrix.app_arch
+        shell: bash
+        env:
+          P12_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+          SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          has_all=true
+          for v in P12_B64 P12_PASS SIGN_ID NOTARY_KEY_B64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [ -z "${!v}" ]; then has_all=false; fi
+          done
+          if [ "$has_all" != "true" ]; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              echo "::error::Missing required Apple signing/notarization secrets for tag release"
+              exit 1
+            fi
+            echo "::notice::Dry run without Apple signing secrets; falling back to ad-hoc signing"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/cc-moss-signing.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          p12_path="$RUNNER_TEMP/cc-moss-cert.p12"
+          (umask 077 && printf '%s' "$P12_B64" | base64 --decode > "$p12_path")
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$p12_path" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$p12_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+          existing="$(security list-keychains -d user | tr -d ' "' | tr '\n' ' ')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing
+          security find-identity -v -p codesigning "$keychain" | grep -Fq "$SIGN_ID" || {
+            echo "::error::Imported keychain does not contain a valid matching Developer ID identity"
+            security find-identity -v -p codesigning "$keychain"
+            exit 1
+          }
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+      - name: Sign CLI binary (macOS)
+        if: steps.sign_setup.outputs.enabled == 'true'
+        shell: bash
+        env:
+          SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          KEYCHAIN: ${{ steps.sign_setup.outputs.keychain }}
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/cc-moss"
+          codesign --force --options runtime --timestamp \
+            --identifier "io.github.larrykoo711.cc-moss.cli" \
+            --entitlements apps/macos/Resources/entitlements.plist \
+            --keychain "$KEYCHAIN" \
+            --sign "$SIGN_ID" \
+            "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
       - name: Smoke test
         if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
         shell: bash
@@ -145,9 +207,66 @@ jobs:
           grep -q "^cc-moss " <<<"$out"
       - name: Build the menubar app
         if: matrix.app_arch
+        shell: bash
+        env:
+          CC_MOSS_SIGN_IDENTITY: ${{ steps.sign_setup.outputs.enabled == 'true' && secrets.MACOS_SIGN_IDENTITY || '-' }}
+          CC_MOSS_KEYCHAIN: ${{ steps.sign_setup.outputs.keychain }}
+          CC_MOSS_REQUIRE_DEVELOPER_ID: ${{ steps.sign_setup.outputs.enabled == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
           apps/macos/scripts/bundle.sh --arch ${{ matrix.app_arch }}
           apps/macos/scripts/check-bundle.sh
+      - name: Notarize and staple (macOS)
+        if: steps.sign_setup.outputs.enabled == 'true'
+        shell: bash
+        env:
+          NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/notary-stage-${{ matrix.target }}"
+          notary_zip="$RUNNER_TEMP/notary-${{ matrix.target }}.zip"
+          key_path="$RUNNER_TEMP/AuthKey.p8"
+          rm -rf "$stage" "$notary_zip" "$key_path"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/cc-moss" "$stage/"
+          cp -R apps/macos/build/cc-moss.app "$stage/"
+          ditto -c -k --keepParent "$stage" "$notary_zip"
+          (umask 077 && printf '%s' "$NOTARY_KEY_B64" | base64 --decode > "$key_path")
+          result_json="$RUNNER_TEMP/notary-result.json"
+          if ! xcrun notarytool submit "$notary_zip" \
+            --key "$key_path" \
+            --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 20m --output-format json > "$result_json"; then
+            cat "$result_json" || true
+            sub_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$result_json" 2>/dev/null || true)"
+            if [ -n "$sub_id" ]; then
+              xcrun notarytool log "$sub_id" --key "$key_path" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+            fi
+            rm -rf "$stage" "$notary_zip" "$key_path" "$result_json"
+            exit 1
+          fi
+          status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$result_json")"
+          sub_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$result_json")"
+          echo "Notarization status: $status (id: $sub_id)"
+          if [ "$status" != "Accepted" ]; then
+            xcrun notarytool log "$sub_id" --key "$key_path" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+            rm -rf "$stage" "$notary_zip" "$key_path" "$result_json"
+            exit 1
+          fi
+          rm -rf "$stage" "$notary_zip" "$key_path" "$result_json"
+          xcrun stapler staple apps/macos/build/cc-moss.app
+          apps/macos/scripts/check-bundle.sh --require-developer-id --require-stapled apps/macos/build/cc-moss.app
+      - name: Clean up signing keychain (macOS)
+        if: always() && matrix.app_arch
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/cc-moss-cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/notary-result.json"
+          if [ -f "$RUNNER_TEMP/cc-moss-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/cc-moss-signing.keychain-db" || rm -f "$RUNNER_TEMP/cc-moss-signing.keychain-db"
+          fi
       - uses: actions/download-artifact@v8
         with:
           name: third-party-licenses
@@ -283,7 +402,17 @@ jobs:
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             name="cc-moss-$tag-$t"
             mkdir -p "x/$t" && tar -xzf "$name.tar.gz" -C "x/$t"
-            ../apps/macos/scripts/check-bundle.sh "x/$t/$name/cc-moss.app"
+            if [ "${{ github.event_name }}" = "push" ]; then
+              ../apps/macos/scripts/check-bundle.sh --require-developer-id --require-stapled "x/$t/$name/cc-moss.app"
+              codesign --verify --strict "x/$t/$name/cc-moss"
+              cli_sig="$(codesign -dvvv "x/$t/$name/cc-moss" 2>&1)"
+              [[ "$cli_sig" == *"Authority=Developer ID Application:"* ]] || { echo "$name CLI missing Developer ID"; exit 1; }
+              [[ "$cli_sig" == *"Identifier=io.github.larrykoo711.cc-moss.cli"* ]] || { echo "$name CLI missing stable identifier"; exit 1; }
+              [[ "$cli_sig" == *"flags=0x10000(runtime)"* ]] || { echo "$name CLI missing Hardened Runtime"; exit 1; }
+              [[ "$cli_sig" == *"Timestamp="* ]] || { echo "$name CLI missing secure timestamp"; exit 1; }
+            else
+              ../apps/macos/scripts/check-bundle.sh "x/$t/$name/cc-moss.app"
+            fi
             # Listed first: grep -q closing the pipe early would fail it.
             files="$(tar -tzf "$name.tar.gz")"
             if grep -q '/\._' <<<"$files"; then echo "$name has ._ files"; exit 1; fi

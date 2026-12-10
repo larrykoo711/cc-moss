@@ -6,8 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
 ### Added
 
+- **Apple Developer ID code signing & notarization on macOS.**
+  - Release builds now sign both `cc-moss.app` (`io.github.larrykoo711.cc-moss`) and the `cc-moss` CLI binary (`io.github.larrykoo711.cc-moss.cli`) with Hardened Runtime, secure timestamp, and AppleEvents entitlements, notarize both via Apple Notary service, and staple the ticket onto `cc-moss.app`. macOS permissions (Full Disk Access, Accessibility, Automation) granted once now persist across future in-place upgrades.
+- **Dual coding assistant support (`claude` and `agy`) with dual-mode Moss (`steward` / `host`).**
+  - First-class support for Google Antigravity CLI (`agy`) alongside Claude Code, exclusive Moss backend switching, Slack App OAuth Agent bridge with human-like voice, and macOS TCC readiness guardrails.
 - **Moss Digital Teammate upgrade (dual-plane isolation, rich Slack delivery, layered memory, 0-Token patrol, and defense-in-depth).**
   - Physical separation between Owner main brain (Plane A) and allowlisted channel workers (Plane B, 10-minute warm pool) with zero cross-channel/private leakage, Slack org/channel Topic/thread backfill, human-like `moss-voice`, Block Kit / Canvas / Markdown / HTML+PNG delivery routing, 3-tier prompt cache snapshots, `skills-user/` self-evolution with Slack Diff approval, `restart-sentinel` self-restart, Rust 0-Token background patrol & isolated Cron, untrusted content framing, 300s Fail-Closed Step-Up approvals, and ephemeral `NEEDS_GRANT` session grants.
 - **Persistent 4-column Todos Kanban (`<state>/moss/todos/`) and `cc-moss moss todo` CLI.**
@@ -15,6 +21,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Embedded localhost Web Console (`127.0.0.1:17420`, `cc-moss moss web`, and macOS menubar "Open Web Console").**
   - Pure-synchronous Rust HTTP/SSE server inside the daemon (zero Tokio, zero runtime Node) with compile-time `rust-embed` static bundling, zero-trust loopback auth (`0600` `web-token`, `HttpOnly; SameSite=Strict` cookie, `X-Moss-CSRF`, `Host`/`Origin`/`CORP`/`COOP`/strict `script-src 'self'` CSP), Slack bot avatar local caching, and zero Web approval write routes.
   - Warm Moss Studio inset-canvas UI (`Overview`, `Todos`, `Knowledge` Memory & Persona card masonry with CallerScope perspective lens, `Contacts` & Channel Topics with audited private-notes reveal, read-only `Audit` table & board, machine-wide `Skills` table, live SSE updates, and 3 non-duplicated runtime switches).
+- **Rex & Ghostty-inspired native craft, zero-polling events, zero-trust `[restore]`, OSC 7501 & pluggable `HostBackend`.**
+  - macOS menu bar: `Rex.app` terminal support (with remote-session guard), Needs You triage section & 5-state assistant skills status, drag-to-settings permission onboarding with unified CLI Full Disk Access probing, global keyboard-first command palette (`⌘K`/`⇧⌘P`/`⌘P`/`⌘O`), streaming `EventFeed`, conditional parallel Moss refresh, and active background/subagent/cron task icon badges.
+  - CLI & Core: zero-dependency `kqueue`/`inotify` watcher, `events --follow --slot`, `cc-moss wait` (`0/124/1`), `cc-moss skill {setup,status,show,remove}` with compact `SKILL.md`, dual-agent `CC_MOSS_SLOT_ID` anti-hijack & read-only `whoami`, zero-trust `[restore]` directory/flag/bypass policy rules & external sandbox probe, protocol-first `ActivityState` (`Hook > OSC 7501 > Heuristic`), centralized `tmux` layer (`HostBackend` trait + `TmuxBackend`), and opt-in experimental `RexBackend` (`[multiplexer]`).
 
 ## [0.3.17] - 2026-11-24
 
@@ -709,7 +718,8 @@ The first release: Claude Code sessions that survive crashes, reboots and closed
 - **The Continuum mark**: a coral ∞ in the README, the picker and `cc-moss --version`.
 - Prebuilt binaries for macOS (Apple silicon, Intel) and Linux (x86_64, arm64, static musl), plus a Homebrew formula.
 
-[Unreleased]: https://github.com/larrykoo711/cc-moss/compare/v0.3.17...HEAD
+[Unreleased]: https://github.com/larrykoo711/cc-moss/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/larrykoo711/cc-moss/compare/v0.3.17...v0.4.0
 [0.3.17]: https://github.com/larrykoo711/cc-moss/compare/v0.3.16...v0.3.17
 [0.3.16]: https://github.com/larrykoo711/cc-moss/compare/v0.3.15...v0.3.16
 [0.3.15]: https://github.com/larrykoo711/cc-moss/compare/v0.3.14...v0.3.15

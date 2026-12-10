@@ -29,8 +29,8 @@ class CcMoss < Formula
 
   def install
     bin.install "cc-moss"
-    # The menubar app, ad-hoc signed. `cc-moss install` copies it into
-    # ~/Applications: macOS sends its notifications only from there.
+    # The menubar app, Developer ID signed and notarized on macOS. `cc-moss install`
+    # copies it into ~/Applications: macOS sends its notifications only from there.
     prefix.install "cc-moss.app" if OS.mac?
   end
 

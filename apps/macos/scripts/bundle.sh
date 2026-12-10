@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build cc-moss.app: a release build of the CCMoss target wrapped in an app
-# bundle, ad-hoc signed (Apple silicon runs only signed code). The version is
-# the Cargo workspace's, so the app and the CLI always match.
+# bundle. Signed with CC_MOSS_SIGN_IDENTITY (Hardened Runtime + timestamp +
+# AppleEvents entitlement) when set, or ad-hoc signed locally / in PR CI. The
+# version is the Cargo workspace's, so the app and the CLI always match.
 #
 #   scripts/bundle.sh [--arch arm64|x86_64|universal]   → build/cc-moss.app
 set -euo pipefail
@@ -80,5 +81,21 @@ printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_en" > "$app/Cont
 printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_zh" > "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
 # The site's changelog: the "what's new" card after an upgrade reads this version's entry.
 cp "$root/site/src/changelog.json" "$app/Contents/Resources/changelog.json"
-codesign --force --sign - --timestamp=none "$app"
+sign_identity="${CC_MOSS_SIGN_IDENTITY:--}"
+entitlements="$here/Resources/entitlements.plist"
+if [[ "$sign_identity" == "-" || -z "$sign_identity" ]]; then
+  codesign --force --sign - --timestamp=none "$app"
+else
+  sign_args=(
+    --force
+    --options runtime
+    --timestamp
+    --entitlements "$entitlements"
+    --sign "$sign_identity"
+  )
+  if [[ -n "${CC_MOSS_KEYCHAIN:-}" ]]; then
+    sign_args+=(--keychain "$CC_MOSS_KEYCHAIN")
+  fi
+  codesign "${sign_args[@]}" "$app"
+fi
 echo "$app"

@@ -1,13 +1,29 @@
 #!/usr/bin/env bash
 # Check a built cc-moss.app before it ships: its version is the Cargo
 # workspace's (the CLI and the app always match), it stays out of the Dock,
-# it carries its icon and the changelog, and its ad-hoc signature holds.
+# it carries its icon and the changelog, and its signature (Developer ID or
+# ad-hoc) holds.
 #
-#   scripts/check-bundle.sh [path/to/cc-moss.app]   (default: build/cc-moss.app)
+#   scripts/check-bundle.sh [--require-developer-id] [--require-stapled] [path/to/cc-moss.app]
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
-app="${1:-$here/build/cc-moss.app}"
+require_dev_id="${CC_MOSS_REQUIRE_DEVELOPER_ID:-0}"
+require_stapled="${CC_MOSS_REQUIRE_STAPLED:-0}"
+app=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --require-developer-id) require_dev_id=1; shift ;;
+    --require-stapled) require_stapled=1; shift ;;
+    -*) echo "check-bundle: unknown flag $1" >&2; exit 2 ;;
+    *)
+      [[ -z "$app" ]] || { echo "check-bundle: unexpected argument $1" >&2; exit 2; }
+      app="$1"
+      shift
+      ;;
+  esac
+done
+app="${app:-$here/build/cc-moss.app}"
 plist="$app/Contents/Info.plist"
 fail() { echo "check-bundle: $*" >&2; exit 1; }
 
@@ -33,8 +49,29 @@ icon="$(read_key CFBundleIconFile)"
 changelog="$app/Contents/Resources/changelog.json"
 [[ -s "$changelog" ]] || fail "no changelog.json in Contents/Resources (the \"what's new\" card reads it)"
 grep -q '"versions"' "$changelog" || fail "changelog.json has no versions"
-codesign --verify --strict "$app" || fail "the signature does not verify"
+codesign --verify --deep --strict "$app" || fail "the signature does not verify"
 # Captured first: `grep -q` quitting early would fail the pipe under pipefail.
-signature="$(codesign -dv "$app" 2>&1)"
-[[ "$signature" == *"Signature=adhoc"* ]] || fail "not ad-hoc signed"
-echo "check-bundle: ok ($cargo, $(lipo -archs "$app/Contents/MacOS/cc-moss"))"
+signature="$(codesign -dvvv "$app" 2>&1)"
+if [[ "$require_dev_id" == "1" ]]; then
+  [[ "$signature" == *"Authority=Developer ID Application:"* ]] || fail "expected Developer ID Application signature"
+  [[ "$signature" != *"Signature=adhoc"* ]] || fail "unexpected ad-hoc signature"
+  [[ "$signature" == *"flags=0x10000(runtime)"* ]] || fail "Hardened Runtime flag missing"
+  [[ "$signature" == *"Timestamp="* ]] || fail "secure timestamp missing"
+  entitlements="$(codesign -d --entitlements - --xml "$app" 2>/dev/null || true)"
+  [[ "$entitlements" == *"com.apple.security.automation.apple-events"* ]] || fail "AppleEvents entitlement missing"
+  sig_mode="Developer ID"
+else
+  if [[ "$signature" == *"Authority=Developer ID Application:"* ]]; then
+    sig_mode="Developer ID"
+  elif [[ "$signature" == *"Signature=adhoc"* ]]; then
+    sig_mode="ad-hoc"
+  else
+    fail "not Developer ID or ad-hoc signed"
+  fi
+fi
+if [[ "$require_stapled" == "1" ]]; then
+  xcrun stapler validate "$app" >/dev/null || fail "notarization ticket not stapled"
+  spctl --assess --type execute --verbose=2 "$app" >/dev/null 2>&1 || fail "Gatekeeper assessment failed"
+  sig_mode="$sig_mode + notarized"
+fi
+echo "check-bundle: ok ($cargo, $(lipo -archs "$app/Contents/MacOS/cc-moss"), $sig_mode)"

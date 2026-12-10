@@ -2,6 +2,37 @@
   "$comment": "The site's Changelog page, written for people: what each version lets you do, in plain words. Newest first. Every version in ../../CHANGELOG.md needs an entry here (test/changelog.test.mjs checks); the full technical notes stay in CHANGELOG.md. icon: archive, moss, rows, tabs, menubar, picker, restore. short: the hero badge, newest entry only.",
   "versions": [
     {
+      "version": "0.4.0",
+      "date": "2026-12-10",
+      "icon": "moss",
+      "short": {
+        "zh": "正式签名公证、Moss 数字人控制台与命令面板",
+        "en": "Signed & notarized macOS builds, Moss Web Console, and command palette"
+      },
+      "headline": {
+        "zh": "macOS 正式接入 Apple Developer ID 签名与公证，后续升级无需反复授权；同步带来 Moss 数字人主人模式、本地 Web 控制台、AGY 双助手、全局命令面板与零轮询事件流。",
+        "en": "macOS builds are now Developer ID signed and notarized so permissions survive upgrades, alongside Moss Host mode, the local Web Console, AGY support, the command palette, and zero-polling events."
+      },
+      "highlights": [
+        {
+          "zh": "macOS 应用与命令行工具均已通过 Apple 签名与公证，完成一次授权后，后续就地升级不再反复弹窗。",
+          "en": "Both the macOS app and CLI binary are Developer ID signed and notarized, so macOS permissions persist across future upgrades."
+        },
+        {
+          "zh": "Moss 支持管家与主人双模式、内嵌本地 Web 控制台、四列待办看板、定时巡检以及 Slack 群聊/私信协作。",
+          "en": "Moss adds Steward and Host modes, an embedded localhost Web Console, a 4-column Todos board, zero-token patrol, and Slack collaboration."
+        },
+        {
+          "zh": "新增全局命令面板（⌘K / ⇧⌘P / ⌘P）、需要你置顶分诊、活跃后台/子任务/定时任务角标与拖拽图标完成权限配置。",
+          "en": "Adds the searchable command palette (⌘K / ⇧⌘P / ⌘P), Needs You triage, active background/sub-task/scheduled badges, and drag-to-settings permissions."
+        },
+        {
+          "zh": "同时支持 Claude Code 与 AGY，新增零轮询 `events --follow` / `wait`、`skill` / `whoami`、零信任 `[restore]` 规则与 Rex.app 终端。",
+          "en": "Supports both Claude Code and AGY, adding zero-polling `events --follow` and `wait`, `skill` / `whoami`, zero-trust `[restore]` rules, and Rex.app terminal."
+        }
+      ]
+    },
+    {
       "version": "0.3.17",
       "date": "2026-11-24",
       "icon": "tabs",
