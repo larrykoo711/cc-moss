@@ -20,6 +20,7 @@ enum HostModeSetupWindow {
         model: AppModel,
         initialPreventSleep: Bool? = nil,
         initialAutoRestore: Bool? = nil,
+        deferBackgroundService: Bool = false,
         onEnabled: @escaping @MainActor (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
     ) {
         onEnabledHandler = onEnabled
@@ -53,6 +54,7 @@ enum HostModeSetupWindow {
                 initialPreventSleep: initialPreventSleep,
                 initialAutoRestore: initialAutoRestore,
                 standalone: true,
+                deferBackgroundService: deferBackgroundService,
                 onCancel: { close() },
                 onEnabled: { sleepOn, restoreOn in
                     let callback = onEnabledHandler
@@ -84,7 +86,7 @@ enum HostModeSetupWindow {
                             destination: .welcome,
                             welcomeStep: WelcomeWindow.currentStep
                         ).save(to: .standard)
-                    } else {
+                    } else if !FirstRunLaunchGate.isLocked(.standard) {
                         OnboardingResume.clear(from: .standard)
                     }
                 }
@@ -117,6 +119,9 @@ struct HostModeSetupSheet: View {
     var initialPreventSleep: Bool? = nil
     var initialAutoRestore: Bool? = nil
     var standalone: Bool = false
+    /// True during first-run onboarding when the background daemon stays stopped
+    /// until onboarding finishes.
+    var deferBackgroundService: Bool = false
     /// Canned readiness, Full Disk Access, and Slack state for off-screen screenshots.
     var demoReadiness: HostReadiness? = nil
     var demoFullDiskAccess: Grant? = nil
@@ -161,6 +166,7 @@ struct HostModeSetupSheet: View {
         initialPreventSleep: Bool? = nil,
         initialAutoRestore: Bool? = nil,
         standalone: Bool = false,
+        deferBackgroundService: Bool = false,
         demoReadiness: HostReadiness? = nil,
         demoFullDiskAccess: Grant? = nil,
         demoSlackStatus: SlackStatus? = nil,
@@ -173,6 +179,7 @@ struct HostModeSetupSheet: View {
         self.initialPreventSleep = initialPreventSleep
         self.initialAutoRestore = initialAutoRestore
         self.standalone = standalone
+        self.deferBackgroundService = deferBackgroundService
         self.demoReadiness = demoReadiness
         self.demoFullDiskAccess = demoFullDiskAccess
         self.demoSlackStatus = demoSlackStatus
@@ -213,7 +220,8 @@ struct HostModeSetupSheet: View {
             daemonRunning: daemonRunningFallback,
             installedAgents: installedAgentsFallback,
             slackStatus: slackStatus,
-            slackOwnerUserId: slackOwnerUserId
+            slackOwnerUserId: slackOwnerUserId,
+            deferBackgroundService: deferBackgroundService
         )
     }
 
@@ -713,8 +721,11 @@ struct HostModeSetupSheet: View {
                 Text(L.t("Ready for Host Mode", "这台 Mac 已就绪"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Theme.okText(scheme))
-                Text(L.t("All four checks passed. Review always-on options below and turn it on.",
-                         "四项检查全部通过。确认下方常开建议后即可开启。"))
+                Text(deferBackgroundService && readiness?.check("daemon_launchd")?.status != .ok
+                     ? L.t("All checks passed. The background service will start once onboarding finishes.",
+                           "检查全部通过，后台服务将在完成引导后自动启动。")
+                     : L.t("All four checks passed. Review always-on options below and turn it on.",
+                           "四项检查全部通过。确认下方常开建议后即可开启。"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1023,7 +1034,9 @@ struct HostModeSetupSheet: View {
                 try await client.setConfig(HostReadiness.preventSleepKey, saveSleep ? "true" : "false")
                 try await client.setConfig(HostReadiness.autoRestoreOnBootKey, saveRestore ? "true" : "false")
                 try await client.setMossMode(.host)
-                await model.refreshMossStatus()
+                if model.runtimeStarted {
+                    await model.refreshMossStatus()
+                }
                 onEnabled(saveSleep, saveRestore)
                 if !standalone {
                     dismiss()

@@ -32,7 +32,8 @@ pub const TAG_LAUNCH: &str = "cc-moss: launch";
 
 /// What `install` can set up: hooks (Claude Code/AGY hooks and `t`), skills
 /// (`cc-moss-toolkit`), tmux, starship, shell (ssh reset, PATH for scripts),
-/// the menubar app (macOS) and the optional aliases.
+/// the menubar app (macOS), the background daemon + Moss home, and the
+/// optional aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Part {
     Hooks,
@@ -42,6 +43,7 @@ pub enum Part {
     Shell,
     Aliases,
     App,
+    Daemon,
 }
 
 pub struct Options {
@@ -601,6 +603,7 @@ fn part_name(part: Part) -> &'static str {
         Part::Shell => "shell",
         Part::Aliases => "aliases",
         Part::App => "app",
+        Part::Daemon => "daemon",
     }
 }
 
@@ -680,8 +683,10 @@ pub fn run(opts: Options) -> Result<()> {
     if opts.wants(Part::App) {
         app::offer(opts.dry_run, opts.yes)?;
     }
-    daemon::install_step(opts.dry_run)?;
-    super::moss::install_step(opts.dry_run)?;
+    if opts.wants(Part::Daemon) {
+        daemon::install_step(opts.dry_run)?;
+        super::moss::install_step(opts.dry_run)?;
+    }
 
     let tools = install_tools(&opts);
     if opts.dry_run {

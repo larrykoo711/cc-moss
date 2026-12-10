@@ -381,6 +381,64 @@ private actor HostCheckThrowingRunner: CommandRunner {
         #expect(okReq?.reason == nil)
     }
 
+    @Test func hostModeGateAllowsDeferredDaemonDuringFirstRunOnboarding() {
+        let noDaemon = HostReadiness(
+            mode: .steward,
+            checks: [
+                .init(id: "daemon_launchd", status: .warn, summary: "not running"),
+                .init(id: "full_disk_access", status: .ok, summary: "allowed"),
+                .init(id: "documents_access", status: .ok, summary: "allowed"),
+                .init(id: "agents", status: .ok, summary: "agy", detail: "agy=/usr/local/bin/agy"),
+            ]
+        )
+        let slack = SlackStatus(connected: true, workspaceName: "demo-ws", ownerUserId: "U0123456789")
+
+        // Normal mode (Settings › Moss) still requires daemon running.
+        let normalGate = HostModeGate.evaluate(
+            readiness: noDaemon,
+            liveFullDiskAccess: .allowed,
+            slackStatus: slack,
+            deferBackgroundService: false,
+            lang: .zh
+        )
+        #expect(!normalGate.isReady)
+        #expect(normalGate.missingRequirements.map(\.id) == [.backgroundService])
+
+        // First-run onboarding defers daemon launch until onboarding finishes,
+        // while keeping Assistant, FDA, and Slack strictly enforced.
+        let deferredReady = HostModeGate.evaluate(
+            readiness: noDaemon,
+            liveFullDiskAccess: .allowed,
+            slackStatus: slack,
+            deferBackgroundService: true,
+            lang: .zh
+        )
+        #expect(deferredReady.isReady)
+        let daemonReqZh = deferredReady.requirements.first { $0.id == .backgroundService }
+        #expect(daemonReqZh?.satisfied == true)
+        #expect(daemonReqZh?.statusText == "完成引导后启动")
+
+        let deferredReadyEn = HostModeGate.evaluate(
+            readiness: noDaemon,
+            liveFullDiskAccess: .allowed,
+            slackStatus: slack,
+            deferBackgroundService: true,
+            lang: .en
+        )
+        #expect(deferredReadyEn.requirements.first { $0.id == .backgroundService }?.statusText == "Starts on finish")
+
+        // Still fails closed if FDA or Slack is missing.
+        let deferredNoSlack = HostModeGate.evaluate(
+            readiness: noDaemon,
+            liveFullDiskAccess: .allowed,
+            slackStatus: nil,
+            deferBackgroundService: true,
+            lang: .en
+        )
+        #expect(!deferredNoSlack.isReady)
+        #expect(deferredNoSlack.missingRequirements.map(\.id) == [.slackConnected])
+    }
+
     @Test func hostReadinessPresenterHidesKeepAwakeAndEliminatesAllJargon() {
         let bannedTerms = [
             "pmset", "autorestart", "host.prevent_sleep", "LaunchAgent",

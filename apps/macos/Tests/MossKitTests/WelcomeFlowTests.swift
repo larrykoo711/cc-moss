@@ -100,4 +100,227 @@ import Testing
         OnboardingResume.clear(from: d)
         #expect(OnboardingResume.peek(from: d, now: base) == nil)
     }
+
+    @Test func firstRunLaunchGateLocksUntilCompletedAndPrerequisitesMet() {
+        let d = defaults()
+        #expect(FirstRunLaunchGate.isLocked(d))
+        #expect(!FirstRunLaunchGate.shouldMarkSeenOnWindowClose(
+            firstRunLocked: true,
+            completedOnboarding: false,
+            appIsTerminating: false
+        ))
+        #expect(!FirstRunLaunchGate.shouldMarkSeenOnWindowClose(
+            firstRunLocked: true,
+            completedOnboarding: true,
+            appIsTerminating: true
+        ))
+        #expect(FirstRunLaunchGate.shouldMarkSeenOnWindowClose(
+            firstRunLocked: true,
+            completedOnboarding: true,
+            appIsTerminating: false
+        ))
+        #expect(FirstRunLaunchGate.shouldMarkSeenOnWindowClose(
+            firstRunLocked: false,
+            completedOnboarding: false,
+            appIsTerminating: false
+        ))
+
+        WelcomeFlow.markSeen(d)
+        #expect(!FirstRunLaunchGate.isLocked(d))
+
+        let readyPlan = InstallPlan(
+            schema: 1,
+            parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
+            agents: [.init(id: "agy", installed: true, ready: true)],
+            missingTools: []
+        )
+
+        // Steward mode satisfied once tools, assistant, and tmux are ready.
+        let stewardReady = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: readyPlan,
+            mode: .steward,
+            hostGateReady: false
+        )
+        #expect(stewardReady.isSatisfied)
+        #expect(stewardReady.missingItems(lang: .zh).isEmpty)
+
+        // Host mode stays blocked until Host prerequisites (FDA + Slack) are satisfied.
+        let hostBlocked = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: readyPlan,
+            mode: .host,
+            hostGateReady: false
+        )
+        #expect(!hostBlocked.isSatisfied)
+        #expect(hostBlocked.missingItems(lang: .en).map(\.id) == [.hostSetup])
+        #expect(hostBlocked.missingItems(lang: .en).first?.targetStep == .assistant)
+
+        let hostReady = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: readyPlan,
+            mode: .host,
+            hostGateReady: true
+        )
+        #expect(hostReady.isSatisfied)
+
+        // Missing tools / tmux / assistant block launch and point to .tools.
+        let incompletePlan = InstallPlan(
+            schema: 1,
+            parts: [.init(part: "hooks", state: .changes, summary: "hooks")],
+            agents: [.init(id: "claude", installed: false), .init(id: "agy", installed: false)],
+            missingTools: ["tmux"]
+        )
+        let missingAll = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: incompletePlan,
+            mode: .steward,
+            hostGateReady: false
+        )
+        #expect(!missingAll.isSatisfied)
+        #expect(missingAll.missingItems(lang: .en).map(\.id) == [.codingAssistant, .tmux, .terminalTools])
+        #expect(missingAll.missingItems(lang: .en).allSatisfy { $0.targetStep == .tools })
+
+        // Missing CLI fails closed immediately.
+        let noCli = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: false,
+            plan: nil,
+            mode: .steward,
+            hostGateReady: false
+        )
+        #expect(!noCli.isSatisfied)
+        #expect(noCli.missingItems(lang: .en).map(\.id) == [.cliUnavailable])
+
+        // Installed assistant that is NOT signed in blocks launch and points to .assistant.
+        let loggedOutPlan = InstallPlan(
+            schema: 1,
+            parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
+            agents: [
+                .init(id: "claude", installed: true, loggedIn: false, ready: false),
+                .init(id: "agy", installed: false, loggedIn: false, ready: false),
+            ],
+            missingTools: []
+        )
+        let loggedOut = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: loggedOutPlan,
+            selectedAgent: .claude,
+            mode: .steward,
+            hostGateReady: false
+        )
+        #expect(!loggedOut.isSatisfied)
+        #expect(loggedOut.missingItems(lang: .en).map(\.id) == [.selectedAssistantNeedsLogin])
+        #expect(loggedOut.missingItems(lang: .en).first?.targetStep == .assistant)
+    }
+
+    @Test func startupPreflightGatesRestartWhenDependenciesOrLoginBreak() {
+        let readyPlan = InstallPlan(
+            schema: 1,
+            parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
+            agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
+            missingTools: []
+        )
+
+        // 1. Returning healthy Host Mac -> launches runtime immediately.
+        let healthy = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: readyPlan,
+            selectedAgent: .agy,
+            mode: .host,
+            hostGateReady: true
+        )
+        #expect(StartupPreflight.evaluate(welcomeSeen: true, resume: nil, prerequisites: healthy) == .launchRuntime)
+
+        // 2. Returning Mac after restart where AGY logged out -> blocked at .assistant (isRestartRepair = true).
+        let agyLoggedOutPlan = InstallPlan(
+            schema: 1,
+            parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
+            agents: [.init(id: "agy", installed: true, loggedIn: false, ready: false)],
+            missingTools: []
+        )
+        let agyLoggedOut = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: agyLoggedOutPlan,
+            selectedAgent: .agy,
+            mode: .steward,
+            hostGateReady: false
+        )
+        if case let .requireOnboarding(step, openHost, repair, missing) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            resume: nil,
+            prerequisites: agyLoggedOut,
+            lang: .zh
+        ) {
+            #expect(step == .assistant)
+            #expect(!openHost)
+            #expect(repair)
+            #expect(missing.map(\.id) == [.selectedAssistantNeedsLogin])
+        } else {
+            Issue.record("Expected restart preflight to gate when selected assistant is not signed in")
+        }
+
+        // 3. Returning Host Mac where FDA or Slack broke after restart -> opens .assistant + Host setup directly.
+        let hostBroken = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: readyPlan,
+            selectedAgent: .agy,
+            mode: .host,
+            hostGateReady: false
+        )
+        if case let .requireOnboarding(step, openHost, repair, missing) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            resume: nil,
+            prerequisites: hostBroken,
+            lang: .en
+        ) {
+            #expect(step == .assistant)
+            #expect(openHost)
+            #expect(repair)
+            #expect(missing.map(\.id) == [.hostSetup])
+        } else {
+            Issue.record("Expected restart preflight to open Host setup when FDA/Slack is missing")
+        }
+
+        // 4. Returning Mac where tmux or hooks broke -> opens .tools.
+        let hooksBrokenPlan = InstallPlan(
+            schema: 1,
+            parts: [.init(part: "hooks", state: .changes, summary: "hooks")],
+            agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
+            missingTools: ["tmux"]
+        )
+        let hooksBroken = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: hooksBrokenPlan,
+            selectedAgent: .agy,
+            mode: .steward,
+            hostGateReady: false
+        )
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            resume: nil,
+            prerequisites: hooksBroken,
+            lang: .en
+        ) {
+            #expect(step == .tools)
+            #expect(!openHost)
+            #expect(repair)
+        } else {
+            Issue.record("Expected restart preflight to gate at .tools when tmux/hooks are missing")
+        }
+
+        // 5. First-run with Quit & Reopen resume checkpoint -> preserves exact step + Host setup.
+        let resume = OnboardingResume(destination: .welcomeWithHostSetup, welcomeStep: .assistant)
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: false,
+            resume: resume,
+            prerequisites: healthy,
+            lang: .en
+        ) {
+            #expect(step == .assistant)
+            #expect(openHost)
+            #expect(!repair)
+        } else {
+            Issue.record("Expected first-run to stay locked in onboarding even if tools are ready")
+        }
+    }
 }

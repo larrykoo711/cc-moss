@@ -155,7 +155,7 @@ enum Command {
         /// Also install an optional part: aliases.
         #[arg(long, value_enum, value_name = "PART", hide_possible_values = true)]
         with: Vec<cmd::install::Part>,
-        /// Leave a part out: hooks, skills, tmux, starship, shell, app or aliases.
+        /// Leave a part out: hooks, skills, tmux, starship, shell, app, daemon or aliases.
         #[arg(long, value_enum, value_name = "PART", hide_possible_values = true)]
         skip: Vec<cmd::install::Part>,
         /// Replace an existing starship config with cc-moss's.

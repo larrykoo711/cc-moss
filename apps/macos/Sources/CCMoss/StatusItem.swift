@@ -13,8 +13,12 @@ let linkLog = Logger(subsystem: "io.github.larrykoo711.cc-moss", category: "link
 @MainActor
 final class StatusItemController {
     let panel: PanelController
+    /// Optional click interceptor; returning `true` consumes the click (e.g.
+    /// bringing first-run onboarding forward instead of opening the panel).
+    var onClick: (() -> Bool)?
     private let item: NSStatusItem
     private let icon: MenuBarIcon
+    private var onboardingPending = false
 
     init(model: AppModel) {
         icon = model.icon
@@ -35,8 +39,15 @@ final class StatusItemController {
     private func show(_ image: NSImage) {
         guard let button = item.button else { return }
         button.image = image
-        let label = "cc-moss: " + icon.state.label
+        let label = onboardingPending
+            ? L.t("cc-moss: Finish setup", "cc-moss：完成初始设置")
+            : ("cc-moss: " + icon.state.label)
         if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
+    }
+
+    func setOnboardingPending(_ pending: Bool) {
+        onboardingPending = pending
+        show(icon.image)
     }
 
     /// The status button is in the menu bar (it has a window): the panel can
@@ -50,6 +61,7 @@ final class StatusItemController {
     }
 
     @objc private func clicked() {
+        if onClick?() == true { return }
         panel.toggle()
     }
 }
@@ -361,10 +373,24 @@ extension EnvironmentValues {
 /// Creates the status item once the app has launched.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = AppModel()
+    let model: AppModel
     private(set) var statusItem: StatusItemController?
     /// Mo, the desktop pet; present (and invisible) even while switched off.
     private(set) var pet: PetController?
+    /// True during startup preflight or while gated inside onboarding (first-run
+    /// or restart self-check failed), keeping all background runtime loops off.
+    private var onboardingLocked = true
+    private var preflightChecking = true
+    private var pendingPanelOpen = false
+    private var lockedRestartRepair = false
+    private var lockedDefaultStep: WelcomeFlow.Step = .welcome
+    private var lockedOpenHostSetup = false
+    private var runtimeActivated = false
+
+    override init() {
+        self.model = AppModel(deferStartup: true)
+        super.init()
+    }
 
     /// The panel, for code that wants to open it (hotkey, notifications).
     var panel: PanelController? { statusItem?.panel }
@@ -409,49 +435,241 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await LoginItem.refresh() }
         // Dev only: `defaults write io.github.larrykoo711.cc-moss DevShowInDock -bool true` shows a Dock icon so screen-control tools find the app.
         if UserDefaults.standard.bool(forKey: "DevShowInDock") { NSApp.setActivationPolicy(.regular) }
-        statusItem = StatusItemController(model: model)
-        if let link = pendingLink {
+        let status = StatusItemController(model: model)
+        status.onClick = { [weak self] in
+            guard let self else { return false }
+            if self.preflightChecking {
+                self.pendingPanelOpen = true
+                return true
+            }
+            guard self.onboardingLocked else { return false }
+            self.bringOnboardingForward()
+            return true
+        }
+        status.setOnboardingPending(FirstRunLaunchGate.isLocked(.standard))
+        statusItem = status
+        // The global shortcut does what a click on the icon does (or tests
+        // itself on Step 5 of Welcome, never opening the panel while locked).
+        HotKeyCenter.shared.onPress = { [weak self] in
+            guard let self else { return }
+            if WelcomeWindow.isShown, let tried = WelcomeWindow.onShortcut {
+                tried()
+            } else if self.preflightChecking {
+                self.pendingPanelOpen = true
+            } else if self.onboardingLocked {
+                self.bringOnboardingForward()
+            } else {
+                self.panel?.toggle()
+            }
+        }
+        startLanguage()
+        WelcomeWindow.openPanel = { [weak self] in self?.panel?.show() }
+        WelcomeWindow.onOnboardingComplete = { [weak self] openPanel in
+            self?.activateRuntimeAfterOnboarding(openPanel: openPanel)
+        }
+
+        Task { @MainActor [weak self] in
+            await self?.runStartupPreflight()
+        }
+    }
+
+    /// Runs before starting any background daemon/watchers/pet/alerts:
+    /// 1. First-time installs (`!welcomeSeen`) stay strictly inside Welcome.
+    /// 2. Restarts (`welcomeSeen`) self-check CLI, terminal tools, tmux, selected
+    ///    Claude/AGY installation & login, and Host FDA/Slack; any missing item
+    ///    gates the app inside onboarding until fixed and Ready.
+    private func runStartupPreflight() async {
+        let resume = OnboardingResume.consume(from: .standard)
+        let welcomeSeen = !WelcomeFlow.shouldShow(.standard)
+
+        if !welcomeSeen {
+            let startStep = resume?.welcomeStep ?? .welcome
+            let openHost = resume.map { $0.destination == .welcomeWithHostSetup || $0.destination == .hostSetupOnly } ?? false
+            lockedRestartRepair = false
+            lockedDefaultStep = startStep
+            lockedOpenHostSetup = openHost
+            preflightChecking = false
+            onboardingLocked = true
+            statusItem?.setOnboardingPending(true)
+            let delay = resume != nil ? 0.55 : 0.75
+            try? await Task.sleep(for: .seconds(delay))
+            guard onboardingLocked else { return }
+            WelcomeWindow.show(
+                model: model,
+                start: startStep,
+                openHostSetupOnAppear: openHost,
+                firstRunLocked: true,
+                isRestartRepair: false
+            )
+            return
+        }
+
+        // Returning install / restart: verify dependencies, assistant login, and Host readiness.
+        let prereqs = await evaluateRestartPrerequisites()
+        let verdict = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            resume: resume,
+            prerequisites: prereqs
+        )
+
+        preflightChecking = false
+        switch verdict {
+        case .launchRuntime:
+            onboardingLocked = false
+            let shouldOpenPanel = pendingPanelOpen
+            pendingPanelOpen = false
+            activateRuntime(openPendingLink: !shouldOpenPanel)
+            if shouldOpenPanel {
+                pendingLink = nil
+                panel?.show()
+            }
+            if let resume {
+                // Skip reopening Welcome if a restart-repair Host user just
+                // fixed their last blocker (e.g. FDA Quit & Reopen) and is now Ready.
+                let skipCompletedRepair = prereqs.mode == .host && resume.destination != .hostSetupOnly
+                if !skipCompletedRepair {
+                    try? await Task.sleep(for: .seconds(0.5))
+                    switch resume.destination {
+                    case .welcome:
+                        WelcomeWindow.show(model: model, start: resume.welcomeStep)
+                    case .welcomeWithHostSetup:
+                        WelcomeWindow.show(
+                            model: model,
+                            start: resume.welcomeStep,
+                            openHostSetupOnAppear: true
+                        )
+                    case .hostSetupOnly:
+                        HostModeSetupWindow.show(model: model)
+                    }
+                }
+            }
+
+        case let .requireOnboarding(startStep, openHostSetup, isRestartRepair, _):
+            onboardingLocked = true
+            pendingPanelOpen = false
+            lockedRestartRepair = isRestartRepair
+            lockedDefaultStep = startStep
+            lockedOpenHostSetup = openHostSetup
+            statusItem?.setOnboardingPending(true)
+            try? await Task.sleep(for: .seconds(0.4))
+            guard onboardingLocked else { return }
+            WelcomeWindow.show(
+                model: model,
+                start: startStep,
+                openHostSetupOnAppear: openHostSetup,
+                firstRunLocked: true,
+                isRestartRepair: isRestartRepair
+            )
+        }
+    }
+
+    private func evaluateRestartPrerequisites() async -> FirstRunLaunchGate.Prerequisites {
+        guard let client = model.client else {
+            return FirstRunLaunchGate.Prerequisites.evaluate(
+                cliAvailable: false,
+                plan: nil,
+                mode: .steward,
+                hostGateReady: false
+            )
+        }
+        async let planTask: InstallPlan? = try? client.installPlan()
+        async let rawAgentTask: String? = try? client.config("sessions.default_agent")
+        async let modeTask: MossMode = client.mossMode()
+
+        let plan = await planTask
+        let rawAgent = await rawAgentTask
+        let mode = await modeTask
+
+        let configuredAgent: AgentKind? = rawAgent
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .flatMap(AgentKind.init(rawValue:))
+        let effectiveAgent = configuredAgent ?? plan?.preferredAgent ?? .claude
+        model.defaultAgent = effectiveAgent
+
+        var hostGateReady = (mode != .host)
+        if mode == .host {
+            async let readinessTask: HostReadiness? = try? client.hostCheck()
+            async let slackStatusTask: SlackStatus? = try? client.slackStatus()
+            async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
+
+            let readiness = await readinessTask
+            let slackStatus = await slackStatusTask
+            let slackOwner = await slackOwnerTask
+            let fda = await FullDiskAccess.probeEffective(readiness: readiness)
+            if let fda {
+                PermissionCenter.shared.syncFullDiskAccess(fda.grant)
+            }
+            var installedAgents: [AgentKind] = []
+            if plan?.hasClaude == true { installedAgents.append(.claude) }
+            if plan?.hasAgy == true { installedAgents.append(.agy) }
+            let gate = HostModeGate.evaluate(
+                readiness: readiness,
+                liveFullDiskAccess: fda?.grant ?? .unknown,
+                installedAgents: installedAgents,
+                slackStatus: slackStatus,
+                slackOwnerUserId: slackOwner,
+                deferBackgroundService: true
+            )
+            hostGateReady = gate.isReady
+        }
+
+        return FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: plan,
+            selectedAgent: effectiveAgent,
+            mode: mode,
+            hostGateReady: hostGateReady
+        )
+    }
+
+    private func activateRuntime(openPendingLink: Bool) {
+        guard !runtimeActivated else { return }
+        runtimeActivated = true
+        statusItem?.setOnboardingPending(false)
+        if !model.runtimeStarted {
+            model.start()
+        }
+        pet = PetController(model: model) { [weak self] in self?.panel?.show() }
+        startAlerts()
+        HotKeyCenter.shared.start()
+        // An update can take Accessibility away; the panel says so.
+        PermissionCenter.shared.checkAtLaunch(terminals: model.terminals, client: model.client)
+        startSlackPresence()
+        if openPendingLink, let link = pendingLink {
             pendingLink = nil
             linkLog.debug("pending link handled")
             DispatchQueue.main.async { [weak self] in self?.open(link) }
         }
-        pet = PetController(model: model) { [weak self] in self?.panel?.show() }
-        startAlerts()
-        // The global shortcut does what a click on the icon does.
-        HotKeyCenter.shared.onPress = { [weak self] in
-            // During the welcome, the shortcut proves itself there.
-            if WelcomeWindow.isShown, let tried = WelcomeWindow.onShortcut { tried() } else { self?.panel?.toggle() }
+    }
+
+    private func activateRuntimeAfterOnboarding(openPanel: Bool) {
+        onboardingLocked = false
+        activateRuntime(openPendingLink: !openPanel)
+        if openPanel {
+            pendingLink = nil
+            panel?.show()
         }
-        HotKeyCenter.shared.start()
-        // An update can take Accessibility away; the panel says so.
-        PermissionCenter.shared.checkAtLaunch(terminals: model.terminals, client: model.client)
-        startLanguage()
-        startSlackPresence()
-        // The first-run welcome, once (T4.2) — or resume mid-onboarding right
-        // after macOS System Settings' "Quit & Reopen" for Full Disk Access.
-        WelcomeWindow.openPanel = { [weak self] in self?.panel?.show() }
-        if let resume = OnboardingResume.consume(from: .standard) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self else { return }
-                switch resume.destination {
-                case .welcome:
-                    WelcomeWindow.show(model: self.model, start: resume.welcomeStep)
-                case .welcomeWithHostSetup:
-                    WelcomeWindow.show(
-                        model: self.model,
-                        start: resume.welcomeStep,
-                        openHostSetupOnAppear: true
-                    )
-                case .hostSetupOnly:
-                    HostModeSetupWindow.show(model: self.model)
-                }
-            }
-        } else if WelcomeFlow.shouldShow(.standard) {
-            // A moment after launch, once the menu bar icon has settled.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                guard let self else { return }
-                WelcomeWindow.show(model: self.model)
-            }
+    }
+
+    private func bringOnboardingForward() {
+        guard !preflightChecking else { return }
+        if SlackSetupWindow.isShown {
+            SlackSetupWindow.bringForward()
+        } else if HostModeSetupWindow.isShown {
+            HostModeSetupWindow.bringForward()
+        } else if WelcomeWindow.isShown {
+            WelcomeWindow.bringForward()
+        } else {
+            let saved = OnboardingResume.peek(from: .standard)
+            let openHost = saved.map { $0.destination == .welcomeWithHostSetup || $0.destination == .hostSetupOnly }
+                ?? lockedOpenHostSetup
+            WelcomeWindow.show(
+                model: model,
+                start: saved?.welcomeStep ?? lockedDefaultStep,
+                openHostSetupOnAppear: openHost,
+                firstRunLocked: true,
+                isRestartRepair: lockedRestartRepair
+            )
         }
     }
 
@@ -482,7 +700,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// shows): the panel, as a click on the menu bar icon would. Handy when
     /// the icon is hidden behind the notch or other icons.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if HostModeSetupWindow.isShown {
+        if preflightChecking {
+            pendingPanelOpen = true
+        } else if onboardingLocked {
+            bringOnboardingForward()
+        } else if SlackSetupWindow.isShown {
+            SlackSetupWindow.bringForward()
+        } else if HostModeSetupWindow.isShown {
             HostModeSetupWindow.bringForward()
         } else if WelcomeWindow.isShown {
             WelcomeWindow.bringForward()
@@ -495,11 +719,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `cc-moss://panel[/sessions|queue|moss]`: the panel, on that page.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let link = urls.lazy.compactMap(PanelLink.init).first else { return }
-        // Launched by the link: it comes before the panel exists. Kept until
-        // the menu bar icon (and its panel) is up.
-        guard panel != nil else {
+        // Launched by the link: it comes before the panel exists, or while
+        // first-run onboarding is still active. Keep until runtime activates.
+        guard !onboardingLocked, panel != nil else {
             pendingLink = link
-            linkLog.debug("link kept until the panel exists")
+            linkLog.debug("link kept until onboarding completes and panel exists")
+            if onboardingLocked {
+                bringOnboardingForward()
+            }
             return
         }
         open(link)

@@ -25,8 +25,11 @@ final class HotKeyCenter {
     /// "MOSS", so the event is recognizably ours.
     private static let signature = OSType(0x4D4F_5353)
 
+    private var started = false
     /// The shortcut Settings says (double Control unless changed).
     func start() {
+        guard !started else { return }
+        started = true
         installHandler()
         installActiveObserver()
         apply(PanelShortcut.load(.standard))

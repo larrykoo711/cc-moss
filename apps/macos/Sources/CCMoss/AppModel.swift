@@ -85,6 +85,9 @@ final class AppModel {
     var refreshing = false
 
     @ObservationIgnored private(set) var client: MossClient?
+    /// True once background polling, watchers, and AskTaker have been started.
+    /// Remains `false` during first-run onboarding lock so zero background loops run early.
+    @ObservationIgnored private(set) var runtimeStarted = false
     /// The cc-moss binary in use, for the settings window.
     var cliPath: String?
     @ObservationIgnored private var watcher: DirectoryWatcher?
@@ -453,7 +456,14 @@ final class AppModel {
     @ObservationIgnored var taker: AskTaker?
 
     /// `client` replaces the cc-moss lookup: demo screenshots pass a canned one.
-    init(client: MossClient? = nil, terminals: TerminalPrefs? = nil, providerDefaults: UserDefaults? = .standard) {
+    /// When `deferStartup` is true (first-run onboarding), locates the CLI for
+    /// on-demand wizard commands without launching background polling or watchers.
+    init(
+        client: MossClient? = nil,
+        terminals: TerminalPrefs? = nil,
+        providerDefaults: UserDefaults? = .standard,
+        deferStartup: Bool = false
+    ) {
         self.providerDefaults = providerDefaults
         self.providerConfirmations = providerDefaults.map(ProviderConfirmations.load) ?? ProviderConfirmations()
         self.terminals = terminals ?? TerminalPrefs()
@@ -463,8 +473,11 @@ final class AppModel {
         }
         if let client {
             self.client = client
+            runtimeStarted = true
             refresh()
             Task { await loadDefaultAgent() }
+        } else if deferStartup {
+            prepareClientOnly()
         } else {
             start()
         }
@@ -572,7 +585,9 @@ final class AppModel {
         visible.first { $0.id == selectedID } ?? visible.first
     }
 
-    func start() {
+    /// Locates the bundled/installed CLI and builds `MossClient` without starting
+    /// background timers, FSEvents watchers, AskTaker heartbeats, or snapshots.
+    func prepareClientOnly() {
         // `cliPath` is the "cc-moss path" setting; empty means look in the
         // usual places.
         let override = UserDefaults.standard.string(forKey: "cliPath")
@@ -587,6 +602,12 @@ final class AppModel {
         var env = ProcessInfo.processInfo.environment
         env["CC_MOSS_LANG"] = L.lang == .zh ? "zh" : "en"
         client = MossClient(executable: path, runner: ProcessRunner(environment: env))
+    }
+
+    func start() {
+        prepareClientOnly()
+        guard client != nil else { return }
+        runtimeStarted = true
         startTaking()
         if timer == nil {
             // Hooks wake us through the watcher; this sweep finds sessions
@@ -685,9 +706,14 @@ final class AppModel {
         }
     }
 
-    /// The settings changed where cc-moss lives: look again.
+    /// The settings (or language) changed: rebuild the client without starting
+    /// background runtime loops early if first-run onboarding is still active.
     func relocate() {
-        start()
+        if runtimeStarted {
+            start()
+        } else {
+            prepareClientOnly()
+        }
     }
 
     func refresh() {

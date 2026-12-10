@@ -1625,3 +1625,38 @@ fn uninstall_removes_the_app_in_the_system_folder() {
     let out = ok(h.run_mac(&["install", "--uninstall", "--yes"], None));
     assert!(!system.exists(), "{out}");
 }
+
+#[test]
+fn install_skip_daemon_defers_launchd_and_moss_home() {
+    let h = Home::with_all();
+    let out = install_mac(&h, &["install", "--yes", "--skip", "app", "--skip", "daemon"]);
+    assert!(
+        !h.path("agents/launchctl.log").exists(),
+        "daemon must not be bootstrapped when --skip daemon is set: {out}"
+    );
+    assert!(
+        !h.path("state/moss/CLAUDE.md").exists() && !h.path("state/moss/AGENTS.md").exists(),
+        "Moss home must stay untouched until onboarding finalizes daemon setup: {out}"
+    );
+    assert!(
+        h.path(".zshrc").exists() && h.path(".tmux.conf").exists(),
+        "terminal integrations still install with --skip daemon"
+    );
+
+    // Finalizing daemon-only later sets up Moss home + launchd cleanly.
+    let final_out = install_mac(
+        &h,
+        &[
+            "install", "--yes", "--skip", "app", "--skip", "hooks", "--skip", "skills", "--skip",
+            "tmux", "--skip", "starship", "--skip", "shell",
+        ],
+    );
+    assert!(
+        h.path("agents/launchctl.log").exists(),
+        "finalizing daemon step must bootstrap launchd: {final_out}"
+    );
+    assert!(
+        h.path("state/moss/CLAUDE.md").exists(),
+        "finalizing daemon step must lay out Moss home: {final_out}"
+    );
+}

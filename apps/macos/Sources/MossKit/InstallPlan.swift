@@ -105,6 +105,18 @@ public struct InstallPlan: Decodable, Equatable, Sendable {
         hasClaude || hasAgy || (agents?.contains(where: \.installed) ?? false)
     }
 
+    /// True when at least one coding assistant is installed and not known to be signed out.
+    /// Older CLIs without `agents` default to true for backward compatibility.
+    public var hasAnyReadyAgent: Bool {
+        guard let agents else { return true }
+        return agents.contains(where: \.isReady)
+    }
+
+    /// True when at least one installed coding assistant is explicitly detected as signed out.
+    public var anyAgentNeedsLogin: Bool {
+        agents?.contains(where: \.needsLogin) ?? false
+    }
+
     public var missingTmux: Bool {
         missingTools?.contains("tmux") ?? false
     }
@@ -137,8 +149,32 @@ extension MossClient {
     }
 
     /// Install everything but the app itself (it is already running).
-    public func installTools() async throws {
-        _ = try await plain(["install", "--yes", "--skip", "app"], timeout: 120)
+    /// When `deferDaemon` is true (first-run onboarding), skips setting up and
+    /// starting the background daemon + Moss home until onboarding finishes.
+    public func installTools(deferDaemon: Bool = false) async throws {
+        var args = ["install", "--yes", "--skip", "app"]
+        if deferDaemon {
+            args.append(contentsOf: ["--skip", "daemon"])
+        }
+        _ = try await plain(args, timeout: 120)
+    }
+
+    /// Completes deferred first-run daemon setup: lays out Moss's home for the
+    /// user's chosen assistant & mode, installs the LaunchAgent, and starts it.
+    public func finalizeFirstRunDaemon() async throws {
+        _ = try await plain(
+            [
+                "install", "--yes",
+                "--skip", "app",
+                "--skip", "hooks",
+                "--skip", "skills",
+                "--skip", "tmux",
+                "--skip", "starship",
+                "--skip", "shell",
+            ],
+            timeout: 60
+        )
+        try await startDaemon()
     }
 
     /// Reads the built-in assistant skill status:

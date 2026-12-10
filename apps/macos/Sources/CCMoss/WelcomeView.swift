@@ -19,6 +19,12 @@ struct WelcomeView: View {
     /// Automatically reopens `HostModeSetupWindow` once appeared (used when
     /// resuming after macOS System Settings' "Quit & Reopen" for Full Disk Access).
     var openHostSetupOnAppear = false
+    /// True during a first-time install or restart preflight gate when background
+    /// services stay paused until onboarding finishes and every prerequisite is met.
+    var firstRunLocked = false
+    /// True when the startup self-check intercepted a relaunch/restart because
+    /// permissions, dependencies, or Claude/AGY login are not Ready.
+    var isRestartRepair = false
     var finish: (_ openPanel: Bool) -> Void = { _ in }
 
     @State private var flow: WelcomeFlow
@@ -41,6 +47,10 @@ struct WelcomeView: View {
     @State private var shortcutHits = 0
     @State private var shortcut: PanelShortcut
     @State private var asking = false
+    @State private var hostGateReady = false
+    @State private var checkingLaunch = false
+    @State private var launching = false
+    @State private var launchProblem: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -52,6 +62,8 @@ struct WelcomeView: View {
          accessibilityDragOverride: PermissionDragTarget? = nil,
          fdaDragOverride: PermissionDragTarget? = nil,
          openHostSetupOnAppear: Bool = false,
+         firstRunLocked: Bool = false,
+         isRestartRepair: Bool = false,
          live: Bool = true,
          finish: @escaping (_ openPanel: Bool) -> Void = { _ in }) {
         self.model = model
@@ -60,6 +72,8 @@ struct WelcomeView: View {
         self.accessibilityDragOverride = accessibilityDragOverride
         self.fdaDragOverride = fdaDragOverride
         self.openHostSetupOnAppear = openHostSetupOnAppear
+        self.firstRunLocked = firstRunLocked
+        self.isRestartRepair = isRestartRepair
         self.finish = finish
         var flow = WelcomeFlow()
         while flow.step != start { flow.next() }
@@ -120,6 +134,15 @@ struct WelcomeView: View {
             async let fdaTask: Void = refreshFullDiskAccess()
             _ = await (planTask, defaultsTask, fdaTask)
         }
+        .task(id: flow.step) {
+            guard live else { return }
+            if flow.step == .shortcut {
+                // Lazily enable global shortcut detection only when testing it.
+                HotKeyCenter.shared.start()
+            } else if flow.step == .done, firstRunLocked {
+                await refreshLaunchReadiness()
+            }
+        }
         .task(id: fdaPollKey) {
             guard live, flow.step == .startup, selectedMode == .host else { return }
             while !Task.isCancelled {
@@ -159,7 +182,7 @@ struct WelcomeView: View {
                 Spacer()
                 LanguageSwitch(client: model.client)
                     .padding(.trailing, 10)
-                if flow.step != .done {
+                if flow.step != .done, !firstRunLocked {
                     Button(L.t("Skip", "跳过")) { close(openPanel: false) }
                         .buttonStyle(.plain)
                         .focusable(false)
@@ -169,6 +192,22 @@ struct WelcomeView: View {
                 }
             }
             .padding(.top, isCompactStartup ? 24 : 34)
+            if isRestartRepair {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Theme.amber)
+                        .frame(width: 6, height: 6)
+                    Text(L.t("Startup check: finish setup below to continue",
+                             "启动自检未通过 · 完成以下配置后即可进入"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.amberText(scheme))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
+                .padding(.top, 10)
+            }
             Spacer(minLength: isCompactStartup ? 8 : 18)
             VStack(alignment: .leading, spacing: isCompactStartup ? 8 : 12) {
                 Text(copy.eyebrow)
@@ -326,7 +365,11 @@ struct WelcomeView: View {
                 }
             }
             if let guidance = dependencyGuidance {
-                dependencyBanner(message: guidance.message, command: guidance.command)
+                dependencyBanner(
+                    message: guidance.message,
+                    command: guidance.command,
+                    canOpenTerminal: guidance.canOpenTerminal
+                )
             }
             if let connectProblem {
                 Text(connectProblem)
@@ -338,105 +381,189 @@ struct WelcomeView: View {
 
     private var detectedAgentsStrip: some View {
         HStack(spacing: 8) {
-            agentChip(.claude, installed: plan?.agents != nil ? plan?.hasClaude : nil)
-            agentChip(.agy, installed: plan?.agents != nil ? plan?.hasAgy : nil)
+            agentChip(.claude, status: plan?.agents != nil ? plan?.agentStatus(for: .claude) : nil)
+            agentChip(.agy, status: plan?.agents != nil ? plan?.agentStatus(for: .agy) : nil)
         }
         .padding(.bottom, 2)
     }
 
-    private func agentChip(_ agent: AgentKind, installed: Bool?) -> some View {
-        let isInstalled = installed == true
+    private func agentChip(_ agent: AgentKind, status: InstallPlan.AgentStatus?) -> some View {
+        let isReady = status?.isReady == true
+        let needsLogin = status?.needsLogin == true
         return HStack(spacing: 5) {
             BrandGlyphMark(glyph: agent.brandGlyph, size: 12)
-                .foregroundStyle(isInstalled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                .foregroundStyle((isReady || needsLogin) ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
             Text(agent.displayName)
-                .font(.system(size: 11.5, weight: isInstalled ? .semibold : .medium))
-                .foregroundStyle(isInstalled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-            if let installed {
-                Image(systemName: installed ? "checkmark.circle.fill" : "circle.dashed")
+                .font(.system(size: 11.5, weight: (isReady || needsLogin) ? .semibold : .medium))
+                .foregroundStyle((isReady || needsLogin) ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            if needsLogin {
+                Text(L.t("Sign in", "未登录"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.amberText(scheme))
+            }
+            if let status {
+                Image(systemName: status.isReady ? "checkmark.circle.fill"
+                      : (status.needsLogin ? "exclamationmark.circle.fill" : "circle.dashed"))
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(installed ? AnyShapeStyle(Theme.okText(scheme)) : AnyShapeStyle(.tertiary))
+                    .foregroundStyle(status.isReady ? AnyShapeStyle(Theme.okText(scheme))
+                                     : (status.needsLogin ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(.tertiary)))
             }
         }
         .padding(.horizontal, 9)
         .frame(height: 26)
         .background(
-            Capsule().fill(isInstalled
+            Capsule().fill(isReady
                 ? Color.green.opacity(scheme == .dark ? 0.14 : 0.09)
-                : Color.primary.opacity(scheme == .dark ? 0.06 : 0.04))
+                : (needsLogin
+                    ? Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)
+                    : Color.primary.opacity(scheme == .dark ? 0.06 : 0.04)))
         )
         .overlay(
-            Capsule().strokeBorder(isInstalled
+            Capsule().strokeBorder(isReady
                 ? Color.green.opacity(scheme == .dark ? 0.28 : 0.22)
-                : Theme.hairline(scheme), lineWidth: 0.5)
+                : (needsLogin
+                    ? Theme.amber.opacity(scheme == .dark ? 0.34 : 0.28)
+                    : Theme.hairline(scheme)), lineWidth: 0.5)
         )
         .fixedSize()
         .accessibilityElement(children: .combine)
     }
 
-    private var dependencyGuidance: (message: String, command: String)? {
+    private var dependencyGuidance: (message: String, command: String, canOpenTerminal: Bool)? {
         guard let plan else { return nil }
         let missingTmux = plan.missingTmux
         let missingAllAgents = plan.agents != nil && !plan.hasAnyAgent
-        guard missingTmux || missingAllAgents else { return nil }
+        let noReadyAgent = plan.agents != nil && plan.hasAnyAgent && !plan.hasAnyReadyAgent
+        guard missingTmux || missingAllAgents || noReadyAgent else { return nil }
         if missingTmux && missingAllAgents {
             return (
                 L.t("Install tmux and a coding assistant (Claude Code or Antigravity) to track sessions.",
                     "先装上 tmux 和编码助手（Claude Code 或 Antigravity），就能开始追踪会话。"),
-                "brew install tmux"
+                "brew install tmux",
+                false
             )
         }
         if missingTmux {
             return (
                 L.t("tmux isn't installed yet. Install it so sessions survive disconnects.",
                     "还没安装 tmux，装上后会话断了才能找回来。"),
-                "brew install tmux"
+                "brew install tmux",
+                false
             )
         }
+        if missingAllAgents {
+            return (
+                L.t("No coding assistant found yet. Install Claude Code or Antigravity to get started.",
+                    "还没检测到编码助手，装上 Claude Code 或 Antigravity 就能开始。"),
+                "brew install --cask antigravity-cli",
+                false
+            )
+        }
+        let target: AgentKind = plan.hasAgy ? .agy : .claude
         return (
-            L.t("No coding assistant found yet. Install Claude Code or Antigravity to get started.",
-                "还没检测到编码助手，装上 Claude Code 或 Antigravity 就能开始。"),
-            "brew install --cask antigravity-cli"
+            L.t("\(target.displayName) is installed but not signed in yet. Sign in to continue.",
+                "\(target.displayName) 已安装但尚未登录，请先完成登录再继续。"),
+            Self.loginCommand(for: target),
+            true
         )
     }
 
-    private func dependencyBanner(message: String, command: String) -> some View {
+    private static func loginCommand(for agent: AgentKind) -> String {
+        switch agent {
+        case .claude: "claude auth login"
+        case .agy: "agy"
+        }
+    }
+
+    private static func installCommand(for agent: AgentKind) -> String {
+        switch agent {
+        case .claude: "npm install -g @anthropic-ai/claude-code"
+        case .agy: "brew install --cask antigravity-cli"
+        }
+    }
+
+    private func openCommandInTerminal(_ command: String) {
+        let terminal = model.terminals.current
+        Task {
+            if let failure = await Opener.run(command: command, in: terminal) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(failure.command, forType: .string)
+                copiedCommand = command
+            }
+        }
+    }
+
+    private func dependencyBanner(message: String, command: String, canOpenTerminal: Bool = false) -> some View {
         let isCopied = copiedCommand == command
         return VStack(alignment: .leading, spacing: 6) {
-            Text(message)
-                .font(.system(size: 11.5))
-                .foregroundStyle(Theme.amberText(scheme))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(command, forType: .string)
-                copiedCommand = command
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    if copiedCommand == command { copiedCommand = nil }
+            HStack(alignment: .top, spacing: 8) {
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.amberText(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if live {
+                    Button {
+                        Task { await refreshPlan() }
+                    } label: {
+                        Text(L.t("Re-check", "重新检测"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Theme.amberText(scheme))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .handCursor()
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(command)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: isCopied ? Icons.copied : Icons.copy)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
-                    Text(isCopied ? L.t("Copied", "已复制") : L.t("Copy", "复制"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised(scheme).opacity(0.85)))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(PressStyle())
-            .focusable(false)
-            .handCursor()
+            HStack(spacing: 6) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(command, forType: .string)
+                    copiedCommand = command
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        if copiedCommand == command { copiedCommand = nil }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(command)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: isCopied ? Icons.copied : Icons.copy)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
+                        Text(isCopied ? L.t("Copied", "已复制") : L.t("Copy", "复制"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised(scheme).opacity(0.85)))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressStyle())
+                .focusable(false)
+                .handCursor()
+
+                if live, canOpenTerminal {
+                    Button {
+                        openCommandInTerminal(command)
+                    } label: {
+                        Text(L.t("Sign In", "去登录"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.brand))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressStyle())
+                    .focusable(false)
+                    .handCursor()
+                }
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -495,7 +622,68 @@ struct WelcomeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if live, let guidance = selectedAssistantGuidance {
+                dependencyBanner(
+                    message: guidance.message,
+                    command: guidance.command,
+                    canOpenTerminal: guidance.canOpenTerminal
+                )
+            } else if live, firstRunLocked, selectedMode == .host, !hostGateReady {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.amberText(scheme))
+                    Text(L.t("Host mode checks need attention before continuing.",
+                             "主人模式还有未就绪项（完全磁盘访问权限或 Slack）。"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.amberText(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L.t("Fix", "去检查")) {
+                        openHostSetupWindow()
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                    .handCursor()
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
+            }
         }
+    }
+
+    private var selectedAssistantStatus: InstallPlan.AgentStatus? {
+        guard let plan, plan.agents != nil else { return nil }
+        return plan.agentStatus(for: selectedAgent)
+    }
+
+    private var selectedAssistantBlocked: Bool {
+        guard live, firstRunLocked, let status = selectedAssistantStatus else { return false }
+        return !status.isReady
+    }
+
+    private var selectedAssistantGuidance: (message: String, command: String, canOpenTerminal: Bool)? {
+        guard let status = selectedAssistantStatus, !status.isReady else { return nil }
+        if !status.installed {
+            return (
+                L.t("\(selectedAgent.displayName) isn't installed yet. Install it or switch assistant above.",
+                    "尚未安装 \(selectedAgent.displayName)，请先安装或在上方切换助手。"),
+                Self.installCommand(for: selectedAgent),
+                false
+            )
+        }
+        return (
+            L.t("\(selectedAgent.displayName) isn't signed in yet. Sign in to continue.",
+                "\(selectedAgent.displayName) 尚未登录，请先完成登录再继续。"),
+            Self.loginCommand(for: selectedAgent),
+            true
+        )
     }
 
     private var assistantCaption: String {
@@ -512,19 +700,77 @@ struct WelcomeView: View {
         return L.t("Used for new sessions and Moss.", "新建会话与 Moss 都默认用它。")
     }
 
+    private var launchPrerequisites: FirstRunLaunchGate.Prerequisites {
+        FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: model.client != nil,
+            plan: plan,
+            selectedAgent: selectedAgent,
+            mode: selectedMode,
+            hostGateReady: hostGateReady
+        )
+    }
+
     private var doneSummary: some View {
-        HStack(spacing: 8) {
-            MossIdentityPill(backend: selectedAgent, mode: selectedMode)
-            if shortcut != .none {
-                Text(shortcut.display)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                MossIdentityPill(backend: selectedAgent, mode: selectedMode)
+                if shortcut != .none {
+                    Text(shortcut.display)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5))
+                }
+            }
+            if live, firstRunLocked {
+                if checkingLaunch {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.mini)
+                        Text(L.t("Checking launch readiness…", "正在核对启动条件…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !launchPrerequisites.isSatisfied {
+                    let missing = launchPrerequisites.missingItems()
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(missing) { item in
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.amberText(scheme))
+                                Text(item.title)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.amberText(scheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Button(L.t("Fix", "去完成")) {
+                                    jumpToFix(item)
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Theme.brand)
+                                .handCursor()
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
+                }
+                if let launchProblem {
+                    Text(launchProblem)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.amberText(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -550,7 +796,9 @@ struct WelcomeView: View {
         guard live, let client = model.client else { return }
         Task {
             try? await client.setMossMode(next)
-            await model.refreshMossStatus()
+            if model.runtimeStarted {
+                await model.refreshMossStatus()
+            }
         }
     }
 
@@ -559,10 +807,12 @@ struct WelcomeView: View {
         HostModeSetupWindow.show(
             model: model,
             initialPreventSleep: preventSleep,
-            initialAutoRestore: autoRestoreOnBoot
+            initialAutoRestore: autoRestoreOnBoot,
+            deferBackgroundService: firstRunLocked
         ) { sleepOn, restoreOn in
             userPickedMode = true
             selectedMode = .host
+            hostGateReady = true
             preventSleep = sleepOn
             autoRestoreOnBoot = restoreOn
             fullDiskAccess = .allowed
@@ -589,6 +839,13 @@ struct WelcomeView: View {
 
     private func loadAssistantDefaults() async {
         guard live, let client = model.client else { return }
+        if !userPickedAgent,
+           let rawAgent = try? await client.config("sessions.default_agent"),
+           let saved = AgentKind(rawValue: rawAgent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            selectedAgent = saved
+            model.defaultAgent = saved
+            userPickedAgent = true
+        }
         if !userPickedMode {
             let loadedMode = await client.mossMode()
             selectedMode = loadedMode
@@ -599,6 +856,38 @@ struct WelcomeView: View {
         if let rawRestore = try? await client.config(HostReadiness.autoRestoreOnBootKey) {
             autoRestoreOnBoot = HostReadiness.boolValue(rawRestore, default: false)
         }
+        if selectedMode == .host {
+            await refreshHostGate()
+        } else {
+            hostGateReady = true
+        }
+    }
+
+    private func refreshHostGate() async {
+        guard live, let client = model.client else { return }
+        async let readinessTask: HostReadiness? = try? client.hostCheck()
+        async let slackStatusTask: SlackStatus? = try? client.slackStatus()
+        async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
+        let freshReadiness = await readinessTask
+        let freshSlackStatus = await slackStatusTask
+        let freshSlackOwner = await slackOwnerTask
+        let fda = await FullDiskAccess.probeEffective(readiness: freshReadiness)
+        if let fda {
+            fullDiskAccess = fda.grant
+            PermissionCenter.shared.syncFullDiskAccess(fda.grant)
+        }
+        var installedAgents: [AgentKind] = []
+        if plan?.hasClaude == true { installedAgents.append(.claude) }
+        if plan?.hasAgy == true { installedAgents.append(.agy) }
+        let gate = HostModeGate.evaluate(
+            readiness: freshReadiness,
+            liveFullDiskAccess: fda?.grant ?? fullDiskAccess,
+            installedAgents: installedAgents,
+            slackStatus: freshSlackStatus,
+            slackOwnerUserId: freshSlackOwner,
+            deferBackgroundService: firstRunLocked
+        )
+        hostGateReady = gate.isReady
     }
 
     private func refreshPlan() async {
@@ -623,14 +912,14 @@ struct WelcomeView: View {
         connectProblem = nil
         Task {
             do {
-                try await client.installTools()
+                try await client.installTools(deferDaemon: firstRunLocked)
                 WelcomeSound.success()
             } catch {
                 connectProblem = L.t("That didn't finish. Try again in a moment.", "没连上，稍等再试一次。")
             }
             await refreshPlan()
             connecting = false
-            if plan?.isReady == true {
+            if plan?.isReady == true, !(firstRunLocked && (plan?.missingTmux == true || plan?.hasAnyReadyAgent == false)) {
                 try? await Task.sleep(for: .milliseconds(650)) // let the ticks land
                 if flow.step == .tools { move(forward: true) { $0.next() } }
             }
@@ -674,6 +963,21 @@ struct WelcomeView: View {
         }
     }
 
+    private var primaryStepBlocked: Bool {
+        guard live, firstRunLocked else { return false }
+        switch flow.step {
+        case .tools:
+            guard let plan else { return pending == nil }
+            return pending == nil && (plan.missingTmux || !plan.hasAnyReadyAgent)
+        case .assistant:
+            return selectedAssistantBlocked || (selectedMode == .host && !hostGateReady)
+        case .done:
+            return checkingLaunch || !launchPrerequisites.isSatisfied
+        default:
+            return false
+        }
+    }
+
     private func tick() {
         var done: Set<WelcomeFlow.Step> = []
         if plan?.isReady == true { done.insert(.tools) }
@@ -705,13 +1009,13 @@ struct WelcomeView: View {
                 StepDots(flow: flow)
             }
             Spacer(minLength: 6)
-            if flow.step == .done, selectedMode == .host {
+            if flow.step == .done, selectedMode == .host, !firstRunLocked {
                 SoftButton(title: L.t("Connect Slack…", "连接 Slack…"),
                            icon: "bubble.left.and.bubble.right") {
                     WelcomeSound.finish()
                     openSlackWizard()
                 }
-            } else if pending != nil, !connecting, !asking {
+            } else if pending != nil, !connecting, !asking, !(firstRunLocked && flow.step == .tools) {
                 Button(L.t("Later", "以后再说")) { move(forward: true) { $0.skipStep() } }
                     .buttonStyle(.plain)
                     .focusable(false)
@@ -721,20 +1025,30 @@ struct WelcomeView: View {
                     .handCursor()
                     .transition(.opacity)
             }
-            BigButton(title: primaryTitle, icon: primaryIcon, busy: connecting || asking) {
+            BigButton(title: primaryTitle, icon: primaryIcon, busy: connecting || asking || launching) {
                 if let p = pending {
                     doPending(p)
                 } else if flow.step == .done {
-                    WelcomeSound.finish()
-                    close(openPanel: true)
+                    if firstRunLocked {
+                        completeFirstRunLaunch()
+                    } else {
+                        WelcomeSound.finish()
+                        close(openPanel: true)
+                    }
                 } else {
                     if flow.step == .assistant, !userPickedAgent {
                         chooseAgent(selectedAgent)
                     }
-                    move(forward: true) { $0.next() }
+                    if isRestartRepair, launchPrerequisites.isSatisfied, flow.step != .welcome {
+                        move(forward: true) { f in
+                            while f.step != .done { f.next() }
+                        }
+                    } else {
+                        move(forward: true) { $0.next() }
+                    }
                 }
             }
-            .disabled(connecting || asking)
+            .disabled(connecting || asking || launching || primaryStepBlocked)
             .keyboardShortcut(.defaultAction)
         }
     }
@@ -748,6 +1062,7 @@ struct WelcomeView: View {
 
     private var primaryTitle: String {
         if connecting { return L.t("Connecting…", "正在连接…") }
+        if launching { return L.t("Starting…", "正在启动…") }
         switch pending {
         case .connect: return L.t("Connect", "连接并继续")
         case .notify: return L.t("Allow", "允许提醒并继续")
@@ -756,7 +1071,9 @@ struct WelcomeView: View {
         }
         return switch flow.step {
         case .welcome: L.t("Let's Go", "开始吧")
-        case .done: L.t("Open My Sessions", "打开我的会话")
+        case .done: firstRunLocked
+            ? L.t("Start & Open Sessions", "启动并打开会话")
+            : L.t("Open My Sessions", "打开我的会话")
         default: L.t("Continue", "继续")
         }
     }
@@ -787,8 +1104,56 @@ struct WelcomeView: View {
         withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { shown = true }
     }
 
+    private func refreshLaunchReadiness() async {
+        guard live, firstRunLocked else { return }
+        checkingLaunch = true
+        launchProblem = nil
+        defer { checkingLaunch = false }
+        await refreshPlan()
+        if selectedMode == .host {
+            await refreshHostGate()
+        } else {
+            hostGateReady = true
+        }
+    }
+
+    private func jumpToFix(_ item: FirstRunLaunchGate.MissingItem) {
+        let target = item.targetStep
+        move(forward: false) { f in
+            while f.step != target, f.canGoBack {
+                f.back()
+            }
+        }
+        if item.id == .hostSetup {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                openHostSetupWindow()
+            }
+        }
+    }
+
+    private func completeFirstRunLaunch() {
+        guard live, !launching, launchPrerequisites.isSatisfied, let client = model.client else { return }
+        launching = true
+        launchProblem = nil
+        Task {
+            do {
+                try await client.finalizeFirstRunDaemon()
+                WelcomeSound.finish()
+                launching = false
+                close(openPanel: true)
+            } catch {
+                launching = false
+                launchProblem = L.t(
+                    "Couldn't start the background service: \(AppModel.describe(error))",
+                    "后台服务启动失败：\(AppModel.describe(error))"
+                )
+            }
+        }
+    }
+
     private func close(openPanel: Bool) {
         HostModeSetupWindow.close()
+        SlackSetupWindow.close()
         OnboardingResume.clear(from: .standard)
         WelcomeFlow.markSeen(.standard)
         withAnimation(.easeIn(duration: 0.2)) { appeared = false }
@@ -1264,6 +1629,9 @@ enum WelcomeWindow {
     private static var closeObserver: NSObjectProtocol?
     /// What "Open My Sessions" opens; set by the app delegate.
     static var openPanel: () -> Void = {}
+    /// Invoked once first-run onboarding completes and all prerequisites + daemon
+    /// launch succeeded, unlocking the app's background runtime.
+    static var onOnboardingComplete: ((_ openPanel: Bool) -> Void)?
     /// While the welcome is up, the shortcut proves itself here instead of opening the panel.
     static var onShortcut: (() -> Void)?
     /// Set to `true` during app termination (e.g. macOS "Quit & Reopen" after
@@ -1273,17 +1641,23 @@ enum WelcomeWindow {
     static var currentStep: WelcomeFlow.Step = .welcome
     static var isShown: Bool { window != nil }
     static var currentWindow: NSWindow? { window }
+    private static var activeFirstRunLocked = false
+    private static var completedOnboarding = false
 
     static func show(
         model: AppModel,
         start: WelcomeFlow.Step = .welcome,
-        openHostSetupOnAppear: Bool = false
+        openHostSetupOnAppear: Bool = false,
+        firstRunLocked: Bool = false,
+        isRestartRepair: Bool = false
     ) {
         if let window {
             bring(window)
             return
         }
         currentStep = start
+        activeFirstRunLocked = firstRunLocked
+        completedOnboarding = false
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: WelcomeView.size),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
@@ -1296,10 +1670,20 @@ enum WelcomeWindow {
         let host = NSHostingView(rootView: WelcomeView(
             model: model,
             start: start,
-            openHostSetupOnAppear: openHostSetupOnAppear
+            openHostSetupOnAppear: openHostSetupOnAppear,
+            firstRunLocked: firstRunLocked,
+            isRestartRepair: isRestartRepair
         ) { open in
+            let wasLocked = activeFirstRunLocked
+            completedOnboarding = true
             close()
-            if open { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { openPanel() } }
+            if wasLocked {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    onOnboardingComplete?(open)
+                }
+            } else if open {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { openPanel() }
+            }
         })
         // No title-bar inset: the view fills the window to its edge.
         host.safeAreaRegions = []
@@ -1315,11 +1699,16 @@ enum WelcomeWindow {
                     NotificationCenter.default.removeObserver(observer)
                     closeObserver = nil
                 }
-                if !appIsTerminating {
-                    // Explicitly closed, skipped, or finished by the user.
+                if FirstRunLaunchGate.shouldMarkSeenOnWindowClose(
+                    firstRunLocked: activeFirstRunLocked,
+                    completedOnboarding: completedOnboarding,
+                    appIsTerminating: appIsTerminating
+                ) {
                     WelcomeFlow.markSeen(.standard)
                     OnboardingResume.clear(from: .standard)
                 }
+                activeFirstRunLocked = false
+                completedOnboarding = false
                 window = nil
                 onShortcut = nil
             }

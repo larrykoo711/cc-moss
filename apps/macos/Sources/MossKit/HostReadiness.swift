@@ -430,6 +430,9 @@ public struct HostModeGate: Equatable, Sendable {
     }
 
     /// Evaluates mandatory Host-mode prerequisites and optional always-on advisories.
+    /// When `deferBackgroundService` is true (first-run onboarding), the background
+    /// daemon is intentionally deferred until onboarding finishes and is treated as
+    /// ready-on-finish rather than blocking Host mode selection mid-wizard.
     public static func evaluate(
         readiness: HostReadiness?,
         liveFullDiskAccess: Grant,
@@ -437,6 +440,7 @@ public struct HostModeGate: Equatable, Sendable {
         installedAgents: [AgentKind]? = nil,
         slackStatus: SlackStatus? = nil,
         slackOwnerUserId: String? = nil,
+        deferBackgroundService: Bool = false,
         lang: Lang = L.lang
     ) -> HostModeGate {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
@@ -490,17 +494,27 @@ public struct HostModeGate: Equatable, Sendable {
         )
 
         // 3. Background service: daemon_launchd == .ok (or daemonRunning fallback).
+        //    During first-run onboarding (`deferBackgroundService`), the daemon is
+        //    intentionally held back until the user completes onboarding.
         let daemonCheck = readiness?.check("daemon_launchd")
-        let daemonOk: Bool = if let daemonCheck, daemonCheck.status != .unknown {
+        let daemonRunningNow: Bool = if let daemonCheck, daemonCheck.status != .unknown {
             daemonCheck.status == .ok
         } else {
             daemonRunning == true
+        }
+        let daemonOk = daemonRunningNow || deferBackgroundService
+        let daemonStatusText: String = if daemonRunningNow {
+            t("Running", "运行中")
+        } else if deferBackgroundService {
+            t("Starts on finish", "完成引导后启动")
+        } else {
+            t("Not running", "未运行")
         }
         let daemonReq = Requirement(
             id: .backgroundService,
             satisfied: daemonOk,
             title: t("Background service", "后台服务"),
-            statusText: daemonOk ? t("Running", "运行中") : t("Not running", "未运行"),
+            statusText: daemonStatusText,
             reason: daemonOk ? nil : t(
                 "Keeps Moss and your sessions alive in the background.",
                 "在后台替你守着 Moss 和会话。"

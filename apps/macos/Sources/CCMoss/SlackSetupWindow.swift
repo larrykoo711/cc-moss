@@ -13,6 +13,7 @@ enum SlackSetupWindow {
     private static var onReadyHandler: (@MainActor () -> Void)?
 
     static var currentWindow: NSWindow? { window }
+    static var isShown: Bool { window != nil }
 
     static func show(
         model: AppModel,
