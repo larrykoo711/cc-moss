@@ -69,4 +69,35 @@ import Testing
         flow = WelcomeFlow()
         #expect(flow.step == .welcome)
     }
+
+    @Test func onboardingResumeRoundTripsConsumesOnceAndExpires() {
+        let d = defaults()
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+        #expect(OnboardingResume.peek(from: d, now: base) == nil)
+
+        // Save Welcome + Host Setup checkpoint at step 3 (.assistant).
+        let saved = OnboardingResume(destination: .welcomeWithHostSetup, welcomeStep: .assistant, savedAt: base)
+        saved.save(to: d)
+
+        // Peek reads without clearing.
+        let peeked = OnboardingResume.peek(from: d, now: base.addingTimeInterval(30))
+        #expect(peeked == saved)
+
+        // Consume returns once, then clears.
+        let consumed = OnboardingResume.consume(from: d, now: base.addingTimeInterval(45))
+        #expect(consumed == saved)
+        #expect(OnboardingResume.peek(from: d, now: base.addingTimeInterval(46)) == nil)
+
+        // Expired checkpoint (> 15 min) returns nil and gets cleaned up on consume.
+        OnboardingResume(destination: .hostSetupOnly, welcomeStep: .startup, savedAt: base).save(to: d)
+        let staleNow = base.addingTimeInterval(OnboardingResume.ttlSeconds + 5)
+        #expect(OnboardingResume.peek(from: d, now: staleNow) == nil)
+        #expect(OnboardingResume.consume(from: d, now: staleNow) == nil)
+
+        // Explicit clear wipes immediately.
+        OnboardingResume(destination: .welcome, welcomeStep: .shortcut, savedAt: base).save(to: d)
+        OnboardingResume.clear(from: d)
+        #expect(OnboardingResume.peek(from: d, now: base) == nil)
+    }
 }

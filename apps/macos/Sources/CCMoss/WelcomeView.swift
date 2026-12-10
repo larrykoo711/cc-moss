@@ -16,6 +16,9 @@ struct WelcomeView: View {
     var accessibilityAllowedOverride: Bool? = nil
     var accessibilityDragOverride: PermissionDragTarget? = nil
     var fdaDragOverride: PermissionDragTarget? = nil
+    /// Automatically reopens `HostModeSetupWindow` once appeared (used when
+    /// resuming after macOS System Settings' "Quit & Reopen" for Full Disk Access).
+    var openHostSetupOnAppear = false
     var finish: (_ openPanel: Bool) -> Void = { _ in }
 
     @State private var flow: WelcomeFlow
@@ -48,6 +51,7 @@ struct WelcomeView: View {
          accessibilityAllowedOverride: Bool? = nil,
          accessibilityDragOverride: PermissionDragTarget? = nil,
          fdaDragOverride: PermissionDragTarget? = nil,
+         openHostSetupOnAppear: Bool = false,
          live: Bool = true,
          finish: @escaping (_ openPanel: Bool) -> Void = { _ in }) {
         self.model = model
@@ -55,6 +59,7 @@ struct WelcomeView: View {
         self.accessibilityAllowedOverride = accessibilityAllowedOverride
         self.accessibilityDragOverride = accessibilityDragOverride
         self.fdaDragOverride = fdaDragOverride
+        self.openHostSetupOnAppear = openHostSetupOnAppear
         self.finish = finish
         var flow = WelcomeFlow()
         while flow.step != start { flow.next() }
@@ -101,8 +106,15 @@ struct WelcomeView: View {
         .tooltipLayer()
         .task {
             guard live else { return }
+            WelcomeWindow.currentStep = flow.step
+            persistWelcomeCheckpoint(withHostSetup: openHostSetupOnAppear)
             withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { appeared = true }
             enter()
+            if openHostSetupOnAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                    openHostSetupWindow()
+                }
+            }
             async let planTask: Void = refreshPlan()
             async let defaultsTask: Void = loadAssistantDefaults()
             async let fdaTask: Void = refreshFullDiskAccess()
@@ -530,19 +542,7 @@ struct WelcomeView: View {
 
     private func chooseMode(_ next: MossMode) {
         if next == .host, selectedMode != .host, live {
-            HostModeSetupWindow.show(
-                model: model,
-                initialPreventSleep: preventSleep,
-                initialAutoRestore: autoRestoreOnBoot
-            ) { sleepOn, restoreOn in
-                userPickedMode = true
-                selectedMode = .host
-                preventSleep = sleepOn
-                autoRestoreOnBoot = restoreOn
-                fullDiskAccess = .allowed
-                PermissionCenter.shared.syncFullDiskAccess(.allowed)
-                WelcomeWindow.bringForward()
-            }
+            openHostSetupWindow()
             return
         }
         userPickedMode = true
@@ -552,6 +552,32 @@ struct WelcomeView: View {
             try? await client.setMossMode(next)
             await model.refreshMossStatus()
         }
+    }
+
+    private func openHostSetupWindow() {
+        persistWelcomeCheckpoint(withHostSetup: true)
+        HostModeSetupWindow.show(
+            model: model,
+            initialPreventSleep: preventSleep,
+            initialAutoRestore: autoRestoreOnBoot
+        ) { sleepOn, restoreOn in
+            userPickedMode = true
+            selectedMode = .host
+            preventSleep = sleepOn
+            autoRestoreOnBoot = restoreOn
+            fullDiskAccess = .allowed
+            PermissionCenter.shared.syncFullDiskAccess(.allowed)
+            persistWelcomeCheckpoint(withHostSetup: false)
+            WelcomeWindow.bringForward()
+        }
+    }
+
+    private func persistWelcomeCheckpoint(withHostSetup: Bool) {
+        guard live else { return }
+        OnboardingResume(
+            destination: withHostSetup ? .welcomeWithHostSetup : .welcome,
+            welcomeStep: flow.step
+        ).save(to: .standard)
     }
 
     private func saveHostFlag(_ key: String, _ on: Bool) {
@@ -751,6 +777,8 @@ struct WelcomeView: View {
         withAnimation(.easeIn(duration: reduceMotion ? 0.1 : 0.14)) { shown = false }
         DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.1 : 0.15)) {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { change(&flow) }
+            WelcomeWindow.currentStep = flow.step
+            persistWelcomeCheckpoint(withHostSetup: HostModeSetupWindow.isShown)
             enter()
         }
     }
@@ -760,6 +788,9 @@ struct WelcomeView: View {
     }
 
     private func close(openPanel: Bool) {
+        HostModeSetupWindow.close()
+        OnboardingResume.clear(from: .standard)
+        WelcomeFlow.markSeen(.standard)
         withAnimation(.easeIn(duration: 0.2)) { appeared = false }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finish(openPanel) }
     }
@@ -1230,18 +1261,29 @@ private struct StepDots: View {
 @MainActor
 enum WelcomeWindow {
     private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
     /// What "Open My Sessions" opens; set by the app delegate.
     static var openPanel: () -> Void = {}
     /// While the welcome is up, the shortcut proves itself here instead of opening the panel.
     static var onShortcut: (() -> Void)?
+    /// Set to `true` during app termination (e.g. macOS "Quit & Reopen" after
+    /// granting Full Disk Access) so closing windows preserves the onboarding
+    /// resume checkpoint instead of marking Welcome as finished.
+    static var appIsTerminating = false
+    static var currentStep: WelcomeFlow.Step = .welcome
     static var isShown: Bool { window != nil }
     static var currentWindow: NSWindow? { window }
 
-    static func show(model: AppModel) {
+    static func show(
+        model: AppModel,
+        start: WelcomeFlow.Step = .welcome,
+        openHostSetupOnAppear: Bool = false
+    ) {
         if let window {
             bring(window)
             return
         }
+        currentStep = start
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: WelcomeView.size),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
@@ -1251,7 +1293,11 @@ enum WelcomeWindow {
         w.title = L.t("Welcome to cc-moss", "欢迎使用 cc-moss")
         w.standardWindowButton(.miniaturizeButton)?.isHidden = true
         w.standardWindowButton(.zoomButton)?.isHidden = true
-        let host = NSHostingView(rootView: WelcomeView(model: model) { open in
+        let host = NSHostingView(rootView: WelcomeView(
+            model: model,
+            start: start,
+            openHostSetupOnAppear: openHostSetupOnAppear
+        ) { open in
             close()
             if open { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { openPanel() } }
         })
@@ -1259,10 +1305,21 @@ enum WelcomeWindow {
         host.safeAreaRegions = []
         w.contentView = host
         w.center()
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: w,
+            queue: .main
+        ) { _ in
             MainActor.assumeIsolated {
-                // Closed, skipped or finished: either way, not again at launch.
-                WelcomeFlow.markSeen(.standard)
+                if let observer = closeObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    closeObserver = nil
+                }
+                if !appIsTerminating {
+                    // Explicitly closed, skipped, or finished by the user.
+                    WelcomeFlow.markSeen(.standard)
+                    OnboardingResume.clear(from: .standard)
+                }
                 window = nil
                 onShortcut = nil
             }

@@ -29,6 +29,10 @@ enum HostModeSetupWindow {
         }
 
         PermissionWindowArranger.resetDockState()
+        OnboardingResume(
+            destination: WelcomeWindow.isShown ? .welcomeWithHostSetup : .hostSetupOnly,
+            welcomeStep: WelcomeWindow.currentStep
+        ).save(to: .standard)
 
         let w = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -74,6 +78,16 @@ enum HostModeSetupWindow {
                     closeObserver = nil
                 }
                 PermissionWindowArranger.resetDockState()
+                if !WelcomeWindow.appIsTerminating {
+                    if WelcomeWindow.isShown {
+                        OnboardingResume(
+                            destination: .welcome,
+                            welcomeStep: WelcomeWindow.currentStep
+                        ).save(to: .standard)
+                    } else {
+                        OnboardingResume.clear(from: .standard)
+                    }
+                }
                 window = nil
                 onEnabledHandler = nil
             }
@@ -887,6 +901,12 @@ struct HostModeSetupSheet: View {
 
     private func openFullDiskAccessBeside() {
         guard !isDemo else { return }
+        // Refresh checkpoint right before opening Full Disk Access so macOS's
+        // "Quit & Reopen" dialog reliably resumes this exact setup window.
+        OnboardingResume(
+            destination: WelcomeWindow.isShown ? .welcomeWithHostSetup : .hostSetupOnly,
+            welcomeStep: WelcomeWindow.currentStep
+        ).save(to: .standard)
         PermissionWindowArranger.openSettingsBesideCurrentWindow(
             url: Opener.fullDiskAccessSettings,
             preferredWindow: HostModeSetupWindow.currentWindow

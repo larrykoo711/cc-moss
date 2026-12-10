@@ -60,3 +60,73 @@ public struct WelcomeFlow: Equatable, Sendable {
     /// Finished or skipped: don't show it at launch again.
     public static func markSeen(_ defaults: UserDefaults) { defaults.set(true, forKey: seenKey) }
 }
+
+/// Short-lived checkpoint persisted while onboarding or Host setup is active so
+/// macOS System Settings' "Quit & Reopen" (triggered after granting Full Disk
+/// Access) seamlessly resumes the exact step instead of dropping the user back
+/// to the menu bar.
+public struct OnboardingResume: Equatable, Sendable {
+    public enum Destination: String, Equatable, Sendable {
+        case welcome
+        case welcomeWithHostSetup
+        case hostSetupOnly
+    }
+
+    public static let ttlSeconds: TimeInterval = 15 * 60
+
+    static let destinationKey = "onboardingResume.destination"
+    static let stepKey = "onboardingResume.welcomeStep"
+    static let savedAtKey = "onboardingResume.savedAt"
+
+    public var destination: Destination
+    public var welcomeStep: WelcomeFlow.Step
+    public var savedAt: Date
+
+    public init(
+        destination: Destination,
+        welcomeStep: WelcomeFlow.Step = .assistant,
+        savedAt: Date = Date()
+    ) {
+        self.destination = destination
+        self.welcomeStep = welcomeStep
+        self.savedAt = savedAt
+    }
+
+    public func save(to defaults: UserDefaults) {
+        defaults.set(destination.rawValue, forKey: Self.destinationKey)
+        defaults.set(welcomeStep.rawValue, forKey: Self.stepKey)
+        defaults.set(savedAt.timeIntervalSince1970, forKey: Self.savedAtKey)
+        defaults.synchronize()
+    }
+
+    /// Reads a non-expired checkpoint without mutating `defaults`.
+    public static func peek(from defaults: UserDefaults, now: Date = Date()) -> OnboardingResume? {
+        guard let rawDest = defaults.string(forKey: destinationKey),
+              let dest = Destination(rawValue: rawDest)
+        else {
+            return nil
+        }
+        let ts = defaults.double(forKey: savedAtKey)
+        guard ts > 0 else { return nil }
+        let savedAt = Date(timeIntervalSince1970: ts)
+        let age = now.timeIntervalSince(savedAt)
+        guard age >= -60, age <= ttlSeconds else { return nil }
+        let stepRaw = defaults.integer(forKey: stepKey)
+        let step = WelcomeFlow.Step(rawValue: stepRaw) ?? .assistant
+        return OnboardingResume(destination: dest, welcomeStep: step, savedAt: savedAt)
+    }
+
+    /// Atomically reads and clears the checkpoint (stale checkpoints are also cleared).
+    public static func consume(from defaults: UserDefaults, now: Date = Date()) -> OnboardingResume? {
+        let value = peek(from: defaults, now: now)
+        clear(from: defaults)
+        return value
+    }
+
+    public static func clear(from defaults: UserDefaults) {
+        defaults.removeObject(forKey: destinationKey)
+        defaults.removeObject(forKey: stepKey)
+        defaults.removeObject(forKey: savedAtKey)
+        defaults.synchronize()
+    }
+}

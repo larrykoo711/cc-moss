@@ -427,15 +427,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PermissionCenter.shared.checkAtLaunch(terminals: model.terminals, client: model.client)
         startLanguage()
         startSlackPresence()
-        // The first-run welcome, once (T4.2).
+        // The first-run welcome, once (T4.2) — or resume mid-onboarding right
+        // after macOS System Settings' "Quit & Reopen" for Full Disk Access.
         WelcomeWindow.openPanel = { [weak self] in self?.panel?.show() }
-        // A moment after launch, once the menu bar icon has settled.
-        if WelcomeFlow.shouldShow(.standard) {
+        if let resume = OnboardingResume.consume(from: .standard) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self else { return }
+                switch resume.destination {
+                case .welcome:
+                    WelcomeWindow.show(model: self.model, start: resume.welcomeStep)
+                case .welcomeWithHostSetup:
+                    WelcomeWindow.show(
+                        model: self.model,
+                        start: resume.welcomeStep,
+                        openHostSetupOnAppear: true
+                    )
+                case .hostSetupOnly:
+                    HostModeSetupWindow.show(model: self.model)
+                }
+            }
+        } else if WelcomeFlow.shouldShow(.standard) {
+            // A moment after launch, once the menu bar icon has settled.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 guard let self else { return }
                 WelcomeWindow.show(model: self.model)
             }
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        WelcomeWindow.appIsTerminating = true
+        return .terminateNow
     }
 
     /// `[ui] language` from the CLI's config; a switch reaches the CLI's own
@@ -460,7 +482,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// shows): the panel, as a click on the menu bar icon would. Handy when
     /// the icon is hidden behind the notch or other icons.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        panel?.show()
+        if HostModeSetupWindow.isShown {
+            HostModeSetupWindow.bringForward()
+        } else if WelcomeWindow.isShown {
+            WelcomeWindow.bringForward()
+        } else {
+            panel?.show()
+        }
         return false
     }
 
@@ -534,6 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        WelcomeWindow.appIsTerminating = true
         dndWakeTimer?.invalidate()
         dndWakeTimer = nil
         events?.stop()
