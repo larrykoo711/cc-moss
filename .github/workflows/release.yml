@@ -247,7 +247,7 @@ jobs:
             --key "$key_path" \
             --key-id "$NOTARY_KEY_ID" \
             --issuer "$NOTARY_ISSUER_ID" \
-            --wait --timeout 20m --output-format json > "$result_json"; then
+            --wait --timeout 45m --output-format json > "$result_json"; then
             cat "$result_json" || true
             sub_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$result_json" 2>/dev/null || true)"
             if [ -n "$sub_id" ]; then
