@@ -3,21 +3,25 @@ import MossKit
 import SwiftUI
 
 /// Dedicated readiness gate modal presented before switching Moss from Steward to Host mode.
-/// Enforces mandatory prerequisites (coding assistant, Full Disk Access, background service)
-/// and offers optional always-on Mac toggles without blocking enablement.
+/// Enforces mandatory prerequisites (coding assistant, Full Disk Access, background service,
+/// and Slack + Owner) and offers optional always-on Mac toggles without blocking enablement.
 struct HostModeSetupSheet: View {
     let model: AppModel
     var initialPreventSleep: Bool? = nil
     var initialAutoRestore: Bool? = nil
-    /// Canned readiness & Full Disk Access state for off-screen screenshots.
+    /// Canned readiness, Full Disk Access, and Slack state for off-screen screenshots.
     var demoReadiness: HostReadiness? = nil
     var demoFullDiskAccess: Grant? = nil
+    var demoSlackStatus: SlackStatus? = nil
+    var demoSlackOwnerUserId: String? = nil
     var fdaDragOverride: PermissionDragTarget? = nil
     /// Called once Host mode and optional always-on toggles have been saved successfully.
     var onEnabled: (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
 
     @State private var readiness: HostReadiness?
     @State private var liveFullDiskAccess: Grant = .unknown
+    @State private var slackStatus: SlackStatus?
+    @State private var slackOwnerUserId: String?
     @State private var daemonRunningFallback: Bool?
     @State private var installedAgentsFallback: [AgentKind]?
     @State private var hasLoaded = false
@@ -46,6 +50,8 @@ struct HostModeSetupSheet: View {
         initialAutoRestore: Bool? = nil,
         demoReadiness: HostReadiness? = nil,
         demoFullDiskAccess: Grant? = nil,
+        demoSlackStatus: SlackStatus? = nil,
+        demoSlackOwnerUserId: String? = nil,
         fdaDragOverride: PermissionDragTarget? = nil,
         onEnabled: @escaping (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
     ) {
@@ -54,15 +60,23 @@ struct HostModeSetupSheet: View {
         self.initialAutoRestore = initialAutoRestore
         self.demoReadiness = demoReadiness
         self.demoFullDiskAccess = demoFullDiskAccess
+        self.demoSlackStatus = demoSlackStatus
+        self.demoSlackOwnerUserId = demoSlackOwnerUserId
         self.fdaDragOverride = fdaDragOverride
         self.onEnabled = onEnabled
-        let isDemo = demoReadiness != nil || demoFullDiskAccess != nil
+        let isDemo = demoReadiness != nil || demoFullDiskAccess != nil || demoSlackStatus != nil
         _readiness = State(initialValue: demoReadiness)
         _liveFullDiskAccess = State(initialValue: demoFullDiskAccess ?? .unknown)
+        _slackStatus = State(initialValue: demoSlackStatus)
+        _slackOwnerUserId = State(initialValue: demoSlackOwnerUserId)
         _hasLoaded = State(initialValue: isDemo)
         if let initialPreventSleep { _preventSleep = State(initialValue: initialPreventSleep) }
         if let initialAutoRestore { _autoRestoreOnBoot = State(initialValue: initialAutoRestore) }
         if isDemo { _flagsInitialized = State(initialValue: true) }
+    }
+
+    private var isDemo: Bool {
+        demoReadiness != nil || demoFullDiskAccess != nil || demoSlackStatus != nil
     }
 
     private var fdaDragTarget: PermissionDragTarget? {
@@ -81,7 +95,9 @@ struct HostModeSetupSheet: View {
             readiness: readiness,
             liveFullDiskAccess: liveFullDiskAccess,
             daemonRunning: daemonRunningFallback,
-            installedAgents: installedAgentsFallback
+            installedAgents: installedAgentsFallback,
+            slackStatus: slackStatus,
+            slackOwnerUserId: slackOwnerUserId
         )
     }
 
@@ -105,7 +121,7 @@ struct HostModeSetupSheet: View {
             footer
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 520)
         .tooltipLayer()
         .onAppear {
             if !flagsInitialized {
@@ -114,7 +130,7 @@ struct HostModeSetupSheet: View {
             }
         }
         .task(id: pollTrigger) {
-            guard demoReadiness == nil, demoFullDiskAccess == nil else { return }
+            guard !isDemo else { return }
             while !Task.isCancelled {
                 await refresh()
                 guard !Task.isCancelled else { break }
@@ -134,7 +150,7 @@ struct HostModeSetupSheet: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appActive = true
-            guard demoReadiness == nil, demoFullDiskAccess == nil else { return }
+            guard !isDemo else { return }
             pollTrigger += 1
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -253,8 +269,14 @@ struct HostModeSetupSheet: View {
                 }
             }
             if req.id == .fullDiskAccess, hasLoaded, !req.satisfied, let target = fdaDragTarget {
-                DraggablePermissionTargetView(target: target, style: .compact)
-                    .padding(.leading, 28)
+                DraggablePermissionTargetView(
+                    target: target,
+                    style: .card,
+                    onOpenSettings: {
+                        PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
+                    }
+                )
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 12)
@@ -267,10 +289,16 @@ struct HostModeSetupSheet: View {
     private func requirementAction(for req: HostModeGate.Requirement) -> some View {
         switch req.id {
         case .fullDiskAccess:
-            SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
-                NSWorkspace.shared.open(Opener.fullDiskAccessSettings)
+            if fdaDragTarget != nil {
+                Text(req.statusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.amberText(scheme))
+            } else {
+                SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
+                    PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
+                }
+                .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
             }
-            .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
 
         case .backgroundService:
             if startingDaemon {
@@ -286,6 +314,31 @@ struct HostModeSetupSheet: View {
             Text(req.statusText)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.amberText(scheme))
+
+        case .slackConnected:
+            if slackStatus?.keychainLocked == true {
+                SoftButton(title: L.t("Refresh", "刷新"), icon: Icons.refresh, prominent: true) {
+                    if !isDemo { pollTrigger += 1 }
+                }
+            } else {
+                let needsOwnerOnly = slackStatus?.connected == true
+                SoftButton(
+                    title: needsOwnerOnly
+                        ? L.t("Bind Owner", "绑定 Owner")
+                        : L.t("Connect Slack", "去连接 Slack"),
+                    icon: needsOwnerOnly ? "person.badge.key" : "link",
+                    prominent: true
+                ) {
+                    guard !isDemo else { return }
+                    SlackSetupWindow.show(
+                        model: model,
+                        initialOwnerId: slackOwnerUserId ?? slackStatus?.ownerUserId
+                    ) {
+                        pollTrigger += 1
+                    }
+                }
+                .disabled(model.client == nil && !isDemo)
+            }
         }
     }
 
@@ -431,7 +484,11 @@ struct HostModeSetupSheet: View {
         let client = model.client
 
         var freshReadiness: HostReadiness?
+        var freshSlackStatus: SlackStatus?
+        var freshSlackOwner: String?
         if let client {
+            async let slackStatusTask: SlackStatus? = try? client.slackStatus()
+            async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
             do {
                 freshReadiness = try await client.hostCheck()
             } catch is CancellationError {
@@ -440,6 +497,8 @@ struct HostModeSetupSheet: View {
                 guard !Task.isCancelled, gen == refreshGeneration else { return }
                 freshReadiness = nil
             }
+            freshSlackStatus = await slackStatusTask
+            freshSlackOwner = await slackOwnerTask
         }
         guard !Task.isCancelled, gen == refreshGeneration else { return }
 
@@ -448,6 +507,8 @@ struct HostModeSetupSheet: View {
         liveFullDiskAccess = fda.grant
         PermissionCenter.shared.syncFullDiskAccess(fda.grant)
         readiness = freshReadiness
+        slackStatus = freshSlackStatus
+        slackOwnerUserId = freshSlackOwner
 
         if let freshReadiness {
             if !flagsInitialized {

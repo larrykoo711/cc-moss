@@ -136,9 +136,7 @@ final class HotKeyCenter {
     }
 
     static func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.accessibilitySettings)
     }
 
     static func flag(_ k: TapKey) -> NSEvent.ModifierFlags {

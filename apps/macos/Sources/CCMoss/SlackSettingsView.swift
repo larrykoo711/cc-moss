@@ -20,7 +20,6 @@ struct SlackSettingsView: View {
     @State private var mossMode: MossMode = .steward
     @State private var loaded = false
 
-    @State private var showConnectSheet = false
     @State private var confirmingDisconnect = false
     @State private var confirmingRemoteHost = false
 
@@ -62,6 +61,7 @@ struct SlackSettingsView: View {
     private var shownCheck: SlackCheck { demo?.status ?? check }
     private var shownConfig: SlackConfigSnapshot { demo?.config ?? config }
     private var shownMossMode: MossMode { demo?.mossMode ?? mossMode }
+    private var isSlackConnected: Bool { shownCheck.status?.connected == true }
 
     private var effectiveOwnerId: String? {
         let configured = shownConfig.ownerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,9 +95,17 @@ struct SlackSettingsView: View {
                 Task { await refreshStatus() }
             }
         }
-        identityCard
-        presenceCard
-        remoteHostCard
+        if !isSlackConnected {
+            connectGuidanceStrip
+        }
+        VStack(alignment: .leading, spacing: 16) {
+            identityCard
+            presenceCard
+            remoteHostCard
+        }
+        .disabled(!isSlackConnected)
+        .opacity(isSlackConnected ? 1 : 0.45)
+        .allowsHitTesting(isSlackConnected)
         footerNote(L.t(
             "Off by default. Only your Owner can act, and destructive steps still ask.",
             "默认关闭。仅 Owner 可操作，不可逆动作仍会先问你。"
@@ -107,6 +115,12 @@ struct SlackSettingsView: View {
                 config = demo.config
                 mossMode = demo.mossMode
                 loaded = true
+            }
+        }
+        .onChange(of: isSlackConnected) { _, connected in
+            if !connected {
+                editingField = nil
+                draftError = nil
             }
         }
         .task(id: model.cliPath) {
@@ -134,16 +148,6 @@ struct SlackSettingsView: View {
         }
         .onDisappear {
             copyManifestTask?.cancel()
-        }
-        .sheet(isPresented: $showConnectSheet) {
-            SlackConnectSheet(
-                initialOwnerId: shownConfig.ownerUserId,
-                onCopyManifest: { copyManifest() },
-                onOpenSlackApps: { openSlackApps() },
-                onConnect: { botToken, appToken, ownerId in
-                    try await connectSlack(botToken: botToken, appToken: appToken, ownerId: ownerId)
-                }
-            )
         }
         .alert(L.t("Disconnect Slack?", "断开 Slack 连接？"), isPresented: $confirmingDisconnect) {
             Button(L.t("Disconnect", "断开连接"), role: .destructive) {
@@ -318,7 +322,7 @@ struct SlackSettingsView: View {
                 )
             } else {
                 SoftButton(title: L.t("Connect…", "连接…"), icon: "link", prominent: true) {
-                    if demo == nil { showConnectSheet = true }
+                    openSetupWizard()
                 }
                 .disabled(model.client == nil && demo == nil)
             }
@@ -432,6 +436,45 @@ struct SlackSettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var connectGuidanceStrip: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(L.t(
+                "Connect Slack first to unlock member access, away alerts, and remote Host control.",
+                "连上 Slack 后，下方成员权限、离开提醒与远程主人模式才会解锁。"
+            ))
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 10)
+            SoftButton(title: L.t("Start Setup", "开始连接"), icon: "link", prominent: true) {
+                openSetupWizard()
+            }
+            .disabled((model.client == nil && demo == nil) || shownCheck == .checking)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.05 : 0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func openSetupWizard() {
+        guard demo == nil else { return }
+        SlackSetupWindow.show(model: model, initialOwnerId: shownConfig.ownerUserId) {
+            Task { await reloadAll() }
         }
     }
 
@@ -996,15 +1039,6 @@ struct SlackSettingsView: View {
         NSWorkspace.shared.open(Self.slackAppsURL)
     }
 
-    private func connectSlack(botToken: String, appToken: String, ownerId: String?) async throws {
-        guard let client = model.client else {
-            throw MossClient.Failure.command(L.t("cc-moss not found", "没找到 cc-moss"))
-        }
-        try await client.connectSlack(botToken: botToken, appToken: appToken, ownerUserId: ownerId)
-        connectionMessage = (L.t("Connected to Slack.", "已成功连接到 Slack。"), true)
-        await reloadAll()
-    }
-
     private func disconnectSlack() {
         guard let client = model.client, !disconnecting else { return }
         disconnecting = true
@@ -1213,176 +1247,11 @@ private struct SlackKeychainLockedBanner: View {
     }
 }
 
-/// Native sheet wizard for entering Bot Token (`xoxb-`) and App-Level Token (`xapp-`) via SecureField.
-private struct SlackConnectSheet: View {
-    let initialOwnerId: String
-    let onCopyManifest: () -> Void
-    let onOpenSlackApps: () -> Void
-    let onConnect: (String, String, String?) async throws -> Void
-
-    @State private var botToken = ""
-    @State private var appToken = ""
-    @State private var ownerId = ""
-    @State private var copiedManifest = false
-    @State private var copyResetTask: Task<Void, Never>?
-    @State private var submitting = false
-    @State private var errorMessage: String?
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
-                BrandTile(.slack, size: 26)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L.t("Connect Slack", "连接 Slack"))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(L.t(
-                        "Credentials stay in macOS Keychain and are never saved as plain text.",
-                        "凭据只存在系统钥匙串里，不会保存为明文。"
-                    ))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            HStack(spacing: 8) {
-                SoftButton(
-                    title: copiedManifest ? L.t("1. Copied", "1. 已复制") : L.t("1. Copy Manifest", "1. 复制模板"),
-                    icon: copiedManifest ? Icons.copied : Icons.copy
-                ) {
-                    onCopyManifest()
-                    copyResetTask?.cancel()
-                    copiedManifest = true
-                    copyResetTask = Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        guard !Task.isCancelled else { return }
-                        copiedManifest = false
-                    }
-                }
-                SoftButton(title: L.t("2. Open Slack Apps", "2. 打开 Slack 后台"), icon: Icons.open) {
-                    onOpenSlackApps()
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                fieldBlock(
-                    label: "Bot Token",
-                    hint: L.t("Copy xoxb-… from OAuth & Permissions after installing.",
-                              "安装到工作区后，在 OAuth & Permissions 复制 xoxb-…")
-                ) {
-                    SecureFilledField(placeholder: "xoxb-…", text: $botToken, onSubmit: submit)
-                }
-
-                fieldBlock(
-                    label: "App Token",
-                    hint: L.t("Create xapp-… under Basic Information › App-Level Tokens.",
-                              "在 Basic Information › App-Level Tokens 生成 xapp-…")
-                ) {
-                    SecureFilledField(placeholder: "xapp-…", text: $appToken, onSubmit: submit)
-                }
-
-                fieldBlock(
-                    label: L.t("Owner (optional)", "Owner（选填）"),
-                    hint: L.t("Your Slack Member ID; can also be set later.",
-                              "你的 Slack 成员 ID，也可连上后再填。")
-                ) {
-                    FilledField(placeholder: "U0123456789", text: $ownerId, monospaced: true, onSubmit: submit)
-                }
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.amberText(scheme))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Spacer()
-                SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
-                    clearSecrets()
-                    dismiss()
-                }
-                .disabled(submitting)
-
-                if submitting {
-                    ProgressView().controlSize(.small).padding(.horizontal, 12)
-                } else {
-                    SoftButton(title: L.t("Connect", "连接"), icon: "link", prominent: true) {
-                        submit()
-                    }
-                    .disabled(botToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || appToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-        .padding(20)
-        .frame(width: 460)
-        .onAppear {
-            if ownerId.isEmpty { ownerId = initialOwnerId }
-        }
-        .onDisappear {
-            copyResetTask?.cancel()
-            clearSecrets()
-        }
-    }
-
-    private func fieldBlock<Field: View>(label: String, hint: String, @ViewBuilder field: () -> Field) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.system(size: 12, weight: .medium))
-            field()
-            Text(hint).font(.system(size: 11)).foregroundStyle(.tertiary)
-        }
-    }
-
-    private func submit() {
-        guard !submitting else { return }
-        let cleanBot = botToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanApp = appToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanOwner = ownerId.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard SlackPolicyGuard.isValidBotToken(cleanBot) else {
-            errorMessage = L.t("Bot Token must start with xoxb- and contain no spaces.",
-                               "Bot Token 必须以 xoxb- 开头且不含空格。")
-            return
-        }
-        guard SlackPolicyGuard.isValidAppToken(cleanApp) else {
-            errorMessage = L.t("App-Level Token must start with xapp- and contain no spaces.",
-                               "App-Level Token 必须以 xapp- 开头且不含空格。")
-            return
-        }
-        if !cleanOwner.isEmpty && !SlackPolicyGuard.isValidUserId(cleanOwner) {
-            errorMessage = L.t("Owner ID must start with U or W (8–16 uppercase letters/digits).",
-                               "Owner ID 必须以 U 或 W 开头（8–16 位大写字母或数字）。")
-            return
-        }
-
-        errorMessage = nil
-        submitting = true
-        Task {
-            do {
-                try await onConnect(cleanBot, cleanApp, cleanOwner.isEmpty ? nil : cleanOwner)
-                clearSecrets()
-                dismiss()
-            } catch {
-                errorMessage = AppModel.describe(error)
-            }
-            submitting = false
-        }
-    }
-
-    private func clearSecrets() {
-        botToken = ""
-        appToken = ""
-    }
-}
-
 /// Masked counterpart to `FilledField` so Slack tokens are never echoed in plain text.
-private struct SecureFilledField: View {
+struct SecureFilledField: View {
     let placeholder: String
     @Binding var text: String
+    var tint: Color? = nil
     var onSubmit: () -> Void = {}
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
@@ -1398,8 +1267,8 @@ private struct SecureFilledField: View {
             .background(RoundedRectangle(cornerRadius: 7).fill(Theme.selection(scheme).opacity(0.8)))
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(focused ? Theme.brand.opacity(0.7) : Theme.hairline(scheme),
-                                  lineWidth: focused ? 1.5 : 1)
+                    .strokeBorder(tint?.opacity(0.8) ?? (focused ? Theme.brand.opacity(0.7) : Theme.hairline(scheme)),
+                                  lineWidth: focused || tint != nil ? 1.5 : 1)
             )
             .animation(.easeOut(duration: 0.12), value: focused)
     }

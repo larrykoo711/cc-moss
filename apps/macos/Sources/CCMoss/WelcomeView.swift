@@ -41,7 +41,6 @@ struct WelcomeView: View {
     @State private var asking = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openWindow) private var openWindow
 
     static let size = CGSize(width: 760, height: 560)
 
@@ -643,7 +642,10 @@ struct WelcomeView: View {
             }
         case .accessibility:
             HotKeyCenter.shared.askForAccessibility()
-            HotKeyCenter.openAccessibilitySettings()
+            PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                url: Opener.accessibilitySettings,
+                preferredWindow: WelcomeWindow.currentWindow
+            )
         }
     }
 
@@ -682,7 +684,7 @@ struct WelcomeView: View {
                 SoftButton(title: L.t("Connect Slack…", "连接 Slack…"),
                            icon: "bubble.left.and.bubble.right") {
                     WelcomeSound.finish()
-                    openSlackSettings()
+                    openSlackWizard()
                 }
             } else if pending != nil, !connecting, !asking {
                 Button(L.t("Later", "以后再说")) { move(forward: true) { $0.skipStep() } }
@@ -712,10 +714,10 @@ struct WelcomeView: View {
         }
     }
 
-    private func openSlackSettings() {
-        SettingsView.show(.slack)
-        openWindow(id: "settings")
-        SettingsWindow.bringToFront()
+    private func openSlackWizard() {
+        SlackSetupWindow.show(model: model) {
+            Task { await model.refreshMossStatus() }
+        }
         close(openPanel: false)
     }
 
@@ -1073,7 +1075,12 @@ private struct StartupChoice: View {
                                 }
                             } else {
                                 SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
-                                    if live { NSWorkspace.shared.open(Opener.fullDiskAccessSettings) }
+                                    if live {
+                                        PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                                            url: Opener.fullDiskAccessSettings,
+                                            preferredWindow: WelcomeWindow.currentWindow
+                                        )
+                                    }
                                 }
                                 .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
                             }
@@ -1219,6 +1226,7 @@ enum WelcomeWindow {
     /// While the welcome is up, the shortcut proves itself here instead of opening the panel.
     static var onShortcut: (() -> Void)?
     static var isShown: Bool { window != nil }
+    static var currentWindow: NSWindow? { window }
 
     static func show(model: AppModel) {
         if let window {

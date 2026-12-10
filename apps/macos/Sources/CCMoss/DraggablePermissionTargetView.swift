@@ -65,19 +65,21 @@ enum PermissionDragCache {
     }
 }
 
-/// Reusable drag-to-System-Settings tray showing a high-resolution icon for
-/// `cc-moss.app` (Accessibility) or the canonical daemon executable (Full Disk
-/// Access), exporting a standard `public.file-url` via `.onDrag`.
+/// Tactile drag-to-System-Settings stage showing the coral `cc-moss` app icon
+/// on an elevated pedestal with a subtle leftward drag cue, exporting a
+/// standard `public.file-url` via `.onDrag`.
 struct DraggablePermissionTargetView: View {
     enum Style {
-        /// Standard tray embedded beneath a `PermissionRow` in Settings.
+        /// Hero Drag Stage for Settings › Permissions and Host Mode setup.
         case card
-        /// Tight single-strip tray (≤ 40 pt tall) for Welcome & Host setup sheet.
+        /// Sleek compact stage for Welcome Step 5 and Step 6 (760×560 frame).
         case compact
     }
 
     let target: PermissionDragTarget
     var style: Style = .card
+    /// Optional action rendered directly inside Step 1 of the `.card` guide.
+    var onOpenSettings: (() -> Void)? = nil
     var fallbackTitle: String? = nil
     var fallbackAction: (() -> Void)? = nil
 
@@ -96,57 +98,197 @@ struct DraggablePermissionTargetView: View {
                 EmptyView()
             }
         case let .draggable(url):
-            draggableTray(for: url)
+            switch style {
+            case .card:
+                heroCardStage(for: url)
+            case .compact:
+                compactStage(for: url)
+            }
         }
     }
 
-    private func draggableTray(for url: URL) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        let restingFill = scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.035)
-        let compact = style == .compact
-        let iconSize: CGFloat = compact ? 22 : 28
+    // MARK: - Hero Drag Stage (.card)
 
-        return HStack(spacing: compact ? 8 : 10) {
-            GripDots(compact: compact, hovering: hovering)
-                .accessibilityHidden(true)
+    private func heroCardStage(for url: URL) -> some View {
+        let stageShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let stageFill = scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
 
-            targetIcon(for: url, size: iconSize)
-                .accessibilityHidden(true)
+        return HStack(alignment: .center, spacing: 14) {
+            // Left focal pedestal: draggable coral app icon + leftward drag cue.
+            HStack(spacing: 6) {
+                DragCueHint(hovering: hovering, compact: false)
 
-            VStack(alignment: .leading, spacing: compact ? 1 : 1.5) {
+                VStack(spacing: 5) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Theme.raised(scheme))
+                            .shadow(
+                                color: .black.opacity(scheme == .dark ? (hovering ? 0.48 : 0.30) : (hovering ? 0.14 : 0.08)),
+                                radius: hovering ? 10 : 5,
+                                y: hovering ? 4 : 2
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(
+                                        hovering ? Theme.brand.opacity(0.62) : Theme.hairline(scheme),
+                                        lineWidth: hovering ? 1.5 : 0.75
+                                    )
+                            )
+
+                        targetIcon(for: url, size: 48)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(width: 62, height: 62)
+                    .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
+                    .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.76), value: hovering)
+
+                    Text(target.displayName())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.leading, 2)
+            .contentShape(Rectangle())
+            .cursor(.openHand)
+            .delayedHover(HoverTiming.control, animation: reduceMotion ? nil : .easeOut(duration: 0.14)) { inside in
+                hovering = inside
+            }
+            .onDrag {
+                target.makeItemProvider() ?? NSItemProvider()
+            } preview: {
+                dragPreview(for: url)
+            }
+            .tip(Grouping.tilde(url.path, home: NSHomeDirectory()))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(target.displayName())
+            .accessibilityHint(target.accessibilityHint())
+
+            // Right side: clean numbered 2-step guide.
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .top, spacing: 8) {
+                    stepBadge(1, highlighted: false)
+                        .padding(.top, 0.5)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L.t(
+                            "Open System Settings (windows arrange side by side)",
+                            "打开系统设置（窗口会自动并排）"
+                        ))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        if let onOpenSettings {
+                            SoftButton(
+                                title: L.t("Open System Settings", "打开系统设置"),
+                                icon: Icons.open,
+                                prominent: true,
+                                action: onOpenSettings
+                            )
+                        }
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 8) {
+                    stepBadge(2, highlighted: hovering)
+                        .padding(.top, 0.5)
+                    Text(L.t(
+                        "Drag the icon into the list and turn the switch on",
+                        "按住左侧图标，拖进列表并打开开关"
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(stageShape.fill(stageFill))
+        .overlay(
+            stageShape.strokeBorder(
+                hovering ? Theme.brand.opacity(0.38) : Theme.hairline(scheme),
+                lineWidth: hovering ? 1 : 0.75
+            )
+        )
+    }
+
+    private func stepBadge(_ number: Int, highlighted: Bool) -> some View {
+        ZStack {
+            Circle()
+                .fill(highlighted
+                      ? Theme.brand.opacity(scheme == .dark ? 0.26 : 0.16)
+                      : Color.primary.opacity(scheme == .dark ? 0.09 : 0.065))
+            Text("\(number)")
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(highlighted ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
+        }
+        .frame(width: 19, height: 19)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Sleek Compact Stage (.compact — Welcome Steps 5 & 6)
+
+    private func compactStage(for url: URL) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let restingFill = scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.032)
+
+        return HStack(alignment: .center, spacing: 9) {
+            HStack(spacing: 4) {
+                DragCueHint(hovering: hovering, compact: true)
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Theme.raised(scheme))
+                        .shadow(
+                            color: .black.opacity(scheme == .dark ? (hovering ? 0.42 : 0.25) : (hovering ? 0.13 : 0.07)),
+                            radius: hovering ? 6 : 3,
+                            y: hovering ? 2.5 : 1
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    hovering ? Theme.brand.opacity(0.58) : Theme.hairline(scheme),
+                                    lineWidth: hovering ? 1.25 : 0.5
+                                )
+                        )
+                    targetIcon(for: url, size: 36)
+                        .accessibilityHidden(true)
+                }
+                .frame(width: 42, height: 42)
+                .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: hovering)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
                 Text(target.displayName())
-                    .font(.system(size: compact ? 11.5 : 12.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(target.dragInstruction(compact: compact))
-                    .font(.system(size: compact ? 10.5 : 11.5))
-                    .foregroundStyle(Theme.caption)
-                    .lineLimit(1)
+                Text(L.t(
+                    "Drag icon into System Settings and turn it on",
+                    "按住图标拖进左侧系统设置并打开开关"
+                ))
+                .font(.system(size: 10.5))
+                .foregroundStyle(hovering ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.caption))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer(minLength: compact ? 6 : 8)
-
-            Image(systemName: Icons.open)
-                .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
-                .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.tertiary))
-                .accessibilityHidden(true)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, compact ? 9 : 10)
-        .padding(.vertical, compact ? 5 : 8)
-        .frame(
-            maxWidth: .infinity,
-            minHeight: compact ? 34 : 44,
-            maxHeight: compact ? 38 : nil,
-            alignment: .leading
-        )
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(hovering ? Theme.selection(scheme) : restingFill))
-        .overlay {
-            if hovering {
-                shape.strokeBorder(Theme.brand.opacity(0.45), lineWidth: 1)
-            } else {
-                shape.strokeBorder(Theme.hairline(scheme), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-            }
-        }
+        .overlay(
+            shape.strokeBorder(
+                hovering ? Theme.brand.opacity(0.48) : Theme.hairline(scheme),
+                lineWidth: hovering ? 1 : 0.75
+            )
+        )
         .contentShape(shape)
         .cursor(.openHand)
         .delayedHover(HoverTiming.control, animation: reduceMotion ? nil : .easeOut(duration: 0.14)) { inside in
@@ -163,23 +305,25 @@ struct DraggablePermissionTargetView: View {
         .accessibilityHint(target.accessibilityHint())
     }
 
+    // MARK: - Drag Preview & Fallback
+
     private func dragPreview(for url: URL) -> some View {
-        HStack(spacing: 8) {
-            targetIcon(for: url, size: 26)
+        VStack(spacing: 6) {
+            targetIcon(for: url, size: 52)
             Text(target.displayName())
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .fill(Theme.raised(scheme))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Theme.brand.opacity(0.45), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Theme.brand.opacity(0.50), lineWidth: 1)
         )
     }
 
@@ -220,48 +364,84 @@ struct DraggablePermissionTargetView: View {
     }
 }
 
-/// 2×3 drag grip dots matching macOS drag handle affordances.
-private struct GripDots: View {
-    let compact: Bool
+/// Subtle leftward chevron motion cue pointing toward macOS System Settings on
+/// the left. Uses pure SwiftUI `.animation` (zero background `Timer`s), pauses
+/// cleanly on hover, and stays static when Reduce Motion is enabled.
+private struct DragCueHint: View {
     let hovering: Bool
+    let compact: Bool
+    @State private var gliding = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var shouldAnimate: Bool {
+        !reduceMotion && !hovering
+    }
 
     var body: some View {
-        let dot: CGFloat = compact ? 1.8 : 2.1
-        let gap: CGFloat = compact ? 2.0 : 2.3
-        let color = Color.secondary.opacity(hovering ? 0.78 : 0.42)
-        VStack(spacing: gap) {
-            ForEach(0..<3, id: \.self) { _ in
-                HStack(spacing: gap) {
-                    Circle().fill(color).frame(width: dot, height: dot)
-                    Circle().fill(color).frame(width: dot, height: dot)
-                }
+        HStack(spacing: compact ? -2.5 : -2) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
+                .opacity(hovering ? 0.95 : (gliding ? 0.92 : 0.34))
+            Image(systemName: "chevron.left")
+                .font(.system(size: compact ? 8.5 : 9.5, weight: .bold))
+                .opacity(hovering ? 0.55 : (gliding ? 0.40 : 0.78))
+        }
+        .foregroundStyle(Theme.brand.opacity(hovering ? 1.0 : 0.85))
+        .offset(x: shouldAnimate && gliding ? (compact ? -3.5 : -4.5) : 0)
+        .frame(width: compact ? 13 : 16)
+        .onAppear { syncAnimation() }
+        .onDisappear { gliding = false }
+        .onChange(of: shouldAnimate) { _, _ in syncAnimation() }
+        .accessibilityHidden(true)
+    }
+
+    private func syncAnimation() {
+        if shouldAnimate {
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
+                gliding = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                gliding = false
             }
         }
-        .frame(width: dot * 2 + gap, height: dot * 3 + gap * 2)
     }
 }
 
-/// Static Continuum app-icon tile used only for synthetic demo overrides when
-/// `/Applications/cc-moss.app` is not present on disk during off-screen renders.
+/// Coral `#FF5A36 → #DF4222` rounded-square app icon with crisp white `∞`
+/// Continuum glyph matching the real `cc-moss.app` icon for demo/fallback views.
 private struct StaticAppIconBadge: View {
     let size: CGFloat
 
+    private static let coralTop = Color(red: 0xFF / 255.0, green: 0x5A / 255.0, blue: 0x36 / 255.0)
+    private static let coralBottom = Color(red: 0xDF / 255.0, green: 0x42 / 255.0, blue: 0x22 / 255.0)
+
     var body: some View {
+        let radius = size * 0.225
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(LinearGradient(
-                    colors: [Color(red: 0.16, green: 0.17, blue: 0.19), Color(red: 0.07, green: 0.07, blue: 0.09)],
+                    colors: [Self.coralTop, Self.coralBottom],
                     startPoint: .top,
                     endPoint: .bottom
                 ))
                 .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.28), Color.white.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
                 )
+
             Continuum(phase: 0.25)
-                .stroke(style: StrokeStyle(lineWidth: max(1.6, size * 0.085), lineCap: .round, lineJoin: .round))
-                .foregroundStyle(Theme.brand)
-                .frame(width: size * 0.72, height: size * 0.72)
+                .stroke(style: StrokeStyle(lineWidth: max(2.0, size * 0.095), lineCap: .round, lineJoin: .round))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.14), radius: 1, y: 0.5)
+                .frame(width: size * 0.70, height: size * 0.70)
         }
         .frame(width: size, height: size)
     }

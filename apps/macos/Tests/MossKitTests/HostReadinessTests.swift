@@ -210,20 +210,38 @@ private actor HostCheckThrowingRunner: CommandRunner {
             ]
         )
 
-        // All mandatory checks pass -> gate is ready even though power & filevault warn.
-        let gateOk = HostModeGate.evaluate(readiness: readyWithOptionalWarns, liveFullDiskAccess: .allowed, lang: .zh)
+        let readySlack = SlackStatus(
+            connected: true,
+            workspaceName: "demo-workspace",
+            ownerUserId: "U0123456789"
+        )
+
+        // All 4 mandatory checks pass -> gate is ready even though power & filevault warn.
+        let gateOk = HostModeGate.evaluate(
+            readiness: readyWithOptionalWarns,
+            liveFullDiskAccess: .allowed,
+            slackStatus: readySlack,
+            lang: .zh
+        )
         #expect(gateOk.isReady)
+        #expect(gateOk.requirements.count == 4)
         #expect(gateOk.missingRequirements.isEmpty)
         #expect(gateOk.footerSummary(lang: .zh) == "已全部就绪，可以开启")
         #expect(gateOk.footerSummary(lang: .en) == "All set, ready to turn on")
         #expect(gateOk.advisories.count == 2)
         #expect(gateOk.advisories.first(where: { $0.id == "power" })?.powerCommand == "sudo pmset -a sleep 0 autorestart 1 womp 1")
         #expect(gateOk.requirements.first(where: { $0.id == .codingAssistant })?.statusText == "Claude Code、Antigravity")
+        #expect(gateOk.requirements.first(where: { $0.id == .slackConnected })?.statusText == "demo-workspace")
 
         // Missing Full Disk Access -> blocked.
         var noFda = readyWithOptionalWarns
         noFda.checks = noFda.checks.map { $0.id == "full_disk_access" ? .init(id: "full_disk_access", status: .warn, summary: "denied") : $0 }
-        let gateNoFda = HostModeGate.evaluate(readiness: noFda, liveFullDiskAccess: .denied, lang: .zh)
+        let gateNoFda = HostModeGate.evaluate(
+            readiness: noFda,
+            liveFullDiskAccess: .denied,
+            slackStatus: readySlack,
+            lang: .zh
+        )
         #expect(!gateNoFda.isReady)
         #expect(gateNoFda.missingRequirements.map(\.id) == [.fullDiskAccess])
         #expect(gateNoFda.footerSummary(lang: .zh) == "还有 1 项未就绪")
@@ -231,7 +249,12 @@ private actor HostCheckThrowingRunner: CommandRunner {
         // Documents blocked even when FDA ok -> blocked.
         var noDocs = readyWithOptionalWarns
         noDocs.checks = noDocs.checks.map { $0.id == "documents_access" ? .init(id: "documents_access", status: .warn, summary: "denied") : $0 }
-        let gateNoDocs = HostModeGate.evaluate(readiness: noDocs, liveFullDiskAccess: .allowed, lang: .en)
+        let gateNoDocs = HostModeGate.evaluate(
+            readiness: noDocs,
+            liveFullDiskAccess: .allowed,
+            slackStatus: readySlack,
+            lang: .en
+        )
         #expect(!gateNoDocs.isReady)
         #expect(gateNoDocs.missingRequirements.map(\.id) == [.fullDiskAccess])
         #expect(gateNoDocs.footerSummary(lang: .en) == "1 item still needed")
@@ -239,38 +262,124 @@ private actor HostCheckThrowingRunner: CommandRunner {
         // Daemon stopped -> blocked.
         var noDaemon = readyWithOptionalWarns
         noDaemon.checks = noDaemon.checks.map { $0.id == "daemon_launchd" ? .init(id: "daemon_launchd", status: .warn, summary: "not running") : $0 }
-        let gateNoDaemon = HostModeGate.evaluate(readiness: noDaemon, liveFullDiskAccess: .allowed, lang: .en)
+        let gateNoDaemon = HostModeGate.evaluate(
+            readiness: noDaemon,
+            liveFullDiskAccess: .allowed,
+            slackStatus: readySlack,
+            lang: .en
+        )
         #expect(!gateNoDaemon.isReady)
         #expect(gateNoDaemon.missingRequirements.map(\.id) == [.backgroundService])
 
         // No coding assistant -> blocked.
         var noAgents = readyWithOptionalWarns
         noAgents.checks = noAgents.checks.map { $0.id == "agents" ? .init(id: "agents", status: .warn, summary: "missing") : $0 }
-        let gateNoAgents = HostModeGate.evaluate(readiness: noAgents, liveFullDiskAccess: .allowed, lang: .en)
+        let gateNoAgents = HostModeGate.evaluate(
+            readiness: noAgents,
+            liveFullDiskAccess: .allowed,
+            slackStatus: readySlack,
+            lang: .en
+        )
         #expect(!gateNoAgents.isReady)
         #expect(gateNoAgents.missingRequirements.map(\.id) == [.codingAssistant])
 
-        // Fallback when hostCheck is unavailable (nil): uses live FDA + daemon + installedAgents.
+        // Fallback when hostCheck is unavailable (nil): uses live FDA + daemon + installedAgents + Slack.
         let fallbackReady = HostModeGate.evaluate(
             readiness: nil,
             liveFullDiskAccess: .allowed,
             daemonRunning: true,
             installedAgents: [.agy],
+            slackStatus: SlackStatus(connected: true),
+            slackOwnerUserId: "W0123456789",
             lang: .en
         )
         #expect(fallbackReady.isReady)
         #expect(fallbackReady.requirements.first(where: { $0.id == .codingAssistant })?.statusText == "Antigravity")
+        #expect(fallbackReady.requirements.first(where: { $0.id == .slackConnected })?.statusText == "Connected")
 
         let fallbackBlocked = HostModeGate.evaluate(
             readiness: nil,
             liveFullDiskAccess: .denied,
             daemonRunning: false,
             installedAgents: [],
+            slackStatus: nil,
             lang: .zh
         )
         #expect(!fallbackBlocked.isReady)
-        #expect(fallbackBlocked.missingRequirements.count == 3)
-        #expect(fallbackBlocked.footerSummary(lang: .zh) == "还有 3 项未就绪")
+        #expect(fallbackBlocked.missingRequirements.count == 4)
+        #expect(fallbackBlocked.footerSummary(lang: .zh) == "还有 4 项未就绪")
+    }
+
+    @Test func hostModeGateEnforcesMandatorySlackAndOwnerStates() {
+        let base = HostReadiness(
+            mode: .steward,
+            checks: [
+                .init(id: "daemon_launchd", status: .ok, summary: "running"),
+                .init(id: "full_disk_access", status: .ok, summary: "allowed"),
+                .init(id: "documents_access", status: .ok, summary: "allowed"),
+                .init(id: "agents", status: .ok, summary: "claude", detail: "claude=/usr/local/bin/claude"),
+            ]
+        )
+
+        // 1. Nil Slack status -> fail-closed.
+        let nilSlack = HostModeGate.evaluate(readiness: base, liveFullDiskAccess: .allowed, slackStatus: nil, lang: .zh)
+        #expect(!nilSlack.isReady)
+        let nilReq = nilSlack.requirements.first { $0.id == .slackConnected }
+        #expect(nilReq?.satisfied == false)
+        #expect(nilReq?.statusText == "未连接")
+        #expect(nilReq?.reason != nil)
+
+        // 2. Disconnected even when owner is configured -> fail-closed.
+        let disconnected = HostModeGate.evaluate(
+            readiness: base,
+            liveFullDiskAccess: .allowed,
+            slackStatus: SlackStatus(connected: false, ownerUserId: "U0123456789"),
+            slackOwnerUserId: "U0123456789",
+            lang: .en
+        )
+        #expect(!disconnected.isReady)
+        let disReq = disconnected.requirements.first { $0.id == .slackConnected }
+        #expect(disReq?.statusText == "Not connected")
+
+        // 3. Keychain locked -> specific unlock message.
+        let locked = HostModeGate.evaluate(
+            readiness: base,
+            liveFullDiskAccess: .allowed,
+            slackStatus: SlackStatus(connected: false, ownerUserId: "U0123456789", keychainLocked: true),
+            lang: .zh
+        )
+        #expect(!locked.isReady)
+        let lockedReq = locked.requirements.first { $0.id == .slackConnected }
+        #expect(lockedReq?.statusText == "钥匙串已锁定")
+        #expect(lockedReq?.reason?.contains("钥匙串") == true)
+
+        // 4. Connected without Owner or with malformed Owner ID -> fail-closed.
+        for badOwner in [nil, "", "   ", "@alice", "C0123456789"] as [String?] {
+            let noOwner = HostModeGate.evaluate(
+                readiness: base,
+                liveFullDiskAccess: .allowed,
+                slackStatus: SlackStatus(connected: true, workspaceName: "demo-ws", ownerUserId: badOwner),
+                slackOwnerUserId: badOwner,
+                lang: .en
+            )
+            #expect(!noOwner.isReady)
+            let req = noOwner.requirements.first { $0.id == .slackConnected }
+            #expect(req?.statusText == "Owner needed")
+        }
+
+        // 5. Connected + valid owner via slackOwnerUserId config override -> ready.
+        let viaConfigOwner = HostModeGate.evaluate(
+            readiness: base,
+            liveFullDiskAccess: .allowed,
+            slackStatus: SlackStatus(connected: true, workspaceName: "demo-ws", ownerUserId: nil),
+            slackOwnerUserId: "  U0123456789  ",
+            lang: .zh
+        )
+        #expect(viaConfigOwner.isReady)
+        let okReq = viaConfigOwner.requirements.first { $0.id == .slackConnected }
+        #expect(okReq?.satisfied == true)
+        #expect(okReq?.statusText == "demo-ws")
+        #expect(okReq?.reason == nil)
     }
 
     @Test func hostReadinessPresenterHidesKeepAwakeAndEliminatesAllJargon() {

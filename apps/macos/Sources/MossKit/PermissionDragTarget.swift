@@ -86,6 +86,13 @@ public struct PermissionDragTarget: Equatable, Sendable {
                     isAppBundleTarget: true
                 )
             }
+            if let enclosingBundle = enclosingAppBundle(forExecutable: resolvedCLI, fileManager: fileManager) {
+                return PermissionDragTarget(
+                    kind: .fullDiskAccess,
+                    availability: .draggable(enclosingBundle),
+                    isAppBundleTarget: true
+                )
+            }
             return PermissionDragTarget(
                 kind: .fullDiskAccess,
                 availability: .draggable(resolvedCLI),
@@ -131,6 +138,15 @@ public struct PermissionDragTarget: Equatable, Sendable {
         guard fileManager.fileExists(atPath: resolved.path, isDirectory: &isDir) else { return nil }
         guard isDir.boolValue, resolved.pathExtension.lowercased() == "app" else { return nil }
         return resolved
+    }
+
+    private static func enclosingAppBundle(forExecutable url: URL, fileManager: FileManager) -> URL? {
+        let macOSDir = url.deletingLastPathComponent()
+        guard macOSDir.lastPathComponent == "MacOS" else { return nil }
+        let contentsDir = macOSDir.deletingLastPathComponent()
+        guard contentsDir.lastPathComponent == "Contents" else { return nil }
+        let appDir = contentsDir.deletingLastPathComponent()
+        return canonicalAppBundle(appDir, fileManager: fileManager)
     }
 
     private static func normalizedComponents(of url: URL) -> [String] {

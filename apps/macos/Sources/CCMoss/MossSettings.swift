@@ -610,7 +610,7 @@ private struct MossTccBanner: View {
             Spacer(minLength: 10)
             SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
                 if !demo {
-                    NSWorkspace.shared.open(Opener.fullDiskAccessSettings)
+                    PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
                 }
             }
             .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
@@ -834,7 +834,9 @@ private struct HostReadinessCard: View {
         switch action {
         case .openFullDiskAccess:
             SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
-                if !demo { NSWorkspace.shared.open(Opener.fullDiskAccessSettings) }
+                if !demo {
+                    PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
+                }
             }
             .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
 

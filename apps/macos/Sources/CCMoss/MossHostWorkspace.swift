@@ -37,7 +37,12 @@ struct MossHostWorkspace: View {
                     if let rhythm = modelCard.rhythm {
                         MossRhythmChartCard(rhythm: rhythm)
                     }
-                    MossSubsystemGrid(signals: modelCard.signals)
+                    MossSubsystemGrid(signals: modelCard.signals) { signal in
+                        guard signal.id == "slack", signal.tone != .ok else { return }
+                        SlackSetupWindow.show(model: model) {
+                            Task { await model.refreshMossStatus() }
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
@@ -711,6 +716,7 @@ private struct MossRhythmChartCard: View {
 
 private struct MossSubsystemGrid: View {
     let signals: [MossHostCard.Signal]
+    var onSelectSignal: (MossHostCard.Signal) -> Void = { _ in }
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -720,7 +726,11 @@ private struct MossSubsystemGrid: View {
     var body: some View {
         LazyVGrid(columns: columns, spacing: 10) {
             ForEach(signals) { signal in
-                MossSubsystemTile(signal: signal)
+                let tappable = signal.id == "slack" && signal.tone != .ok
+                MossSubsystemTile(
+                    signal: signal,
+                    onTap: tappable ? { onSelectSignal(signal) } : nil
+                )
             }
         }
     }
@@ -728,21 +738,57 @@ private struct MossSubsystemGrid: View {
 
 private struct MossSubsystemTile: View {
     let signal: MossHostCard.Signal
+    var onTap: (() -> Void)? = nil
+    @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
     private var tileFill: Color {
-        scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
+        if onTap != nil, hovering {
+            return Theme.selection(scheme)
+        }
+        return scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme)
     }
 
     private var tileBorder: Color {
+        if onTap != nil, hovering {
+            return Theme.brand.opacity(scheme == .dark ? 0.45 : 0.38)
+        }
         switch signal.tone {
-        case .warn: Theme.amber.opacity(scheme == .dark ? 0.32 : 0.35)
-        case .error: Theme.red.opacity(scheme == .dark ? 0.35 : 0.35)
-        default: scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
+        case .warn: return Theme.amber.opacity(scheme == .dark ? 0.32 : 0.35)
+        case .error: return Theme.red.opacity(scheme == .dark ? 0.35 : 0.35)
+        default: return scheme == .dark ? Color.white.opacity(0.09) : Theme.hairline(scheme)
         }
     }
 
+    private var tooltipText: String {
+        if onTap != nil {
+            return L.t("\(signal.name) · Click to set up Slack", "\(signal.name) · 点击打开 Slack 连接向导")
+        }
+        return "\(signal.name) · \(signal.primary) — \(signal.summary)"
+    }
+
     var body: some View {
+        if let onTap {
+            Button(action: onTap) {
+                tileContent
+            }
+            .buttonStyle(PressStyle())
+            .focusable(false)
+            .handCursor()
+            .delayedHover { inside in
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+            .tip(tooltipText)
+            .accessibilityLabel("\(signal.name), \(signal.primary), \(signal.summary), \(signal.trailing)")
+        } else {
+            tileContent
+                .tip(tooltipText)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(signal.name), \(signal.primary), \(signal.summary), \(signal.trailing)")
+        }
+    }
+
+    private var tileContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 ZStack {
@@ -799,10 +845,8 @@ private struct MossSubsystemTile: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(tileBorder, lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .shadow(color: .black.opacity(scheme == .dark ? 0.0 : 0.03), radius: 6, y: 1.5)
-        .tip("\(signal.name) · \(signal.primary) — \(signal.summary)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(signal.name), \(signal.primary), \(signal.summary), \(signal.trailing)")
     }
 
     private var badge: some View {

@@ -116,7 +116,7 @@ final class PermissionCenter {
 
     static func allowAccessibility() {
         HotKeyCenter.shared.askForAccessibility()
-        HotKeyCenter.openAccessibilitySettings()
+        PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.accessibilitySettings)
     }
 
     /// Runs `AEDeterminePermissionToAutomateTarget` off `@MainActor` so it never blocks UI rendering.
@@ -181,8 +181,8 @@ struct PermissionsSettings: View {
                 }
             }
         }
-        Text(L.t("After an update, Accessibility can look ticked yet do nothing: cc-moss isn't signed with an Apple developer ID yet, so macOS sees each version as a new app. Click Allow and tick it once more; cc-moss clears the old entry first.",
-                 "升级后，辅助功能可能看着是勾上的，其实不起作用：cc-moss 还没有 Apple 开发者签名，macOS 把每个新版本都当成新 App。点「去允许」再勾一次就好，旧的那条 cc-moss 会先清掉。"))
+        Text(L.t("If a permission stops responding after an update, click Allow to open System Settings and toggle cc-moss off and on once.",
+                 "如果升级后某项权限没有生效，点「去允许」打开系统设置，把 cc-moss 关一次再打开就好。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -391,7 +391,7 @@ struct PermissionRow: View {
             .tip(L.t("System Settings › Notifications", "系统设置 › 通知"))
         case (.fullDiskAccess, let g) where g != .allowed:
             SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: needed) {
-                NSWorkspace.shared.open(Opener.fullDiskAccessSettings)
+                PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
             }
             .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
         case (.filesAndFolders, .denied):

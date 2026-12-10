@@ -61,7 +61,16 @@ public struct Changelog: Equatable, Sendable {
     }
 
     public func entry(for version: String) -> ChangelogEntry? {
-        versions.first { $0.version == version }
+        if let exact = versions.first(where: { $0.version == version }) {
+            return exact
+        }
+        guard let target = VersionMatch.parse(version), target.count >= 2 else {
+            return nil
+        }
+        return versions.first { item in
+            guard let parsed = VersionMatch.parse(item.version), parsed.count >= 2 else { return false }
+            return parsed[0] == target[0] && parsed[1] == target[1]
+        }
     }
 }
 
@@ -143,8 +152,12 @@ public enum UpdateTips {
     /// just remembers; a version without an entry (a dev build) shows nothing.
     public static func whatsNew(app: String, lastSeen: String?, changelog: Changelog?) -> (show: ChangelogEntry?, remember: String?) {
         guard VersionMatch.parse(app) != nil, app != lastSeen else { return (nil, nil) }
-        guard lastSeen != nil else { return (nil, app) }
-        return (changelog?.entry(for: app), app)
+        guard let lastSeen else { return (nil, app) }
+        guard let entry = changelog?.entry(for: app) else { return (nil, app) }
+        if entry.version != app, changelog?.entry(for: lastSeen)?.version == entry.version {
+            return (nil, app)
+        }
+        return (entry, app)
     }
 
     /// The card wins over the bar for that open.

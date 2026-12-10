@@ -139,6 +139,87 @@ import UniformTypeIdentifiers
         #expect(!sibling.isAppBundleTarget)
     }
 
+    @Test func normalizesEmbeddedCcMossCliAndLocalBinSymlinkToAppBundle() throws {
+        let fm = FileManager.default
+        let root = try makeSandbox()
+        defer { try? fm.removeItem(at: root) }
+
+        let appBundle = root.appendingPathComponent("Applications/cc-moss.app", isDirectory: true)
+        try makeFakeApp(at: appBundle)
+        let embeddedCli = appBundle.appendingPathComponent("Contents/MacOS/cc-moss-cli")
+        try makeExecutable(at: embeddedCli)
+
+        let localBinLink = root.appendingPathComponent(".local/bin/cc-moss")
+        try fm.createDirectory(at: localBinLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: localBinLink, withDestinationURL: embeddedCli)
+
+        let expectedBundle = appBundle.resolvingSymlinksInPath().standardizedFileURL
+
+        // Direct embedded `cc-moss.app/Contents/MacOS/cc-moss-cli` resolves to `cc-moss.app`.
+        for bundle in [appBundle, nil] as [URL?] {
+            let direct = PermissionDragTarget.resolve(
+                for: .fullDiskAccess,
+                bundleURL: bundle,
+                cliPath: embeddedCli.path,
+                fileManager: fm
+            )
+            #expect(direct.availability == .draggable(expectedBundle))
+            #expect(direct.isAppBundleTarget)
+
+            // `~/.local/bin/cc-moss` symlink -> `cc-moss.app/Contents/MacOS/cc-moss-cli` resolves to `cc-moss.app`.
+            let viaLocalBin = PermissionDragTarget.resolve(
+                for: .fullDiskAccess,
+                bundleURL: bundle,
+                cliPath: localBinLink.path,
+                fileManager: fm
+            )
+            #expect(viaLocalBin.availability == .draggable(expectedBundle))
+            #expect(viaLocalBin.isAppBundleTarget)
+        }
+    }
+
+    @Test func permissionWindowLayoutRightDocksAcrossDisplays() {
+        // Standard 1440×900 display (visibleFrame excludes 25pt menu bar + 40pt Dock).
+        let standardFrame = CGRect(x: 0, y: 40, width: 1440, height: 835)
+        let standardOrigin = PermissionWindowLayout.rightDockedOrigin(
+            windowSize: CGSize(width: 820, height: 560),
+            visibleFrame: standardFrame
+        )
+        #expect(standardOrigin.x == 592)
+        #expect(standardOrigin.y == standardFrame.midY - 280 + 12)
+        #expect(standardOrigin.x >= standardFrame.minX + 16)
+        #expect(standardOrigin.y >= standardFrame.minY + 16)
+        #expect(standardOrigin.y + 560 <= standardFrame.maxY - 16)
+
+        // Small 1280×800 MacBook display: right-docked cleanly with zero overflow.
+        let smallFrame = CGRect(x: 0, y: 36, width: 1280, height: 739)
+        let smallOrigin = PermissionWindowLayout.rightDockedOrigin(
+            windowSize: CGSize(width: 820, height: 560),
+            visibleFrame: smallFrame
+        )
+        #expect(smallOrigin.x == 432)
+        #expect(smallOrigin.y >= smallFrame.minY + 16)
+        #expect(smallOrigin.y + 560 <= smallFrame.maxY - 16)
+
+        // Multi-display negative-origin left monitor (-1920..0).
+        let leftMonitor = CGRect(x: -1920, y: 0, width: 1920, height: 1055)
+        let leftOrigin = PermissionWindowLayout.rightDockedOrigin(
+            windowSize: CGSize(width: 540, height: 580),
+            visibleFrame: leftMonitor
+        )
+        #expect(leftOrigin.x == -568)
+        #expect(leftOrigin.y == leftMonitor.midY - 290 + 12)
+
+        // Narrow screen clamps x to minX + 16 so the left edge never goes off-screen.
+        let narrowFrame = CGRect(x: 100, y: 50, width: 500, height: 600)
+        let narrowOrigin = PermissionWindowLayout.rightDockedOrigin(
+            windowSize: CGSize(width: 540, height: 580),
+            visibleFrame: narrowFrame
+        )
+        #expect(narrowOrigin.x == 116)
+        #expect(narrowOrigin.y == 66)
+    }
+
     @Test func degradesGracefullyWhenPathMissingOrBrokenSymlink() throws {
         let fm = FileManager.default
         let root = try makeSandbox()

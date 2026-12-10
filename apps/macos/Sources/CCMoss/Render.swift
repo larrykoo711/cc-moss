@@ -33,8 +33,8 @@ enum Render {
         ),
         .fullDiskAccess: PermissionDragTarget(
             kind: .fullDiskAccess,
-            availability: .draggable(URL(fileURLWithPath: "/opt/homebrew/bin/cc-moss")),
-            isAppBundleTarget: false
+            availability: .draggable(URL(fileURLWithPath: "/Applications/cc-moss.app")),
+            isAppBundleTarget: true
         ),
     ]
 
@@ -545,6 +545,40 @@ enum Render {
                 drawView(card.fixedSize(horizontal: false, vertical: true), dark: dark, out: out)
                 exit(0)
             }
+            if let stepRaw = value("--slack-wizard") {
+                let dark = args.contains("--dark")
+                let wizardStep: SlackSetupStep = switch stepRaw {
+                case "2": .credentials
+                case "3": .verify
+                default: .createApp
+                }
+                let demoStatus = SlackStatus(
+                    connected: true,
+                    workspaceName: "demo-workspace",
+                    botUserId: "U0987654321",
+                    botName: "moss",
+                    ownerUserId: "U0123456789",
+                    ownerUsername: "alice",
+                    fileScopesReady: true
+                )
+                var demoChecklist = SlackVerifyChecklist.initial()
+                if wizardStep == .verify {
+                    demoChecklist.markCredentialsSaved()
+                    demoChecklist.applyStatus(demoStatus, submittedOwnerId: "U0123456789")
+                }
+                let wizard = SlackSetupWizardView(
+                    model: model,
+                    initialOwnerId: wizardStep == .credentials ? "U0123456789" : nil,
+                    demoStep: wizardStep,
+                    demoChecklist: wizardStep == .verify ? demoChecklist : nil,
+                    demoStatus: wizardStep == .verify ? demoStatus : nil
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(dark ? .dark : .light)))
+                .padding(20)
+                drawView(wizard.fixedSize(), dark: dark, out: out)
+                exit(0)
+            }
             if args.contains("--host-sheet") {
                 let dark = args.contains("--dark")
                 let readiness = HostReadiness(
@@ -561,12 +595,17 @@ enum Render {
                         .init(id: "agents", status: .ok, summary: "claude, agy", detail: "claude=/usr/local/bin/claude, agy=/opt/homebrew/bin/agy"),
                     ]
                 )
+                let demoSlack = args.contains("--slack-connected")
+                    ? SlackStatus(connected: true, workspaceName: "demo-workspace", ownerUserId: "U0123456789", ownerUsername: "alice")
+                    : SlackStatus(connected: false)
                 let sheet = HostModeSetupSheet(
                     model: model,
                     initialPreventSleep: true,
                     initialAutoRestore: true,
                     demoReadiness: readiness,
                     demoFullDiskAccess: .denied,
+                    demoSlackStatus: demoSlack,
+                    demoSlackOwnerUserId: args.contains("--slack-connected") ? "U0123456789" : nil,
                     fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
                 )
                 .background(Theme.surface(dark ? .dark : .light).opacity(1))

@@ -576,7 +576,7 @@ final class AppModel {
         // `cliPath` is the "cc-moss path" setting; empty means look in the
         // usual places.
         let override = UserDefaults.standard.string(forKey: "cliPath")
-        guard let path = Locator(override: override).locate() else {
+        guard let path = Locator(bundleURL: Bundle.main.bundleURL, override: override).locate() else {
             cliPath = nil
             client = nil
             phase = .notFound

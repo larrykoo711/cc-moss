@@ -109,6 +109,8 @@ enum Opener {
         case failed(String)
     }
 
+    /// The Accessibility pane of Privacy & Security.
+    static let accessibilitySettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
     /// The Automation pane of Privacy & Security.
     static let automationSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
     /// The Full Disk Access pane of Privacy & Security (for ~/Documents TCC access).

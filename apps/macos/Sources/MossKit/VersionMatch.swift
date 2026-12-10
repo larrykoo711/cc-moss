@@ -21,8 +21,10 @@ public enum VersionMatch: Equatable, Sendable {
     /// sorts before its release.
     static func parse(_ v: String) -> [Int]? {
         let parts = v.split(separator: "-", maxSplits: 1)
-        let core = parts[0].split(separator: ".").compactMap { Int($0) }
-        guard core.count == 3, parts[0].split(separator: ".").count == 3 else { return nil }
+        guard let head = parts.first else { return nil }
+        let rawCore = head.split(separator: ".")
+        let core = rawCore.compactMap { Int($0) }
+        guard core.count == 3, rawCore.count == 3 else { return nil }
         if parts.count == 1 { return core + [1] }
         let pre = parts[1].split(separator: ".").compactMap { Int($0) }.first ?? 0
         return core + [0, pre]

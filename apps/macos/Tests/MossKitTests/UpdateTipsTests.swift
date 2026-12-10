@@ -174,6 +174,45 @@ private let entry = ChangelogEntry(
         #expect(log.entry(for: "0.9.9") == nil)
     }
 
+    @Test func fallsBackToMinorMilestoneEntry() {
+        let v040 = ChangelogEntry(
+            version: "0.4.0", date: "2026-12-10",
+            headline: .init(zh: "0.4 里程碑", en: "0.4 Milestone"),
+            highlights: [.init(zh: "主机模式", en: "Host mode")]
+        )
+        let v030 = ChangelogEntry(
+            version: "0.3.0", date: "2026-11-24",
+            headline: .init(zh: "0.3 里程碑", en: "0.3 Milestone"),
+            highlights: [.init(zh: "Moss 上线", en: "Moss arrives")]
+        )
+        let log = Changelog(versions: [v040, v030])
+
+        // Exact match wins.
+        #expect(log.entry(for: "0.4.0") == v040)
+        #expect(log.entry(for: "0.3.0") == v030)
+
+        // Patch & pre-release versions fall back to their (major, minor) milestone.
+        #expect(log.entry(for: "0.4.1") == v040)
+        #expect(log.entry(for: "0.4.9-rc.1") == v040)
+        #expect(log.entry(for: "0.3.5") == v030)
+
+        // Unmatched minor or non-semver versions return nil.
+        #expect(log.entry(for: "0.5.0") == nil)
+        #expect(log.entry(for: "1.4.0") == nil)
+        #expect(log.entry(for: "dev") == nil)
+        #expect(log.entry(for: "") == nil)
+
+        // Upgrading across minor series into a patch shows the milestone once,
+        // while subsequent patches in the same minor do not repeat it.
+        let crossMinor = UpdateTips.whatsNew(app: "0.4.1", lastSeen: "0.3.5", changelog: log)
+        #expect(crossMinor.show == v040)
+        #expect(crossMinor.remember == "0.4.1")
+
+        let sameMinorPatch = UpdateTips.whatsNew(app: "0.4.2", lastSeen: "0.4.1", changelog: log)
+        #expect(sameMinorPatch.show == nil)
+        #expect(sameMinorPatch.remember == "0.4.2")
+    }
+
     @Test func aMissingOrBrokenFileIsNil() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("changelog-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

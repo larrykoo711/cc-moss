@@ -363,6 +363,7 @@ public struct HostModeGate: Equatable, Sendable {
         case codingAssistant
         case fullDiskAccess
         case backgroundService
+        case slackConnected
 
         public var id: String { rawValue }
     }
@@ -434,6 +435,8 @@ public struct HostModeGate: Equatable, Sendable {
         liveFullDiskAccess: Grant,
         daemonRunning: Bool? = nil,
         installedAgents: [AgentKind]? = nil,
+        slackStatus: SlackStatus? = nil,
+        slackOwnerUserId: String? = nil,
         lang: Lang = L.lang
     ) -> HostModeGate {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
@@ -504,6 +507,46 @@ public struct HostModeGate: Equatable, Sendable {
             )
         )
 
+        // 4. Slack & Owner: Slack online AND valid Owner Member ID bound (fail-closed).
+        let trimmedConfiguredOwner = slackOwnerUserId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOwner: String? = (trimmedConfiguredOwner?.isEmpty == false)
+            ? trimmedConfiguredOwner
+            : slackStatus?.ownerUserId
+        let hasValidOwner = effectiveOwner.map(SlackPolicyGuard.isValidUserId) ?? false
+        let slackOnline = slackStatus?.connected == true
+        let slackOk = slackOnline && hasValidOwner
+        let slackStatusText: String
+        let slackReason: String?
+        if slackOk {
+            slackStatusText = slackStatus?.workspaceName ?? t("Connected", "已连接")
+            slackReason = nil
+        } else if slackStatus?.keychainLocked == true {
+            slackStatusText = t("Keychain locked", "钥匙串已锁定")
+            slackReason = t(
+                "Unlock your login Keychain so Slack can reconnect.",
+                "先解锁本机登录钥匙串，Slack 会自动恢复连接。"
+            )
+        } else if slackOnline && !hasValidOwner {
+            slackStatusText = t("Owner needed", "需绑定 Owner")
+            slackReason = t(
+                "Bind your Slack Owner ID so Moss knows who to talk to.",
+                "先绑定 Owner 成员 ID，Moss 才知道和谁沟通。"
+            )
+        } else {
+            slackStatusText = t("Not connected", "未连接")
+            slackReason = t(
+                "Host mode talks to you and asks for approvals in Slack.",
+                "主人模式需要通过 Slack 与你沟通和审批。"
+            )
+        }
+        let slackReq = Requirement(
+            id: .slackConnected,
+            satisfied: slackOk,
+            title: t("Slack & Owner", "Slack 与 Owner"),
+            statusText: slackStatusText,
+            reason: slackReason
+        )
+
         // Optional always-on advisories (never block enabling Host mode).
         var advisories: [Advisory] = []
         if let readiness {
@@ -531,7 +574,7 @@ public struct HostModeGate: Equatable, Sendable {
         }
 
         return HostModeGate(
-            requirements: [assistantReq, diskReq, daemonReq],
+            requirements: [assistantReq, diskReq, daemonReq, slackReq],
             advisories: advisories
         )
     }
