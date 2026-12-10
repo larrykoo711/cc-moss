@@ -222,8 +222,8 @@ jobs:
           CC_MOSS_REQUIRE_DEVELOPER_ID: ${{ steps.sign_setup.outputs.enabled == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          apps/macos/scripts/bundle.sh --arch ${{ matrix.app_arch }}
-          apps/macos/scripts/check-bundle.sh
+          apps/macos/scripts/bundle.sh --arch ${{ matrix.app_arch }} --cli "target/${{ matrix.target }}/release/cc-moss"
+          apps/macos/scripts/check-bundle.sh --require-cli
       - name: Notarize and staple (macOS)
         if: steps.sign_setup.outputs.enabled == 'true'
         shell: bash
@@ -266,7 +266,7 @@ jobs:
           fi
           rm -rf "$stage" "$notary_zip" "$key_path" "$result_json"
           xcrun stapler staple apps/macos/build/cc-moss.app
-          apps/macos/scripts/check-bundle.sh --require-developer-id --require-stapled apps/macos/build/cc-moss.app
+          apps/macos/scripts/check-bundle.sh --require-cli --require-developer-id --require-stapled apps/macos/build/cc-moss.app
       - name: Clean up signing keychain (macOS)
         if: always() && matrix.app_arch
         shell: bash
@@ -411,7 +411,7 @@ jobs:
             name="cc-moss-$tag-$t"
             mkdir -p "x/$t" && tar -xzf "$name.tar.gz" -C "x/$t"
             if [ "${{ github.event_name }}" = "push" ]; then
-              ../apps/macos/scripts/check-bundle.sh --require-developer-id --require-stapled "x/$t/$name/cc-moss.app"
+              ../apps/macos/scripts/check-bundle.sh --require-cli --require-developer-id --require-stapled "x/$t/$name/cc-moss.app"
               codesign --verify --strict "x/$t/$name/cc-moss"
               cli_sig="$(codesign -dvvv "x/$t/$name/cc-moss" 2>&1)"
               [[ "$cli_sig" == *"Authority=Developer ID Application:"* ]] || { echo "$name CLI missing Developer ID"; exit 1; }
@@ -419,11 +419,12 @@ jobs:
               [[ "$cli_sig" == *"flags=0x10000(runtime)"* ]] || { echo "$name CLI missing Hardened Runtime"; exit 1; }
               [[ "$cli_sig" == *"Timestamp="* ]] || { echo "$name CLI missing secure timestamp"; exit 1; }
             else
-              ../apps/macos/scripts/check-bundle.sh "x/$t/$name/cc-moss.app"
+              ../apps/macos/scripts/check-bundle.sh --require-cli "x/$t/$name/cc-moss.app"
             fi
             # Listed first: grep -q closing the pipe early would fail it.
             files="$(tar -tzf "$name.tar.gz")"
             if grep -q '/\._' <<<"$files"; then echo "$name has ._ files"; exit 1; fi
+            grep -qx "$name/cc-moss.app/Contents/MacOS/cc-moss-cli" <<<"$files"
             grep -qx "$name/THIRD-PARTY-LICENSES-CONSOLE.txt" <<<"$files"
           done
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do

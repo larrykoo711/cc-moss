@@ -140,6 +140,7 @@ fn agy_hooks_json_is_ours_matches_and_rejects_safely() {
     let cmd = |c: &str| json!({ "type": "command", "command": c });
     for yes in [
         "[ -x /usr/local/bin/cc-moss ] && /usr/local/bin/cc-moss hook --agent agy stop || true",
+        "[ -x /Applications/cc-moss.app/Contents/MacOS/cc-moss-cli ] && /Applications/cc-moss.app/Contents/MacOS/cc-moss-cli hook --agent agy stop || true",
         "[ -x '/opt/my tools/cc-moss' ] && '/opt/my tools/cc-moss' hook --agent agy pre-invocation || true",
         "[ -x '/tmp/a'\\''b/cc-moss' ] && '/tmp/a'\\''b/cc-moss' hook --agent agy pre-tool-use || true",
         "/usr/local/bin/cc-moss hook --agent agy session-start",

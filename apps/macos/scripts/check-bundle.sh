@@ -4,15 +4,17 @@
 # it carries its icon and the changelog, and its signature (Developer ID or
 # ad-hoc) holds.
 #
-#   scripts/check-bundle.sh [--require-developer-id] [--require-stapled] [path/to/cc-moss.app]
+#   scripts/check-bundle.sh [--require-cli] [--require-developer-id] [--require-stapled] [path/to/cc-moss.app]
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
+require_cli="${CC_MOSS_REQUIRE_CLI:-0}"
 require_dev_id="${CC_MOSS_REQUIRE_DEVELOPER_ID:-0}"
 require_stapled="${CC_MOSS_REQUIRE_STAPLED:-0}"
 app=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --require-cli) require_cli=1; shift ;;
     --require-developer-id) require_dev_id=1; shift ;;
     --require-stapled) require_stapled=1; shift ;;
     -*) echo "check-bundle: unknown flag $1" >&2; exit 2 ;;
@@ -74,4 +76,27 @@ if [[ "$require_stapled" == "1" ]]; then
   spctl --assess --type execute --verbose=2 "$app" >/dev/null 2>&1 || fail "Gatekeeper assessment failed"
   sig_mode="$sig_mode + notarized"
 fi
-echo "check-bundle: ok ($cargo, $(lipo -archs "$app/Contents/MacOS/cc-moss"), $sig_mode)"
+cli="$app/Contents/MacOS/cc-moss-cli"
+cli_note=""
+if [[ "$require_cli" == "1" ]]; then
+  [[ -e "$cli" ]] || fail "no bundled CLI at Contents/MacOS/cc-moss-cli"
+fi
+if [[ -e "$cli" || -L "$cli" ]]; then
+  [[ -f "$cli" && ! -L "$cli" && -x "$cli" ]] || fail "Contents/MacOS/cc-moss-cli is not an executable file"
+  codesign --verify --strict "$cli" || fail "bundled CLI signature does not verify"
+  cli_sig="$(codesign -dvvv "$cli" 2>&1)"
+  grep -qx 'Identifier=io.github.larrykoo711.cc-moss' <<<"$cli_sig" \
+    || fail "bundled CLI missing expected Identifier=io.github.larrykoo711.cc-moss"
+  if [[ "$require_dev_id" == "1" ]]; then
+    [[ "$cli_sig" == *"Authority=Developer ID Application:"* ]] || fail "bundled CLI expected Developer ID Application signature"
+    [[ "$cli_sig" != *"Signature=adhoc"* ]] || fail "bundled CLI unexpected ad-hoc signature"
+    [[ "$cli_sig" == *"flags=0x10000(runtime)"* ]] || fail "bundled CLI Hardened Runtime flag missing"
+    [[ "$cli_sig" == *"Timestamp="* ]] || fail "bundled CLI secure timestamp missing"
+    cli_entitlements="$(codesign -d --entitlements - --xml "$cli" 2>/dev/null || true)"
+    [[ "$cli_entitlements" == *"com.apple.security.automation.apple-events"* ]] || fail "bundled CLI AppleEvents entitlement missing"
+  elif [[ "$cli_sig" != *"Authority=Developer ID Application:"* && "$cli_sig" != *"Signature=adhoc"* ]]; then
+    fail "bundled CLI not Developer ID or ad-hoc signed"
+  fi
+  cli_note=", +cli"
+fi
+echo "check-bundle: ok ($cargo, $(lipo -archs "$app/Contents/MacOS/cc-moss"), $sig_mode$cli_note)"

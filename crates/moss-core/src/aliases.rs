@@ -300,11 +300,15 @@ impl LinkState {
 }
 
 /// Whether `path` is a link cc-moss made: a symlink to a file named
-/// `cc-moss`, whether or not that file still exists.
+/// `cc-moss` or `cc-moss-cli` (the CLI bundled inside `cc-moss.app`),
+/// whether or not that file still exists.
 pub fn is_ours(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && std::fs::read_link(path)
-            .is_ok_and(|target| target.file_name() == Some(OsStr::new(PROGRAM)))
+        && std::fs::read_link(path).is_ok_and(|target| {
+            target
+                .file_name()
+                .is_some_and(|n| n == OsStr::new(PROGRAM) || n == OsStr::new("cc-moss-cli"))
+        })
 }
 
 pub fn link_state(path: &Path, entry: &Path) -> LinkState {

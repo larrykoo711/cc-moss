@@ -809,4 +809,118 @@ mod app_update {
             "{t}"
         );
     }
+
+    #[test]
+    fn bundled_app_cli_replaces_whole_bundle_and_restarts_app_and_daemon() {
+        let mac = Mac::new(Some("0.0.1"), true);
+        app::mark(&mac.user_app());
+        let bundled_cli = mac.user_app().join("Contents/MacOS/cc-moss-cli");
+        common::releases::write_exe(&bundled_cli, OLD_EXE);
+        // Simulate ~/.local/bin/cc-moss symlink pointing at the bundled CLI.
+        let symlink_cli = mac.env.path("home/.local/bin/cc-moss");
+        std::fs::create_dir_all(symlink_cli.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&bundled_cli, &symlink_cli).unwrap();
+
+        mac.env.serve_latest("9.9.9");
+        mac.env
+            .publish_with_bundled_app("9.9.9", "cc-moss 9.9.9", "9.9.9", "cc-moss 9.9.9");
+        let dir = agent(&mac, "bootstrap x\n");
+
+        let out = mac.update(&symlink_cli, &[("CC_MOSS_LAUNCHD_DIR", dir.clone())]);
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        // Whole bundle was atomically replaced (old marker gone, Info.plist & bundled CLI updated).
+        assert!(
+            !app::is_marked(&mac.user_app()),
+            "old bundle must be replaced as a whole, not single-file patched: {t}"
+        );
+        assert_eq!(app::version(&mac.user_app()).as_deref(), Some("9.9.9"));
+        assert!(
+            std::fs::read_to_string(&bundled_cli)
+                .unwrap()
+                .contains("cc-moss 9.9.9"),
+            "bundled CLI updated"
+        );
+        // Running menubar app was quit and reopened, and daemon was kickstarted.
+        assert!(
+            mac.log("osascript").contains("to quit"),
+            "{}",
+            mac.log("osascript")
+        );
+        assert!(
+            mac.log("open")
+                .contains(&mac.user_app().display().to_string()),
+            "{}",
+            mac.log("open")
+        );
+        assert_eq!(calls(&dir).lines().last(), Some("kickstart -k"));
+        // Symlink still resolves cleanly to the updated bundled CLI, and no temp folders remain.
+        assert_eq!(
+            std::fs::canonicalize(&symlink_cli).unwrap(),
+            std::fs::canonicalize(&bundled_cli).unwrap()
+        );
+        let left: Vec<_> = std::fs::read_dir(mac.env.path("home/Applications"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["cc-moss.app"], "no leftover temp dirs");
+    }
+
+    #[test]
+    fn bundled_app_cli_refuses_tarball_without_bundled_cli_and_leaves_bundle_intact() {
+        let mac = Mac::new(Some("0.0.1"), false);
+        app::mark(&mac.user_app());
+        let bundled_cli = mac.user_app().join("Contents/MacOS/cc-moss-cli");
+        common::releases::write_exe(&bundled_cli, OLD_EXE);
+
+        mac.env.serve_latest("9.9.9");
+        // Older-style tarball whose cc-moss.app does not contain Contents/MacOS/cc-moss-cli.
+        mac.env
+            .publish_with_app("9.9.9", "cc-moss 9.9.9", Some("9.9.9"));
+
+        let out = mac.update(&bundled_cli, &[]);
+        let t = text(&out);
+        assert!(!out.status.success(), "{t}");
+        assert!(
+            t.contains("cc-moss-cli") && t.contains("unchanged"),
+            "must explain refusal clearly: {t}"
+        );
+        assert!(app::is_marked(&mac.user_app()), "old bundle stayed intact");
+        assert_eq!(app::version(&mac.user_app()).as_deref(), Some("0.0.1"));
+        assert_eq!(std::fs::read_to_string(&bundled_cli).unwrap(), OLD_EXE);
+    }
+
+    #[test]
+    fn bundled_app_cli_read_only_applications_dir_suggests_whole_app_replace() {
+        if Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        {
+            return; // root can write anywhere
+        }
+        let mac = Mac::new(Some("0.0.1"), false);
+        app::mark(&mac.user_app());
+        let bundled_cli = mac.user_app().join("Contents/MacOS/cc-moss-cli");
+        common::releases::write_exe(&bundled_cli, OLD_EXE);
+
+        mac.env.serve_latest("9.9.9");
+        let name =
+            mac.env
+                .publish_with_bundled_app("9.9.9", "cc-moss 9.9.9", "9.9.9", "cc-moss 9.9.9");
+
+        let apps_dir = mac.env.path("home/Applications");
+        std::fs::set_permissions(&apps_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = mac.update(&bundled_cli, &[]);
+        std::fs::set_permissions(&apps_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = text(&out);
+        assert!(!out.status.success(), "{t}");
+        assert!(t.contains("cannot write"), "{t}");
+        assert!(t.contains(&format!("{name}/cc-moss.app")), "{t}");
+        assert!(
+            !t.contains("install -m 755"),
+            "must never suggest single-file overwrite inside a signed app: {t}"
+        );
+        assert!(app::is_marked(&mac.user_app()), "old bundle stayed intact");
+    }
 }

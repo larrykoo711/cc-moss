@@ -195,8 +195,13 @@ fn link_states() {
     std::fs::remove_file(&t).unwrap();
     symlink(&cellar, &t).unwrap();
     assert_eq!(aliases::link_state(&t, &entry), LinkState::Stale);
-    std::fs::remove_dir_all(dir.join("Cellar")).unwrap();
+    // Pointing at the bundled CLI inside cc-moss.app is also recognized as ours.
+    let bundled_cli = dir.join("Applications/cc-moss.app/Contents/MacOS/cc-moss-cli");
+    std::fs::remove_file(&t).unwrap();
+    symlink(&bundled_cli, &t).unwrap();
+    assert!(aliases::is_ours(&t));
     assert_eq!(aliases::link_state(&t, &entry), LinkState::Broken);
+    std::fs::remove_dir_all(dir.join("Cellar")).unwrap();
     // Repairing replaces our own link.
     aliases::make_link(&t, &entry).unwrap();
     assert_eq!(std::fs::read_link(&t).unwrap(), entry);

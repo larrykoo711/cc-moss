@@ -58,6 +58,10 @@ class CcMoss < Formula
 
   test do
     assert_match "cc-moss #{version}", shell_output("#{bin}/cc-moss --version")
-    assert_path_exists prefix/"cc-moss.app/Contents/Info.plist" if OS.mac?
+    if OS.mac?
+      assert_path_exists prefix/"cc-moss.app/Contents/Info.plist"
+      assert_path_exists prefix/"cc-moss.app/Contents/MacOS/cc-moss-cli"
+      assert_match "cc-moss #{version}", shell_output("#{prefix}/cc-moss.app/Contents/MacOS/cc-moss-cli --version")
+    end
   end
 end

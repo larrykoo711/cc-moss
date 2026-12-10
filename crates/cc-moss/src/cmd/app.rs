@@ -22,6 +22,7 @@ use super::{confirm, install};
 
 pub const BUNDLE_ID: &str = "io.github.larrykoo711.cc-moss";
 pub const APP_NAME: &str = "cc-moss.app";
+pub const BUNDLED_CLI_NAME: &str = "cc-moss-cli";
 /// The launch agent the app writes for "Open at Login" (LoginItem.swift).
 const LOGIN_ITEM: &str = "io.github.larrykoo711.cc-moss.login.plist";
 /// How long a running app gets to quit before it is replaced.
@@ -70,6 +71,51 @@ fn system_applications() -> PathBuf {
 /// The copy in an Applications folder, the user's own first.
 pub fn installed() -> Option<PathBuf> {
     copies().into_iter().next()
+}
+
+/// The CLI binary bundled inside `app`: `<app>/Contents/MacOS/cc-moss-cli`.
+pub fn bundled_cli(app: &Path) -> PathBuf {
+    app.join("Contents").join("MacOS").join(BUNDLED_CLI_NAME)
+}
+
+/// Whether `path` is a plain (non-symlink) executable regular file.
+pub fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn executable_bundled_cli(app: &Path) -> Option<PathBuf> {
+    let cli = bundled_cli(app);
+    is_executable_file(&cli).then_some(cli)
+}
+
+/// The bundled CLI inside the installed `cc-moss.app`, when present and
+/// executable.
+pub fn installed_cli() -> Option<PathBuf> {
+    installed().and_then(|app| executable_bundled_cli(&app))
+}
+
+/// If `exe` is a CLI bundled inside a macOS `.app`
+/// (`.../*.app/Contents/MacOS/cc-moss-cli`), return its enclosing `.app` path.
+pub fn app_for_cli(exe: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    if exe.file_name() != Some(OsStr::new(BUNDLED_CLI_NAME)) {
+        return None;
+    }
+    let macos = exe.parent()?;
+    if macos.file_name() != Some(OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name() != Some(OsStr::new("Contents")) {
+        return None;
+    }
+    let app = contents.parent()?;
+    app.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".app"))
+        .then(|| app.to_path_buf())
 }
 
 /// Every copy in an Applications folder, the user's own first.
@@ -173,9 +219,15 @@ fn trash_extras(extras: &[PathBuf]) {
     }
 }
 
-/// The app that came with this cc-moss: next to the binary (the release
-/// archive) or one folder up (Homebrew's keg, with the binary in `bin/`).
+/// The app that came with this cc-moss: the enclosing bundle when running as
+/// `*.app/Contents/MacOS/cc-moss-cli`, next to the binary (the release
+/// archive), or one folder up (Homebrew's keg, with the binary in `bin/`).
 pub fn bundled_near(exe: &Path) -> Option<PathBuf> {
+    if let Some(app) = app_for_cli(exe) {
+        if app.join("Contents").is_dir() {
+            return Some(app);
+        }
+    }
     let dir = exe.parent()?;
     [Some(dir), dir.parent()]
         .into_iter()
@@ -542,6 +594,96 @@ pub fn place(source: &Path, dest: &Path) -> Result<Placed> {
     })
 }
 
+/// Replace `dest` atomically during `cc-moss update` when the running CLI
+/// itself lives inside `dest` (`.../cc-moss.app/Contents/MacOS/cc-moss-cli`).
+/// Keeps the bundle signature intact and refreshes any CLI symlink that
+/// pointed into an older app location.
+pub fn replace_from_update(source: &Path, dest: &Path, want: &str) -> Result<Placed> {
+    let done = place(source, dest)?;
+    refresh_cli_symlinks(dest);
+    println!("{}", placed_note(&done, dest, want));
+    Ok(done)
+}
+
+/// Repoint existing CLI symlinks (such as `~/.local/bin/cc-moss`) that point
+/// at any `*.app/Contents/MacOS/cc-moss-cli` so they follow `dest`'s bundled
+/// CLI and never dangle after an install, upgrade, or duplicate cleanup.
+/// Never creates new files, and never touches regular files or non-app links.
+pub fn refresh_cli_symlinks(dest: &Path) {
+    let Some(cli) = executable_bundled_cli(dest) else {
+        return;
+    };
+    let mut candidates = Vec::new();
+    if let Some(h) = home() {
+        candidates.push(moss_core::aliases::link_dir(&h).join(moss_core::aliases::PROGRAM));
+    }
+    if let Some(arg0) = std::env::args_os().next().map(PathBuf::from) {
+        if arg0.is_absolute() && !candidates.contains(&arg0) {
+            candidates.push(arg0);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var).filter(|d| d.is_absolute()) {
+            let candidate = dir.join(moss_core::aliases::PROGRAM);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    for link in candidates {
+        let _ = refresh_cli_symlink_at(&link, &cli);
+    }
+}
+
+/// Atomically repoint `link` to `target_cli` if `link` is already a symlink
+/// whose target matches `*.app/Contents/MacOS/cc-moss-cli` and differs from
+/// `target_cli`.
+fn refresh_cli_symlink_at(link: &Path, target_cli: &Path) -> io::Result<bool> {
+    let Ok(meta) = std::fs::symlink_metadata(link) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let current_target = std::fs::read_link(link)?;
+    let resolved_target = if current_target.is_absolute() {
+        current_target.clone()
+    } else if let Some(parent) = link.parent() {
+        parent.join(&current_target)
+    } else {
+        current_target.clone()
+    };
+    if app_for_cli(&resolved_target).is_none() {
+        return Ok(false);
+    }
+    if current_target == target_cli {
+        return Ok(false);
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(&resolved_target),
+        std::fs::canonicalize(target_cli),
+    ) {
+        if a == b {
+            return Ok(false);
+        }
+    }
+    let Some(dir) = link.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    let name = link
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.cc-moss-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target_cli, &tmp)?;
+    if let Err(e) = std::fs::rename(&tmp, link) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 fn root_note() -> &'static str {
     tr!(
         "Running as root, so the menubar app was left alone: run `cc-moss install` without sudo to update it.",
@@ -667,6 +809,9 @@ pub fn offer(dry_run: bool, yes: bool) -> Result<()> {
         }
     }
     if !needs_place && extras.is_empty() {
+        if !dry_run && present {
+            refresh_cli_symlinks(&dest);
+        }
         return Ok(());
     }
     if needs_place {
@@ -730,11 +875,18 @@ pub fn offer(dry_run: bool, yes: bool) -> Result<()> {
     }
     // The other copies go first: two apps never run side by side.
     trash_extras(&extras);
+    let mut placed_ok = false;
     if needs_place {
         match place(&source, &dest) {
-            Ok(done) => println!("{}", placed_note(&done, &dest, &want)),
+            Ok(done) => {
+                placed_ok = true;
+                println!("{}", placed_note(&done, &dest, &want));
+            }
             Err(e) => println!("{}", failed_note(&e, &dest, present)),
         }
+    }
+    if placed_ok || !extras.is_empty() {
+        refresh_cli_symlinks(&dest);
     }
     Ok(())
 }
@@ -837,7 +989,10 @@ pub fn follow_update(source: Option<&Path>) {
         }
     }
     match place(source, &dest) {
-        Ok(done) => println!("{}", placed_note(&done, &dest, &want)),
+        Ok(done) => {
+            refresh_cli_symlinks(&dest);
+            println!("{}", placed_note(&done, &dest, &want));
+        }
         Err(e) => println!("{}", failed_note(&e, &dest, true)),
     }
 }
@@ -1112,5 +1267,83 @@ mod tests {
             p,
             "^/Users/demo/Applications/cc-moss\\.app/Contents/MacOS/cc-moss( |$)"
         );
+    }
+
+    #[test]
+    fn bundled_cli_and_app_for_cli_recognize_bundle_layout() {
+        let app = Path::new("/Applications/cc-moss.app");
+        let cli = bundled_cli(app);
+        assert_eq!(
+            cli,
+            Path::new("/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli")
+        );
+        assert_eq!(app_for_cli(&cli).as_deref(), Some(app));
+        assert_eq!(
+            app_for_cli(Path::new(
+                "/Applications/cc-moss.app/Contents/MacOS/cc-moss"
+            )),
+            None
+        );
+        assert_eq!(app_for_cli(Path::new("/usr/local/bin/cc-moss-cli")), None);
+        assert_eq!(app_for_cli(Path::new("/usr/local/bin/cc-moss")), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("Applications/cc-moss.app");
+        let bundled_bin = bundled_cli(&bundled);
+        std::fs::create_dir_all(bundled_bin.parent().unwrap()).unwrap();
+        assert_eq!(
+            bundled_near(&bundled_bin).as_deref(),
+            Some(bundled.as_path())
+        );
+        // Non-existent file is not reported as executable bundled CLI.
+        assert_eq!(executable_bundled_cli(&bundled), None);
+        std::fs::write(&bundled_bin, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bundled_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(executable_bundled_cli(&bundled), None);
+        std::fs::set_permissions(&bundled_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            executable_bundled_cli(&bundled).as_deref(),
+            Some(bundled_bin.as_path())
+        );
+    }
+
+    #[test]
+    fn refresh_cli_symlink_updates_app_links_and_leaves_others_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let new_app = dir.path().join("Applications/cc-moss.app");
+        let new_cli = bundled_cli(&new_app);
+        std::fs::create_dir_all(new_cli.parent().unwrap()).unwrap();
+        std::fs::write(&new_cli, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&new_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Dangling symlink pointing to an older app copy is repointed.
+        let link = bin.join("cc-moss");
+        let stale_target = dir
+            .path()
+            .join("SystemApplications/cc-moss.app/Contents/MacOS/cc-moss-cli");
+        std::os::unix::fs::symlink(&stale_target, &link).unwrap();
+        assert!(refresh_cli_symlink_at(&link, &new_cli).unwrap());
+        assert_eq!(std::fs::read_link(&link).unwrap(), new_cli);
+        // Second call is a no-op.
+        assert!(!refresh_cli_symlink_at(&link, &new_cli).unwrap());
+
+        // 2. Non-app symlink (e.g. Homebrew) is left untouched.
+        let brew_link = bin.join("cc-moss-brew");
+        let brew_target = Path::new("/opt/homebrew/Cellar/cc-moss/0.4.0/bin/cc-moss");
+        std::os::unix::fs::symlink(brew_target, &brew_link).unwrap();
+        assert!(!refresh_cli_symlink_at(&brew_link, &new_cli).unwrap());
+        assert_eq!(std::fs::read_link(&brew_link).unwrap(), brew_target);
+
+        // 3. Regular standalone binary file is never overwritten.
+        let regular = bin.join("cc-moss-standalone");
+        std::fs::write(&regular, "standalone").unwrap();
+        assert!(!refresh_cli_symlink_at(&regular, &new_cli).unwrap());
+        assert!(!std::fs::symlink_metadata(&regular).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "standalone");
     }
 }

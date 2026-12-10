@@ -180,6 +180,7 @@ fn is_ours_matches_quoted_and_bare_paths() {
         "\"/Users/me/My Tools/cc-moss\" hook user-prompt-submit",
         "'/opt/cc moss/cc-moss' hook session-end",
         "[ -x /usr/local/bin/cc-moss ] && /usr/local/bin/cc-moss hook stop || true",
+        "[ -x /Applications/cc-moss.app/Contents/MacOS/cc-moss-cli ] && /Applications/cc-moss.app/Contents/MacOS/cc-moss-cli hook stop || true",
         "[ -x '/opt/cc moss/cc-moss' ] && '/opt/cc moss/cc-moss' hook session-end || true",
         "[ -x '/tmp/a'\\''b/cc-moss' ] && '/tmp/a'\\''b/cc-moss' hook stop || true",
     ] {

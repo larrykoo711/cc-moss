@@ -691,13 +691,66 @@ pub fn applies() -> bool {
     install::platform() == Platform::MacOs
 }
 
+/// Executable path written into LaunchAgent `ProgramArguments`.
+///
+/// When the running binary resolves to a CLI bundled inside a macOS `.app`
+/// (`.../*.app/Contents/MacOS/cc-moss-cli`), preserve that canonical
+/// inside-bundle path so `launchd` attributes the daemon directly to the
+/// app's bundle identifier (`io.github.larrykoo711.cc-moss`) rather than
+/// launching through an external symlink. Standalone binaries (Homebrew
+/// Cellar, cargo, test binaries) keep `stable_entry` unchanged.
+fn daemon_exe_for(current: &Path, path_var: Option<&std::ffi::OsStr>) -> Result<String> {
+    let real = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    let chosen = if app::app_for_cli(&real).is_some() {
+        real
+    } else {
+        moss_core::aliases::stable_entry(current, path_var)
+    };
+    chosen
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("the cc-moss executable path is not valid UTF-8"))
+}
+
+fn daemon_exe() -> Result<String> {
+    let current = std::env::current_exe().context("cannot locate the cc-moss executable")?;
+    let chosen = daemon_exe_for(&current, std::env::var_os("PATH").as_deref())?;
+    let chosen_path = Path::new(&chosen);
+    if app::app_for_cli(chosen_path).is_some() && !chosen_path.exists() {
+        if let Some(installed) = app::installed_cli() {
+            return installed
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("the cc-moss executable path is not valid UTF-8"));
+        }
+    }
+    Ok(chosen)
+}
+
+/// Directory added to the daemon's `PATH` alongside `exe`.
+///
+/// Never add `*.app/Contents/MacOS` to `PATH`: that directory contains the
+/// GUI menubar binary named `cc-moss`, which would shadow the CLI symlink
+/// (e.g. `~/.local/bin/cc-moss`) in child shells.
+fn daemon_exe_dir_for(daemon_exe: &Path, hook_exe: Option<&Path>) -> Option<PathBuf> {
+    if app::app_for_cli(daemon_exe).is_some() {
+        hook_exe
+            .filter(|p| app::app_for_cli(p).is_none())
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    } else {
+        daemon_exe.parent().map(Path::to_path_buf)
+    }
+}
+
 /// The LaunchAgent for this cc-moss and state directory.
 pub fn agent_plist() -> Result<String> {
     let state = moss_core::store_dir::state_dir();
     if !state.is_absolute() {
         bail!(moss_core::store_dir::NOT_ABSOLUTE);
     }
-    let exe = setup::hook_exe()?;
+    let exe = daemon_exe()?;
+    let hook = setup::hook_exe().ok().map(PathBuf::from);
+    let exe_dir = daemon_exe_dir_for(Path::new(&exe), hook.as_deref());
     let path = daemon_search_path(
         pinned_path().as_deref(),
         std::env::var("PATH").ok().as_deref(),
@@ -705,7 +758,7 @@ pub fn agent_plist() -> Result<String> {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .as_deref(),
-        Path::new(&exe).parent(),
+        exe_dir.as_deref(),
     );
     let config = moss_core::config::config_path();
     let config = Some(config).filter(|c| c.is_absolute());
@@ -1478,5 +1531,83 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!is_own_home(dir.path()));
         assert!(is_own_home(&real));
+    }
+
+    #[test]
+    fn daemon_exe_keeps_canonical_bundled_cli_path_and_excludes_macos_dir_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let app_dir = root.join("Applications/cc-moss.app");
+        let bundled = app::bundled_cli(&app_dir);
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, "#!/bin/sh\n").unwrap();
+
+        let local_bin = root.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let symlink_entry = local_bin.join("cc-moss");
+        std::os::unix::fs::symlink(&bundled, &symlink_entry).unwrap();
+
+        let path_env = std::ffi::OsString::from(format!("{}:/usr/bin", local_bin.display()));
+
+        // Hooks keep the short stable symlink, while launchd gets the canonical inside-bundle CLI.
+        let hook = moss_core::aliases::stable_entry(&symlink_entry, Some(&path_env));
+        assert_eq!(hook, symlink_entry);
+
+        let daemon_from_link = daemon_exe_for(&symlink_entry, Some(&path_env)).unwrap();
+        assert_eq!(PathBuf::from(&daemon_from_link), bundled);
+
+        let daemon_direct = daemon_exe_for(&bundled, Some(&path_env)).unwrap();
+        assert_eq!(PathBuf::from(&daemon_direct), bundled);
+
+        // Daemon PATH must never include Contents/MacOS (where GUI `cc-moss` lives).
+        let dir_with_link = daemon_exe_dir_for(&bundled, Some(&hook));
+        assert_eq!(dir_with_link.as_deref(), Some(local_bin.as_path()));
+        let dir_without_link = daemon_exe_dir_for(&bundled, Some(&bundled));
+        assert_eq!(dir_without_link, None);
+
+        let search = daemon_search_path(
+            None,
+            Some("/usr/bin"),
+            Some(&root),
+            dir_without_link.as_deref(),
+        );
+        assert!(!search.contains("Contents/MacOS"), "{search}");
+
+        // Rendered LaunchAgent plist carries the inside-bundle CLI path.
+        let rendered = plist::render(&agent(
+            &daemon_from_link,
+            &root.join("state"),
+            &search,
+            None,
+        ));
+        assert!(
+            rendered.contains(&format!(
+                "<string>{}</string>\n        <string>daemon</string>",
+                bundled.display()
+            )),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn daemon_exe_preserves_stable_entry_for_standalone_and_homebrew_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let cellar_bin = root.join("homebrew/Cellar/cc-moss/0.4.0/bin/cc-moss");
+        std::fs::create_dir_all(cellar_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cellar_bin, "#!/bin/sh\n").unwrap();
+
+        let brew_bin = root.join("homebrew/bin");
+        std::fs::create_dir_all(&brew_bin).unwrap();
+        let brew_link = brew_bin.join("cc-moss");
+        std::os::unix::fs::symlink(&cellar_bin, &brew_link).unwrap();
+
+        let path_env = std::ffi::OsString::from(format!("{}:/usr/bin", brew_bin.display()));
+        let chosen = daemon_exe_for(&cellar_bin, Some(&path_env)).unwrap();
+        assert_eq!(PathBuf::from(&chosen), brew_link);
+        assert_eq!(
+            daemon_exe_dir_for(Path::new(&chosen), Some(&brew_link)).as_deref(),
+            Some(brew_bin.as_path())
+        );
     }
 }

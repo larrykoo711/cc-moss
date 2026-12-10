@@ -4,17 +4,28 @@
 # AppleEvents entitlement) when set, or ad-hoc signed locally / in PR CI. The
 # version is the Cargo workspace's, so the app and the CLI always match.
 #
-#   scripts/bundle.sh [--arch arm64|x86_64|universal]   → build/cc-moss.app
+#   scripts/bundle.sh [--arch arm64|x86_64|universal] [--cli path/to/cc-moss]   → build/cc-moss.app
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
 arch="native"
+cli_bin="${CC_MOSS_CLI_BIN:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) arch="$2"; shift 2 ;;
+    --arch)
+      [[ $# -ge 2 ]] || { echo "bundle.sh: --arch requires a value" >&2; exit 2; }
+      arch="$2"; shift 2 ;;
+    --cli)
+      [[ $# -ge 2 ]] || { echo "bundle.sh: --cli requires a path" >&2; exit 2; }
+      cli_bin="$2"; shift 2 ;;
     *) echo "bundle.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ -n "$cli_bin" && ( ! -f "$cli_bin" || ! -x "$cli_bin" ) ]]; then
+  echo "bundle.sh: --cli binary not found or not executable: $cli_bin" >&2
+  exit 1
+fi
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
 [[ -n "$version" ]] || { echo "bundle.sh: no version in Cargo.toml" >&2; exit 1; }
@@ -44,6 +55,11 @@ app="$here/build/cc-moss.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/CCMoss" "$app/Contents/MacOS/cc-moss"
+bundled_cli="$app/Contents/MacOS/cc-moss-cli"
+if [[ -n "$cli_bin" ]]; then
+  cp "$cli_bin" "$bundled_cli"
+  chmod 755 "$bundled_cli"
+fi
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -81,9 +97,16 @@ printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_en" > "$app/Cont
 printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_zh" > "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
 # The site's changelog: the "what's new" card after an upgrade reads this version's entry.
 cp "$root/site/src/changelog.json" "$app/Contents/Resources/changelog.json"
+bundle_id="io.github.larrykoo711.cc-moss"
 sign_identity="${CC_MOSS_SIGN_IDENTITY:--}"
 entitlements="$here/Resources/entitlements.plist"
+# Inside-out signing (Apple TN3161): sign any nested executable first with the
+# app's bundle identifier so the app and bundled CLI share one TCC identity,
+# then seal the outer bundle.
 if [[ "$sign_identity" == "-" || -z "$sign_identity" ]]; then
+  if [[ -f "$bundled_cli" ]]; then
+    codesign --force --identifier "$bundle_id" --sign - --timestamp=none "$bundled_cli"
+  fi
   codesign --force --sign - --timestamp=none "$app"
 else
   sign_args=(
@@ -95,6 +118,9 @@ else
   )
   if [[ -n "${CC_MOSS_KEYCHAIN:-}" ]]; then
     sign_args+=(--keychain "$CC_MOSS_KEYCHAIN")
+  fi
+  if [[ -f "$bundled_cli" ]]; then
+    codesign "${sign_args[@]}" --identifier "$bundle_id" "$bundled_cli"
   fi
   codesign "${sign_args[@]}" "$app"
 fi

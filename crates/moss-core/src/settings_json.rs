@@ -121,7 +121,8 @@ fn parse_command(command: &str) -> Option<(String, HookKind)> {
             None => command.strip_suffix(&tail)?,
         };
         let path = shell_unquote(word)?;
-        (path == "cc-moss" || path.ends_with("/cc-moss")).then_some((path, kind))
+        (path == "cc-moss" || path.ends_with("/cc-moss") || path.ends_with("/cc-moss-cli"))
+            .then_some((path, kind))
     })
 }
 

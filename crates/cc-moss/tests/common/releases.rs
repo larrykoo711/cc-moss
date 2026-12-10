@@ -168,14 +168,44 @@ impl Env {
     /// Like `publish`, with a (fake) `cc-moss.app` saying `app` next to the
     /// binary, as the macOS release archives carry it.
     pub fn publish_with_app(&self, version: &str, says: &str, app: Option<&str>) -> String {
+        self.publish_app_bundle(version, says, app, None)
+    }
+
+    /// Like `publish_with_app`, also embedding `Contents/MacOS/cc-moss-cli`
+    /// inside `cc-moss.app` that prints `bundled_cli_says` for `--version`.
+    pub fn publish_with_bundled_app(
+        &self,
+        version: &str,
+        says: &str,
+        app: &str,
+        bundled_cli_says: &str,
+    ) -> String {
+        self.publish_app_bundle(version, says, Some(app), Some(bundled_cli_says))
+    }
+
+    fn publish_app_bundle(
+        &self,
+        version: &str,
+        says: &str,
+        app: Option<&str>,
+        bundled_cli_says: Option<&str>,
+    ) -> String {
         let name = format!("cc-moss-v{version}-{}", target());
         let build = self.path("build");
+        let _ = std::fs::remove_dir_all(build.join(&name));
         write_exe(
             &build.join(&name).join("cc-moss"),
             &format!("#!/bin/sh\necho \"{says}\"\n"),
         );
         if let Some(app) = app {
-            super::app::fake_app(&build.join(&name).join("cc-moss.app"), app);
+            let app_dir = build.join(&name).join("cc-moss.app");
+            super::app::fake_app(&app_dir, app);
+            if let Some(cli_says) = bundled_cli_says {
+                write_exe(
+                    &app_dir.join("Contents/MacOS/cc-moss-cli"),
+                    &format!("#!/bin/sh\necho \"{cli_says}\"\n"),
+                );
+            }
         }
         let tarball = self.path("files").join(format!("{name}.tar.gz"));
         let ok = Command::new("tar")

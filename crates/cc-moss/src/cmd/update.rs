@@ -39,6 +39,12 @@ pub struct UpdateArgs {
 enum Method {
     Homebrew,
     Cargo,
+    /// The CLI bundled inside `cc-moss.app` (`.../*.app/Contents/MacOS/cc-moss-cli`):
+    /// replace the whole app bundle atomically so `_CodeSignature` stays intact.
+    BundledApp {
+        app: PathBuf,
+        cli: PathBuf,
+    },
     /// A release download: replace the file at this path.
     Binary(PathBuf),
 }
@@ -49,6 +55,11 @@ impl Method {
             Method::Homebrew
         } else if cargo_bin().is_some_and(|bin| exe.parent() == Some(bin.as_path())) {
             Method::Cargo
+        } else if let Some(app) = app::app_for_cli(exe) {
+            Method::BundledApp {
+                app,
+                cli: exe.to_path_buf(),
+            }
         } else {
             Method::Binary(exe.to_path_buf())
         }
@@ -63,7 +74,7 @@ impl Method {
                 .map(|s| s.to_string())
                 .chain([format!("v{version}"), "cc-moss".into()])
                 .collect(),
-            Method::Binary(_) => return None,
+            Method::BundledApp { .. } | Method::Binary(_) => return None,
         };
         Some(words)
     }
@@ -79,7 +90,7 @@ impl Method {
                 Path::new(prefix).join("bin").join("cc-moss")
             }
             Method::Cargo => exe.to_path_buf(),
-            Method::Binary(_) => return None,
+            Method::BundledApp { .. } | Method::Binary(_) => return None,
         };
         path.exists().then_some(path)
     }
@@ -200,6 +211,19 @@ pub fn run(args: UpdateArgs) -> Result<()> {
                 format!("你是用 cargo 装的，会运行：{}", cmd.join(" "))
             )
         ),
+        (Method::BundledApp { app, .. }, _) => println!(
+            "{}",
+            tr!(
+                format!(
+                    "cc-moss will download {latest}, check it, and replace {} as a whole (keeping its signature intact).",
+                    app::display(app)
+                ),
+                format!(
+                    "cc-moss 会下载 {latest}，校验无误后整包替换 {}（保持应用签名完整）。",
+                    app::display(app)
+                )
+            )
+        ),
         (Method::Binary(exe), _) => println!(
             "{}",
             tr!(
@@ -238,6 +262,10 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         Method::Binary(exe) => {
             replace_self(exe, &latest)?;
             Some(exe.clone())
+        }
+        Method::BundledApp { app, cli } => {
+            replace_bundled_app(app, &latest)?;
+            Some(cli.clone())
         }
         managed => {
             run_manager(&managed.command(&latest).expect("a package manager"))?;
@@ -469,14 +497,106 @@ fn replace_self(exe: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
-fn swap_in(
-    exe: &Path,
+/// Download, verify, test and swap in a whole `cc-moss.app` bundle when the
+/// running CLI itself lives inside `target_app/Contents/MacOS/cc-moss-cli`.
+/// Never overwrites `Contents/MacOS/cc-moss-cli` in isolation, which would
+/// break the bundle's `_CodeSignature` seal.
+fn replace_bundled_app(target_app: &Path, version: &Version) -> Result<()> {
+    if app::as_root() {
+        bail!(tr!(
+            format!(
+                "running as root, so {} was left alone: run `cc-moss update` without sudo",
+                app::display(target_app)
+            ),
+            format!(
+                "正在以 root 身份运行，所以没有动 {}：去掉 sudo 运行 `cc-moss update`",
+                app::display(target_app)
+            )
+        ));
+    }
+    let Some(target) = target() else {
+        bail!(tr!(
+            format!(
+                "there is no release build for this system; get {version} from {}",
+                update::releases_url()
+            ),
+            format!(
+                "这个系统没有现成的发布包；请到 {} 获取 {version}",
+                update::releases_url()
+            )
+        ));
+    };
+    let name = format!("cc-moss-v{version}-{target}");
+    let tarball = format!("{name}.tar.gz");
+    let url = format!("{}/download/v{version}/{tarball}", update::releases_url());
+    let dir = target_app.parent().context("the app has no folder")?;
+
+    // Stage next to `cc-moss.app` (never inside the signed `.app` bundle).
+    let work = dir.join(format!(".cc-moss-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    if let Err(e) = std::fs::create_dir(&work) {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            bail!(by_hand_app(dir, target_app, &url, &tarball, &name));
+        }
+        return Err(unchanged(anyhow!(e).context(format!(
+            "cannot create a work folder in {}",
+            dir.display()
+        ))));
+    }
+    let work = WorkDir(work);
+    swap_in_app(target_app, version, &work.0, &url, &tarball, &name).map_err(unchanged)
+}
+
+fn swap_in_app(
+    target_app: &Path,
     version: &Version,
     work: &Path,
     url: &str,
     tarball: &str,
     name: &str,
 ) -> Result<()> {
+    let out = download_and_unpack(work, url, tarball)?;
+    let new_app = work.join(name).join(app::APP_NAME);
+    let plain_dir = std::fs::symlink_metadata(&new_app).is_ok_and(|m| m.file_type().is_dir())
+        && new_app.join("Contents").is_dir();
+    if !out.status.success() || !plain_dir {
+        bail!(tr!(
+            format!(
+                "the download did not unpack into {name}/{}: {}",
+                app::APP_NAME,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            format!(
+                "下载的包没能解出 {name}/{}：{}",
+                app::APP_NAME,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        ));
+    }
+    let new_cli = app::bundled_cli(&new_app);
+    if !app::is_executable_file(&new_cli) {
+        bail!(tr!(
+            format!(
+                "the download's {} does not include Contents/MacOS/{}; refusing to replace the signed app bundle",
+                app::APP_NAME,
+                app::BUNDLED_CLI_NAME
+            ),
+            format!(
+                "下载包里的 {} 没内置 Contents/MacOS/{}，拒绝替换已签名的应用包",
+                app::APP_NAME,
+                app::BUNDLED_CLI_NAME
+            )
+        ));
+    }
+    self_test(&new_cli, version)?;
+    app::replace_from_update(&new_app, target_app, &version.to_string())?;
+    Ok(())
+}
+
+fn download_and_unpack(work: &Path, url: &str, tarball: &str) -> Result<std::process::Output> {
     println!(
         "{}",
         tr!(
@@ -492,7 +612,7 @@ fn swap_in(
 
     // The archive carries the build machine's uid; under sudo, tar would
     // restore it and hand the binary to whichever local user has that uid.
-    let out = Command::new("tar")
+    Command::new("tar")
         .args(["--no-same-owner", "--no-same-permissions"])
         .arg("-xzf")
         .arg(&archive)
@@ -504,7 +624,18 @@ fn swap_in(
                 format!("could not run tar: {e}"),
                 format!("没能运行 tar：{e}")
             ))
-        })?;
+        })
+}
+
+fn swap_in(
+    exe: &Path,
+    version: &Version,
+    work: &Path,
+    url: &str,
+    tarball: &str,
+    name: &str,
+) -> Result<()> {
+    let out = download_and_unpack(work, url, tarball)?;
     let new = work.join(name).join("cc-moss");
     // A plain file, not a link to something else: checked before anything runs.
     let plain_file = std::fs::symlink_metadata(&new).is_ok_and(|m| m.file_type().is_file());
@@ -559,6 +690,28 @@ fn unchanged(e: anyhow::Error) -> anyhow::Error {
         format!("the update did not go through, so your cc-moss is unchanged: {e:#}"),
         format!("这次没升级成功，你的 cc-moss 原样没动：{e:#}")
     ))
+}
+
+/// What to say when the app's Applications folder is not writable.
+/// Never suggests copying a single binary inside the signed `.app` bundle.
+fn by_hand_app(dir: &Path, target_app: &Path, url: &str, tarball: &str, name: &str) -> String {
+    let steps = format!(
+        "  curl -fsSLO {url}\n  tar -xzf {tarball}\n  # Quit cc-moss, then replace {} with {name}/{}",
+        target_app.display(),
+        app::APP_NAME
+    );
+    tr!(
+        format!(
+            "cannot write to {}, so cc-moss cannot replace {}; nothing was changed. To update by hand:\n{steps}",
+            dir.display(),
+            app::display(target_app)
+        ),
+        format!(
+            "没有 {} 的写权限，cc-moss 没法替换 {}；什么都没改。可以手动升级：\n{steps}",
+            dir.display(),
+            app::display(target_app)
+        )
+    )
 }
 
 /// What to say when the program's folder is not writable (cc-moss never
@@ -702,8 +855,43 @@ mod tests {
     fn the_cellar_means_homebrew() {
         let exe = Path::new("/opt/homebrew/Cellar/cc-moss/0.1.0/bin/cc-moss");
         assert_eq!(Method::detect(exe), Method::Homebrew);
+        let cellar_app_cli =
+            Path::new("/opt/homebrew/Cellar/cc-moss/0.4.1/cc-moss.app/Contents/MacOS/cc-moss-cli");
+        assert_eq!(Method::detect(cellar_app_cli), Method::Homebrew);
         let exe = Path::new("/usr/local/bin/cc-moss");
         assert_eq!(Method::detect(exe), Method::Binary(exe.to_path_buf()));
+        let standalone_cli = Path::new("/usr/local/bin/cc-moss-cli");
+        assert_eq!(
+            Method::detect(standalone_cli),
+            Method::Binary(standalone_cli.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn bundled_app_cli_is_detected_as_whole_bundle_update() {
+        let cli = Path::new("/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli");
+        let app_dir = Path::new("/Applications/cc-moss.app");
+        let method = Method::detect(cli);
+        assert_eq!(
+            method,
+            Method::BundledApp {
+                app: app_dir.to_path_buf(),
+                cli: cli.to_path_buf(),
+            }
+        );
+        let v = Version::parse("1.2.3").unwrap();
+        assert_eq!(method.command(&v), None);
+        assert_eq!(method.installed_path(cli), None);
+
+        let user_cli =
+            Path::new("/Users/alice/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli");
+        assert_eq!(
+            Method::detect(user_cli),
+            Method::BundledApp {
+                app: PathBuf::from("/Users/alice/Applications/cc-moss.app"),
+                cli: user_cli.to_path_buf(),
+            }
+        );
     }
 
     #[test]
