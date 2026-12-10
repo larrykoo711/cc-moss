@@ -45,6 +45,7 @@ pub struct Options {
 pub(super) const ZSH_TAG: &str = "cc-moss";
 
 pub fn run(opts: Options) -> Result<()> {
+    super::skills::refuse_untrusted_skill_write()?;
     let mut changes = Vec::new();
     let mut notes = Vec::new();
     if opts.skills_only {

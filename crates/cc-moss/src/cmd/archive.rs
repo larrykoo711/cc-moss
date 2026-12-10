@@ -228,21 +228,24 @@ fn is_busy(slot: &Slot) -> bool {
     if super::provider::in_turn(slot) || slot.attention.is_some() {
         return true;
     }
-    let Some(loc) = slot.tmux.as_ref() else {
+    let Some(handle) = slot.resolved_host_handle() else {
         return false;
     };
-    let screen = moss_core::command::run_with_timeout(
-        moss_core::tmux::command()
-            .args(moss_core::tmux::Socket::Path(loc.socket.clone()).args())
-            .args(["capture-pane", "-p", "-J", "-e", "-t", &loc.pane_id]),
-        Duration::from_secs(3),
-    );
+    let screen = moss_core::host::AnyHostBackend::for_handle(&handle, Duration::from_secs(3))
+        .and_then(|backend| {
+            use moss_core::host::HostBackend as _;
+            backend.capture(
+                &handle,
+                moss_core::host::HostCaptureOptions {
+                    escape_sequences: true,
+                    tail_lines: None,
+                },
+            )
+        });
     match screen {
-        Ok(out) if out.status.success() => {
-            moss_core::moss::inbox::input_has_text(&String::from_utf8_lossy(&out.stdout))
-        }
+        Ok(text) => moss_core::moss::inbox::input_has_text(&text),
         // Can't look: not sure it's idle.
-        _ => true,
+        Err(_) => true,
     }
 }
 

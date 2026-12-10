@@ -145,26 +145,11 @@ pub fn session_facts(
 }
 
 pub(super) fn live_names(socket: &str) -> TmuxNames {
-    let out = moss_core::command::run_with_timeout(
-        moss_core::tmux::command()
-            .args(Socket::Path(socket.to_string()).args())
-            .args(["list-sessions", "-F", "#{session_id}|:|#{session_name}"]),
+    moss_core::tmux::Tmux::with_timeout(
+        Socket::Path(socket.to_string()),
         std::time::Duration::from_secs(3),
     )
-    .ok()?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        // A server that is plainly not there holds no sessions.
-        let gone = said.contains("no server running") || said.contains("no such file");
-        return gone.then(HashMap::new);
-    }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.split_once("|:|"))
-            .map(|(id, name)| (id.to_string(), name.to_string()))
-            .collect(),
-    )
+    .sessions_checked()
 }
 
 /// The machine's prefix in tmux names, when the config uses one.
@@ -569,6 +554,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 

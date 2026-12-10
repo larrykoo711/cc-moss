@@ -61,10 +61,25 @@ let hostileNames: [String] = [
         #expect(catalog([.terminal: nil, .kitty: "0.40"]).resolve(.kitty).installed?.terminal == .kitty)
     }
 
+    @Test func rexDetectedAndFallsBackWhenRemoved() {
+        let c = catalog([.terminal: "2.15", .rex: "1.0.0"])
+        #expect(c.installed().map(\.terminal) == [.terminal, .rex])
+        #expect(c.installed()[1] == InstalledTerminal(terminal: .rex, appPath: "/Applications/rex.app", version: "1.0.0"))
+        #expect(Terminal.rex.displayName == "Rex")
+        #expect(c.resolve(.rex) == TerminalCatalog.Choice(
+            installed: InstalledTerminal(terminal: .rex, appPath: "/Applications/rex.app", version: "1.0.0"),
+            fellBackFrom: nil
+        ))
+        let removed = catalog([.terminal: "2.15"])
+        let fallback = removed.resolve(.rex)
+        #expect(fallback.installed?.terminal == .terminal)
+        #expect(fallback.fellBackFrom == .rex)
+    }
+
     @Test func bundleIDs() {
         #expect(Terminal.allCases.map(\.bundleID) == [
-            "com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2",
-            "com.github.wez.wezterm", "net.kovidgoyal.kitty", "org.alacritty",
+            "com.apple.Terminal", "com.mitchellh.ghostty", "com.superlogical.rex",
+            "com.googlecode.iterm2", "com.github.wez.wezterm", "net.kovidgoyal.kitty", "org.alacritty",
         ])
     }
 
@@ -112,6 +127,16 @@ let hostileNames: [String] = [
         #expect(throws: LaunchPlan.Failure.unsafeName) {
             try LaunchPlan.make(for: InstalledTerminal(terminal: .terminal, appPath: "/T.app"),
                                 cli: "/c", handle: name, shell: "/bin/zsh")
+        }
+        #expect(throws: LaunchPlan.Failure.unsafeName) {
+            try LaunchPlan.make(for: InstalledTerminal(terminal: .rex, appPath: "/Applications/Rex.app"),
+                                cli: "/c", handle: name, shell: "/bin/zsh",
+                                context: LaunchContext(style: .tab, running: true))
+        }
+        #expect(throws: LaunchPlan.Failure.unsafeName) {
+            try LaunchPlan.make(for: InstalledTerminal(terminal: .rex, appPath: "/Applications/Rex.app"),
+                                cli: "/c", handle: name, shell: "/bin/zsh",
+                                context: LaunchContext(style: .window, running: true))
         }
     }
 }

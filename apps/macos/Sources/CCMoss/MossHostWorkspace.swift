@@ -18,24 +18,13 @@ struct MossHostWorkspace: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.closePanel) private var closePanel
 
-    private var liveSessions: [Session] {
-        model.sessions.filter { $0.state == .working || $0.state == .waiting }
-    }
-
-    private var waitingCount: Int {
-        liveSessions.filter(\.needsYou).count
-    }
-
-    private var workingCount: Int {
-        liveSessions.filter { $0.state == .working && !$0.needsYou }.count
-    }
-
     private var card: MossHostCard {
-        MossHostCard.make(
+        let counts = MossHostCard.sessionCounts(from: model.sessions)
+        return MossHostCard.make(
             status: status,
-            liveSessions: liveSessions.count,
-            busySessions: workingCount + waitingCount,
-            waitingSessions: waitingCount
+            liveSessions: counts.live,
+            busySessions: counts.working + counts.waiting,
+            waitingSessions: counts.waiting
         )
     }
 

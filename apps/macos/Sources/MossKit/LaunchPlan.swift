@@ -163,6 +163,24 @@ public enum LaunchPlan: Equatable, Sendable {
         case .ghostty:
             // No scripting before 1.3: start a new instance with `-e`.
             return .process(executable: "/usr/bin/open", arguments: ["-na", app, "--args", "-e"] + viaShell)
+        case .rex where tab:
+            return .appleScript("""
+            tell application id "\(id)"
+            \tactivate
+            \tif current session is not missing value and not (remote of current session) then
+            \t\trun command \(appleScriptString(viaShellLine))
+            \telse
+            \t\tnew session running \(appleScriptString(viaShellLine))
+            \tend if
+            end tell
+            """)
+        case .rex:
+            return .appleScript("""
+            tell application id "\(id)"
+            \tactivate
+            \tnew session running \(appleScriptString(viaShellLine))
+            end tell
+            """)
         case .iterm2 where !context.running:
             // iTerm opens a window as it starts; the command goes into it.
             return .appleScript("""

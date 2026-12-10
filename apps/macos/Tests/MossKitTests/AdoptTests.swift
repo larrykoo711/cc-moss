@@ -21,6 +21,13 @@ import Testing
         #expect(Adopt.availability(one(sessionJSON(tmux: false, attention: "permission"))) == .waitingOnYou)
     }
 
+    @Test func busyAndAskingYouWaitsForTheAnswer() {
+        #expect(Adopt.availability(one(sessionJSON(busy: true, tmux: false, attention: "permission"))) == .waitingOnYou)
+        #expect(Adopt.availability(one(sessionJSON(busy: true, tmux: false, attention: "question"))) == .waitingOnYou)
+        // Empty attention string does not count as waiting on you.
+        #expect(Adopt.availability(one(sessionJSON(busy: true, tmux: false, attention: ""))) == .working)
+    }
+
     @Test func nothingToMoveForTmuxStoppedOrMoss() {
         #expect(Adopt.availability(one(sessionJSON())) == .none, "in tmux already")
         #expect(Adopt.availability(one(sessionJSON(status: "interrupted", tmux: false))) == .none, "bring it back instead")
@@ -37,6 +44,39 @@ import Testing
         #expect(!actions.all.joined().contains(.adopt))
         #expect(actions.all.joined().contains(.copyCommand))
         #expect(Message.allowed(s) == false, "nothing types into it")
+    }
+
+    @Test func aRexSessionOpensAndMessagesWithoutAdoptOrInPlaceRestart() {
+        let running = one(with(sessionJSON(tmux: false), ["backend": "rex"]))
+        #expect(running.isRex)
+        #expect(!running.inTmux)
+        #expect(running.inHostBackend)
+        #expect(running.canOpen)
+        #expect(Message.allowed(running))
+        #expect(Adopt.availability(running) == .none)
+
+        let actions = RowActions(running, hopeless: false)
+        #expect(actions.primary == .open)
+        #expect(!actions.all.joined().contains(.adopt))
+        #expect(!actions.all.joined().contains(.restart))
+        #expect(actions.all.joined().contains(.message))
+        #expect(actions.all.joined().contains(.rename))
+        #expect(actions.all.joined().contains(.copyCommand))
+
+        // Provider restart stays tmux-only (Rust `restart` returns "unsupported-backend" for Rex).
+        let staleRex = one(with(sessionJSON(tmux: false), [
+            "backend": "rex",
+            "provider_restart": "removed",
+            "provider_model": ["model": "claude-opus-4-6", "source": "settings", "revision": "r1", "uncertain": false],
+        ]))
+        #expect(!Restart.allowed(staleRex))
+        #expect(Restart.restartable([staleRex]).isEmpty)
+        #expect(!ProviderRecovery.canApply(staleRex))
+
+        // Non-running Rex session cannot be messaged or adopted.
+        let stoppedRex = one(with(sessionJSON(status: "interrupted", tmux: false), ["backend": "rex"]))
+        #expect(!Message.allowed(stoppedRex))
+        #expect(Adopt.availability(stoppedRex) == .none)
     }
 
     @Test func anOlderCliSaysNothingAboutTheBackground() {

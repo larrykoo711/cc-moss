@@ -7,13 +7,14 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output};
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use moss_core::agent::AgentKind;
-use moss_core::command::{run_with_timeout, RunError};
+use moss_core::command::run_with_timeout;
 use moss_core::config::{Config, MossMode};
+use moss_core::host::{AnyHostBackend, HostBackend, HostCaptureOptions, HostHandle};
 use moss_core::moss::dir::Dir;
 use moss_core::moss::guard::{self, Decision};
 use moss_core::moss::home::{self, File, Kind};
@@ -24,6 +25,7 @@ use moss_core::proc::Liveness;
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, rfc3339};
 use moss_core::store_dir;
+use moss_core::tmux::{IsolatedSessionSpec, IsolatedStart, ProcessRunner, Socket, Tmux};
 
 use super::{app, daemon, launch, setup};
 
@@ -608,41 +610,12 @@ fn socket() -> Option<String> {
     Some(moss::SOCKET.to_string())
 }
 
-/// `tmux -L <socket> -f /dev/null <args>`: Moss's server never reads the
+/// `tmux -L <socket> -f /dev/null`: Moss's server never reads the
 /// user's tmux.conf (no plugins, no `remain-on-exit` or `destroy-unattached`
 /// that would change how Moss lives and dies).
-pub(super) fn tmux(socket: &str, args: &[&str]) -> Result<Output, RunError> {
-    run_with_timeout(
-        moss_core::tmux::command()
-            .arg("-L")
-            .arg(socket)
-            .arg("-f")
-            .arg("/dev/null")
-            .args(args),
-        TMUX_TIMEOUT,
-    )
+pub(super) fn isolated_tmux(socket: &str) -> Tmux<ProcessRunner> {
+    Tmux::with_timeout(Socket::Isolated(socket.to_string()), TMUX_TIMEOUT)
 }
-
-/// Moss's tmux server is no tmux for people: someone who attaches
-/// (`moss attach`) can only detach (prefix `d`), not open windows or split
-/// panes in Moss's session.
-const KEYS_FOR_PEOPLE: &[&str] = &[
-    "unbind-key",
-    "-a",
-    "-T",
-    "prefix",
-    ";",
-    "unbind-key",
-    "-a",
-    "-T",
-    "root",
-    ";",
-    "bind-key",
-    "-T",
-    "prefix",
-    "d",
-    "detach-client",
-];
 
 /// A session named like Moss's on its server with no Moss pane in it: what
 /// is left after its Claude Code exited while a window someone opened kept
@@ -650,35 +623,31 @@ const KEYS_FOR_PEOPLE: &[&str] = &[
 /// start under that name.
 fn clear_leftover(socket: &str, log: &dyn Fn(&str)) {
     let target = format!("={}", moss::SESSION);
-    let there = tmux(socket, &["has-session", "-t", &target]).is_ok_and(|o| o.status.success());
-    if there && look(socket).live.is_empty() {
-        let _ = tmux(socket, &["kill-session", "-t", &target]);
+    let tmux = isolated_tmux(socket);
+    if tmux.has_session(&target) && look(socket).live.is_empty() {
+        let _ = tmux.kill_session(&target);
         log("moss: its tmux session was there without Moss in it; ended it");
     }
 }
 
-/// Leave only detach bound on Moss's server ([`KEYS_FOR_PEOPLE`]).
+/// Leave only detach bound on Moss's server.
 fn lock_keys(socket: &str) {
-    let _ = tmux(socket, KEYS_FOR_PEOPLE);
+    let _ = isolated_tmux(socket).lock_detach_only();
 }
 
 /// What Moss's tmux server holds. A dead Moss kept on screen by
 /// `remain-on-exit` is cleared away here.
 pub(super) fn look(socket: &str) -> keeper::Seen {
-    let seen = match tmux(socket, &["list-panes", "-a", "-F", keeper::PANES_FORMAT]) {
-        Ok(out) => keeper::classify_panes(
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
-        Err(_) => keeper::Seen {
-            liveness: Liveness::Unknown,
-            live: vec![],
-            dead: vec![],
-        },
+    let tmux = isolated_tmux(socket);
+    let seen = match tmux.list_all_panes(keeper::PANES_FORMAT) {
+        Ok(stdout) => keeper::classify_panes(true, &stdout, ""),
+        Err(err) => {
+            let why = format!("{err:#}");
+            keeper::classify_panes(false, "", &why)
+        }
     };
     for id in &seen.dead {
-        let _ = tmux(socket, &["kill-session", "-t", id]);
+        let _ = tmux.kill_session(id);
     }
     seen
 }
@@ -1178,41 +1147,18 @@ fn restart_request_path(state: &Path) -> PathBuf {
         .join("moss-restart.req")
 }
 
-pub(super) fn parse_pane_pids(stdout: &str) -> Vec<i32> {
-    let self_pid = std::process::id() as i32;
-    let mut pids = Vec::new();
-    for line in stdout.lines() {
-        if let Ok(pid) = line.trim().parse::<i32>() {
-            if pid > 1 && pid != self_pid && !pids.contains(&pid) {
-                pids.push(pid);
-            }
-        }
-    }
-    pids
+#[cfg(test)]
+fn parse_pane_pids(stdout: &str) -> Vec<i32> {
+    moss_core::tmux::parse_pane_pids(stdout)
 }
 
+#[cfg(test)]
 fn parse_role_pane_pids(stdout: &str, expected_role: &str) -> Vec<i32> {
-    let filtered: String = stdout
-        .lines()
-        .filter_map(|line| {
-            let (role, pid) = line.split_once('|')?;
-            (role.trim() == expected_role).then_some(pid)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    parse_pane_pids(&filtered)
+    moss_core::tmux::parse_role_pane_pids(stdout, expected_role)
 }
 
 fn collect_moss_pane_pids(socket: &str) -> Vec<i32> {
-    match tmux(
-        socket,
-        &["list-panes", "-a", "-F", "#{@cc-moss-role}|#{pane_pid}"],
-    ) {
-        Ok(out) if out.status.success() => {
-            parse_role_pane_pids(&String::from_utf8_lossy(&out.stdout), moss::ROLE)
-        }
-        _ => Vec::new(),
-    }
+    isolated_tmux(socket).role_pane_pids(moss::ROLE_OPTION, moss::ROLE)
 }
 
 /// Ensure pane processes exited after `tmux kill-session`.
@@ -1286,13 +1232,14 @@ fn end_moss(state: &Path, reason: &str) -> Result<bool> {
                 .and_then(|r| r.mark_role_stopping(moss::ROLE, &socket, now_ms()));
         }
         let pane_pids = collect_moss_pane_pids(&socket);
+        let tmux = isolated_tmux(&socket);
         for id in &before.live {
-            let _ = tmux(&socket, &["kill-session", "-t", id]);
+            let _ = tmux.kill_session(id);
         }
         if before.liveness == Liveness::Unknown {
             // tmux did not say what runs: end it by the name it starts with.
             let target = format!("={}", moss::SESSION);
-            let _ = tmux(&socket, &["kill-session", "-t", &target]);
+            let _ = tmux.kill_session(&target);
         }
         terminate_pane_pids(&pane_pids);
     }
@@ -1661,10 +1608,7 @@ pub fn attach() -> Result<()> {
     // A server from before 0.3.10 still has tmux's own keys.
     lock_keys(&socket);
     // From inside another tmux too: Moss's server is a different one.
-    let error = moss_core::tmux::command()
-        .args(["-L", &socket, "-f", "/dev/null", "attach-session", "-t", id])
-        .env_remove("TMUX")
-        .exec();
+    let error = moss_core::tmux::attach_command(&Socket::Isolated(socket), id).exec();
     Err(error).context(tr!(
         "tmux could not open Moss's window",
         "tmux 没能打开 Moss 的窗口"
@@ -1722,6 +1666,8 @@ pub(crate) fn collect_inspect(
     let lines = clamp_lines(lines);
     let effective = crate::reconcile::slot_effective_status(slot);
     let alive = effective == Status::Running;
+    let activity =
+        crate::reconcile::resolve_slot_activity(slot, effective, moss_core::slot::now_ms());
 
     let api_failure = registry.api_failures()?.remove(&slot.slot_id);
     let model_evidence =
@@ -1752,9 +1698,9 @@ pub(crate) fn collect_inspect(
         .collect();
 
     let tmux_tail = if alive {
-        slot.tmux
+        slot.resolved_host_handle()
             .as_ref()
-            .and_then(|loc| capture_redacted_tmux_tail(loc, lines))
+            .and_then(|handle| capture_redacted_host_tail(handle, lines))
     } else {
         None
     };
@@ -1773,6 +1719,7 @@ pub(crate) fn collect_inspect(
         alive,
         busy: slot.busy,
         attention: slot.attention.clone().filter(|_| alive),
+        activity,
         cwd: slot.cwd.clone(),
         pid: slot.pid,
         tmux: slot.tmux.as_ref().map(InspectTmux::from),
@@ -1790,31 +1737,19 @@ pub(crate) fn collect_inspect(
     })
 }
 
-/// Capture up to `lines` tail lines from a live tmux pane (`capture-pane -p -S -N`).
-/// Returns `None` if the pane/server is unavailable.
-pub(super) fn capture_redacted_tmux_tail(
-    loc: &moss_core::event::TmuxLoc,
-    lines: usize,
-) -> Option<Vec<String>> {
-    let socket = moss_core::tmux::Socket::Path(loc.socket.clone());
-    let start = format!("-{lines}");
-    let out = run_with_timeout(
-        moss_core::tmux::command().args(socket.args()).args([
-            "capture-pane",
-            "-p",
-            "-J",
-            "-t",
-            &loc.pane_id,
-            "-S",
-            &start,
-        ]),
-        TMUX_TIMEOUT,
-    )
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+/// Capture up to `lines` tail lines from a live managed session backend (`tmux` or `rex`).
+/// Returns `None` if the pane/block or server is unavailable.
+pub(super) fn capture_redacted_host_tail(handle: &HostHandle, lines: usize) -> Option<Vec<String>> {
+    let backend = AnyHostBackend::for_handle(handle, TMUX_TIMEOUT).ok()?;
+    let text = backend
+        .capture(
+            handle,
+            HostCaptureOptions {
+                escape_sequences: false,
+                tail_lines: Some(lines),
+            },
+        )
+        .ok()?;
     let mut captured: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
     while captured.last().is_some_and(|l| l.trim().is_empty()) {
         captured.pop();
@@ -3379,21 +3314,9 @@ impl Looker {
         // A Moss from before 0.3.10: its mark moves from its session to its
         // pane, and its server keeps only detach for people.
         if let Some(pane) = look(&self.socket).live.first() {
-            let _ = tmux(
-                &self.socket,
-                &[
-                    "set-option",
-                    "-p",
-                    "-t",
-                    pane,
-                    moss::ROLE_OPTION,
-                    moss::ROLE,
-                ],
-            );
-            let _ = tmux(
-                &self.socket,
-                &["set-option", "-u", "-t", pane, moss::ROLE_OPTION],
-            );
+            let tmux = isolated_tmux(&self.socket);
+            let _ = tmux.set_pane_option(pane, moss::ROLE_OPTION, Some(moss::ROLE));
+            let _ = tmux.unset_session_option(pane, moss::ROLE_OPTION);
         }
         lock_keys(&self.socket);
         let path = moss::status_path(&self.state);
@@ -3499,106 +3422,35 @@ fn launch_moss(
             }
         }
     }
-    let cwd = home.to_string_lossy().replace('#', "##");
-    // `=moss:`: exactly that session (set-option takes a pane target).
-    let target = format!("={}:", moss::SESSION);
-    // Big enough for panels (/usage, /status) to fit.
-    let columns = inbox::COLUMNS.to_string();
-    let rows = inbox::ROWS.to_string();
-    let mut command: Vec<&str> = vec![
-        "new-session",
-        "-d",
-        "-x",
-        &columns,
-        "-y",
-        &rows,
-        "-s",
-        moss::SESSION,
-        "-c",
-        &cwd,
-    ];
-    for e in &env {
-        command.extend(["-e", e.as_str()]);
-    }
-    command.extend(launch_env.iter().map(String::as_str));
-    command.push(&bin);
-    command.extend(args.iter().map(String::as_str));
+    let cwd = home.to_string_lossy();
+    let mut argv: Vec<&str> = launch_env.iter().map(String::as_str).collect();
+    argv.push(&bin);
+    argv.extend(args.iter().map(String::as_str));
     moss_core::working_directory::recheck(&working)
         .map_err(|error| Launch::Failed(error.into()))?;
     clear_leftover(socket, log);
-    let out = tmux(
-        socket,
-        &[
-            &command[..],
-            &[
-                // How Moss is known, whatever its session's name becomes:
-                // on its pane, so a window or pane added there is not Moss.
-                ";",
-                "set-option",
-                "-p",
-                "-t",
-                &target,
-                moss::ROLE_OPTION,
-                moss::ROLE,
-                // A detached Moss stays; a Moss that exits is gone, not kept
-                // as a dead pane.
-                ";",
-                "set-option",
-                "-t",
-                &target,
-                "destroy-unattached",
-                "off",
-                ";",
-                "set-option",
-                "-w",
-                "-t",
-                &target,
-                "remain-on-exit",
-                "off",
-                // Nobody attaching shrinks it. On its window only: set
-                // for the whole server, tmux 3.5 and older crash when
-                // another detached session is made there.
-                ";",
-                "set-option",
-                "-w",
-                "-t",
-                &target,
-                "window-size",
-                "manual",
-                // Its terminal tab says Moss.
-                ";",
-                "set-option",
-                "-t",
-                &target,
-                moss_core::tmux::NAME_OPTION,
-                "Moss",
-                ";",
-                "set-option",
-                "-g",
-                "set-titles",
-                "on",
-                ";",
-                "set-option",
-                "-g",
-                "set-titles-string",
-                moss_core::tmux::TITLE_FORMAT,
-                ";",
-            ],
-            KEYS_FOR_PEOPLE,
-        ]
-        .concat(),
-    )
-    .map_err(|e| Launch::Failed(anyhow::anyhow!("tmux did not answer: {e:?}")))?;
-    let said = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    if said.contains("duplicate session") {
-        // A Moss that is just starting: look after it.
-        return Err(Launch::AlreadyThere);
-    }
-    if !out.status.success() && liveness(socket) != Liveness::Alive {
-        return Err(Launch::Failed(anyhow::anyhow!(
-            "tmux new-session failed: {}",
-            said.trim()
-        )));
+    let spec = IsolatedSessionSpec {
+        session_name: moss::SESSION,
+        cwd: &cwd,
+        columns: inbox::COLUMNS,
+        rows: inbox::ROWS,
+        env: &env,
+        argv: &argv,
+        role_option: moss::ROLE_OPTION,
+        role_value: moss::ROLE,
+        display_name: Some("Moss"),
+        lock_keys: true,
+    };
+    match isolated_tmux(socket).new_isolated_session(&spec) {
+        Ok(IsolatedStart::Started) => {}
+        Ok(IsolatedStart::DuplicateSession) => {
+            // A Moss that is just starting: look after it.
+            return Err(Launch::AlreadyThere);
+        }
+        Err(err) if liveness(socket) != Liveness::Alive => {
+            return Err(Launch::Failed(err));
+        }
+        Err(_) => {}
     }
     std::thread::sleep(startup_grace());
     if liveness(socket) == Liveness::Dead {

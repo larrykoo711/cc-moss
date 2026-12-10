@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use moss_core::host::{AnyHostBackend, BackendKind, HostBackend, HostHandle, TmuxBackend};
 use moss_core::proc;
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, Slot, Status};
@@ -61,22 +62,7 @@ fn refused(
 
 /// Collect pane leader PIDs for a single tmux session before tearing it down.
 fn collect_session_pane_pids(socket: &Socket, session_id: &str) -> Vec<i32> {
-    let mut cmd = moss_core::tmux::command();
-    cmd.args(socket.args())
-        .args(["list-panes", "-s", "-t", session_id, "-F", "#{pane_pid}"]);
-    match moss_core::command::run_with_timeout(&mut cmd, PANE_LIST_TIMEOUT) {
-        Ok(out) if out.status.success() => {
-            super::moss::parse_pane_pids(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn is_session_already_gone(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_lowercase();
-    msg.contains("can't find session")
-        || msg.contains("no server running")
-        || msg.contains("no such file or directory")
+    Tmux::with_timeout(socket.clone(), PANE_LIST_TIMEOUT).pane_pids(session_id)
 }
 
 /// Tear down a tmux session and reap any SIGHUP-ignoring pane processes (such as
@@ -98,11 +84,14 @@ pub fn kill_tmux_session_cleanly(
             pids.push(pid_i32);
         }
     }
-    if let Err(e) = Tmux::with_socket(socket.clone()).kill_session(session_id) {
-        if !is_session_already_gone(&e) {
-            return Err(e);
-        }
-    }
+    let handle = HostHandle {
+        backend: BackendKind::Tmux,
+        endpoint: None,
+        session_id: Some(session_id.to_string()),
+        session_name: None,
+        pane_id: None,
+    };
+    TmuxBackend::with_socket(socket.clone()).kill(&handle)?;
     super::moss::terminate_pane_pids(&pids);
     Ok(())
 }
@@ -121,10 +110,35 @@ pub fn end_slot(registry: &Registry, slot: &Slot) -> Result<()> {
         &slot.slot_id,
     );
     let extra_pid = slot.pid.map(|p| (p, slot.pid_start.as_deref()));
-    if let Some(loc) = slot.tmux.as_ref() {
-        if let Some(id) = loc.session_id.as_deref() {
-            kill_tmux_session_cleanly(&Socket::Path(loc.socket.clone()), id, extra_pid)?;
-            return Ok(());
+    if let Some(handle) = slot.resolved_host_handle() {
+        match handle.backend {
+            BackendKind::Tmux => {
+                if let Some(loc) = slot.tmux.as_ref() {
+                    if let Some(id) = loc.session_id.as_deref() {
+                        kill_tmux_session_cleanly(
+                            &Socket::Path(loc.socket.clone()),
+                            id,
+                            extra_pid,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+            BackendKind::Rex => {
+                let backend = AnyHostBackend::for_handle(&handle, PANE_LIST_TIMEOUT)?;
+                backend.kill(&handle)?;
+                if let Some((pid, pid_start)) = extra_pid {
+                    let pid_i32 = pid as i32;
+                    let self_pid = std::process::id() as i32;
+                    if pid_i32 > 1
+                        && pid_i32 != self_pid
+                        && proc::liveness(pid, pid_start) == proc::Liveness::Alive
+                    {
+                        super::moss::terminate_pane_pids(&[pid_i32]);
+                    }
+                }
+                return Ok(());
+            }
         }
     }
     if let Some((pid, pid_start)) = extra_pid {

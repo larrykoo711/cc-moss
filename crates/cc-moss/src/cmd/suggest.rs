@@ -6,10 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
+use moss_core::host::{AnyHostBackend, HostBackend, HostCaptureOptions};
 use moss_core::registry::Registry;
 use moss_core::slot::{Slot, Status};
 use moss_core::store_dir;
-use moss_core::tmux::Socket;
 
 pub fn run(name: &str, json: bool) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
@@ -40,14 +40,16 @@ fn read(slot: &Slot) -> Option<String> {
     if in_turn {
         return None;
     }
-    let loc = slot.tmux.as_ref()?;
-    let out = moss_core::command::run_with_timeout(
-        moss_core::tmux::command()
-            .args(Socket::Path(loc.socket.clone()).args())
-            .args(["capture-pane", "-p", "-J", "-e", "-t", &loc.pane_id]),
-        Duration::from_secs(3),
-    )
-    .ok()
-    .filter(|o| o.status.success())?;
-    moss_core::moss::inbox::suggestion(&String::from_utf8_lossy(&out.stdout))
+    let handle = slot.resolved_host_handle()?;
+    let backend = AnyHostBackend::for_handle(&handle, Duration::from_secs(3)).ok()?;
+    let screen = backend
+        .capture(
+            &handle,
+            HostCaptureOptions {
+                escape_sequences: true,
+                tail_lines: None,
+            },
+        )
+        .ok()?;
+    moss_core::moss::inbox::suggestion(&screen)
 }

@@ -28,10 +28,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use moss_core::agent::agy::{self, AgyConversationSummary};
+use moss_core::active_tasks;
+use moss_core::agent::agy::AgySummarySnapshot;
 use moss_core::config::Config;
 use moss_core::moss;
 use moss_core::moss::grants::{GrantCapability, GrantStore};
@@ -80,8 +81,6 @@ const SAFE_NO_AGENT_ENV: &[&str] = &[
 /// Grace period before a delegation whose slot has not yet appeared in SQLite
 /// (e.g. freshly launched via `moss act new`) is treated as missing/failed.
 const DELEGATION_STARTUP_GRACE_MS: i64 = 30_000;
-/// Recent mtime window (10s) treating a Claude subagent JSONL as still active.
-const SUBAGENT_RECENT_MTIME_MS: i64 = 10_000;
 
 /// Cached tmux capture metadata for one running in-turn session so we only
 /// invoke `tmux capture-pane` at Round 1, whenever transcript bytes advance,
@@ -574,7 +573,7 @@ fn collect_patrol_inputs(
 
     let mut active_slot_ids = HashSet::with_capacity(slots.len());
     let mut snapshots = Vec::new();
-    let mut agy_summaries: Option<Vec<AgyConversationSummary>> = None;
+    let mut agy_summaries: Option<AgySummarySnapshot> = None;
 
     for slot in &slots {
         if slot.is_moss() || slot.is_archived() {
@@ -603,7 +602,7 @@ fn collect_patrol_inputs(
                     .as_deref()
                     .is_some_and(|a| matches!(a, "permission" | "question")));
         let has_active_subagent =
-            running && detect_active_subagent(slot, now_ms, &mut agy_summaries);
+            running && active_tasks::count_subagents(slot, now_ms, &mut agy_summaries) > 0;
 
         let (pane_tail_redacted, pane_captured_at_ms) = if running && in_turn && !has_open_ask {
             let needs_live_capture = match pane_cache.get(&slot.slot_id) {
@@ -679,8 +678,8 @@ fn collect_patrol_inputs(
 }
 
 fn capture_slot_pane_redacted(slot: &Slot) -> Option<String> {
-    let loc = slot.tmux.as_ref()?;
-    let lines = super::moss::capture_redacted_tmux_tail(loc, PANE_TAIL_LINES)?;
+    let handle = slot.resolved_host_handle()?;
+    let lines = super::moss::capture_redacted_host_tail(&handle, PANE_TAIL_LINES)?;
     Some(
         lines
             .into_iter()
@@ -688,106 +687,6 @@ fn capture_slot_pane_redacted(slot: &Slot) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
-}
-
-/// Detect whether `slot` currently has an active child subagent running so the
-/// 5s completion debounce never fires a false-idle alert while the parent waits.
-fn detect_active_subagent(
-    slot: &Slot,
-    now_ms: i64,
-    agy_summaries: &mut Option<Vec<AgyConversationSummary>>,
-) -> bool {
-    if slot.agent == "agy" {
-        let summaries = agy_summaries.get_or_insert_with(|| {
-            agy::data_dir()
-                .and_then(|dir| {
-                    agy::read_conversation_summaries(&dir.join("conversation_summaries.db")).ok()
-                })
-                .unwrap_or_default()
-        });
-        return has_active_agy_subagent(slot, summaries);
-    }
-    let Some(tp) = slot.transcript_path.as_deref() else {
-        return false;
-    };
-    has_active_claude_subagent(Path::new(tp), &slot.session_id, now_ms)
-}
-
-fn has_active_claude_subagent(transcript_path: &Path, session_id: &str, now_ms: i64) -> bool {
-    let Some(parent) = transcript_path.parent() else {
-        return false;
-    };
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let safe_sid = !session_id.is_empty()
-        && session_id != "."
-        && session_id != ".."
-        && !session_id.contains('/')
-        && !session_id.contains('\\');
-    if safe_sid {
-        dirs.push(parent.join(session_id).join("subagents"));
-    }
-    if let Some(stem) = transcript_path.file_stem().and_then(|s| s.to_str()) {
-        if !stem.is_empty() && stem != session_id {
-            dirs.push(parent.join(stem).join("subagents"));
-        }
-    }
-    dirs.push(parent.join("subagents"));
-
-    for dir in dirs {
-        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Ok(fmeta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
-                continue;
-            }
-            if transcript::turn_open(&path) == Some(true) {
-                return true;
-            }
-            if let Ok(mtime) = fmeta.modified() {
-                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
-                    let mtime_ms = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX);
-                    if mtime_ms >= now_ms.saturating_sub(SUBAGENT_RECENT_MTIME_MS)
-                        && mtime_ms <= now_ms.saturating_add(2_000)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn has_active_agy_subagent(slot: &Slot, summaries: &[AgyConversationSummary]) -> bool {
-    if summaries
-        .iter()
-        .any(|s| s.conversation_id == slot.session_id && !s.killed && s.not_fully_idle)
-    {
-        return true;
-    }
-    let slot_cwd = canonicalize_best_effort(Path::new(&slot.cwd));
-    summaries.iter().any(|s| {
-        if !s.is_subagent || s.killed || !(s.is_running() || s.not_fully_idle) {
-            return false;
-        }
-        s.workspace
-            .as_deref()
-            .is_some_and(|ws| ws == slot.cwd || canonicalize_best_effort(Path::new(ws)) == slot_cwd)
-    })
 }
 
 /// Evaluate one deterministic 0-Token patrol cycle and carry out every emitted
@@ -2621,7 +2520,7 @@ mod tests {
         .unwrap();
         let future_ms = now_ms() + 600_000;
         assert!(
-            has_active_claude_subagent(&transcript, "sess-parent", future_ms),
+            active_tasks::count_claude_subagents(&transcript, "sess-parent", future_ms) > 0,
             "open subagent turn must be detected as active"
         );
 
@@ -2633,13 +2532,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            has_active_claude_subagent(&transcript, "sess-parent", now_ms()),
+            active_tasks::count_claude_subagents(&transcript, "sess-parent", now_ms()) > 0,
             "recently modified subagent transcript must be treated as active"
         );
 
         // Same closed subagent transcript > 10s later -> no longer active.
-        assert!(
-            !has_active_claude_subagent(&transcript, "sess-parent", future_ms),
+        assert_eq!(
+            active_tasks::count_claude_subagents(&transcript, "sess-parent", future_ms),
+            0,
             "stale closed subagent transcript must not be treated as active"
         );
     }
@@ -2850,6 +2750,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         };
 
         reconcile_terminal_delegations(&state, &[crashed_slot], t0 + 5_000, &|_| {});

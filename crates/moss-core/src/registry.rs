@@ -13,8 +13,15 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, TransactionB
 use ulid::Ulid;
 
 use crate::agent::AgentKind;
-use crate::event::{Context, EndReason, Event, StartSource, TmuxLoc};
+use crate::event::{Context, EndReason, Event, SlotHint, StartSource, TmuxLoc};
+use crate::host::{BackendKind, HostHandle};
 use crate::slot::{Notes, Slot, Status};
+use crate::status::ActivityState;
+
+/// Generate a canonical 26-character uppercase ULID for a new slot.
+pub fn generate_slot_id() -> String {
+    Ulid::generate().to_string()
+}
 
 const SCHEMA_VERSION: i64 = 2;
 /// `needs_you` keeps at most this many characters of the agent's message.
@@ -258,7 +265,19 @@ impl Registry {
 
     /// Apply one event for Claude Code. Events for sessions we never saw are ignored.
     pub fn apply_with(&mut self, event: &Event, ctx: &Context, is_alive: IsAlive) -> Result<()> {
-        self.apply_for_with(AgentKind::Claude, event, ctx, is_alive)
+        self.apply_for_with_hint(AgentKind::Claude, event, ctx, is_alive, None)
+    }
+
+    /// Apply one event for Claude Code with an optional [`SlotHint`] captured from
+    /// `CC_MOSS_SLOT_ID` / `CC_MOSS_SESSION_ID` on `SessionStart`.
+    pub fn apply_with_hint(
+        &mut self,
+        event: &Event,
+        ctx: &Context,
+        is_alive: IsAlive,
+        hint: Option<&SlotHint>,
+    ) -> Result<()> {
+        self.apply_for_with_hint(AgentKind::Claude, event, ctx, is_alive, hint)
     }
 
     /// Only a freshly OS-verified hook may provide an explicit process origin (Claude Code).
@@ -272,9 +291,21 @@ impl Registry {
         self.apply_for_verified(AgentKind::Claude, event, ctx, is_alive, origin)
     }
 
+    /// Like [`Registry::apply_verified`], forwarding an optional [`SlotHint`].
+    pub fn apply_verified_with_hint(
+        &mut self,
+        event: &Event,
+        ctx: &Context,
+        is_alive: IsAlive,
+        origin: &str,
+        hint: Option<&SlotHint>,
+    ) -> Result<()> {
+        self.apply_observed(AgentKind::Claude, event, ctx, is_alive, Some(origin), hint)
+    }
+
     /// Apply one event for `agent`, treating every other recorded process as dead.
     pub fn apply_for(&mut self, agent: AgentKind, event: &Event, ctx: &Context) -> Result<()> {
-        self.apply_for_with(agent, event, ctx, &|_, _| false)
+        self.apply_for_with_hint(agent, event, ctx, &|_, _| false, None)
     }
 
     /// Apply one event for `agent`. Events for sessions we never saw are ignored.
@@ -285,7 +316,19 @@ impl Registry {
         ctx: &Context,
         is_alive: IsAlive,
     ) -> Result<()> {
-        self.apply_observed(agent, event, ctx, is_alive, None)
+        self.apply_for_with_hint(agent, event, ctx, is_alive, None)
+    }
+
+    /// Apply one event for `agent` with an optional [`SlotHint`] on `SessionStart`.
+    pub fn apply_for_with_hint(
+        &mut self,
+        agent: AgentKind,
+        event: &Event,
+        ctx: &Context,
+        is_alive: IsAlive,
+        hint: Option<&SlotHint>,
+    ) -> Result<()> {
+        self.apply_observed(agent, event, ctx, is_alive, None, hint)
     }
 
     /// Only a freshly OS-verified hook may provide an explicit process origin.
@@ -297,7 +340,7 @@ impl Registry {
         is_alive: IsAlive,
         origin: &str,
     ) -> Result<()> {
-        self.apply_observed(agent, event, ctx, is_alive, Some(origin))
+        self.apply_observed(agent, event, ctx, is_alive, Some(origin), None)
     }
 
     /// Apply an `agy` `PreInvocation(invocationNum=0)` prompt, registering the
@@ -342,6 +385,7 @@ impl Registry {
         ctx: &Context,
         is_alive: IsAlive,
         origin: Option<&str>,
+        hint: Option<&SlotHint>,
     ) -> Result<()> {
         self.write()?;
         if let Event::ToolDone { session_id } = event {
@@ -441,6 +485,7 @@ impl Registry {
                                pid=COALESCE(?4, pid), pid_start=COALESCE(?5, pid_start),
                                status='running', end_reason=NULL, ended_at=NULL, last_active_at=?6,
                                restore_started_at=NULL, busy=0, attention=NULL,
+                               osc_state=NULL, osc_updated_at=NULL,
                                lost_reported_at=NULL, archived_at_ms=NULL
                              WHERE slot_id=?1",
                             params![
@@ -456,7 +501,7 @@ impl Registry {
                         id
                     }
                     None => {
-                        let id = Ulid::generate().to_string();
+                        let id = resolve_new_slot_id(&tx, session_id, hint)?;
                         tx.execute(
                             "INSERT INTO slots (slot_id, agent, session_id, cwd, pid, pid_start,
                                status, created_at, last_active_at)
@@ -587,7 +632,10 @@ impl Registry {
                         tx.commit()?;
                         return Ok(());
                     }
-                    tx.execute("UPDATE slots SET busy = 0 WHERE slot_id = ?1", [&id])?;
+                    tx.execute(
+                        "UPDATE slots SET busy = 0, osc_state = NULL, osc_updated_at = NULL WHERE slot_id = ?1",
+                        [&id],
+                    )?;
                     clear_attention(&tx, &id)?;
                     let (status, raw) = match reason {
                         EndReason::Clear => {
@@ -1064,6 +1112,45 @@ impl Registry {
         Ok(())
     }
 
+    /// Persist a validated OSC 7501 [`ActivityState`] token for a running slot.
+    ///
+    /// Enforces a write lock (`BEGIN IMMEDIATE`), refuses read-only / newer-schema
+    /// registries, updates only `status = 'running'` rows, and guards against
+    /// out-of-order stale timestamps (`osc_updated_at IS NULL OR osc_updated_at <= now_ms`).
+    /// Returns `Ok(true)` if the row was updated.
+    pub fn apply_osc_status(
+        &self,
+        slot_id: &str,
+        state: ActivityState,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE slots
+                SET osc_state = ?2, osc_updated_at = ?3
+              WHERE slot_id = ?1
+                AND status = 'running'
+                AND (osc_updated_at IS NULL OR osc_updated_at <= ?3)",
+            params![slot_id, state.as_db_str(), now_ms],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Clear any persisted OSC 7501 state for `slot_id`.
+    pub fn clear_osc_status(&self, slot_id: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE slots
+                SET osc_state = NULL, osc_updated_at = NULL
+              WHERE slot_id = ?1
+                AND (osc_state IS NOT NULL OR osc_updated_at IS NOT NULL)",
+            [slot_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Replace a slot's notes.
     pub fn set_notes(&self, slot_id: &str, notes: &Notes) -> Result<()> {
         self.write()?.execute(
@@ -1078,7 +1165,7 @@ impl Registry {
         let tx = self.write_tx()?;
         let changed = tx.execute(
             "UPDATE slots SET status = 'closed', end_reason = 'closed-by-user', ended_at = ?2,
-               attention = NULL
+               attention = NULL, osc_state = NULL, osc_updated_at = NULL
              WHERE slot_id = ?1",
             params![slot_id, now_ms],
         )?;
@@ -1129,7 +1216,7 @@ impl Registry {
             }
             closed += conn.execute(
                 "UPDATE slots SET status = 'closed', end_reason = ?2, ended_at = ?3,
-                   attention = NULL, busy = 0
+                   attention = NULL, busy = 0, osc_state = NULL, osc_updated_at = NULL
                  WHERE slot_id = ?1 AND status <> 'closed'",
                 params![slot_id, reason, now_ms],
             )?;
@@ -1212,11 +1299,14 @@ impl Registry {
         now_ms: i64,
     ) -> Result<()> {
         // last_active_at moves too: a pid recorded after boot must look it.
+        let encoded_handle = HostHandle::from_tmux_loc(tmux).encode();
         let tx = self.write_tx()?;
         let changed = tx.execute(
             "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', end_reason = NULL,
                ended_at = NULL, tmux_socket = ?4, tmux_session_id = ?5, tmux_session_name = ?6,
-               tmux_pane = ?7, last_active_at = ?8, attention = NULL, lost_reported_at = NULL,
+               tmux_pane = ?7, backend = 'tmux', host_handle = ?8,
+               last_active_at = ?9, attention = NULL,
+               osc_state = NULL, osc_updated_at = NULL, lost_reported_at = NULL,
                archived_at_ms = NULL
              WHERE slot_id = ?1",
             params![
@@ -1227,6 +1317,7 @@ impl Registry {
                 tmux.session_id,
                 tmux.session_name,
                 tmux.pane_id,
+                encoded_handle,
                 now_ms
             ],
         )?;
@@ -1241,7 +1332,8 @@ impl Registry {
     /// superseded: close them so they stop being listed.
     pub fn close_superseded(&self, keep: &str, session_id: &str, now_ms: i64) -> Result<()> {
         self.write()?.execute(
-            "UPDATE slots SET status = 'closed', end_reason = 'switched', ended_at = ?3
+            "UPDATE slots SET status = 'closed', end_reason = 'switched', ended_at = ?3,
+               osc_state = NULL, osc_updated_at = NULL
              WHERE slot_id <> ?1 AND session_id = ?2 AND status <> 'closed'
                AND restore_started_at IS NULL",
             params![keep, session_id, now_ms],
@@ -1275,7 +1367,8 @@ impl Registry {
             {
                 let changed = self.write()?.execute(
                     "UPDATE slots SET status = 'closed', end_reason = 'superseded', ended_at = ?2,
-                       attention = NULL, busy = 0, lost_reported_at = COALESCE(lost_reported_at, ?2)
+                       attention = NULL, busy = 0, osc_state = NULL, osc_updated_at = NULL,
+                       lost_reported_at = COALESCE(lost_reported_at, ?2)
                      WHERE slot_id = ?1 AND status <> 'closed'",
                     params![slot.slot_id, now_ms],
                 )?;
@@ -1312,11 +1405,95 @@ impl Registry {
 
     /// Record the tmux session name after cc-moss renamed it.
     pub fn set_tmux_session_name(&self, slot_id: &str, name: &str) -> Result<()> {
-        self.write()?.execute(
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
             "UPDATE slots SET tmux_session_name = ?2 \
              WHERE slot_id = ?1 AND COALESCE(tmux_session_name, '') <> ?2",
             params![slot_id, name],
         )?;
+        if changed == 1 {
+            struct Row {
+                backend: Option<String>,
+                socket: Option<String>,
+                session_id: Option<String>,
+                pane: Option<String>,
+                raw_handle: Option<String>,
+            }
+            let row = tx
+                .query_row(
+                    "SELECT backend, tmux_socket, tmux_session_id, tmux_pane, host_handle \
+                     FROM slots WHERE slot_id = ?1",
+                    [slot_id],
+                    |r| {
+                        Ok(Row {
+                            backend: r.get(0)?,
+                            socket: r.get(1)?,
+                            session_id: r.get(2)?,
+                            pane: r.get(3)?,
+                            raw_handle: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(Row {
+                backend,
+                socket,
+                session_id,
+                pane,
+                raw_handle,
+            }) = row
+            {
+                let updated = match raw_handle.as_deref().and_then(HostHandle::decode) {
+                    Some(mut h) if h.backend == BackendKind::Tmux => {
+                        h.session_name = Some(name.to_string());
+                        Some(h)
+                    }
+                    Some(_) => None,
+                    None if backend.as_deref() == Some(BackendKind::Tmux.as_str()) => {
+                        match (socket, pane) {
+                            (Some(socket), Some(pane_id)) => {
+                                Some(HostHandle::from_tmux_loc(&TmuxLoc {
+                                    socket,
+                                    session_id,
+                                    session_name: Some(name.to_string()),
+                                    pane_id,
+                                }))
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(handle) = updated {
+                    tx.execute(
+                        "UPDATE slots SET backend = 'tmux', host_handle = ?2 WHERE slot_id = ?1",
+                        params![slot_id, handle.encode()],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record or clear the backend-neutral [`HostHandle`] for `slot_id`.
+    /// Respects both `read_only` and [`NewerSchema`] write protection.
+    pub fn set_host_handle(&self, slot_id: &str, handle: Option<&HostHandle>) -> Result<()> {
+        let conn = self.write()?;
+        match handle {
+            Some(h) => {
+                conn.execute(
+                    "UPDATE slots SET backend = ?2, host_handle = ?3 WHERE slot_id = ?1",
+                    params![slot_id, h.backend.as_str(), h.encode()],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE slots SET host_handle = NULL WHERE slot_id = ?1",
+                    params![slot_id],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1545,7 +1722,7 @@ impl Registry {
             return Ok(false);
         }
         tx.execute(
-            "UPDATE slots SET pid = NULL, pid_start = NULL, busy = 0 WHERE slot_id = ?1",
+            "UPDATE slots SET pid = NULL, pid_start = NULL, busy = 0, osc_state = NULL, osc_updated_at = NULL WHERE slot_id = ?1",
             [slot_id],
         )?;
         set_tmux(&tx, slot_id, None)?;
@@ -1618,6 +1795,7 @@ impl Registry {
         let detail = serde_json::json!({ "reason": "process-gone" });
         let recorded = record_interrupted(&tx, slot_id, &detail, now_ms)?;
         clear_attention(&tx, slot_id)?;
+        clear_osc(&tx, slot_id)?;
         tx.commit()?;
         Ok(recorded)
     }
@@ -1674,27 +1852,54 @@ impl Registry {
     /// Events after `since` in order, at most `limit`; without `since`, the
     /// latest [`RECENT_EVENTS`] (also capped by `limit`), oldest first.
     pub fn events(&self, since: Option<i64>, limit: usize) -> Result<Vec<SessionEvent>> {
-        if !has_events_table(&self.conn)? {
+        self.events_filtered(since, None, limit)
+    }
+
+    /// Events filtered by optional `slot_id` and `since`, oldest first, capped
+    /// at `limit`. Uses the `events_slot(slot_id, seq)` index when `slot_id`
+    /// is given.
+    pub fn events_filtered(
+        &self,
+        since: Option<i64>,
+        slot_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionEvent>> {
+        if !has_events_table(&self.conn)? || limit == 0 {
             // A registry from a newer cc-moss, opened read-only, may lack it.
             return Ok(Vec::new());
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let select = "SELECT e.seq, e.slot_id, s.name, e.kind, e.detail, e.at
                         FROM events e LEFT JOIN slots s ON s.slot_id = e.slot_id";
-        let mut rows = match since {
-            Some(since) => {
+        let mut rows = match (since, slot_id) {
+            (Some(since), None) => {
                 let mut stmt = self.conn.prepare(&format!(
                     "{select} WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2"
                 ))?;
                 let rows = stmt.query_map(params![since, limit], read_event)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             }
-            None => {
+            (None, None) => {
                 let recent = limit.min(RECENT_EVENTS as i64);
                 let mut stmt = self
                     .conn
                     .prepare(&format!("{select} ORDER BY e.seq DESC LIMIT ?1"))?;
                 let rows = stmt.query_map([recent], read_event)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (Some(since), Some(slot_id)) => {
+                let mut stmt = self.conn.prepare(&format!(
+                    "{select} WHERE e.slot_id = ?1 AND e.seq > ?2 ORDER BY e.seq LIMIT ?3"
+                ))?;
+                let rows = stmt.query_map(params![slot_id, since, limit], read_event)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (None, Some(slot_id)) => {
+                let recent = limit.min(RECENT_EVENTS as i64);
+                let mut stmt = self.conn.prepare(&format!(
+                    "{select} WHERE e.slot_id = ?1 ORDER BY e.seq DESC LIMIT ?2"
+                ))?;
+                let rows = stmt.query_map(params![slot_id, recent], read_event)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
@@ -1920,7 +2125,7 @@ fn close_if_silent(
     }
     conn.execute(
         "UPDATE slots SET status = 'closed', end_reason = COALESCE(?2, end_reason),
-           ended_at = COALESCE(ended_at, ?3), busy = 0
+           ended_at = COALESCE(ended_at, ?3), busy = 0, osc_state = NULL, osc_updated_at = NULL
          WHERE slot_id = ?1",
         params![slot_id, reason, now_ms],
     )?;
@@ -2088,18 +2293,73 @@ fn clear_attention(conn: &Connection, slot_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
-    let mut stmt = conn.prepare(
-        "SELECT slot_id, agent, session_id, name, cwd, pid, pid_start,
-                    tmux_socket, tmux_session_id, tmux_session_name, tmux_pane,
-                    status, end_reason, created_at, last_active_at, ended_at,
-                    note_goal, note_state, note_text, launch_args, restore_started_at, busy, last_prompt,
-                    attention,
-                    (SELECT transcript_path FROM slot_sessions ss
-                      WHERE ss.slot_id = slots.slot_id AND ss.session_id = slots.session_id),
-                    role, archived_at_ms, provider_started, provider_seen_keys, archived_by
-             FROM slots ORDER BY created_at, slot_id",
+fn clear_osc(conn: &Connection, slot_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE slots SET osc_state = NULL, osc_updated_at = NULL
+         WHERE slot_id = ?1 AND (osc_state IS NOT NULL OR osc_updated_at IS NOT NULL)",
+        [slot_id],
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn has_osc_columns(conn: &Connection) -> Result<(bool, bool)> {
+    let (has_state, has_updated, _, _) = optional_slot_columns(conn)?;
+    Ok((has_state, has_updated))
+}
+
+fn optional_slot_columns(conn: &Connection) -> Result<(bool, bool, bool, bool)> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM pragma_table_info('slots')
+          WHERE name IN ('osc_state', 'osc_updated_at', 'backend', 'host_handle')",
+    )?;
+    let mut has_osc_state = false;
+    let mut has_osc_updated = false;
+    let mut has_backend = false;
+    let mut has_host_handle = false;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for col in rows {
+        match col?.as_str() {
+            "osc_state" => has_osc_state = true,
+            "osc_updated_at" => has_osc_updated = true,
+            "backend" => has_backend = true,
+            "host_handle" => has_host_handle = true,
+            _ => {}
+        }
+    }
+    Ok((has_osc_state, has_osc_updated, has_backend, has_host_handle))
+}
+
+fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
+    // Read-only handles (e.g. `whoami`, `wait`, `events --follow`) do not run
+    // `ensure_columns`; tolerate legacy v2 DBs missing incremental columns.
+    let (has_osc_state, has_osc_updated_at, has_backend, has_host_handle) =
+        optional_slot_columns(conn)?;
+    let osc_state_col = if has_osc_state { "osc_state" } else { "NULL" };
+    let osc_updated_at_col = if has_osc_updated_at {
+        "osc_updated_at"
+    } else {
+        "NULL"
+    };
+    let backend_col = if has_backend { "backend" } else { "'tmux'" };
+    let host_handle_col = if has_host_handle {
+        "host_handle"
+    } else {
+        "NULL"
+    };
+    let query = format!(
+        "SELECT slot_id, agent, session_id, name, cwd, pid, pid_start,
+                tmux_socket, tmux_session_id, tmux_session_name, tmux_pane,
+                status, end_reason, created_at, last_active_at, ended_at,
+                note_goal, note_state, note_text, launch_args, restore_started_at, busy, last_prompt,
+                attention,
+                (SELECT transcript_path FROM slot_sessions ss
+                  WHERE ss.slot_id = slots.slot_id AND ss.session_id = slots.session_id),
+                role, archived_at_ms, provider_started, provider_seen_keys, archived_by,
+                {osc_state_col}, {osc_updated_at_col}, {backend_col}, {host_handle_col}
+         FROM slots ORDER BY created_at, slot_id"
+    );
+    let mut stmt = conn.prepare(&query)?;
     let rows = stmt.query_map([], |r| {
         let socket: Option<String> = r.get(7)?;
         let pane: Option<String> = r.get(10)?;
@@ -2113,6 +2373,11 @@ fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
             _ => None,
         };
         let status: String = r.get(11)?;
+        let backend_raw: Option<String> = r.get(32)?;
+        let backend = backend_raw
+            .as_deref()
+            .and_then(BackendKind::parse)
+            .unwrap_or_default();
         Ok(Slot {
             slot_id: r.get(0)?,
             agent: r.get(1)?,
@@ -2144,6 +2409,10 @@ fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
             provider_started: r.get(27)?,
             provider_seen_keys: r.get(28)?,
             archived_by: r.get(29)?,
+            osc_state: r.get(30)?,
+            osc_updated_at_ms: r.get(31)?,
+            backend,
+            host_handle: r.get(33)?,
         })
     })?;
     let mut slots = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2238,6 +2507,12 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
         // After 0.3.9: the slot gives way when another wants its name
         // (background, or numbered at birth).
         ("yields_name", "yields_name INTEGER NOT NULL DEFAULT 0"),
+        // Protocol-first status layer (OSC 7501): canonical ActivityState token and timestamp.
+        ("osc_state", "osc_state TEXT"),
+        ("osc_updated_at", "osc_updated_at INTEGER"),
+        // Pluggable host multiplexer backend (default: tmux) and serialized HostHandle JSON.
+        ("backend", "backend TEXT NOT NULL DEFAULT 'tmux'"),
+        ("host_handle", "host_handle TEXT"),
     ] {
         let present = conn
             .prepare("SELECT 1 FROM pragma_table_info('slots') WHERE name = ?1")?
@@ -2447,7 +2722,8 @@ fn owned_by_other_live_process(
 /// process were switched away from (F11). Unknown start times close nothing.
 fn close_other_slots_of_process(conn: &Connection, keep: &str, ctx: &Context) -> Result<()> {
     conn.execute(
-        &sql("UPDATE slots SET status = 'closed', end_reason = 'switched', ended_at = :now
+        &sql("UPDATE slots SET status = 'closed', end_reason = 'switched', ended_at = :now,
+                osc_state = NULL, osc_updated_at = NULL
               WHERE slot_id <> :keep AND status = 'running' AND {SAME}"),
         named_params! {":keep": keep, ":now": ctx.now_ms, ":pid": ctx.pid, ":pid_start": ctx.pid_start},
     )?;
@@ -2482,7 +2758,8 @@ fn touch_and_repair(
     }
     conn.execute(
         "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', end_reason = NULL, ended_at = NULL,
-           restore_started_at = NULL, lost_reported_at = NULL, archived_at_ms = NULL
+           restore_started_at = NULL, lost_reported_at = NULL, archived_at_ms = NULL,
+           osc_state = NULL, osc_updated_at = NULL
          WHERE slot_id = ?1",
         params![slot_id, pid, ctx.pid_start],
     )?;
@@ -2497,21 +2774,75 @@ fn touch_and_repair(
 /// keeps what was known about the same socket and pane, rather than
 /// erasing what restore or an earlier hook recorded.
 fn set_tmux(conn: &Connection, slot_id: &str, tmux: Option<&TmuxLoc>) -> Result<()> {
-    // SET expressions read the row as it was before this update.
+    let Some(loc) = tmux else {
+        conn.execute(
+            "UPDATE slots SET
+               tmux_socket = NULL, tmux_session_id = NULL, tmux_session_name = NULL,
+               tmux_pane = NULL, host_handle = NULL
+             WHERE slot_id = ?1",
+            [slot_id],
+        )?;
+        return Ok(());
+    };
+    struct ExistingTmux {
+        socket: Option<String>,
+        session_id: Option<String>,
+        session_name: Option<String>,
+        pane: Option<String>,
+    }
+    let existing = conn
+        .query_row(
+            "SELECT tmux_socket, tmux_session_id, tmux_session_name, tmux_pane
+               FROM slots WHERE slot_id = ?1",
+            [slot_id],
+            |r| {
+                Ok(ExistingTmux {
+                    socket: r.get(0)?,
+                    session_id: r.get(1)?,
+                    session_name: r.get(2)?,
+                    pane: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(ExistingTmux {
+        socket: existing_socket,
+        session_id: existing_sid,
+        session_name: existing_sname,
+        pane: existing_pane,
+    }) = existing
+    else {
+        return Ok(());
+    };
+    let same_pane = existing_socket.as_deref() == Some(loc.socket.as_str())
+        && existing_pane.as_deref() == Some(loc.pane_id.as_str());
+    let merged_sid = loc
+        .session_id
+        .clone()
+        .or_else(|| same_pane.then_some(existing_sid).flatten());
+    let merged_sname = loc
+        .session_name
+        .clone()
+        .or_else(|| same_pane.then_some(existing_sname).flatten());
+    let merged = TmuxLoc {
+        socket: loc.socket.clone(),
+        session_id: merged_sid.clone(),
+        session_name: merged_sname.clone(),
+        pane_id: loc.pane_id.clone(),
+    };
+    let encoded_handle = HostHandle::from_tmux_loc(&merged).encode();
     conn.execute(
         "UPDATE slots SET
-           tmux_session_id = CASE WHEN ?3 IS NULL AND tmux_socket IS ?2 AND tmux_pane IS ?5
-                             THEN tmux_session_id ELSE ?3 END,
-           tmux_session_name = CASE WHEN ?4 IS NULL AND tmux_socket IS ?2 AND tmux_pane IS ?5
-                               THEN tmux_session_name ELSE ?4 END,
-           tmux_socket = ?2, tmux_pane = ?5
+           tmux_socket = ?2, tmux_session_id = ?3, tmux_session_name = ?4,
+           tmux_pane = ?5, backend = 'tmux', host_handle = ?6
          WHERE slot_id = ?1",
         params![
             slot_id,
-            tmux.map(|t| &t.socket),
-            tmux.and_then(|t| t.session_id.as_ref()),
-            tmux.and_then(|t| t.session_name.as_ref()),
-            tmux.map(|t| &t.pane_id),
+            loc.socket,
+            merged_sid,
+            merged_sname,
+            loc.pane_id,
+            encoded_handle,
         ],
     )?;
     Ok(())
@@ -2535,4 +2866,773 @@ fn record_session(
 
 fn preview(prompt: &str) -> Option<String> {
     crate::slot::prompt_preview(prompt)
+}
+
+/// Adopt a caller-provided [`SlotHint`] for a brand-new slot only when:
+/// 1. `hint.expected_session_id` is non-empty and strictly equals `session_id`;
+/// 2. `hint.slot_id` is a canonical 26-character uppercase ULID with no control chars;
+/// 3. no row in `slots` already carries that `slot_id`.
+///
+/// Otherwise silently fall back to a freshly generated ULID so subshells or
+/// subagents that inherit `CC_MOSS_SLOT_ID` can never hijack or collide with
+/// an existing slot.
+fn resolve_new_slot_id(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    hint: Option<&SlotHint>,
+) -> Result<String> {
+    if let Some(hint) = hint {
+        if !hint.expected_session_id.is_empty()
+            && hint.expected_session_id == session_id
+            && is_canonical_ulid(&hint.slot_id)
+        {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM slots WHERE slot_id = ?1 LIMIT 1",
+                    [&hint.slot_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                return Ok(hint.slot_id.clone());
+            }
+        }
+    }
+    Ok(generate_slot_id())
+}
+
+fn is_canonical_ulid(raw: &str) -> bool {
+    raw.len() == 26
+        && !raw.chars().any(char::is_control)
+        && Ulid::from_string(raw)
+            .ok()
+            .is_some_and(|u| u.to_string() == raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(now_ms: i64, pid: u32) -> Context {
+        Context {
+            pid: Some(pid),
+            pid_start: Some(format!("start-{pid}")),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn events_filtered_filters_by_slot_since_and_limit_using_index() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let mut now = 1_000_000;
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "S-A".into(),
+                cwd: "/work/a".into(),
+                title: Some("job-a".into()),
+                transcript_path: None,
+            },
+            &test_ctx(now, 101),
+        )
+        .unwrap();
+        now += 10;
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "S-B".into(),
+                cwd: "/work/b".into(),
+                title: Some("job-b".into()),
+                transcript_path: None,
+            },
+            &test_ctx(now, 102),
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            now += 10;
+            reg.apply(
+                &Event::Prompt {
+                    session_id: "S-A".into(),
+                    title: None,
+                    prompt: None,
+                },
+                &test_ctx(now, 101),
+            )
+            .unwrap();
+            now += 10;
+            reg.apply(
+                &Event::Stop {
+                    session_id: "S-A".into(),
+                },
+                &test_ctx(now, 101),
+            )
+            .unwrap();
+            now += 10;
+            reg.apply(
+                &Event::Prompt {
+                    session_id: "S-B".into(),
+                    title: None,
+                    prompt: None,
+                },
+                &test_ctx(now, 102),
+            )
+            .unwrap();
+            now += 10;
+            reg.apply(
+                &Event::Stop {
+                    session_id: "S-B".into(),
+                },
+                &test_ctx(now, 102),
+            )
+            .unwrap();
+        }
+
+        let slots = reg.slots().unwrap();
+        let slot_a = slots
+            .iter()
+            .find(|s| s.name.as_deref() == Some("job-a"))
+            .unwrap()
+            .slot_id
+            .clone();
+        let slot_b = slots
+            .iter()
+            .find(|s| s.name.as_deref() == Some("job-b"))
+            .unwrap()
+            .slot_id
+            .clone();
+
+        // Parity with events() when slot_id is None.
+        assert_eq!(
+            reg.events(Some(0), 500).unwrap(),
+            reg.events_filtered(Some(0), None, 500).unwrap()
+        );
+
+        // Slot-filtered query returns only slot_a events in ascending seq order.
+        let a_all = reg.events_filtered(Some(0), Some(&slot_a), 500).unwrap();
+        assert_eq!(a_all.len(), 7);
+        assert!(a_all.iter().all(|e| e.slot_id == slot_a));
+        assert!(a_all.windows(2).all(|w| w[0].seq < w[1].seq));
+
+        // Pagination with since + limit for slot_a.
+        let a_page1 = reg
+            .events_filtered(Some(a_all[1].seq), Some(&slot_a), 2)
+            .unwrap();
+        assert_eq!(a_page1, a_all[2..4]);
+
+        // Without since: latest N for slot_b, oldest first.
+        let b_all = reg.events_filtered(Some(0), Some(&slot_b), 500).unwrap();
+        assert_eq!(b_all.len(), 7);
+        assert!(b_all.iter().all(|e| e.slot_id == slot_b));
+        let b_latest2 = reg.events_filtered(None, Some(&slot_b), 2).unwrap();
+        assert_eq!(b_latest2, b_all[5..]);
+
+        // limit == 0 and unknown slot return empty.
+        assert!(reg
+            .events_filtered(Some(0), Some(&slot_a), 0)
+            .unwrap()
+            .is_empty());
+        assert!(reg
+            .events_filtered(Some(0), Some("01MISSING"), 500)
+            .unwrap()
+            .is_empty());
+
+        // Verify SQLite uses the events_slot index for slot-filtered queries.
+        let mut plan_stmt = reg
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT e.seq, e.slot_id, s.name, e.kind, e.detail, e.at
+                   FROM events e LEFT JOIN slots s ON s.slot_id = e.slot_id
+                  WHERE e.slot_id = ?1 AND e.seq > ?2 ORDER BY e.seq LIMIT ?3",
+            )
+            .unwrap();
+        let details: Vec<String> = plan_stmt
+            .query_map(params![slot_a, 0i64, 50i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            details.iter().any(|d| d.contains("events_slot")),
+            "expected query plan to use events_slot index: {details:?}"
+        );
+    }
+
+    #[test]
+    fn slot_hint_adopted_on_exact_match() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let wanted = generate_slot_id();
+        let hint = SlotHint {
+            slot_id: wanted.clone(),
+            expected_session_id: "sess-exact-1".into(),
+        };
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-exact-1".into(),
+                cwd: "/work/a".into(),
+                title: Some("exact".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_000, 101),
+            &|_, _| false,
+            Some(&hint),
+        )
+        .unwrap();
+
+        let slots = reg.slots().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot_id, wanted);
+        assert_eq!(slots[0].session_id, "sess-exact-1");
+    }
+
+    #[test]
+    fn slot_hint_rejected_on_mismatched_session_or_existing_slot_or_invalid_ulid() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let parent_slot = generate_slot_id();
+
+        // 1. Seed parent slot with exact hint.
+        let parent_hint = SlotHint {
+            slot_id: parent_slot.clone(),
+            expected_session_id: "sess-parent".into(),
+        };
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-parent".into(),
+                cwd: "/work/parent".into(),
+                title: Some("parent".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_000, 200),
+            &|_, _| false,
+            Some(&parent_hint),
+        )
+        .unwrap();
+
+        // 2. Subshell inherits parent's CC_MOSS_SLOT_ID & CC_MOSS_SESSION_ID but starts a new session_id.
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-child".into(),
+                cwd: "/work/child".into(),
+                title: Some("child".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_010, 201),
+            &|pid, _| pid == 200,
+            Some(&parent_hint),
+        )
+        .unwrap();
+
+        // 3. Collision: another live process starts the SAME session_id with the same hint.slot_id
+        //    (`owned_by_other_live_process` forces a brand-new slot; must NOT collide with parent_slot).
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-parent".into(),
+                cwd: "/work/parent".into(),
+                title: Some("parent-clone".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_020, 202),
+            &|pid, _| pid == 200,
+            Some(&parent_hint),
+        )
+        .unwrap();
+
+        // 4. Empty expected_session_id, malformed, lowercase, and control-char slot IDs are rejected.
+        let bad_hints = [
+            (
+                "sess-empty-exp",
+                SlotHint {
+                    slot_id: generate_slot_id(),
+                    expected_session_id: String::new(),
+                },
+            ),
+            (
+                "sess-lower",
+                SlotHint {
+                    slot_id: generate_slot_id().to_ascii_lowercase(),
+                    expected_session_id: "sess-lower".into(),
+                },
+            ),
+            (
+                "sess-short",
+                SlotHint {
+                    slot_id: "NOT_A_ULID".into(),
+                    expected_session_id: "sess-short".into(),
+                },
+            ),
+            (
+                "sess-ctrl",
+                SlotHint {
+                    slot_id: format!("{}\n", &generate_slot_id()[..25]),
+                    expected_session_id: "sess-ctrl".into(),
+                },
+            ),
+            (
+                "sess-empty-id",
+                SlotHint {
+                    slot_id: String::new(),
+                    expected_session_id: "sess-empty-id".into(),
+                },
+            ),
+        ];
+        for (i, (sid, bad)) in bad_hints.iter().enumerate() {
+            reg.apply_with_hint(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: (*sid).into(),
+                    cwd: "/work/bad".into(),
+                    title: None,
+                    transcript_path: None,
+                },
+                &test_ctx(1_000_100 + (i as i64) * 10, 300 + i as u32),
+                &|_, _| false,
+                Some(bad),
+            )
+            .unwrap();
+            let found = reg
+                .slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == *sid)
+                .unwrap();
+            assert_ne!(
+                found.slot_id, bad.slot_id,
+                "invalid hint `{}` must not be adopted for {sid}",
+                bad.slot_id
+            );
+            assert!(is_canonical_ulid(&found.slot_id));
+        }
+
+        let slots = reg.slots().unwrap();
+        let parent = slots.iter().find(|s| s.pid == Some(200)).unwrap();
+        let child = slots.iter().find(|s| s.pid == Some(201)).unwrap();
+        let clone = slots.iter().find(|s| s.pid == Some(202)).unwrap();
+        assert_eq!(parent.slot_id, parent_slot);
+        assert_ne!(child.slot_id, parent_slot);
+        assert_ne!(clone.slot_id, parent_slot);
+        assert_ne!(child.slot_id, clone.slot_id);
+        assert!(is_canonical_ulid(&child.slot_id));
+        assert!(is_canonical_ulid(&clone.slot_id));
+    }
+
+    #[test]
+    fn slot_hint_preserves_existing_slot_on_resume_and_clear() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let orig_slot = generate_slot_id();
+        let other_hint = SlotHint {
+            slot_id: generate_slot_id(),
+            expected_session_id: "sess-orig".into(),
+        };
+
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-orig".into(),
+                cwd: "/work/r".into(),
+                title: Some("resumable".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_000, 400),
+            &|_, _| false,
+            Some(&SlotHint {
+                slot_id: orig_slot.clone(),
+                expected_session_id: "sess-orig".into(),
+            }),
+        )
+        .unwrap();
+
+        // Resume existing slot with a different hint: must keep orig_slot.
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Resume,
+                session_id: "sess-orig".into(),
+                cwd: "/work/r".into(),
+                title: None,
+                transcript_path: None,
+            },
+            &test_ctx(1_000_010, 401),
+            &|_, _| false,
+            Some(&other_hint),
+        )
+        .unwrap();
+
+        // Clear rotates session_id inside the same process slot: must keep orig_slot.
+        reg.apply_with_hint(
+            &Event::Start {
+                source: StartSource::Clear,
+                session_id: "sess-after-clear".into(),
+                cwd: "/work/r".into(),
+                title: None,
+                transcript_path: None,
+            },
+            &test_ctx(1_000_020, 401),
+            &|pid, _| pid == 401,
+            Some(&SlotHint {
+                slot_id: generate_slot_id(),
+                expected_session_id: "sess-after-clear".into(),
+            }),
+        )
+        .unwrap();
+
+        let slots = reg.slots().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot_id, orig_slot);
+        assert_eq!(slots[0].session_id, "sess-after-clear");
+    }
+
+    #[test]
+    fn ensure_columns_adds_osc_columns_to_legacy_db_without_bumping_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.db");
+
+        // Create a populated v2 DB, then strip the new OSC columns to simulate a legacy v2 DB.
+        {
+            let mut reg = Registry::open(&db_path).unwrap();
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: "sess-legacy-1".into(),
+                    cwd: "/work/legacy".into(),
+                    title: Some("legacy".into()),
+                    transcript_path: None,
+                },
+                &test_ctx(1_000_000, 501),
+            )
+            .unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE slots DROP COLUMN osc_state;
+                 ALTER TABLE slots DROP COLUMN osc_updated_at;",
+            )
+            .unwrap();
+            assert_eq!(has_osc_columns(&conn).unwrap(), (false, false));
+            let ver: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+        }
+
+        // Read-only open on an unmigrated legacy v2 DB must not crash and reads None for OSC columns.
+        {
+            let ro = Registry::open_read_only(&db_path).unwrap();
+            let slots = ro.slots().unwrap();
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].session_id, "sess-legacy-1");
+            assert_eq!(slots[0].osc_state, None);
+            assert_eq!(slots[0].osc_updated_at_ms, None);
+        }
+
+        // Opening read-write migrates columns in place without bumping SCHEMA_VERSION.
+        let reg = Registry::open(&db_path).unwrap();
+        assert_eq!(has_osc_columns(&reg.conn).unwrap(), (true, true));
+        let ver: i64 = reg
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let slots = reg.slots().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].osc_state, None);
+        assert_eq!(slots[0].osc_updated_at_ms, None);
+        assert!(reg
+            .apply_osc_status(&slots[0].slot_id, ActivityState::Working, 1_005_000)
+            .unwrap());
+        let after = reg.slots().unwrap();
+        assert_eq!(after[0].osc_state.as_deref(), Some("working"));
+        assert_eq!(after[0].osc_updated_at_ms, Some(1_005_000));
+    }
+
+    #[test]
+    fn osc_status_roundtrip_and_monotonic_guard() {
+        use crate::event::AttentionReason;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.db");
+        let changed_stamp = dir.path().join(CHANGED_FILE);
+
+        let slot_id = {
+            let mut reg = Registry::open(&db_path).unwrap();
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: "sess-osc-1".into(),
+                    cwd: "/work/osc".into(),
+                    title: Some("osc-worker".into()),
+                    transcript_path: None,
+                },
+                &test_ctx(1_000_000, 601),
+            )
+            .unwrap();
+            reg.slots().unwrap()[0].slot_id.clone()
+        };
+
+        // Remove stamp before testing apply_osc_status Drop touch.
+        let _ = std::fs::remove_file(&changed_stamp);
+        assert!(!changed_stamp.exists());
+
+        {
+            let reg = Registry::open(&db_path).unwrap();
+            // 1. Write initial OSC state.
+            assert!(reg
+                .apply_osc_status(&slot_id, ActivityState::Working, 1_010_000)
+                .unwrap());
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state.as_deref(), Some("working"));
+            assert_eq!(s.osc_updated_at_ms, Some(1_010_000));
+
+            // 2. Out-of-order older timestamp is rejected and does not overwrite.
+            assert!(!reg
+                .apply_osc_status(&slot_id, ActivityState::Idle, 1_009_999)
+                .unwrap());
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state.as_deref(), Some("working"));
+            assert_eq!(s.osc_updated_at_ms, Some(1_010_000));
+
+            // 3. Equal and newer timestamps succeed, storing canonical db tokens.
+            assert!(reg
+                .apply_osc_status(
+                    &slot_id,
+                    ActivityState::Blocked(AttentionReason::Permission),
+                    1_010_000,
+                )
+                .unwrap());
+            assert!(reg
+                .apply_osc_status(
+                    &slot_id,
+                    ActivityState::Blocked(AttentionReason::Question),
+                    1_020_000,
+                )
+                .unwrap());
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state.as_deref(), Some("blocked:question"));
+            assert_eq!(s.osc_updated_at_ms, Some(1_020_000));
+        }
+        // Drop touched registry.changed after successful OSC writes.
+        assert!(changed_stamp.exists());
+
+        // 4. Read-only handle rejects both apply_osc_status and clear_osc_status.
+        {
+            let ro = Registry::open_read_only(&db_path).unwrap();
+            assert!(ro
+                .apply_osc_status(&slot_id, ActivityState::Idle, 1_030_000)
+                .is_err());
+            assert!(ro.clear_osc_status(&slot_id).is_err());
+        }
+
+        // 5. Event::End automatically clears osc_state and osc_updated_at; closed slot rejects further OSC updates.
+        {
+            let mut reg = Registry::open(&db_path).unwrap();
+            reg.apply(
+                &Event::End {
+                    session_id: "sess-osc-1".into(),
+                    reason: EndReason::Closed("prompt_input_exit".into()),
+                },
+                &test_ctx(1_030_000, 601),
+            )
+            .unwrap();
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.status, Status::Closed);
+            assert_eq!(s.osc_state, None);
+            assert_eq!(s.osc_updated_at_ms, None);
+
+            assert!(!reg
+                .apply_osc_status(&slot_id, ActivityState::Working, 1_040_000)
+                .unwrap());
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state, None);
+            assert_eq!(s.osc_updated_at_ms, None);
+
+            // 6. Reviving via Event::Start keeps OSC clean; release_process and clear_osc_status also clear OSC.
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Resume,
+                    session_id: "sess-osc-1".into(),
+                    cwd: "/work/osc".into(),
+                    title: None,
+                    transcript_path: None,
+                },
+                &test_ctx(1_050_000, 602),
+            )
+            .unwrap();
+            assert!(reg
+                .apply_osc_status(&slot_id, ActivityState::Working, 1_060_000)
+                .unwrap());
+            reg.clear_osc_status(&slot_id).unwrap();
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state, None);
+            assert_eq!(s.osc_updated_at_ms, None);
+
+            assert!(reg
+                .apply_osc_status(&slot_id, ActivityState::Working, 1_070_000)
+                .unwrap());
+            assert!(reg.release_process(&slot_id, 602, 1_080_000).unwrap());
+            let s = &reg.slots().unwrap()[0];
+            assert_eq!(s.osc_state, None);
+            assert_eq!(s.osc_updated_at_ms, None);
+        }
+    }
+
+    #[test]
+    fn osc_status_cleared_on_lost_repair_silent_and_superseded_lifecycle_paths() {
+        let mut reg = Registry::open_in_memory().unwrap();
+        let find_slot = |reg: &Registry, sid: &str| {
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+        };
+
+        // 1. record_lost_of (spoken slot) clears osc_state / osc_updated_at.
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-lost".into(),
+                cwd: "/work/lost".into(),
+                title: Some("lost".into()),
+                transcript_path: None,
+            },
+            &test_ctx(1_000_000, 701),
+        )
+        .unwrap();
+        reg.apply(
+            &Event::Prompt {
+                session_id: "sess-lost".into(),
+                title: None,
+                prompt: Some("hello".into()),
+            },
+            &test_ctx(1_001_000, 701),
+        )
+        .unwrap();
+        let lost_id = find_slot(&reg, "sess-lost").slot_id;
+        assert!(reg
+            .apply_osc_status(&lost_id, ActivityState::Working, 1_002_000)
+            .unwrap());
+        assert!(reg.record_lost_of(&lost_id, Some(701), 1_003_000).unwrap());
+        let after_lost = find_slot(&reg, "sess-lost");
+        assert_eq!(after_lost.osc_state, None);
+        assert_eq!(after_lost.osc_updated_at_ms, None);
+
+        // 2. touch_and_repair (new process reclaims a slot whose previous PID died) clears OSC.
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-repair".into(),
+                cwd: "/work/repair".into(),
+                title: Some("repair".into()),
+                transcript_path: None,
+            },
+            &test_ctx(2_000_000, 702),
+        )
+        .unwrap();
+        let repair_id = find_slot(&reg, "sess-repair").slot_id;
+        assert!(reg
+            .apply_osc_status(&repair_id, ActivityState::Working, 2_001_000)
+            .unwrap());
+        reg.apply_with(
+            &Event::Prompt {
+                session_id: "sess-repair".into(),
+                title: None,
+                prompt: Some("repaired".into()),
+            },
+            &test_ctx(2_002_000, 703),
+            &|_, _| false,
+        )
+        .unwrap();
+        let after_repair = find_slot(&reg, "sess-repair");
+        assert_eq!(after_repair.pid, Some(703));
+        assert_eq!(after_repair.status, Status::Running);
+        assert_eq!(after_repair.osc_state, None);
+        assert_eq!(after_repair.osc_updated_at_ms, None);
+
+        // 3a. close_if_silent via close_silent clears OSC (unnamed slot with empty transcript).
+        let silent_dir = tempfile::tempdir().unwrap();
+        let empty_transcript_a = silent_dir.path().join("silent-a.jsonl");
+        std::fs::write(&empty_transcript_a, "").unwrap();
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-silent-direct".into(),
+                cwd: "/work/silent".into(),
+                title: None,
+                transcript_path: Some(empty_transcript_a.to_string_lossy().into_owned()),
+            },
+            &test_ctx(3_000_000, 704),
+        )
+        .unwrap();
+        let silent_direct_id = find_slot(&reg, "sess-silent-direct").slot_id;
+        assert!(reg
+            .apply_osc_status(&silent_direct_id, ActivityState::Working, 3_001_000)
+            .unwrap());
+        assert!(reg.close_silent(&silent_direct_id, 3_002_000).unwrap());
+        let after_silent_direct = find_slot(&reg, "sess-silent-direct");
+        assert_eq!(after_silent_direct.status, Status::Closed);
+        assert_eq!(after_silent_direct.osc_state, None);
+        assert_eq!(after_silent_direct.osc_updated_at_ms, None);
+
+        // 3b. close_if_silent via record_lost_of on a never-spoken slot clears OSC.
+        let empty_transcript_b = silent_dir.path().join("silent-b.jsonl");
+        std::fs::write(&empty_transcript_b, "").unwrap();
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-silent-lost".into(),
+                cwd: "/work/silent".into(),
+                title: None,
+                transcript_path: Some(empty_transcript_b.to_string_lossy().into_owned()),
+            },
+            &test_ctx(3_100_000, 705),
+        )
+        .unwrap();
+        let silent_lost_id = find_slot(&reg, "sess-silent-lost").slot_id;
+        assert!(reg
+            .apply_osc_status(&silent_lost_id, ActivityState::Working, 3_101_000)
+            .unwrap());
+        assert!(!reg
+            .record_lost_of(&silent_lost_id, Some(705), 3_102_000)
+            .unwrap());
+        let after_silent_lost = find_slot(&reg, "sess-silent-lost");
+        assert_eq!(after_silent_lost.status, Status::Closed);
+        assert_eq!(
+            after_silent_lost.end_reason.as_deref(),
+            Some("process-gone")
+        );
+        assert_eq!(after_silent_lost.osc_state, None);
+        assert_eq!(after_silent_lost.osc_updated_at_ms, None);
+
+        // 4. close_superseded clears OSC on superseded copies of the same session.
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-superseded".into(),
+                cwd: "/work/sup".into(),
+                title: Some("sup".into()),
+                transcript_path: None,
+            },
+            &test_ctx(4_000_000, 706),
+        )
+        .unwrap();
+        let sup_id = find_slot(&reg, "sess-superseded").slot_id;
+        assert!(reg
+            .apply_osc_status(&sup_id, ActivityState::Working, 4_001_000)
+            .unwrap());
+        reg.close_superseded("01JKEEP0000000000000000000", "sess-superseded", 4_002_000)
+            .unwrap();
+        let after_sup = find_slot(&reg, "sess-superseded");
+        assert_eq!(after_sup.status, Status::Closed);
+        assert_eq!(after_sup.end_reason.as_deref(), Some("switched"));
+        assert_eq!(after_sup.osc_state, None);
+        assert_eq!(after_sup.osc_updated_at_ms, None);
+    }
 }

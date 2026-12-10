@@ -7,10 +7,12 @@ use std::time::Duration;
 use anyhow::{bail, Context as _, Result};
 use moss_core::agent::AgentKind;
 use moss_core::config::{Config, PermissionMode};
+use moss_core::host::{BackendKind, HostBackend, SpawnSpec, TmuxBackend};
+use moss_core::host_rex::RexBackend;
 use moss_core::launch_args::{sets_permissions, without_permissions};
 use moss_core::registry::Registry;
 use moss_core::slot::Status;
-use moss_core::tmux::{NewSessionFailure, Socket, Tmux};
+use moss_core::tmux::{NewSessionFailure, Pane, Socket};
 use moss_core::{naming, proc, store_dir};
 use serde_json::json;
 
@@ -18,6 +20,7 @@ pub struct NewArgs {
     pub name: Option<String>,
     pub dir: Option<PathBuf>,
     pub agent: Option<AgentKind>,
+    pub backend: Option<BackendKind>,
     pub detach: bool,
     /// 兼容旧命令；新建不再把此参数解释为恢复已有会话。
     pub yes: bool,
@@ -114,7 +117,13 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             env
         }
     };
-    super::launch::require_tmux()?;
+    let backend_kind = args.backend.unwrap_or(config.multiplexer.backend);
+    match backend_kind {
+        BackendKind::Tmux => super::launch::require_tmux()?,
+        BackendKind::Rex => {
+            super::launch::require_rex()?;
+        }
+    }
     let seed = args.name.clone().unwrap_or_else(|| {
         cwd.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -122,7 +131,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
     });
     let _ = args.yes;
     let session_id = uuid::Uuid::new_v4().to_string();
-    let socket = Socket::from_config(config.tmux_socket().as_deref());
+    let slot_id = moss_core::registry::generate_slot_id();
     let mut timeout = Duration::from_secs(10);
     if cfg!(debug_assertions) {
         if let Some(ms) = std::env::var("CC_MOSS_NEW_TIMEOUT_MS")
@@ -132,7 +141,6 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             timeout = Duration::from_millis(ms.max(1));
         }
     }
-    let tmux = Tmux::with_timeout(socket.clone(), timeout);
     let prefix = config
         .naming
         .host_prefix
@@ -144,7 +152,126 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         AgentKind::Agy => wants_agy_bypass(&config, args.safe, &args.claude_args),
     };
     let mut occupied = occupied_names()?;
-    let mut tmux_taken: HashSet<String> = tmux.session_names()?.into_iter().collect();
+
+    if backend_kind == BackendKind::Rex {
+        let rex_backend = RexBackend::with_timeout(config.multiplexer.rex_server.clone(), timeout);
+        let mut rex_taken: HashSet<String> = rex_backend
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut ordinal = 1usize;
+        for _ in 0..32 {
+            let (name, rex_name) = loop {
+                let name = naming::fresh_name(&seed, ordinal);
+                ordinal += 1;
+                let rex_name = naming::session_name(prefix.as_deref(), &name);
+                if !occupied.contains(&naming::sanitize(&name)) && !rex_taken.contains(&rex_name) {
+                    break (name, rex_name);
+                }
+            };
+            let mut argv = launch_env.clone();
+            super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
+            argv.push(format!(
+                "{}={}",
+                moss_core::host::HOST_BACKEND_ENV,
+                BackendKind::Rex.as_str()
+            ));
+            append_agent_args(
+                &mut argv,
+                agent,
+                &bin,
+                &name,
+                &session_id,
+                bypass,
+                &config,
+                &args,
+            );
+            moss_core::working_directory::recheck(&validated)?;
+            let cwd_str = cwd.to_string_lossy();
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let spawned = match rex_backend.spawn(&SpawnSpec {
+                name: &rex_name,
+                cwd: &cwd_str,
+                argv: &words,
+            }) {
+                Ok(spawned) => spawned,
+                Err(error)
+                    if error.downcast_ref::<NewSessionFailure>()
+                        == Some(&NewSessionFailure::DuplicateName) =>
+                {
+                    occupied.insert(naming::sanitize(&name));
+                    rex_taken.insert(rex_name);
+                    continue;
+                }
+                Err(error)
+                    if error.downcast_ref::<NewSessionFailure>()
+                        == Some(&NewSessionFailure::Unconfirmed) =>
+                {
+                    if json_out {
+                        println!(
+                            "{}",
+                            json!({
+                                "schema": 1,
+                                "result": "unconfirmed",
+                                "agent": agent.as_str(),
+                                "backend": BackendKind::Rex.as_str(),
+                                "session_id": session_id,
+                                "name": name,
+                                "cwd": cwd,
+                                "slot_id": null,
+                                "tmux": null,
+                                "host_handle": null,
+                            })
+                        );
+                        return Ok(());
+                    }
+                    bail!("new session {session_id} ({name}) has an unconfirmed launch result; check that UUID before trying again");
+                }
+                Err(error) => return Err(error).context("start rex session"),
+            };
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "schema": 1,
+                        "result": "starting",
+                        "agent": agent.as_str(),
+                        "backend": BackendKind::Rex.as_str(),
+                        "session_id": session_id,
+                        "name": name,
+                        "cwd": cwd,
+                        "slot_id": null,
+                        "tmux": null,
+                        "host_handle": spawned.handle,
+                    })
+                );
+            } else {
+                println!(
+                    "{}",
+                    tr!(
+                        format!("Started {name} in rex session {rex_name}."),
+                        format!("已启动 {name}（rex 会话 {rex_name}）。")
+                    )
+                );
+            }
+            if args.detach {
+                return Ok(());
+            }
+            return super::attach::attach_handle(&spawned.handle);
+        }
+        bail!("could not reserve a new session name after 32 confirmed collisions; no existing session was opened");
+    }
+
+    let socket = Socket::from_config(config.tmux_socket().as_deref());
+    let backend = TmuxBackend::with_timeout(socket.clone(), timeout);
+    let mut tmux_taken: HashSet<String> = backend
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let mut ordinal = 1usize;
     for _ in 0..32 {
         let (name, tmux_name) = loop {
@@ -156,44 +283,28 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             }
         };
         let mut argv = launch_env.clone();
-        match agent {
-            AgentKind::Claude => {
-                argv.extend([
-                    bin.clone(),
-                    format!("--name={name}"),
-                    "--session-id".into(),
-                    session_id.clone(),
-                ]);
-                if bypass {
-                    argv.push(BYPASS_FLAG.into());
-                }
-                if args.safe {
-                    argv.extend(without_permissions(&config.claude.default_args));
-                } else {
-                    argv.extend(config.claude.default_args.iter().cloned());
-                }
-                argv.extend(args.claude_args.iter().cloned());
-            }
-            AgentKind::Agy => {
-                argv.push(format!("CC_MOSS_SESSION_NAME={name}"));
-                argv.push(bin.clone());
-                if bypass {
-                    argv.push(BYPASS_FLAG.into());
-                }
-                if args.safe {
-                    argv.extend(without_permissions(&config.agy.default_args));
-                } else {
-                    argv.extend(config.agy.default_args.iter().cloned());
-                }
-                argv.extend(args.claude_args.iter().cloned());
-            }
-        }
+        super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
+        append_agent_args(
+            &mut argv,
+            agent,
+            &bin,
+            &name,
+            &session_id,
+            bypass,
+            &config,
+            &args,
+        );
         moss_core::working_directory::recheck(&validated)?;
-        moss_core::tmux::ensure_access(&tmux, &cwd.to_string_lossy())?;
+        let cwd_str = cwd.to_string_lossy();
+        moss_core::tmux::ensure_access(backend.tmux(), &cwd_str)?;
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
         moss_core::working_directory::recheck(&validated)?;
-        let pane = match tmux.new_session(&tmux_name, &cwd.to_string_lossy(), &words) {
-            Ok(pane) => pane,
+        let spawned = match backend.spawn(&SpawnSpec {
+            name: &tmux_name,
+            cwd: &cwd_str,
+            argv: &words,
+        }) {
+            Ok(spawned) => spawned,
             Err(error)
                 if error.downcast_ref::<NewSessionFailure>()
                     == Some(&NewSessionFailure::DuplicateName) =>
@@ -217,21 +328,32 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             }
             Err(error) => return Err(error).context("start tmux session"),
         };
-        if super::launch::exited_at_start(&tmux, &pane) {
+        let pane = Pane {
+            pid: spawned.pid,
+            session_id: spawned
+                .handle
+                .session_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("spawned tmux session missing session_id"))?,
+            pane_id: spawned
+                .handle
+                .pane_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("spawned tmux session missing pane_id"))?,
+            start_command: spawned.start_command,
+        };
+        if super::launch::exited_at_start(backend.tmux(), &pane) {
             bail!(super::launch::exited_message_for(
-                agent,
-                &name,
-                &bin,
-                &cwd.to_string_lossy()
+                agent, &name, &bin, &cwd_str
             ));
         }
-        let _ = tmux.set_display_name(&pane.session_id, &name);
-        let _ = tmux.mark_managed(&pane.session_id);
+        let _ = backend.tmux().set_display_name(&pane.session_id, &name);
+        let _ = backend.tmux().mark_managed(&pane.session_id);
         if json_out {
             println!(
                 "{}",
                 json!({"schema":1,"result":"starting","agent":agent.as_str(),"session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,
-                "tmux":{"session_id":pane.session_id,"pane_id":pane.pane_id,"socket":tmux.socket_path()}})
+                "tmux":{"session_id":pane.session_id,"pane_id":pane.pane_id,"socket":backend.tmux().socket_path()}})
             );
         } else {
             println!(
@@ -246,7 +368,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             return Ok(());
         }
         if let Some(current) = std::env::var_os("TMUX") {
-            if !tmux.matches_client(&current.to_string_lossy()) {
+            if !backend.tmux().matches_client(&current.to_string_lossy()) {
                 bail!("created session {session_id}, but the current terminal uses another tmux server; attach to the new session explicitly");
             }
         }
@@ -256,6 +378,50 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
 }
 
 const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
+
+#[allow(clippy::too_many_arguments)]
+fn append_agent_args(
+    argv: &mut Vec<String>,
+    agent: AgentKind,
+    bin: &str,
+    name: &str,
+    session_id: &str,
+    bypass: bool,
+    config: &Config,
+    args: &NewArgs,
+) {
+    match agent {
+        AgentKind::Claude => {
+            argv.extend([
+                bin.to_string(),
+                format!("--name={name}"),
+                "--session-id".into(),
+                session_id.to_string(),
+            ]);
+            if bypass {
+                argv.push(BYPASS_FLAG.into());
+            }
+            if args.safe {
+                argv.extend(without_permissions(&config.claude.default_args));
+            } else {
+                argv.extend(config.claude.default_args.iter().cloned());
+            }
+            argv.extend(args.claude_args.iter().cloned());
+        }
+        AgentKind::Agy => {
+            argv.push(bin.to_string());
+            if bypass {
+                argv.push(BYPASS_FLAG.into());
+            }
+            if args.safe {
+                argv.extend(without_permissions(&config.agy.default_args));
+            } else {
+                argv.extend(config.agy.default_args.iter().cloned());
+            }
+            argv.extend(args.claude_args.iter().cloned());
+        }
+    }
+}
 
 fn wants_bypass(config: &Config, safe: bool, claude_args: &[String]) -> bool {
     !safe

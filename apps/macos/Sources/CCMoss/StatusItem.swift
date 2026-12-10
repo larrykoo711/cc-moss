@@ -56,12 +56,35 @@ final class StatusItemController {
 
 /// A borderless panel that can take the keyboard (for the search field)
 /// without a title bar; `close()` (Esc in the panel, opening Settings) only hides it.
-final class KeyPanel: NSPanel {
+class KeyPanel: NSPanel {
     var onClose: (() -> Void)?
     var onCancel: (() -> Bool)?
+    /// Root-level Command shortcut handler (routed via `PanelKeyRouter` inside `PanelView`).
+    var onKeyCommand: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Whether the panel's focused text field currently holds an active IME composition.
+    var isIMEComposing: Bool {
+        guard let view = firstResponder as? NSTextView else { return false }
+        return view.hasMarkedText()
+    }
+
+    /// Whether a text field inside this panel currently owns keyboard focus and has a selection.
+    var textInputState: (focused: Bool, hasSelection: Bool) {
+        guard let view = firstResponder as? NSTextView else { return (false, false) }
+        return (true, view.selectedRange().length > 0)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           NSApp.keyWindow == nil || NSApp.keyWindow === self,
+           onKeyCommand?(event) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func close() {
         orderOut(nil)
@@ -352,6 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingLink: PanelLink?
     private var alerts: AlertCenter?
     private var startup: StartupReminder?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var defaultsObserver: NSObjectProtocol?
+    private var dndWakeTimer: Timer?
 
     /// Before SwiftUI sees any event: links come to us, and the chosen
     /// appearance is on before the first window draws.
@@ -398,7 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         HotKeyCenter.shared.start()
         // An update can take Accessibility away; the panel says so.
-        PermissionCenter.shared.checkAtLaunch(terminals: model.terminals)
+        PermissionCenter.shared.checkAtLaunch(terminals: model.terminals, client: model.client)
         startLanguage()
         startSlackPresence()
         // The first-run welcome, once (T4.2).
@@ -508,7 +534,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dndWakeTimer?.invalidate()
+        dndWakeTimer = nil
+        events?.stop()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+            self.defaultsObserver = nil
+        }
         SlackPresenceMonitor.shared.stop()
+    }
+
+    /// True whenever notifications or desktop pet Mo can surface background events while the panel is closed.
+    private func backgroundAlertsActive() -> Bool {
+        guard !PetController.doNotDisturb() else { return false }
+        if PetController.enabled() { return true }
+        let toggles = AlertToggles(defaults: .standard)
+        return AlertKind.allCases.contains { toggles.isOn($0) }
+    }
+
+    /// Syncs `EventFeed`'s background-alert gate and arms a one-shot timer when
+    /// Do Not Disturb is active so streaming resumes automatically on expiry.
+    private func syncBackgroundAlerts() {
+        events?.setBackgroundAlertsActive(backgroundAlertsActive())
+        scheduleDNDWakeIfNeeded()
+    }
+
+    private func scheduleDNDWakeIfNeeded() {
+        dndWakeTimer?.invalidate()
+        dndWakeTimer = nil
+        let until = UserDefaults.standard.double(forKey: PetController.doNotDisturbKey)
+        let remaining = until - Date().timeIntervalSince1970
+        guard remaining > 0, remaining.isFinite else { return }
+        let timer = Timer(timeInterval: remaining + 0.25, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.dndWakeTimer = nil
+                self.syncBackgroundAlerts()
+            }
+        }
+        timer.tolerance = min(0.5, max(0.05, remaining * 0.01))
+        RunLoop.main.add(timer, forMode: .common)
+        dndWakeTimer = timer
     }
 
     /// Where an alert would go right now (A23).
@@ -557,6 +625,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.pet?.received(events)
             alerts.handle(events)
         }
+        self.events = feed
+        feed.setPanelShown(panel?.isShown ?? false)
+        syncBackgroundAlerts()
         feed.start()
         model.onAsks = { alerts.handleAsks($0) }
         model.onMossReplies = { alerts.handleMossReplies($0) }
@@ -564,10 +635,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel?.onVisibilityChange = { [weak self] shown in
             highlight?(shown)
             self?.model.panelShown = shown
-            if !shown { alerts.panelClosed() }
+            if shown {
+                // Non-activating panel opens without `didBecomeActiveNotification`: recheck Accessibility here.
+                HotKeyCenter.shared.recheckTrust()
+            } else {
+                alerts.panelClosed()
+            }
+            if let self {
+                self.syncBackgroundAlerts()
+                self.events?.setPanelShown(shown)
+            }
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.events?.pause() }
+        })
+        workspaceObservers.append(wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.syncBackgroundAlerts()
+                self.events?.resume()
+            }
+        })
+        defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.syncBackgroundAlerts()
+            }
         }
         self.alerts = alerts
-        self.events = feed
         let startup = StartupReminder(model: model) { alerts.remindMissed($0) }
         startup.start()
         self.startup = startup

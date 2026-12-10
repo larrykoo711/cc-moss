@@ -69,11 +69,22 @@ struct MossPage: View {
         .animation(.easeOut(duration: 0.18), value: hostStatus != nil)
         // The next message ends the "Handled N just now" line.
         .onChange(of: desk.messages.last?.id) { _, _ in model.waitingReceipt.messageArrived() }
-        .task(id: model.panelShown) {
-            // Moss thinking doesn't touch the state folder: look again every
-            // few seconds while the page is on screen.
+        .task(id: "\(model.panelShown)-\(model.mossDesk.activity?.rawValue ?? "none")-\(model.mossDesk.hasPendingPanelReplies)") {
+            // Activity-aware cadence while the Moss page is on screen: 3s while thinking
+            // or awaiting a panel reply, backing off to 15s (or 10s without event stream)
+            // when idle/Host and 30s when switched off.
             while !Task.isCancelled && model.mossOnScreen {
-                try? await Task.sleep(for: .seconds(3))
+                let interval = MossReadPolicy.pagePollInterval(
+                    activity: model.mossDesk.activity,
+                    hasPendingPanelReplies: model.mossDesk.hasPendingPanelReplies,
+                    isHostMode: model.isMossHostMode,
+                    eventStreamActive: model.eventStreamActive
+                )
+                do {
+                    try await Task.sleep(for: .seconds(interval))
+                } catch {
+                    break
+                }
                 if model.mossOnScreen { await model.syncMoss() }
             }
         }
@@ -1850,6 +1861,12 @@ private struct MossInputBar: View {
             if !text.isEmpty { guess.changed(to: text) }
             prefill()
             model.fetchMossSuggestion()
+        }
+        .onChange(of: model.mossInputFocusTick) { _, _ in
+            if model.page == .moss && model.mossTyping && !model.isMossHostMode
+                && model.form == nil && !model.closeGate.asking && !model.endArchiveGate.asking {
+                focused = true
+            }
         }
         .onChange(of: model.mossSuggestion) { _, _ in prefill() }
         .onChange(of: text) { _, new in

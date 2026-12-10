@@ -210,7 +210,7 @@ private struct MentionBadge: View {
     private var session: Session? { model.mentioned(id) }
     private var stateColor: Color {
         guard let s = session else { return .secondary }
-        return s.needsYou ? Theme.brand : Theme.color(s.state)
+        return Theme.color(s.state)
     }
 
     var body: some View {

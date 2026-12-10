@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::event::TmuxLoc;
 use crate::slot::{Notes, Slot};
+use crate::status::ResolvedActivity;
 use crate::transcript::{ApiFailure, ModelEvidence};
 
 /// Default number of tmux pane lines included in an inspect report.
@@ -89,6 +90,7 @@ pub struct InspectReport {
     pub alive: bool,
     pub busy: bool,
     pub attention: Option<String>,
+    pub activity: ResolvedActivity,
     pub cwd: String,
     pub pid: Option<u32>,
     pub tmux: Option<InspectTmux>,
@@ -227,6 +229,19 @@ pub fn format_text(report: &InspectReport) -> String {
         report.attention.as_deref().unwrap_or("none"),
         report.archived
     ));
+    match report.activity.state.blocked_reason() {
+        Some(reason) => out.push(format!(
+            "activity: {} (reason={}, source={})",
+            report.activity.state.as_str(),
+            reason.as_str(),
+            report.activity.source.as_str()
+        )),
+        None => out.push(format!(
+            "activity: {} (source={})",
+            report.activity.state.as_str(),
+            report.activity.source.as_str()
+        )),
+    }
     out.push(format!("cwd: {}", report.cwd));
     out.push(format!(
         "pid: {}",
@@ -891,6 +906,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: crate::host::BackendKind::Tmux,
+            host_handle: None,
         };
         let log = concat!(
             "\

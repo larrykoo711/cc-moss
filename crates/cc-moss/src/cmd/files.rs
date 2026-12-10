@@ -182,6 +182,41 @@ pub fn apply(
     Ok(true)
 }
 
+/// Apply `changes` without printing diffs, prompts, or status lines to stdout
+/// (used by `--json` write paths so stdout remains valid JSON). Still backs up
+/// overwritten files and replaces them atomically.
+pub fn apply_quiet(changes: &[Change]) -> Result<()> {
+    for c in changes {
+        if let Some(target) = &c.link {
+            if c.remove == Removal::No {
+                moss_core::aliases::make_link(&c.path, target)?;
+            } else {
+                moss_core::aliases::remove_link(&c.path)
+                    .with_context(|| format!("cannot delete {}", c.path.display()))?;
+            }
+            continue;
+        }
+        if c.remove != Removal::No {
+            if let (Removal::WithBackup, Some(text)) = (c.remove, &c.original) {
+                let _ = write_backup(&c.path, text.as_bytes())?;
+            }
+            match fs::remove_file(&c.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("cannot delete {}", c.path.display()))
+                }
+            }
+            continue;
+        }
+        if let Some(text) = &c.original {
+            let _ = write_backup(&c.path, text.as_bytes())?;
+        }
+        write_atomically(&c.path, c.new_text.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),

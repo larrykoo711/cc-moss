@@ -6,6 +6,7 @@ import Foundation
 /// same row moving, never a second copy left behind with yesterday's look.
 public enum SessionListItem: Identifiable, Equatable, Sendable {
     case pinnedHeader
+    case needsYouHeader(Int)
     case projectHeader(Project)
     case olderHeader
     /// A session, and whether it sits in Pinned (and so is pinned).
@@ -29,6 +30,7 @@ public enum SessionListItem: Identifiable, Equatable, Sendable {
     public var id: String {
         switch self {
         case .pinnedHeader: "header:pinned"
+        case .needsYouHeader: "header:needs-you"
         case let .projectHeader(p): "header:project:\(p.path)"
         case .olderHeader: "header:older"
         // The session's own id: also what scrolling to a session uses.
@@ -70,19 +72,36 @@ public enum SessionList {
         return out
     }
 
+    /// Sorts sessions asking for attention by urgency (`permission` > `question` > `input` > other),
+    /// breaking ties by most recently active first, then ascending `id`.
+    public static func sortNeedsYou(_ sessions: [Session]) -> [Session] {
+        sessions.sorted { a, b in
+            if a.attentionRank != b.attentionRank { return a.attentionRank < b.attentionRank }
+            if a.lastActiveAt != b.lastActiveAt { return a.lastActiveAt > b.lastActiveAt }
+            return a.id < b.id
+        }
+    }
+
+    /// `needsYou`: unpinned running sessions asking for attention, lifted above `projects`.
     /// `archived`: shown last, folded under "Archived (N)" unless expanded.
-    public static func items(pinned: [Session], projects: [Project], older: [Session], olderExpanded: Bool,
-                             archived: [Session] = [], archivedExpanded: Bool = false) -> [SessionListItem] {
+    public static func items(pinned: [Session], needsYou: [Session] = [], projects: [Project], older: [Session],
+                             olderExpanded: Bool, archived: [Session] = [], archivedExpanded: Bool = false) -> [SessionListItem] {
         var out: [SessionListItem] = []
         var seen = Set<String>()
         func add(_ s: Session, pinned: Bool) {
-            // A session shows once: where it's pinned, else in its folder.
+            // A session shows once: where it's pinned, else in Needs you, else in its folder.
             guard seen.insert(s.id).inserted else { return }
             out.append(.row(s, pinned: pinned))
         }
         if !pinned.isEmpty {
             out.append(.pinnedHeader)
             pinned.forEach { add($0, pinned: true) }
+        }
+        var triageSeen = seen
+        let triage = sortNeedsYou(needsYou.filter { triageSeen.insert($0.id).inserted })
+        if !triage.isEmpty {
+            out.append(.needsYouHeader(triage.count))
+            triage.forEach { add($0, pinned: false) }
         }
         for p in projects {
             let rows = p.sessions.filter { !seen.contains($0.id) }

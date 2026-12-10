@@ -49,6 +49,15 @@ import Testing
         ))
     }
 
+    @Test func rexScript() throws {
+        #expect(try plan(.rex) == .appleScript("""
+        tell application id "com.superlogical.rex"
+        \tactivate
+        \tnew session running \(LaunchPlan.appleScriptString(viaShell))
+        end tell
+        """))
+    }
+
     @Test func itermScript() throws {
         #expect(try plan(.iterm2) == .appleScript("""
         tell application id "com.googlecode.iterm2"
@@ -98,23 +107,58 @@ import Testing
         #expect(try sh(handed) == "attach \(sep)\(hostile)\n")
     }
 
+    @Test(arguments: hostileNames)
+    func rexBothLayersRoundTrip(_ hostile: String) throws {
+        let cases: [(OpenStyle, [String])] = [
+            (.tab, ["run command ", "new session running "]),
+            (.window, ["new session running "]),
+        ]
+        for (style, prefixes) in cases {
+            let plan = try LaunchPlan.make(
+                for: InstalledTerminal(terminal: .rex, appPath: "/Applications/Rex.app", version: "1.0.0"),
+                cli: "/bin/echo", handle: hostile, shell: "/bin/sh",
+                context: LaunchContext(style: style, running: true)
+            )
+            guard case .appleScript(let script) = plan else {
+                Issue.record("expected AppleScript in \(plan)"); return
+            }
+            let sep = hostile.hasPrefix("-") ? "-- " : ""
+            for prefix in prefixes {
+                guard let line = script.split(separator: "\n").first(where: { $0.contains(prefix) }) else {
+                    Issue.record("no \(prefix)line in \(plan)"); return
+                }
+                let literal = String(line.split(separator: prefix, maxSplits: 1)[1])
+                let handed = try #require(try evalAppleScript("return " + literal))
+                #expect(try sh(handed) == "attach \(sep)\(hostile)\n")
+            }
+        }
+    }
+
     /// The generated scripts parse against the real dictionaries where the
     /// terminal is installed (compiling sends no events and opens nothing).
-    @Test(arguments: [Terminal.terminal, .ghostty, .iterm2])
+    @Test(arguments: [Terminal.terminal, .ghostty, .rex, .iterm2])
     func scriptsCompile(_ t: Terminal) throws {
         let real = TerminalCatalog(appPath: { id in
-            ["/System/Applications/Utilities/Terminal.app", "/Applications/Ghostty.app", "/Applications/iTerm.app"]
-                .first { Bundle(path: $0)?.bundleIdentifier == id }
+            [
+                "/System/Applications/Utilities/Terminal.app",
+                "/Applications/Ghostty.app",
+                "/Applications/Rex.app",
+                "/Applications/iTerm.app",
+            ].first { Bundle(path: $0)?.bundleIdentifier == id }
         })
         guard let installed = real.find(t) else { return }
-        guard case .appleScript(let source) = try LaunchPlan.make(
-            for: installed, cli: cli, handle: hostileNames.joined(separator: " "), shell: "/bin/zsh"
-        ) else { return }
-        appleScriptLock.lock()
-        defer { appleScriptLock.unlock() }
-        var error: NSDictionary?
-        let ok = NSAppleScript(source: source)?.compileAndReturnError(&error) ?? false
-        #expect(ok, "\(error ?? [:])")
+        let styles: [OpenStyle] = t == .rex ? [.tab, .window] : [.window]
+        for style in styles {
+            guard case .appleScript(let source) = try LaunchPlan.make(
+                for: installed, cli: cli, handle: hostileNames.joined(separator: " "), shell: "/bin/zsh",
+                context: LaunchContext(style: style, running: true)
+            ) else { continue }
+            appleScriptLock.lock()
+            defer { appleScriptLock.unlock() }
+            var error: NSDictionary?
+            let ok = NSAppleScript(source: source)?.compileAndReturnError(&error) ?? false
+            #expect(ok, "\(t) (\(style)): \(error ?? [:])")
+        }
     }
 
     @Test func runsAnUpdateCommandInTheTerminal() throws {
@@ -147,6 +191,8 @@ import Testing
 
     @Test func whichTerminalsCanOpenTabs() {
         #expect(Terminal.terminal.supportsTabs(version: nil))
+        #expect(Terminal.rex.supportsTabs(version: nil))
+        #expect(Terminal.rex.supportsTabs(version: "1.0.0"))
         #expect(Terminal.iterm2.supportsTabs(version: nil))
         #expect(Terminal.wezterm.supportsTabs(version: nil))
         #expect(Terminal.ghostty.supportsTabs(version: "1.3.1"))
@@ -221,6 +267,33 @@ import Testing
             executable: "/usr/bin/open",
             arguments: ["-a", "/Applications/Ghostty.app", "--args", "-e", "/bin/zsh", "-lc", cmd]
         ))
+    }
+
+    // MARK: Rex
+
+    @Test func rexTab() throws {
+        #expect(try plan(.rex, LaunchContext(style: .tab, running: true)) == .appleScript("""
+        tell application id "com.superlogical.rex"
+        \tactivate
+        \tif current session is not missing value and not (remote of current session) then
+        \t\trun command \(LaunchPlan.appleScriptString(viaShell))
+        \telse
+        \t\tnew session running \(LaunchPlan.appleScriptString(viaShell))
+        \tend if
+        end tell
+        """))
+    }
+
+    @Test func rexNotRunningUsesSameCommands() throws {
+        // Rex creates a session automatically when `run command` is called
+        // without an active session, and `new session running` always opens
+        // a dedicated session regardless of whether Rex was already running.
+        #expect(try plan(.rex, LaunchContext(style: .tab, running: false))
+            == plan(.rex, LaunchContext(style: .tab, running: true)))
+        #expect(try plan(.rex, LaunchContext(style: .window, running: false))
+            == plan(.rex, LaunchContext(style: .window, running: true)))
+        #expect(try plan(.rex, LaunchContext(style: .tab, running: true))
+            != plan(.rex, LaunchContext(style: .window, running: true)))
     }
 
     // MARK: iTerm2

@@ -28,7 +28,19 @@ final class HotKeyCenter {
     /// The shortcut Settings says (double Control unless changed).
     func start() {
         installHandler()
+        installActiveObserver()
         apply(PanelShortcut.load(.standard))
+    }
+
+    private func installActiveObserver() {
+        guard activeObserver == nil else { return }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recheckTrust() }
+        }
     }
 
     // MARK: - Permission and live keys
@@ -50,6 +62,8 @@ final class HotKeyCenter {
     private var monitors: [Any] = []
     private var tap = DoubleTap()
     private var trustTimer: Timer?
+    private var activeObserver: NSObjectProtocol?
+    private var requestingAccessibility = false
 
     /// Switch to `s`: stops the old way, starts the new one.
     func apply(_ s: PanelShortcut) {
@@ -75,30 +89,49 @@ final class HotKeyCenter {
 
     func resume() { apply(shortcut) }
 
-    /// The system's own "allow Accessibility" prompt.
+    /// The system's own "allow Accessibility" prompt. Clears any stale ad-hoc
+    /// TCC entry off the main thread with a bounded timeout before prompting.
     func askForAccessibility() {
-        if !AXIsProcessTrusted() { forgetStaleAccessibility() }
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(options) { refreshTrust() }
+        if AXIsProcessTrusted() {
+            refreshTrust()
+            return
+        }
+        guard !requestingAccessibility else { return }
+        requestingAccessibility = true
+        let bundleID = Bundle.main.bundleIdentifier
+        Task { @MainActor [weak self] in
+            defer { self?.requestingAccessibility = false }
+            if let bundleID {
+                await self?.forgetStaleAccessibility(bundleID: bundleID)
+            }
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+            self?.refreshTrust()
+        }
     }
 
     /// Without a Developer ID the app is signed ad hoc, and macOS ties the
     /// permission to that exact build: after an update the old entry stays
     /// ticked in the list but no longer counts, and ticking it again does
     /// nothing. Clearing our own entry first lets the prompt add a fresh one.
-    private func forgetStaleAccessibility() {
-        guard let id = Bundle.main.bundleIdentifier else { return }
-        let reset = Process()
-        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        reset.arguments = ["reset", "Accessibility", id]
-        reset.standardOutput = FileHandle.nullDevice
-        reset.standardError = FileHandle.nullDevice
-        do {
-            try reset.run()
-            reset.waitUntilExit()
-            log.info("cleared a stale accessibility entry (exit \(reset.terminationStatus, privacy: .public))")
-        } catch {
-            log.error("tccutil failed: \(error.localizedDescription, privacy: .public)")
+    private func forgetStaleAccessibility(bundleID: String) async {
+        let outcome = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let result = BoundedSubprocess.run(
+                    executable: "/usr/bin/tccutil",
+                    arguments: ["reset", "Accessibility", bundleID],
+                    timeout: 5
+                )
+                continuation.resume(returning: result)
+            }
+        }
+        switch outcome {
+        case let .exited(status, _):
+            log.info("cleared a stale accessibility entry (exit \(status, privacy: .public))")
+        case let .timedOut(seconds, _):
+            log.error("tccutil timed out after \(seconds, privacy: .public)s")
+        case let .launchFailed(message):
+            log.error("tccutil failed: \(message, privacy: .public)")
         }
     }
 
@@ -143,9 +176,20 @@ final class HotKeyCenter {
         if let m = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown], handler: { handle($0); return $0 }) {
             monitors.append(m)
         }
-        // Watch for the permission arriving (or going away after an update).
-        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshTrust() }
+        syncTrustTimer()
+    }
+
+    /// Poll for Accessibility only while a double-tap shortcut still needs it;
+    /// stop immediately once granted and recheck on app activation or Settings visits.
+    private func syncTrustTimer() {
+        if HotKeyTrustPolicy.shouldRunTimer(shortcut: shortcut, allowed: trust.allowed) {
+            guard trustTimer == nil else { return }
+            trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshTrust() }
+            }
+        } else {
+            trustTimer?.invalidate()
+            trustTimer = nil
         }
     }
 
@@ -158,16 +202,19 @@ final class HotKeyCenter {
         keys.down = false
     }
 
-    /// Settings' Permissions page looks every couple of seconds.
+    /// Settings' Permissions page and app activation call this on demand.
     func recheckTrust() { refreshTrust() }
 
     private func refreshTrust() {
         let now = AXIsProcessTrusted()
-        guard now != trust.allowed else { return }
-        trust.allowed = now
-        log.info("accessibility \(now ? "allowed" : "not allowed", privacy: .public)")
-        // Monitors added before the permission don't see other apps' keys: start again.
-        if shortcut.tapKey != nil { apply(shortcut) }
+        if now != trust.allowed {
+            trust.allowed = now
+            log.info("accessibility \(now ? "allowed" : "not allowed", privacy: .public)")
+            // Monitors added before the permission don't see other apps' keys: start again.
+            if shortcut.tapKey != nil { apply(shortcut) }
+        } else {
+            syncTrustTimer()
+        }
     }
 
     // MARK: - Combinations (Carbon)

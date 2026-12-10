@@ -118,6 +118,7 @@ fn dispatch_launch(
             name,
             dir: None,
             agent: None,
+            backend: None,
             detach: false,
             yes: false,
             safe: false,

@@ -44,6 +44,28 @@ public struct MossHostCard: Equatable, Sendable {
         }
     }
 
+    /// Live session counts fed into the Host Mode dashboard from `AppModel.sessions`.
+    public struct SessionCounts: Equatable, Sendable {
+        public let live: Int
+        public let working: Int
+        public let waiting: Int
+
+        public init(live: Int, working: Int, waiting: Int) {
+            self.live = live
+            self.working = working
+            self.waiting = waiting
+        }
+    }
+
+    /// Counts running sessions for the Host dashboard: `.needsYou` stays in both `live`
+    /// and `waiting` without being double-counted in `working`.
+    public static func sessionCounts(from sessions: [Session]) -> SessionCounts {
+        let live = sessions.filter { $0.state.isRunning }
+        let waiting = live.filter { $0.state == .needsYou }.count
+        let working = live.filter { $0.state == .working }.count
+        return SessionCounts(live: live.count, working: working, waiting: waiting)
+    }
+
     /// 24-hour local-clock activity rhythm chart model.
     public struct Rhythm: Equatable, Sendable {
         public let hours: [Int]

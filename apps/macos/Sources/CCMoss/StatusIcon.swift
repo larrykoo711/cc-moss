@@ -233,6 +233,8 @@ private struct ExplicitCursorModifier: ViewModifier {
     private static func pointerStyle(for cursor: NSCursor) -> PointerStyle {
         if cursor == .pointingHand { return .link }
         if cursor == .iBeam { return .horizontalText }
+        if cursor == .openHand { return .grabIdle }
+        if cursor == .closedHand { return .grabActive }
         return .default
     }
 }

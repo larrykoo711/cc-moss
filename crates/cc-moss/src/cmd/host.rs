@@ -22,7 +22,7 @@ use moss_core::moss::tcc;
 use moss_core::platform::{find_on_path, Platform};
 use moss_core::proc;
 use moss_core::registry::Registry;
-use moss_core::restore::{plan, Verdict};
+use moss_core::restore::{plan_with_policy, Verdict};
 use moss_core::slot::{now_ms, rfc3339};
 use serde::{Deserialize, Serialize};
 
@@ -1187,7 +1187,7 @@ fn run_boot_recovery(
     stop: &Arc<AtomicBool>,
 ) {
     let limit = cfg.host.auto_restore_limit.clamp(1, 32) as usize;
-    let selected = select_boot_restore_slots(state, limit);
+    let selected = select_boot_restore_slots(state, cfg, limit);
 
     let mut attempted: u32 = 0;
     let mut restored: u32 = 0;
@@ -1255,7 +1255,7 @@ fn run_boot_recovery(
     }
 }
 
-fn select_boot_restore_slots(state: &Path, limit: usize) -> Vec<String> {
+fn select_boot_restore_slots(state: &Path, cfg: &Config, limit: usize) -> Vec<String> {
     let db = state.join("registry.db");
     if !db.exists() {
         return Vec::new();
@@ -1275,7 +1275,24 @@ fn select_boot_restore_slots(state: &Path, limit: usize) -> Vec<String> {
         .filter(|(_, s)| !s.is_moss() && !s.is_archived() && !s.ended_on_purpose())
         .map(|(_, s)| s.slot_id.clone())
         .collect();
-    let candidates = plan(&rows, Some(&pool), now_ms(), |p: &Path| p.exists());
+    let dir_rules = moss_core::working_directory::RestoreDirRules::from_config(&cfg.restore);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cwd_allowed = |p: &Path| {
+        if dir_rules.is_empty() {
+            return true;
+        }
+        let Some(home) = home.as_deref() else {
+            return false;
+        };
+        moss_core::working_directory::check_restore_dir_policy(p, &dir_rules, home).is_ok()
+    };
+    let candidates = plan_with_policy(
+        &rows,
+        Some(&pool),
+        now_ms(),
+        |p: &Path| p.exists(),
+        cwd_allowed,
+    );
     let mut eligible: Vec<_> = candidates
         .into_iter()
         .filter(|c| c.verdict == Verdict::Restore)
@@ -1488,5 +1505,89 @@ AC Power:
 
         // Clean shutdown on boot_1 (no heartbeat) -> new boot_2 with older record boot_1 -> true.
         assert!(should_run_boot_recovery(boot_2, Some(boot_1), None));
+    }
+
+    #[test]
+    fn boot_restore_pre_filters_restore_denied_dirs_before_limit() {
+        use moss_core::event::{Context as EventContext, Event, StartSource};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let allowed = temp.path().join("allowed");
+        let denied = allowed.join("secret");
+        let ok_dir_2 = allowed.join("proj-2");
+        let ok_dir_3 = allowed.join("proj-3");
+        for d in [&allowed, &denied, &ok_dir_2, &ok_dir_3] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let t1 = temp.path().join("s1.jsonl");
+        let t2 = temp.path().join("s2.jsonl");
+        let t3 = temp.path().join("s3.jsonl");
+        for t in [&t1, &t2, &t3] {
+            std::fs::write(t, "{}\n").unwrap();
+        }
+
+        let mut registry = Registry::open(&state.join("registry.db")).unwrap();
+        let mut insert_interrupted =
+            |sid: &str, cwd: &Path, transcript: &Path, ts: i64| -> String {
+                // Distinct dead pid per slot so registry does not treat them as one process.
+                let mut child = Command::new("true").spawn().unwrap();
+                let dead_pid = child.id();
+                child.wait().unwrap();
+                let ctx = EventContext {
+                    pid: Some(dead_pid),
+                    pid_start: Some(format!("1970-01-01-{ts}")),
+                    tmux: None,
+                    launch_args: None,
+                    provider: None,
+                    now_ms: ts,
+                };
+                registry
+                    .apply(
+                        &Event::Start {
+                            session_id: sid.into(),
+                            cwd: cwd.to_string_lossy().into_owned(),
+                            title: Some(sid.into()),
+                            transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                            source: StartSource::Startup,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                registry
+                    .apply(
+                        &Event::Prompt {
+                            session_id: sid.into(),
+                            title: Some(sid.into()),
+                            prompt: Some("work".into()),
+                        },
+                        &EventContext {
+                            now_ms: ts + 1,
+                            ..ctx
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .slots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == sid)
+                    .unwrap()
+                    .slot_id
+            };
+
+        // 3 interrupted sessions ordered newest -> oldest: [denied_newest, ok_2, ok_3].
+        let _denied_slot = insert_interrupted("sess-denied-newest", &denied, &t1, 3_000);
+        let ok_2_slot = insert_interrupted("sess-ok-2", &ok_dir_2, &t2, 2_000);
+        let ok_3_slot = insert_interrupted("sess-ok-3", &ok_dir_3, &t3, 1_000);
+
+        let mut cfg = Config::default();
+        cfg.restore.allowed_dirs = vec![allowed.to_string_lossy().into_owned()];
+        cfg.restore.denied_dirs = vec![denied.to_string_lossy().into_owned()];
+
+        let selected = select_boot_restore_slots(&state, &cfg, 2);
+        assert_eq!(selected, vec![ok_2_slot, ok_3_slot]);
     }
 }

@@ -11,7 +11,8 @@ final class PermissionCenter {
     static let shared = PermissionCenter()
 
     private(set) var automation: [AutomationTarget: Grant] = [:]
-    /// Pure read-only probe of `~/Library/Safari` (never touches `TCC.db`).
+    /// Unified Full Disk Access status (prefers daemon CLI `host check --json`,
+    /// falling back to the app's own probe only when unavailable or unknown).
     private(set) var fullDiskAccess: Grant = .unknown
     /// Allowed before, gone now: an update took it away.
     private(set) var accessLost = false
@@ -20,6 +21,9 @@ final class PermissionCenter {
     @ObservationIgnored private let memory = AccessibilityMemory()
     /// Single-flight guard so overlapping 2 s ticks never pile up on slow TCC probes.
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    /// Monotonic generation bumped on every external `syncFullDiskAccess` / `pin` so an
+    /// in-flight probe started earlier can never overwrite a fresher verdict.
+    @ObservationIgnored private var fdaVersion: UInt64 = 0
 
     var accessibility: Grant {
         get { accessOverride ?? (HotKeyCenter.shared.trust.allowed ? .allowed : .denied) }
@@ -39,40 +43,52 @@ final class PermissionCenter {
 
     /// At launch, before anything records the new state.
     /// Probes Full Disk Access & Automation strictly off `@MainActor` so macOS TCC can never stall launch.
-    func checkAtLaunch(terminals: TerminalPrefs) {
+    func checkAtLaunch(terminals: TerminalPrefs, client: MossClient? = nil) {
         let trusted = AXIsProcessTrusted()
         accessLost = memory.lost(trusted: trusted, needed: accessibilityNeeded(terminals))
         memory.record(trusted: trusted)
-        startProbe(targets: targets(terminals))
+        startProbe(targets: targets(terminals), client: client)
     }
 
     /// Look again (the settings page does this every couple of seconds).
-    func refresh(terminals: TerminalPrefs) {
+    func refresh(terminals: TerminalPrefs, client: MossClient? = nil) {
         guard !pinned else { return }
         HotKeyCenter.shared.recheckTrust()
         let trusted = accessibility == .allowed
         memory.record(trusted: trusted)
         if trusted { accessLost = false }
-        startProbe(targets: targets(terminals))
+        startProbe(targets: targets(terminals), client: client)
     }
 
-    private func startProbe(targets: [AutomationTarget]) {
+    /// Updates cached Full Disk Access status from an external unified probe
+    /// (e.g. `WelcomeView`, `HostModeSetupSheet`, or `HostReadinessCard`) so all views stay in sync.
+    func syncFullDiskAccess(_ grant: Grant) {
+        guard !pinned else { return }
+        fdaVersion &+= 1
+        if grant != fullDiskAccess { fullDiskAccess = grant }
+    }
+
+    private func startProbe(targets: [AutomationTarget], client: MossClient?) {
         guard !pinned, refreshTask == nil else { return }
+        let version = fdaVersion
         refreshTask = Task { [weak self] in
-            async let fdaTask = FullDiskAccess.statusAsync()
+            async let fdaTask = FullDiskAccess.probeEffective(client: client)
             async let automationTask = Self.checkAutomationAsync(targets)
             let fda = await fdaTask
             let found = await automationTask
             guard let self else { return }
             defer { self.refreshTask = nil }
             guard !self.pinned, !Task.isCancelled else { return }
-            if fda != self.fullDiskAccess { self.fullDiskAccess = fda }
+            if let fda, self.fdaVersion == version, fda.grant != self.fullDiskAccess {
+                self.fullDiskAccess = fda.grant
+            }
             if found != self.automation { self.automation = found }
         }
     }
 
     func pin(accessibility: Grant, automation: [AutomationTarget: Grant], lost: Bool = false, fullDiskAccess: Grant? = nil) {
         pinned = true
+        fdaVersion &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         self.accessibility = accessibility
@@ -141,7 +157,12 @@ struct PermissionsSettings: View {
             PermissionRow(kind: .notifications, divider: false)
         }
         SettingsCard(title: L.t("Host & Files", "主机与文件")) {
-            PermissionRow(kind: .fullDiskAccess, needed: isHost, divider: true)
+            PermissionRow(
+                kind: .fullDiskAccess,
+                needed: isHost,
+                cliPath: model.cliPath ?? model.client?.executable,
+                divider: true
+            )
             PermissionRow(kind: .filesAndFolders,
                           needed: documentsAccess == false,
                           documentsAccess: documentsAccess,
@@ -168,7 +189,7 @@ struct PermissionsSettings: View {
             .padding(.horizontal, 12)
             .task {
                 while !Task.isCancelled {
-                    center.refresh(terminals: model.terminals)
+                    center.refresh(terminals: model.terminals, client: model.client)
                     if !center.pinned { await NotificationStatus.shared.refresh() }
                     try? await Task.sleep(for: .seconds(2))
                 }
@@ -194,18 +215,56 @@ struct PermissionRow: View {
     var needed = true
     /// Optional `tcc_documents_access` probe reported by `cc-moss moss status --json`.
     var documentsAccess: Bool? = nil
+    /// Resolved `cc-moss` executable path used to build a Full Disk Access drag target.
+    var cliPath: String? = nil
+    var showsDragTarget = true
+    var dragTargetOverride: PermissionDragTarget? = nil
     var title: String?
     var detail: String?
     var divider = true
     var center: PermissionCenter = .shared
     var notifications: NotificationStatus = .shared
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.demoPermissionDragTargets) private var demoDragTargets
+
+    private var resolvedDragTarget: PermissionDragTarget? {
+        guard showsDragTarget, grant != .allowed else { return nil }
+        let dragKind: PermissionDragTarget.Kind
+        switch kind {
+        case .accessibility:
+            dragKind = .accessibility
+        case .fullDiskAccess:
+            dragKind = .fullDiskAccess
+        case .notifications, .filesAndFolders, .automation:
+            return nil
+        }
+        let target = dragTargetOverride
+            ?? demoDragTargets[dragKind]
+            ?? PermissionDragCache.resolve(
+                for: dragKind,
+                bundleURL: Bundle.main.bundleURL,
+                cliPath: cliPath
+            )
+        return target.isDraggable ? target : nil
+    }
 
     var body: some View {
-        CardRow(title: title ?? defaultTitle, detail: detail ?? defaultDetail, divider: divider) {
-            HStack(spacing: 10) {
-                StatusLabel(text: statusText, symbol: symbol, tint: tint, textTint: statusTextTint)
-                button
+        let dragTarget = resolvedDragTarget
+        VStack(spacing: 0) {
+            CardRow(title: title ?? defaultTitle, detail: detail ?? defaultDetail, divider: divider && dragTarget == nil) {
+                HStack(spacing: 10) {
+                    StatusLabel(text: statusText, symbol: symbol, tint: tint, textTint: statusTextTint)
+                    button
+                }
+            }
+            if let dragTarget {
+                DraggablePermissionTargetView(target: dragTarget, style: .card)
+                    .padding(.horizontal, 12)
+                    .padding(.top, -4)
+                    .padding(.bottom, 12)
+                if divider {
+                    Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                }
             }
         }
     }

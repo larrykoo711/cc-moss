@@ -44,7 +44,9 @@ pub mod slack;
 pub mod suggest;
 pub mod todo;
 pub mod update;
+pub mod wait;
 pub mod web;
+pub mod whoami;
 pub mod working_directory;
 
 /// `text` padded with spaces to `width` terminal columns (Chinese takes two).

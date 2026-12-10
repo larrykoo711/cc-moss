@@ -41,6 +41,12 @@ import Testing
         let plan = NewSession.plan(name: "login", directory: "/anywhere", sessions: list)
         #expect(plan == .create(NewSession.arguments(name: "login", directory: "/anywhere")))
         #expect(NewSession.hint(name: "login", sessions: list) == .running(list[0]))
+
+        let needs = sessions([
+            sessionJSON(id: "N", name: "asking", status: "running", busy: true, attention: "permission"),
+        ])
+        #expect(needs[0].state == .needsYou)
+        #expect(NewSession.hint(name: "asking", sessions: needs) == .running(needs[0]))
     }
 
     @Test func sameNameInterruptedCreatesFreshIdentity() {

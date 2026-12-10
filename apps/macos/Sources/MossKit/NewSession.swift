@@ -76,7 +76,7 @@ public enum NewSession {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if let problem = problem(with: trimmed) { return .invalid(problem) }
         let same = sessions.filter { $0.name == trimmed && $0.state != .closed }
-        if let running = same.first(where: { $0.state == .working || $0.state == .waiting }) {
+        if let running = same.first(where: { $0.state.isRunning }) {
             return .running(running)
         }
         if let stopped = same.first(where: { $0.state == .interrupted }) {

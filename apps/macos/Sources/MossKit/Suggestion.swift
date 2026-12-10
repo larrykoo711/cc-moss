@@ -93,7 +93,7 @@ public enum ReplyLine {
 
     /// Mid-turn: no suggestion to ask for (Claude Code shows none), and the
     /// line says what you send waits.
-    public static func busy(_ s: Session) -> Bool { s.state == .working }
+    public static func busy(_ s: Session) -> Bool { s.state.isRunning && s.busy }
 
     /// Why a click can't open a line, said quietly under the row for a moment.
     public enum Blocked: Equatable, Sendable {

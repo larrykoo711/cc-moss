@@ -1,10 +1,14 @@
 //! tmux adapter. All commands go through a [`Runner`] so they can be tested
 //! without a tmux server.
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 
 use crate::command::output_with_timeout;
 use crate::event::TmuxLoc;
@@ -33,11 +37,31 @@ impl std::error::Error for NewSessionFailure {}
 /// `tmux -u`, for every tmux cc-moss reads. Outside tmux and without a UTF-8
 /// locale (the daemon, the menu bar app) tmux otherwise prints each non-ASCII
 /// letter of a name or format as `_`. Interactive attaching keeps plain tmux.
-pub fn command() -> Command {
+fn command() -> Command {
     let mut cmd = Command::new("tmux");
     cmd.arg("-u");
     cmd
 }
+
+/// Bindings for isolated daemon servers: anyone attaching can only detach
+/// (`prefix d`), never open windows or split panes.
+const KEYS_DETACH_ONLY: &[&str] = &[
+    "unbind-key",
+    "-a",
+    "-T",
+    "prefix",
+    ";",
+    "unbind-key",
+    "-a",
+    "-T",
+    "root",
+    ";",
+    "bind-key",
+    "-T",
+    "prefix",
+    "d",
+    "detach-client",
+];
 
 pub trait Runner {
     /// Run `tmux <args>` and return stdout.
@@ -68,6 +92,8 @@ pub enum Socket {
     Name(String),
     /// `tmux -S <path>`
     Path(String),
+    /// `tmux -L <name> -f /dev/null`
+    Isolated(String),
 }
 
 impl Socket {
@@ -85,8 +111,202 @@ impl Socket {
             Socket::Default => vec![],
             Socket::Name(n) => vec!["-L".into(), n.clone()],
             Socket::Path(p) => vec!["-S".into(), p.clone()],
+            Socket::Isolated(n) => vec!["-L".into(), n.clone(), "-f".into(), "/dev/null".into()],
         }
     }
+}
+
+/// Options for [`Tmux::capture_pane`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub escape_sequences: bool,
+    pub start_line: Option<i64>,
+}
+
+/// Strict server/session/window/pane topology for in-place restart checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneTopology {
+    pub pane_id: String,
+    pub session_id: String,
+    pub window_id: String,
+    pub server_pid: u32,
+    pub root_pid: Option<u32>,
+    pub dead: bool,
+}
+
+impl PaneTopology {
+    pub fn parse(text: &str, expected_pane: &str) -> Option<Self> {
+        if text.lines().count() != 1 {
+            return None;
+        }
+        let fields: Vec<_> = text.trim_end_matches('\n').split('|').collect();
+        if fields.len() != 6 || fields[0] != expected_pane {
+            return None;
+        }
+        let identifier = |value: &str, prefix: char| {
+            value.strip_prefix(prefix).is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+            })
+        };
+        if !identifier(fields[0], '%') || !identifier(fields[1], '$') || !identifier(fields[2], '@')
+        {
+            return None;
+        }
+        let dead = match fields[5] {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let root_pid = if fields[4].is_empty() && dead {
+            None
+        } else {
+            Some(fields[4].parse::<u32>().ok().filter(|pid| *pid > 0)?)
+        };
+        let server_pid = fields[3].parse::<u32>().ok().filter(|pid| *pid > 0)?;
+        Some(Self {
+            pane_id: fields[0].into(),
+            session_id: fields[1].into(),
+            window_id: fields[2].into(),
+            server_pid,
+            root_pid,
+            dead,
+        })
+    }
+}
+
+/// Nine-field liveness and exit-status probe for a tmux pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneProbe {
+    pub pane_id: String,
+    pub dead: bool,
+    pub dead_status: String,
+    pub dead_signal: String,
+    pub session_id: String,
+    pub session_created_secs: Option<i64>,
+    pub server_start_secs: Option<i64>,
+    pub pane_pid: Option<u32>,
+    pub pane_current_command: String,
+}
+
+/// Parameters for starting an isolated daemon or worker tmux session atomically.
+#[derive(Debug, Clone)]
+pub struct IsolatedSessionSpec<'a> {
+    pub session_name: &'a str,
+    pub cwd: &'a str,
+    pub columns: u32,
+    pub rows: u32,
+    pub env: &'a [String],
+    pub argv: &'a [&'a str],
+    pub role_option: &'a str,
+    pub role_value: &'a str,
+    pub display_name: Option<&'a str>,
+    pub lock_keys: bool,
+}
+
+/// Outcome of [`Tmux::new_isolated_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolatedStart {
+    Started,
+    DuplicateSession,
+}
+
+/// Parse `tmux -V` output (e.g. `tmux 3.5a\n`) into `(major, minor)`.
+pub fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut tokens = text.split_whitespace();
+    if tokens.next()? != "tmux" {
+        return None;
+    }
+    let version = tokens.next()?;
+    let (major_raw, minor_raw) = version.split_once('.')?;
+    let major: u32 = major_raw.parse().ok()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Query the installed `tmux` version via `tmux -V`.
+pub fn version() -> Option<(u32, u32)> {
+    let mut cmd = Command::new("tmux");
+    cmd.arg("-V");
+    let out = output_with_timeout(&mut cmd, Duration::from_secs(3))?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Ask an active client on `socket` to switch to `target` without `-u`.
+/// Returns `Ok(true)` if the switch succeeded, `Ok(false)` if tmux exited
+/// non-zero (e.g. stale `$TMUX`), or `Err` if `tmux` could not be spawned.
+pub fn switch_client(socket: &Socket, target: &str) -> Result<bool> {
+    let status = Command::new("tmux")
+        .args(socket.args())
+        .args(["switch-client", "-t", target])
+        .status()
+        .context("tmux switch-client")?;
+    Ok(status.success())
+}
+
+/// Build an interactive `tmux attach-session` command with `TMUX` and
+/// `TMUX_PANE` stripped so nested attaching does not fail. Isolated sockets
+/// keep `-u`; user sockets keep plain `tmux`.
+pub fn attach_command(socket: &Socket, target: &str) -> Command {
+    let mut cmd = match socket {
+        Socket::Isolated(_) => command(),
+        Socket::Default | Socket::Name(_) | Socket::Path(_) => Command::new("tmux"),
+    };
+    cmd.env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(socket.args())
+        .args(["attach-session", "-t", target]);
+    cmd
+}
+
+/// Whether an error from tmux plainly means the target session or server is
+/// already gone (as opposed to permission denied, timeout, or another error).
+pub fn is_session_already_gone(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("can't find session")
+        || msg.contains("cannot find session")
+        || msg.contains("no server running")
+        || msg.contains("no such file or directory")
+}
+
+fn is_no_server_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("no server running") || msg.contains("no such file")
+}
+
+/// Parse newline-separated pane leader PIDs, discarding invalid values,
+/// PIDs `<= 1`, this process's own PID, and duplicates.
+pub fn parse_pane_pids(stdout: &str) -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        if let Ok(pid) = line.trim().parse::<i32>() {
+            if pid > 1 && pid != self_pid && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Parse `<role>|<pid>` lines from `list-panes -a`, keeping only panes whose
+/// role equals `expected_role`.
+pub fn parse_role_pane_pids(stdout: &str, expected_role: &str) -> Vec<i32> {
+    let filtered: String = stdout
+        .lines()
+        .filter_map(|line| {
+            let (role, pid) = line.split_once('|')?;
+            (role.trim() == expected_role).then_some(pid)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_pane_pids(&filtered)
 }
 
 pub struct ProcessRunner {
@@ -428,11 +648,20 @@ impl<R: Runner> Tmux<R> {
 
     /// Every session with its last activity; empty when no server runs.
     pub fn session_infos(&self) -> Vec<SessionInfo> {
+        self.session_infos_checked().unwrap_or_default()
+    }
+
+    /// Like [`Tmux::session_infos`], returning `Ok(vec![])` only when no
+    /// server/socket exists and propagating timeouts or permission errors.
+    pub fn session_infos_checked(&self) -> Result<Vec<SessionInfo>> {
         let fmt = "#{session_id}|:|#{session_name}|:|#{session_activity}|:|#{session_attached}|:|#{session_path}";
-        let Ok(out) = self.run(&["list-sessions", "-F", fmt]) else {
-            return Vec::new();
+        let out = match self.run(&["list-sessions", "-F", fmt]) {
+            Ok(out) => out,
+            Err(err) if is_no_server_error(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
-        out.lines()
+        Ok(out
+            .lines()
             .filter_map(|l| {
                 let mut f = l.splitn(5, SEP);
                 Some(SessionInfo {
@@ -443,7 +672,22 @@ impl<R: Runner> Tmux<R> {
                     path: f.next().unwrap_or_default().to_string(),
                 })
             })
-            .collect()
+            .collect())
+    }
+
+    /// Map of `session_id -> session_name`. Returns `Some(empty)` when no
+    /// server or socket exists, and `None` on timeouts or unexpected errors.
+    pub fn sessions_checked(&self) -> Option<HashMap<String, String>> {
+        match self.run(&["list-sessions", "-F", "#{session_id}|:|#{session_name}"]) {
+            Ok(out) => Some(
+                out.lines()
+                    .filter_map(|l| l.split_once(SEP))
+                    .map(|(id, name)| (id.to_string(), name.to_string()))
+                    .collect(),
+            ),
+            Err(err) if is_no_server_error(&err) => Some(HashMap::new()),
+            Err(_) => None,
+        }
     }
 
     /// End session `$N` (its programs get SIGHUP).
@@ -512,8 +756,410 @@ impl<R: Runner> Tmux<R> {
 
     /// Type `text` into pane `%N` as it is, then Enter.
     pub fn type_line(&self, pane_id: &str, text: &str) -> Result<()> {
-        self.run(&["send-keys", "-t", pane_id, "-l", "--", text])?;
-        self.run(&["send-keys", "-t", pane_id, "Enter"]).map(drop)
+        self.send_literal(pane_id, text)?;
+        self.send_key(pane_id, "Enter")
+    }
+
+    /// Capture text from `target` pane with optional ANSI escapes and history start line.
+    pub fn capture_pane(&self, target: &str, opts: CaptureOptions) -> Result<String> {
+        let mut args = vec!["capture-pane", "-p", "-J"];
+        if opts.escape_sequences {
+            args.push("-e");
+        }
+        let start = opts.start_line.map(|line| line.to_string());
+        if let Some(ref s) = start {
+            args.push("-S");
+            args.push(s.as_str());
+        }
+        args.push("-t");
+        args.push(target);
+        self.run(&args)
+    }
+
+    /// Send literal text (no key-name interpretation) into `target`.
+    pub fn send_literal(&self, target: &str, text: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", target, "-l", "--", text])
+            .map(drop)
+    }
+
+    /// Send a named key (e.g. `"Enter"`, `"Escape"`) into `target`.
+    pub fn send_key(&self, target: &str, key: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", target, key]).map(drop)
+    }
+
+    /// Load `file` into tmux paste buffer `buffer`.
+    pub fn load_buffer(&self, buffer: &str, file: &Path) -> Result<()> {
+        let path = file.to_string_lossy();
+        self.run(&["load-buffer", "-b", buffer, "--", path.as_ref()])
+            .map(drop)
+    }
+
+    /// Paste tmux buffer `buffer` into `target` with bracketed paste (`-p`)
+    /// and delete it on success (`-d`).
+    pub fn paste_buffer(&self, target: &str, buffer: &str) -> Result<()> {
+        self.run(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", target])
+            .map(drop)
+    }
+
+    /// Delete tmux buffer `buffer`.
+    pub fn delete_buffer(&self, buffer: &str) -> Result<()> {
+        self.run(&["delete-buffer", "-b", buffer]).map(drop)
+    }
+
+    /// Bracketed-paste `text` into `target` through a private `0o600`
+    /// `O_NOFOLLOW` scratch file, removing the scratch file immediately and
+    /// deleting the tmux buffer if pasting fails.
+    pub fn paste_text(
+        &self,
+        target: &str,
+        buffer: &str,
+        scratch_file: &Path,
+        text: &str,
+    ) -> Result<()> {
+        if !scratch_file.is_absolute() {
+            bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+        }
+        let parent = scratch_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!(crate::store_dir::NOT_ABSOLUTE))?;
+        if is_shared_temp_dir(parent) {
+            bail!(
+                "refusing to write private scratch file directly inside shared directory {}",
+                parent.display()
+            );
+        }
+        crate::store_dir::ensure_private_dir(parent)?;
+
+        struct ScratchGuard<'a>(&'a Path);
+        impl Drop for ScratchGuard<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+
+        let _ = std::fs::remove_file(scratch_file);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(scratch_file)
+            .with_context(|| format!("buffer file {}", scratch_file.display()))?;
+        let guard = ScratchGuard(scratch_file);
+        {
+            let mut f = file;
+            f.write_all(text.as_bytes())?;
+        }
+        let loaded = self.load_buffer(buffer, scratch_file);
+        drop(guard);
+        loaded?;
+        let pasted = self.paste_buffer(target, buffer);
+        if pasted.is_err() {
+            let _ = self.delete_buffer(buffer);
+        }
+        pasted
+    }
+
+    /// Collect leader PIDs of all panes in session `target`.
+    pub fn pane_pids(&self, target: &str) -> Vec<i32> {
+        self.run(&["list-panes", "-s", "-t", target, "-F", "#{pane_pid}"])
+            .map(|out| parse_pane_pids(&out))
+            .unwrap_or_default()
+    }
+
+    /// Collect leader PIDs of all panes marked with `role_option == expected_role`.
+    pub fn role_pane_pids(&self, role_option: &str, expected_role: &str) -> Vec<i32> {
+        let format = format!("#{{{role_option}}}|#{{pane_pid}}");
+        self.run(&["list-panes", "-a", "-F", &format])
+            .map(|out| parse_role_pane_pids(&out, expected_role))
+            .unwrap_or_default()
+    }
+
+    /// Whether session `target` exists on this tmux server.
+    pub fn has_session(&self, target: &str) -> bool {
+        self.run(&["has-session", "-t", target]).is_ok()
+    }
+
+    /// Leave only `prefix d` (`detach-client`) bound on an isolated server.
+    pub fn lock_detach_only(&self) -> Result<()> {
+        self.run(KEYS_DETACH_ONLY).map(drop)
+    }
+
+    /// Raw output of `list-panes -a -F <format>` for server-wide classification.
+    pub fn list_all_panes(&self, format: &str) -> Result<String> {
+        self.run(&["list-panes", "-a", "-F", format])
+    }
+
+    /// Unset session option `name` on `target` (`set-option -u -t <target> <name>`).
+    pub fn unset_session_option(&self, target: &str, name: &str) -> Result<()> {
+        self.run(&["set-option", "-u", "-t", target, name])
+            .map(drop)
+    }
+
+    /// Start an isolated daemon or worker session and apply its pane/session/window
+    /// options atomically in one tmux command chain.
+    pub fn new_isolated_session(&self, spec: &IsolatedSessionSpec<'_>) -> Result<IsolatedStart> {
+        let cwd = escape_cwd(spec.cwd);
+        let env: Vec<String> = spec.env.iter().map(|e| escape_semicolon(e)).collect();
+        let argv: Vec<String> = spec.argv.iter().map(|a| escape_semicolon(a)).collect();
+        let columns = spec.columns.to_string();
+        let rows = spec.rows.to_string();
+        let target = format!("={}:", spec.session_name);
+
+        let mut args: Vec<&str> = vec![
+            "new-session",
+            "-d",
+            "-x",
+            &columns,
+            "-y",
+            &rows,
+            "-s",
+            spec.session_name,
+            "-c",
+            &cwd,
+        ];
+        for e in &env {
+            args.extend(["-e", e.as_str()]);
+        }
+        args.extend(argv.iter().map(String::as_str));
+        args.extend([
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            &target,
+            spec.role_option,
+            spec.role_value,
+            ";",
+            "set-option",
+            "-t",
+            &target,
+            "destroy-unattached",
+            "off",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            &target,
+            "remain-on-exit",
+            "off",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            &target,
+            "window-size",
+            "manual",
+        ]);
+        if let Some(display_name) = spec.display_name {
+            args.extend([
+                ";",
+                "set-option",
+                "-t",
+                &target,
+                NAME_OPTION,
+                display_name,
+                ";",
+                "set-option",
+                "-g",
+                "set-titles",
+                "on",
+                ";",
+                "set-option",
+                "-g",
+                "set-titles-string",
+                TITLE_FORMAT,
+            ]);
+        }
+        if spec.lock_keys {
+            args.push(";");
+            args.extend_from_slice(KEYS_DETACH_ONLY);
+        }
+
+        match self.run(&args) {
+            Ok(_) => Ok(IsolatedStart::Started),
+            Err(err)
+                if err.downcast_ref::<NewSessionFailure>()
+                    == Some(&NewSessionFailure::DuplicateName)
+                    || format!("{err:#}")
+                        .to_ascii_lowercase()
+                        .contains("duplicate session") =>
+            {
+                Ok(IsolatedStart::DuplicateSession)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether any client is attached to this tmux server; `None` if tmux did not answer.
+    pub fn has_clients(&self) -> Option<bool> {
+        self.run(&["list-clients"])
+            .ok()
+            .map(|out| !out.trim().is_empty())
+    }
+
+    /// `(history_size, cursor_y)` of `target`.
+    pub fn pane_history_cursor(&self, target: &str) -> Option<(i64, i64)> {
+        let at = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{history_size} #{cursor_y}",
+            ])
+            .ok()?;
+        let mut it = at.split_whitespace().map(|n| n.parse::<i64>().ok());
+        Some((it.next()??, it.next()??))
+    }
+
+    /// `history_size` of `target`.
+    pub fn pane_history_size(&self, target: &str) -> Option<i64> {
+        self.run(&["display-message", "-p", "-t", target, "#{history_size}"])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// `(window_width, window_height)` of `target`.
+    pub fn window_size(&self, target: &str) -> Option<(u32, u32)> {
+        let size = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{window_width} #{window_height}",
+            ])
+            .ok()?;
+        let mut it = size.split_whitespace().map(|n| n.parse::<u32>().ok());
+        Some((it.next()??, it.next()??))
+    }
+
+    /// Lock `window-size` to `manual` on `target`'s window (best-effort for
+    /// older tmux versions without the option) and resize it.
+    pub fn resize_window_manual(&self, target: &str, columns: u32, rows: u32) -> Result<()> {
+        let _ = self.run(&["set-option", "-w", "-t", target, "window-size", "manual"]);
+        let cols = columns.to_string();
+        let rows = rows.to_string();
+        self.run(&["resize-window", "-t", target, "-x", &cols, "-y", &rows])
+            .map(drop)
+    }
+
+    /// Whether pane `pane_id` is dead (`remain-on-exit`) or gone (verifying
+    /// `#{pane_id}` to guard against `display-message` falling back to another pane).
+    pub fn pane_dead_or_gone(&self, pane_id: &str) -> bool {
+        let Ok(out) = self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{pane_id}|:|#{pane_dead}",
+        ]) else {
+            return true;
+        };
+        let Some((actual_id, dead)) = out.trim_end().split_once(SEP) else {
+            return true;
+        };
+        actual_id != pane_id || dead.trim() == "1"
+    }
+
+    /// Server, session, window and root-process topology of `pane_id`.
+    pub fn pane_topology(&self, pane_id: &str) -> Option<PaneTopology> {
+        let text = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{pane_id}|#{session_id}|#{window_id}|#{pid}|#{pane_pid}|#{pane_dead}",
+            ])
+            .ok()?;
+        PaneTopology::parse(&text, pane_id)
+    }
+
+    /// Nine-field liveness/exit probe of `pane_id`, rejecting fallback responses
+    /// whose `#{pane_id}` does not match `pane_id`.
+    pub fn pane_probe(&self, pane_id: &str) -> Option<PaneProbe> {
+        let out = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{pane_id}|:|#{pane_dead}|:|#{pane_dead_status}|:|#{pane_dead_signal}|:|#{session_id}|:|#{session_created}|:|#{start_time}|:|#{pane_pid}|:|#{pane_current_command}",
+            ])
+            .ok()?;
+        let mut parts = out.trim_end().splitn(9, SEP);
+        let actual_pane_id = parts.next()?.trim();
+        if actual_pane_id != pane_id {
+            return None;
+        }
+        let dead = parts.next()?.trim() == "1";
+        let dead_status = parts.next().unwrap_or_default().trim().to_string();
+        let dead_signal = parts.next().unwrap_or_default().trim().to_string();
+        let session_id = parts.next().unwrap_or_default().trim().to_string();
+        let session_created_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
+        let server_start_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
+        let pane_pid = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+        let pane_current_command = parts.next().unwrap_or_default().trim().to_string();
+        Some(PaneProbe {
+            pane_id: actual_pane_id.to_string(),
+            dead,
+            dead_status,
+            dead_signal,
+            session_id,
+            session_created_secs,
+            server_start_secs,
+            pane_pid,
+            pane_current_command,
+        })
+    }
+
+    /// Current working directory of `pane_id`, rejecting fallback responses
+    /// whose `#{pane_id}` does not match `pane_id`.
+    pub fn pane_current_path(&self, pane_id: &str) -> Option<String> {
+        let out = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{pane_id}|:|#{pane_current_path}",
+            ])
+            .ok()?;
+        let (actual_pane_id, path) = out.trim_end().split_once(SEP)?;
+        if actual_pane_id != pane_id {
+            return None;
+        }
+        let trimmed = path.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Best-effort lookup of `(session_id, session_name)` for `pane_id`,
+    /// rejecting fallback responses whose `#{pane_id}` does not match `pane_id`.
+    pub fn pane_session_meta(&self, pane_id: &str) -> (Option<String>, Option<String>) {
+        self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{pane_id}|:|#{session_id}|:|#{session_name}",
+        ])
+        .ok()
+        .and_then(|text| {
+            let mut parts = text.trim_end().splitn(3, SEP);
+            let actual = parts.next()?;
+            if actual != pane_id {
+                return None;
+            }
+            let id = parts.next().filter(|s| !s.is_empty()).map(String::from);
+            let name = parts.next().filter(|s| !s.is_empty()).map(String::from);
+            Some((id, name))
+        })
+        .unwrap_or((None, None))
     }
 }
 
@@ -526,22 +1172,7 @@ pub fn locate(tmux_env: Option<&str>, pane_env: Option<&str>) -> Option<TmuxLoc>
         return None;
     }
     let t = Tmux::with_socket(Socket::Path(socket.clone()));
-    let (session_id, session_name) = t
-        .run(&[
-            "display-message",
-            "-p",
-            "-t",
-            &pane_id,
-            "#{session_id}|:|#{session_name}",
-        ])
-        .ok()
-        .map(|text| {
-            let mut parts = text.trim_end().splitn(2, SEP);
-            let id = parts.next().filter(|s| !s.is_empty()).map(String::from);
-            let name = parts.next().filter(|s| !s.is_empty()).map(String::from);
-            (id, name)
-        })
-        .unwrap_or((None, None));
+    let (session_id, session_name) = t.pane_session_meta(&pane_id);
     Some(TmuxLoc {
         socket,
         session_id,
@@ -574,4 +1205,15 @@ pub fn locate_in_panes(
         }
     }
     None
+}
+
+/// Shared root/temp directories that must never be `chmod 0700`'d or used
+/// directly for private scratch files.
+pub(crate) fn is_shared_temp_dir(dir: &Path) -> bool {
+    dir == Path::new("/")
+        || dir == Path::new("/tmp")
+        || dir == Path::new("/private/tmp")
+        || dir == Path::new("/var/tmp")
+        || dir == Path::new("/private/var/tmp")
+        || dir == std::env::temp_dir()
 }

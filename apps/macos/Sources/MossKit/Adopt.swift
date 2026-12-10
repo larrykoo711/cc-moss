@@ -17,9 +17,9 @@ public enum Adopt {
     }
 
     public static func availability(_ s: Session) -> Availability {
-        guard !s.isMoss, !s.inTmux, !s.background, s.status == "running" else { return .none }
+        guard !s.isMoss, !s.inTmux, !s.isRex, !s.background, s.status == "running" else { return .none }
+        if s.needsYou { return .waitingOnYou }
         if s.busy { return .working }
-        if s.attention != nil { return .waitingOnYou }
         return .ready
     }
 

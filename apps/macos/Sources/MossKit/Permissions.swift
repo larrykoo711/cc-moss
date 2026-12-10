@@ -53,6 +53,8 @@ public enum PermissionNeeds {
             [.terminal(.iterm2)]
         case .ghostty:
             Version.atLeast(terminal.version, [1, 3]) ? [.terminal(.ghostty)] : []
+        case .rex:
+            [.terminal(.rex)]
         case .wezterm, .kitty, .alacritty:
             []
         }

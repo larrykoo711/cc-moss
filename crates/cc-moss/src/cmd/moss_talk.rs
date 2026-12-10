@@ -25,9 +25,10 @@ use moss_core::slack::step_up::{
     clear_turn_taint_for_plane, record_turn_taint_for_plane, TurnTaint, OWNER_MAIN_PLANE,
 };
 use moss_core::slot::{now_ms, rfc3339, Status};
+use moss_core::tmux::CaptureOptions;
 use moss_core::transcript::TranscriptActivity;
 
-use super::moss::{test_millis, tmux};
+use super::moss::{isolated_tmux, test_millis};
 
 /// How often the inbox is looked at while nothing is in flight.
 const INBOX_EVERY: Duration = Duration::from_millis(250);
@@ -91,39 +92,35 @@ impl<'a> TmuxPane<'a> {
         self.target = Some(id.clone());
         Ok(id)
     }
-
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        match tmux(self.socket, args) {
-            Ok(out) if out.status.success() => {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            }
-            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-            Err(e) => Err(format!("{e:?}")),
-        }
-    }
 }
 
 impl Pane for TmuxPane<'_> {
     fn paste(&mut self, text: &str) -> Result<(), String> {
         let target = self.target()?;
         // From a file: a long message would not fit in one tmux command.
-        moss::home::write_if_changed(&self.scratch, text).map_err(|e| e.to_string())?;
-        let file = self.scratch.to_string_lossy().into_owned();
-        let loaded = self.run(&["load-buffer", "-b", BUFFER, &file]);
-        let _ = std::fs::remove_file(&self.scratch);
-        loaded?;
-        self.run(&["paste-buffer", "-p", "-d", "-b", BUFFER, "-t", &target])
-            .map(|_| ())
+        isolated_tmux(self.socket)
+            .paste_text(&target, BUFFER, &self.scratch, text)
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn screen(&mut self) -> Result<String, String> {
         let target = self.target()?;
-        self.run(&["capture-pane", "-p", "-J", "-e", "-t", &target])
+        isolated_tmux(self.socket)
+            .capture_pane(
+                &target,
+                CaptureOptions {
+                    escape_sequences: true,
+                    start_line: None,
+                },
+            )
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn key(&mut self, key: &str) -> Result<(), String> {
         let target = self.target()?;
-        self.run(&["send-keys", "-t", &target, key]).map(|_| ())
+        isolated_tmux(self.socket)
+            .send_key(&target, key)
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn wait(&mut self, how_long: Duration) {
@@ -132,79 +129,46 @@ impl Pane for TmuxPane<'_> {
 
     fn attached(&mut self) -> Option<bool> {
         // Moss's server is its own: any client is someone at its terminal.
-        self.run(&["list-clients"])
-            .ok()
-            .map(|out| !out.trim().is_empty())
+        isolated_tmux(self.socket).has_clients()
     }
 
     fn mark(&mut self) -> Option<i64> {
         let target = self.target().ok()?;
-        let at = self
-            .run(&[
-                "display-message",
-                "-p",
-                "-t",
-                &target,
-                "#{history_size} #{cursor_y}",
-            ])
-            .ok()?;
-        let mut it = at.split_whitespace().map(|n| n.parse::<i64>().ok());
-        Some(it.next()?? + it.next()??)
+        let (history, cursor) = isolated_tmux(self.socket).pane_history_cursor(&target)?;
+        Some(history + cursor)
     }
 
     fn screen_since(&mut self, mark: i64) -> Result<String, String> {
         let target = self.target()?;
-        let history: i64 = self
-            .run(&["display-message", "-p", "-t", &target, "#{history_size}"])?
-            .trim()
-            .parse()
-            .map_err(|_| "tmux did not say its history size".to_string())?;
+        let tmux = isolated_tmux(self.socket);
+        let history = tmux
+            .pane_history_size(&target)
+            .ok_or_else(|| "tmux did not say its history size".to_string())?;
         // Lines above the visible screen are negative.
-        let start = (mark - history).to_string();
-        self.run(&[
-            "capture-pane",
-            "-p",
-            "-J",
-            "-e",
-            "-S",
-            &start,
-            "-t",
+        tmux.capture_pane(
             &target,
-        ])
+            CaptureOptions {
+                escape_sequences: true,
+                start_line: Some(mark - history),
+            },
+        )
+        .map_err(|e| format!("{e:#}"))
     }
 
     fn fit(&mut self, columns: u32, rows: u32) {
         let Ok(target) = self.target() else {
             return;
         };
-        let Ok(size) = self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            &target,
-            "#{window_width} #{window_height}",
-        ]) else {
+        let tmux = isolated_tmux(self.socket);
+        let Some((w, h)) = tmux.window_size(&target) else {
             return;
         };
-        let mut it = size
-            .split_whitespace()
-            .map(|n| n.parse::<u32>().unwrap_or(0));
-        let (w, h) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
         if w >= columns && h >= rows {
             return;
         }
         // A Moss started before cc-moss sized it. On its window only (see
-        // `Looker::launch`): tmux 3.5 and older crash on a server-wide one.
-        let _ = self.run(&["set-option", "-w", "-t", &target, "window-size", "manual"]);
-        let _ = self.run(&[
-            "resize-window",
-            "-t",
-            &target,
-            "-x",
-            &columns.max(w).to_string(),
-            "-y",
-            &rows.max(h).to_string(),
-        ]);
+        // `launch_moss`): tmux 3.5 and older crash on a server-wide one.
+        let _ = tmux.resize_window_manual(&target, columns.max(w), rows.max(h));
     }
 }
 

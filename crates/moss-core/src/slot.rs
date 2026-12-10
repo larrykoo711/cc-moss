@@ -1,6 +1,7 @@
 //! A slot is one agent process lifetime; its session id may rotate.
 
 use crate::event::TmuxLoc;
+use crate::host::{BackendKind, HostHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -76,6 +77,15 @@ pub struct Slot {
     pub provider_started: Option<String>,
     /// Provider key names seen in the settings while it ran (JSON array).
     pub provider_seen_keys: Option<String>,
+    /// Last canonical OSC 7501 state reported by the terminal
+    /// (`ActivityState::as_db_str`), cleared on session end or revival.
+    pub osc_state: Option<String>,
+    /// Unix millisecond timestamp when `osc_state` was last updated.
+    pub osc_updated_at_ms: Option<i64>,
+    /// Multiplexer backend hosting this slot (`tmux` by default).
+    pub backend: BackendKind,
+    /// Serialized [`HostHandle`] JSON for this slot, when known.
+    pub host_handle: Option<String>,
 }
 
 impl Slot {
@@ -104,6 +114,19 @@ impl Slot {
     /// Whether this is Moss, the session cc-moss looks after itself.
     pub fn is_moss(&self) -> bool {
         self.role.as_deref() == Some(crate::moss::ROLE)
+    }
+
+    /// Resolve this slot's [`HostHandle`]: prefer decoding `host_handle` when
+    /// present, falling back to `slot.tmux` only when `self.backend` is
+    /// [`BackendKind::Tmux`].
+    pub fn resolved_host_handle(&self) -> Option<HostHandle> {
+        if let Some(handle) = self.host_handle.as_deref().and_then(HostHandle::decode) {
+            return Some(handle);
+        }
+        if self.backend == BackendKind::Tmux {
+            return self.tmux.as_ref().map(HostHandle::from_tmux_loc);
+        }
+        None
     }
 
     /// The status to show: a slot whose process is gone (SIGKILL, power loss)

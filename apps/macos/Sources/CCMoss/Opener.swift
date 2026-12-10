@@ -188,6 +188,9 @@ enum Opener {
         return outcome
     }
 
+    /// Maximum time `osascript` or `/usr/bin/open` may occupy the serial opener queue.
+    nonisolated static let processTimeout: TimeInterval = 15
+
     /// One plan at a time, on a queue of its own: the main thread is never
     /// the one waiting.
     private nonisolated static let queue = DispatchQueue(label: "cc-moss.opener", qos: .userInitiated)
@@ -198,55 +201,59 @@ enum Opener {
         }
     }
 
-    /// Carries the plan out and waits for it: never call on the main thread.
+    /// Carries the plan out and waits for it with a bounded timeout: never call on the main thread.
     nonisolated static func runBlocking(_ plan: LaunchPlan) -> Outcome {
         switch plan {
         case .appleScript(let source):
             // osascript, not NSAppleScript: AppleScript in the app is only
             // supported on the main thread, which must never wait on it.
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: Osascript.executable)
-            process.arguments = Osascript.arguments(source)
-            let err = Pipe()
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = err
-            do {
-                try process.run()
-            } catch {
-                return .failed(error.localizedDescription)
-            }
-            // Read what it says before waiting: a full pipe would otherwise
-            // keep it from ever exiting.
-            let why = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            process.waitUntilExit()
-            switch Osascript.result(status: process.terminationStatus, stderr: why) {
-            case .opened: return .opened
-            // -1743: the user (or an MDM profile) said no to Automation.
-            case .denied: return .denied
-            case .failed(let message): return .failed(message)
+            switch BoundedSubprocess.run(
+                executable: Osascript.executable,
+                arguments: Osascript.arguments(source),
+                timeout: Self.processTimeout
+            ) {
+            case let .exited(status, stderr):
+                switch Osascript.result(status: status, stderr: stderr) {
+                case .opened: return .opened
+                // -1743: the user (or an MDM profile) said no to Automation.
+                case .denied: return .denied
+                case .failed(let message): return .failed(message)
+                }
+            case .timedOut:
+                return .failed(L.t("Timed out waiting for the terminal to respond.", "等待终端响应超时。"))
+            case let .launchFailed(message):
+                return .failed(message)
             }
         case .process(let executable, let arguments):
+            // `open` hands over and exits at once; a terminal binary started
+            // directly (WezTerm) keeps running, so only `open` is waited on.
+            if executable == "/usr/bin/open" {
+                switch BoundedSubprocess.run(
+                    executable: executable,
+                    arguments: arguments,
+                    timeout: Self.processTimeout
+                ) {
+                case let .exited(status, stderr):
+                    if status == 0 { return .opened }
+                    return .failed(stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+                case .timedOut:
+                    return .failed(L.t("Timed out waiting for the terminal to respond.", "等待终端响应超时。"))
+                case let .launchFailed(message):
+                    return .failed(message)
+                }
+            }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
-            let err = Pipe()
-            process.standardError = err
+            process.standardError = FileHandle.nullDevice
             do {
                 try process.run()
             } catch {
                 return .failed(error.localizedDescription)
             }
-            // `open` hands over and exits at once; a terminal binary started
-            // directly (WezTerm) keeps running, so only `open` is waited on.
-            guard executable == "/usr/bin/open" else { return .opened }
-            // Its error line first, then its exit: a full pipe can't hold it up.
-            let why = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            process.waitUntilExit()
-            if process.terminationStatus == 0 { return .opened }
-            return .failed(why.trimmingCharacters(in: .whitespacesAndNewlines))
+            return .opened
         }
     }
 }

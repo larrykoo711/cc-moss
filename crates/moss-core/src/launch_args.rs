@@ -4,6 +4,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::command::output_with_timeout;
+use crate::config::{BypassPolicy, RestoreConfig};
 
 /// 已知 Claude 选项的参数数量；身份核验与来源采集共用，不扩大回放白名单。
 pub fn option_arity(flag: &str) -> Option<usize> {
@@ -313,39 +314,266 @@ const BOOLEAN: [&str; 1] = ["--dangerously-skip-permissions"];
 /// Substrings that make a value look like a credential.
 const SECRET_HINTS: [&str; 4] = ["sk-", "key", "token", "secret"];
 
+/// Hard security denylist that `restore.extra_keep_flags` can NEVER bypass.
+pub const HARD_DENIED_RESTORE_FLAGS: &[&str] = &[
+    "--print",
+    "-p",
+    "--prompt",
+    "--continue",
+    "-c",
+    "--resume",
+    "-r",
+    "--session-id",
+    "--conversation",
+    "--fork-session",
+    "--mcp-config",
+    "--strict-mcp-config",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--system-prompt-file",
+    "--append-system-prompt-file",
+    "--system-prompt-snapshot",
+    "--settings",
+    "--setting-sources",
+    "--name",
+    "-n",
+    "-C",
+    "--dir",
+    "--cwd",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+];
+
+/// Whether permission-bypass flags may survive restore under `policy` and `in_sandbox`.
+pub fn bypass_allowed(policy: BypassPolicy, in_sandbox: bool) -> bool {
+    match policy {
+        BypassPolicy::Allow => true,
+        BypassPolicy::Strip => false,
+        BypassPolicy::OnlyInSandbox => in_sandbox,
+    }
+}
+
+/// Whether `flag` is on the hard security denylist and must never be allowed
+/// via `restore.extra_keep_flags`.
+pub fn is_hard_denied_extra_flag(flag: &str) -> bool {
+    let base = flag.split_once('=').map_or(flag, |(f, _)| f).trim();
+    if base.starts_with("--") {
+        if HARD_DENIED_RESTORE_FLAGS
+            .iter()
+            .any(|&denied| denied.starts_with("--") && denied.eq_ignore_ascii_case(base))
+        {
+            return true;
+        }
+    } else if HARD_DENIED_RESTORE_FLAGS.contains(&base) {
+        return true;
+    }
+    if let Some(short) = base.strip_prefix('-') {
+        if !short.is_empty()
+            && !short.starts_with('-')
+            && short
+                .chars()
+                .any(|c| matches!(c, 'p' | 'c' | 'r' | 'n' | 'C'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_secret_or_control(value: &str) -> bool {
+    if value.chars().any(char::is_control) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    SECRET_HINTS.iter().any(|h| lower.contains(h))
+}
+
+fn is_bypass_permission_value(value: &str) -> bool {
+    value.eq_ignore_ascii_case("bypassPermissions") || value.eq_ignore_ascii_case("bypass")
+}
+
+fn flag_in_policy_list(list: &[String], flag: &str) -> bool {
+    list.iter()
+        .any(|entry| entry.trim() == flag && crate::config::is_valid_restore_flag(entry))
+}
+
+fn takes_separate_value_for_drop(flag: &str, builtin_values: &[&str]) -> bool {
+    if builtin_values.contains(&flag)
+        || flag.eq_ignore_ascii_case("--permission-mode")
+        || flag.eq_ignore_ascii_case("--cwd")
+        || flag.eq_ignore_ascii_case("--conversation")
+        || flag.eq_ignore_ascii_case("--prompt")
+        || option_arity(flag) == Some(1)
+        || matches!(
+            shell_arity(flag),
+            Some(ShellArity::Value | ShellArity::Many)
+        )
+    {
+        return true;
+    }
+    if flag.starts_with("--") {
+        let lower = flag.to_ascii_lowercase();
+        return option_arity(&lower) == Some(1)
+            || matches!(
+                shell_arity(&lower),
+                Some(ShellArity::Value | ShellArity::Many)
+            );
+    }
+    false
+}
+
+fn push_extra_keep(
+    flag: &str,
+    inline: Option<&str>,
+    next_token: Option<&str>,
+    consumed_next: &mut bool,
+    out: &mut Vec<String>,
+) {
+    if is_hard_denied_extra_flag(flag) || has_secret_or_control(flag) {
+        return;
+    }
+    if option_arity(flag) == Some(0) || matches!(shell_arity(flag), Some(ShellArity::Flag)) {
+        if inline.is_none() {
+            out.push(flag.to_string());
+        }
+        return;
+    }
+    if option_arity(flag) == Some(1)
+        || matches!(
+            shell_arity(flag),
+            Some(ShellArity::Value | ShellArity::Many)
+        )
+    {
+        let value = match inline {
+            Some(v) => v,
+            None => match next_token {
+                Some(v) if !v.starts_with('-') => {
+                    *consumed_next = true;
+                    v
+                }
+                _ => return,
+            },
+        };
+        if !has_secret_or_control(value) {
+            out.push(flag.to_string());
+            out.push(value.to_string());
+        }
+        return;
+    }
+    // Optional-arity or unknown custom flags: accept bare switch or inline `=value` only.
+    // Never greedily consume the next positional token (prevents prompt capture).
+    match inline {
+        Some(v) => {
+            if !has_secret_or_control(v) {
+                out.push(format!("{flag}={v}"));
+            }
+        }
+        None => out.push(flag.to_string()),
+    }
+}
+
 /// Keep only whitelisted flags from `argv` (program name first). Everything
 /// else, including session-specific flags and the prompt, is dropped.
 pub fn whitelist(argv: &[&str]) -> Vec<String> {
+    whitelist_with_restore_policy(argv, &RestoreConfig::default(), true)
+}
+
+/// Keep replay-safe Claude flags from `argv` (program name first), enforcing
+/// `[restore]` `bypass_policy`, `drop_flags`, `extra_keep_flags`, the hard
+/// security denylist, and `SECRET_HINTS`.
+pub fn whitelist_with_restore_policy(
+    argv: &[&str],
+    policy: &RestoreConfig,
+    in_sandbox: bool,
+) -> Vec<String> {
+    let allow_bypass = bypass_allowed(policy.bypass_policy, in_sandbox);
     let mut out = Vec::new();
     let mut i = 1;
     while i < argv.len() {
         let arg = argv[i];
         i += 1;
-        if BOOLEAN.contains(&arg) {
-            out.push(arg.to_string());
-            continue;
+        if arg == "--" {
+            break;
         }
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) => (f, Some(v)),
             None => (arg, None),
         };
-        if !WITH_VALUE.contains(&flag) {
+        if !flag.starts_with('-') || flag == "-" {
             continue;
         }
-        let value = match inline {
-            Some(v) => v,
-            None if i < argv.len() && !argv[i].starts_with('-') => {
+        if flag_in_policy_list(&policy.drop_flags, flag) {
+            if inline.is_none()
+                && takes_separate_value_for_drop(flag, &WITH_VALUE)
+                && i < argv.len()
+                && !argv[i].starts_with('-')
+            {
                 i += 1;
-                argv[i - 1]
             }
-            None => continue,
-        };
-        let lower = value.to_ascii_lowercase();
-        if SECRET_HINTS.iter().any(|h| lower.contains(h)) {
             continue;
         }
-        out.push(flag.to_string());
-        out.push(value.to_string());
+        if flag.eq_ignore_ascii_case("--dangerously-skip-permissions")
+            || flag.eq_ignore_ascii_case("--allow-dangerously-skip-permissions")
+        {
+            if allow_bypass && inline.is_none() && BOOLEAN.contains(&flag) {
+                out.push(flag.to_string());
+            }
+            continue;
+        }
+        if flag.eq_ignore_ascii_case("--permission-mode") {
+            let value = match inline {
+                Some(v) => v,
+                None if i < argv.len() && !argv[i].starts_with('-') => {
+                    i += 1;
+                    argv[i - 1]
+                }
+                None => continue,
+            };
+            if !allow_bypass && is_bypass_permission_value(value) {
+                continue;
+            }
+            if has_secret_or_control(value) {
+                continue;
+            }
+            if flag == "--permission-mode" {
+                out.push(flag.to_string());
+                out.push(value.to_string());
+            }
+            continue;
+        }
+        if WITH_VALUE.contains(&flag) {
+            let value = match inline {
+                Some(v) => v,
+                None if i < argv.len() && !argv[i].starts_with('-') => {
+                    i += 1;
+                    argv[i - 1]
+                }
+                None => continue,
+            };
+            if has_secret_or_control(value) {
+                continue;
+            }
+            out.push(flag.to_string());
+            out.push(value.to_string());
+            continue;
+        }
+        if is_hard_denied_extra_flag(flag) {
+            if inline.is_none()
+                && takes_separate_value_for_drop(flag, &[])
+                && i < argv.len()
+                && !argv[i].starts_with('-')
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if flag_in_policy_list(&policy.extra_keep_flags, flag) {
+            let mut consumed = false;
+            push_extra_keep(flag, inline, argv.get(i).copied(), &mut consumed, &mut out);
+            if consumed {
+                i += 1;
+            }
+        }
     }
     out
 }
@@ -383,7 +611,7 @@ pub fn without_permissions(args: &[String]) -> Vec<String> {
 
 /// `cc-moss new`'s own flags; everything else that looks like a flag is
 /// forwarded to the selected agent.
-const NEW_OWN_WITH_VALUE: [&str; 4] = ["-C", "--dir", "-a", "--agent"];
+const NEW_OWN_WITH_VALUE: [&str; 5] = ["-C", "--dir", "-a", "--agent", "--backend"];
 const NEW_OWN_BOOLEAN: [&str; 6] = ["--detach", "--yes", "--safe", "--json", "-h", "--help"];
 
 /// Let `cc-moss new` take Claude Code's flags directly, anywhere on the line:
@@ -556,8 +784,21 @@ fn ps_argv(pid: u32) -> Option<Vec<String>> {
 
 /// Whitelisted arguments of a running process.
 pub fn capture(pid: u32) -> Vec<String> {
+    capture_with_extra_flags(pid, &[])
+}
+
+/// Whitelisted arguments of a running Claude process, also safely capturing
+/// non-hard-denied `extra_keep_flags` (without applying `drop_flags` or
+/// `bypass_policy`, which remain dynamic at restore time).
+pub fn capture_with_extra_flags(pid: u32, extra_keep_flags: &[String]) -> Vec<String> {
+    let policy = RestoreConfig {
+        bypass_policy: BypassPolicy::Allow,
+        extra_keep_flags: extra_keep_flags.to_vec(),
+        ..RestoreConfig::default()
+    };
     argv(pid).map_or_else(Vec::new, |a| {
-        whitelist(&a.iter().map(String::as_str).collect::<Vec<_>>())
+        let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        whitelist_with_restore_policy(&refs, &policy, true)
     })
 }
 
@@ -589,6 +830,18 @@ const AGY_STRIP_WITH_VALUE: [&str; 6] = [
 /// `-r`, `--resume`, `-c`/`--continue`, headless flags, positionals, and values
 /// containing credential hints.
 pub fn agy_filter_args(args: &[String]) -> Vec<String> {
+    agy_filter_args_with_restore_policy(args, &RestoreConfig::default(), true)
+}
+
+/// Keep replay-safe `agy` flags from `args`, enforcing `[restore]`
+/// `bypass_policy`, `drop_flags`, `extra_keep_flags`, the hard security
+/// denylist, and `SECRET_HINTS`.
+pub fn agy_filter_args_with_restore_policy(
+    args: &[String],
+    policy: &RestoreConfig,
+    in_sandbox: bool,
+) -> Vec<String> {
+    let allow_bypass = bypass_allowed(policy.bypass_policy, in_sandbox);
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -610,34 +863,113 @@ pub fn agy_filter_args(args: &[String]) -> Vec<String> {
         if matches!(flag, "-c" | "--continue") {
             continue;
         }
+        if !flag.starts_with('-') || flag == "-" {
+            continue;
+        }
+        if flag_in_policy_list(&policy.drop_flags, flag) {
+            if inline.is_none()
+                && takes_separate_value_for_drop(flag, &AGY_WITH_VALUE)
+                && i < args.len()
+                && !args[i].starts_with('-')
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if flag.eq_ignore_ascii_case("--dangerously-skip-permissions")
+            || flag.eq_ignore_ascii_case("--allow-dangerously-skip-permissions")
+        {
+            if allow_bypass && inline.is_none() && AGY_BOOLEAN.contains(&flag) {
+                out.push(flag.to_string());
+            }
+            continue;
+        }
+        if flag.eq_ignore_ascii_case("--permission-mode") {
+            let value = match inline {
+                Some(v) => Some(v),
+                None if i < args.len() && !args[i].starts_with('-') => {
+                    i += 1;
+                    Some(args[i - 1].as_str())
+                }
+                None => None,
+            };
+            if !allow_bypass && value.is_some_and(is_bypass_permission_value) {
+                continue;
+            }
+            if let Some(v) = value {
+                if flag == "--permission-mode"
+                    && flag_in_policy_list(&policy.extra_keep_flags, flag)
+                    && !has_secret_or_control(v)
+                {
+                    out.push(flag.to_string());
+                    out.push(v.to_string());
+                }
+            }
+            continue;
+        }
         if inline.is_none() && AGY_BOOLEAN.contains(&flag) {
             out.push(flag.to_string());
             continue;
         }
-        if !AGY_WITH_VALUE.contains(&flag) {
-            continue;
-        }
-        let value = match inline {
-            Some(v) => v,
-            None if i < args.len() && !args[i].starts_with('-') => {
-                i += 1;
-                args[i - 1].as_str()
+        if AGY_WITH_VALUE.contains(&flag) {
+            let value = match inline {
+                Some(v) => v,
+                None if i < args.len() && !args[i].starts_with('-') => {
+                    i += 1;
+                    args[i - 1].as_str()
+                }
+                None => continue,
+            };
+            if has_secret_or_control(value) {
+                continue;
             }
-            None => continue,
-        };
-        let lower = value.to_ascii_lowercase();
-        if SECRET_HINTS.iter().any(|h| lower.contains(h)) {
+            out.push(flag.to_string());
+            out.push(value.to_string());
             continue;
         }
-        out.push(flag.to_string());
-        out.push(value.to_string());
+        if is_hard_denied_extra_flag(flag) {
+            if inline.is_none()
+                && takes_separate_value_for_drop(flag, &[])
+                && i < args.len()
+                && !args[i].starts_with('-')
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if flag_in_policy_list(&policy.extra_keep_flags, flag) {
+            let mut consumed = false;
+            push_extra_keep(
+                flag,
+                inline,
+                args.get(i).map(String::as_str),
+                &mut consumed,
+                &mut out,
+            );
+            if consumed {
+                i += 1;
+            }
+        }
     }
     out
 }
 
 /// Whitelisted replay-safe arguments of a running `agy` process.
 pub fn agy_capture(pid: u32) -> Vec<String> {
-    argv(pid).map_or_else(Vec::new, |a| agy_filter_args(&a))
+    agy_capture_with_extra_flags(pid, &[])
+}
+
+/// Whitelisted replay-safe arguments of a running `agy` process, also safely
+/// capturing non-hard-denied `extra_keep_flags`.
+pub fn agy_capture_with_extra_flags(pid: u32, extra_keep_flags: &[String]) -> Vec<String> {
+    let policy = RestoreConfig {
+        bypass_policy: BypassPolicy::Allow,
+        extra_keep_flags: extra_keep_flags.to_vec(),
+        ..RestoreConfig::default()
+    };
+    argv(pid).map_or_else(Vec::new, |a| {
+        agy_filter_args_with_restore_policy(&a, &policy, true)
+    })
 }
 
 /// Remove `--model` and `--effort` (both separate and `=` forms) from a list

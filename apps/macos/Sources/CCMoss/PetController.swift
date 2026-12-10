@@ -396,7 +396,7 @@ final class PetController {
     private var summary: String {
         let s = model.sessions
         var parts: [String] = []
-        let needs = s.filter(\.needsYou).count
+        let needs = s.filter { $0.state == .needsYou }.count
         let broken = s.filter { $0.state == .interrupted }.count
         let busy = s.filter { $0.state == .working }.count
         if needs > 0 { parts.append(L.t("\(needs) needs you", "\(needs) 需要你")) }
@@ -477,9 +477,10 @@ final class PetController {
         }
         model.query = ""
         model.stateFilter = switch message.kind {
+        case .needsYou: .needsYou
         case .interrupted: .interrupted
         case .finished: .waiting
-        case .needsYou, .restored, .mossReply, .update: nil
+        case .restored, .mossReply, .update: nil
         }
         if let first = message.slots.first, model.sessions.contains(where: { $0.id == first }) { model.selectedID = first }
         showPanel()

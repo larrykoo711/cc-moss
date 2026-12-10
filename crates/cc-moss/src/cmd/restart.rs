@@ -13,11 +13,12 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use moss_core::host::{BackendKind, HostBackend, TmuxBackend};
 use moss_core::proc::{self, Liveness};
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, Slot, Status};
 use moss_core::store_dir;
-use moss_core::tmux::{ProcessRunner, Runner, Socket, Tmux};
+use moss_core::tmux::{PaneTopology, ProcessRunner, Socket, Tmux};
 use serde_json::{json, Value};
 
 use super::ls::JSON_SCHEMA;
@@ -105,12 +106,28 @@ impl Outcome {
 
 /// The same conversation, name and whitelisted launch arguments.
 /// Selecting a different model is an explicit operation in `resume_argv`.
+#[allow(dead_code)]
 pub fn restart_argv(claude: &str, slot: &Slot) -> Vec<String> {
-    let replay = moss_core::launch_args::whitelist(
-        &std::iter::once("claude")
-            .chain(slot.launch_args.iter().map(String::as_str))
-            .collect::<Vec<_>>(),
-    );
+    restart_argv_with_policy(
+        claude,
+        slot,
+        &moss_core::config::RestoreConfig::default(),
+        true,
+    )
+}
+
+/// Like [`restart_argv`], enforcing `[restore]` argument policy (`bypass_policy`,
+/// `extra_keep_flags`, `drop_flags`) against `in_sandbox`.
+pub fn restart_argv_with_policy(
+    claude: &str,
+    slot: &Slot,
+    policy: &moss_core::config::RestoreConfig,
+    in_sandbox: bool,
+) -> Vec<String> {
+    let raw: Vec<&str> = std::iter::once("claude")
+        .chain(slot.launch_args.iter().map(String::as_str))
+        .collect();
+    let replay = moss_core::launch_args::whitelist_with_restore_policy(&raw, policy, in_sandbox);
     let mut argv = vec![
         claude.to_string(),
         "--resume".to_string(),
@@ -154,17 +171,38 @@ impl std::fmt::Display for ResumePreflightError {
 impl std::error::Error for ResumePreflightError {}
 
 pub fn resume_argv(claude: &str, slot: &Slot, provider_default: bool) -> Result<Vec<String>> {
-    resume_argv_with_source(
+    resume_argv_with_policy(
+        claude,
+        slot,
+        provider_default,
+        &moss_core::config::RestoreConfig::default(),
+        true,
+    )
+}
+
+pub fn resume_argv_with_policy(
+    claude: &str,
+    slot: &Slot,
+    provider_default: bool,
+    policy: &moss_core::config::RestoreConfig,
+    in_sandbox: bool,
+) -> Result<Vec<String>> {
+    resume_argv_with_source_and_policy(
         claude,
         slot,
         provider_default,
         &RestoreConfigSource::Recorded,
+        policy,
+        in_sandbox,
     )
 }
 
 /// Return the index right after `"env"` and any leading `-u <name>` option
 /// pairs so `KEY=VALUE` operands always follow options (required by BSD `env`).
 pub(crate) fn env_assignment_index(argv: &[String]) -> usize {
+    if argv.is_empty() {
+        return 0;
+    }
     let mut i = 1;
     while argv.get(i).is_some_and(|arg| arg == "-u") && i + 1 < argv.len() {
         i += 2;
@@ -172,19 +210,77 @@ pub(crate) fn env_assignment_index(argv: &[String]) -> usize {
     i
 }
 
+/// Append `CC_MOSS_SLOT_ID`, `CC_MOSS_SESSION_ID`, and (when present)
+/// `CC_MOSS_SESSION_NAME` to an `env` prefix vector (placed after `-u <var>`
+/// options and before the agent binary, per BSD `env` rules).
+///
+/// When `name` is absent or empty, splices `-u CC_MOSS_SESSION_NAME` into the
+/// leading `-u` option block so an unnamed restored slot cannot inherit a stale
+/// name from the tmux global environment.
+///
+/// Rejects control characters fail-closed.
+pub(crate) fn push_slot_env(
+    argv: &mut Vec<String>,
+    slot_id: &str,
+    session_id: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let mut pairs = Vec::with_capacity(3);
+    if !slot_id.is_empty() {
+        pairs.push(format!("{}={slot_id}", moss_core::event::SLOT_ID_ENV));
+    }
+    if !session_id.is_empty() {
+        pairs.push(format!("{}={session_id}", moss_core::event::SESSION_ID_ENV));
+    }
+    let clean_name = name.filter(|n| !n.is_empty());
+    if let Some(name) = clean_name {
+        pairs.push(format!("{}={name}", moss_core::event::SESSION_NAME_ENV));
+    }
+    if has_control(&pairs) {
+        anyhow::bail!("the session name or arguments contain control characters");
+    }
+    if clean_name.is_none() {
+        let idx = env_assignment_index(argv);
+        argv.splice(
+            idx..idx,
+            [
+                "-u".to_string(),
+                moss_core::event::SESSION_NAME_ENV.to_string(),
+            ],
+        );
+    }
+    argv.extend(pairs);
+    Ok(())
+}
+
 /// Build the argv to resume an Antigravity (`agy`) slot via
 /// `agy --conversation <session_id>`, carrying saved replay-safe flags and
-/// bypass default, without Claude-only provider preflight or `--name`.
+/// bypass default (gated by `[restore] bypass_policy` and external sandbox
+/// detection), without Claude-only provider preflight or `--name`.
 pub fn agy_resume_argv(
     agy: &str,
     slot: &Slot,
     config: &moss_core::config::Config,
+) -> Result<Vec<String>> {
+    agy_resume_argv_with_sandbox(agy, slot, config, moss_core::sandbox::detect().detected)
+}
+
+/// Like [`agy_resume_argv`], with explicit `in_sandbox` for deterministic policy
+/// enforcement and unit testing.
+pub fn agy_resume_argv_with_sandbox(
+    agy: &str,
+    slot: &Slot,
+    config: &moss_core::config::Config,
+    in_sandbox: bool,
 ) -> Result<Vec<String>> {
     if !std::path::Path::new(&slot.cwd).is_absolute() || slot.cwd.chars().any(char::is_control) {
         anyhow::bail!("the session's working directory is not safe to replay");
     }
     if slot.session_id.is_empty() || slot.session_id.chars().any(char::is_control) {
         anyhow::bail!("the session id is not safe to replay");
+    }
+    if has_control(&slot.launch_args) {
+        anyhow::bail!("the session name or arguments contain control characters");
     }
     // Strip SSH session variables so `agy` does not misdetect a remote
     // headless shell when resumed from an SSH-originating tmux server.
@@ -203,13 +299,20 @@ pub fn agy_resume_argv(
             argv.push(format!("GEMINI_CONFIG_DIR={s}"));
         }
     }
-    if let Some(name) = slot.name.as_deref().filter(|n| !n.is_empty()) {
-        argv.push(format!("CC_MOSS_SESSION_NAME={name}"));
-    }
+    push_slot_env(
+        &mut argv,
+        &slot.slot_id,
+        &slot.session_id,
+        slot.name.as_deref(),
+    )?;
     argv.push(agy.to_string());
     argv.push("--conversation".to_string());
     argv.push(slot.session_id.clone());
-    let replay_raw = moss_core::launch_args::agy_filter_args(&slot.launch_args);
+    let replay_raw = moss_core::launch_args::agy_filter_args_with_restore_policy(
+        &slot.launch_args,
+        &config.restore,
+        in_sandbox,
+    );
     let last_model = moss_core::agent::agy::read_last_conversation_model(
         &slot.session_id,
         slot.transcript_path.as_deref(),
@@ -219,7 +322,16 @@ pub fn agy_resume_argv(
     } else {
         replay_raw
     };
-    if !moss_core::launch_args::sets_permissions(&replay)
+    let allow_bypass =
+        moss_core::launch_args::bypass_allowed(config.restore.bypass_policy, in_sandbox);
+    let drop_bypass = config
+        .restore
+        .drop_flags
+        .iter()
+        .any(|f| f.trim() == "--dangerously-skip-permissions");
+    if allow_bypass
+        && !drop_bypass
+        && !moss_core::launch_args::sets_permissions(&replay)
         && config.agy.permission_mode == moss_core::config::PermissionMode::Bypass
     {
         argv.push("--dangerously-skip-permissions".to_string());
@@ -235,23 +347,68 @@ pub fn agy_resume_argv(
     Ok(argv)
 }
 
+#[allow(dead_code)]
 pub fn resume_argv_with_validated_source(
     claude: &str,
     slot: &Slot,
     provider_default: bool,
     source: &super::restore_source::ValidatedConfigSource,
 ) -> Result<Vec<String>> {
+    resume_argv_with_validated_source_and_policy(
+        claude,
+        slot,
+        provider_default,
+        source,
+        &moss_core::config::RestoreConfig::default(),
+        true,
+    )
+}
+
+pub fn resume_argv_with_validated_source_and_policy(
+    claude: &str,
+    slot: &Slot,
+    provider_default: bool,
+    source: &super::restore_source::ValidatedConfigSource,
+    policy: &moss_core::config::RestoreConfig,
+    in_sandbox: bool,
+) -> Result<Vec<String>> {
     if !source.matches(slot) {
         return Err(ResumePreflightError::ConfigSourceChanged.into());
     }
-    resume_argv_with_source(claude, slot, provider_default, source.choice())
+    resume_argv_with_source_and_policy(
+        claude,
+        slot,
+        provider_default,
+        source.choice(),
+        policy,
+        in_sandbox,
+    )
 }
 
+#[cfg(test)]
 fn resume_argv_with_source(
     claude: &str,
     slot: &Slot,
     provider_default: bool,
     source: &RestoreConfigSource,
+) -> Result<Vec<String>> {
+    resume_argv_with_source_and_policy(
+        claude,
+        slot,
+        provider_default,
+        source,
+        &moss_core::config::RestoreConfig::default(),
+        true,
+    )
+}
+
+fn resume_argv_with_source_and_policy(
+    claude: &str,
+    slot: &Slot,
+    provider_default: bool,
+    source: &RestoreConfigSource,
+    policy: &moss_core::config::RestoreConfig,
+    in_sandbox: bool,
 ) -> Result<Vec<String>> {
     if !matches!(source, RestoreConfigSource::Recorded) && provider_default {
         anyhow::bail!("config source selection cannot be combined with --provider-default");
@@ -259,12 +416,21 @@ fn resume_argv_with_source(
     if !std::path::Path::new(&slot.cwd).is_absolute() || slot.cwd.chars().any(char::is_control) {
         anyhow::bail!("the session's working directory is not safe to replay");
     }
+    if has_control(&slot.launch_args) {
+        anyhow::bail!("the session name or arguments contain control characters");
+    }
     // Neither old launch arguments nor the last response reveal the current
     // selection (for example opusplan or a new /model choice without a reply).
     // Let Claude resume its conversation; only explicit channel application
     // is allowed to impose a model override.
-    let mut argv = without_model(&restart_argv(claude, slot));
+    let mut argv = without_model(&restart_argv_with_policy(claude, slot, policy, in_sandbox));
     let mut with_env = launch_source_env_with_source(slot, source)?;
+    push_slot_env(
+        &mut with_env,
+        &slot.slot_id,
+        &slot.session_id,
+        slot.name.as_deref(),
+    )?;
     if provider_default {
         let (plan, _) = super::provider::model_plan(slot)?;
         argv.extend([
@@ -542,15 +708,49 @@ fn restart_one(
             ),
         ));
     }
+    if slot.backend != BackendKind::Tmux {
+        return Ok(refused(
+            name,
+            Some(slot),
+            "unsupported-backend",
+            tr!(
+                format!(
+                    "{name}'s host backend ({}) does not support restarting in place; end it and start a new session instead.",
+                    slot.backend.as_str()
+                ),
+                format!(
+                    "{name} 所在的托管后端（{}）不支持原地重开；请先结束，再新建或恢复会话。",
+                    slot.backend.as_str()
+                )
+            ),
+        ));
+    }
     let Some(loc) = slot.tmux.clone() else {
         return Ok(refused(name, Some(slot), "not-in-tmux", tr!(
             format!("{name} isn't in tmux, so it can't be restarted in place; `cc-moss adopt {name}` moves it into tmux and starts it again."),
             format!("{name} 不在 tmux 里，没法原地重开；`cc-moss adopt {name}` 会把它移进 tmux 并重新启动。")
         )));
     };
+    let backend = TmuxBackend::from_loc(&loc, Duration::from_secs(5));
+    if !backend.capabilities().respawn_in_place {
+        return Ok(refused(
+            name,
+            Some(slot),
+            "unsupported-backend",
+            tr!(
+                format!(
+                    "{name}'s host backend ({}) does not support restarting in place; end and restore it instead.",
+                    backend.kind().as_str()
+                ),
+                format!(
+                    "{name} 所在的托管后端（{}）不支持原地重开；请先结束再恢复。",
+                    backend.kind().as_str()
+                )
+            ),
+        ));
+    }
     if rebuild.is_none() {
-        let tmux = Tmux::with_timeout(Socket::Path(loc.socket.clone()), Duration::from_secs(5));
-        match launch_target(slot, &tmux, &loc.pane_id) {
+        match launch_target(slot, backend.tmux(), &loc.pane_id) {
             Ok(LaunchTarget::Proxy(identity)) => {
                 let mut outcome = refused(name, Some(slot), "pty-proxy",
                     tr!("This terminal forwards through another PTY. Rebuilding needs separate confirmation and ends this pane's integration and other tasks.", "此终端通过另一层 PTY 转发输入。重建需单独确认，会结束此窗格的终端集成及其他任务。").into());
@@ -653,16 +853,23 @@ fn restart_one(
             )));
         }
     }
+    let config = moss_core::config::Config::load()?;
+    let in_sandbox = moss_core::sandbox::detect().detected;
     let mut argv = if is_agy {
-        let config = moss_core::config::Config::load()?;
         let agy = super::launch::agy_bin()?;
-        match agy_resume_argv(&agy, slot, &config) {
+        match agy_resume_argv_with_sandbox(&agy, slot, &config, in_sandbox) {
             Ok(argv) => argv,
             Err(error) => return Ok(refused(name, Some(slot), "settings", format!("{error:#}"))),
         }
     } else {
         let claude = super::launch::claude_bin()?;
-        match resume_argv(&claude, slot, args.provider_default) {
+        match resume_argv_with_policy(
+            &claude,
+            slot,
+            args.provider_default,
+            &config.restore,
+            in_sandbox,
+        ) {
             Ok(argv) => argv,
             Err(error) => return Ok(refused(name, Some(slot), "settings", format!("{error:#}"))),
         }
@@ -1122,43 +1329,21 @@ struct PaneState {
     dead: bool,
 }
 impl PaneState {
-    fn parse(text: &str, pane: &str, server_start: String) -> Option<Self> {
-        if text.lines().count() != 1 {
-            return None;
-        }
-        let fields: Vec<_> = text.trim_end_matches('\n').split('|').collect();
-        if fields.len() != 6 || fields[0] != pane {
-            return None;
-        }
-        let identifier = |value: &str, prefix: char| {
-            value.strip_prefix(prefix).is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
-            })
-        };
-        if !identifier(fields[0], '%') || !identifier(fields[1], '$') || !identifier(fields[2], '@')
-        {
-            return None;
-        }
-        let dead = match fields[5] {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        };
-        let root_pid = if fields[4].is_empty() && dead {
-            None
-        } else {
-            Some(fields[4].parse::<u32>().ok().filter(|pid| *pid > 0)?)
-        };
-        let server_pid = fields[3].parse::<u32>().ok().filter(|pid| *pid > 0)?;
-        Some(Self {
-            pane: fields[0].into(),
-            session: fields[1].into(),
-            window: fields[2].into(),
-            server_pid,
+    fn from_topology(topo: PaneTopology, server_start: String) -> Self {
+        Self {
+            pane: topo.pane_id,
+            session: topo.session_id,
+            window: topo.window_id,
+            server_pid: topo.server_pid,
             server_start,
-            root_pid,
-            dead,
-        })
+            root_pid: topo.root_pid,
+            dead: topo.dead,
+        }
+    }
+    #[cfg(test)]
+    fn parse(text: &str, pane: &str, server_start: String) -> Option<Self> {
+        let topo = PaneTopology::parse(text, pane)?;
+        Some(Self::from_topology(topo, server_start))
     }
     fn same_topology(&self, other: &Self) -> bool {
         self.pane == other.pane
@@ -1170,23 +1355,9 @@ impl PaneState {
 }
 
 fn pane_state(tmux: &Tmux<ProcessRunner>, pane: &str) -> Option<PaneState> {
-    let args = [
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{pane_id}|#{session_id}|#{window_id}|#{pid}|#{pane_pid}|#{pane_dead}",
-    ];
-    let text = tmux
-        .runner()
-        .run(&args.into_iter().map(str::to_string).collect::<Vec<_>>())
-        .ok()?;
-    let fields: Vec<_> = text.trim_end_matches('\n').split('|').collect();
-    if fields.len() != 6 {
-        return None;
-    }
-    let server_pid = fields[3].parse().ok()?;
-    PaneState::parse(&text, pane, proc::start_time(server_pid)?)
+    let topo = tmux.pane_topology(pane)?;
+    let server_start = proc::start_time(topo.server_pid)?;
+    Some(PaneState::from_topology(topo, server_start))
 }
 
 /// A dead pane no longer exposes its root PID. Bind it to the exact server,
@@ -1367,12 +1538,25 @@ fn in_place(
     moss_core::working_directory::recheck(working)?;
     let cwd = working.canonical().to_string_lossy();
     operation_identity.recheck(registry, slot)?;
+    if slot.backend != BackendKind::Tmux {
+        anyhow::bail!(
+            "host backend ({}) does not support restarting in place",
+            slot.backend.as_str()
+        );
+    }
     let loc = slot
         .tmux
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("the pane identity is missing"))?;
     let pane = loc.pane_id.as_str();
-    let tmux = Tmux::with_timeout(Socket::Path(loc.socket.clone()), Duration::from_secs(5));
+    let backend = TmuxBackend::from_loc(loc, Duration::from_secs(5));
+    if !backend.capabilities().respawn_in_place {
+        anyhow::bail!(
+            "host backend ({}) does not support restarting in place",
+            backend.kind().as_str()
+        );
+    }
+    let tmux = backend.tmux();
     if let Some(identity) = rebuild {
         if !identity_matches(registry, slot, identity) {
             return Err(StaleConfirmation.into());
@@ -1385,7 +1569,7 @@ fn in_place(
         if super::provider::in_turn(&fresh) {
             return Err(RebuildBusy.into());
         }
-        let topology = pane_state(&tmux, pane)
+        let topology = pane_state(tmux, pane)
             .filter(|state| !state.dead && state.root_pid == Some(identity.pane_pid))
             .ok_or(StaleConfirmation)?;
         let before = tmux.pane_option(pane, "remain-on-exit");
@@ -1403,7 +1587,7 @@ fn in_place(
             &fresh,
             identity,
             claimed_at,
-            &tmux,
+            tmux,
             &topology,
             operation_identity,
         ) {
@@ -1418,7 +1602,7 @@ fn in_place(
     let pid = slot
         .pid
         .ok_or_else(|| anyhow::anyhow!("unknown session process"))?;
-    match launch_target(slot, &tmux, pane)? {
+    match launch_target(slot, tmux, pane)? {
         LaunchTarget::Shell(shell) => {
             // Re-check immediately before signalling; a PID match alone is not identity.
             if tmux.pane_process(pane) != Some((shell.pane.pid, false))
@@ -1456,8 +1640,8 @@ fn in_place(
         }
         LaunchTarget::Direct => {}
     }
-    let identity = rebuild_identity(slot, &tmux, pane).ok_or(StaleConfirmation)?;
-    let topology = pane_state(&tmux, pane)
+    let identity = rebuild_identity(slot, tmux, pane).ok_or(StaleConfirmation)?;
+    let topology = pane_state(tmux, pane)
         .filter(|state| !state.dead && state.root_pid == Some(identity.pane_pid))
         .ok_or(StaleConfirmation)?;
     let before = tmux.pane_option(pane, "remain-on-exit");
@@ -1474,7 +1658,7 @@ fn in_place(
         slot,
         &identity,
         claimed_at,
-        &tmux,
+        tmux,
         &topology,
         operation_identity,
     ) {
@@ -1585,6 +1769,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 
@@ -1618,8 +1806,16 @@ mod tests {
         let default =
             resume_argv_with_source("claude", &s, false, &RestoreConfigSource::Default).unwrap();
         assert_eq!(
-            &default[..4],
-            ["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR", "claude"]
+            &default[..7],
+            [
+                "/usr/bin/env",
+                "-u",
+                "CLAUDE_CONFIG_DIR",
+                "CC_MOSS_SLOT_ID=s1",
+                "CC_MOSS_SESSION_ID=0837a145-0000",
+                "CC_MOSS_SESSION_NAME=api",
+                "claude"
+            ]
         );
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config with spaces ' quote");
@@ -1627,10 +1823,13 @@ mod tests {
         let chosen = RestoreConfigSource::Directory(path.to_string_lossy().into_owned());
         let explicit = resume_argv_with_source("claude", &s, false, &chosen).unwrap();
         assert_eq!(
-            &explicit[..3],
+            &explicit[..6],
             [
                 "/usr/bin/env",
                 &format!("CLAUDE_CONFIG_DIR={}", path.display()),
+                "CC_MOSS_SLOT_ID=s1",
+                "CC_MOSS_SESSION_ID=0837a145-0000",
+                "CC_MOSS_SESSION_NAME=api",
                 "claude"
             ]
         );
@@ -2024,5 +2223,216 @@ mod tests {
             ]),
             3
         );
+    }
+
+    #[test]
+    fn agy_resume_argv_respects_restore_bypass_policy() {
+        use moss_core::config::{BypassPolicy, Config, PermissionMode, RestoreConfig};
+
+        let mut s = slot(&["--dangerously-skip-permissions", "--mode", "auto"]);
+        s.agent = "agy".into();
+        s.session_id = "conv-bypass-policy-test".into();
+        s.transcript_path = None;
+
+        // Even with agy.permission_mode == Bypass, Strip and OnlyInSandbox(host) MUST NOT
+        // keep or re-inject `--dangerously-skip-permissions`.
+        let mut strip_cfg = Config::default();
+        strip_cfg.agy.permission_mode = PermissionMode::Bypass;
+        strip_cfg.restore.bypass_policy = BypassPolicy::Strip;
+        let stripped = agy_resume_argv_with_sandbox("agy", &s, &strip_cfg, true).unwrap();
+        assert!(
+            !stripped
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "Strip must never inject or keep bypass: {stripped:?}"
+        );
+
+        let mut sandbox_cfg = Config::default();
+        sandbox_cfg.agy.permission_mode = PermissionMode::Bypass;
+        sandbox_cfg.restore.bypass_policy = BypassPolicy::OnlyInSandbox;
+        let on_host = agy_resume_argv_with_sandbox("agy", &s, &sandbox_cfg, false).unwrap();
+        assert!(
+            !on_host
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "OnlyInSandbox on host must strip and never re-inject bypass: {on_host:?}"
+        );
+        let in_box = agy_resume_argv_with_sandbox("agy", &s, &sandbox_cfg, true).unwrap();
+        assert!(
+            in_box.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "OnlyInSandbox inside sandbox must keep bypass: {in_box:?}"
+        );
+
+        // Also test slot with empty launch_args so the fallback auto-inject branch is exercised.
+        let mut bare = slot(&[]);
+        bare.agent = "agy".into();
+        bare.session_id = "conv-bypass-bare-test".into();
+        let bare_host = agy_resume_argv_with_sandbox("agy", &bare, &sandbox_cfg, false).unwrap();
+        assert!(
+            !bare_host
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "OnlyInSandbox on host must not auto-inject bypass for bare AGY slot: {bare_host:?}"
+        );
+        let bare_box = agy_resume_argv_with_sandbox("agy", &bare, &sandbox_cfg, true).unwrap();
+        assert!(
+            bare_box.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "OnlyInSandbox in sandbox may auto-inject bypass when agy.permission_mode=bypass: {bare_box:?}"
+        );
+
+        // drop_flags containing --dangerously-skip-permissions also prevents auto-injection.
+        let mut drop_cfg = Config::default();
+        drop_cfg.agy.permission_mode = PermissionMode::Bypass;
+        drop_cfg.restore.drop_flags = vec!["--dangerously-skip-permissions".into()];
+        let dropped = agy_resume_argv_with_sandbox("agy", &bare, &drop_cfg, true).unwrap();
+        assert!(
+            !dropped
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "drop_flags must block AGY auto-inject bypass: {dropped:?}"
+        );
+
+        // Claude resume_argv_with_policy enforces bypass_policy on host vs sandbox.
+        let mut c = slot(&[
+            "--dangerously-skip-permissions",
+            "--permission-mode",
+            "bypassPermissions",
+            "--effort",
+            "high",
+        ]);
+        c.provider_started = Some(r#"{"keys":[],"launch_source":"unset"}"#.into());
+        let policy = RestoreConfig {
+            bypass_policy: BypassPolicy::OnlyInSandbox,
+            ..RestoreConfig::default()
+        };
+        let c_host = resume_argv_with_policy("claude", &c, false, &policy, false).unwrap();
+        assert!(
+            !c_host
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions" || a == "bypassPermissions"),
+            "claude host must strip bypass: {c_host:?}"
+        );
+        assert!(c_host.iter().any(|a| a == "--effort"), "{c_host:?}");
+        let c_box = resume_argv_with_policy("claude", &c, false, &policy, true).unwrap();
+        assert!(
+            c_box.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "claude sandbox must keep bypass: {c_box:?}"
+        );
+    }
+
+    #[test]
+    fn dual_agent_resume_argv_injects_slot_env_in_bsd_order() {
+        let cfg = moss_core::config::Config::default();
+
+        // 1. Claude resume argv puts all three CC_MOSS_* assignments after `-u` and before binary.
+        let mut c = slot(&[]);
+        c.slot_id = "01JABCDEFGHJKMNPQRSTVWXYZ1".into();
+        c.session_id = "11111111-1111-4111-8111-111111111111".into();
+        c.name = Some("worker-claude".into());
+        let c_argv =
+            resume_argv_with_source("claude", &c, false, &RestoreConfigSource::Default).unwrap();
+        let c_env_start = env_assignment_index(&c_argv);
+        let c_bin_pos = c_argv.iter().position(|a| a == "claude").unwrap();
+        assert!(c_env_start < c_bin_pos, "{c_argv:?}");
+        let c_env_slice = &c_argv[c_env_start..c_bin_pos];
+        assert!(c_env_slice.contains(&"CC_MOSS_SLOT_ID=01JABCDEFGHJKMNPQRSTVWXYZ1".to_string()));
+        assert!(c_env_slice
+            .contains(&"CC_MOSS_SESSION_ID=11111111-1111-4111-8111-111111111111".to_string()));
+        assert!(c_env_slice.contains(&"CC_MOSS_SESSION_NAME=worker-claude".to_string()));
+
+        // 2. AGY resume argv puts all three CC_MOSS_* assignments after `-u` SSH strips and before binary.
+        let mut a = slot(&[]);
+        a.agent = "agy".into();
+        a.slot_id = "01JABCDEFGHJKMNPQRSTVWXYZ2".into();
+        a.session_id = "22222222-2222-4222-8222-222222222222".into();
+        a.name = Some("worker-agy".into());
+        a.transcript_path = None;
+        let a_argv = agy_resume_argv("agy", &a, &cfg).unwrap();
+        let a_env_start = env_assignment_index(&a_argv);
+        let a_bin_pos = a_argv.iter().position(|a| a == "agy").unwrap();
+        assert_eq!(a_env_start, 7);
+        assert!(a_env_start < a_bin_pos, "{a_argv:?}");
+        let a_env_slice = &a_argv[a_env_start..a_bin_pos];
+        assert!(a_env_slice.contains(&"CC_MOSS_SLOT_ID=01JABCDEFGHJKMNPQRSTVWXYZ2".to_string()));
+        assert!(a_env_slice
+            .contains(&"CC_MOSS_SESSION_ID=22222222-2222-4222-8222-222222222222".to_string()));
+        assert!(a_env_slice.contains(&"CC_MOSS_SESSION_NAME=worker-agy".to_string()));
+
+        // 3. Control characters in slot_id or name are rejected fail-closed on both engines.
+        let mut bad_c = c.clone();
+        bad_c.slot_id = "bad\nid".into();
+        assert!(
+            resume_argv_with_source("claude", &bad_c, false, &RestoreConfigSource::Default)
+                .is_err()
+        );
+        let mut bad_a = a.clone();
+        bad_a.slot_id = "bad\x1bid".into();
+        assert!(agy_resume_argv("agy", &bad_a, &cfg).is_err());
+        let mut bad_a_name = a.clone();
+        bad_a_name.name = Some("bad\nname".into());
+        assert!(agy_resume_argv("agy", &bad_a_name, &cfg).is_err());
+
+        // 4. Unnamed slots explicitly unset `CC_MOSS_SESSION_NAME` inside the leading `-u`
+        //    option block (before any `KEY=VALUE` assignment, per BSD `env` rules).
+        for unnamed in [None, Some(String::new())] {
+            let mut c_un = c.clone();
+            c_un.name = unnamed.clone();
+            let c_def =
+                resume_argv_with_source("claude", &c_un, false, &RestoreConfigSource::Default)
+                    .unwrap();
+            let c_def_idx = env_assignment_index(&c_def);
+            assert_eq!(
+                &c_def[..c_def_idx],
+                [
+                    "/usr/bin/env",
+                    "-u",
+                    "CLAUDE_CONFIG_DIR",
+                    "-u",
+                    "CC_MOSS_SESSION_NAME"
+                ]
+            );
+            assert!(!c_def
+                .iter()
+                .any(|arg| arg.starts_with("CC_MOSS_SESSION_NAME=")));
+
+            let dir = tempfile::tempdir().unwrap();
+            let explicit_src =
+                RestoreConfigSource::Directory(dir.path().to_string_lossy().into_owned());
+            let c_exp = resume_argv_with_source("claude", &c_un, false, &explicit_src).unwrap();
+            let c_exp_idx = env_assignment_index(&c_exp);
+            assert_eq!(
+                &c_exp[..c_exp_idx],
+                ["/usr/bin/env", "-u", "CC_MOSS_SESSION_NAME"]
+            );
+            assert_eq!(
+                c_exp[c_exp_idx],
+                format!("CLAUDE_CONFIG_DIR={}", dir.path().display())
+            );
+            assert!(!c_exp
+                .iter()
+                .any(|arg| arg.starts_with("CC_MOSS_SESSION_NAME=")));
+
+            let mut a_un = a.clone();
+            a_un.name = unnamed;
+            let a_un_argv = agy_resume_argv("agy", &a_un, &cfg).unwrap();
+            let a_un_idx = env_assignment_index(&a_un_argv);
+            assert_eq!(
+                &a_un_argv[..a_un_idx],
+                [
+                    "env",
+                    "-u",
+                    "SSH_CONNECTION",
+                    "-u",
+                    "SSH_CLIENT",
+                    "-u",
+                    "SSH_TTY",
+                    "-u",
+                    "CC_MOSS_SESSION_NAME",
+                ]
+            );
+            assert!(!a_un_argv
+                .iter()
+                .any(|arg| arg.starts_with("CC_MOSS_SESSION_NAME=")));
+        }
     }
 }

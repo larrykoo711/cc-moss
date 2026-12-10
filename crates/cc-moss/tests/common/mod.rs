@@ -16,6 +16,13 @@ pub fn bin() -> Command {
     for var in [
         "TMUX",
         "TMUX_PANE",
+        "REX_BLOCK",
+        "REX_SESSION",
+        "REX_SESSION_ID",
+        "REX_SERVER",
+        "REX_CLIENT",
+        "CC_MOSS_REX_BIN",
+        "CC_MOSS_HOST_BACKEND",
         "CLAUDE_PID",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_ENTRYPOINT",
@@ -25,6 +32,15 @@ pub fn bin() -> Command {
         "ANTIGRAVITY_CONVERSATION_ID",
         "CC_MOSS_AGY_PID",
         "CC_MOSS_SESSION_NAME",
+        "CC_MOSS_SLOT_ID",
+        "CC_MOSS_SESSION_ID",
+        "CC_MOSS_ROLE",
+        "CC_MOSS_SUBTASK",
+        "CC_MOSS_MOSS_SESSION",
+        "CC_MOSS_MOSS_BACKEND",
+        "CC_MOSS_BRAIN_SCOPE",
+        "CC_MOSS_SUBTASK_MAX_STEPS",
+        "CC_MOSS_SUBTASK_PARENT_SCOPE",
     ] {
         cmd.env_remove(var);
     }

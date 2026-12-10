@@ -46,6 +46,7 @@ enum Theme {
 
     static func color(_ state: SessionState) -> Color {
         switch state {
+        case .needsYou: brand
         case .working: brand
         case .waiting: amber
         case .interrupted: red
@@ -55,6 +56,14 @@ enum Theme {
 
     static func symbol(_ state: SessionState) -> String {
         Icons.state(state)
+    }
+
+    static func activeTaskColor(_ kind: ActiveTasks.BadgeKind) -> Color {
+        switch kind {
+        case .subagent: .indigo
+        case .cron: Color(red: 0.05, green: 0.54, blue: 0.56)
+        case .background: .blue
+        }
     }
 }
 
@@ -125,10 +134,24 @@ enum Icons {
 
     static func state(_ state: SessionState) -> String {
         switch state {
+        case .needsYou: Icons.needsYou
         case .working: "waveform"
         case .waiting: "text.bubble"
         case .interrupted: "arrow.counterclockwise"
         case .closed: "checkmark.circle"
+        }
+    }
+
+    /// Corner badges overlaid on a running session's status icon (macOS 14+ SF Symbols 1.0).
+    static let activeSubtask = "square.grid.2x2.fill"
+    static let activeCron = "repeat"
+    static let activeBackground = "bolt.fill"
+
+    static func activeTask(_ kind: ActiveTasks.BadgeKind) -> String {
+        switch kind {
+        case .subagent: activeSubtask
+        case .cron: activeCron
+        case .background: activeBackground
         }
     }
 }

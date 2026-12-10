@@ -58,4 +58,60 @@ import Testing
             try Snapshot.decode(Data("not json".utf8))
         }
     }
+
+    @Test func decodesActiveTasksAndToleratesMissingOrMalformed() throws {
+        let snap = try Snapshot.decode(snapshotData([
+            with(sessionJSON(id: "A"), ["active_tasks": ["background": 1, "subagent": 2, "cron": 3]]),
+            sessionJSON(id: "B"),
+            with(sessionJSON(id: "C"), ["active_tasks": "unexpected"]),
+        ]))
+        #expect(snap.sessions.count == 3)
+        #expect(snap.sessions[0].activeTasks == ActiveTasks(background: 1, subagent: 2, cron: 3))
+        #expect(snap.sessions[1].activeTasks == nil)
+        #expect(snap.sessions[2].activeTasks == nil)
+    }
+
+    @Test func decodesBackendAndActivityAndToleratesMissingOrMalformed() throws {
+        let snap = try Snapshot.decode(snapshotData([
+            with(sessionJSON(id: "R", tmux: false), [
+                "backend": "rex",
+                "activity": ["state": "blocked", "reason": "permission", "source": "osc7501", "detail": "Approve"],
+            ]),
+            with(sessionJSON(id: "T"), [
+                "backend": "tmux",
+                "activity": ["state": "working", "source": "hook"],
+            ]),
+            sessionJSON(id: "L"),
+            with(sessionJSON(id: "M"), [
+                "backend": 123,
+                "activity": "malformed",
+            ]),
+        ]))
+        #expect(snap.sessions.count == 4)
+
+        let rex = snap.sessions[0]
+        #expect(rex.backend == "rex")
+        #expect(rex.isRex)
+        #expect(!rex.inTmux)
+        #expect(rex.inHostBackend)
+        #expect(rex.canOpen)
+        #expect(rex.activity == Session.Activity(state: "blocked", source: "osc7501", reason: "permission", detail: "Approve"))
+
+        let tmux = snap.sessions[1]
+        #expect(tmux.backend == "tmux")
+        #expect(!tmux.isRex)
+        #expect(tmux.inTmux)
+        #expect(tmux.inHostBackend)
+        #expect(tmux.activity == Session.Activity(state: "working", source: "hook"))
+
+        let legacy = snap.sessions[2]
+        #expect(legacy.backend == nil)
+        #expect(!legacy.isRex)
+        #expect(legacy.activity == nil)
+
+        let malformed = snap.sessions[3]
+        #expect(malformed.backend == nil)
+        #expect(!malformed.isRex)
+        #expect(malformed.activity == nil)
+    }
 }

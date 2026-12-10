@@ -15,14 +15,29 @@ import SwiftUI
 ///          [--access-lost] [--folders [query]] [--archive-action unarchive|clean-all|restart-stale [--action-session <id>]]
 ///          [--settings general|menuBar|mo|notifications|shortcuts|permissions|moss|slack|about [--daemon running|stopped|unknown] [--moss running|restarted|off|failing|nodaemon] [--moss-backend claude|agy] [--moss-mode steward|host] [--moss-tcc-missing] [--slack-connected|--slack-disconnected|--slack-keychain-locked] [--grants mixed|allowed] [--aliases <alias ls --json file>] [--auth allowed|denied|unavailable] [--pet-on [--voice off|chime|speak]] [--height pt]]
 ///          [--asks <ask list --json file> [--ask <id>[,<id>…]] [--choose <label>]… [--write [text]] [--focus <id>]
-///                  [--page queue] [--waiting-input <session id>] [--bubble <id>] [--hover-option <label>] [--answer answered|late|not-waiting|refused]
+///                  [--page queue] [--waiting-input <session id>] [--active-tasks <id>:<bg>,<subagent>,<cron>]… [--bubble <id>] [--hover-option <label>] [--answer answered|late|not-waiting|refused]
 ///                  [--click x,y]] [--press x,y [--command k]]
-///          [--moss-guide] [--page moss [--moss-chat <moss chat --json file>] [--moss running|thinking|waiting|queued|stuck|blocked|api|off|offline|failing|nodaemon] [--moss-backend claude|agy] [--moss-mode steward|host] [--moss-tcc-missing] [--moss-typing [text]]]
+///          [--moss-guide] [--host-sheet] [--page moss [--moss-chat <moss chat --json file>] [--moss running|thinking|waiting|queued|stuck|blocked|api|off|offline|failing|nodaemon] [--moss-backend claude|agy] [--moss-mode steward|host] [--moss-tcc-missing] [--moss-typing [text]]]
 ///
 /// `--asks`: the answer area from demo questions (`--ask` keeps one). `--click x,y` clicks the
 /// rendered panel at that point (points from its top-left corner) before the picture is taken, and
 /// prints every `cc-moss ask answer` the click caused; nothing runs, the commands are only printed.
 enum Render {
+    /// Synthetic draggable targets for off-screen screenshots where the executable
+    /// runs outside a packaged `.app` bundle. Uses public-safe standard paths only.
+    static let demoDragTargets: [PermissionDragTarget.Kind: PermissionDragTarget] = [
+        .accessibility: PermissionDragTarget(
+            kind: .accessibility,
+            availability: .draggable(URL(fileURLWithPath: "/Applications/cc-moss.app")),
+            isAppBundleTarget: true
+        ),
+        .fullDiskAccess: PermissionDragTarget(
+            kind: .fullDiskAccess,
+            availability: .draggable(URL(fileURLWithPath: "/opt/homebrew/bin/cc-moss")),
+            isAppBundleTarget: false
+        ),
+    ]
+
     /// `--terminals a,b`: pretend only these are installed (real icons);
     /// the choice is never saved.
     @MainActor static func terminals(_ args: [String]) -> TerminalPrefs {
@@ -39,6 +54,19 @@ enum Render {
         func value(_ flag: String) -> String? {
             guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
             return args[i + 1]
+        }
+        func values(_ flag: String) -> [String] {
+            var out: [String] = []
+            var i = 0
+            while i + 1 < args.count {
+                if args[i] == flag {
+                    out.append(args[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            return out
         }
         if let state = value("--icon") {
             icon(state, args: args, out: out)
@@ -130,6 +158,34 @@ enum Render {
             if let id = value("--waiting-input"), let i = model.sessions.firstIndex(where: { $0.id == id }) {
                 model.sessions[i].attention = "input"
             }
+            // `--waiting-attention 01A:permission,01B:question`: mark sessions as needing you for triage renders.
+            if let spec = value("--waiting-attention") {
+                for pair in spec.split(separator: ",") {
+                    let parts = pair.split(separator: ":", maxSplits: 1)
+                    guard parts.count == 2 else { continue }
+                    let id = String(parts[0])
+                    let kind = String(parts[1])
+                    if let i = model.sessions.firstIndex(where: { $0.id == id }) {
+                        model.sessions[i].attention = kind
+                    }
+                }
+            }
+            // `--active-tasks 01A:0,2,0`: attach active background/subagent/cron counts for badge renders (repeatable).
+            for spec in values("--active-tasks") {
+                for entry in spec.split(separator: ";") {
+                    let parts = entry.split(separator: ":", maxSplits: 1)
+                    guard parts.count == 2 else { continue }
+                    let id = String(parts[0])
+                    let counts = parts[1].split(separator: ",").compactMap { Int($0) }
+                    guard counts.count == 3 else { continue }
+                    let tasks = ActiveTasks(background: counts[0], subagent: counts[1], cron: counts[2])
+                    if let i = model.sessions.firstIndex(where: { $0.id == id }) {
+                        model.sessions[i].activeTasks = tasks
+                    } else if let i = model.archived.firstIndex(where: { $0.id == id }) {
+                        model.archived[i].activeTasks = tasks
+                    }
+                }
+            }
             prepareAsks(model, args: args)
             OptionButton.renderHovered = value("--hover-option")
             // `--update-bubble 0.3.2`: Mo's message about a newer version.
@@ -187,6 +243,7 @@ enum Render {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             switch value("--filter") {
+            case "needsYou", "needs-you": model.stateFilter = .needsYou
             case "working": model.stateFilter = .working
             case "waiting": model.stateFilter = .waiting
             case "interrupted": model.stateFilter = .interrupted
@@ -488,6 +545,37 @@ enum Render {
                 drawView(card.fixedSize(horizontal: false, vertical: true), dark: dark, out: out)
                 exit(0)
             }
+            if args.contains("--host-sheet") {
+                let dark = args.contains("--dark")
+                let readiness = HostReadiness(
+                    mode: .steward,
+                    preventSleep: true,
+                    autoRestoreOnBoot: true,
+                    tuneCommand: "sudo pmset -a sleep 0 autorestart 1 womp 1",
+                    checks: [
+                        .init(id: "power", status: .warn, summary: "2 pmset flags differ"),
+                        .init(id: "daemon_launchd", status: .ok, summary: "LaunchAgent running"),
+                        .init(id: "filevault_autologin", status: .ok, summary: "Ready"),
+                        .init(id: "full_disk_access", status: .warn, summary: "Denied"),
+                        .init(id: "documents_access", status: .ok, summary: "Allowed"),
+                        .init(id: "agents", status: .ok, summary: "claude, agy", detail: "claude=/usr/local/bin/claude, agy=/opt/homebrew/bin/agy"),
+                    ]
+                )
+                let sheet = HostModeSetupSheet(
+                    model: model,
+                    initialPreventSleep: true,
+                    initialAutoRestore: true,
+                    demoReadiness: readiness,
+                    demoFullDiskAccess: .denied,
+                    fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
+                )
+                .background(Theme.surface(dark ? .dark : .light).opacity(1))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(dark ? .dark : .light)))
+                .padding(20)
+                drawView(sheet.fixedSize(), dark: dark, out: out)
+                exit(0)
+            }
             if let tab = value("--settings") {
                 // `--aliases <alias ls --json file>` for the shortcuts page.
                 let aliasDemo = value("--aliases").flatMap { FileManager.default.contents(atPath: $0) }
@@ -512,10 +600,12 @@ enum Render {
                 // `--grants mixed`: the Permissions page with one of each state.
                 if value("--grants") == "mixed" {
                     PermissionCenter.shared.pin(accessibility: .denied,
-                                                automation: [.terminal(.terminal): .allowed, .systemEvents: .notAsked])
+                                                automation: [.terminal(.terminal): .allowed, .systemEvents: .notAsked],
+                                                fullDiskAccess: .denied)
                 } else if value("--grants") == "allowed" {
                     PermissionCenter.shared.pin(accessibility: .allowed,
-                                                automation: [.terminal(.terminal): .allowed, .systemEvents: .allowed])
+                                                automation: [.terminal(.terminal): .allowed, .systemEvents: .allowed],
+                                                fullDiskAccess: .allowed)
                 }
                 // `--daemon running|stopped|unknown`: the Moss page with that status
                 // (`unknown`: cc-moss did not answer).
@@ -615,17 +705,27 @@ enum Render {
                     }
                     return nil
                 }()
+                let skillsDemo: ToolkitSkillStatus? = switch value("--skills") {
+                case "current": .current
+                case "needs-update", "needsUpdate": .needsUpdate
+                case "custom": .custom
+                case "not-applicable", "notApplicable": .notApplicable
+                case "unavailable": .unavailable
+                default: nil
+                }
                 drawSettings(model: model, tab: page, aliasDemo: aliasDemo, daemonDemo: daemonDemo, mossDemo: mossDemo,
-                             slackDemo: slackDemo, dark: args.contains("--dark"),
+                             slackDemo: slackDemo, skillsDemo: skillsDemo, dark: args.contains("--dark"),
                              height: value("--height").flatMap(Double.init), out: out)
             } else {
                 // `--hover`: the pointer on the selected row; `--menu`: a menu open
-                // (that row's "⋯" or everything for it, or cc-moss's own).
+                // (that row's "⋯" or everything for it, cc-moss's own, or the command palette).
                 let id = model.selected?.id
                 let menu: PanelMenu? = switch value("--menu") {
                 case "app": .app
                 case "more": id.map { .session($0, full: false) }
                 case "full": id.map { .session($0, full: true) }
+                case "palette": .palette(.global)
+                case "context": id.map { .palette(.context(sessionID: $0)) } ?? .palette(.global)
                 default: nil
                 }
                 // `--hover-id <id>`: the pointer on that row instead of the selected one.
@@ -831,10 +931,12 @@ enum Render {
     /// `height`: a taller window than the default, to see a long page whole.
     @MainActor private static func drawSettings(model: AppModel, tab: SettingsView.Tab, aliasDemo: AliasList?,
                                                 daemonDemo: DaemonCheck? = nil, mossDemo: MossCheck? = nil,
-                                                slackDemo: SlackSettingsDemo? = nil, dark: Bool,
+                                                slackDemo: SlackSettingsDemo? = nil,
+                                                skillsDemo: ToolkitSkillStatus? = nil, dark: Bool,
                                                 height: Double?, out: String) {
         let root = SettingsView(model: model, tab: tab, aliasDemo: aliasDemo, daemonDemo: daemonDemo,
-                                mossDemo: mossDemo, slackDemo: slackDemo)
+                                mossDemo: mossDemo, slackDemo: slackDemo, skillsDemo: skillsDemo)
+            .environment(\.demoPermissionDragTargets, Self.demoDragTargets)
             .environment(\.colorScheme, dark ? .dark : .light)
         let host = NSHostingView(rootView: root)
         var size = host.fittingSize
@@ -927,6 +1029,24 @@ enum Render {
         return parts.count == 2 ? CGPoint(x: parts[0], y: parts[1]) : nil
     }
 
+    private static func probeKeyCode(for key: String) -> UInt16 {
+        switch key.lowercased() {
+        case "p": 35
+        case "k": 40
+        case "n": 45
+        case "r": 15
+        case "o": 31
+        case ",": 43
+        case "e": 14
+        case "c": 8
+        case "q": 12
+        case "1": 18
+        case "2": 19
+        case "3": 20
+        default: 0
+        }
+    }
+
     /// Mo's message box for a question, with the question in its detail area.
     @MainActor private static func drawBubble(model: AppModel, askId: String, dark: Bool, out: String) {
         guard let card = model.askDesk.card(askId) else {
@@ -944,7 +1064,10 @@ enum Render {
 
     @MainActor private static func draw(model: AppModel, dark: Bool, menu: PanelMenu?, hover: String?, click: CGPoint? = nil,
                                         out: String) async {
-        let root = PanelView(model: model, menu: menu, hoveredID: hover)
+        final class MenuTracker { var current: PanelMenu? }
+        let menuTracker = MenuTracker()
+        menuTracker.current = menu
+        let root = PanelView(model: model, onMenuChange: { menuTracker.current = $0 }, menu: menu, hoveredID: hover)
             // Stand-in for the desktop behind the frosted glass.
             .background(dark ? Color(red: 0.16, green: 0.22, blue: 0.30) : Color(red: 0.55, green: 0.66, blue: 0.75))
             .environment(\.colorScheme, dark ? .dark : .light)
@@ -972,26 +1095,53 @@ enum Render {
             host.layoutSubtreeIfNeeded()
             settle(0.3)
         }
-        // `--events "move:x,y;click:x,y;…"` (points from the top left): the pointer
-        // moving over the panel and clicking, as real mouse events, in order; then
-        // which rows are lit. For hover bugs a still picture can't show.
+        // `--events "move:x,y;click:x,y;cmd:p;cmd-shift:p;esc"` (points from the top left):
+        // real mouse and keyboard events in order, then state telemetry on stderr.
         if let i = CommandLine.arguments.firstIndex(of: "--events"), i + 1 < CommandLine.arguments.count {
             window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
             window.acceptsMouseMovedEvents = true
             window.makeKeyAndOrderFront(nil)
             settle(0.3)
-            for step in CommandLine.arguments[i + 1].split(separator: ";") {
+            for rawStep in CommandLine.arguments[i + 1].split(separator: ";") {
+                let step = rawStep.trimmingCharacters(in: .whitespaces)
+                if step == "esc" {
+                    if let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: window.windowNumber, context: nil,
+                                                   characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                                   isARepeat: false, keyCode: 53) {
+                        window.sendEvent(down)
+                    }
+                    if let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                                 isARepeat: false, keyCode: 53) {
+                        window.sendEvent(up)
+                    }
+                    settle(0.4)
+                    continue
+                }
                 let parts = step.split(separator: ":")
                 guard parts.count == 2 else { continue }
-                // `cmd:p`: ⌘ and that key, as you'd press them.
-                if parts[0] == "cmd" {
+                // `cmd:p` / `cmd-shift:p`: ⌘ (and optionally ⇧) + key through `KeyPanel.performKeyEquivalent`.
+                if parts[0] == "cmd" || parts[0] == "cmd-shift" {
                     let key = String(parts[1])
-                    for type in [NSEvent.EventType.keyDown, .keyUp] {
-                        if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
-                                                    windowNumber: window.windowNumber, context: nil, characters: key,
-                                                    charactersIgnoringModifiers: key, isARepeat: false, keyCode: 35) {
-                            window.sendEvent(e)
+                    let mods: NSEvent.ModifierFlags = parts[0] == "cmd-shift" ? [.command, .shift] : .command
+                    let code = Self.probeKeyCode(for: key)
+                    if let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods,
+                                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: window.windowNumber, context: nil, characters: key,
+                                                   charactersIgnoringModifiers: key, isARepeat: false, keyCode: code) {
+                        if !window.performKeyEquivalent(with: down) {
+                            window.sendEvent(down)
                         }
+                    }
+                    if let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: mods,
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, characters: key,
+                                                 charactersIgnoringModifiers: key, isARepeat: false, keyCode: code) {
+                        window.sendEvent(up)
                     }
                     settle(0.4)
                     continue
@@ -1009,7 +1159,7 @@ enum Render {
                 }
                 settle(0.35)
             }
-            FileHandle.standardError.write(Data("pins: \(model.pins.ids), selected: \(model.selectedID ?? "none")\n".utf8))
+            FileHandle.standardError.write(Data("pins: \(model.pins.ids), selected: \(model.selectedID ?? "none"), menu: \(menuTracker.current?.probeDescription ?? "none")\n".utf8))
         }
         // `--press x,y` (points from the top left): a real click on the panel, and
         // which session is selected after it.
@@ -1458,7 +1608,5 @@ private struct BrandIconShowcase: View {
     }
 }
 
-/// Takes the keyboard like the real panel, so a probe's clicks and keys land.
-private final class ProbeWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-}
+/// Takes the keyboard like the real panel (`KeyPanel`), so a probe's clicks and root shortcuts land.
+private final class ProbeWindow: KeyPanel {}

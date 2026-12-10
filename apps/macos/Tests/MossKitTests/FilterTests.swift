@@ -32,9 +32,21 @@ import Testing
 
     @Test func countsByState() {
         let c = StateCounts(sessions([
+            sessionJSON(id: "N1", busy: true, attention: "permission"),
+            sessionJSON(id: "N2", busy: false, attention: "input"),
             sessionJSON(id: "A", busy: true), sessionJSON(id: "B"), sessionJSON(id: "C"),
             sessionJSON(id: "D", status: "interrupted"), sessionJSON(id: "E", status: "closed"),
         ]), now: ISO8601DateFormatter().date(from: "2026-10-16T12:00:00Z")!)
-        #expect(c == { var x = StateCounts([]); x.working = 1; x.waiting = 2; x.interrupted = 1; return x }())
+        #expect(c == { var x = StateCounts([]); x.needsYou = 2; x.working = 1; x.waiting = 2; x.interrupted = 1; return x }())
+    }
+
+    @Test func needsYouFilterCombinesWithQuery() {
+        let mixed = Grouping.projects(sessions([
+            sessionJSON(id: "A", name: "auth-fix", status: "running", busy: true, lastActive: "2026-10-16T11:00:00Z", attention: "permission"),
+            sessionJSON(id: "B", name: "auth-run", status: "running", busy: true, lastActive: "2026-10-16T10:30:00Z"),
+            sessionJSON(id: "C", name: "billing", status: "running", busy: false, lastActive: "2026-10-16T10:00:00Z", attention: "input"),
+        ]), home: "/home/u")
+        #expect(Filter.apply("", state: .needsYou, to: mixed).flatMap(\.sessions).map(\.id) == ["A", "C"])
+        #expect(Filter.apply("auth", state: .needsYou, to: mixed).flatMap(\.sessions).map(\.id) == ["A"])
     }
 }

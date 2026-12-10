@@ -28,16 +28,23 @@ extension AppModel {
         await mossFlight.request()
     }
 
-    /// One read of Moss's status and conversation.
+    /// One read of Moss's status and conversation via `MossReadPolicy.execute`.
+    /// Runs `mossStatus()` + `mossChat()` concurrently in Steward steady state while
+    /// preserving Host zero-chat and mode-transition safety.
     func readMoss() async {
-        guard let client else { return }
+        guard let client else {
+            lastMossStatusError = L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。")
+            return
+        }
         let forceChat = mossForceChat
         mossForceChat = false
         let forceStatus = mossForceStatus || forceChat
         mossForceStatus = false
         let justOpened = panelOpeningMossSync
         panelOpeningMossSync = false
-        let prePlan = MossReadPolicy.plan(
+        let limit = mossLimit
+        let capturedDirtyVersion = mossChatDirtyVersion
+        let input = MossReadInput(
             panelShown: panelShown,
             onMossPage: page == .moss,
             hasLoaded: mossDesk.loaded,
@@ -46,37 +53,49 @@ extension AppModel {
             awaitingPanelReply: mossDesk.hasPendingPanelReplies,
             panelJustOpened: justOpened,
             isHostMode: mossDesk.status?.mode == .host,
+            forceStatus: forceStatus,
             forceChat: forceChat
         )
-        let shouldFetchStatus = forceStatus || prePlan.status
-        guard shouldFetchStatus || prePlan.chat else { return }
+        let outcome = await MossReadPolicy.execute(
+            input: input,
+            fetchStatus: {
+                do {
+                    return .success(try await client.mossStatus())
+                } catch {
+                    return .failure(await MainActor.run { Self.describe(error) })
+                }
+            },
+            fetchChat: {
+                try? await client.mossChat(limit: limit)
+            }
+        )
+        guard outcome.didRun else { return }
         lastMossLoad = Date()
-        if shouldFetchStatus, let status = try? await client.mossStatus() {
-            mossDesk.update(status: status)
+        if outcome.statusAttempted {
+            if let status = outcome.status {
+                lastMossStatusError = nil
+                mossDesk.update(status: status)
+            } else if let error = outcome.statusError {
+                lastMossStatusError = error
+            }
         }
-        // Re-evaluate chat need against the freshly fetched mode so switching
-        // Host -> Steward hydrates chat on the same tick, and confirming Host
-        // skips `moss chat` unless forced or awaiting a panel reply.
-        let postPlan = MossReadPolicy.plan(
-            panelShown: panelShown,
-            onMossPage: page == .moss,
-            hasLoaded: mossDesk.loaded,
-            hasStatus: mossDesk.status != nil,
-            chatDirty: mossChatDirty,
-            awaitingPanelReply: mossDesk.hasPendingPanelReplies,
-            panelJustOpened: justOpened,
-            isHostMode: mossDesk.status?.mode == .host,
-            forceChat: forceChat
+        let nextDirty = MossReadPolicy.resolveChatDirty(
+            currentDirty: mossChatDirty,
+            capturedVersion: capturedDirtyVersion,
+            currentVersion: mossChatDirtyVersion,
+            outcome: outcome
         )
-        guard postPlan.chat else { return }
-        mossChatDirty = false
-        guard let chat = try? await client.mossChat(limit: mossLimit) else {
-            mossChatDirty = true
-            return
+        if nextDirty {
+            if !mossChatDirty {
+                markMossChatDirty()
+            }
+        } else {
+            mossChatDirty = false
         }
+        guard let chat = outcome.appliedChat else { return }
         mossLoaded = chat.messages.count
         let newestBefore = mossDesk.chat.last { $0.from == .moss }?.id
-        let replies = mossDesk.update(chat: chat, limit: mossLimit)
+        let replies = mossDesk.update(chat: chat, limit: limit)
         // Moss said something new: Claude Code has a new guess at your answer.
         if mossOnScreen, !isMossHostMode,
            mossDesk.chat.last(where: { $0.from == .moss })?.id != newestBefore {

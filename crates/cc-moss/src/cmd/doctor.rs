@@ -115,7 +115,8 @@ pub fn run(fix: bool) -> Result<bool> {
         }
         println!();
     }
-    let checks = checks()?;
+    let mux_probe = probe_multiplexer();
+    let checks = checks(&mux_probe)?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     println!("{}", tr!("cc-moss doctor", "cc-moss 体检"));
     for c in &checks {
@@ -169,7 +170,8 @@ pub fn run(fix: bool) -> Result<bool> {
 /// `cc-moss doctor --json`: structured health checks (schema 1), including
 /// Antigravity (`agy`) binary and `~/.gemini/config/hooks.json` status.
 pub fn run_json() -> Result<bool> {
-    let checks = checks()?;
+    let mux_probe = probe_multiplexer();
+    let checks = checks(&mux_probe)?;
     let broken = checks.iter().filter(|c| c.mark == Mark::Fail).count();
     let agy_bin = super::launch::agy_bin().ok();
     let agy_hooks_json = if agy_bin.is_some()
@@ -223,6 +225,8 @@ pub fn run_json() -> Result<bool> {
         })
         .collect();
     let tcc_documents_access = moss_core::moss::tcc::probe_current_home();
+    let sandbox = moss_core::sandbox::detect();
+    let toolkit_targets = skills::status_for(setup::SetupAgent::All).unwrap_or_default();
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -230,10 +234,21 @@ pub fn run_json() -> Result<bool> {
             "ok": broken == 0,
             "checks": check_rows,
             "tcc_documents_access": tcc_documents_access,
+            "sandbox": sandbox,
+            "multiplexer": {
+                "backend": mux_probe.backend.as_str(),
+                "rex_installed": mux_probe.rex_installed,
+                "rex_version": mux_probe.rex_version,
+            },
             "agy": {
                 "installed": agy_bin.is_some(),
                 "binary": agy_bin,
                 "hooks": agy_hooks_json,
+            },
+            "toolkit_skill": {
+                "name": skills::SKILL_NAME,
+                "expected_version": env!("CARGO_PKG_VERSION"),
+                "targets": toolkit_targets,
             },
         }))?
     );
@@ -345,17 +360,95 @@ fn agy_checks() -> Vec<Check> {
     out
 }
 
-/// Bundled `cc-moss-toolkit` skill health for installed agents.
+/// Bundled `cc-moss-toolkit` skill health for installed agents (five-state truth).
 fn toolkit_skill_check() -> Option<Check> {
     let what = "toolkit skill";
-    let fix = Some("cc-moss setup --skills-only --yes".to_string());
-    match skills::health() {
-        Ok(skills::SkillHealth::NotApplicable) => None,
-        Ok(skills::SkillHealth::Current(paths)) => {
-            let count = paths.len();
-            Some(check(
-                Mark::Ok,
-                what,
+    let fix = Some("cc-moss skill setup --yes".to_string());
+    match skills::status_for(setup::SetupAgent::All) {
+        Ok(targets) => {
+            let relevant: Vec<_> = targets
+                .iter()
+                .filter(|t| t.state != skills::SkillState::Unsupported)
+                .collect();
+            if relevant.is_empty() {
+                return None;
+            }
+            let missing: Vec<_> = relevant
+                .iter()
+                .filter(|t| t.state == skills::SkillState::Missing)
+                .collect();
+            let outdated: Vec<_> = relevant
+                .iter()
+                .filter(|t| t.state == skills::SkillState::Outdated)
+                .collect();
+            let foreign: Vec<_> = relevant
+                .iter()
+                .filter(|t| t.state == skills::SkillState::Foreign)
+                .collect();
+            let current: Vec<_> = relevant
+                .iter()
+                .filter(|t| t.state == skills::SkillState::Current)
+                .collect();
+
+            if !missing.is_empty() || !outdated.is_empty() {
+                let detail = match (missing.is_empty(), outdated.is_empty()) {
+                    (false, true) => tr!(
+                        format!(
+                            "{} not installed ({})",
+                            skills::SKILL_NAME,
+                            missing
+                                .iter()
+                                .map(|t| t.agent)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        format!(
+                            "{} 还没装（{}）",
+                            skills::SKILL_NAME,
+                            missing
+                                .iter()
+                                .map(|t| t.agent)
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    ),
+                    (true, false) => tr!(
+                        format!(
+                            "{} is out of date ({})",
+                            skills::SKILL_NAME,
+                            outdated
+                                .iter()
+                                .map(|t| t.agent)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        format!(
+                            "{} 不是最新版本（{}）",
+                            skills::SKILL_NAME,
+                            outdated
+                                .iter()
+                                .map(|t| t.agent)
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        )
+                    ),
+                    _ => tr!(
+                        format!("{} missing or out of date", skills::SKILL_NAME),
+                        format!("{} 缺失或不是最新版本", skills::SKILL_NAME)
+                    ),
+                };
+                return Some(check(Mark::Warn, what, detail, fix));
+            }
+            if !foreign.is_empty() && current.is_empty() {
+                return Some(check(
+                    Mark::Note,
+                    what,
+                    tr!("your own (kept as is)", "你自己改过的（原样保留）"),
+                    None,
+                ));
+            }
+            let count = current.len();
+            let detail = if foreign.is_empty() {
                 tr!(
                     format!(
                         "{} v{} ({count} agent dir{})",
@@ -368,32 +461,24 @@ fn toolkit_skill_check() -> Option<Check> {
                         skills::SKILL_NAME,
                         env!("CARGO_PKG_VERSION")
                     )
-                ),
-                None,
-            ))
-        }
-        Ok(skills::SkillHealth::Custom(_)) => Some(check(
-            Mark::Note,
-            what,
-            tr!("your own (kept as is)", "你自己改过的（原样保留）"),
-            None,
-        )),
-        Ok(skills::SkillHealth::NeedsUpdate { missing, outdated }) => {
-            let detail = match (missing.is_empty(), outdated.is_empty()) {
-                (false, true) => tr!(
-                    format!("{} not installed", skills::SKILL_NAME),
-                    format!("{} 还没装", skills::SKILL_NAME)
-                ),
-                (true, false) => tr!(
-                    format!("{} is out of date", skills::SKILL_NAME),
-                    format!("{} 不是最新版本", skills::SKILL_NAME)
-                ),
-                _ => tr!(
-                    format!("{} missing or out of date", skills::SKILL_NAME),
-                    format!("{} 缺失或不是最新版本", skills::SKILL_NAME)
-                ),
+                )
+            } else {
+                tr!(
+                    format!(
+                        "{} v{} ({count} current, {} custom kept)",
+                        skills::SKILL_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                        foreign.len()
+                    ),
+                    format!(
+                        "{} v{}（已同步 {count} 个，自定义保留 {} 个）",
+                        skills::SKILL_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                        foreign.len()
+                    )
+                )
             };
-            Some(check(Mark::Warn, what, detail, fix))
+            Some(check(Mark::Ok, what, detail, None))
         }
         Err(e) => Some(check(Mark::Warn, what, format!("{e:#}"), fix)),
     }
@@ -445,6 +530,107 @@ fn permission_check() -> Check {
         ),
         None,
     )
+}
+
+/// Read-only external container / sandbox observation. Never fails `doctor`.
+fn sandbox_check() -> Check {
+    let status = moss_core::sandbox::detect();
+    let what = tr!("sandbox", "沙箱环境");
+    let detail = if status.detected {
+        let kind = status.kind.map_or("container", |k| k.as_str());
+        let signals = status.signals.join(", ");
+        tr!(
+            format!("detected: {kind} ({signals})"),
+            format!("已检测到：{kind}（{signals}）")
+        )
+    } else {
+        tr!(
+            "host (no container or sandbox detected)".to_string(),
+            "宿主机（未检测到容器或沙箱）".to_string()
+        )
+    };
+    check(Mark::Note, what, detail, None)
+}
+
+struct MultiplexerProbe {
+    backend: moss_core::host::BackendKind,
+    /// `None` when default `tmux` is active (zero `rex` probing); `Some(bool)`
+    /// only when `[multiplexer] backend = "rex"` is explicitly configured.
+    rex_installed: Option<bool>,
+    rex_version: Option<String>,
+}
+
+/// Read-only `[multiplexer]` observation. When default `tmux` is configured,
+/// skips `launch::rex_bin()` and `host_rex::detect_version()` completely
+/// (zero `rex` lookups or subprocesses). Never triggers `rex --autostart`.
+fn probe_multiplexer() -> MultiplexerProbe {
+    let backend = moss_core::config::Config::load()
+        .map(|c| c.multiplexer.backend)
+        .unwrap_or_default();
+    if backend == moss_core::host::BackendKind::Tmux {
+        return MultiplexerProbe {
+            backend,
+            rex_installed: None,
+            rex_version: None,
+        };
+    }
+    let rex_installed = super::launch::rex_bin().is_some();
+    let rex_version = if rex_installed {
+        moss_core::host_rex::detect_version().map(|v| v.rex_version)
+    } else {
+        None
+    };
+    MultiplexerProbe {
+        backend,
+        rex_installed: Some(rex_installed),
+        rex_version,
+    }
+}
+
+fn multiplexer_check(probe: &MultiplexerProbe) -> Check {
+    let what = tr!("multiplexer", "终端复用后端");
+    match (
+        probe.backend,
+        probe.rex_installed,
+        probe.rex_version.as_deref(),
+    ) {
+        (moss_core::host::BackendKind::Tmux, _, _) => check(
+            Mark::Note,
+            what,
+            tr!("tmux (default)", "tmux（默认）"),
+            None,
+        ),
+        (moss_core::host::BackendKind::Rex, Some(true), Some(ver)) => check(
+            Mark::Ok,
+            what,
+            tr!(
+                format!("rex (experimental; version {ver})"),
+                format!("rex（实验性；版本 {ver}）")
+            ),
+            None,
+        ),
+        (moss_core::host::BackendKind::Rex, Some(true), None) => check(
+            Mark::Ok,
+            what,
+            tr!("rex (experimental; installed)", "rex（实验性；已安装）"),
+            None,
+        ),
+        (moss_core::host::BackendKind::Rex, _, _) => check(
+            Mark::Warn,
+            what,
+            tr!(
+                "rex is configured, but `rex` was not found on PATH",
+                "已配置使用 rex，但 PATH 中没找到 `rex`"
+            ),
+            Some(
+                tr!(
+                    "install Rex, set CC_MOSS_REX_BIN, or run `cc-moss config set multiplexer.backend tmux`",
+                    "安装 Rex、设置 CC_MOSS_REX_BIN，或运行 `cc-moss config set multiplexer.backend tmux` 切回 tmux"
+                )
+                .to_string(),
+            ),
+        ),
+    }
 }
 
 /// How to install `tools`: the commands for this system, else in words.
@@ -559,7 +745,7 @@ fn provider_check() -> Option<Check> {
     })
 }
 
-fn checks() -> Result<Vec<Check>> {
+fn checks(mux_probe: &MultiplexerProbe) -> Result<Vec<Check>> {
     let paths = Paths::detect()?;
     let zshrc = read_optional(&paths.zshrc)?.unwrap_or_default();
     let zshenv = read_optional(&paths.zshenv)?.unwrap_or_default();
@@ -585,6 +771,8 @@ fn checks() -> Result<Vec<Check>> {
     out.extend(super::moss::facts().map(|f| moss_check(&f)));
     out.extend(host_readiness_check());
     out.extend(tcc_check());
+    out.push(sandbox_check());
+    out.push(multiplexer_check(mux_probe));
     out.extend(provider_check());
 
     // Claude Code and the hooks that register its sessions.
@@ -1381,18 +1569,7 @@ fn sessions_without_pid() -> Option<usize> {
 
 /// `tmux -V` as (major, minor); `3.5a` reads as (3, 5).
 fn tmux_version() -> Option<(u32, u32)> {
-    let out = std::process::Command::new("tmux").arg("-V").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v = text.split_whitespace().nth(1)?;
-    let mut parts = v.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor: String = parts
-        .next()
-        .unwrap_or("0")
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((major, minor.parse().unwrap_or(0)))
+    moss_core::tmux::version()
 }
 
 /// cc-moss's `.zshrc` blocks that open after `starship init`.
@@ -1587,5 +1764,34 @@ mod tests {
             1,
             "no repeats"
         );
+    }
+
+    #[test]
+    fn multiplexer_check_covers_default_tmux_and_rex_states() {
+        crate::i18n::set_for_test(crate::i18n::Lang::En);
+        let tmux_default = multiplexer_check(&MultiplexerProbe {
+            backend: moss_core::host::BackendKind::Tmux,
+            rex_installed: None,
+            rex_version: None,
+        });
+        assert_eq!(tmux_default.mark, Mark::Note);
+        assert_eq!(tmux_default.detail, "tmux (default)");
+        assert!(tmux_default.fix.is_none());
+
+        let rex_ok = multiplexer_check(&MultiplexerProbe {
+            backend: moss_core::host::BackendKind::Rex,
+            rex_installed: Some(true),
+            rex_version: Some("1.0.1".into()),
+        });
+        assert_eq!(rex_ok.mark, Mark::Ok);
+        assert!(rex_ok.detail.contains("1.0.1"), "{}", rex_ok.detail);
+
+        let rex_missing = multiplexer_check(&MultiplexerProbe {
+            backend: moss_core::host::BackendKind::Rex,
+            rex_installed: Some(false),
+            rex_version: None,
+        });
+        assert_eq!(rex_missing.mark, Mark::Warn);
+        assert!(rex_missing.fix.is_some());
     }
 }

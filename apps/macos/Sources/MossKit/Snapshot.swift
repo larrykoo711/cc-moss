@@ -27,9 +27,26 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
         public var repo: String
     }
 
+    /// Protocol-first activity state from `ls --json` (`Hook > OSC 7501 > Heuristic`).
+    public struct Activity: Decodable, Equatable, Sendable {
+        public var state: String
+        public var source: String
+        public var reason: String?
+        public var detail: String?
+
+        public init(state: String, source: String, reason: String? = nil, detail: String? = nil) {
+            self.state = state
+            self.source = source
+            self.reason = reason
+            self.detail = detail
+        }
+    }
+
     public var id: String
     /// Which coding assistant owns this session (`claude`, `agy`); defaults to `claude` for older CLIs.
     public var agent: String
+    /// Which multiplexer backend hosts this session (`tmux`, `rex`); nil for older CLIs.
+    public var backend: String?
     public var name: String?
     public var status: String
     public var sessionId: String
@@ -43,6 +60,8 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     /// Why the session is waiting on you right now (`permission`, `question`,
     /// `input`), or nil. Only running sessions carry one.
     public var attention: String?
+    /// Resolved protocol-first activity state (`Hook > OSC 7501 > Heuristic`), or nil on older CLIs.
+    public var activity: Activity?
     /// What cc-moss runs the session as: `moss` for Moss, else nil.
     public var role: String?
     /// When it was put away in Archived; nil while it's in the list.
@@ -59,9 +78,15 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     /// Claude Code runs it in the background, outside any terminal: it opens
     /// with `claude attach`, takes no typing, and never moves into tmux.
     public var background: Bool
+    /// Active background, sub-task, and scheduled-task counts from `ls --json`
+    /// (`active_tasks`, schema 1, mirrored in `crates/cc-moss/src/cmd/ls.rs`).
+    public var activeTasks: ActiveTasks?
 
     /// Typed assistant identity (`claude` or `agy`).
     public var agentKind: AgentKind { AgentKind(config: agent) }
+
+    /// Hosted by the experimental Rex multiplexer backend (`backend == "rex"`).
+    public var isRex: Bool { backend == "rex" }
 
     /// Moss, the session cc-moss keeps running itself.
     public var isMoss: Bool { role == "moss" }
@@ -70,9 +95,9 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
     public var isArchived: Bool { archivedAt != nil }
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, name, status, sessionId, cwd, tmux, busy, lastPrompt, notes, lastActiveAt, worktree, attention, role
+        case id, agent, backend, name, status, sessionId, cwd, tmux, busy, lastPrompt, notes, lastActiveAt, worktree, attention, activity, role
         case archivedAt, providerRestart, restartQueued, providerModel, apiFailure, restoreSource, workingDirectory
-        case background
+        case background, activeTasks
     }
 
     public init(from decoder: Decoder) throws {
@@ -94,6 +119,8 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
         role = try c.decodeIfPresent(String.self, forKey: .role)
         // Newer fields: an older cc-moss leaves them out, and a shape we
         // don't expect must not cost the session.
+        backend = try? c.decodeIfPresent(String.self, forKey: .backend)
+        activity = try? c.decodeIfPresent(Activity.self, forKey: .activity)
         archivedAt = (try? c.decodeIfPresent(Date.self, forKey: .archivedAt)) ?? nil
         providerRestart = ((try? c.decodeIfPresent(String.self, forKey: .providerRestart)) ?? nil).map(ProviderRestart.init)
         restartQueued = (try? c.decodeIfPresent(Bool.self, forKey: .restartQueued)) ?? false
@@ -102,6 +129,7 @@ public struct Session: Decodable, Equatable, Identifiable, Sendable {
         restoreSource = try? c.decodeIfPresent(RestoreSourcePlan.self, forKey: .restoreSource)
         workingDirectory = try? c.decodeIfPresent(WorkingDirectoryCheck.self, forKey: .workingDirectory)
         background = (try? c.decodeIfPresent(Bool.self, forKey: .background)) ?? false
+        activeTasks = try? c.decodeIfPresent(ActiveTasks.self, forKey: .activeTasks)
     }
 }
 

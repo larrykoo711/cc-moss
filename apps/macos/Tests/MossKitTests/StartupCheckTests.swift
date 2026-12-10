@@ -39,4 +39,12 @@ import Testing
     @Test func runningIsWhatStillRuns() {
         #expect(StartupCheck.running(list) == ["C"])
     }
+
+    @Test func runningIncludesNeedsYouSessions() {
+        let withNeeds = list + sessions([
+            sessionJSON(id: "N1", name: "perm", status: "running", busy: true, attention: "permission"),
+            sessionJSON(id: "N2", name: "inp", status: "running", busy: false, attention: "input"),
+        ])
+        #expect(StartupCheck.running(withNeeds) == ["C", "N1", "N2"])
+    }
 }

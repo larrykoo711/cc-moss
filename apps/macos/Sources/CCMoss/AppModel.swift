@@ -150,8 +150,8 @@ final class AppModel {
             return SessionList.searchItems(query: query, live: searchHits, archived: archivedHits, closed: closedHits,
                                            said: saidHits)
         }
-        return SessionList.items(pinned: pinnedShown, projects: projects, older: olderShown, olderExpanded: olderExpanded,
-                                 archived: archivedShown, archivedExpanded: archivedExpanded)
+        return SessionList.items(pinned: pinnedShown, needsYou: needsYouShown, projects: projects, older: olderShown,
+                                 olderExpanded: olderExpanded, archived: archivedShown, archivedExpanded: archivedExpanded)
     }
     /// You typed in the line: a suggestion arriving later leaves it alone.
     /// Claude Code's suggestion in that line: quiet until you touch it.
@@ -397,6 +397,8 @@ final class AppModel {
     let mossDesk = MossDesk { _ in throw MossClient.Failure.command(L.t("cc-moss isn't installed yet.", "还没装 cc-moss。")) }
     /// The Moss page shows the text field instead of its action buttons.
     var mossTyping = false
+    /// Bumped to return focus to the Moss input field after closing the command palette.
+    var mossInputFocusTick = 0
     /// What's typed in the Moss page's field, not sent yet.
     var mossDraft = ""
     /// The quick bar's "⋯" list is open.
@@ -411,12 +413,24 @@ final class AppModel {
     @ObservationIgnored lazy var mossFlight = JoinedFlight { [weak self] in await self?.readMoss() }
     /// `moss/chat.jsonl` changed while off-screen; hydrated lazily when the panel opens or switches to Moss.
     @ObservationIgnored var mossChatDirty = false
+    /// Monotonic version bumped every time `mossChatDirty` is set true, preventing
+    /// an in-flight `readMoss()` from clearing a concurrent write.
+    @ObservationIgnored var mossChatDirtyVersion: UInt64 = 0
+
+    func markMossChatDirty() {
+        mossChatDirty = true
+        mossChatDirtyVersion &+= 1
+    }
     /// Set on `panelShown: false -> true` so the opening refresh syncs a dirty Moss chat once for the rail dot.
     @ObservationIgnored var panelOpeningMossSync = false
     /// Explicit status refresh demand (Settings, Welcome, Host setup): refreshes `moss status` without forcing `moss chat` in Host mode.
     @ObservationIgnored var mossForceStatus = false
     /// Explicit chat+status demand ("Load earlier", panel send, off-screen Render): bypasses background gating.
     @ObservationIgnored var mossForceChat = false
+    /// Last error returned by `mossStatus()` on the single-flight `readMoss()` channel (for `MossCard`).
+    var lastMossStatusError: String?
+    /// True while `EventFeed` has an active `cc-moss events --follow --json` stream running.
+    var eventStreamActive = false
     /// Screenshots only: the conversation opens scrolled to its top.
     @ObservationIgnored var mossStartAtTop = false
     /// How many messages the last read returned (before digests are hidden).
@@ -471,7 +485,14 @@ final class AppModel {
         pins.split(sessions).pinned.filter { Filter.keeps($0, label: $0.title, query: query, state: stateFilter) }
     }
 
-    /// Everything not pinned: the folder groups and the older group.
+    /// Unpinned running sessions asking for attention, lifted into the triage section above projects.
+    var needsYouShown: [Session] {
+        guard !searching else { return [] }
+        guard stateFilter == nil || stateFilter == .needsYou else { return [] }
+        return SessionList.sortNeedsYou(RestoreGroups.listed(unpinned).filter { $0.state == .needsYou && !$0.isMoss })
+    }
+
+    /// Everything not pinned: the triage section, the folder groups, and the older group.
     var unpinned: [Session] { pins.split(sessions).rest }
 
     /// Pin a session to the top of the list, or unpin it.
@@ -480,13 +501,14 @@ final class AppModel {
         if pinsPersist { pins.save() }
     }
 
-    /// Sessions in the order the arrow keys walk them: your pins, the
-    /// folders, the folded group only while it is open. Never Moss: it has
-    /// its own page (user 2026-10-19).
+    /// Sessions in the exact order the arrow keys walk them: follows `listItems`
+    /// row order (Pinned → Needs you → Projects → Older → Archived). Never Moss.
     var visible: [Session] {
         if searching { return (searchHits + archivedHits + saidHits).map(\.session) }
-        return pinnedShown + projects.flatMap(\.sessions) + (olderExpanded ? olderShown : [])
-            + (archivedExpanded ? archivedShown : [])
+        return listItems.compactMap { item in
+            if case let .row(s, _) = item { return s }
+            return nil
+        }
     }
 
     /// Ranked results for the query, the state filter applied.
@@ -592,6 +614,77 @@ final class AppModel {
         defaultAgent = agent
     }
 
+    private(set) var switchingDefaultAgent = false
+    private(set) var syncingToolkitSkills = false
+
+    /// All live sessions asking for attention, in the exact order shown on the Sessions page
+    /// (pinned first, then the `Needs you` triage order).
+    var allNeedsYou: [Session] {
+        let split = pins.split(sessions)
+        let pinnedNeeds = split.pinned.filter { $0.state == .needsYou && !$0.isMoss }
+        let unpinnedNeeds = SessionList.sortNeedsYou(
+            RestoreGroups.listed(split.rest).filter { $0.state == .needsYou && !$0.isMoss }
+        )
+        return pinnedNeeds + unpinnedNeeds
+    }
+
+    /// Cycle selection to the next session waiting on you, switching to Sessions and scrolling into view.
+    func jumpToNextNeedsYou() {
+        let list = allNeedsYou
+        guard !list.isEmpty else {
+            say(L.t("No sessions are waiting on you.", "没有需要你的会话。"))
+            return
+        }
+        if searching { query = "" }
+        if stateFilter != nil && stateFilter != .needsYou { stateFilter = nil }
+        page = .sessions
+        let next: Session
+        if let current = selectedID, let idx = list.firstIndex(where: { $0.id == current }) {
+            next = list[(idx + 1) % list.count]
+        } else {
+            next = list[0]
+        }
+        selectedID = next.id
+        revealTick += 1
+    }
+
+    /// Toggle the default coding assistant between Claude Code and Antigravity.
+    func switchDefaultAgent() {
+        guard client != nil, !switchingDefaultAgent else { return }
+        let next: AgentKind = defaultAgent == .claude ? .agy : .claude
+        switchingDefaultAgent = true
+        Task {
+            defer { switchingDefaultAgent = false }
+            do {
+                try await saveDefaultAgent(next)
+                say(L.t("New sessions now start with \(next.displayName).", "新会话默认改用 \(next.displayName)。"))
+            } catch {
+                say(L.t("Couldn't switch assistant right now. Try again in a moment.", "暂时没能切换默认助手，稍后再试一次。"))
+            }
+        }
+    }
+
+    /// Update built-in assistant skills via `cc-moss setup --skills-only --yes` without overwriting custom ones.
+    func syncToolkitSkills() {
+        guard let client, !syncingToolkitSkills else { return }
+        let expectedPath = cliPath
+        syncingToolkitSkills = true
+        say(L.t("Syncing assistant skills…", "正在同步助手技能…"))
+        Task {
+            defer { syncingToolkitSkills = false }
+            do {
+                try await client.updateToolkitSkills()
+                guard cliPath == expectedPath else { return }
+                let fresh = await client.toolkitSkillStatus()
+                guard cliPath == expectedPath else { return }
+                say(fresh.syncOutcomeMessage())
+            } catch {
+                guard cliPath == expectedPath else { return }
+                say(ToolkitSkillStatus.updateErrorSummary(for: error))
+            }
+        }
+    }
+
     /// The settings changed where cc-moss lives: look again.
     func relocate() {
         start()
@@ -611,7 +704,7 @@ final class AppModel {
     /// unrelated `cc-moss ls` + `ask list` refresh.
     private func changed(_ scopes: StateChange.Scope) {
         if scopes.contains(.mossChat) {
-            mossChatDirty = true
+            markMossChatDirty()
         }
         if !scopes.intersection([.registry, .asks]).isEmpty {
             scheduleRefresh()

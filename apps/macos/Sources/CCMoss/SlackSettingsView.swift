@@ -35,6 +35,8 @@ struct SlackSettingsView: View {
     @State private var editingField: EditableField?
     @State private var draftText = ""
     @State private var draftError: String?
+    @State private var appActive = NSApp.isActive
+    @State private var lastStatusRefresh = Date.distantPast
 
     @Environment(\.colorScheme) private var scheme
 
@@ -117,8 +119,18 @@ struct SlackSettingsView: View {
                     break
                 }
                 guard !Task.isCancelled else { break }
-                await refreshStatus()
+                if appActive {
+                    await refreshStatus()
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+            guard demo == nil, Date().timeIntervalSince(lastStatusRefresh) >= 3 else { return }
+            Task { await refreshStatus() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
         }
         .onDisappear {
             copyManifestTask?.cancel()
@@ -948,6 +960,7 @@ struct SlackSettingsView: View {
     }
 
     private func refreshStatus() async {
+        lastStatusRefresh = Date()
         guard let client = model.client else {
             check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
             return

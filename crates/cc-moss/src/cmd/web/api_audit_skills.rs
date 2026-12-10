@@ -2,8 +2,6 @@
 //! Page 06 (Unified Machine-Wide Skills Scanner & Built-in Sync — ZERO approval writes).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -22,7 +20,7 @@ use moss_core::todos::TodoStore;
 use serde_json::{json, Value};
 
 use crate::cmd::setup::SetupAgent;
-use crate::cmd::skills::{self as global_skills, SkillHealth};
+use crate::cmd::skills::{self as global_skills, SkillState};
 
 use super::api_overview_todos::{build_trend_7d, resolve_bot_display_name};
 use super::auth::{scrub_json_value, scrub_secrets};
@@ -674,11 +672,14 @@ struct ScannedSkill {
     guard_findings: Vec<String>,
     snapshots: Vec<(String, String)>,
     pending_proposal: Option<SkillProposal>,
+    agent: Option<String>,
+    installed_version: Option<String>,
+    expected_version: Option<String>,
 }
 
 impl ScannedSkill {
     fn to_item_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "id": self.id,
             "name": self.name,
             "track": self.track,
@@ -694,7 +695,13 @@ impl ScannedSkill {
             "path": self.path,
             "updated_label": self.updated_label,
             "snapshot_count": self.snapshot_count,
-        })
+        });
+        if let Some(ref agent) = self.agent {
+            obj["agent"] = json!(agent);
+            obj["installed_version"] = json!(self.installed_version);
+            obj["expected_version"] = json!(self.expected_version);
+        }
+        obj
     }
 
     fn to_detail_json(&self, web_token: &str) -> Value {
@@ -731,8 +738,174 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
     if let Ok(user_home) = global_skills::home_dir() {
         let claude_skills = global_skills::claude_root(&user_home).join("skills");
         let gemini_skills = global_skills::gemini_skills_dir(&user_home);
-        let toolkit_health = global_skills::health().ok();
 
+        // 1a. Per-agent five-state truth for bundled `cc-moss-toolkit` (filtering out Unsupported).
+        if let Ok(toolkit_targets) = global_skills::status_for(SetupAgent::All) {
+            for t in toolkit_targets {
+                if t.state == SkillState::Unsupported {
+                    continue;
+                }
+                let target_label = if t.agent == "claude" {
+                    "~/.claude"
+                } else {
+                    "~/.gemini"
+                };
+                let (status, status_label) = match t.state {
+                    SkillState::Current => ("current", "已同步"),
+                    SkillState::Outdated => ("outdated", "待更新"),
+                    SkillState::Missing => ("missing", "未安装"),
+                    SkillState::Foreign => ("foreign", "自定义（保留）"),
+                    SkillState::Unsupported => continue,
+                };
+                if t.state == SkillState::Missing {
+                    let body = format!(
+                        "# {}（{} 未安装）\n\n\
+                         当前代理目录尚未安装托管技能 `{}`。\n\n\
+                         - 可点击本页「同步内置托管技能」按钮一键安装；\n\
+                         - 或在终端运行 `cc-moss skill setup --yes`。\n",
+                        global_skills::SKILL_NAME,
+                        target_label,
+                        global_skills::SKILL_NAME
+                    );
+                    out.push(ScannedSkill {
+                        id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
+                        name: global_skills::SKILL_NAME.to_string(),
+                        track: "global".to_string(),
+                        track_label: "全局 Agent 技能".to_string(),
+                        target: target_label.to_string(),
+                        version: "未安装".to_string(),
+                        status: status.to_string(),
+                        status_label: status_label.to_string(),
+                        linter: "未安装".to_string(),
+                        guard: "safe".to_string(),
+                        guard_label: "Safe".to_string(),
+                        description:
+                            "当前代理尚未安装 cc-moss-toolkit，可通过同步按钮或 `cc-moss skill setup --yes` 安装。"
+                                .to_string(),
+                        path: display_path(&t.path, &user_home),
+                        updated_label: "未安装".to_string(),
+                        snapshot_count: 0,
+                        body_markdown: body,
+                        linter_findings: Vec::new(),
+                        guard_findings: Vec::new(),
+                        snapshots: Vec::new(),
+                        pending_proposal: None,
+                        agent: Some(t.agent.to_string()),
+                        installed_version: t.installed_version,
+                        expected_version: Some(t.expected_version),
+                    });
+                } else {
+                    let skills_root = if t.agent == "claude" {
+                        &claude_skills
+                    } else {
+                        &gemini_skills
+                    };
+                    let safe_body = global_skills::read_safe_skill_file(
+                        skills_root,
+                        global_skills::SKILL_NAME,
+                        SKILL_MAX_BYTES,
+                    );
+                    if let Some(body) = safe_body {
+                        let (fm, _) = parse_frontmatter(&body);
+                        let desc = fm
+                            .get("description")
+                            .map(str::to_string)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| first_body_summary(&body));
+                        let lint_w = lint_skill(global_skills::SKILL_NAME, &body, 0, 0);
+                        let guard_rep = scan_skill_with_mode(
+                            global_skills::SKILL_NAME,
+                            &body,
+                            ScanMode::GlobalAudit,
+                        );
+                        let (guard, guard_label) = format_guard_verdict(guard_rep.verdict);
+                        let version = match t.state {
+                            SkillState::Foreign => {
+                                extract_skill_version(&body).unwrap_or_else(|| "custom".to_string())
+                            }
+                            SkillState::Outdated => t
+                                .installed_version
+                                .as_deref()
+                                .map(|v| format!("v{v}"))
+                                .or_else(|| extract_skill_version(&body))
+                                .unwrap_or_else(|| "outdated".to_string()),
+                            _ => t
+                                .installed_version
+                                .as_deref()
+                                .map(|v| format!("v{v}"))
+                                .or_else(|| extract_skill_version(&body))
+                                .unwrap_or_else(|| format!("v{}", t.expected_version)),
+                        };
+                        out.push(ScannedSkill {
+                            id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
+                            name: global_skills::SKILL_NAME.to_string(),
+                            track: "global".to_string(),
+                            track_label: "全局 Agent 技能".to_string(),
+                            target: target_label.to_string(),
+                            version,
+                            status: status.to_string(),
+                            status_label: status_label.to_string(),
+                            linter: format_linter_summary(&lint_w),
+                            guard: guard.to_string(),
+                            guard_label: guard_label.to_string(),
+                            description: scrub_secrets(&desc, &tok),
+                            path: display_path(&t.path, &user_home),
+                            updated_label: file_age_label(&t.path),
+                            snapshot_count: 0,
+                            body_markdown: body,
+                            linter_findings: lint_w.into_iter().map(|w| w.message).collect(),
+                            guard_findings: guard_rep
+                                .findings
+                                .into_iter()
+                                .map(|f| format!("[{}] {}", f.rule, f.detail))
+                                .collect(),
+                            snapshots: Vec::new(),
+                            pending_proposal: None,
+                            agent: Some(t.agent.to_string()),
+                            installed_version: t.installed_version,
+                            expected_version: Some(t.expected_version),
+                        });
+                    } else {
+                        let body = format!(
+                            "# {}（{} 自定义保留）\n\n\
+                             检测到该技能路径为符号链接、悬空链接或超出 `{}` 目录边界，已按自定义技能只读保留，不会读取或修改外部目标。\n",
+                            global_skills::SKILL_NAME,
+                            target_label,
+                            target_label
+                        );
+                        out.push(ScannedSkill {
+                            id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
+                            name: global_skills::SKILL_NAME.to_string(),
+                            track: "global".to_string(),
+                            track_label: "全局 Agent 技能".to_string(),
+                            target: target_label.to_string(),
+                            version: "custom".to_string(),
+                            status: "foreign".to_string(),
+                            status_label: "自定义（保留）".to_string(),
+                            linter: "只读保留".to_string(),
+                            guard: "safe".to_string(),
+                            guard_label: "Safe".to_string(),
+                            description:
+                                "检测到软链接或目录越界，已按自定义技能只读保留（不读取外部目标）。"
+                                    .to_string(),
+                            path: display_path(&t.path, &user_home),
+                            updated_label: file_age_label(&t.path),
+                            snapshot_count: 0,
+                            body_markdown: body,
+                            linter_findings: Vec::new(),
+                            guard_findings: Vec::new(),
+                            snapshots: Vec::new(),
+                            pending_proposal: None,
+                            agent: Some(t.agent.to_string()),
+                            installed_version: None,
+                            expected_version: Some(t.expected_version),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 1b. Other global agent skills (skip `cc-moss-toolkit` already emitted above).
         let mut merged: BTreeMap<String, (Vec<&'static str>, PathBuf, String)> = BTreeMap::new();
         for (label, dir) in [("~/.claude", claude_skills), ("~/.gemini", gemini_skills)] {
             if !dir.is_dir() {
@@ -743,16 +916,14 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             };
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
+                if name.starts_with('.') || name == global_skills::SKILL_NAME {
                     continue;
                 }
-                let skill_md = entry.path().join("SKILL.md");
-                if !skill_md.is_file() {
-                    continue;
-                }
-                let Some(body) = read_bounded_skill_file(&skill_md) else {
+                let Some(body) = global_skills::read_safe_skill_file(&dir, &name, SKILL_MAX_BYTES)
+                else {
                     continue;
                 };
+                let skill_md = entry.path().join("SKILL.md");
                 merged
                     .entry(name)
                     .and_modify(|(targets, _, _)| {
@@ -773,16 +944,6 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 .unwrap_or_else(|| first_body_summary(&body));
             let lint_w = lint_skill(&name, &body, 0, 0);
             let guard_rep = scan_skill_with_mode(&name, &body, ScanMode::GlobalAudit);
-            let (status, status_label) = if name == global_skills::SKILL_NAME {
-                match toolkit_health.as_ref() {
-                    Some(SkillHealth::Current(_)) => ("active", "已同步"),
-                    Some(SkillHealth::NeedsUpdate { .. }) => ("outdated", "待更新"),
-                    Some(SkillHealth::Custom(_)) => ("active", "自定义"),
-                    _ => ("active", "已安装"),
-                }
-            } else {
-                ("active", "已安装")
-            };
             let version = extract_skill_version(&body).unwrap_or_else(|| "v1.0".to_string());
             let (guard, guard_label) = format_guard_verdict(guard_rep.verdict);
             out.push(ScannedSkill {
@@ -792,8 +953,8 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 track_label: "全局 Agent 技能".to_string(),
                 target: targets.join(" & "),
                 version,
-                status: status.to_string(),
-                status_label: status_label.to_string(),
+                status: "active".to_string(),
+                status_label: "已安装".to_string(),
                 linter: format_linter_summary(&lint_w),
                 guard: guard.to_string(),
                 guard_label: guard_label.to_string(),
@@ -810,6 +971,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     .collect(),
                 snapshots: Vec::new(),
                 pending_proposal: None,
+                agent: None,
+                installed_version: None,
+                expected_version: None,
             });
         }
     }
@@ -866,6 +1030,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     .collect(),
                 snapshots: snaps,
                 pending_proposal: attached_prop,
+                agent: None,
+                installed_version: None,
+                expected_version: None,
             });
         }
     }
@@ -909,6 +1076,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             guard_findings,
             snapshots: Vec::new(),
             pending_proposal: Some(prop),
+            agent: None,
+            installed_version: None,
+            expected_version: None,
         });
     }
 
@@ -961,6 +1131,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         .collect(),
                     snapshots: Vec::new(),
                     pending_proposal: None,
+                    agent: None,
+                    installed_version: None,
+                    expected_version: None,
                 });
             }
         }
@@ -975,18 +1148,14 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
         ("moss-doctor", crate::cmd::moss::DOCTOR_SKILL),
     ];
     for (name, template) in builtin_defs {
-        let on_disk = [
-            home.join(".claude/skills").join(name).join("SKILL.md"),
-            home.join(".agents/skills").join(name).join("SKILL.md"),
-        ]
-        .into_iter()
-        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()));
+        let on_disk = [home.join(".claude/skills"), home.join(".agents/skills")]
+            .into_iter()
+            .find_map(|root| {
+                let body = global_skills::read_safe_skill_file(&root, name, SKILL_MAX_BYTES)?;
+                Some((body, root.join(name).join("SKILL.md").display().to_string()))
+            });
         let (body, path_display) = match on_disk {
-            Some(p) => (
-                read_regular_text_no_follow(&p, SKILL_MAX_BYTES)
-                    .unwrap_or_else(|| template.to_string()),
-                p.display().to_string(),
-            ),
+            Some(pair) => pair,
             None => (template.to_string(), format!("<builtin>/{name}/SKILL.md")),
         };
         let (fm, _) = parse_frontmatter(&body);
@@ -1042,6 +1211,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             guard_findings,
             snapshots: Vec::new(),
             pending_proposal: None,
+            agent: None,
+            installed_version: None,
+            expected_version: None,
         });
     }
 
@@ -1130,7 +1302,7 @@ pub fn handle_skills_sync_builtin(ctx: &WebContext) -> WebResponse {
             for c in &changes {
                 updated_paths.push(c.path.display().to_string());
             }
-            if let Err(e) = crate::cmd::files::apply(&changes, &[], false, true, "web-sync") {
+            if let Err(e) = crate::cmd::files::apply_quiet(&changes) {
                 return ctx.json_error(500, "sync_failed", &format!("{e:#}"));
             }
         }
@@ -1174,19 +1346,6 @@ pub fn handle_skills_sync_builtin(ctx: &WebContext) -> WebResponse {
         "message": message,
         "updated_paths": updated_paths,
     }))
-}
-
-fn read_bounded_skill_file(path: &Path) -> Option<String> {
-    let file = OpenOptions::new().read(true).open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(SKILL_MAX_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn list_skill_snapshots(home: &Path, name: &str) -> Vec<(String, String)> {
@@ -1267,10 +1426,20 @@ fn extract_skill_version(raw: &str) -> Option<String> {
 
 fn display_path(path: &Path, user_home: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(user_home) {
-        format!("~/{}", rel.display())
-    } else {
-        path.display().to_string()
+        return format!("~/{}", rel.display());
     }
+    if let Ok(canon_home) = std::fs::canonicalize(user_home) {
+        if let Ok(rel) = path.strip_prefix(&canon_home) {
+            return format!("~/{}", rel.display());
+        }
+        if let Ok(unprefixed) = canon_home.strip_prefix("/private") {
+            let alt_home = Path::new("/").join(unprefixed);
+            if let Ok(rel) = path.strip_prefix(&alt_home) {
+                return format!("~/{}", rel.display());
+            }
+        }
+    }
+    path.display().to_string()
 }
 
 fn file_age_label(path: &Path) -> String {
@@ -1294,5 +1463,49 @@ fn file_age_label(path: &Path) -> String {
         "今天".to_string()
     } else {
         format!("{} 天前", delta_secs / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_path_abbreviates_symlinked_and_private_var_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        let link_home = dir.path().join("link-home");
+        std::fs::create_dir_all(real_home.join(".claude/skills/cc-moss-toolkit")).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+        let canon_skill = std::fs::canonicalize(&real_home)
+            .unwrap()
+            .join(".claude/skills/cc-moss-toolkit/SKILL.md");
+        assert_eq!(
+            display_path(&canon_skill, &link_home),
+            "~/.claude/skills/cc-moss-toolkit/SKILL.md"
+        );
+        assert_eq!(
+            display_path(
+                &link_home.join(".gemini/skills/cc-moss-toolkit/SKILL.md"),
+                &link_home
+            ),
+            "~/.gemini/skills/cc-moss-toolkit/SKILL.md"
+        );
+
+        // macOS `/var` -> `/private/var` tempdir HOME symmetry.
+        let tmp_home = dir.path();
+        if let Ok(canon_tmp) = std::fs::canonicalize(tmp_home) {
+            let canon_target = canon_tmp.join(".claude/skills/cc-moss-toolkit/SKILL.md");
+            assert_eq!(
+                display_path(&canon_target, tmp_home),
+                "~/.claude/skills/cc-moss-toolkit/SKILL.md"
+            );
+            let raw_target = tmp_home.join(".claude/skills/cc-moss-toolkit/SKILL.md");
+            assert_eq!(
+                display_path(&raw_target, &canon_tmp),
+                "~/.claude/skills/cc-moss-toolkit/SKILL.md"
+            );
+        }
     }
 }

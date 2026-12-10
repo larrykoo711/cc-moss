@@ -16,6 +16,8 @@ pub enum Verdict {
     /// Killed before the first message: Claude Code wrote no transcript (F8).
     EmptySession,
     MissingCwd,
+    /// Blocked by `[restore]` directory rules in `config.toml`.
+    PolicyDenied,
     RestorePending,
     /// The same conversation is open in another, live process.
     OpenElsewhere,
@@ -40,7 +42,20 @@ pub fn plan<'a>(
     now_ms: i64,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<Candidate<'a>> {
-    plan_rows(rows, only, false, now_ms, exists)
+    plan_rows(rows, only, false, now_ms, exists, |_| true)
+}
+
+/// Like [`plan`], also evaluating a `[restore]` directory policy predicate
+/// (`cwd_allowed`) before duplicate-conversation deduplication so a denied copy
+/// never shadows an allowed copy of the same conversation.
+pub fn plan_with_policy<'a>(
+    rows: &'a [(Status, Slot)],
+    only: Option<&HashSet<String>>,
+    now_ms: i64,
+    exists: impl Fn(&Path) -> bool,
+    cwd_allowed: impl Fn(&Path) -> bool,
+) -> Vec<Candidate<'a>> {
+    plan_rows(rows, only, false, now_ms, exists, cwd_allowed)
 }
 
 /// Like [`plan`], but for an explicit user-named selection (`only`): closed
@@ -53,7 +68,18 @@ pub fn plan_including_closed<'a>(
     now_ms: i64,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<Candidate<'a>> {
-    plan_rows(rows, Some(only), true, now_ms, exists)
+    plan_rows(rows, Some(only), true, now_ms, exists, |_| true)
+}
+
+/// Like [`plan_including_closed`], also applying `cwd_allowed` before deduplication.
+pub fn plan_including_closed_with_policy<'a>(
+    rows: &'a [(Status, Slot)],
+    only: &HashSet<String>,
+    now_ms: i64,
+    exists: impl Fn(&Path) -> bool,
+    cwd_allowed: impl Fn(&Path) -> bool,
+) -> Vec<Candidate<'a>> {
+    plan_rows(rows, Some(only), true, now_ms, exists, cwd_allowed)
 }
 
 fn plan_rows<'a>(
@@ -62,6 +88,7 @@ fn plan_rows<'a>(
     include_closed: bool,
     now_ms: i64,
     exists: impl Fn(&Path) -> bool,
+    cwd_allowed: impl Fn(&Path) -> bool,
 ) -> Vec<Candidate<'a>> {
     let open: HashSet<&str> = rows
         .iter()
@@ -82,7 +109,7 @@ fn plan_rows<'a>(
             verdict: if open.contains(slot.session_id.as_str()) {
                 Verdict::OpenElsewhere
             } else {
-                verdict(slot, now_ms, &exists)
+                verdict(slot, now_ms, &exists, &cwd_allowed)
             },
         })
         .collect();
@@ -104,15 +131,24 @@ fn plan_rows<'a>(
     out
 }
 
-fn verdict(slot: &Slot, now_ms: i64, exists: &impl Fn(&Path) -> bool) -> Verdict {
+fn verdict(
+    slot: &Slot,
+    now_ms: i64,
+    exists: &impl Fn(&Path) -> bool,
+    cwd_allowed: &impl Fn(&Path) -> bool,
+) -> Verdict {
     if slot
         .restore_started_at_ms
         .is_some_and(|t| now_ms - t < PENDING_WINDOW_MS)
     {
         return Verdict::RestorePending;
     }
-    if !exists(Path::new(&slot.cwd)) {
+    let cwd = Path::new(&slot.cwd);
+    if !exists(cwd) {
         return Verdict::MissingCwd;
+    }
+    if !cwd_allowed(cwd) {
+        return Verdict::PolicyDenied;
     }
     // A recorded transcript path that is missing proves the session is empty;
     // no recorded path proves nothing, so we try.

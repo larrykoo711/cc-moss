@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use moss_core::host::{AnyHostBackend, BackendKind, HostBackend, HostHandle, TmuxBackend};
 use moss_core::registry::Registry;
 
 use moss_core::store_dir;
@@ -24,6 +25,12 @@ pub fn run(name: &str) -> Result<()> {
             ),
             format!("`{name}` 现在没在运行，可以用 `cc-moss restore {name}` 把它叫回来")
         ));
+    }
+    if let Some(handle) = slot
+        .resolved_host_handle()
+        .filter(|h| h.backend == BackendKind::Rex)
+    {
+        return attach_handle(&handle);
     }
     let Some(loc) = slot.tmux.as_ref() else {
         if slot.agent == "claude" {
@@ -83,7 +90,9 @@ fn same_tmux_server(tmux_env: &str, socket: &Socket) -> bool {
                 _ => false,
             }
         }
-        Socket::Name(name) => env_path.file_name() == Some(OsStr::new(name)),
+        Socket::Name(name) | Socket::Isolated(name) => {
+            env_path.file_name() == Some(OsStr::new(name))
+        }
         Socket::Default => env_path.file_name() == Some(OsStr::new("default")),
     }
 }
@@ -94,25 +103,41 @@ fn same_tmux_server(tmux_env: &str, socket: &Socket) -> bool {
 /// nor refuses nested attach).
 pub fn attach_tmux(socket: &Socket, target: &str) -> Result<()> {
     if let Ok(tmux_env) = std::env::var("TMUX") {
-        if same_tmux_server(&tmux_env, socket) {
-            let status = Command::new("tmux")
-                .args(socket.args())
-                .args(["switch-client", "-t", target])
-                .status()
-                .context("tmux switch-client")?;
-            if status.success() {
-                return Ok(());
-            }
-            // Stale inherited $TMUX (e.g. a new terminal tab opened from a tmux
-            // pane): fall through to attach-session on the current TTY.
+        if same_tmux_server(&tmux_env, socket) && moss_core::tmux::switch_client(socket, target)? {
+            return Ok(());
+        }
+        // Stale inherited $TMUX (e.g. a new terminal tab opened from a tmux
+        // pane): fall through to attach-session on the current TTY.
+    }
+    let handle = HostHandle {
+        backend: BackendKind::Tmux,
+        endpoint: None,
+        session_id: Some(target.to_string()),
+        session_name: None,
+        pane_id: None,
+    };
+    let mut cmd = TmuxBackend::with_socket(socket.clone()).attach_command(&handle)?;
+    Err(cmd.exec()).context("tmux attach-session")
+}
+
+/// Attach or focus a session through its resolved [`HostHandle`].
+pub fn attach_handle(handle: &HostHandle) -> Result<()> {
+    match handle.backend {
+        BackendKind::Tmux => {
+            let socket = Socket::from_config(handle.endpoint.as_deref());
+            let target = handle
+                .session_id
+                .as_deref()
+                .or(handle.session_name.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("tmux handle has no session target"))?;
+            attach_tmux(&socket, target)
+        }
+        BackendKind::Rex => {
+            let backend = AnyHostBackend::for_handle(handle, std::time::Duration::from_secs(5))?;
+            let mut cmd = backend.attach_command(handle)?;
+            Err(cmd.exec()).context("rex focus")
         }
     }
-    let mut cmd = Command::new("tmux");
-    cmd.env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .args(socket.args())
-        .args(["attach-session", "-t", target]);
-    Err(cmd.exec()).context("tmux attach-session")
 }
 
 #[cfg(test)]
@@ -141,6 +166,14 @@ mod tests {
         assert!(same_tmux_server(
             moss_env,
             &Socket::Name("cc-moss-moss".into())
+        ));
+        assert!(same_tmux_server(
+            moss_env,
+            &Socket::Isolated("cc-moss-moss".into())
+        ));
+        assert!(!same_tmux_server(
+            default_env,
+            &Socket::Isolated("cc-moss-moss".into())
         ));
         assert!(!same_tmux_server(moss_env, &Socket::Default));
         assert!(!same_tmux_server("", &Socket::Default));

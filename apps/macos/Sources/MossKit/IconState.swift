@@ -2,9 +2,11 @@ import Foundation
 
 extension Session {
     /// A running session that is asking you something: a permission prompt,
-    /// a question, a request for input.
+    /// a question, a request for input, or a fresh OSC 7501 blocked signal.
     public var needsYou: Bool {
-        status == "running" && attention?.isEmpty == false
+        guard status == "running" else { return false }
+        if attention?.isEmpty == false { return true }
+        return activity?.source == "osc7501" && activity?.state == "blocked"
     }
 }
 
@@ -23,7 +25,7 @@ public enum IconState: Equatable, Sendable, CaseIterable {
 
     /// The most urgent state wins: needs you > interrupted > working > waiting > idle.
     public init(_ sessions: [Session]) {
-        if sessions.contains(where: \.needsYou) {
+        if sessions.contains(where: { $0.state == .needsYou }) {
             self = .needsYou
         } else if sessions.contains(where: { $0.state == .interrupted }) {
             self = .interrupted
@@ -53,7 +55,7 @@ public enum IconBadge {
     /// How many sessions need you; else how many were interrupted; else how
     /// many are working. Nil when all of those are zero: waiting is normal.
     public static func count(_ sessions: [Session]) -> Int? {
-        let needsYou = sessions.filter(\.needsYou).count
+        let needsYou = sessions.filter { $0.state == .needsYou }.count
         if needsYou > 0 { return needsYou }
         let interrupted = sessions.filter { $0.state == .interrupted }.count
         if interrupted > 0 { return interrupted }

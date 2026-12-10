@@ -22,6 +22,22 @@ private actor HostCheckRecordingRunner: CommandRunner {
     }
 }
 
+private actor HostCheckThrowingRunner: CommandRunner {
+    private let error: Error
+
+    init(error: Error) {
+        self.error = error
+    }
+
+    func run(_ executable: String, _ arguments: [String], timeout: Double) async throws -> CommandResult {
+        throw error
+    }
+
+    func run(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) async throws -> CommandResult {
+        throw error
+    }
+}
+
 @Suite struct HostReadinessTests {
     @Test func decodesFullHostCheckPayload() throws {
         let json = """
@@ -344,5 +360,167 @@ private actor HostCheckRecordingRunner: CommandRunner {
         let legacy = InstallPlan.AgentStatus(id: "claude", installed: true, path: "/usr/local/bin/claude")
         #expect(legacy.isReady)
         #expect(!legacy.needsLogin)
+    }
+
+    @Test func fullDiskAccessResolutionPrefersDaemonCliOverAppFallback() {
+        let cliOk = HostReadiness(checks: [.init(id: "full_disk_access", status: .ok, summary: "Allowed")])
+        let cliWarn = HostReadiness(checks: [.init(id: "full_disk_access", status: .warn, summary: "Denied")])
+        let cliUnknown = HostReadiness(checks: [.init(id: "full_disk_access", status: .unknown, summary: "Unknown")])
+        let cliMissingItem = HostReadiness(checks: [.init(id: "power", status: .ok, summary: "Ready")])
+
+        // CLI ok wins over denied GUI fallback.
+        #expect(FullDiskAccess.resolve(readiness: cliOk, fallback: .denied)
+            == FullDiskAccessResolution(grant: .allowed, source: .daemonCLI))
+        // CLI warn wins over allowed GUI fallback.
+        #expect(FullDiskAccess.resolve(readiness: cliWarn, fallback: .allowed)
+            == FullDiskAccessResolution(grant: .denied, source: .daemonCLI))
+        // CLI unknown / missing item / nil readiness falls back to GUI probe.
+        #expect(FullDiskAccess.resolve(readiness: cliUnknown, fallback: .allowed)
+            == FullDiskAccessResolution(grant: .allowed, source: .appFallback))
+        #expect(FullDiskAccess.resolve(readiness: cliMissingItem, fallback: .denied)
+            == FullDiskAccessResolution(grant: .denied, source: .appFallback))
+        #expect(FullDiskAccess.resolve(readiness: nil, fallback: .allowed)
+            == FullDiskAccessResolution(grant: .allowed, source: .appFallback))
+        #expect(FullDiskAccess.resolve(readiness: nil, fallback: .unknown)
+            == FullDiskAccessResolution(grant: .unknown, source: .appFallback))
+    }
+
+    @Test func probeEffectiveSkipsAppFallbackWhenCliIsDefinitiveAndFallsBackOnError() async {
+        actor Counter {
+            var calls = 0
+            func bump() { calls += 1 }
+            func value() -> Int { calls }
+        }
+
+        // 1. CLI reports ok -> returns .allowed (.daemonCLI) and skips fallback entirely.
+        do {
+            let counter = Counter()
+            let json = #"{"schema":1,"mode":"host","checks":[{"id":"full_disk_access","status":"ok","summary":"Allowed"}]}"#
+            let client = MossClient(executable: "/usr/local/bin/cc-moss", runner: HostCheckRecordingRunner(stdout: json))
+            let resolved = await FullDiskAccess.probeEffective(client: client) {
+                await counter.bump()
+                return .denied
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .allowed, source: .daemonCLI))
+            #expect(await counter.value() == 0)
+        }
+
+        // 2. CLI reports warn -> returns .denied (.daemonCLI) and skips fallback entirely.
+        do {
+            let counter = Counter()
+            let json = #"{"schema":1,"mode":"host","checks":[{"id":"full_disk_access","status":"warn","summary":"Denied"}]}"#
+            let client = MossClient(executable: "/usr/local/bin/cc-moss", runner: HostCheckRecordingRunner(stdout: json))
+            let resolved = await FullDiskAccess.probeEffective(client: client) {
+                await counter.bump()
+                return .allowed
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .denied, source: .daemonCLI))
+            #expect(await counter.value() == 0)
+        }
+
+        // 3. client == nil -> invokes fallback once.
+        do {
+            let counter = Counter()
+            let resolved = await FullDiskAccess.probeEffective(client: nil) {
+                await counter.bump()
+                return .allowed
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .allowed, source: .appFallback))
+            #expect(await counter.value() == 1)
+        }
+
+        // 4. CLI exits non-zero -> invokes fallback once.
+        do {
+            let counter = Counter()
+            let client = MossClient(executable: "/usr/local/bin/cc-moss", runner: HostCheckRecordingRunner(stdout: "", status: 1, stderr: "unknown command"))
+            let resolved = await FullDiskAccess.probeEffective(client: client) {
+                await counter.bump()
+                return .denied
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .denied, source: .appFallback))
+            #expect(await counter.value() == 1)
+        }
+
+        // 5. Older CLI JSON without full_disk_access -> invokes fallback once.
+        do {
+            let counter = Counter()
+            let json = #"{"schema":1,"mode":"steward","checks":[{"id":"power","status":"ok","summary":"Ready"}]}"#
+            let client = MossClient(executable: "/usr/local/bin/cc-moss", runner: HostCheckRecordingRunner(stdout: json))
+            let resolved = await FullDiskAccess.probeEffective(client: client) {
+                await counter.bump()
+                return .allowed
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .allowed, source: .appFallback))
+            #expect(await counter.value() == 1)
+        }
+
+        // 6. Readiness overload with unknown status -> invokes fallback once.
+        do {
+            let counter = Counter()
+            let readiness = HostReadiness(checks: [.init(id: "full_disk_access", status: .unknown, summary: "Unknown")])
+            let resolved = await FullDiskAccess.probeEffective(readiness: readiness) {
+                await counter.bump()
+                return .denied
+            }
+            #expect(resolved == FullDiskAccessResolution(grant: .denied, source: .appFallback))
+            #expect(await counter.value() == 1)
+        }
+    }
+
+    @Test func probeEffectiveDoesNotRunFallbackWhenCancelled() async {
+        actor Counter {
+            var calls = 0
+            func bump() { calls += 1 }
+            func value() -> Int { calls }
+        }
+
+        // 1. client.hostCheck throws CancellationError -> returns nil and never invokes fallback.
+        do {
+            let counter = Counter()
+            let client = MossClient(
+                executable: "/usr/local/bin/cc-moss",
+                runner: HostCheckThrowingRunner(error: CancellationError())
+            )
+            let resolved = await FullDiskAccess.probeEffective(client: client) {
+                await counter.bump()
+                return .denied
+            }
+            #expect(resolved == nil)
+            #expect(await counter.value() == 0)
+        }
+
+        // 2. Cancelled task calling client overload (nil or failing client) -> returns nil and never invokes fallback.
+        do {
+            let counter = Counter()
+            let client = MossClient(
+                executable: "/usr/local/bin/cc-moss",
+                runner: HostCheckRecordingRunner(stdout: "", status: 1, stderr: "fail")
+            )
+            let task = Task<FullDiskAccessResolution?, Never> {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await FullDiskAccess.probeEffective(client: client) {
+                    await counter.bump()
+                    return .denied
+                }
+            }
+            let resolved = await task.value
+            #expect(resolved == nil)
+            #expect(await counter.value() == 0)
+        }
+
+        // 3. Cancelled task calling readiness overload -> returns nil and never invokes fallback.
+        do {
+            let counter = Counter()
+            let task = Task<FullDiskAccessResolution?, Never> {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await FullDiskAccess.probeEffective(readiness: nil) {
+                    await counter.bump()
+                    return .denied
+                }
+            }
+            let resolved = await task.value
+            #expect(resolved == nil)
+            #expect(await counter.value() == 0)
+        }
     }
 }

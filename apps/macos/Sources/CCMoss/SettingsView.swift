@@ -21,6 +21,8 @@ struct SettingsView: View {
     var mossDemo: MossCheck?
     /// A canned Slack state for screenshots.
     var slackDemo: SlackSettingsDemo?
+    /// A canned built-in assistant skills status for screenshots.
+    var skillsDemo: ToolkitSkillStatus?
     @State private var search = ""
     @FocusState private var searchFocused: Bool
     @State private var back: [Tab] = []
@@ -68,8 +70,8 @@ struct SettingsView: View {
         /// Words that find this section from the search field.
         var keywords: [String] {
             switch self {
-            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session agent default claude antigravity agy bypass permission workspace folder directory terminal ghostty iterm wezterm kitty alacritty",
-                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 助手 默认 claude antigravity agy bypass 权限 放手 工作区 目录 文件夹 终端 ghostty iterm wezterm kitty alacritty")]
+            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session agent default claude antigravity agy bypass permission skill skills assistant workspace folder directory terminal ghostty rex iterm wezterm kitty alacritty",
+                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 助手 默认 claude antigravity agy bypass 权限 放手 技能 内置技能 助手技能 工作区 目录 文件夹 终端 ghostty rex iterm wezterm kitty alacritty")]
             case .menuBar: [title, L.t("icon number count motion animation cpu", "图标 数字 数量 动态 动画 cpu 状态栏")]
             case .mo: [title, "Mo", L.t("pet desktop companion size interaction quiet everyday active voice speech speak sound chime read aloud",
                                        "宠物 桌面 小伙伴 大小 互动 安静 日常 积极 声音 语音 说话 朗读 播报 提示音 voice")]
@@ -77,8 +79,8 @@ struct SettingsView: View {
                                              "提醒 通知中心 横幅 需要你确认 权限 提问 断了 中断 做完 这一轮 找回 小莫 宠物 勿扰 notification")]
             case .shortcuts: [title, "alias", L.t("shortcut hotkey keyboard double tap control panel command terminal short name type",
                                                   "快捷键 热键 键盘 连按 唤出 面板 短命令 终端 别名 输入 alias")]
-            case .permissions: [title, L.t("privacy security accessibility automation notifications allow system events terminal tab double tap full disk access files folders documents tmux host",
-                                           "隐私 安全 辅助功能 自动化 通知 允许 授权 system events 终端 标签页 连按 完全磁盘访问 文件和文件夹 文稿 tmux 主人")]
+            case .permissions: [title, L.t("privacy security accessibility automation notifications allow system events terminal tab double tap full disk access files folders documents tmux host drag",
+                                           "隐私 安全 辅助功能 自动化 通知 允许 授权 system events 终端 标签页 连按 完全磁盘访问 文件和文件夹 文稿 tmux 主人 拖拽 拖放")]
             case .moss: [title, L.t("moss resident session always on off switch restart daemon background launchd login running start keep alive checkup daily brief backend assistant claude antigravity agy mode permission steward host tcc documents full disk access awake sleep caffeinate reboot auto restore pmset",
                                      "Moss 常驻 会话 一直开着 开关 关闭 重启 守护进程 后台 登录 运行 启动 launchd 体检 每天 简报 助手 后端 backend claude antigravity agy 模式 权限模式 管家 主人 steward host 文稿 磁盘权限 常开 休眠 重启恢复 pmset")]
             case .slack: [title, "Slack", "Bot", "OAuth", "Socket Mode", "Owner", "DM",
@@ -135,7 +137,7 @@ struct SettingsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch tab {
-                        case .general: GeneralSettings(model: model)
+                        case .general: GeneralSettings(model: model, skillsDemo: skillsDemo)
                         case .menuBar: MenuBarSettings(model: model)
                         case .mo: PetSettings()
                         case .notifications: NotificationSettings(model: model)
@@ -512,6 +514,7 @@ struct SoftButton: View {
 /// General: starting up, the language, how new sessions start, and where they open.
 struct GeneralSettings: View {
     @Bindable var model: AppModel
+    var skillsDemo: ToolkitSkillStatus?
 
     @State private var openAtLogin = LoginItem.isEnabled
     @State private var loginError: String?
@@ -595,7 +598,7 @@ struct GeneralSettings: View {
                 title: L.t("Let it work on its own", "直接放手干"),
                 detail: bypassError ?? L.t("New sessions don't stop to ask for permission (bypass).",
                                            "新会话不再逐条问你权限（bypass）。"),
-                divider: false
+                divider: true
             ) {
                 Toggle("", isOn: $bypass)
                     .toggleStyle(.switch)
@@ -604,6 +607,7 @@ struct GeneralSettings: View {
                     .controlSize(.small)
                     .onChange(of: bypass) { _, on in setBypass(on) }
             }
+            ToolkitSkillRow(model: model, demo: skillsDemo)
         }
         .task {
             await loadPermissionMode()
@@ -682,6 +686,139 @@ struct GeneralSettings: View {
             // The switch says what's true now, whatever was asked.
             openAtLogin = LoginItem.isEnabled
             loginBusy = false
+        }
+    }
+}
+
+/// Settings › General › New Sessions: built-in assistant skill sync state and one-click update.
+private struct ToolkitSkillRow: View {
+    let model: AppModel
+    var demo: ToolkitSkillStatus?
+
+    @State private var liveStatus: ToolkitSkillStatus?
+    @State private var updating = false
+    @State private var updateError: String?
+    @State private var updateErrorDetail: String?
+    @State private var updateTask: Task<Void, Never>?
+    @Environment(\.colorScheme) private var scheme
+
+    private var shown: ToolkitSkillStatus? { demo ?? liveStatus }
+
+    var body: some View {
+        CardRow(
+            title: ToolkitSkillStatus.rowTitle(),
+            detail: updateError ?? ToolkitSkillStatus.rowDetail(),
+            divider: false
+        ) {
+            control
+        }
+        .tip(updateErrorDetail ?? "")
+        .task(id: model.cliPath) {
+            guard demo == nil else { return }
+            await refresh()
+        }
+        .onChange(of: model.cliPath) { _, _ in
+            cancelUpdate()
+        }
+        .onDisappear {
+            cancelUpdate()
+        }
+    }
+
+    @ViewBuilder private var control: some View {
+        if let status = shown {
+            switch status {
+            case .current:
+                statusBadge(symbol: "checkmark.circle.fill", tint: Theme.okText(scheme), text: status.statusText())
+            case .needsUpdate:
+                HStack(spacing: 10) {
+                    statusBadge(
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: Theme.amberText(scheme),
+                        text: status.statusText(),
+                        textTint: Theme.amberText(scheme)
+                    )
+                    if updating {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        SoftButton(title: ToolkitSkillStatus.updateButtonTitle(), icon: Icons.update, prominent: true) {
+                            update()
+                        }
+                        .disabled(model.client == nil && demo == nil)
+                    }
+                }
+            case .custom:
+                statusBadge(symbol: "person.crop.circle", tint: .secondary, text: status.statusText())
+            case .notApplicable, .unavailable:
+                statusBadge(symbol: "circle.dashed", tint: .secondary, text: status.statusText())
+            }
+        } else {
+            ProgressView().controlSize(.small)
+        }
+    }
+
+    private func statusBadge(symbol: String, tint: Color, text: String, textTint: Color = .secondary) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(textTint)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+
+    private func cancelUpdate() {
+        updateTask?.cancel()
+        updateTask = nil
+        updating = false
+    }
+
+    private func refresh() async {
+        updateError = nil
+        updateErrorDetail = nil
+        let expectedPath = model.cliPath
+        guard let client = model.client else {
+            liveStatus = .unavailable
+            return
+        }
+        let fresh = await client.toolkitSkillStatus()
+        guard !Task.isCancelled, model.cliPath == expectedPath else { return }
+        liveStatus = fresh
+    }
+
+    private func update() {
+        guard demo == nil, !updating, let client = model.client else { return }
+        let expectedPath = model.cliPath
+        updating = true
+        updateError = nil
+        updateErrorDetail = nil
+        updateTask?.cancel()
+        updateTask = Task {
+            defer {
+                if !Task.isCancelled && model.cliPath == expectedPath {
+                    updating = false
+                    updateTask = nil
+                }
+            }
+            do {
+                try await client.updateToolkitSkills()
+                guard !Task.isCancelled, model.cliPath == expectedPath else { return }
+                updateError = nil
+                updateErrorDetail = nil
+                let fresh = await client.toolkitSkillStatus()
+                guard !Task.isCancelled, model.cliPath == expectedPath else { return }
+                liveStatus = fresh
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, model.cliPath == expectedPath else { return }
+                updateError = ToolkitSkillStatus.updateErrorSummary(for: error)
+                updateErrorDetail = AppModel.describe(error)
+            }
         }
     }
 }

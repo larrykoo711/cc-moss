@@ -307,4 +307,31 @@ import Testing
         let blankStatus = try MossStatus.decode(Data(blankJSON.utf8))
         #expect(blankStatus.kube?.botAvatarPath == nil)
     }
+
+    @Test func sessionCountsKeepsNeedsYouInLiveAndWaiting() throws {
+        let list = sessions([
+            sessionJSON(id: "NY", status: "running", busy: true, attention: "permission"),
+            sessionJSON(id: "WK", status: "running", busy: true),
+            sessionJSON(id: "WT", status: "running", busy: false),
+            sessionJSON(id: "IN", status: "interrupted"),
+            sessionJSON(id: "CL", status: "closed"),
+        ])
+        let counts = MossHostCard.sessionCounts(from: list)
+        #expect(counts == MossHostCard.SessionCounts(live: 3, working: 1, waiting: 1))
+
+        let status = MossStatus(enabled: true, running: true, activity: .idle,
+                                backend: .claude, mode: .host, kube: MossKubeStatus())
+        let card = MossHostCard.make(
+            status: status,
+            liveSessions: counts.live,
+            busySessions: counts.working + counts.waiting,
+            waitingSessions: counts.waiting,
+            lang: .en
+        )
+        #expect(card.sessionGauge == MossHostCard.SessionGauge(working: 1, waiting: 1, standby: 1))
+        let sessionsMetric = try #require(card.metrics.first { $0.id == "sessions" })
+        #expect(sessionsMetric.value == "2/3")
+        #expect(sessionsMetric.tone == .warn)
+        #expect(sessionsMetric.detail == "1 busy · 1 waiting")
+    }
 }

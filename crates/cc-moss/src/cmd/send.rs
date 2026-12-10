@@ -3,15 +3,16 @@
 //! Return; several lines go in as one bracketed paste, so Claude Code takes
 //! them whole instead of sending at the first newline.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+use moss_core::host::{AnyHostBackend, HostBackend, SendTextMode, SendTextOptions};
 use moss_core::registry::Registry;
 use moss_core::slot::Slot;
 use moss_core::store_dir;
-use moss_core::tmux::Socket;
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn run(name: &str, text: &str) -> Result<()> {
     let text = validate_text(text)?;
@@ -24,7 +25,7 @@ pub fn run(name: &str, text: &str) -> Result<()> {
             format!("`{name}` 现在没在运行，先用 `cc-moss restore {name}` 把它找回来")
         ));
     }
-    if slot.tmux.is_none() && super::attach::background_job(slot).is_some() {
+    if slot.resolved_host_handle().is_none() && super::attach::background_job(slot).is_some() {
         bail!(tr!(
             format!(
                 "`{name}` runs in Claude Code's background; open it with `cc-moss attach {name}` and type there"
@@ -118,75 +119,37 @@ pub fn validate_text(text: &str) -> Result<&str> {
 /// Send validated text directly into a running slot's tmux pane.
 pub fn send_to_slot(state_dir: &Path, slot: &Slot, text: &str) -> Result<()> {
     let text = validate_text(text)?;
-    let Some(loc) = slot.tmux.as_ref() else {
+    let Some(handle) = slot.resolved_host_handle() else {
         let label = slot.name.as_deref().unwrap_or(&slot.slot_id);
         bail!(tr!(
             format!(
-                "`{label}` is not running in tmux, so there is no way to type into it from here"
+                "`{label}` is not running in a managed terminal backend, so there is no way to type into it from here"
             ),
-            format!("`{label}` 不在 tmux 里运行，没法从这里替你输入")
+            format!("`{label}` 没有运行在受管终端后端里，没法从这里替你输入")
         ));
     };
-    let socket = Socket::Path(loc.socket.clone());
-    let pane = loc.pane_id.as_str();
+    let backend = AnyHostBackend::for_handle(&handle, SEND_TIMEOUT)?;
     let agy_slash = slot.agent == "agy" && text.trim_start().starts_with('/');
-    if text.contains('\n') || agy_slash {
+    let buffer = format!("cc-moss-send-{}", std::process::id());
+    let opts = if text.contains('\n') || agy_slash {
         // Bracketed paste avoids AGY's slash-command autocomplete popup eating
         // character-by-character `/rename ...` keystrokes.
-        paste(state_dir, &socket, pane, text)?;
+        SendTextOptions {
+            mode: SendTextMode::BracketedPaste,
+            scratch_dir: Some(state_dir),
+            buffer_name: Some(&buffer),
+        }
     } else {
-        tmux(&socket, &["send-keys", "-t", pane, "-l", "--", text])?;
-    }
+        SendTextOptions {
+            mode: SendTextMode::Literal,
+            scratch_dir: None,
+            buffer_name: None,
+        }
+    };
+    backend.send_text(&handle, text, &opts)?;
     // A moment for the input to take the text before Return.
     let settle_ms = if agy_slash { 150 } else { 60 };
-    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
-    tmux(&socket, &["send-keys", "-t", pane, "Enter"])?;
-    Ok(())
-}
-
-/// Several lines as one bracketed paste, through a private buffer file.
-fn paste(state_dir: &Path, socket: &Socket, pane: &str, text: &str) -> Result<()> {
-    store_dir::ensure_private_dir(state_dir)?;
-    let file = state_dir.join(format!("send-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&file);
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&file)
-            .context("buffer file")?;
-        f.write_all(text.as_bytes())?;
-    }
-    let buffer = format!("cc-moss-send-{}", std::process::id());
-    let file_arg = file.to_string_lossy().into_owned();
-    let result = tmux(socket, &["load-buffer", "-b", &buffer, "--", &file_arg]).and_then(|_| {
-        let paste_res = tmux(
-            socket,
-            &["paste-buffer", "-p", "-d", "-b", &buffer, "-t", pane],
-        );
-        if paste_res.is_err() {
-            let _ = tmux(socket, &["delete-buffer", "-b", &buffer]);
-        }
-        paste_res
-    });
-    let _ = std::fs::remove_file(&file);
-    result
-}
-
-fn tmux(socket: &Socket, args: &[&str]) -> Result<()> {
-    let out = moss_core::tmux::command()
-        .args(socket.args())
-        .args(args)
-        .output()
-        .context("running tmux")?;
-    if !out.status.success() {
-        bail!(
-            "tmux {}: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    std::thread::sleep(Duration::from_millis(settle_ms));
+    backend.send_key(&handle, "Enter")?;
     Ok(())
 }

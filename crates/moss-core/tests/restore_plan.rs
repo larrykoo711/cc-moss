@@ -38,6 +38,10 @@ fn slot(name: &str, status: Status) -> Slot {
         archived_by: None,
         provider_started: None,
         provider_seen_keys: None,
+        osc_state: None,
+        osc_updated_at_ms: None,
+        backend: moss_core::host::BackendKind::Tmux,
+        host_handle: None,
     }
 }
 
@@ -296,5 +300,57 @@ fn plan_including_closed_restores_explicitly_named_closed_slot_only() {
             (closed.slot_id, Verdict::Restore),
             (closed_open_elsewhere.slot_id, Verdict::OpenElsewhere),
         ]
+    );
+}
+
+#[test]
+fn plan_with_policy_marks_denied_before_duplicate_dedup() {
+    use moss_core::restore::{plan_including_closed_with_policy, plan_with_policy};
+
+    // Newer copy of the same conversation lives in a denied directory;
+    // older copy in an allowed directory must still receive Verdict::Restore (not Duplicate).
+    let mut allowed_old = slot("shared", Status::Interrupted);
+    allowed_old.slot_id = "slot-allowed".into();
+    allowed_old.last_active_at_ms = 100;
+    allowed_old.cwd = "/allowed/proj".into();
+
+    let mut denied_new = slot("shared", Status::Interrupted);
+    denied_new.slot_id = "slot-denied".into();
+    denied_new.last_active_at_ms = 200;
+    denied_new.cwd = "/denied/proj".into();
+
+    let rows = vec![
+        (Status::Interrupted, allowed_old),
+        (Status::Interrupted, denied_new),
+    ];
+    let planned: Vec<(String, Verdict)> = plan_with_policy(&rows, None, 100_000, all_exist, |p| {
+        p != Path::new("/denied/proj")
+    })
+    .into_iter()
+    .map(|c| (c.slot.slot_id.clone(), c.verdict))
+    .collect();
+    assert_eq!(
+        planned,
+        vec![
+            ("slot-allowed".into(), Verdict::Restore),
+            ("slot-denied".into(), Verdict::PolicyDenied),
+        ]
+    );
+
+    // Explicit selection of a closed slot in a denied directory also produces PolicyDenied.
+    let mut closed_denied = slot("closed-denied", Status::Closed);
+    closed_denied.cwd = "/denied/proj".into();
+    let only: HashSet<String> = [closed_denied.slot_id.clone()].into();
+    let rows_closed = vec![(Status::Closed, closed_denied.clone())];
+    let closed_planned: Vec<(String, Verdict)> =
+        plan_including_closed_with_policy(&rows_closed, &only, 100_000, all_exist, |p| {
+            p != Path::new("/denied/proj")
+        })
+        .into_iter()
+        .map(|c| (c.slot.slot_id.clone(), c.verdict))
+        .collect();
+    assert_eq!(
+        closed_planned,
+        vec![(closed_denied.slot_id, Verdict::PolicyDenied)]
     );
 }

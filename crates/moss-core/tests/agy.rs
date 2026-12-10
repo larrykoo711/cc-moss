@@ -407,6 +407,7 @@ fn agy_read_conversation_summaries_read_only_and_graceful() {
                 last_modified_time: Some(1_796_100_000_000),
                 workspace: None,
                 preview: None,
+                parent_id: None,
                 is_subagent: false,
             },
             AgyConversationSummary {
@@ -419,6 +420,7 @@ fn agy_read_conversation_summaries_read_only_and_graceful() {
                 last_modified_time: Some(1_796_083_200_000),
                 workspace: None,
                 preview: None,
+                parent_id: None,
                 is_subagent: false,
             },
             AgyConversationSummary {
@@ -431,6 +433,7 @@ fn agy_read_conversation_summaries_read_only_and_graceful() {
                 last_modified_time: None,
                 workspace: None,
                 preview: None,
+                parent_id: None,
                 is_subagent: false,
             },
         ]
@@ -477,11 +480,47 @@ fn agy_summary_parses_workspace_preview_subagent_and_lsof_holders() {
     assert_eq!(top.workspace.as_deref(), Some("/Users/me/demo-workspace"));
     assert_eq!(top.preview.as_deref(), Some("hello world"));
     assert!(top.is_running());
+    assert_eq!(top.parent_id, None);
     assert!(!top.is_subagent);
 
     let sub = read_summary_by_id(&db, "sub-1").unwrap();
+    assert_eq!(sub.parent_id.as_deref(), Some("top-1"));
     assert!(sub.is_subagent);
     assert!(!sub.is_running());
+
+    let all = read_conversation_summaries(&db).unwrap();
+    let top_row = all.iter().find(|s| s.conversation_id == "top-1").unwrap();
+    let sub_row = all.iter().find(|s| s.conversation_id == "sub-1").unwrap();
+    assert_eq!(top_row.parent_id, None);
+    assert_eq!(sub_row.parent_id.as_deref(), Some("top-1"));
+
+    let modern_snap = moss_core::agent::agy::read_conversation_summaries_snapshot(&db).unwrap();
+    assert!(modern_snap.has_parent_column);
+    assert_eq!(modern_snap.summaries.len(), 2);
+
+    // Legacy DB lacking `parent_conversation_id` reports `has_parent_column == false`.
+    let legacy_db = dir.path().join("legacy_summaries.db");
+    let legacy_conn = Connection::open(&legacy_db).unwrap();
+    legacy_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                last_modified_time
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('legacy-1', 'Old Session', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 1796100000000);",
+        )
+        .unwrap();
+    drop(legacy_conn);
+    let legacy_snap =
+        moss_core::agent::agy::read_conversation_summaries_snapshot(&legacy_db).unwrap();
+    assert!(!legacy_snap.has_parent_column);
+    assert_eq!(legacy_snap.summaries.len(), 1);
+    assert_eq!(legacy_snap.summaries[0].parent_id, None);
 
     let lsof = "p90050\nf120\nn/Users/me/.gemini/antigravity-cli/presence/2cc3ee4f-8232-4ffb-b158-63f63e27fe85.lock\np90015\nf75\nn/Users/me/.gemini/antigravity-cli/presence/4fcce15b-a96d-42d8-8ed5-a6f1d70ec1c1.lock\n";
     let holders = parse_lsof_presence_output(lsof);

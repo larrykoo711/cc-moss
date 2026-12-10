@@ -20,6 +20,17 @@ import Testing
         #expect(!Message.allowed(list[3]))
     }
 
+    @Test func needsYouSessionInTmuxAllowsMessage() {
+        let needs = sessions([
+            sessionJSON(id: "P", name: "perm", status: "running", busy: true, tmux: true, attention: "permission"),
+            sessionJSON(id: "I", name: "inp", status: "running", busy: false, tmux: true, attention: "input"),
+            sessionJSON(id: "O", name: "out", status: "running", busy: true, tmux: false, attention: "permission"),
+        ])
+        #expect(needs[0].state == .needsYou && Message.allowed(needs[0]))
+        #expect(needs[1].state == .needsYou && Message.allowed(needs[1]))
+        #expect(needs[2].state == .needsYou && !Message.allowed(needs[2]))
+    }
+
     @Test func renameIsClaudesOwnCommand() {
         #expect(Message.renameText("  login-page ") == "/rename login-page")
     }

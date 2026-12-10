@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::agent::AgentKind;
 use moss_core::config::{Config, MossMode};
+use moss_core::host::{
+    AnyHostBackend, BackendKind, HostBackend, HostCaptureOptions, HostHandle, SendTextMode,
+    SendTextOptions,
+};
 use moss_core::moss::act::{audit_path, dir, result_path, Outcome, Request};
 use moss_core::moss::chat::{self, Line};
 use moss_core::moss::dir::Dir;
@@ -614,8 +618,8 @@ pub fn check(
         Action::Purge(_) => now != Status::Running && slot.is_archived(),
         Action::SyncName(_) => now != Status::Closed,
         Action::Name(..) | Action::End(_) | Action::Restart(_) => now == Status::Running,
-        Action::Adopt(_) => now == Status::Running && slot.tmux.is_none(),
-        Action::Send(..) => now == Status::Running && slot.tmux.is_some(),
+        Action::Adopt(_) => now == Status::Running && slot.resolved_host_handle().is_none(),
+        Action::Send(..) => now == Status::Running && slot.resolved_host_handle().is_some(),
         Action::Restore(_) | Action::Forget(_) => now == Status::Interrupted,
         Action::ForgetGone(_) => now == Status::Interrupted && folder_gone(slot),
     };
@@ -631,8 +635,16 @@ pub fn check(
             (Action::Purge(_), _) => {
                 "it is not archived; only archived sessions can be deleted".to_string()
             }
-            (Action::Adopt(_), Status::Running) => "it is in tmux already".to_string(),
-            (Action::Send(..), Status::Running) => "it is not running in tmux".to_string(),
+            (Action::Adopt(_), Status::Running) => {
+                if slot.backend == BackendKind::Rex {
+                    "it is hosted in rex already".to_string()
+                } else {
+                    "it is in tmux already".to_string()
+                }
+            }
+            (Action::Send(..), Status::Running) => {
+                "it is not running in a managed terminal backend".to_string()
+            }
             (_, s) => format!("it is {} now", s.as_str()),
         };
         return Check::Skip(why);
@@ -1858,9 +1870,10 @@ fn sync_name(registry: &Registry, slot: &Slot) -> Result<String> {
 /// Type `/rename <name>` into the session, only while it is idle with an
 /// empty input; then record the name and rename its tmux session.
 fn name_it(registry: &Registry, slot: &Slot, name: &str) -> Result<String> {
-    let Some(loc) = slot.tmux.as_ref() else {
-        bail!("it is not in tmux, so nothing can be typed into it");
+    let Some(handle) = slot.resolved_host_handle() else {
+        bail!("it is not running in a managed terminal backend, so nothing can be typed into it");
     };
+    let backend = AnyHostBackend::for_handle(&handle, Duration::from_secs(5))?;
     let in_turn = slot.busy
         || slot
             .transcript_path
@@ -1868,9 +1881,9 @@ fn name_it(registry: &Registry, slot: &Slot, name: &str) -> Result<String> {
             .and_then(|p| moss_core::transcript::turn_open(Path::new(p)))
             == Some(true);
     let mut pane = SessionPane {
-        socket: Socket::Path(loc.socket.clone()),
-        pane: loc.pane_id.clone(),
-        scratch: store_dir::state_dir().join(format!("act-paste-{}.txt", std::process::id())),
+        backend,
+        handle,
+        scratch_dir: store_dir::state_dir(),
     };
     let ready = !in_turn && pane.screen().is_ok_and(|s| inbox::input_empty(&s));
     if !ready {
@@ -1898,44 +1911,41 @@ fn end(registry: &Registry, slot: &Slot) -> Result<String> {
 
 /// A user session's pane, for typing `/rename`.
 struct SessionPane {
-    socket: Socket,
-    pane: String,
-    scratch: PathBuf,
-}
-
-impl SessionPane {
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = moss_core::command::run_with_timeout(
-            moss_core::tmux::command()
-                .args(self.socket.args())
-                .args(args),
-            Duration::from_secs(5),
-        )
-        .map_err(|e| format!("{e:?}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    }
+    backend: AnyHostBackend,
+    handle: HostHandle,
+    scratch_dir: PathBuf,
 }
 
 impl Pane for SessionPane {
     fn paste(&mut self, text: &str) -> Result<(), String> {
-        moss::home::write_if_changed(&self.scratch, text).map_err(|e| e.to_string())?;
-        let file = self.scratch.to_string_lossy().into_owned();
         let buffer = format!("cc-moss-act-{}", std::process::id());
-        let loaded = self.run(&["load-buffer", "-b", &buffer, &file]);
-        let _ = std::fs::remove_file(&self.scratch);
-        loaded?;
-        self.run(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &self.pane])
-            .map(|_| ())
+        self.backend
+            .send_text(
+                &self.handle,
+                text,
+                &SendTextOptions {
+                    mode: SendTextMode::BracketedPaste,
+                    scratch_dir: Some(&self.scratch_dir),
+                    buffer_name: Some(&buffer),
+                },
+            )
+            .map_err(|e| format!("{e:#}"))
     }
     fn screen(&mut self) -> Result<String, String> {
-        self.run(&["capture-pane", "-p", "-J", "-e", "-t", &self.pane])
+        self.backend
+            .capture(
+                &self.handle,
+                HostCaptureOptions {
+                    escape_sequences: true,
+                    tail_lines: None,
+                },
+            )
+            .map_err(|e| format!("{e:#}"))
     }
     fn key(&mut self, key: &str) -> Result<(), String> {
-        self.run(&["send-keys", "-t", &self.pane, key]).map(|_| ())
+        self.backend
+            .send_key(&self.handle, key)
+            .map_err(|e| format!("{e:#}"))
     }
     fn wait(&mut self, how_long: Duration) {
         std::thread::sleep(how_long);
@@ -1990,6 +2000,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 

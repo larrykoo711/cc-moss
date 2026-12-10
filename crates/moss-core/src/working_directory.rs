@@ -12,6 +12,7 @@ const MAX_WORKERS: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Forbidden,
+    RestoreDenied,
     Missing,
     NotDirectory,
     Unreadable,
@@ -23,6 +24,7 @@ impl Error {
     pub fn code(self) -> &'static str {
         match self {
             Self::Forbidden => "cwd_forbidden",
+            Self::RestoreDenied => "restore_dir_denied",
             Self::Missing => "cwd_missing",
             Self::NotDirectory => "cwd_not_directory",
             Self::Unreadable => "cwd_unreadable",
@@ -36,6 +38,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
         Self::Forbidden => "this system, home or configuration directory cannot be used as a session working directory; choose a project folder",
+        Self::RestoreDenied => "this directory is blocked by [restore] rules in config.toml",
         Self::Missing => "the working directory no longer exists",
         Self::NotDirectory => "the working location is not a directory",
         Self::Unreadable => "the working directory cannot be accessed",
@@ -47,12 +50,34 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Directory allowlist/denylist rules from `[restore]` in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct RestoreDirRules {
+    pub allowed_dirs: Vec<String>,
+    pub denied_dirs: Vec<String>,
+}
+
+impl RestoreDirRules {
+    pub fn from_config(cfg: &crate::config::RestoreConfig) -> Self {
+        Self {
+            allowed_dirs: cfg.allowed_dirs.clone(),
+            denied_dirs: cfg.denied_dirs.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed_dirs.is_empty() && self.denied_dirs.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Context {
     target_home: PathBuf,
     config_roots: Vec<PathBuf>,
     config_file: Option<PathBuf>,
     source_identity: Option<String>,
+    enforce_restore_rules: bool,
+    restore_rules: Option<RestoreDirRules>,
 }
 impl Context {
     pub fn new(target_home: PathBuf, config_roots: Vec<PathBuf>) -> Result<Self, Error> {
@@ -64,6 +89,8 @@ impl Context {
             config_roots,
             config_file: None,
             source_identity: None,
+            enforce_restore_rules: false,
+            restore_rules: None,
         })
     }
     pub fn with_config_file(mut self, path: PathBuf) -> Result<Self, Error> {
@@ -76,6 +103,18 @@ impl Context {
     pub fn with_source_identity(mut self, source: &crate::provider::LaunchSource) -> Self {
         self.source_identity =
             Some(serde_json::to_string(source).expect("source identity serializes"));
+        self
+    }
+    /// Enforce `[restore] allowed_dirs` / `denied_dirs` loaded from `config_file`
+    /// (also re-evaluated on [`recheck`]).
+    pub fn with_restore_rules(mut self) -> Self {
+        self.enforce_restore_rules = true;
+        self
+    }
+    /// Enforce explicit `[restore]` directory rules (useful for tests or pre-loaded config).
+    pub fn with_restore_policy(mut self, rules: RestoreDirRules) -> Self {
+        self.enforce_restore_rules = true;
+        self.restore_rules = Some(rules);
         self
     }
     pub fn target_home(&self) -> &Path {
@@ -174,6 +213,38 @@ pub fn probe_directory(path: &Path, budget: Duration) -> Result<(), Error> {
     })
 }
 
+/// Planning-time check of `[restore]` directory rules (`built-in forbidden > denied_dirs > allowed_dirs`).
+/// Does not issue a launch capability; execution still runs [`check`] and [`recheck`].
+pub fn check_restore_dir_policy(
+    path: &Path,
+    rules: &RestoreDirRules,
+    home: &Path,
+) -> Result<(), Error> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    if !safe(path) {
+        return Err(Error::Invalid);
+    }
+    let macos = cfg!(target_os = "macos");
+    let compiled = compile_restore_rules(rules, home, macos)?;
+    let logical_path = logical(path, macos);
+    let canonical_path = match path.canonicalize() {
+        Ok(c) => logical(&c, macos),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => logical(&project(path)?, macos),
+        Err(e) => return Err(fs_error(e)),
+    };
+    let os_home = trusted_home()
+        .ok()
+        .and_then(|h| h.canonicalize().ok())
+        .unwrap_or_else(|| logical(home, macos));
+    let target_home = home.canonicalize().unwrap_or_else(|_| logical(home, macos));
+    let builtin = Policy::table(&os_home, &target_home, macos);
+    builtin.allow(path)?;
+    builtin.allow(&canonical_path)?;
+    compiled.allow(&logical_path, &canonical_path)
+}
+
 pub fn check(path: &Path, context: &Context) -> Result<ValidatedWorkingDirectory, Error> {
     check_with_budget(path, context, TIMEOUT)
 }
@@ -262,12 +333,89 @@ fn logical(path: &Path, macos: bool) -> PathBuf {
     normalized
 }
 
+#[derive(Default)]
+struct CompiledRestoreRules {
+    allowed_canonical: Vec<PathBuf>,
+    denied: Vec<PathBuf>,
+}
+
+impl CompiledRestoreRules {
+    fn allow(&self, logical_path: &Path, canonical_path: &Path) -> Result<(), Error> {
+        if self
+            .denied
+            .iter()
+            .any(|root| logical_path.starts_with(root) || canonical_path.starts_with(root))
+        {
+            return Err(Error::RestoreDenied);
+        }
+        if !self.allowed_canonical.is_empty()
+            && !self
+                .allowed_canonical
+                .iter()
+                .any(|root| canonical_path.starts_with(root))
+        {
+            return Err(Error::RestoreDenied);
+        }
+        Ok(())
+    }
+}
+
+fn expand_restore_dir_entry(raw: &str, home: &Path) -> Result<PathBuf, Error> {
+    if !crate::config::is_valid_restore_dir(raw) {
+        return Err(Error::RestoreDenied);
+    }
+    let trimmed = raw.trim();
+    let expanded = match trimmed.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(trimmed),
+    };
+    if !safe(&expanded) {
+        return Err(Error::RestoreDenied);
+    }
+    Ok(expanded)
+}
+
+fn compile_restore_rules(
+    rules: &RestoreDirRules,
+    home: &Path,
+    macos: bool,
+) -> Result<CompiledRestoreRules, Error> {
+    if rules.is_empty() {
+        return Ok(CompiledRestoreRules::default());
+    }
+    if !safe(home) {
+        return Err(Error::RestoreDenied);
+    }
+    let mut compiled = CompiledRestoreRules::default();
+    for raw in &rules.denied_dirs {
+        let expanded = expand_restore_dir_entry(raw, home)?;
+        compiled.denied.push(logical(&expanded, macos));
+        match project(&expanded) {
+            Ok(projected) => compiled.denied.push(logical(&projected, macos)),
+            Err(Error::Missing) => {}
+            Err(_) => return Err(Error::RestoreDenied),
+        }
+    }
+    for raw in &rules.allowed_dirs {
+        let expanded = expand_restore_dir_entry(raw, home)?;
+        match project(&expanded) {
+            Ok(projected) => compiled.allowed_canonical.push(logical(&projected, macos)),
+            Err(Error::Missing) => compiled.allowed_canonical.push(logical(&expanded, macos)),
+            Err(_) => return Err(Error::RestoreDenied),
+        }
+    }
+    Ok(compiled)
+}
+
 struct Policy {
     exact: Vec<PathBuf>,
     trees: Vec<PathBuf>,
     os_home: PathBuf,
     target_home: PathBuf,
     macos: bool,
+    restore: Option<CompiledRestoreRules>,
 }
 impl Policy {
     fn resolve(context: &Context) -> Result<Self, Error> {
@@ -276,6 +424,7 @@ impl Policy {
         accessible(&target_home)?;
         let mut policy = Self::table(&os_home, &target_home, cfg!(target_os = "macos"));
         let mut roots = context.config_roots.clone();
+        let mut configured_restore: Option<RestoreDirRules> = None;
         if let Some(file) = &context.config_file {
             // cc-moss配置文件的父目录可能是HOME或Documents等容器：只禁该目录本身。
             let parent = file.parent().ok_or(Error::Invalid)?;
@@ -293,6 +442,7 @@ impl Policy {
             if let Some(dir) = agy_config_dir(configured.agy.config_dir.as_deref(), &target_home) {
                 roots.push(dir);
             }
+            configured_restore = Some(RestoreDirRules::from_config(&configured.restore));
         }
         if let Some(env_dir) = std::env::var_os("GEMINI_CONFIG_DIR")
             .and_then(|v| v.into_string().ok())
@@ -309,6 +459,18 @@ impl Policy {
                 policy
                     .trees
                     .push(logical(&project(&home.join(name))?, policy.macos));
+            }
+        }
+        if context.enforce_restore_rules {
+            let rules = context
+                .restore_rules
+                .as_ref()
+                .or(configured_restore.as_ref());
+            if let Some(rules) = rules {
+                if !rules.is_empty() {
+                    policy.restore =
+                        Some(compile_restore_rules(rules, &target_home, policy.macos)?);
+                }
             }
         }
         Ok(policy)
@@ -361,6 +523,7 @@ impl Policy {
             os_home: os_home.to_path_buf(),
             target_home: target_home.to_path_buf(),
             macos,
+            restore: None,
         }
     }
     fn allow(&self, path: &Path) -> Result<(), Error> {
@@ -373,6 +536,12 @@ impl Policy {
         } else {
             Ok(())
         }
+    }
+    fn allow_restore(&self, path: &Path, canonical: &Path) -> Result<(), Error> {
+        if let Some(rules) = &self.restore {
+            rules.allow(&logical(path, self.macos), &logical(canonical, self.macos))?;
+        }
+        Ok(())
     }
 }
 /// `[claude] config_dir` exactly as the launch uses it (moss.rs `resolve_config_dir`):
@@ -453,6 +622,7 @@ fn inspect(path: &Path, context: &Context) -> Result<ValidatedWorkingDirectory, 
     policy.allow(path)?;
     let canonical = path.canonicalize().map_err(fs_error)?;
     policy.allow(&canonical)?;
+    policy.allow_restore(path, &canonical)?;
     accessible(&canonical)?;
     let metadata = fs::metadata(&canonical).map_err(fs_error)?;
     Ok(ValidatedWorkingDirectory {
@@ -886,5 +1056,188 @@ mod tests {
         // Symlink ~/.gemini -> project also forbids project.
         std::os::unix::fs::symlink(&project, home.join(".gemini")).unwrap();
         assert!(matches!(inspect(&project, &ctx), Err(Error::Forbidden)));
+    }
+
+    #[test]
+    fn restore_dir_rules_allow_deny_symlink_escape_and_toctou() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let allowed = home.join("work");
+        let sub = allowed.join("proj-a");
+        let denied_sub = allowed.join("secret");
+        let outside = temp.path().join("outside");
+        let ssh = home.join(".ssh");
+        for dir in [&home, &allowed, &sub, &denied_sub, &outside, &ssh] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let escape_link = allowed.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+        let into_denied_link = allowed.join("sneaky");
+        std::os::unix::fs::symlink(&denied_sub, &into_denied_link).unwrap();
+
+        let rules = RestoreDirRules {
+            allowed_dirs: vec!["~/work".into()],
+            denied_dirs: vec!["~/work/secret".into()],
+        };
+
+        // Default Context (without with_restore_rules) is NOT affected by [restore] rules.
+        let cfg_file = temp.path().join("settings/config.toml");
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_file,
+            "[restore]\nallowed_dirs = [\"~/work\"]\ndenied_dirs = [\"~/work/secret\"]\n",
+        )
+        .unwrap();
+        let plain_ctx = Context::new(home.clone(), vec![])
+            .unwrap()
+            .with_config_file(cfg_file.clone())
+            .unwrap();
+        assert!(inspect(&outside, &plain_ctx).is_ok());
+        assert!(inspect(&denied_sub, &plain_ctx).is_ok());
+
+        // Restore-enabled Context enforces built-in > denied_dirs > allowed_dirs.
+        let restore_ctx = plain_ctx.clone().with_restore_rules();
+        assert!(inspect(&sub, &restore_ctx).is_ok());
+        assert_eq!(
+            inspect(&outside, &restore_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        assert_eq!(
+            inspect(&denied_sub, &restore_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        // Symlink escape out of allowed_dirs and symlink into denied_dirs are both rejected.
+        assert_eq!(
+            inspect(&escape_link, &restore_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        assert_eq!(
+            inspect(&into_denied_link, &restore_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        assert_eq!(Error::RestoreDenied.code(), "restore_dir_denied");
+
+        // Built-in forbidden dirs (/, $HOME, ~/.ssh) ALWAYS override allowed_dirs.
+        let permissive_rules = RestoreDirRules {
+            allowed_dirs: vec!["/".into(), "~".into(), "~/.ssh".into()],
+            denied_dirs: vec![],
+        };
+        let permissive_ctx = Context::new(home.clone(), vec![])
+            .unwrap()
+            .with_restore_policy(permissive_rules.clone());
+        assert_eq!(
+            inspect(Path::new("/"), &permissive_ctx).unwrap_err(),
+            Error::Forbidden
+        );
+        assert_eq!(
+            inspect(&home, &permissive_ctx).unwrap_err(),
+            Error::Forbidden
+        );
+        assert_eq!(
+            inspect(&ssh, &permissive_ctx).unwrap_err(),
+            Error::Forbidden
+        );
+        assert_eq!(
+            check_restore_dir_policy(Path::new("/"), &permissive_rules, &home),
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            check_restore_dir_policy(&ssh, &permissive_rules, &home),
+            Err(Error::Forbidden)
+        );
+
+        // Planning-time check matches runtime check on allow/deny/symlink escape.
+        assert!(check_restore_dir_policy(&sub, &rules, &home).is_ok());
+        assert_eq!(
+            check_restore_dir_policy(&outside, &rules, &home),
+            Err(Error::RestoreDenied)
+        );
+        assert_eq!(
+            check_restore_dir_policy(&denied_sub, &rules, &home),
+            Err(Error::RestoreDenied)
+        );
+        assert_eq!(
+            check_restore_dir_policy(&escape_link, &rules, &home),
+            Err(Error::RestoreDenied)
+        );
+        assert_eq!(
+            check_restore_dir_policy(&into_denied_link, &rules, &home),
+            Err(Error::RestoreDenied)
+        );
+
+        // TOCTOU: swapping validated dir to a symlink pointing into denied_dirs fails recheck().
+        let swappable = allowed.join("swappable");
+        fs::create_dir(&swappable).unwrap();
+        let validated = check(&swappable, &restore_ctx).unwrap();
+        recheck(&validated).unwrap();
+        fs::remove_dir(&swappable).unwrap();
+        std::os::unix::fs::symlink(&denied_sub, &swappable).unwrap();
+        assert_eq!(recheck(&validated), Err(Error::RestoreDenied));
+
+        // Sibling prefix collision regression: component-wise matching must reject
+        // `/a/proj-evil` when only `/a/proj` is allowed, and must not block `/a/proj-ok`
+        // when only `/a/proj` is denied.
+        let sibling_root = temp.path().join("a");
+        let proj = sibling_root.join("proj");
+        let proj_evil = sibling_root.join("proj-evil");
+        let proj_ok = sibling_root.join("proj-ok");
+        for dir in [&proj, &proj_evil, &proj_ok] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let allow_proj_rules = RestoreDirRules {
+            allowed_dirs: vec![proj.to_string_lossy().into_owned()],
+            denied_dirs: vec![],
+        };
+        let allow_proj_ctx = Context::new(home.clone(), vec![])
+            .unwrap()
+            .with_restore_policy(allow_proj_rules.clone());
+        assert!(inspect(&proj, &allow_proj_ctx).is_ok());
+        assert_eq!(
+            inspect(&proj_evil, &allow_proj_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        assert!(check_restore_dir_policy(&proj, &allow_proj_rules, &home).is_ok());
+        assert_eq!(
+            check_restore_dir_policy(&proj_evil, &allow_proj_rules, &home),
+            Err(Error::RestoreDenied)
+        );
+        let deny_proj_rules = RestoreDirRules {
+            allowed_dirs: vec![],
+            denied_dirs: vec![proj.to_string_lossy().into_owned()],
+        };
+        let deny_proj_ctx = Context::new(home.clone(), vec![])
+            .unwrap()
+            .with_restore_policy(deny_proj_rules.clone());
+        assert_eq!(
+            inspect(&proj, &deny_proj_ctx).unwrap_err(),
+            Error::RestoreDenied
+        );
+        assert!(inspect(&proj_ok, &deny_proj_ctx).is_ok());
+        assert_eq!(
+            check_restore_dir_policy(&proj, &deny_proj_rules, &home),
+            Err(Error::RestoreDenied)
+        );
+        assert!(check_restore_dir_policy(&proj_ok, &deny_proj_rules, &home).is_ok());
+
+        // Malformed relative or `..` config entries fail closed (never silently ignored).
+        for bad in ["relative/dir", "/work/../etc", "   ", "/ok\nbad"] {
+            let bad_rules = RestoreDirRules {
+                allowed_dirs: vec![bad.into()],
+                denied_dirs: vec![],
+            };
+            let bad_ctx = Context::new(home.clone(), vec![])
+                .unwrap()
+                .with_restore_policy(bad_rules.clone());
+            assert_eq!(
+                inspect(&sub, &bad_ctx).unwrap_err(),
+                Error::RestoreDenied,
+                "must fail-closed for bad allowed_dirs {bad:?}"
+            );
+            assert_eq!(
+                check_restore_dir_policy(&sub, &bad_rules, &home),
+                Err(Error::RestoreDenied),
+                "planning check must fail-closed for bad allowed_dirs {bad:?}"
+            );
+        }
     }
 }

@@ -237,6 +237,7 @@ case " $* " in
     printf '111|:|$7|:|%%9|:|fixture\n'; exit 0 ;;
   *" attach-session "*|*" switch-client "*) printf '%s\n' "$@" > "$CC_MOSS_ATTACH_LOG"; exit 0 ;;
   *" socket_path "*) printf '/tmp/fixture-socket\n' ;;
+  *"pane_dead"*) printf '%%9|:|0\n' ;;
   *) printf '0\n' ;;
 esac
 "#;

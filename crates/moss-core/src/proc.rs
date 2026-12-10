@@ -350,6 +350,75 @@ pub fn parents() -> std::collections::HashMap<u32, u32> {
         .collect()
 }
 
+/// One row from a single-shot process table snapshot (`ps -ww -A -o pid=,ppid=,stat=,args=`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub stat: String,
+    pub args: String,
+}
+
+/// Capture all live (non-zombie) processes in a single `ps` invocation so
+/// callers probing many sessions never fork `ps` per slot.
+pub fn process_table() -> Vec<ProcessRow> {
+    let Some(out) = output_with_timeout(
+        Command::new("ps")
+            .args(["-ww", "-A", "-o", "pid=,ppid=,stat=,args="])
+            .env("LC_ALL", "C"),
+        Duration::from_secs(2),
+    ) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_process_table(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse stdout from `ps -ww -A -o pid=,ppid=,stat=,args=`, skipping malformed
+/// lines and zombie/dead (`Z`/`X`) rows.
+pub fn parse_process_table(stdout: &str) -> Vec<ProcessRow> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((ppid_str, rest)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(ppid) = ppid_str.parse::<u32>() else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((stat, args)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if stat.starts_with('Z') || stat.starts_with('X') {
+            continue;
+        }
+        let args = args.trim();
+        if args.is_empty() {
+            continue;
+        }
+        rows.push(ProcessRow {
+            pid,
+            ppid,
+            stat: stat.to_string(),
+            args: args.to_string(),
+        });
+    }
+    rows
+}
+
 /// One step in a process's ancestor chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ancestor {
@@ -640,5 +709,44 @@ mod tests {
         }
         assert_eq!(parse_start_time_secs("proc:987654"), None);
         assert_eq!(parse_start_time_secs("not a timestamp"), None);
+    }
+
+    #[test]
+    fn parse_process_table_parses_rows_and_skips_zombies() {
+        let sample = "\
+  PID  PPID STAT ARGS
+    1     0 Ss   /sbin/launchd
+  100     1 S+   /opt/homebrew/bin/zsh -c npm run dev
+  101   100 Sl   /usr/bin/node /work/my app/server.js --port 3000
+  102   100 Z    <defunct>
+  103   100 Z+   (sleep)
+  104   100 X    [dead]
+  105   100 S
+  bad   100 S    /bin/echo nope
+";
+        let rows = parse_process_table(sample);
+        assert_eq!(
+            rows,
+            vec![
+                ProcessRow {
+                    pid: 1,
+                    ppid: 0,
+                    stat: "Ss".into(),
+                    args: "/sbin/launchd".into(),
+                },
+                ProcessRow {
+                    pid: 100,
+                    ppid: 1,
+                    stat: "S+".into(),
+                    args: "/opt/homebrew/bin/zsh -c npm run dev".into(),
+                },
+                ProcessRow {
+                    pid: 101,
+                    ppid: 100,
+                    stat: "Sl".into(),
+                    args: "/usr/bin/node /work/my app/server.js --port 3000".into(),
+                },
+            ]
+        );
     }
 }

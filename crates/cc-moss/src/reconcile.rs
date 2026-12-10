@@ -6,13 +6,13 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use moss_core::agent::agy::{self, AgyConversationSummary};
+use moss_core::agent::agy::{self, AgyConversationSummary, AgySummarySnapshot};
 use moss_core::agent::claude::{self, LiveSession};
 use moss_core::config::Config;
 use moss_core::event::{Context, Event, StartSource, TmuxLoc};
 use moss_core::registry::{Registry, EVENT_RETENTION_MS};
 use moss_core::slot::{now_ms, Slot, Status};
-use moss_core::tmux::{locate_in_panes, Runner, Socket, Tmux};
+use moss_core::tmux::{locate_in_panes, Socket, Tmux};
 use moss_core::{launch_args, proc, store_dir};
 
 /// Open the registry and repair what hooks could not record.
@@ -75,14 +75,125 @@ pub fn run() -> Result<Registry> {
     }
     record_lost_in(&registry, Some(&state), &proc::is_alive, now_ms())?;
     sync_tmux_marks(&registry);
+    sync_rex_program_status(&registry);
     registry.prune_events_batched(now_ms() - EVENT_RETENTION_MS, PRUNE_SLACK_MS)?;
     Ok(registry)
+}
+
+/// Decide whether a polled Rex OSC 7501 `program_status` record should be persisted
+/// for `slot`, returning `Some(ts)` only when an explicit timestamp is present,
+/// fresh (rejecting stale records and future clock skew), strictly newer than
+/// `slot.last_active_at_ms`, not older than any persisted `osc_updated_at_ms`,
+/// and actually changing either state or timestamp (avoiding spurious write tx /
+/// `registry.changed` churn).
+fn should_apply_rex_program_status(
+    slot: &Slot,
+    desired_state: &str,
+    updated_at_ms: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    let ts = updated_at_ms?;
+    if !moss_core::status::is_fresh_osc(ts, now) || ts <= slot.last_active_at_ms {
+        return None;
+    }
+    if !slot.osc_updated_at_ms.is_none_or(|prev| ts >= prev) {
+        return None;
+    }
+    let changes_row = slot.osc_state.as_deref() != Some(desired_state)
+        || slot.osc_updated_at_ms.is_none_or(|prev| ts > prev);
+    changes_row.then_some(ts)
+}
+
+/// Sync validated OSC 7501 `program_status` records for running Rex slots only.
+/// Zero subprocess cost when no running Rex slot exists (the default tmux case).
+fn sync_rex_program_status(registry: &Registry) {
+    let Ok(slots) = registry.slots() else {
+        return;
+    };
+    for slot in &slots {
+        if slot.is_moss()
+            || slot.backend != moss_core::host::BackendKind::Rex
+            || slot_effective_status(slot) != Status::Running
+        {
+            continue;
+        }
+        let Some(handle) = slot.resolved_host_handle() else {
+            continue;
+        };
+        if handle.pane_id.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        let Ok(backend) = moss_core::host_rex::RexBackend::for_handle(
+            &handle,
+            std::time::Duration::from_millis(500),
+        ) else {
+            continue;
+        };
+        match backend.query_program_status(&handle) {
+            Ok(Some((parsed, updated_at_ms))) => {
+                let desired = parsed.state.as_db_str();
+                if let Some(ts) =
+                    should_apply_rex_program_status(slot, desired, updated_at_ms, now_ms())
+                {
+                    let _ = registry.apply_osc_status(&slot.slot_id, parsed.state, ts);
+                }
+            }
+            Ok(None) => {
+                if slot.osc_state.is_some() || slot.osc_updated_at_ms.is_some() {
+                    let _ = registry.clear_osc_status(&slot.slot_id);
+                }
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Agent-aware effective status: for `agy` slots, either a live PID or an
 /// OS-held `presence/<conversationId>.lock` proves the session is still running.
 pub(crate) fn slot_effective_status(slot: &Slot) -> Status {
     slot_effective_status_with(slot, &proc::is_alive)
+}
+
+/// Resolve a slot's protocol-first activity state (`Hook > OSC 7501 > Heuristic`),
+/// reading the transcript only when [`moss_core::status::needs_heuristic`] requires it.
+pub(crate) fn resolve_slot_activity(
+    slot: &Slot,
+    effective: Status,
+    now_ms: i64,
+) -> moss_core::status::ResolvedActivity {
+    let heuristic = if moss_core::status::needs_heuristic(slot, effective, now_ms) {
+        slot.transcript_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| moss_core::status::heuristic_from_transcript(std::path::Path::new(p)))
+    } else {
+        None
+    };
+    moss_core::status::resolve_slot(slot, effective, heuristic, now_ms)
+}
+
+/// Probe active background processes, subagents, and session-level scheduled
+/// loops across all rows using at most one OS `ps` snapshot and one AGY DB read.
+pub(crate) fn probe_active_tasks(
+    rows: &[(Status, Slot)],
+    now_ms: i64,
+) -> HashMap<String, moss_core::active_tasks::ActiveTasks> {
+    let needs_proc_table = rows
+        .iter()
+        .any(|(st, s)| *st == Status::Running && s.pid.is_some());
+    let table = if needs_proc_table {
+        proc::process_table()
+    } else {
+        Vec::new()
+    };
+    let mut agy_summaries: Option<AgySummarySnapshot> = None;
+    let mut out = HashMap::with_capacity(rows.len());
+    for (st, slot) in rows {
+        let tasks =
+            moss_core::active_tasks::detect_for_slot(slot, *st, now_ms, &table, &mut agy_summaries);
+        out.insert(slot.slot_id.clone(), tasks);
+    }
+    out
 }
 
 fn slot_effective_status_with(slot: &Slot, is_alive: &dyn Fn(u32, Option<&str>) -> bool) -> Status {
@@ -230,29 +341,11 @@ fn tmux_pane_death(
         return PaneDeath::Gone;
     }
     let tmux = Tmux::with_socket(Socket::Path(loc.socket.clone()));
-    let Ok(out) = tmux.runner().run(&[
-        "display-message".into(),
-        "-p".into(),
-        "-t".into(),
-        loc.pane_id.clone(),
-        "#{pane_id}|:|#{pane_dead}|:|#{pane_dead_status}|:|#{pane_dead_signal}|:|#{session_id}|:|#{session_created}|:|#{start_time}|:|#{pane_pid}|:|#{pane_current_command}".into(),
-    ]) else {
+    let Some(raw) = tmux.pane_probe(&loc.pane_id) else {
         return PaneDeath::Gone;
     };
-    let mut parts = out.trim_end().splitn(9, "|:|");
-    let Some(pane_id) = parts.next() else {
-        return PaneDeath::Gone;
-    };
-    let dead = parts.next().unwrap_or_default() == "1";
-    let dead_status = parts.next().unwrap_or_default().trim().to_string();
-    let dead_signal = parts.next().unwrap_or_default().trim().to_string();
-    let session_id = parts.next().unwrap_or_default().trim().to_string();
-    let session_created_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
-    let server_start_secs = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
-    let pane_pid = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
-    let pane_current_command = parts.next().unwrap_or_default().trim().to_string();
-    let pane_pid_start_secs = if !dead {
-        pane_pid
+    let pane_pid_start_secs = if !raw.dead {
+        raw.pane_pid
             .and_then(proc::start_time)
             .as_deref()
             .and_then(proc::parse_start_time_secs)
@@ -260,16 +353,16 @@ fn tmux_pane_death(
         None
     };
     let probe = TmuxPaneProbe {
-        pane_id: pane_id.to_string(),
-        dead,
-        dead_status,
-        dead_signal,
-        session_id,
-        session_created_secs,
-        server_start_secs,
-        pane_pid,
+        pane_id: raw.pane_id,
+        dead: raw.dead,
+        dead_status: raw.dead_status,
+        dead_signal: raw.dead_signal,
+        session_id: raw.session_id,
+        session_created_secs: raw.session_created_secs,
+        server_start_secs: raw.server_start_secs,
+        pane_pid: raw.pane_pid,
         pane_pid_start_secs,
-        pane_current_command,
+        pane_current_command: raw.pane_current_command,
     };
     classify_tmux_pane(slot, loc, &probe, boot_ms, owned_by_other)
 }
@@ -987,19 +1080,7 @@ fn pane_current_path(socket: &str, pane_id: &str) -> Option<String> {
     if !std::path::Path::new(socket).exists() {
         return None;
     }
-    let tmux = Tmux::with_socket(Socket::Path(socket.to_string()));
-    let out = tmux
-        .runner()
-        .run(&[
-            "display-message".into(),
-            "-p".into(),
-            "-t".into(),
-            pane_id.into(),
-            "#{pane_current_path}".into(),
-        ])
-        .ok()?;
-    let trimmed = out.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    Tmux::with_socket(Socket::Path(socket.to_string())).pane_current_path(pane_id)
 }
 
 /// A terminal whose `/resume` handed its conversation to a background job
@@ -1243,6 +1324,7 @@ mod tests {
             last_modified_time: None,
             workspace: None,
             preview: None,
+            parent_id: None,
             is_subagent: false,
         };
         let running = AgyConversationSummary {
@@ -1311,6 +1393,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         };
         let slot_start = proc::parse_start_time_secs(slot.pid_start.as_deref().unwrap()).unwrap();
         let boot_before = Some((slot_start - 3600) * 1000);
@@ -1473,6 +1559,7 @@ mod tests {
                 last_modified_time: None,
                 workspace: Some("/work".into()),
                 preview: None,
+                parent_id: None,
                 is_subagent: false,
             },
         )]));
@@ -1517,6 +1604,104 @@ mod tests {
                 .unwrap()
                 .exists(),
             "settling a dead AGY slot must revoke its ephemeral grants"
+        );
+    }
+
+    #[test]
+    fn rex_program_status_sync_rejects_missing_stale_future_and_duplicate_timestamps() {
+        let now = 2_000_000i64;
+        let mut s = Slot {
+            slot_id: "01JREXSYNC0000000000000001".into(),
+            agent: "claude".into(),
+            session_id: "sess-rex-sync".into(),
+            session_ids: vec!["sess-rex-sync".into()],
+            name: Some("rex-sync".into()),
+            cwd: "/work".into(),
+            pid: Some(1234),
+            pid_start: None,
+            tmux: None,
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 10_000,
+            last_active_at_ms: now - 5_000,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Rex,
+            host_handle: None,
+        };
+
+        // 1. Missing timestamp (None) must be rejected (never fabricate now_ms()).
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", None, now),
+            None
+        );
+
+        // 2. Future clock skew (> 30s ahead) and i64::MAX must be rejected.
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(now + 3_600_000), now),
+            None
+        );
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(i64::MAX), now),
+            None
+        );
+
+        // 3. Stale timestamp (> 300s old) must be rejected.
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(now - 400_000), now),
+            None
+        );
+
+        // 4. Record older than or equal to last_active_at_ms must NOT revive over newer Hook.
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(s.last_active_at_ms), now),
+            None
+        );
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(s.last_active_at_ms - 1), now),
+            None
+        );
+
+        // 5. Fresh record strictly newer than last_active_at_ms applies.
+        let ts1 = now - 2_000;
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(ts1), now),
+            Some(ts1)
+        );
+
+        // 6. Once persisted, identical (state, ts) must NOT trigger a redundant write,
+        //    older ts must be rejected, same ts with a new state applies, newer ts applies.
+        s.osc_state = Some("working".into());
+        s.osc_updated_at_ms = Some(ts1);
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(ts1), now),
+            None
+        );
+        assert_eq!(
+            should_apply_rex_program_status(&s, "idle", Some(ts1 - 1), now),
+            None
+        );
+        assert_eq!(
+            should_apply_rex_program_status(&s, "idle", Some(ts1), now),
+            Some(ts1)
+        );
+        let ts2 = now - 1_000;
+        assert_eq!(
+            should_apply_rex_program_status(&s, "working", Some(ts2), now),
+            Some(ts2)
         );
     }
 }

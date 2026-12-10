@@ -469,15 +469,10 @@ public struct HostModeGate: Equatable, Sendable {
             reason: agentOk ? nil : t("Install Claude Code or Antigravity first.", "先安装 Claude Code 或 Antigravity。")
         )
 
-        // 2. Full Disk Access: full_disk_access == .ok AND documents_access != .warn
-        //    (falling back to live FullDiskAccess.statusAsync when CLI probe is absent/unknown).
-        let fdaCheck = readiness?.check("full_disk_access")
+        // 2. Full Disk Access: unified daemon-CLI priority (falling back to live app probe
+        //    only when CLI probe is absent/unknown), plus documents_access != .warn.
         let docsCheck = readiness?.check("documents_access")
-        let fdaOk: Bool = if let fdaCheck, fdaCheck.status != .unknown {
-            fdaCheck.status == .ok
-        } else {
-            liveFullDiskAccess == .allowed
-        }
+        let fdaOk = FullDiskAccess.resolve(readiness: readiness, fallback: liveFullDiskAccess).grant == .allowed
         let docsBlocked = docsCheck?.status == .warn
         let diskOk = fdaOk && !docsBlocked
         let diskReq = Requirement(
@@ -550,9 +545,96 @@ extension MossClient {
     }
 }
 
+/// Unified Full Disk Access verdict together with which probe produced it.
+public struct FullDiskAccessResolution: Equatable, Sendable {
+    public enum Source: Equatable, Sendable {
+        case daemonCLI
+        case appFallback
+    }
+
+    public var grant: Grant
+    public var source: Source
+
+    public init(grant: Grant, source: Source) {
+        self.grant = grant
+        self.source = source
+    }
+}
+
 /// Pure read-only probe for macOS Full Disk Access.
 /// Tests directory listing on `~/Library/Safari` without ever touching `TCC.db`.
 public enum FullDiskAccess {
+    /// Resolves effective Full Disk Access status: prefers the daemon CLI's
+    /// `host check --json` `full_disk_access` verdict when definitive (`ok`/`warn`),
+    /// falling back to the app's own probe only when absent or `.unknown`.
+    public static func resolve(
+        readiness: HostReadiness?,
+        fallback: Grant
+    ) -> FullDiskAccessResolution {
+        if let check = readiness?.check("full_disk_access") {
+            switch check.status {
+            case .ok:
+                return FullDiskAccessResolution(grant: .allowed, source: .daemonCLI)
+            case .warn:
+                return FullDiskAccessResolution(grant: .denied, source: .daemonCLI)
+            case .unknown:
+                break
+            }
+        }
+        return FullDiskAccessResolution(grant: fallback, source: .appFallback)
+    }
+
+    /// Probes effective Full Disk Access from an already-fetched `HostReadiness`,
+    /// invoking `fallback` only when the CLI check is missing or `.unknown`.
+    /// Returns `nil` when the enclosing task is cancelled without invoking `fallback`.
+    public static func probeEffective(
+        readiness: HostReadiness?,
+        fallback: @Sendable () async -> Grant = { await statusAsync() }
+    ) async -> FullDiskAccessResolution? {
+        guard !Task.isCancelled else { return nil }
+        if let check = readiness?.check("full_disk_access") {
+            switch check.status {
+            case .ok:
+                return FullDiskAccessResolution(grant: .allowed, source: .daemonCLI)
+            case .warn:
+                return FullDiskAccessResolution(grant: .denied, source: .daemonCLI)
+            case .unknown:
+                break
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        let grant = await fallback()
+        guard !Task.isCancelled else { return nil }
+        return FullDiskAccessResolution(grant: grant, source: .appFallback)
+    }
+
+    /// Queries `cc-moss host check --json` first and resolves effective Full Disk
+    /// Access status, invoking `fallback` only when the client is unavailable,
+    /// the command fails (for a non-cancellation reason), or an older CLI omits
+    /// a definitive `full_disk_access` item. Returns `nil` on cancellation without
+    /// ever invoking `fallback`.
+    public static func probeEffective(
+        client: MossClient?,
+        fallback: @Sendable () async -> Grant = { await statusAsync() }
+    ) async -> FullDiskAccessResolution? {
+        guard !Task.isCancelled else { return nil }
+        let readiness: HostReadiness?
+        if let client {
+            do {
+                readiness = try await client.hostCheck()
+            } catch is CancellationError {
+                return nil
+            } catch {
+                guard !Task.isCancelled else { return nil }
+                readiness = nil
+            }
+        } else {
+            readiness = nil
+        }
+        guard !Task.isCancelled else { return nil }
+        return await probeEffective(readiness: readiness, fallback: fallback)
+    }
+
     /// Dedicated background queue so a macOS TCC stall (10–15s on macOS 27 when denied)
     /// can never block `@MainActor` or starve Swift concurrency's cooperative thread pool.
     private static let probeQueue = DispatchQueue(

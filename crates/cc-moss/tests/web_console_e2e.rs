@@ -991,6 +991,235 @@ fn skills_global_scanner_isolated_home() {
 }
 
 #[test]
+fn web_skills_exposes_five_state_toolkit_including_missing_and_foreign() {
+    let mut tc = TestConsole::new_unstarted();
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    // Both agent skill directories exist, but `cc-moss-toolkit/SKILL.md` is missing in both.
+    std::fs::create_dir_all(tc.home().join(".claude/skills")).unwrap();
+    std::fs::create_dir_all(tc.home().join(".gemini/skills")).unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. Both agents appear as separate `missing` rows (never dropped from `/api/v1/skills`).
+    let res1 = tc.authed_get("/api/v1/skills", &cookie);
+    assert_eq!(res1.status, 200);
+    let body1 = res1.json();
+    let items1 = body1["items"].as_array().unwrap();
+    let c1 = items1
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:claude")
+        .expect("missing claude toolkit entry");
+    let a1 = items1
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:agy")
+        .expect("missing agy toolkit entry");
+    assert_eq!(c1["status"], "missing");
+    assert_eq!(c1["status_label"], "未安装");
+    assert_eq!(c1["target"], "~/.claude");
+    assert_eq!(c1["agent"], "claude");
+    assert!(c1["installed_version"].is_null());
+    assert_eq!(c1["expected_version"], expected_ver);
+    assert_eq!(a1["status"], "missing");
+    assert_eq!(a1["status_label"], "未安装");
+    assert_eq!(a1["target"], "~/.gemini");
+    assert_eq!(a1["agent"], "agy");
+    assert!(a1["installed_version"].is_null());
+    assert_eq!(a1["expected_version"], expected_ver);
+
+    // 2. Sync built-in skills installs both and transitions both to `current`.
+    let sync1 = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
+    assert_eq!(sync1.status, 200, "sync failed: {}", sync1.text());
+
+    let res2 = tc.authed_get("/api/v1/skills", &cookie);
+    assert_eq!(res2.status, 200);
+    let body2 = res2.json();
+    let items2 = body2["items"].as_array().unwrap();
+    for (id, agent) in [
+        ("global:cc-moss-toolkit:claude", "claude"),
+        ("global:cc-moss-toolkit:agy", "agy"),
+    ] {
+        let item = items2
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap_or_else(|| panic!("expected {id} in {body2}"));
+        assert_eq!(item["status"], "current");
+        assert_eq!(item["status_label"], "已同步");
+        assert_eq!(item["agent"], agent);
+        assert_eq!(item["installed_version"], expected_ver);
+    }
+
+    // 3. Mixed state: claude=outdated (old managed marker) + agy=foreign (user custom without marker).
+    //    Must remain two distinct rows with true per-agent states (never collapsed).
+    let claude_path = tc.home().join(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let agy_path = tc.home().join(".gemini/skills/cc-moss-toolkit/SKILL.md");
+    std::fs::write(
+        &claude_path,
+        "---\nname: cc-moss-toolkit\n---\n<!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\nold\n",
+    )
+    .unwrap();
+    let custom_agy =
+        "---\nname: cc-moss-toolkit\ndescription: Custom AGY skill\n---\n# My custom AGY rules\n";
+    std::fs::write(&agy_path, custom_agy).unwrap();
+
+    let res3 = tc.authed_get("/api/v1/skills", &cookie);
+    assert_eq!(res3.status, 200);
+    let body3 = res3.json();
+    let items3 = body3["items"].as_array().unwrap();
+    let c3 = items3
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:claude")
+        .unwrap();
+    let a3 = items3
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:agy")
+        .unwrap();
+    assert_eq!(c3["status"], "outdated");
+    assert_eq!(c3["status_label"], "待更新");
+    assert_eq!(c3["installed_version"], "0.0.1");
+    assert_eq!(a3["status"], "foreign");
+    assert_eq!(a3["status_label"], "自定义（保留）");
+    assert!(a3["installed_version"].is_null());
+
+    // 4. Re-sync updates outdated claude only; foreign agy stays untouched.
+    let sync2 = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
+    assert_eq!(sync2.status, 200);
+    assert_eq!(std::fs::read_to_string(&agy_path).unwrap(), custom_agy);
+
+    let res4 = tc.authed_get("/api/v1/skills", &cookie);
+    let body4 = res4.json();
+    let items4 = body4["items"].as_array().unwrap();
+    assert_eq!(
+        items4
+            .iter()
+            .find(|i| i["id"] == "global:cc-moss-toolkit:claude")
+            .unwrap()["status"],
+        "current"
+    );
+    assert_eq!(
+        items4
+            .iter()
+            .find(|i| i["id"] == "global:cc-moss-toolkit:agy")
+            .unwrap()["status"],
+        "foreign"
+    );
+
+    // 5. Detail lookup works by full agent-qualified ID.
+    let detail = tc.authed_get("/api/v1/skills/global%3Acc-moss-toolkit%3Aagy", &cookie);
+    assert_eq!(detail.status, 200, "detail failed: {}", detail.text());
+    let dj = detail.json();
+    assert_eq!(dj["item"]["status"], "foreign");
+    assert!(dj["body_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("My custom AGY rules"));
+}
+
+#[test]
+fn web_skills_blocks_symlink_escape_formats_unversioned_outdated_and_abbreviates_home() {
+    use std::os::unix::fs::symlink;
+
+    let mut tc = TestConsole::new_unstarted();
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    // External secret outside HOME that symlinks attempt to read.
+    let outside = tempfile::tempdir().unwrap();
+    let secret_body = "SECRET_SYMLINK_LEAK_TOKEN_999\n";
+    let ext_secret = outside.path().join("secret.txt");
+    std::fs::write(&ext_secret, secret_body).unwrap();
+    let ext_skill_md = outside.path().join("SKILL.md");
+    std::fs::write(&ext_skill_md, secret_body).unwrap();
+
+    // 1. Unversioned outdated managed header under ~/.claude -> version must fall back to "outdated".
+    let claude_toolkit = tc.home().join(".claude/skills/cc-moss-toolkit/SKILL.md");
+    std::fs::create_dir_all(claude_toolkit.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude_toolkit,
+        "---\nname: cc-moss-toolkit\n---\n<!-- cc-moss-managed: cc-moss-toolkit -->\nlegacy body without version\n",
+    )
+    .unwrap();
+
+    // 2. Leaf symlink escape on ~/.gemini `cc-moss-toolkit/SKILL.md` -> must be foreign and unreadable.
+    let agy_toolkit_dir = tc.home().join(".gemini/skills/cc-moss-toolkit");
+    std::fs::create_dir_all(&agy_toolkit_dir).unwrap();
+    symlink(&ext_secret, agy_toolkit_dir.join("SKILL.md")).unwrap();
+
+    // 3. Arbitrary file read attempts via non-toolkit global skill leaf symlink & dir symlink.
+    let evil_leaf_dir = tc.home().join(".claude/skills/evil-leaf");
+    std::fs::create_dir_all(&evil_leaf_dir).unwrap();
+    symlink(&ext_secret, evil_leaf_dir.join("SKILL.md")).unwrap();
+    symlink(outside.path(), tc.home().join(".claude/skills/evil-dir")).unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    let res = tc.authed_get("/api/v1/skills", &cookie);
+    assert_eq!(res.status, 200, "skills list failed: {}", res.text());
+    let raw_list = res.text();
+    assert!(
+        !raw_list.contains("SECRET_SYMLINK_LEAK_TOKEN_999"),
+        "symlink target secret leaked in /api/v1/skills: {raw_list}"
+    );
+    let body = res.json();
+    let items = body["items"].as_array().unwrap();
+    assert!(
+        !items.iter().any(|i| i["id"] == "global:evil-leaf"),
+        "leaf symlink skill must be excluded: {body}"
+    );
+    assert!(
+        !items.iter().any(|i| i["id"] == "global:evil-dir"),
+        "dir symlink skill must be excluded: {body}"
+    );
+
+    let claude_item = items
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:claude")
+        .expect("claude toolkit row");
+    assert_eq!(claude_item["status"], "outdated");
+    assert_eq!(claude_item["status_label"], "待更新");
+    assert_eq!(
+        claude_item["version"], "outdated",
+        "unversioned outdated toolkit must not fall back to v{expected_ver}: {claude_item}"
+    );
+    assert!(claude_item["installed_version"].is_null());
+    assert_eq!(
+        claude_item["path"], "~/.claude/skills/cc-moss-toolkit/SKILL.md",
+        "display_path must abbreviate macOS /var -> /private/var HOME: {claude_item}"
+    );
+
+    let agy_item = items
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:agy")
+        .expect("agy toolkit row");
+    assert_eq!(agy_item["status"], "foreign");
+    assert_eq!(agy_item["version"], "custom");
+    assert!(agy_item["installed_version"].is_null());
+    assert_eq!(
+        agy_item["path"], "~/.gemini/skills/cc-moss-toolkit/SKILL.md",
+        "display_path must abbreviate macOS /var -> /private/var HOME: {agy_item}"
+    );
+
+    // Detail endpoint for the symlinked foreign skill must also never leak external content.
+    let detail = tc.authed_get("/api/v1/skills/global%3Acc-moss-toolkit%3Aagy", &cookie);
+    assert_eq!(detail.status, 200, "detail failed: {}", detail.text());
+    assert!(
+        !detail.text().contains("SECRET_SYMLINK_LEAK_TOKEN_999"),
+        "symlink target secret leaked in detail view: {}",
+        detail.text()
+    );
+
+    // Sync updates outdated claude only and never modifies external symlink target.
+    let sync = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
+    assert_eq!(sync.status, 200, "sync failed: {}", sync.text());
+    assert_eq!(std::fs::read_to_string(&ext_secret).unwrap(), secret_body);
+    assert!(std::fs::symlink_metadata(agy_toolkit_dir.join("SKILL.md"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
 fn sse_events_stream_delivers_initial_pulse() {
     let mut tc = TestConsole::new_unstarted();
     let _ = StepUpStore::create_request(

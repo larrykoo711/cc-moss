@@ -59,6 +59,99 @@ import Testing
         }
         #expect(Date().timeIntervalSince(started) < 5)
     }
+
+    // MARK: - BoundedSubprocess (T3.2)
+
+    @Test func boundedSubprocessCapturesExitAndStderr() {
+        let outcome = BoundedSubprocess.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo bad >&2; exit 2"],
+            timeout: 5
+        )
+        #expect(outcome == .exited(status: 2, stderr: "bad\n"))
+    }
+
+    @Test func boundedSubprocessTerminatesHungChildOnTimeout() {
+        let started = Date()
+        let outcome = BoundedSubprocess.run(
+            executable: "/bin/sleep",
+            arguments: ["30"],
+            timeout: 0.3,
+            killGrace: 0.2
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        if case let .timedOut(seconds, _) = outcome {
+            #expect(seconds == 0.3)
+        } else {
+            Issue.record("Expected .timedOut, got \(outcome)")
+        }
+        #expect(elapsed < 2.0)
+    }
+
+    @Test func boundedSubprocessForceKillsChildIgnoringSigterm() {
+        let started = Date()
+        let outcome = BoundedSubprocess.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; exec /bin/sleep 30"],
+            timeout: 0.2,
+            killGrace: 0.2
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        if case let .timedOut(seconds, _) = outcome {
+            #expect(seconds == 0.2)
+        } else {
+            Issue.record("Expected .timedOut after SIGKILL fallback, got \(outcome)")
+        }
+        #expect(elapsed < 2.0)
+    }
+
+    @Test func boundedSubprocessHandlesMissingExecutable() {
+        let outcome = BoundedSubprocess.run(
+            executable: "/nonexistent/cc-moss-missing-binary",
+            arguments: [],
+            timeout: 2
+        )
+        if case let .launchFailed(message) = outcome {
+            #expect(!message.isEmpty)
+        } else {
+            Issue.record("Expected .launchFailed, got \(outcome)")
+        }
+    }
+
+    @Test func boundedSubprocessCapsLargeStderrWithoutCrashing() {
+        // Emit >128KB to stderr (more than double `maxStderrBytes`) and exit cleanly:
+        // reader thread must keep draining to EOF so the child never blocks on a full pipe,
+        // while capping retained memory to `BoundedSubprocess.maxStderrBytes`.
+        let outcome = BoundedSubprocess.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "head -c 140000 /dev/zero | tr '\\0' 'x' >&2"],
+            timeout: 5
+        )
+        if case let .exited(status, stderr) = outcome {
+            #expect(status == 0)
+            #expect(stderr.utf8.count == BoundedSubprocess.maxStderrBytes)
+        } else {
+            Issue.record("Expected .exited with capped stderr, got \(outcome)")
+        }
+    }
+
+    @Test func boundedSubprocessTimeoutPreservesPartialStderrWithoutClosingRace() {
+        let started = Date()
+        let outcome = BoundedSubprocess.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo partial-err >&2; exec /bin/sleep 30"],
+            timeout: 0.3,
+            killGrace: 0.2
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        if case let .timedOut(seconds, stderr) = outcome {
+            #expect(seconds == 0.3)
+            #expect(stderr.contains("partial-err"))
+        } else {
+            Issue.record("Expected .timedOut with partial stderr, got \(outcome)")
+        }
+        #expect(elapsed < 2.0)
+    }
 }
 
 /// Answers `ls --json` with canned output.

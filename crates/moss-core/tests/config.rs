@@ -142,6 +142,12 @@ mod setting {
                 "web.enabled",
                 "web.port",
                 "web.auto_open",
+                "restore.allowed_dirs",
+                "restore.denied_dirs",
+                "restore.bypass_policy",
+                "restore.extra_keep_flags",
+                "restore.drop_flags",
+                "multiplexer.backend",
                 "update.check"
             ]
         );
@@ -462,5 +468,294 @@ mod setting {
             config::get_setting(&parsed_cleared, "slack.owner_user_id"),
             Ok(String::new())
         );
+    }
+
+    #[test]
+    fn restore_config_defaults_validation_and_roundtrip() {
+        use moss_core::config::{BypassPolicy, RestoreConfig};
+        use moss_core::launch_args::HARD_DENIED_RESTORE_FLAGS;
+
+        // Defaults keep full backwards compatibility.
+        let def = Config::default();
+        assert_eq!(
+            def.restore,
+            RestoreConfig {
+                allowed_dirs: vec![],
+                denied_dirs: vec![],
+                bypass_policy: BypassPolicy::Allow,
+                extra_keep_flags: vec![],
+                drop_flags: vec![],
+            }
+        );
+        assert_eq!(
+            config::get_setting(&def, "restore.allowed_dirs"),
+            Ok(String::new())
+        );
+        assert_eq!(
+            config::get_setting(&def, "restore.denied_dirs"),
+            Ok(String::new())
+        );
+        assert_eq!(
+            config::get_setting(&def, "restore.bypass_policy"),
+            Ok("allow".into())
+        );
+        assert_eq!(
+            config::get_setting(&def, "restore.extra_keep_flags"),
+            Ok(String::new())
+        );
+        assert_eq!(
+            config::get_setting(&def, "restore.drop_flags"),
+            Ok(String::new())
+        );
+
+        // Comma-separated paths preserve spaces and deduplicate.
+        assert_eq!(
+            config::check_setting(
+                "restore.allowed_dirs",
+                " /Users/demo/My Projects , ~/Work Space , /Users/demo/My Projects "
+            ),
+            Ok("/Users/demo/My Projects,~/Work Space".into())
+        );
+        assert_eq!(
+            config::check_setting("restore.allowed_dirs", ""),
+            Ok(String::new())
+        );
+        assert_eq!(
+            config::check_setting("restore.denied_dirs", "~/Secrets Folder, /var/tmp/nope"),
+            Ok("~/Secrets Folder,/var/tmp/nope".into())
+        );
+
+        // Reject relative paths, `~other`, `..` components, and control characters.
+        for bad in [
+            "relative/path",
+            "./work",
+            "~other/work",
+            "/work/../etc",
+            "~/../etc",
+            "/work/..",
+            "/good,/bad/../escape",
+            "/work\n/evil",
+            "/work\x1b/ansi",
+        ] {
+            assert_eq!(
+                config::check_setting("restore.allowed_dirs", bad),
+                Err(SettingError::BadValue(config::RESTORE_DIRS)),
+                "allowed_dirs must reject {bad:?}"
+            );
+            assert_eq!(
+                config::check_setting("restore.denied_dirs", bad),
+                Err(SettingError::BadValue(config::RESTORE_DIRS)),
+                "denied_dirs must reject {bad:?}"
+            );
+        }
+
+        // bypass_policy validation (case-insensitive).
+        for (raw, want) in [
+            ("allow", "allow"),
+            (" STRIP ", "strip"),
+            ("Only_In_Sandbox", "only_in_sandbox"),
+        ] {
+            assert_eq!(
+                config::check_setting("restore.bypass_policy", raw),
+                Ok(want.into())
+            );
+        }
+        for bad in ["never", "sandbox", "true", ""] {
+            assert_eq!(
+                config::check_setting("restore.bypass_policy", bad),
+                Err(SettingError::BadValue(config::BYPASS_POLICIES)),
+                "bypass_policy must reject {bad:?}"
+            );
+        }
+
+        // extra_keep_flags rejects EVERY hard-denied flag, malformed flags, inline `=`, and control chars.
+        assert_eq!(
+            config::check_setting("restore.extra_keep_flags", "--verbose, --max-turns"),
+            Ok("--verbose,--max-turns".into())
+        );
+        assert_eq!(
+            config::check_setting("restore.extra_keep_flags", ""),
+            Ok(String::new())
+        );
+        for denied in HARD_DENIED_RESTORE_FLAGS {
+            assert_eq!(
+                config::check_setting("restore.extra_keep_flags", denied),
+                Err(SettingError::BadValue(config::RESTORE_EXTRA_KEEP_FLAGS)),
+                "extra_keep_flags must reject hard-denied flag {denied:?}"
+            );
+        }
+        for bad in [
+            "verbose",
+            "-",
+            "--",
+            "--max-turns=5",
+            "-cp",
+            "--verbose\n",
+            "--verbose,--mcp-config",
+        ] {
+            assert_eq!(
+                config::check_setting("restore.extra_keep_flags", bad),
+                Err(SettingError::BadValue(config::RESTORE_EXTRA_KEEP_FLAGS)),
+                "extra_keep_flags must reject {bad:?}"
+            );
+        }
+
+        // drop_flags accepts valid `-...` flags (including bypass / built-in flags) and rejects invalid tokens.
+        assert_eq!(
+            config::check_setting(
+                "restore.drop_flags",
+                "--add-dir, --dangerously-skip-permissions"
+            ),
+            Ok("--add-dir,--dangerously-skip-permissions".into())
+        );
+        for bad in ["add-dir", "-", "--", "--add-dir=/foo", "--add-dir\n"] {
+            assert_eq!(
+                config::check_setting("restore.drop_flags", bad),
+                Err(SettingError::BadValue(config::RESTORE_DROP_FLAGS)),
+                "drop_flags must reject {bad:?}"
+            );
+        }
+
+        // Full round-trip: check_setting -> set_in_text -> TOML parse -> get_setting.
+        let mut text = String::new();
+        for (k, v) in [
+            (
+                "restore.allowed_dirs",
+                "/Users/demo/My Projects, ~/Work Space",
+            ),
+            ("restore.denied_dirs", "/Users/demo/My Projects/Private Key"),
+            ("restore.bypass_policy", "only_in_sandbox"),
+            ("restore.extra_keep_flags", "--verbose, --max-turns"),
+            ("restore.drop_flags", "--add-dir, --agent"),
+        ] {
+            let checked = config::check_setting(k, v).unwrap();
+            text = config::set_in_text(&text, k, &checked).unwrap();
+        }
+        assert!(
+            text.contains(r#"allowed_dirs = ["/Users/demo/My Projects", "~/Work Space"]"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"denied_dirs = ["/Users/demo/My Projects/Private Key"]"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"bypass_policy = "only_in_sandbox""#),
+            "{text}"
+        );
+
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.restore.allowed_dirs,
+            vec!["/Users/demo/My Projects", "~/Work Space"]
+        );
+        assert_eq!(
+            parsed.restore.denied_dirs,
+            vec!["/Users/demo/My Projects/Private Key"]
+        );
+        assert_eq!(parsed.restore.bypass_policy, BypassPolicy::OnlyInSandbox);
+        assert_eq!(
+            parsed.restore.extra_keep_flags,
+            vec!["--verbose", "--max-turns"]
+        );
+        assert_eq!(parsed.restore.drop_flags, vec!["--add-dir", "--agent"]);
+
+        assert_eq!(
+            config::get_setting(&parsed, "restore.allowed_dirs"),
+            Ok("/Users/demo/My Projects,~/Work Space".into())
+        );
+        assert_eq!(
+            config::get_setting(&parsed, "restore.denied_dirs"),
+            Ok("/Users/demo/My Projects/Private Key".into())
+        );
+        assert_eq!(
+            config::get_setting(&parsed, "restore.bypass_policy"),
+            Ok("only_in_sandbox".into())
+        );
+        assert_eq!(
+            config::get_setting(&parsed, "restore.extra_keep_flags"),
+            Ok("--verbose,--max-turns".into())
+        );
+        assert_eq!(
+            config::get_setting(&parsed, "restore.drop_flags"),
+            Ok("--add-dir,--agent".into())
+        );
+
+        // Clearing lists writes empty TOML arrays and round-trips to empty Vecs.
+        let cleared = config::set_in_text(&text, "restore.allowed_dirs", "").unwrap();
+        let cleared = config::set_in_text(&cleared, "restore.extra_keep_flags", "").unwrap();
+        let parsed_cleared: Config = toml::from_str(&cleared).unwrap();
+        assert!(parsed_cleared.restore.allowed_dirs.is_empty());
+        assert!(parsed_cleared.restore.extra_keep_flags.is_empty());
+    }
+
+    #[test]
+    fn multiplexer_config_defaults_validation_and_roundtrip() {
+        use moss_core::config::{HostConfig, MultiplexerConfig};
+        use moss_core::host::BackendKind;
+
+        let def = Config::default();
+        assert_eq!(
+            def.multiplexer,
+            MultiplexerConfig {
+                backend: BackendKind::Tmux,
+                rex_server: None,
+            }
+        );
+        assert_eq!(
+            config::get_setting(&def, "multiplexer.backend"),
+            Ok("tmux".into())
+        );
+
+        // Case-insensitive validation and rejection of unknown backends.
+        assert_eq!(
+            config::check_setting("multiplexer.backend", " REX "),
+            Ok("rex".into())
+        );
+        assert_eq!(
+            config::check_setting("multiplexer.backend", "Tmux"),
+            Ok("tmux".into())
+        );
+        for bad in ["", "screen", "zellij", "wezterm"] {
+            assert_eq!(
+                config::check_setting("multiplexer.backend", bad),
+                Err(SettingError::BadValue(config::MULTIPLEXER_BACKENDS)),
+                "multiplexer.backend must reject {bad:?}"
+            );
+        }
+
+        // Round-trip via set_in_text without disturbing [host] or comments.
+        let initial = "[host]\nprevent_sleep = true\nauto_restore_limit = 4\n";
+        let checked = config::check_setting("multiplexer.backend", "rex").unwrap();
+        let updated = config::set_in_text(initial, "multiplexer.backend", &checked).unwrap();
+        assert!(
+            updated.contains("[multiplexer]\nbackend = \"rex\""),
+            "{updated}"
+        );
+        let parsed: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed.multiplexer.backend, BackendKind::Rex);
+        assert_eq!(parsed.multiplexer.rex_server, None);
+        assert_eq!(
+            parsed.host,
+            HostConfig {
+                prevent_sleep: true,
+                auto_restore_on_boot: false,
+                auto_restore_limit: 4,
+            }
+        );
+        assert_eq!(
+            config::get_setting(&parsed, "multiplexer.backend"),
+            Ok("rex".into())
+        );
+
+        // Blank rex_server normalizes to None; non-empty server label is trimmed and preserved.
+        let blank_srv: Config =
+            toml::from_str("[multiplexer]\nbackend = \"rex\"\nrex_server = \"   \"\n").unwrap();
+        assert_eq!(blank_srv.multiplexer.backend, BackendKind::Rex);
+        assert_eq!(blank_srv.multiplexer.rex_server, None);
+
+        let named_srv: Config =
+            toml::from_str("[multiplexer]\nbackend = \"rex\"\nrex_server = \"  lab  \"\n").unwrap();
+        assert_eq!(named_srv.multiplexer.rex_server.as_deref(), Some("lab"));
     }
 }

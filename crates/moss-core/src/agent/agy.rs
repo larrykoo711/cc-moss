@@ -242,6 +242,8 @@ pub struct AgyConversationSummary {
     pub last_modified_time: Option<i64>,
     pub workspace: Option<String>,
     pub preview: Option<String>,
+    /// Direct parent conversation ID (`parent_conversation_id`), when present.
+    pub parent_id: Option<String>,
     pub is_subagent: bool,
 }
 
@@ -465,10 +467,26 @@ pub fn ended_with_explicit_exit_since(
     }
 }
 
+/// Conversation summaries loaded from `conversation_summaries.db` together with
+/// schema metadata indicating whether `parent_conversation_id` is available.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgySummarySnapshot {
+    pub summaries: Vec<AgyConversationSummary>,
+    /// True when the `conversation_summaries` table includes the
+    /// `parent_conversation_id` column (false for legacy AGY DB schemas).
+    pub has_parent_column: bool,
+}
+
 /// Read conversation summaries from `conversation_summaries.db` in strict
 /// read-only mode. Returns an empty list if the DB file or table does not exist.
 pub fn read_conversation_summaries(db_path: &Path) -> Result<Vec<AgyConversationSummary>> {
-    read_summaries_filtered(db_path, None)
+    read_summaries_filtered_snapshot(db_path, None).map(|snap| snap.summaries)
+}
+
+/// Read conversation summaries along with schema capability flags from
+/// `conversation_summaries.db` in strict read-only mode.
+pub fn read_conversation_summaries_snapshot(db_path: &Path) -> Result<AgySummarySnapshot> {
+    read_summaries_filtered_snapshot(db_path, None)
 }
 
 /// Fast single-row lookup in `conversation_summaries.db` (strict read-only).
@@ -476,18 +494,19 @@ pub fn read_summary_by_id(db_path: &Path, conversation_id: &str) -> Option<AgyCo
     if !safe_conversation_id(conversation_id) {
         return None;
     }
-    read_summaries_filtered(db_path, Some(conversation_id))
+    read_summaries_filtered_snapshot(db_path, Some(conversation_id))
         .ok()?
+        .summaries
         .into_iter()
         .next()
 }
 
-fn read_summaries_filtered(
+fn read_summaries_filtered_snapshot(
     db_path: &Path,
     only_id: Option<&str>,
-) -> Result<Vec<AgyConversationSummary>> {
+) -> Result<AgySummarySnapshot> {
     if !db_path.exists() {
-        return Ok(Vec::new());
+        return Ok(AgySummarySnapshot::default());
     }
     let conn = Connection::open_with_flags(
         db_path,
@@ -503,9 +522,10 @@ fn read_summaries_filtered(
         names.filter_map(Result::ok).collect()
     };
     if cols.is_empty() {
-        return Ok(Vec::new());
+        return Ok(AgySummarySnapshot::default());
     }
 
+    let has_parent_column = cols.contains("parent_conversation_id");
     let ws_expr = if cols.contains("workspace_uris") {
         "COALESCE(workspace_uris, '')"
     } else {
@@ -516,7 +536,7 @@ fn read_summaries_filtered(
     } else {
         "''"
     };
-    let parent_expr = if cols.contains("parent_conversation_id") {
+    let parent_expr = if has_parent_column {
         "COALESCE(parent_conversation_id, '')"
     } else {
         "''"
@@ -566,8 +586,13 @@ fn read_summaries_filtered(
         let last_modified_time = parse_sqlite_timestamp(r.get_ref(5)?);
         let ws_raw: String = r.get(6)?;
         let preview_raw: String = r.get(7)?;
-        let parent_id: String = r.get(8)?;
+        let parent_raw: String = r.get(8)?;
         let nesting_depth: i64 = r.get(9)?;
+        let parent_id = {
+            let t = parent_raw.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let is_subagent = parent_id.is_some() || nesting_depth > 0;
         Ok(AgyConversationSummary {
             conversation_id,
             title,
@@ -581,7 +606,8 @@ fn read_summaries_filtered(
                 let t = preview_raw.trim();
                 (!t.is_empty()).then(|| t.to_string())
             },
-            is_subagent: !parent_id.trim().is_empty() || nesting_depth > 0,
+            parent_id,
+            is_subagent,
         })
     };
     let rows = match only_id {
@@ -592,7 +618,10 @@ fn read_summaries_filtered(
             .query_map([], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
-    Ok(rows)
+    Ok(AgySummarySnapshot {
+        summaries: rows,
+        has_parent_column,
+    })
 }
 
 /// Extract the first local filesystem path from AGY's `workspace_uris` JSON

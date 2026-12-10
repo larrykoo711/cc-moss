@@ -390,6 +390,7 @@ struct MossSessionCardView: View {
     /// `alone`: the whole line, so it starts with a capital.
     static func nowText(_ s: Session, alone: Bool = false) -> String {
         switch s.state {
+        case .needsYou: alone ? L.t("Needs you now", "现在需要你") : L.t("needs you now", "现在需要你")
         case .working: alone ? L.t("Working now", "现在在干活") : L.t("working now", "现在在干活")
         case .waiting: alone ? L.t("Idle now", "现在空闲") : L.t("idle now", "现在空闲")
         case .interrupted: alone ? L.t("Stopped now", "现在断了") : L.t("stopped now", "现在断了")
@@ -407,14 +408,14 @@ struct MossSessionCardView: View {
 
     /// Its state's colour: brand while it needs you.
     private var stateColor: Color {
-        session.needsYou || card.waiting?.reason == .permission || card.waiting?.reason == .question
+        card.waiting?.reason == .permission || card.waiting?.reason == .question
             ? Theme.brand : Theme.color(session.state)
     }
 
     private var stateIcon: some View {
-        let color = session.isArchived ? Color.gray : session.needsYou ? Theme.brand : Theme.color(session.state)
+        let color = session.isArchived ? Color.gray : Theme.color(session.state)
         let label = session.isArchived ? L.t("Archived", "已归档")
-            : session.needsYou ? L.t("Needs you", "需要你确认") : session.state.label
+            : (session.attentionHint ?? session.state.label)
         return ZStack {
             RoundedRectangle(cornerRadius: 5)
                 .fill(color.opacity(scheme == .dark ? 0.22 : 0.14))
@@ -422,10 +423,10 @@ struct MossSessionCardView: View {
                 Image(systemName: Icons.archive)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(color)
-            } else if session.state == .working && !session.needsYou {
+            } else if session.state == .working {
                 WorkingRing().scaleEffect(0.85)
             } else {
-                Image(systemName: session.needsYou ? Icons.needsYou : Icons.state(session.state))
+                Image(systemName: Icons.state(session.state))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(color)
             }

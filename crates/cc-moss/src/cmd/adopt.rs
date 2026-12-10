@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use moss_core::config::Config;
+use moss_core::host::BackendKind;
 use moss_core::proc::{self, Liveness};
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
@@ -29,6 +30,7 @@ pub enum Refusal {
     Moss,
     NotRunning,
     InTmux,
+    InRex,
     Busy,
     /// Its recorded process is not that Claude Code any more (or cannot be
     /// told).
@@ -44,6 +46,7 @@ impl Refusal {
             Refusal::Moss => "moss",
             Refusal::NotRunning => "not-running",
             Refusal::InTmux => "in-tmux",
+            Refusal::InRex => "in-rex",
             Refusal::Busy => "busy",
             Refusal::NotItsProcess => "not-its-process",
             Refusal::Background => "background",
@@ -59,6 +62,11 @@ impl Refusal {
             )
             .into(),
             Refusal::InTmux => tr!("It is in tmux already.", "它已经在 tmux 里了。").into(),
+            Refusal::InRex => tr!(
+                "It is already hosted in Rex.",
+                "它已经在 Rex 里托管运行了。"
+            )
+            .into(),
             Refusal::Busy => tr!(
                 "It's working; move it when this turn is done.",
                 "它正在干活，等这一轮做完再移。"
@@ -91,6 +99,9 @@ pub fn refusal(
     }
     if status != Status::Running {
         return Some(Refusal::NotRunning);
+    }
+    if slot.backend == BackendKind::Rex {
+        return Some(Refusal::InRex);
     }
     if slot.tmux.is_some() {
         return Some(Refusal::InTmux);
@@ -159,7 +170,7 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
     let status = crate::reconcile::slot_effective_status(&slot);
     let background = slot.agent == "claude"
         && status == Status::Running
-        && slot.tmux.is_none()
+        && slot.resolved_host_handle().is_none()
         && super::attach::background_job(&slot).is_some();
     let refused = if background && !slot.is_moss() {
         Some(Refusal::Background)
@@ -201,7 +212,7 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
         );
         return Ok(false);
     }
-    let working = match super::working_directory::for_slot(&slot) {
+    let working = match working_directory_for_adopt(&slot) {
         Ok(working) => working,
         Err(error) => {
             say(
@@ -371,6 +382,24 @@ pub fn run(name: &str, json_out: bool, dry_run: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Validate `slot.cwd` with `[restore]` directory rules enforced BEFORE
+/// sending `SIGTERM` (and during `--dry-run`) so `adopt` never kills a live
+/// session whose directory would then be rejected by [`Launcher::launch`].
+fn working_directory_for_adopt(
+    slot: &Slot,
+) -> Result<moss_core::working_directory::ValidatedWorkingDirectory> {
+    let context = if slot.agent == "agy" {
+        super::working_directory::agy_context()?
+    } else {
+        super::working_directory::context_for_source(&super::working_directory::source(slot))?
+    }
+    .with_restore_rules();
+    Ok(moss_core::working_directory::check(
+        Path::new(&slot.cwd),
+        &context,
+    )?)
+}
+
 /// One line in `<state>/audit.jsonl`.
 fn audit(slot: &Slot, outcome: &str, message: &str) {
     let line = json!({
@@ -416,6 +445,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 

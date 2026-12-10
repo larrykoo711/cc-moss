@@ -12,10 +12,13 @@ struct PanelView: View {
     /// Unmount the heavy panel subtree while the menu bar window is ordered out
     /// so background model updates never re-diff hidden SwiftUI views.
     var hibernateWhenHidden = false
+    /// Optional observer used by off-screen keyboard probes (`Render.swift`) to inspect menu state.
+    var onMenuChange: ((PanelMenu?) -> Void)? = nil
     @FocusState private var searchFocused: Bool
     @FocusState private var replyFocused: Bool
-    /// The open menu: one session's, or cc-moss's own.
+    /// The open menu: one session's, cc-moss's own, or the searchable command palette.
     @State var menu: PanelMenu?
+    @State private var previousFocus: PreviousFocus = .none
     @State private var toast: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openWindow) private var openWindow
@@ -40,10 +43,25 @@ struct PanelView: View {
     /// Hover waits while the list scrolls (user 2026-10-18).
     @State private var hoverGate = HoverGate()
 
+    private enum PreviousFocus: Equatable {
+        case search
+        case reply
+        case mossInput
+        case none
+    }
+
+    private var isPaletteOpen: Bool {
+        if case .palette = menu { true } else { false }
+    }
+
+    private var isModalFormOpen: Bool {
+        model.form != nil || model.closeGate.asking || model.endArchiveGate.asking
+    }
+
     /// Search field takes keyboard focus only on the Sessions page when no modal form,
-    /// inline reply line, or provider recovery card owns input.
+    /// command palette, inline reply line, or provider recovery card owns input.
     private var shouldFocusSearch: Bool {
-        model.page == .sessions && model.form == nil && model.replyOpenID == nil && model.providerPlanID == nil
+        model.page == .sessions && model.form == nil && model.replyOpenID == nil && model.providerPlanID == nil && !isPaletteOpen
     }
 
     var body: some View {
@@ -75,30 +93,79 @@ struct PanelView: View {
 
     private var panel: some View {
         HStack(spacing: 0) {
-            NavRail(model: model, openWebConsole: openWebConsole, appMenu: { toggleMenu(.app) }, appMenuOpen: menu == .app)
+            NavRail(
+                model: model,
+                selectPage: { target in
+                    guard !imeComposing(), !isModalFormOpen, !isPaletteOpen else { return }
+                    closeMenu(restoreFocus: false)
+                    switch target {
+                    case .sessions: model.page = .sessions
+                    case .queue: model.showQueue()
+                    case .moss: model.showMoss()
+                    }
+                },
+                openWebConsole: {
+                    guard !imeComposing(), !isModalFormOpen, !isPaletteOpen else { return }
+                    openWebConsole()
+                },
+                openSettings: {
+                    guard !imeComposing() else { return }
+                    closeMenu(restoreFocus: false)
+                    showSettings()
+                },
+                appMenu: { toggleMenu(.app) },
+                appMenuOpen: menu == .app
+            )
             page
         }
         .frame(width: Theme.panelWidth, height: model.panelHeight)
+        .background(KeyPanelBridge(onKeyCommand: handleKeyEvent, onCancel: handlePanelCancel))
         .overlayPreferenceValue(MenuAnchorKey.self) { anchor in
             if let menu {
-                // Opened without a click (screenshots start with it open): build the items now.
-                let sections = menuSections.isEmpty ? sections(for: menu) : menuSections
-                GeometryReader { geo in
-                    ZStack(alignment: .topLeading) {
-                        // A click anywhere else closes it, as a menu does: a button,
-                        // since tap gestures don't fire here once the panel has
-                        // the keyboard, and over the whole panel, rail included.
-                        Button { closeMenu() } label: { Color.clear.contentShape(Rectangle()) }
+                if case let .palette(mode) = menu {
+                    GeometryReader { _ in
+                        let paletteWidth = CommandPaletteView.width(for: mode)
+                        let x = Theme.railWidth + (Theme.pageWidth - paletteWidth) / 2
+                        ZStack(alignment: .topLeading) {
+                            Button { closeMenu() } label: {
+                                Color.black.opacity(scheme == .dark ? 0.22 : 0.08)
+                                    .contentShape(Rectangle())
+                            }
                             .buttonStyle(.plain)
                             .focusable(false)
-                        ActionsMenu(sections: sections, highlighted: $menuIndex) { closeMenu() }
-                            .offset(menuOffset(menu, sections: sections, row: anchor.map { geo[$0] }, in: geo.size))
+                            CommandPaletteView(
+                                mode: mode,
+                                sessionTitle: paletteSession(for: mode)?.title,
+                                contextEntries: contextPaletteEntries(for: mode),
+                                globalEntries: globalPaletteEntries(),
+                                onClose: { closeMenu() }
+                            )
+                            .offset(x: x, y: 44)
+                        }
                     }
+                    .transition(.opacity)
+                } else {
+                    // Opened without a click (screenshots start with it open): build the items now.
+                    let sections = menuSections.isEmpty ? sections(for: menu) : menuSections
+                    GeometryReader { geo in
+                        ZStack(alignment: .topLeading) {
+                            // A click anywhere else closes it, as a menu does: a button,
+                            // since tap gestures don't fire here once the panel has
+                            // the keyboard, and over the whole panel, rail included.
+                            Button { closeMenu() } label: { Color.clear.contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                            ActionsMenu(sections: sections, highlighted: $menuIndex) { closeMenu() }
+                                .offset(menuOffset(menu, sections: sections, row: anchor.map { geo[$0] }, in: geo.size))
+                        }
+                    }
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
             }
         }
         .background(Theme.surface(scheme))
+        .onAppear { onMenuChange?(menu) }
+        .onChange(of: menu) { _, next in onMenuChange?(next) }
         .onChange(of: model.queueItems.isEmpty) { _, empty in if empty { model.askQueue.emptied() } }
         .onChange(of: model.providerPlanID) { _, _ in searchFocused = shouldFocusSearch }
         .onChange(of: model.page) { _, page in
@@ -376,8 +443,8 @@ struct PanelView: View {
                 command: "cc-moss new my-first-session",
                 copy: copy
             )
-        case .ready where !model.searching && model.projects.isEmpty && model.olderShown.isEmpty && model.pinnedShown.isEmpty
-            && model.archivedShown.isEmpty:
+        case .ready where !model.searching && model.projects.isEmpty && model.needsYouShown.isEmpty
+            && model.olderShown.isEmpty && model.pinnedShown.isEmpty && model.archivedShown.isEmpty:
             VStack(spacing: 6) {
                 Text(L.t("Nothing matches", "没有对得上的会话"))
                     .font(.system(size: 13, weight: .medium))
@@ -399,6 +466,7 @@ struct PanelView: View {
                     ForEach(model.listItems) { item in
                         switch item {
                         case .pinnedHeader: PinnedHeader()
+                        case let .needsYouHeader(count): NeedsYouHeader(count: count)
                         case let .projectHeader(project): SectionHeader(project: project)
                         case .olderHeader: OlderGroupHeader(model: model)
                         case let .row(s, pinned): row(s, pinned: pinned)
@@ -538,7 +606,7 @@ struct PanelView: View {
                        pin: s.isMoss || s.isArchived ? nil : { model.togglePin(s) },
                        restoring: (s.state == .interrupted || closed) && model.restoreFlow.isRunning(s.id),
                        highlight: hit?.nameRanges ?? [],
-                       folder: hit.map { _ in Self.folderName(s) },
+                       folder: (hit != nil || (!pinned && !closed && !s.isArchived && s.state == .needsYou)) ? Self.folderName(s) : nil,
                        reason: hit?.reason.map(Self.reasonText),
                        progress: moving ? L.t("Moving into tmux…", "正在移进 tmux…")
                            : model.restoreFlow.starting[s.id]?.recoveryNotice,
@@ -838,6 +906,154 @@ struct PanelView: View {
             // Moss is pinned already, above everything; archived ones aren't in the list.
             if !s.isMoss && !s.isArchived { sections.append([pinAction(for: s)]) }
             return sections
+        case .palette:
+            return []
+        }
+    }
+
+    // MARK: Command Palette
+
+    private func paletteSession(for mode: CommandPaletteMode) -> Session? {
+        guard case let .context(id) = mode else { return nil }
+        return model.sessions.first(where: { $0.id == id })
+            ?? model.archived.first(where: { $0.id == id })
+            ?? model.moss.flatMap { $0.id == id ? $0 : nil }
+    }
+
+    private func contextPaletteEntries(for mode: CommandPaletteMode) -> [PaletteEntry] {
+        guard let s = paletteSession(for: mode) else { return [] }
+        let rowActions = RowActions(s, hopeless: model.restoreIsHopeless(s))
+        var entries: [PaletteEntry] = rowActions.all.flatMap { $0 }.map { kind in
+            let a = action(kind, for: s)
+            return PaletteEntry(
+                descriptor: CommandDescriptor(
+                    id: .sessionAction(kind),
+                    group: .session,
+                    title: a.title,
+                    icon: a.icon,
+                    shortcut: a.shortcut,
+                    keywords: Self.keywords(for: kind),
+                    disabled: a.disabled,
+                    blocksInteraction: a.blocksInteraction,
+                    help: a.help
+                ),
+                image: a.image,
+                perform: a.perform
+            )
+        }
+        if !s.isMoss && !s.isArchived {
+            let p = pinAction(for: s)
+            entries.append(PaletteEntry(
+                descriptor: CommandDescriptor(
+                    id: .sessionPin,
+                    group: .session,
+                    title: p.title,
+                    icon: p.icon,
+                    shortcut: p.shortcut,
+                    keywords: ["pin", "unpin", "top", "置顶", "取消置顶"]
+                ),
+                perform: p.perform
+            ))
+        }
+        return entries
+    }
+
+    private func globalPaletteEntries() -> [PaletteEntry] {
+        let endArchivable = model.selected.flatMap { Archive.endAllowed($0) ? $0 : nil }
+        let webAvail = model.webConsoleAvailability
+        let pageIndex: Int = switch model.page {
+        case .sessions: 0
+        case .queue: 1
+        case .moss: 2
+        }
+        let ctx = CommandCatalogContext(
+            phaseReady: model.phase == .ready,
+            cliAvailable: model.client != nil,
+            needsYouCount: model.allNeedsYou.count,
+            restorableCount: model.restoreGroups.recent.count,
+            restoreInFlight: model.restoreFlow.busy,
+            endArchivableSessionTitle: endArchivable?.title,
+            webConsoleEnabled: webAvail.enabled,
+            webConsoleReason: CommandRegistry.plainWebConsoleReason(
+                status: model.mossDesk.status,
+                cliAvailable: model.client != nil
+            ),
+            isHostMode: model.isMossHostMode,
+            canOpenMoss: model.canOpenMoss,
+            currentDefaultAgent: model.defaultAgent,
+            switchingDefaultAgent: model.switchingDefaultAgent,
+            syncingToolkitSkills: model.syncingToolkitSkills,
+            queueCount: model.queueCount,
+            currentPage: pageIndex
+        )
+        return CommandRegistry.globalCommands(context: ctx).map { descriptor in
+            PaletteEntry(descriptor: descriptor) {
+                executeGlobalCommand(descriptor.id, endArchivable: endArchivable)
+            }
+        }
+    }
+
+    private func executeGlobalCommand(_ id: CommandID, endArchivable: Session?) {
+        switch id {
+        case .nextNeedsYou:
+            model.jumpToNextNeedsYou()
+        case .newSession:
+            if model.phase == .ready { model.startNewSession() }
+        case .restoreAll:
+            model.restoreAll()
+        case .endAndArchive:
+            if let s = endArchivable { model.askToEndAndArchive(s) }
+        case .openWebConsole:
+            openWebConsole()
+        case .openMossTerminal:
+            openMossInTerminal()
+        case .switchDefaultAgent:
+            model.switchDefaultAgent()
+        case .syncSkills:
+            model.syncToolkitSkills()
+        case .refresh:
+            model.refresh()
+        case .goSessions:
+            model.page = .sessions
+        case .goQueue:
+            model.showQueue()
+        case .goMoss:
+            model.showMoss()
+        case .openSettings:
+            showSettings()
+        case .sessionAction, .sessionPin:
+            break
+        }
+    }
+
+    private func openMossInTerminal() {
+        let onOpened: @MainActor (Bool) -> Void = { opened in
+            if opened { closePanel() }
+        }
+        if model.canOpenMoss {
+            model.openMoss(done: onOpened)
+        } else {
+            model.openMossWindow(done: onOpened)
+        }
+    }
+
+    private static func keywords(for action: RowAction) -> [String] {
+        switch action {
+        case .open: ["open", "terminal", "attach", "打开", "终端"]
+        case .bringBack: ["restore", "bring back", "recover", "找回", "恢复"]
+        case .stopReminding, .close: ["dismiss", "close", "stop", "不再提醒", "关闭"]
+        case .message: ["message", "send", "reply", "发消息", "回复"]
+        case .rename: ["rename", "name", "重命名", "改名"]
+        case .note: ["note", "memo", "便条", "备注"]
+        case .copyCommand, .copyRestoreCommand: ["copy", "command", "复制", "命令"]
+        case .copyPath: ["copy", "path", "folder", "复制", "路径", "文件夹"]
+        case .adopt: ["adopt", "move", "移进"]
+        case .archive: ["archive", "归档"]
+        case .endAndArchive: ["end", "archive", "stop", "结束", "归档"]
+        case .unarchive: ["unarchive", "bring back", "拿回来", "恢复"]
+        case .cleanUp: ["clean", "delete", "trash", "清理", "删除"]
+        case .restart: ["restart", "reopen", "重开", "重启"]
+        case .providerPlan: ["model", "provider", "模型", "渠道"]
         }
     }
 
@@ -855,7 +1071,37 @@ struct PanelView: View {
         if dropPointer { pointerRowID = nil }
     }
 
+    private func captureFocusBeforePalette() {
+        if replyFocused || (model.page == .sessions && model.replyOpenID != nil) {
+            previousFocus = .reply
+        } else if searchFocused || shouldFocusSearch {
+            previousFocus = .search
+        } else if model.page == .moss && model.mossTyping && !model.isMossHostMode {
+            previousFocus = .mossInput
+        } else {
+            previousFocus = .none
+        }
+    }
+
+    private func openPalette(_ mode: CommandPaletteMode) {
+        if menu == .palette(mode) {
+            closeMenu()
+            return
+        }
+        if !isPaletteOpen {
+            captureFocusBeforePalette()
+        }
+        clearRowHover()
+        menuSections = []
+        menuIndex = nil
+        menu = .palette(mode)
+    }
+
     private func openMenu(_ next: PanelMenu, keyboard: Bool = false) {
+        if case let .palette(mode) = next {
+            openPalette(mode)
+            return
+        }
         clearRowHover()
         menuSections = sections(for: next)
         menuIndex = keyboard ? 0 : nil
@@ -866,19 +1112,46 @@ struct PanelView: View {
         if menu == next { closeMenu() } else { openMenu(next, keyboard: keyboard) }
     }
 
-    private func closeMenu() {
+    private func closeMenu(restoreFocus: Bool = true) {
+        let wasPalette = isPaletteOpen
+        let targetFocus = previousFocus
         menu = nil
         menuIndex = nil
         menuSections = []
+        if wasPalette {
+            previousFocus = .none
+        }
+        guard wasPalette && restoreFocus else { return }
+        DispatchQueue.main.async {
+            switch targetFocus {
+            case .reply:
+                if model.page == .sessions && model.replyOpenID != nil && !isModalFormOpen {
+                    replyFocused = true
+                }
+            case .search:
+                if shouldFocusSearch { searchFocused = true }
+            case .mossInput:
+                if model.page == .moss && model.mossTyping && !model.isMossHostMode && !isModalFormOpen {
+                    model.mossInputFocusTick += 1
+                }
+            case .none:
+                break
+            }
+        }
     }
 
-    /// ⌘K: everything for the selected session, at its row.
+    /// ⌘K: searchable context actions for the selected session, or global palette if none.
     private func commandK() {
-        if let s = model.selected, model.phase == .ready {
-            toggleMenu(.session(s.id, full: true), keyboard: true)
+        if model.page == .sessions, model.phase == .ready, let s = model.selected {
+            openPalette(.context(sessionID: s.id))
         } else {
-            toggleMenu(.app, keyboard: true)
+            openPalette(.global)
         }
+    }
+
+    /// ⌘⇧P: searchable panel-wide global command palette.
+    private func commandShiftP() {
+        openPalette(.global)
     }
 
     private func moveInMenu(_ step: Int) {
@@ -1000,37 +1273,210 @@ struct PanelView: View {
         }
     }
 
-    private func shortcut(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.contains(.command) else { return .ignored }
-        switch press.characters.lowercased() {
-        case "k": commandK()
-        case "r": model.refresh()
-        case "p":
-            if let s = model.selected, !s.isMoss, model.page == .sessions { model.togglePin(s) }
-        case "n" where model.phase == .ready: model.startNewSession()
-        case "e":
-            // Say something to the session; one that can't take input gets a note instead.
-            if let s = model.selected, model.phase == .ready {
+    private func handlePanelCancel() -> Bool {
+        if menu != nil {
+            closeMenu()
+            return true
+        }
+        if isModalFormOpen {
+            dismissForm()
+            return true
+        }
+        if model.providerPlanID != nil {
+            model.providerPlanID = nil
+            return true
+        }
+        if model.mentionHover != nil {
+            model.resetMentionHover()
+            return true
+        }
+        return false
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let keyPanel = event.window as? KeyPanel
+        let composing = keyPanel?.isIMEComposing ?? imeComposing()
+        let textState = keyPanel?.textInputState ?? (focused: false, hasSelection: false)
+        var mods: ShortcutModifiers = []
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) { mods.insert(.command) }
+        if flags.contains(.shift) { mods.insert(.shift) }
+        if flags.contains(.option) { mods.insert(.option) }
+        if flags.contains(.control) { mods.insert(.control) }
+        let context = PanelKeyContext(
+            imeComposing: composing,
+            textInputFocused: textState.focused,
+            textHasSelection: textState.hasSelection,
+            paletteOpen: isPaletteOpen,
+            modalFormOpen: isModalFormOpen,
+            onSessionsPage: model.page == .sessions,
+            phaseReady: model.phase == .ready
+        )
+        switch PanelKeyRouter.decide(
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+            keyCode: event.keyCode,
+            modifiers: mods,
+            context: context
+        ) {
+        case let .perform(command):
+            performKeyCommand(command)
+            return true
+        case .suppress:
+            return true
+        case .passThrough:
+            return false
+        }
+    }
+
+    private func performKeyCommand(_ command: PanelKeyCommand) {
+        switch command {
+        case .openContextPalette:
+            commandK()
+        case .openGlobalPalette:
+            commandShiftP()
+        case .togglePin:
+            if let s = model.selected, !s.isMoss, !s.isArchived, model.page == .sessions {
+                model.togglePin(s)
+            }
+        case .newSession:
+            if model.phase == .ready {
+                closeMenu(restoreFocus: false)
+                model.startNewSession()
+            }
+        case .refresh:
+            model.refresh()
+        case .openSettings:
+            closeMenu(restoreFocus: false)
+            showSettings()
+        case .openWebConsole:
+            openWebConsole()
+        case .messageOrNote:
+            if let s = model.selected, model.phase == .ready, model.page == .sessions {
                 Message.allowed(s) ? model.writeMessage(s) : model.editNote(s)
             }
-        case "q": NSApplication.shared.terminate(nil)
-        case "o": openWebConsole()
-        case ",": showSettings()
-        case "c" where press.modifiers.contains(.shift):
-            if let s = model.selected, model.permitsRecordTarget(s) {
+        case .copyCommand:
+            if let s = model.selected, model.page == .sessions, model.permitsRecordTarget(s) {
                 copy(s.state == .interrupted ? model.restoreCommand(s) : model.attachCommand(s))
             }
-        default: return .ignored
+        case .quit:
+            NSApplication.shared.terminate(nil)
+        case let .selectPage(index):
+            closeMenu(restoreFocus: false)
+            switch index {
+            case 0: model.page = .sessions
+            case 1: model.showQueue()
+            case 2: model.showMoss()
+            default: break
+            }
         }
+    }
+
+    private func shortcut(_ press: KeyPress) -> KeyPress.Result {
+        var mods: ShortcutModifiers = []
+        if press.modifiers.contains(.command) { mods.insert(.command) }
+        if press.modifiers.contains(.shift) { mods.insert(.shift) }
+        if press.modifiers.contains(.option) { mods.insert(.option) }
+        if press.modifiers.contains(.control) { mods.insert(.control) }
+        let context = PanelKeyContext(
+            imeComposing: imeComposing(),
+            textInputFocused: true,
+            textHasSelection: false,
+            paletteOpen: isPaletteOpen,
+            modalFormOpen: isModalFormOpen,
+            onSessionsPage: model.page == .sessions,
+            phaseReady: model.phase == .ready
+        )
+        guard let command = PanelKeyRouter.route(
+            charactersIgnoringModifiers: press.characters,
+            keyCode: 0,
+            modifiers: mods,
+            context: context
+        ) else {
+            return .ignored
+        }
+        performKeyCommand(command)
         return .handled
     }
 }
 
+/// Bridges `PanelView`'s root keyboard and cancel handlers onto its hosting `KeyPanel`.
+private struct KeyPanelBridge: NSViewRepresentable {
+    let onKeyCommand: (NSEvent) -> Bool
+    let onCancel: () -> Bool
+
+    func makeNSView(context: Context) -> BridgeView {
+        BridgeView(onKeyCommand: onKeyCommand, onCancel: onCancel)
+    }
+
+    func updateNSView(_ view: BridgeView, context: Context) {
+        view.onKeyCommand = onKeyCommand
+        view.onCancel = onCancel
+        view.attach(to: view.window as? KeyPanel)
+    }
+
+    static func dismantleNSView(_ view: BridgeView, coordinator: ()) {
+        view.detach()
+    }
+
+    final class BridgeView: NSView {
+        var onKeyCommand: (NSEvent) -> Bool
+        var onCancel: () -> Bool
+        private weak var attachedPanel: KeyPanel?
+
+        init(onKeyCommand: @escaping (NSEvent) -> Bool, onCancel: @escaping () -> Bool) {
+            self.onKeyCommand = onKeyCommand
+            self.onCancel = onCancel
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { detach() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attach(to: window as? KeyPanel)
+        }
+
+        func attach(to panel: KeyPanel?) {
+            if let old = attachedPanel, old !== panel {
+                old.onKeyCommand = nil
+                old.onCancel = nil
+            }
+            attachedPanel = panel
+            guard let panel else { return }
+            panel.onKeyCommand = { [weak self] event in self?.onKeyCommand(event) ?? false }
+            panel.onCancel = { [weak self] in self?.onCancel() ?? false }
+        }
+
+        func detach() {
+            attachedPanel?.onKeyCommand = nil
+            attachedPanel?.onCancel = nil
+            attachedPanel = nil
+        }
+    }
+}
+
 /// A menu in the panel: one session's ("⋯" shows what its row doesn't;
-/// right-click and ⌘K show everything), or cc-moss's own behind the rail's gear.
+/// right-click shows everything), cc-moss's own behind the rail's gear,
+/// or the searchable command palette (`⌘K` / `⌘⇧P`).
 enum PanelMenu: Equatable {
     case session(String, full: Bool)
     case app
+    case palette(CommandPaletteMode)
+
+    var probeDescription: String {
+        switch self {
+        case .app: "app"
+        case .session: "session"
+        case .palette(.global): "palette(global)"
+        case .palette(.context): "palette(context)"
+        }
+    }
 }
 
 /// Where the open session menu's row is, so the menu can sit under it.

@@ -9,6 +9,10 @@ struct HostModeSetupSheet: View {
     let model: AppModel
     var initialPreventSleep: Bool? = nil
     var initialAutoRestore: Bool? = nil
+    /// Canned readiness & Full Disk Access state for off-screen screenshots.
+    var demoReadiness: HostReadiness? = nil
+    var demoFullDiskAccess: Grant? = nil
+    var fdaDragOverride: PermissionDragTarget? = nil
     /// Called once Host mode and optional always-on toggles have been saved successfully.
     var onEnabled: (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
 
@@ -17,7 +21,10 @@ struct HostModeSetupSheet: View {
     @State private var daemonRunningFallback: Bool?
     @State private var installedAgentsFallback: [AgentKind]?
     @State private var hasLoaded = false
-    @State private var refreshing = false
+    @State private var refreshGeneration: UInt64 = 0
+    @State private var appActive = NSApp.isActive
+    @State private var pollTrigger = 0
+    @State private var legacyFallbackLoaded = false
 
     @State private var preventSleep = false
     @State private var autoRestoreOnBoot = false
@@ -31,6 +38,43 @@ struct HostModeSetupSheet: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.demoPermissionDragTargets) private var demoDragTargets
+
+    init(
+        model: AppModel,
+        initialPreventSleep: Bool? = nil,
+        initialAutoRestore: Bool? = nil,
+        demoReadiness: HostReadiness? = nil,
+        demoFullDiskAccess: Grant? = nil,
+        fdaDragOverride: PermissionDragTarget? = nil,
+        onEnabled: @escaping (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
+    ) {
+        self.model = model
+        self.initialPreventSleep = initialPreventSleep
+        self.initialAutoRestore = initialAutoRestore
+        self.demoReadiness = demoReadiness
+        self.demoFullDiskAccess = demoFullDiskAccess
+        self.fdaDragOverride = fdaDragOverride
+        self.onEnabled = onEnabled
+        let isDemo = demoReadiness != nil || demoFullDiskAccess != nil
+        _readiness = State(initialValue: demoReadiness)
+        _liveFullDiskAccess = State(initialValue: demoFullDiskAccess ?? .unknown)
+        _hasLoaded = State(initialValue: isDemo)
+        if let initialPreventSleep { _preventSleep = State(initialValue: initialPreventSleep) }
+        if let initialAutoRestore { _autoRestoreOnBoot = State(initialValue: initialAutoRestore) }
+        if isDemo { _flagsInitialized = State(initialValue: true) }
+    }
+
+    private var fdaDragTarget: PermissionDragTarget? {
+        let target = fdaDragOverride
+            ?? demoDragTargets[.fullDiskAccess]
+            ?? PermissionDragCache.resolve(
+                for: .fullDiskAccess,
+                bundleURL: Bundle.main.bundleURL,
+                cliPath: model.cliPath ?? model.client?.executable
+            )
+        return target.isDraggable ? target : nil
+    }
 
     private var gate: HostModeGate {
         HostModeGate.evaluate(
@@ -69,15 +113,32 @@ struct HostModeSetupSheet: View {
                 if let initialAutoRestore { autoRestoreOnBoot = initialAutoRestore }
             }
         }
-        .task {
+        .task(id: pollTrigger) {
+            guard demoReadiness == nil, demoFullDiskAccess == nil else { return }
             while !Task.isCancelled {
                 await refresh()
+                guard !Task.isCancelled else { break }
+                guard let interval = HostSetupPollPolicy.interval(
+                    hasLoaded: hasLoaded,
+                    gateReady: gate.isReady,
+                    appActive: appActive
+                ) else {
+                    break
+                }
                 do {
-                    try await Task.sleep(for: .seconds(2.5))
+                    try await Task.sleep(for: .seconds(interval))
                 } catch {
                     break
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+            guard demoReadiness == nil, demoFullDiskAccess == nil else { return }
+            pollTrigger += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
         }
         .onDisappear {
             copyResetTask?.cancel()
@@ -148,46 +209,52 @@ struct HostModeSetupSheet: View {
     }
 
     private func requirementRow(_ req: HostModeGate.Requirement) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Group {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Group {
+                    if !hasLoaded {
+                        ProgressView().controlSize(.mini)
+                    } else if req.satisfied {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.okText(scheme))
+                    } else {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.amber)
+                    }
+                }
+                .frame(width: 18, height: 18)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(req.title)
+                        .font(.system(size: 13, weight: .medium))
+                    if hasLoaded, !req.satisfied, let reason = req.reason {
+                        Text(reason)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
                 if !hasLoaded {
-                    ProgressView().controlSize(.mini)
+                    Text(L.t("Checking…", "检查中…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
                 } else if req.satisfied {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.okText(scheme))
+                    Text(req.statusText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.amber)
+                    requirementAction(for: req)
                 }
             }
-            .frame(width: 18, height: 18)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(req.title)
-                    .font(.system(size: 13, weight: .medium))
-                if hasLoaded, !req.satisfied, let reason = req.reason {
-                    Text(reason)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if !hasLoaded {
-                Text(L.t("Checking…", "检查中…"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
-            } else if req.satisfied {
-                Text(req.statusText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                requirementAction(for: req)
+            if req.id == .fullDiskAccess, hasLoaded, !req.satisfied, let target = fdaDragTarget {
+                DraggablePermissionTargetView(target: target, style: .compact)
+                    .padding(.leading, 28)
             }
         }
         .padding(.horizontal, 12)
@@ -358,20 +425,28 @@ struct HostModeSetupSheet: View {
     // MARK: - Live Probing & Actions
 
     private func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
 
-        async let fdaTask = FullDiskAccess.statusAsync()
         let client = model.client
 
         var freshReadiness: HostReadiness?
         if let client {
-            freshReadiness = try? await client.hostCheck()
+            do {
+                freshReadiness = try await client.hostCheck()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, gen == refreshGeneration else { return }
+                freshReadiness = nil
+            }
         }
+        guard !Task.isCancelled, gen == refreshGeneration else { return }
 
-        let fda = await fdaTask
-        liveFullDiskAccess = fda
+        guard let fda = await FullDiskAccess.probeEffective(readiness: freshReadiness),
+              !Task.isCancelled, gen == refreshGeneration else { return }
+        liveFullDiskAccess = fda.grant
+        PermissionCenter.shared.syncFullDiskAccess(fda.grant)
         readiness = freshReadiness
 
         if let freshReadiness {
@@ -381,25 +456,39 @@ struct HostModeSetupSheet: View {
                 flagsInitialized = true
             }
         } else if let client {
-            // Fallback when `host check` isn't available yet on an older CLI.
-            async let daemon = try? client.daemonStatus()
-            async let install = try? client.installPlan()
-            async let sleepRaw = try? client.config(HostReadiness.preventSleepKey)
-            async let restoreRaw = try? client.config(HostReadiness.autoRestoreOnBootKey)
+            // Fallback when `host check` isn't available yet on an older CLI:
+            // fetch installPlan & config until `installPlan()` succeeds, then only poll daemon status.
+            if !legacyFallbackLoaded {
+                async let daemon = try? client.daemonStatus()
+                async let install = try? client.installPlan()
+                async let sleepRaw = try? client.config(HostReadiness.preventSleepKey)
+                async let restoreRaw = try? client.config(HostReadiness.autoRestoreOnBootKey)
 
-            daemonRunningFallback = (await daemon)?.running
-            if let plan = await install {
-                var found: [AgentKind] = []
-                if plan.hasClaude { found.append(.claude) }
-                if plan.hasAgy { found.append(.agy) }
-                installedAgentsFallback = found
-            }
-            let sleepVal = await sleepRaw
-            let restoreVal = await restoreRaw
-            if !flagsInitialized {
-                preventSleep = initialPreventSleep ?? HostReadiness.boolValue(sleepVal, default: false)
-                autoRestoreOnBoot = initialAutoRestore ?? HostReadiness.boolValue(restoreVal, default: false)
-                flagsInitialized = true
+                let daemonVal = await daemon
+                let installVal = await install
+                let sleepVal = await sleepRaw
+                let restoreVal = await restoreRaw
+                guard !Task.isCancelled, gen == refreshGeneration else { return }
+
+                daemonRunningFallback = daemonVal?.running
+                if let plan = installVal {
+                    var found: [AgentKind] = []
+                    if plan.hasClaude { found.append(.claude) }
+                    if plan.hasAgy { found.append(.agy) }
+                    installedAgentsFallback = found
+                    legacyFallbackLoaded = true
+                }
+                if !flagsInitialized,
+                   installVal != nil || sleepVal != nil || restoreVal != nil
+                    || initialPreventSleep != nil || initialAutoRestore != nil {
+                    preventSleep = initialPreventSleep ?? HostReadiness.boolValue(sleepVal, default: false)
+                    autoRestoreOnBoot = initialAutoRestore ?? HostReadiness.boolValue(restoreVal, default: false)
+                    flagsInitialized = true
+                }
+            } else {
+                let daemonVal = try? await client.daemonStatus()
+                guard !Task.isCancelled, gen == refreshGeneration else { return }
+                daemonRunningFallback = daemonVal?.running
             }
         }
 

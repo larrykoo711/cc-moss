@@ -16,11 +16,15 @@ use moss_core::agent::agy::{self, AgyAgent};
 use moss_core::agent::claude::ClaudeAgent;
 use moss_core::agent::{Agent, AgentKind, HookKind};
 use moss_core::config::Config;
-use moss_core::event::{Context, Event, StartSource};
+use moss_core::event::{
+    Context, Event, SlotHint, StartSource, TmuxLoc, SESSION_ID_ENV, SESSION_NAME_ENV, SLOT_ID_ENV,
+};
+use moss_core::host::{BackendKind, HostBackend, HostEnv, HostHandle, TmuxBackend};
+use moss_core::host_rex::RexBackend;
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, rfc3339};
-use moss_core::tmux::{Socket, Tmux};
-use moss_core::{launch_args, moss, naming, proc, store_dir, tmux};
+use moss_core::tmux::Socket;
+use moss_core::{launch_args, moss, naming, proc, store_dir};
 
 const LOG_MAX_BYTES: u64 = 1 << 20;
 
@@ -87,6 +91,16 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
     };
 
     let needs_session_meta = matches!(kind, HookKind::SessionStart | HookKind::PreInvocation);
+    let tmux_loc = if needs_session_meta {
+        locate_tmux_from_env()
+    } else {
+        None
+    };
+    let rex_handle = if needs_session_meta && tmux_loc.is_none() {
+        locate_rex_from_env()
+    } else {
+        None
+    };
     let ctx = Context {
         pid,
         pid_start: if fast {
@@ -94,13 +108,10 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
         } else {
             pid.and_then(proc::start_time)
         },
-        tmux: if needs_session_meta {
-            tmux::locate(env("TMUX").as_deref(), env("TMUX_PANE").as_deref())
-        } else {
-            None
-        },
+        tmux: tmux_loc,
         launch_args: if needs_session_meta {
-            pid.map(launch_args::agy_capture)
+            let extra = restore_extra_keep_flags();
+            pid.map(|p| launch_args::agy_capture_with_extra_flags(p, &extra))
         } else {
             None
         },
@@ -147,6 +158,12 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
                 &proc::is_alive,
             )?;
             if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
+                if let Some(mut handle) = rex_handle.clone() {
+                    if handle.session_name.is_none() {
+                        handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
+                    }
+                    let _ = registry.set_host_handle(&slot.slot_id, Some(&handle));
+                }
                 if !slot.is_moss() && is_moss_agy_session(&slot.cwd) {
                     registry.set_role(&slot.slot_id, moss::ROLE)?;
                 }
@@ -162,10 +179,27 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
         return Ok(());
     }
 
-    registry.apply_for_with(AgentKind::Agy, &parsed, &ctx, &proc::is_alive)?;
+    let hint = if kind == HookKind::SessionStart {
+        slot_hint_from_env()
+    } else {
+        None
+    };
+    registry.apply_for_with_hint(
+        AgentKind::Agy,
+        &parsed,
+        &ctx,
+        &proc::is_alive,
+        hint.as_ref(),
+    )?;
     if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
         let session_id = parsed.session_id();
         if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
+            if let Some(mut handle) = rex_handle {
+                if handle.session_name.is_none() {
+                    handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
+                }
+                let _ = registry.set_host_handle(&slot.slot_id, Some(&handle));
+            }
             if kind == HookKind::SessionStart && !slot.is_moss() && is_moss_agy_session(&slot.cwd) {
                 registry.set_role(&slot.slot_id, moss::ROLE)?;
             }
@@ -267,7 +301,7 @@ fn sync_agy_slot_name(
         return;
     }
     if slot.name.is_none() {
-        if let Some(session_name) = env("CC_MOSS_SESSION_NAME") {
+        if let Some(session_name) = env(SESSION_NAME_ENV) {
             if let Err(e) = registry.take_name(&slot.slot_id, &session_name) {
                 log(kind.cli_name(), &format!("take_name failed: {e:#}"));
             }
@@ -392,6 +426,16 @@ fn handle(event: &str) -> Result<()> {
     // PostToolUse runs after every tool call and only clears a mark by
     // session id: it skips the process lookup (a `ps` on macOS).
     let fast = kind == HookKind::PostToolUse;
+    let tmux_loc = if is_start && !background {
+        locate_tmux_from_env()
+    } else {
+        None
+    };
+    let rex_handle = if is_start && !background && tmux_loc.is_none() {
+        locate_rex_from_env()
+    } else {
+        None
+    };
     let ctx = Context {
         pid,
         // Every other event carries the start time so a lost SessionStart can be repaired.
@@ -400,13 +444,10 @@ fn handle(event: &str) -> Result<()> {
         } else {
             pid.and_then(proc::start_time)
         },
-        tmux: if is_start && !background {
-            tmux::locate(env("TMUX").as_deref(), env("TMUX_PANE").as_deref())
-        } else {
-            None
-        },
+        tmux: tmux_loc,
         launch_args: if is_start && !background {
-            pid.map(launch_args::capture)
+            let extra = restore_extra_keep_flags();
+            pid.map(|p| launch_args::capture_with_extra_flags(p, &extra))
         } else {
             None
         },
@@ -442,11 +483,16 @@ fn handle(event: &str) -> Result<()> {
     };
     // A terminal that handed its conversation to a background job is alive
     // but no longer holds it: the job takes the slot over.
+    let hint = if is_start && !background {
+        slot_hint_from_env()
+    } else {
+        None
+    };
     let runs = &moss_core::agent::claude::runs_a_session;
     if let Some(origin) = origin {
-        registry.apply_verified(&event, &ctx, runs, &origin)?;
+        registry.apply_verified_with_hint(&event, &ctx, runs, &origin, hint.as_ref())?;
     } else {
-        registry.apply_with(&event, &ctx, runs)?;
+        registry.apply_with_hint(&event, &ctx, runs, hint.as_ref())?;
     }
     if background {
         // Taken over from a terminal without a SessionStart: its old tmux
@@ -454,11 +500,21 @@ fn handle(event: &str) -> Result<()> {
         if let Some(slot) = registry.slot_for_event(event.session_id(), &ctx)? {
             if slot.tmux.is_some() && slot.pid == ctx.pid {
                 registry.clear_tmux(&slot.slot_id)?;
+            } else if slot.backend == BackendKind::Rex && slot.pid == ctx.pid {
+                let _ = registry.set_host_handle(&slot.slot_id, None);
             }
         }
         // Born in the background (a fork): its name gives way to yours.
         if let Some(created) = registry.created_by_last_start().map(String::from) {
             registry.mark_background(&created)?;
+        }
+    }
+    if let Some(mut handle) = rex_handle.clone() {
+        if let Some(slot) = registry.slot_for_event(event.session_id(), &ctx)? {
+            if handle.session_name.is_none() {
+                handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
+            }
+            let _ = registry.set_host_handle(&slot.slot_id, Some(&handle));
         }
     }
     // Moss (started by the daemon) is recorded as such: only the session
@@ -493,7 +549,7 @@ fn handle(event: &str) -> Result<()> {
                 log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
             }
             let fresh = matches!(source, StartSource::Startup | StartSource::Resume);
-            if fresh && !background && ctx.tmux.is_none() {
+            if fresh && !background && ctx.tmux.is_none() && rex_handle.is_none() {
                 warn_outside_tmux();
             }
         }
@@ -636,7 +692,11 @@ pub(crate) fn sync_tmux_name_of(registry: &Registry, slot: &moss_core::slot::Slo
     } else {
         None
     };
-    let tmux = Tmux::with_socket(Socket::Path(loc.socket.clone()));
+    let backend = TmuxBackend::with_socket(Socket::Path(loc.socket.clone()));
+    if !backend.capabilities().sync_name {
+        return Ok(());
+    }
+    let tmux = backend.tmux();
     // One tmux call gives both our current name and every name in use.
     let sessions = tmux.sessions();
     let Some(current) = sessions
@@ -746,8 +806,52 @@ fn background_process() -> bool {
         .is_some_and(|e| e.is_background())
 }
 
+fn restore_extra_keep_flags() -> Vec<String> {
+    Config::load()
+        .map(|c| c.restore.extra_keep_flags)
+        .unwrap_or_default()
+}
+
+fn locate_tmux_from_env() -> Option<TmuxLoc> {
+    let host_env = HostEnv::from_process();
+    let socket = host_env.tmux_socket()?;
+    TmuxBackend::with_socket(socket)
+        .locate_from_env(&host_env)
+        .and_then(|handle| handle.to_tmux_loc())
+}
+
+fn rex_opt_in(config: &Config) -> bool {
+    config.multiplexer.backend == BackendKind::Rex
+        || env(moss_core::host::HOST_BACKEND_ENV).as_deref() == Some(BackendKind::Rex.as_str())
+}
+
+fn locate_rex_from_env() -> Option<HostHandle> {
+    let host_env = HostEnv::from_process();
+    if host_env.rex_block.is_none() && host_env.rex_session_id.is_none() {
+        return None;
+    }
+    let config = Config::load().unwrap_or_default();
+    if !rex_opt_in(&config) {
+        return None;
+    }
+    RexBackend::with_timeout(
+        config.multiplexer.rex_server,
+        std::time::Duration::from_millis(500),
+    )
+    .locate_from_env(&host_env)
+}
+
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn slot_hint_from_env() -> Option<SlotHint> {
+    let slot_id = env(SLOT_ID_ENV)?;
+    let expected_session_id = env(SESSION_ID_ENV)?;
+    Some(SlotHint {
+        slot_id,
+        expected_session_id,
+    })
 }
 
 /// Log `message` only the first time `key` comes up; a marker file in the

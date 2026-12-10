@@ -35,9 +35,13 @@ impl TestHome {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let path_env = format!("{}:/usr/bin:/bin", self.bin_dir.display());
-        bin()
-            .stdin(std::process::Stdio::null())
+        let mut cmd = bin();
+        cmd.stdin(std::process::Stdio::null())
             .env("HOME", self.dir.path())
             .env("PATH", path_env)
             .env("SHELL", "/bin/zsh")
@@ -45,12 +49,17 @@ impl TestHome {
             .env("CC_MOSS_STATE_DIR", self.path("state"))
             .env("CC_MOSS_SKIP_AGENT_AUTH_PROBE", "1")
             .env_remove("STARSHIP_CONFIG")
-            .env_remove("STARSHIP_SHELL")
-            .env_remove("CC_MOSS_CLAUDE_BIN")
-            .env_remove("CC_MOSS_AGY_BIN")
-            .args(args)
-            .output()
-            .expect("run cc-moss")
+            .env_remove("STARSHIP_SHELL");
+        if self.bin_dir.join("claude").exists() {
+            cmd.env_remove("CC_MOSS_CLAUDE_BIN");
+        }
+        if self.bin_dir.join("agy").exists() {
+            cmd.env_remove("CC_MOSS_AGY_BIN");
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().expect("run cc-moss")
     }
 }
 
@@ -139,4 +148,479 @@ fn custom_user_skill_is_never_overwritten_or_deleted() {
     let un = assert_ok(&h.run(&["setup", "--skills-only", "--uninstall", "--yes"]));
     assert!(un.contains("Kept your own cc-moss-toolkit skill"), "{un}");
     assert_eq!(read(&claude_skill), custom);
+}
+
+#[test]
+fn skill_subcommands_five_state_lifecycle_and_json_contract() {
+    let h = TestHome::new(&["claude", "tmux", "starship"]);
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let agy_dir = h.path(".gemini");
+
+    // 1. Initial status: claude=missing, agy=unsupported (no agy binary or .gemini dir).
+    let status_out = assert_ok(&h.run(&["skill", "status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status_out).unwrap();
+    assert_eq!(status["schema"], 1);
+    assert_eq!(status["name"], "cc-moss-toolkit");
+    assert_eq!(status["expected_version"], expected_ver);
+    assert_eq!(status["healthy"], false);
+    assert_eq!(status["needs_update"], true);
+    let targets = status["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["agent"], "claude");
+    assert_eq!(targets[0]["state"], "missing");
+    assert!(targets[0]["installed_version"].is_null());
+    assert_eq!(targets[1]["agent"], "agy");
+    assert_eq!(targets[1]["state"], "unsupported");
+    assert!(targets[1]["installed_version"].is_null());
+
+    // `--agent claude` filters to claude only.
+    let status_c: serde_json::Value = serde_json::from_str(&assert_ok(
+        &h.run(&["skill", "status", "--agent", "claude", "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(status_c["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(status_c["targets"][0]["agent"], "claude");
+
+    // 2. `skill setup --json` without --yes or --dry-run must fail without writing.
+    let bad_setup = h.run(&["skill", "setup", "--json"]);
+    assert!(!bad_setup.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_setup.stderr).contains("--yes"),
+        "expected --yes hint: {}",
+        String::from_utf8_lossy(&bad_setup.stderr)
+    );
+    assert!(!claude_skill.exists());
+
+    // 3. `skill setup --dry-run --json` reports planned change, writes nothing.
+    let dry_out = assert_ok(&h.run(&["skill", "setup", "--dry-run", "--json"]));
+    let dry: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
+    assert_eq!(dry["schema"], 1);
+    assert_eq!(dry["action"], "setup");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["targets"][0]["state"], "missing");
+    assert!(!claude_skill.exists());
+
+    // 4. `skill setup --yes --json` writes compact SKILL.md for claude only, leaves agy unsupported.
+    let setup_out = assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]));
+    let setup: serde_json::Value = serde_json::from_str(&setup_out).unwrap();
+    assert_eq!(setup["schema"], 1);
+    assert_eq!(setup["action"], "setup");
+    assert_eq!(setup["dry_run"], false);
+    assert_eq!(setup["applied"], true);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 0);
+    assert_eq!(setup["targets"][0]["agent"], "claude");
+    assert_eq!(setup["targets"][0]["state"], "current");
+    assert_eq!(setup["targets"][0]["installed_version"], expected_ver);
+    assert_eq!(setup["targets"][1]["agent"], "agy");
+    assert_eq!(setup["targets"][1]["state"], "unsupported");
+    assert!(claude_skill.exists());
+    assert!(
+        !agy_dir.exists(),
+        "must not create .gemini for unsupported agy"
+    );
+
+    let installed_text = read(&claude_skill);
+    assert!(installed_text.lines().count() <= 42);
+    assert!(installed_text.contains("cc-moss skill show"));
+
+    // 5. `skill show` (text and JSON) returns embedded complete manual with current version.
+    let show_text = assert_ok(&h.run(&["skill", "show"]));
+    assert!(
+        show_text.contains(&format!("(v{expected_ver})")),
+        "{show_text}"
+    );
+    assert!(show_text.contains("cc-moss wait"), "{show_text}");
+    assert!(show_text.contains("cc-moss whoami"), "{show_text}");
+    assert!(show_text.contains("cc-moss events --follow"), "{show_text}");
+    assert!(!show_text.contains("{{VERSION}}"), "{show_text}");
+
+    let show_json_out = assert_ok(&h.run(&["skill", "show", "--json"]));
+    let show_json: serde_json::Value = serde_json::from_str(&show_json_out).unwrap();
+    assert_eq!(show_json["schema"], 1);
+    assert_eq!(show_json["name"], "cc-moss-toolkit");
+    assert_eq!(show_json["version"], expected_ver);
+    assert_eq!(show_json["content"], show_text);
+
+    // 6. Simulate older managed version -> status reports `outdated` with installed_version.
+    fs::write(
+        &claude_skill,
+        "---\nname: cc-moss-toolkit\n---\n<!-- cc-moss-managed: cc-moss-toolkit v0.1.0 -->\nold\n",
+    )
+    .unwrap();
+    let st_old: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+    assert_eq!(st_old["healthy"], false);
+    assert_eq!(st_old["needs_update"], true);
+    assert_eq!(st_old["targets"][0]["state"], "outdated");
+    assert_eq!(st_old["targets"][0]["installed_version"], "0.1.0");
+
+    // Re-running `skill setup --yes --json` updates it cleanly back to current
+    // and keeps a timestamped `.bak` backup next to the overwritten file.
+    let upd: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
+    assert_eq!(upd["applied"], true);
+    assert_eq!(upd["targets"][0]["state"], "current");
+    let bak_files: Vec<_> = fs::read_dir(claude_skill.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+        .collect();
+    assert!(
+        !bak_files.is_empty(),
+        "expected timestamped backup next to overwritten SKILL.md"
+    );
+
+    // 7. `skill remove`: requires --yes or --dry-run with --json; removes managed file.
+    assert!(!h.run(&["skill", "remove", "--json"]).status.success());
+    let rm_dry: serde_json::Value = serde_json::from_str(&assert_ok(&h.run(&[
+        "skill",
+        "remove",
+        "--dry-run",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(rm_dry["action"], "remove");
+    assert_eq!(rm_dry["dry_run"], true);
+    assert_eq!(rm_dry["applied"], false);
+    assert!(claude_skill.exists());
+
+    let rm: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"]))).unwrap();
+    assert_eq!(rm["action"], "remove");
+    assert_eq!(rm["applied"], true);
+    assert_eq!(rm["targets"][0]["state"], "missing");
+    assert!(!claude_skill.exists());
+
+    // On a clean install (no `.bak` left over), `skill remove` also prunes emptied skill dirs.
+    let h_clean = TestHome::new(&["claude", "tmux", "starship"]);
+    assert_ok(&h_clean.run(&["skill", "setup", "--yes", "--json"]));
+    assert_ok(&h_clean.run(&["skill", "remove", "--yes", "--json"]));
+    assert!(!h_clean.path(".claude/skills").exists());
+}
+
+#[test]
+fn skill_preserves_foreign_and_blocks_worker_subtask_writes() {
+    let h = TestHome::new(&["claude", "agy", "tmux", "starship"]);
+    let claude_skill = h.path(".claude/skills/cc-moss-toolkit/SKILL.md");
+    let agy_skill = h.path(".gemini/skills/cc-moss-toolkit/SKILL.md");
+    fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+    let foreign_body = "---\nname: cc-moss-toolkit\n---\n# User owned custom skill\n";
+    fs::write(&claude_skill, foreign_body).unwrap();
+
+    // Status reports claude=foreign, agy=missing.
+    let st: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+    assert_eq!(st["targets"][0]["state"], "foreign");
+    assert!(st["targets"][0]["installed_version"].is_null());
+    assert_eq!(st["targets"][1]["state"], "missing");
+
+    // Setup installs agy only and preserves foreign claude file untouched.
+    let setup: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
+    assert_eq!(setup["applied"], true);
+    assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(read(&claude_skill), foreign_body);
+    assert!(agy_skill.exists());
+    assert_eq!(setup["targets"][0]["state"], "foreign");
+    assert_eq!(setup["targets"][1]["state"], "current");
+
+    // Plane B channel worker and read-only subtask are blocked from setup/remove
+    // (including `setup --skills-only`), while read-only status/show remain allowed.
+    for role in ["moss-worker", "moss-subtask"] {
+        let env = [("CC_MOSS_ROLE", role)];
+        let deny_setup = h.run_with_env(&["skill", "setup", "--yes", "--json"], &env);
+        assert!(
+            !deny_setup.status.success(),
+            "role `{role}` must be denied `skill setup`"
+        );
+        let deny_rm = h.run_with_env(&["skill", "remove", "--yes", "--json"], &env);
+        assert!(
+            !deny_rm.status.success(),
+            "role `{role}` must be denied `skill remove`"
+        );
+        let deny_setup_skills_only = h.run_with_env(&["setup", "--skills-only", "--yes"], &env);
+        assert!(
+            !deny_setup_skills_only.status.success(),
+            "role `{role}` must be denied `setup --skills-only --yes`"
+        );
+        let deny_setup_skills_rm =
+            h.run_with_env(&["setup", "--skills-only", "--uninstall", "--yes"], &env);
+        assert!(
+            !deny_setup_skills_rm.status.success(),
+            "role `{role}` must be denied `setup --skills-only --uninstall --yes`"
+        );
+        assert!(
+            agy_skill.exists(),
+            "denied `{role}` must not delete agy skill"
+        );
+        assert_eq!(read(&claude_skill), foreign_body);
+        assert_ok(&h.run_with_env(&["skill", "status", "--json"], &env));
+        assert_ok(&h.run_with_env(&["skill", "show", "--json"], &env));
+    }
+
+    // Remove deletes managed agy file and keeps foreign claude file intact.
+    let rm: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"]))).unwrap();
+    assert_eq!(rm["applied"], true);
+    assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 1);
+    assert_eq!(read(&claude_skill), foreign_body);
+    assert!(!agy_skill.exists());
+}
+
+#[test]
+fn doctor_json_exposes_five_state_toolkit_skill_and_help_distinguishes_moss_skill() {
+    let h = TestHome::new(&["claude", "tmux", "starship"]);
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    // `doctor --json` exposes `toolkit_skill` with five-state targets (even when overall doctor is not ok).
+    let out = h.run(&["doctor", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid doctor json");
+    assert_eq!(doc["schema"], 1);
+    assert!(doc.get("checks").is_some());
+    assert!(doc.get("agy").is_some());
+    assert!(doc.get("sandbox").is_some());
+    assert_eq!(doc["toolkit_skill"]["name"], "cc-moss-toolkit");
+    assert_eq!(doc["toolkit_skill"]["expected_version"], expected_ver);
+    let targets = doc["toolkit_skill"]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["agent"], "claude");
+    assert_eq!(targets[0]["state"], "missing");
+    assert_eq!(targets[1]["agent"], "agy");
+    assert_eq!(targets[1]["state"], "unsupported");
+
+    // After installing, `doctor --json` reflects `current` for claude.
+    assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]));
+    let out2 = h.run(&["doctor", "--json"]);
+    let doc2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("valid doctor json");
+    assert_eq!(doc2["toolkit_skill"]["targets"][0]["state"], "current");
+    assert_eq!(
+        doc2["toolkit_skill"]["targets"][0]["installed_version"],
+        expected_ver
+    );
+
+    // English and Chinese `--help` clearly distinguish `cc-moss skill` vs `cc-moss moss skill`.
+    for lang in ["en", "zh"] {
+        let top_help = assert_ok(&h.run_with_env(&["skill", "--help"], &[("CC_MOSS_LANG", lang)]));
+        assert!(
+            top_help.contains("cc-moss moss skill"),
+            "lang={lang} `skill --help` should distinguish moss skill:\n{top_help}"
+        );
+        let moss_help =
+            assert_ok(&h.run_with_env(&["moss", "skill", "--help"], &[("CC_MOSS_LANG", lang)]));
+        assert!(
+            moss_help.contains("cc-moss skill"),
+            "lang={lang} `moss skill --help` should distinguish top-level skill:\n{moss_help}"
+        );
+    }
+}
+
+#[test]
+fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Leaf `SKILL.md` symlink pointing outside (even WITH a managed header) must be
+    //    classified `foreign` and never overwritten, backed up, or deleted.
+    {
+        let h = TestHome::new(&["claude", "tmux", "starship"]);
+        let outside = tempfile::tempdir().unwrap();
+        let ext_file = outside.path().join("external-managed.md");
+        let ext_body = "---\nname: cc-moss-toolkit\n---\n\
+            <!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\nEXTERNAL_MANAGED_SENTINEL\n";
+        fs::write(&ext_file, ext_body).unwrap();
+
+        let skill_dir = h.path(".claude/skills/cc-moss-toolkit");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_link = skill_dir.join("SKILL.md");
+        symlink(&ext_file, &skill_link).unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+        assert_eq!(st["targets"][0]["state"], "foreign");
+        assert!(st["targets"][0]["installed_version"].is_null());
+        assert_eq!(st["needs_update"], false);
+
+        let setup: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(setup["applied"], false);
+        assert!(setup["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 1);
+        assert_eq!(read(&ext_file), ext_body);
+        assert!(fs::symlink_metadata(&skill_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&skill_link).unwrap(), ext_file);
+
+        let setup_cmd = assert_ok(&h.run(&["setup", "--skills-only", "--yes"]));
+        assert!(
+            setup_cmd.contains("Kept your own cc-moss-toolkit skill"),
+            "{setup_cmd}"
+        );
+        assert_eq!(read(&ext_file), ext_body);
+
+        let rm: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(rm["applied"], false);
+        assert!(rm["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 1);
+        assert_eq!(read(&ext_file), ext_body);
+        assert!(fs::symlink_metadata(&skill_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        assert_ok(&h.run(&["setup", "--skills-only", "--uninstall", "--yes"]));
+        assert_eq!(read(&ext_file), ext_body);
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            1,
+            "must not create backup or extra files in external target dir"
+        );
+    }
+
+    // 2. Directory symlink escape (`cc-moss-toolkit -> /outside/cc-moss-toolkit`) must be
+    //    classified `foreign` and never write, delete, or prune the external directory.
+    {
+        let h = TestHome::new(&["claude", "tmux", "starship"]);
+        let outside = tempfile::tempdir().unwrap();
+        let ext_dir = outside.path().join("cc-moss-toolkit");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_file = ext_dir.join("SKILL.md");
+        let ext_body = "---\nname: cc-moss-toolkit\n---\n\
+            <!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\nEXT_DIR_SENTINEL\n";
+        fs::write(&ext_file, ext_body).unwrap();
+
+        let skills_root = h.path(".claude/skills");
+        fs::create_dir_all(&skills_root).unwrap();
+        let dir_link = skills_root.join("cc-moss-toolkit");
+        symlink(&ext_dir, &dir_link).unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+        assert_eq!(st["targets"][0]["state"], "foreign");
+        assert!(st["targets"][0]["installed_version"].is_null());
+
+        let setup: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(setup["applied"], false);
+        assert!(setup["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(read(&ext_file), ext_body);
+
+        let rm: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(rm["applied"], false);
+        assert!(rm["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(read(&ext_file), ext_body);
+        assert!(ext_dir.exists(), "external dir must never be pruned");
+        assert!(fs::symlink_metadata(&dir_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    // 3. Dangling dotfiles symlinks (both leaf `SKILL.md` and `cc-moss-toolkit/` dir) must be
+    //    classified `foreign` (never `missing`) and preserved untouched.
+    {
+        let h = TestHome::new(&["claude", "agy", "tmux", "starship"]);
+        let claude_dir = h.path(".claude/skills/cc-moss-toolkit");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let dangling_leaf = claude_dir.join("SKILL.md");
+        let dangling_leaf_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-toolkit/SKILL.md");
+        symlink(&dangling_leaf_target, &dangling_leaf).unwrap();
+
+        let agy_skills = h.path(".gemini/skills");
+        fs::create_dir_all(&agy_skills).unwrap();
+        let dangling_dir = agy_skills.join("cc-moss-toolkit");
+        let dangling_dir_target = PathBuf::from("/nonexistent/dotfiles/cc-moss-toolkit");
+        symlink(&dangling_dir_target, &dangling_dir).unwrap();
+
+        let st: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+        assert_eq!(st["targets"][0]["state"], "foreign");
+        assert_eq!(st["targets"][1]["state"], "foreign");
+        assert_eq!(st["needs_update"], false);
+
+        let setup: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(setup["applied"], false);
+        assert!(setup["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(setup["kept_foreign"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read_link(&dangling_leaf).unwrap(), dangling_leaf_target);
+        assert_eq!(fs::read_link(&dangling_dir).unwrap(), dangling_dir_target);
+
+        let rm: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(rm["applied"], false);
+        assert!(rm["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(rm["kept_foreign"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read_link(&dangling_leaf).unwrap(), dangling_leaf_target);
+        assert_eq!(fs::read_link(&dangling_dir).unwrap(), dangling_dir_target);
+    }
+
+    // 4. Shared parent skills directory (`~/.gemini/skills -> ~/.claude/skills`) stays supported
+    //    for managed install/remove AND deduplicates `kept_foreign` when customized.
+    {
+        let h = TestHome::new(&["claude", "agy", "tmux", "starship"]);
+        let claude_skills = h.path(".claude/skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+        fs::create_dir_all(h.path(".gemini")).unwrap();
+        symlink(&claude_skills, h.path(".gemini/skills")).unwrap();
+
+        let setup: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(setup["applied"], true);
+        assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+        assert_eq!(setup["targets"][0]["state"], "current");
+        assert_eq!(setup["targets"][1]["state"], "current");
+
+        let rm: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(rm["applied"], true);
+        assert_eq!(rm["changed_paths"].as_array().unwrap().len(), 1);
+        assert!(
+            claude_skills.exists(),
+            "shared skills dir target must stay alive so ~/.gemini/skills does not dangle"
+        );
+
+        let custom = "---\nname: cc-moss-toolkit\n---\n# Shared custom skill\n";
+        let shared_file = claude_skills.join("cc-moss-toolkit/SKILL.md");
+        fs::create_dir_all(shared_file.parent().unwrap()).unwrap();
+        fs::write(&shared_file, custom).unwrap();
+
+        let setup_foreign: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(setup_foreign["applied"], false);
+        assert_eq!(
+            setup_foreign["kept_foreign"].as_array().unwrap().len(),
+            1,
+            "kept_foreign must deduplicate shared symlinked skills dir: {setup_foreign}"
+        );
+        assert_eq!(setup_foreign["targets"][0]["state"], "foreign");
+        assert_eq!(setup_foreign["targets"][1]["state"], "foreign");
+
+        let rm_foreign: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "remove", "--yes", "--json"])))
+                .unwrap();
+        assert_eq!(rm_foreign["applied"], false);
+        assert_eq!(
+            rm_foreign["kept_foreign"].as_array().unwrap().len(),
+            1,
+            "kept_foreign must deduplicate shared symlinked skills dir on remove: {rm_foreign}"
+        );
+        assert_eq!(read(&shared_file), custom);
+    }
 }

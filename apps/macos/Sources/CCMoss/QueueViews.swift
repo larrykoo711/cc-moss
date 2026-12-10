@@ -9,8 +9,12 @@ import SwiftUI
 /// Settings at the foot. Pages to come (Doctor) take a place here too.
 struct NavRail: View {
     @Bindable var model: AppModel
+    /// Guarded page switcher (blocks IME composition, command palette, and modal forms).
+    let selectPage: (PanelPage) -> Void
     /// One-click launch of Moss's local Web Console in the default browser.
     let openWebConsole: () -> Void
+    /// Direct settings window opener triggered by `⌘,`.
+    let openSettings: () -> Void
     /// The gear: cc-moss's own menu (Settings, Refresh, the version, Quit).
     let appMenu: () -> Void
     var appMenuOpen = false
@@ -19,11 +23,11 @@ struct NavRail: View {
     var body: some View {
         VStack(spacing: 4) {
             RailButton(icon: "rectangle.stack", title: L.t("Sessions", "会话"), shortcut: "⌘1", key: "1",
-                       selected: model.page == .sessions) { model.page = .sessions }
+                       selected: model.page == .sessions) { selectPage(.sessions) }
             RailButton(icon: "tray.full", title: L.t("To Do", "待处理"), shortcut: "⌘2", key: "2",
-                       selected: model.page == .queue, badge: model.queueCount) { model.showQueue() }
+                       selected: model.page == .queue, badge: model.queueCount) { selectPage(.queue) }
             RailButton(icon: "bubble.left.and.text.bubble.right", title: "Moss", shortcut: "⌘3", key: "3",
-                       selected: model.page == .moss, dot: mossDot) { model.showMoss() }
+                       selected: model.page == .moss, dot: mossDot) { selectPage(.moss) }
             Spacer(minLength: 0)
             // One-click Web Console launch right above Settings (grayed out with tooltip when moss-kube is inactive).
             let webAvail = model.webConsoleAvailability
@@ -44,9 +48,9 @@ struct NavRail: View {
                 action: openWebConsole
             )
             // A bare gear, as menu bar apps have; an update puts a dot on it.
-            RailButton(icon: Icons.settings, title: L.t("Settings", "设置"), shortcut: "⌘,",
+            RailButton(icon: Icons.settings, title: L.t("Settings", "设置"), shortcut: "⌘,", key: ",",
                        selected: appMenuOpen, dot: model.update != nil ? .unread : nil, showsTitle: false,
-                       action: appMenu)
+                       keyAction: openSettings, action: appMenu)
         }
         .padding(.top, 8)
         .padding(.bottom, 10)
@@ -125,6 +129,8 @@ struct RailButton: View {
     var disabled = false
     /// Optional custom tooltip override (falls back to `title` + `shortcut`).
     var tooltip: String? = nil
+    /// Optional separate action for the `⌘` keyboard shortcut while clicks keep `action`.
+    var keyAction: (() -> Void)? = nil
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
@@ -143,7 +149,16 @@ struct RailButton: View {
                 }
                 .buttonStyle(PressStyle())
                 .focusable(false)
-                .commandKey(key)
+                .commandKey(keyAction == nil ? key : nil)
+                .background {
+                    if let key, let keyAction {
+                        Button("", action: keyAction)
+                            .keyboardShortcut(key, modifiers: .command)
+                            .opacity(0)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .delayedHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
             }
         }

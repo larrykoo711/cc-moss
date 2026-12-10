@@ -299,24 +299,78 @@
 <main>
   <section id="background">
     <h2>背景 / 铁证</h2>
-    <!-- 填：背景铁证（数据/事件/现状证据）+ 一句话触发事件。数据类需求可放静态表格；有量化证据的贴数字。
-         不填就别留空标题——不填时本 section 自动隐藏；要显式说明为什么空，用 <section data-empty="…">。 -->
+    <p class="lede">007 合入后 006 的 12 项核心能力均未整体完工，但产生 2 处实质重叠、2 处命名碰撞与 4 处防回归硬约束。</p>
+    <div class="card">
+      <ul class="chips">
+        <li class="ok">基线：main @ 88bafa7（CI 7/7 绿）</li>
+        <li class="ok">本机已装 Rex.app 与 rex CLI</li>
+        <li class="warn">T3.2 已由 007 解决约 50–60%</li>
+        <li class="warn">T4.3 复用 proactive.rs 并修误报</li>
+        <li class="bad">T5.2 避 [host] 改 [multiplexer]</li>
+        <li class="bad">T1.2 须保 MossHostWorkspace</li>
+      </ul>
+    </div>
   </section>
 
   <section id="gaps">
     <h2>根因 / 缺口</h2>
-    <!-- 填：根因列表，每项三档判定 ✅ 已实现生效 / ⚠️ 已实现未接通 / ❌ 完全没有（对齐 notes/current-state-baseline.md）。 -->
+    <p class="lede">2026-12-09 重核三档盘点：2 项主干底座已过半，6 项局部未接通，4 项完全缺失。</p>
+    <div class="card">
+      <table>
+        <thead><tr><th>能力域</th><th>状态</th><th>关键缺口与防回归要点</th></tr></thead>
+        <tbody>
+          <tr><td>Rex.app 终端接入（T1.1）</td><td><span class="badge bad">❌ 没有</span></td><td>6 款终端零漂移，缺 com.superlogical.rex 与 Rex.sdef 启动</td></tr>
+          <tr><td>needsYou 分诊 + 技能 UI（T1.2）</td><td><span class="badge warn">⚠️ 未接通</span></td><td>SessionState 仍漏 attention；须抽 isRunning 保护 Host 仪表盘</td></tr>
+          <tr><td>拖拽图标授权（T1.3）</td><td><span class="badge bad">❌ 没有</span></td><td>3 处均无 .onDrag；须统一 GUI 与 CLI 的 FDA 探测口径</td></tr>
+          <tr><td>watch + events --follow + wait（T2.1）</td><td><span class="badge warn">⚠️ 未接通</span></td><td>缺 kqueue/inotify 与流式订阅；保留 007 worker 护栏并提速 SSE</td></tr>
+          <tr><td>skill 五态 + env + whoami（T2.2）</td><td><span class="badge warn">⚠️ 未接通</span></td><td>用 ToolkitSkillCommand 避冲突；真五态同步修复 Web 丢缺失项</td></tr>
+          <tr><td>全局快捷键与命令面板（T3.1）</td><td><span class="badge warn">⚠️ 未接通</span></td><td>⌘P 吞掉 ⌘⇧P；快捷键在 Queue/Host 失活，须上移至 KeyPanel</td></tr>
+          <tr><td>消除冗余轮询（T3.2 瘦身）</td><td><span class="badge ok">✅ 过半</span></td><td>收尾 readMoss 条件并行、trustTimer 停表、Opener 超时与 EventFeed</td></tr>
+          <tr><td>零信任 [restore] + 沙箱（T4.1）</td><td><span class="badge warn">⚠️ 未接通</span></td><td>补目录策略与 bypass_policy，并前置过滤 host.rs 开机恢复</td></tr>
+          <tr><td>OSC 7501 + ActivityState（T4.2）</td><td><span class="badge bad">❌ 没有</span></td><td>三层协议优先状态裁决，与 007 TurnPhase 保持解耦</td></tr>
+          <tr><td>活跃子任务角标（T4.3）</td><td><span class="badge warn">⚠️ 部分</span></td><td>抽离 proactive.rs、修 AGY parent_id 误归并补后台/cron 计数</td></tr>
+          <tr><td>HostBackend + Rex（T5.1/T5.2）</td><td><span class="badge bad">❌ 没有</span></td><td>先收口 12+4 处裸 tmux（保 Socket::Isolated），T5.2 改用 [multiplexer]</td></tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section id="design">
     <h2>方案核心</h2>
-    <!-- 填：方案核心图/链路（对齐 DESIGN-<slug>.md）。ASCII 图放 <pre>；关键决策标「已拍板」。 -->
+    <p class="lede">5 Phase × 12 Task 分三波推进：先交付 macOS 高感知与 CLI 编排原语，再落地零信任与协议状态，最后解耦宿主后端。</p>
+    <div class="card">
+      <ul class="chips">
+        <li class="ok">Wave 1：T1.1 ∥ T1.2 ∥ T1.3 ∥ T2.1 ∥ T4.1</li>
+        <li class="info">Wave 2：T3.1 ∥ T4.3 ∥ T2.2 ∥ T3.2 ∥ T4.2</li>
+        <li class="warn">Wave 3：T5.1 → 门控拍板 T5.2</li>
+        <li class="ok">Q1–Q4 已拍板（2026-12-04）</li>
+        <li class="ok">Q1–Q7 全部拍板（2026-12-09 开工）</li>
+      </ul>
+      <details class="fold">
+        <summary>架构分层数据流与 007 协同边界（展开查看）</summary>
+        <pre>macOS App (KeyPanel ⌘K/⌘⇧P · Triage · Rex.app · Drag FDA · Badges) &amp; Web Console
+          │ events --follow (NDJSON) / watch.rs SSE      │ AppleScript / CLI
+          ▼                                              ▼
+cc-moss CLI (wait · events --follow · skill · whoami · restore · host boot filter)
+          │
+          ▼
+moss-core (watch.rs · status.rs · active_tasks.rs · sandbox.rs · host.rs / tmux.rs)</pre>
+      </details>
+    </div>
   </section>
 
   <section id="anchors">
-    <h2>代码锚点校准 <span class="badge mut" id="anchorDate">核实日期：待填</span></h2>
-    <!-- 填：锚点核实结果（精确命中/行号漂移/语义变化/新发现四档，对齐 notes/code-anchors-verified.md）。
-         锚点重核后把上方 badge 换成真实日期——只剩「待填」badge 视同空，本 section 会被隐藏。 -->
+    <h2>代码锚点校准 <span class="badge ok" id="anchorDate">核实日期：2026-12-09</span></h2>
+    <p class="lede">全量 56 处 Rust 与 macOS 代码锚点已按 main @ 88bafa7 重新核实，详情见 notes/code-anchors-verified.md。</p>
+    <div class="card">
+      <ul class="chips">
+        <li class="ok">Rust Core 15 处锚点已校</li>
+        <li class="ok">Rust CLI 18 处锚点已校</li>
+        <li class="ok">macOS App 23 处锚点已校</li>
+        <li class="warn">裸 tmux 生产点：12 裸调 + 4 runner 逃逸</li>
+        <li class="warn">SessionState.isRunning 联动 12+ 调用点</li>
+      </ul>
+    </div>
   </section>
 
   <section id="kanban">
@@ -361,18 +415,18 @@
    st ∈ backlog | ready | doing | review | done
    手填，或跑 skill 的 scripts/gen_kanban.py 从 PLAN 生成 TASKS 粘进来。 */
 const TASKS = [
-  {id:'T1.1', t:'macOS 接入 Rex.app 终端与自动化权限', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`Terminal.rex` + `LaunchPlan` (`run command`/`new session`) + `Permissions` 单测绿，真机可选 Rex', steps:['在 `MossKit/Terminal.swift` 新增 `Terminal.rex`（`com.superlogical.rex`，支持 tabs）','在 `MossKit/LaunchPlan.swift` 实现 `.rex` 的 AppleScript 启动方案（`.tab` 走 `Rex.sdef` `run command`，`.window` 走 `new session running`）','在 `MossKit/Permissions.swift` 纳入 Automation 权限检查，并在 `SettingsView.swift` 补充 `"rex"` 搜索关键词','补齐 `TerminalTests`、`LaunchPlanTests`、`PermissionsTests` 单测']},
-  {id:'T1.2', t:'修复 `needsYou` 分诊与助手技能 UI 暴露', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`busy+permission` 归「需要你」+ 置顶分诊区 + `InstallPlan`/设置页技能状态与更新按钮绿', steps:['修复 `MossKit/SessionState.swift` 中 `busy=true && attention!=nil` 被错算为 `.working` 的缺陷，统一按 `needsYou > working > waiting > interrupted` 分类','升级 `Filter.swift`、`SessionList.swift`、`Components.swift` 在面板顶栏与列表顶部增加自动浮出的「需要你」分诊区并区分 `等你同意` / `有个问题` / `等你回话` 直白提示','将 `"skills"` 纳入 `InstallPlan.shown` 与 `WelcomeView.parts`，并在 `SettingsView.swift` 新增「助手内置技能」状态行与一键「更新」按钮（调用 `cc-moss setup --skills-only --yes`，遵循 `.sdd/design-voice.md` 字符上限与零术语规范）']},
-  {id:'T1.3', t:'拖拽图标到系统设置完成授权（Drag-to-Settings）', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`PermissionDragTarget` 精确区分 App/CLI 路径 + 欢迎页/权限页/主人弹窗拖入系统设置生效', steps:['借鉴 Rex Onboarding 体验，新增可复用 `DraggablePermissionTargetView` 组件（展示 App / 二进制图标并通过 `.onDrag { NSItemProvider(object: url as NSURL) }` 导出标准 `public.file-url`）','在 `MossKit` 提供纯函数 `PermissionDragTarget.resolve(for:bundleURL:cliPath:)` 精确区分辅助功能目标（`cc-moss.app`）与完全磁盘访问目标（守护进程实际运行的规范 CLI 路径，若 CLI 内置进 App Bundle 则自动归一）','统一接入 `WelcomeView.swift`、`PermissionsSettings.swift` 与 `HostModeSetupSheet.swift`，保留一键打开系统设置按钮兜底并严守 `.sdd/design-voice.md` 文案规范']},
-  {id:'T2.1', t:'零轮询监听 + `events --follow` + `cc-moss wait`', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'`kqueue/inotify` 只读监听 + NDJSON 流 + `wait --until/--timeout` 命中/124 超时集成测试绿', steps:['在 `moss-core/src/watch.rs` 基于 `libc::kqueue`（macOS）/ `libc::inotify`（Linux）实现零新增依赖的 `registry.changed` 监听（附 1s 兜底滴答与信号退出，降级 200ms `stat`）','扩展 `cmd/events.rs` 与 `registry.rs` 支持 `--follow`（NDJSON 实时流，强制 `Registry::open_read_only()` 防自触发）与 `--slot <target>`','新增 `cmd/wait.rs` 实现 `cc-moss wait <target> --until idle|stopped|attention|any --timeout Ns --json`（先检后等防竞态、组合 `provider::in_turn` 判 idle、超时返回 124）','同步 `help_zh.rs` 与集成测试']},
-  {id:'T2.2', t:'零漂移 `skill` 子命令 + 双引擎 env 注入 + `whoami`', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'`skill {setup,status,show,remove}` 五态 JSON + `CC_MOSS_SLOT_ID` 防劫持 + `whoami` e2e 绿', steps:['将 `cmd/skills.rs` 升格为独立 `cc-moss skill {setup,status,show,remove}` 子命令（保留 `setup --skills-only` 兼容），`status --json` 输出精确五态（`current|outdated|missing|foreign|unsupported`），升级 `cc-moss-toolkit` 模板为精简核心铁律 + `cc-moss skill show` 自解释模式','在 `new.rs`/`restore.rs`/`restart.rs` 为 Claude 与 AGY 统一注入 `CC_MOSS_SLOT_ID`、`CC_MOSS_SESSION_NAME`、`CC_MOSS_SESSION_ID`，并在 `registry.rs` 对 `hint_slot_id` 施加强绑定校验防子进程继承劫持','新增 `cmd/whoami.rs`（`env → pane → pid` 三级定位，输出 JSON）','同步 `tests/common/mod.rs` 环境变量擦除清单']},
-  {id:'T3.1', t:'全局键盘优先与可搜索命令面板（`⌘K`/`⌘⇧P`）', repo:'cc-moss', dep:'T1.2', st:'backlog', sdd:'—', ac:'面板根级快捷键跨页生效 + `CommandRegistry` 复用 `DropdownList` + `design-voice` 零术语绿', steps:['将面板级快捷键（`⌘K`、`⌘⇧P`、`⌘N`、`⌘R`、`⌘,`）上移至 `KeyPanel` / 面板根视图，确保在 `QueuePage`、`ReplyLineView`、`MossPage` 全域可用','新增轻量 `CommandRegistry` 复用现有 `DropdownList` 毛玻璃浮层：升级 `⌘K` 支持顶部过滤当前会话动作，新增 `⌘⇧P` 聚合全局动作（跳到任意会话、跳到下一个「需要你」、新建会话、全部找回、安全结束并归档、切换默认助手、同步助手技能、打开设置）','全部动作标签遵守 `.sdd/design-voice.md` 纯动词规范']},
-  {id:'T3.2', t:'消除冗余轮询与零阻塞加固', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'`readMoss` 并行 + `HotKeyCenter` 停表 + `Opener` 15s 超时 + `EventFeed` 流式接入单测绿', steps:['将 `MossModel.readMoss()` 的 `mossStatus()` 与 `mossChat()` 改为 `async let` 并行','`AppModel.load()` 仅在 `moss/chat.jsonl` 变更或 Moss 页可见时刷新 Moss','`HotKeyCenter.refreshTrust()` 拿到 `allowed == true` 后立即停掉 2s `trustTimer`','为 `Opener.runBlocking` 增加 15s 子进程超时兜底','升级 `EventFeed` 接入 `cc-moss events --follow --json`（断线指数退避重连），消减 `MossPage` / `MossSettings` / `HostModeSetupSheet` 冗余定时器并让 `MossSettings` 共享 `AppModel.mossDesk`']},
-  {id:'T4.1', t:'零信任 `[restore]` 恢复规则与外部沙箱探测', repo:'cc-moss', dep:'—', st:'backlog', sdd:'—', ac:'目录策略 + `only_in_sandbox` 剥离 bypass + `extra_keep_flags` 不可突破安全底线变异必红', steps:['在 `moss-core/src/config.rs` 新增 `[restore]` 配置节（`allowed_dirs`、`denied_dirs`、`bypass_policy = allow|strip|only_in_sandbox`、`extra_keep_flags`、`drop_flags`）并接入 `config get/set`','新增 `moss-core/src/sandbox.rs` 只读探测外部容器/沙箱标记并暴露于 `doctor --json`','在 `working_directory.rs`、`launch_args.rs` 与 `cmd/restore.rs` 统一强制执行目录策略与参数过滤（确保 `extra_keep_flags` 不可突破安全底线与 `SECRET_HINTS`），覆盖 `restore --dry-run`、`restore --yes` 与 `host.auto_restore_on_boot`']},
-  {id:'T4.2', t:'协议优先状态分层（OSC 7501）与 `ActivityState`', repo:'cc-moss', dep:'T2.1', st:'backlog', sdd:'—', ac:'OSC 7501 严格解析 + `Hook > OSC7501 > Heuristic` 矩阵 + `ls/inspect/wait` 增量字段绿', steps:['新增 `moss-core/src/status.rs` 定义 `ActivityState`（`idle|working|blocked(reason)|done|failed`）、`StatusSource`（`hook|osc7501|heuristic`）、OSC 7501 严格解析器（含字符集/base64 控制字符/长度校验）与纯函数状态裁决器（含陈旧 `Hook::Working` 降级机制）','通过 `registry.rs::ensure_columns` 增量新增 `osc_state`、`osc_updated_at` 列与 `apply_osc_status()` 接口','在 `ls --json`、`moss inspect --json`、`wait --json` 增量输出 `activity` 字段，保留全部既有 schema-1 字段向后兼容']},
-  {id:'T4.3', t:'会话活跃后台/subagent/cron 识别与大图标角标', repo:'cc-moss', dep:'T1.2', st:'backlog', sdd:'—', ac:'双引擎三类任务探测（降噪无误报）+ `ls --json` `active_tasks` + `stateIcon` 右下角重叠小角标与离屏绿', steps:['先做只读隔离探针固化 Claude Code 与 AGY 的三类活跃后台任务信号（AGY `conversation_summaries.db` `parent_id` 活跃子代理 + `schedule` 定时任务 + 后台命令子进程','Claude Code `SubagentStart/Stop` 或活跃 `Agent` 调用 + `/loop`/`CronCreate` 定时任务 + 后台命令进程，严格过滤 LSP/MCP 等常驻辅助进程避免误报）','在 `moss-core` 与 `reconcile`/`ls --json` 增量输出 `active_tasks: { background, subagent, cron }`（向后兼容 schema 1）','在 `MossKit/Snapshot.swift` 解析并在 `CCMoss/Components.swift` `SessionRow.stateIcon`（`24×24` 状态大图标）右下角叠加带底色镂空描边的迷你角标（优先级 `subagent > cron > background`），悬停 tooltip 与无障碍标签完整展示人话明细（严守 `.sdd/design-voice.md`）']},
-  {id:'T5.1', t:'收敛裸 `tmux` 调用并抽离 `HostBackend` trait', repo:'cc-moss', dep:'T2.2,T4.1,T4.2', st:'backlog', sdd:'—', ac:'9 处裸 tmux 清零 + `HostBackend`/`TmuxBackend` + 增量列，全量既有 e2e 零回归', steps:['先将全仓 9 处绕过 `Tmux<R>` 的裸 `tmux` 调用（`send.rs`、`archive.rs`、`suggest.rs`、`moss.rs:1479`、`end.rs:64`、`act.rs:1492`、`checkup.rs:149` 等）收口到 `moss-core/src/tmux.rs` 类型化方法','再新增 `moss-core/src/host.rs` 定义 `HostBackend` trait（`spawn`/`attach`/`send_text`/`send_key`/`capture`/`kill`/`list`/`locate_from_env` + `Capabilities`）与 `TmuxBackend` 实现','SQLite 通过 `ensure_columns` 增量新增 `backend DEFAULT \'tmux\'` 与 `host_handle TEXT` 列']},
-  {id:'T5.2', t:'实验性 `RexBackend` + 文档同步与重型评审', repo:'cc-moss', dep:'T5.1', st:'backlog', sdd:'—', ac:'假 `rex` stub 覆盖 `new/send/wait/end/osc7501` + 中英文档 + 重型评审清零 + L3 全绿', steps:['在 `moss-core/src/host_rex.rs` 实现 opt-in `RexBackend`（对接 `rex run/send/capture/kill/ls/events/attach`，并将 `rex events` 中的 `terminal.program_status_changed` 写入 `StatusSource::Osc7501`','配置 `[host] backend = "tmux"|"rex"`，默认 `tmux`，Moss 守护会话保持 tmux 隔离）','中英同步更新 `README*.md`、`docs/guide*.md` 与 `cc-moss-toolkit`','执行整迭代安全/架构重型评审（重点审计：环境变量防继承劫持、`[restore]` 零信任边界、OSC 7501 解析防注入、公开仓零私有信息）并跑通全量 L3']},
+  {id:'T1.1', t:'macOS 接入 Rex.app 终端与自动化权限', repo:'cc-moss', dep:'—', st:'done', sdd:'—', ac:'`Terminal.rex` + `LaunchPlan` (`run command`/`new session`) + `Permissions` 单测绿，真机可选 Rex', steps:['在 `MossKit/Terminal.swift` 新增 `Terminal.rex`（`com.superlogical.rex`，支持 tabs）','在 `MossKit/LaunchPlan.swift` 实现 `.rex` 的 AppleScript 启动方案（`.tab` 走 `Rex.sdef` `run command`，`.window` 走 `new session running`）','在 `MossKit/Permissions.swift` 纳入 Automation 权限检查，并在 `SettingsView.swift` 补充 `"rex"` 搜索关键词','补齐 `TerminalTests`、`LaunchPlanTests`、`PermissionsTests` 单测']},
+  {id:'T1.2', t:'修复 `needsYou` 分诊与助手技能 UI 暴露', repo:'cc-moss', dep:'—', st:'done', sdd:'—', ac:'`SessionState.isRunning` 保 Host 仪表盘零回归 + `busy+permission` 置顶分诊 + `InstallPlan`/设置页技能绿', steps:['修复 `MossKit/SessionState.swift`（含 `Adopt.swift:21-22`）中 `busy=true && attention!=nil` 被错算为 `.working` 的缺陷，统一按 `needsYou > working > waiting > interrupted` 分类并新增 `SessionState.isRunning`','同步更新 `MossHostWorkspace.swift:22,30` 等 12+ 处 `.working || .waiting` 调用点防 Host 仪表盘 `waitingCount` 归零','升级 `Filter.swift`、`SessionList.swift`、`Components.swift` 在面板顶栏与列表顶部增加自动浮出的「需要你」分诊区并区分 `等你同意` / `有个问题` / `等你回话`','将 `"skills"` 纳入 `InstallPlan.shown` 与 `WelcomeView.parts`，在 `SettingsView.swift` 新增「助手内置技能」状态行与一键「更新」按钮（调用 `cc-moss setup --skills-only --yes`，严守 `.sdd/design-voice.md`）']},
+  {id:'T1.3', t:'拖拽图标到系统设置完成授权（Drag-to-Settings）', repo:'cc-moss', dep:'—', st:'done', sdd:'—', ac:'`PermissionDragTarget` 区分 App/CLI + 三处统一 CLI FDA 探测口径 + 拖入系统设置实测生效', steps:['新增可复用 `DraggablePermissionTargetView` 组件（展示 App / CLI 图标并通过 `.onDrag { NSItemProvider(object: url as NSURL) }` 导出标准 `public.file-url`，仅用于辅助功能与完全磁盘访问，保留 Files & Folders / Automation 既有按钮）','在 `MossKit` 提供纯函数 `PermissionDragTarget.resolve(for:bundleURL:cliPath:)` 区分辅助功能目标（`cc-moss.app`）与完全磁盘访问目标（经 `resolvingSymlinksInPath()` 归一的守护进程 CLI 路径）','统一 `WelcomeView.swift`、`PermissionsSettings.swift` 与 `HostModeSetupSheet.swift` 的完全磁盘访问探测口径（优先采用 CLI `host check --json`，仅缺失/旧版时降级 GUI 探测）并接入拖拽卡片，保留一键打开系统设置按钮兜底']},
+  {id:'T2.1', t:'零轮询监听 + `events --follow` + `cc-moss wait`', repo:'cc-moss', dep:'—', st:'done', sdd:'—', ac:'`kqueue/inotify` 只读监听 + NDJSON 流（保 worker 护栏）+ `wait` 命中/124 超时 + SSE 接入绿', steps:['在 `moss-core/src/watch.rs` 基于 `libc::kqueue`（macOS）/ `libc::inotify`（Linux）零新增依赖实现 `registry.changed` 及状态目录监听（附 1s 兜底滴答与信号退出，降级 200ms `stat`）','扩展 `cmd/events.rs` 与 `registry.rs` 支持 `--follow`（NDJSON 实时流，保留 `:15-17` worker/subtask 拒访护栏并切至 `Registry::open_read_only()` 防自触发）与 `--slot <target>`','新增 `cmd/wait.rs` 实现 `cc-moss wait <target> --until idle|stopped|attention|any --timeout Ns --json`（先检后等防竞态、组合 `provider::in_turn` 判 idle、超时返回 124）','将 Web Console `cmd/web/api_switches_sse.rs:429-486` 接入 `watch.rs` 唤醒（保 2s 兜底）','同步 `help_zh.rs` 与集成测试']},
+  {id:'T2.2', t:'零漂移 `skill` 子命令 + 双引擎 env 注入 + `whoami`', repo:'cc-moss', dep:'T2.1', st:'done', sdd:'—', ac:'`ToolkitSkillCommand` 真五态回灌 `doctor`/Web + `CC_MOSS_SLOT_ID` 防劫持 + `whoami` e2e 绿', steps:['以独立 `ToolkitSkillCommand`（避开 `007` `main.rs:992` `SkillCommand`）升格 `cmd/skills.rs` 为顶层 `cc-moss skill {setup,status,show,remove}`（保留 `setup --skills-only` 兼容，帮助文案明确区分 `cc-moss moss skill`）','在 `cmd/skills.rs` 实现按 agent 拆分的真五态（`current|outdated|missing|foreign|unsupported`）并回灌 `cmd/doctor.rs` 与 `cmd/web/api_audit_skills.rs:734,776-783`（修复 Web 端丢缺失项），升级 `cc-moss-toolkit` 模板为轻量核心铁律 + `cc-moss skill show` 自解释模式','在 `new.rs`/`restore.rs`/`restart.rs` 为 Claude 与 AGY 统一注入 `CC_MOSS_SLOT_ID`、`CC_MOSS_SESSION_NAME`、`CC_MOSS_SESSION_ID`，在 `registry.rs` 强校验 `hint_slot_id` 防继承劫持','新增 `cmd/whoami.rs`（`env → pane → pid` 三级定位）并补全 `tests/common/mod.rs` 环境变量擦除清单']},
+  {id:'T3.1', t:'全局键盘优先与可搜索命令面板（`⌘K`/`⌘⇧P`）', repo:'cc-moss', dep:'T1.2', st:'done', sdd:'—', ac:'`KeyPanel` 根拦截跨页（含 Host）+ `⌘P`/`⌘⇧P` 互斥 + `CommandRegistry` 含 `⌘O` 与零术语绿', steps:['在 `KeyPanel` / 面板根视图（带 `!imeComposing()` 护栏）统一拦截 `⌘K`、`⌘⇧P`、`⌘N`、`⌘R`、`⌘,`、`⌘O`，修复 `PanelView.swift:1008` `case "p"` 吞掉 `⌘⇧P` 的冲突并给 `QueueViews.swift:47` 设置按钮补齐真实 `key:` 绑定，确保在 `.sessions`、`ReplyLineView`、`.queue` 与 `.moss`（含 Steward 与 Host `MossHostWorkspace`）全域可用','新增轻量 `CommandRegistry` 复用 `DropdownList` 毛玻璃浮层，升级 `⌘K` 支持上下文过滤与顶部搜索，新增 `⌘⇧P` 聚合全局动作（含 post-007「打开控制台 `⌘O`」、Host 模式「在终端打开 Moss」、跳到下一个「需要你」、新建、全部找回、结束归档、切换助手、同步助手技能、打开设置），标签严守 `.sdd/design-voice.md`']},
+  {id:'T3.2', t:'消除冗余轮询与零阻塞加固（post-007 瘦身版）', repo:'cc-moss', dep:'T2.1', st:'done', sdd:'—', ac:'`readMoss` 条件并行防回归 + `HotKeyCenter` 停表 + `Opener` 15s 超时 + `EventFeed` 流式 + `MossCard` 单飞绿', steps:['在 `main @ 8843312` 已完成的休眠/三通道 FSEvents/`MossReadPolicy` 底座上，将 `MossModel.readMoss()` 改为安全条件并行（仅 `shouldFetchStatus && prePlan.chat` 时 `async let` 并行并按最新模式裁决丢弃，`prePlan.chat == false` 保持仅 `mossStatus()` 并在 `host -> steward` 跃迁时补拉 `mossChat()`）','修复 `HotKeyCenter.refreshTrust()` 授权后立即停掉 2s `trustTimer` 并将 `forgetStaleAccessibility()` 移出主线程','为 `Opener.runBlocking` 增加 15s 子进程超时终止','升级 `EventFeed` 接入 `cc-moss events --follow --json`（指数退避重连 + 旧 CLI 降级）','将 `MossSettings.swift` `MossCard` 重复的 `mossStatus()` 收口至 `model.refreshMossStatus()` 单飞通道，并降噪 `MossPage`/`HostModeSetupSheet`/`SlackSettingsView` 可见期轮询']},
+  {id:'T4.1', t:'零信任 `[restore]` 恢复规则与外部沙箱探测', repo:'cc-moss', dep:'—', st:'done', sdd:'—', ac:'目录策略 + `only_in_sandbox` 剥离 bypass + 安全底线变异必红 + `host.rs` 开机恢复前置过滤绿', steps:['在 `moss-core/src/config.rs` 新增 `[restore]` 配置节（`allowed_dirs`、`denied_dirs`、`bypass_policy = allow|strip|only_in_sandbox`、`extra_keep_flags`、`drop_flags`）并接入 `config get/set`','新增 `moss-core/src/sandbox.rs` 只读探测外部容器/沙箱标记并暴露于 `doctor --json`','在 `working_directory.rs`、`launch_args.rs` 与 `cmd/restore.rs` 统一强制执行目录策略与参数过滤（确保 `extra_keep_flags` 不可突破安全底线与 `SECRET_HINTS`），同步在 `cmd/host.rs:1258-1293`（`select_boot_restore_slots`）前置过滤被拒目录防占用 `auto_restore_limit` 名额']},
+  {id:'T4.2', t:'协议优先状态分层（OSC 7501）与 `ActivityState`', repo:'cc-moss', dep:'T2.1', st:'done', sdd:'—', ac:'OSC 7501 严格解析 + `Hook > OSC7501 > Heuristic` 矩阵（与 `TurnPhase` 解耦）+ `ls/inspect/wait` 绿', steps:['新增 `moss-core/src/status.rs` 定义 `ActivityState`（`idle|working|blocked(reason)|done|failed`）、`StatusSource`（`hook|osc7501|heuristic`）、OSC 7501 严格解析器（含字符集/base64 控制字符/长度校验）与纯函数状态裁决器（含陈旧 `Hook::Working` 降级机制，与 `007` `TurnPhase` 解耦，Heuristic 层可复用 `transcript::latest_activity`）','通过 `registry.rs::ensure_columns` 增量新增 `osc_state`、`osc_updated_at` 列与 `apply_osc_status()` 接口','在 `ls --json`、`moss inspect --json`、`wait --json` 增量输出 `activity` 字段，保留全部既有 schema-1 字段向后兼容']},
+  {id:'T4.3', t:'会话活跃后台/subagent/cron 识别与大图标角标', repo:'cc-moss', dep:'T1.2', st:'done', sdd:'—', ac:'抽离并修 `parent_id` 同目录误归 + 三类计数降噪 + `active_tasks` + `stateIcon` 镂空角标与无术语离屏绿', steps:['先修复并抽离 `007` `cmd/proactive.rs:695-791` 的双引擎子代理探针至 `moss-core/src/active_tasks.rs`（在 `agent/agy.rs:231-246` 暴露 `pub parent_id: Option<String>` 改按 `parent_id == slot.session_id` 精确归属，去掉已知 `session_id` 时宽扫 `parent/subagents` 的误报隐患，让 `proactive.rs` 直接复用）','补齐计数统计、后台命令子进程探测（严格过滤 LSP/MCP 常驻辅助进程）与会话级定时循环探测（Claude `/loop` & `CronCreate`，AGY `schedule`），经 `reconcile`/`ls --json` 增量输出 `active_tasks: { background, subagent, cron }`','在 `MossKit/Snapshot.swift` 解析并在 `CCMoss/Components.swift:391-419` `SessionRow.stateIcon`（`24×24`）右下角叠加 `10–11pt` 镂空描边角标（优先级 `subagent > cron > background`），悬停 tooltip 与无障碍标签严守 `.sdd/design-voice.md`（使用「子任务 / 定时任务 / 后台任务」禁用技术术语）']},
+  {id:'T5.1', t:'收敛 12+4 处裸 `tmux` 并抽离 `HostBackend` trait', repo:'cc-moss', dep:'T2.2,T4.1,T4.2', st:'done', sdd:'—', ac:'12+4 处裸 tmux 清零（保 `Socket::Isolated`）+ `HostBackend`/`TmuxBackend` + 增量列，全量 e2e 零回归', steps:['先为 `moss-core/src/tmux.rs` 补齐 `Socket::Isolated`（`-L <name> -f /dev/null`）与类型化方法（`capture_pane`/`paste_buffer`/`send_key`/`pane_pids`/`pane_current_path`/`pane_probe`/`attach_command`/`version`），将生产代码全仓 12 处裸 `tmux` 调用（10 文件，含 `moss.rs:616,1664,1802` 供 `moss_worker.rs`/`proactive.rs` 复用）与 4 处 `.runner().run()` 逃逸口全部收口（Moss 隔离服与 worker 继续走 `Tmux` `Socket::Isolated`）','再新增 `moss-core/src/host.rs` 定义 `HostBackend` trait 与 `TmuxBackend` 实现','SQLite 通过 `ensure_columns` 增量新增 `backend DEFAULT \'tmux\'` 与 `host_handle TEXT` 列']},
+  {id:'T5.2', t:'实验性 `RexBackend` + 文档同步与重型评审', repo:'cc-moss', dep:'T5.1', st:'done', sdd:'—', ac:'`[multiplexer]` + 假 `rex` stub 全链路 + 中英文档 + 重型评审清零 + L3 全绿（T5.1 后门控）', steps:['在 `moss-core/src/host_rex.rs` 实现 opt-in `RexBackend`（对接 `rex run/send/capture/kill/ls/events/attach`，并将 `rex events` 中的 `terminal.program_status_changed` 写入 `StatusSource::Osc7501`','配置节采用 `[multiplexer] backend = "tmux"|"rex"` 避开 `007` `[host]`，默认 `tmux`，Moss 守护会话保持 tmux `Socket::Isolated` 隔离）','中英同步更新 `README*.md`、`docs/guide*.md` 与 `cc-moss-toolkit`','执行整迭代安全/架构重型评审（重点审计：环境变量防继承劫持、`[restore]` 零信任边界、OSC 7501 解析防注入、公开仓零私有信息）并跑通全量 L3']},
 ];
 const PHASES = [
   {k:'P1', name:'MVP：Rex.app 终端、needsYou 分诊、技能 UI 与拖拽授权', ids:['T1.1','T1.2','T1.3']},

@@ -38,6 +38,7 @@ When something goes wrong, one command brings them all back: same folder, same c
 - **Always-on Moss (Mac).** Runs on either Claude Code or Antigravity (`moss.backend`, mutually exclusive—switching restarts Moss automatically and keeps its memory intact). Default **Steward** mode watches your sessions and asks before anything risky; **Host** mode unlocks full remote control with audit logging. Its 4-pillar local brain (persona & roles, scoped memory with SQLite FTS5 `brain.db`, knowledge base, and contacts) strictly isolates `owner-private` notes from shared channels.
 - **Direct local Slack bridge (Mac, optional).** Connect your own Slack App over Socket Mode straight from your Mac—no relay server, tokens stored in macOS Keychain. Presence routing forwards alerts when you step away, and Host mode delivers session questions, Step-Up confirmations, and self-learned skill proposals as native Slack Block Kit cards for the Owner to approve.
 - **Embedded localhost Web Console (single binary, zero runtime Node).** The daemon serves a loopback-only (`127.0.0.1:17420`) Warm Moss observatory (`cc-moss moss web` or **Open Web Console** in the menubar gear menu) with six views: Overview, 4-column Todos Kanban & Deliverables, Knowledge Masonry (Memory Atlas with CallerScope perspective lens + Persona), Contacts & Channel Topics, read-only Audit, and machine-wide Global Skills management. All approvals remain Slack-Owner-only, and the `0600` auth token is isolated from agents.
+- **Built for multi-agent orchestration and scripts.** Block cleanly with `cc-moss wait`, stream live events with `events --follow`, identify the current managed session with `whoami`, and manage the zero-drift toolkit skill with `cc-moss skill`—paired with zero-trust `[restore]` guardrails and an experimental Rex multiplexer backend.
 
 No shortcuts to learn: type to search, arrows to choose, Enter to go in. It speaks English and Chinese, following your
 system language.
@@ -53,9 +54,8 @@ opening a terminal.
 
 - **An icon that moves.** When a session is working or waiting for you, the menu bar icon comes alive. Find it
   distracting? Tell it to sit still and only change when the state does.
-- **Every session in one panel.** Click the icon or tap Control twice anywhere: sessions grouped by project, Return opens one
-  in your terminal (Terminal, Ghostty and friends), and a stopped one comes back with a click. New sessions, notes and
-  a quick message to a session live here too.
+- **Every session in one panel.** Click the icon or tap Control twice anywhere: sessions needing your input rise into a pinned **Needs you** triage section (*Needs your OK*, *Has a question*, *Waiting for your reply*) alongside a 5-state filter bar, while the rest group by project. Return opens a session in your terminal (Terminal, Ghostty, Rex and friends), and a stopped one comes back with a click. Sessions running sub-tasks, scheduled tasks, or background work show a corner badge on their status icon—hover for details. New sessions, notes, and quick replies live here too.
+- **Keyboard-first and drag-to-Settings setup.** From any page—including To Do and Moss Host mode—press `⌘K` for searchable actions on the selected session or `⌘⇧P` for the global command palette (jump to Needs you, open the Web Console with `⌘O`, switch default assistant, sync built-in skills, and more). Grant Accessibility and Full Disk Access by dragging the icon straight into System Settings, and update built-in assistant skills in one click from Welcome or Settings.
 - **It speaks up only when it matters.** A session needs your OK, or one just stopped? You'll hear about it, from
   Notification Center or from Mo, never both.
 - **Answer without the terminal.** A session asks you to pick an option, or wants your OK? Click your answer in the
@@ -101,6 +101,8 @@ A few commands cover almost everything:
 | Install hooks for an agent | `cc-moss setup --agent all` (or `claude` / `agy`) |
 | Inspect or search Moss's brain | `cc-moss moss brain status` / `recall` / `record` / `kb` / `contact` |
 | Open the local Web Console / manage Todos | `cc-moss moss web` · `cc-moss moss todo list` / `add` / `move` |
+| Wait for a session or stream live events | `cc-moss wait <name> --until idle` · `cc-moss events --follow --json` |
+| Identify current session / manage toolkit skill | `cc-moss whoami` · `cc-moss skill status` / `setup` / `show` |
 
 <table>
   <tr>

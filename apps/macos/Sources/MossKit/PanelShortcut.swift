@@ -115,3 +115,12 @@ public struct DoubleTap: Sendable {
         firstTapAt = nil
     }
 }
+
+/// Pure gate deciding whether `HotKeyCenter` should run its 2-second Accessibility
+/// polling timer. Stops immediately once Accessibility is granted (or when the
+/// shortcut does not require Accessibility).
+public enum HotKeyTrustPolicy {
+    public static func shouldRunTimer(shortcut: PanelShortcut, allowed: Bool) -> Bool {
+        shortcut.tapKey != nil && !allowed
+    }
+}

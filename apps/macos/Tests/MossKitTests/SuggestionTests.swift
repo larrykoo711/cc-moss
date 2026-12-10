@@ -97,6 +97,8 @@ import Testing
 
     @Test func aBusySessionIsNotWaiting() {
         let busyInput = sessions([sessionJSON(id: "H", name: "x", busy: true, attention: "input")])[0]
+        #expect(busyInput.state == .needsYou)
+        #expect(ReplyLine.busy(busyInput))
         #expect(ReplyLine.opens(busyInput) && !ReplyLine.waiting(busyInput))
     }
 

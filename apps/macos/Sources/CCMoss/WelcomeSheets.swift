@@ -15,6 +15,7 @@ enum WelcomeSheets {
             schema: 1,
             parts: [
                 .init(part: "hooks", state: .changes, summary: nil),
+                .init(part: "skills", state: .changes, summary: nil),
                 .init(part: "tmux", state: .ready, summary: nil),
                 .init(part: "starship", state: .ready, summary: nil),
                 .init(part: "shell", state: .changes, summary: nil),
@@ -29,10 +30,30 @@ enum WelcomeSheets {
             L.lang = lang
             let tag = "\(lang == .zh ? "zh" : "en")-\(dark ? "dark" : "light")"
             for step in WelcomeFlow.Step.allCases {
-                let view = WelcomeView(model: model, start: step, plan: plan, live: false)
-                    .background(Theme.surface(dark ? .dark : .light).opacity(1))
+                let view = WelcomeView(
+                    model: model,
+                    start: step,
+                    plan: plan,
+                    accessibilityAllowedOverride: step == .shortcut ? false : nil,
+                    live: false
+                )
+                .environment(\.demoPermissionDragTargets, Render.demoDragTargets)
+                .background(Theme.surface(dark ? .dark : .light).opacity(1))
                 PetSheets.snapshot(view, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-\(step.rawValue + 1)-\(tag).png"))
             }
+            // Step 6 in Host mode with Full Disk Access not yet granted: verifies
+            // the compact drag tray fits inside the fixed 760×560 frame with zero clip.
+            let hostStartup = WelcomeView(
+                model: model,
+                start: .startup,
+                plan: plan,
+                mode: .host,
+                fullDiskAccess: .denied,
+                live: false
+            )
+            .environment(\.demoPermissionDragTargets, Render.demoDragTargets)
+            .background(Theme.surface(dark ? .dark : .light).opacity(1))
+            PetSheets.snapshot(hostStartup, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-6-host-\(tag).png"))
             // The shortcut step once you've tried it: keys up, the panel in miniature.
             let tried = WelcomeStage(step: .shortcut, dark: dark, hits: 1, still: 2.0)
                 .frame(width: 380, height: WelcomeView.size.height - 24)

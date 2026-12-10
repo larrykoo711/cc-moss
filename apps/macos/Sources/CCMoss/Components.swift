@@ -20,6 +20,7 @@ struct StateFilterBar: View {
     private var segments: [Segment] {
         [
             Segment(state: nil, title: L.t("All", "全部"), count: nil),
+            Segment(state: .needsYou, title: SessionState.needsYou.shortLabel, count: counts.needsYou),
             Segment(state: .working, title: SessionState.working.shortLabel, count: counts.working),
             Segment(state: .waiting, title: SessionState.waiting.shortLabel, count: counts.waiting),
             Segment(state: .interrupted, title: SessionState.interrupted.shortLabel, count: counts.interrupted),
@@ -131,7 +132,7 @@ struct StateFilterBar: View {
 
     /// Tab moves to the next segment, ⇧Tab to the previous one.
     static func cycle(_ current: SessionState?, forward: Bool) -> SessionState? {
-        let order: [SessionState?] = [nil, .working, .waiting, .interrupted]
+        let order: [SessionState?] = [nil, .needsYou, .working, .waiting, .interrupted]
         let i = order.firstIndex { $0 == current } ?? 0
         return order[(i + (forward ? 1 : order.count - 1)) % order.count]
     }
@@ -179,6 +180,49 @@ struct PinnedHeader: View {
         .padding(.horizontal, 10)
         .padding(.top, 12)
         .padding(.bottom, 4)
+    }
+}
+
+/// Above unpinned sessions asking for your attention (always expanded).
+struct NeedsYouHeader: View {
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: Icons.needsYou)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Theme.brand)
+            Text(L.t("Needs you · \(count)", "需要你 · \(count)"))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Subtle warm-tinted capsule naming why a running session needs you.
+struct NeedsYouChip: View {
+    let text: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(scheme == .dark ? Theme.brand : Color(red: 0.78, green: 0.22, blue: 0.11))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.18 : 0.11))
+            )
+            .overlay(
+                Capsule().strokeBorder(Theme.brand.opacity(scheme == .dark ? 0.28 : 0.20), lineWidth: 0.5)
+            )
+            .tip(text)
     }
 }
 
@@ -251,12 +295,19 @@ struct SessionRow: View {
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .layoutPriority(1)
+                        .layoutPriority(hovered ? 2 : 1)
                     if showAgentBadge && !session.isMoss {
                         AgentMicroBadge(agent: session.agentKind)
+                            .fixedSize()
                             .layoutPriority(3)
                     }
-                    if let folder {
+                    if !session.isArchived, let hint = session.attentionHint {
+                        NeedsYouChip(text: hint)
+                            .fixedSize(horizontal: !hovered, vertical: true)
+                            .frame(minWidth: hovered ? 44 : nil)
+                            .layoutPriority(hovered ? 1 : 3)
+                    }
+                    if let folder, actions.isEmpty {
                         Text(folder)
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
@@ -387,22 +438,22 @@ struct SessionRow: View {
         )
     }
 
-    /// Raycast-style icon tile: the state's symbol on a tint of its colour.
+    /// Raycast-style icon tile: the state's symbol on a tint of its colour,
+    /// with a corner badge when the running session has active background work.
     private var stateIcon: some View {
-        // A session asking you something trumps what it is doing.
         // Archived: put away, whatever state it stopped in.
-        let color = session.isArchived ? Color.gray : session.needsYou ? Theme.brand : Theme.color(session.state)
-        let label = session.isArchived ? L.t("Archived", "已归档")
-            : session.needsYou ? L.t("Needs you", "需要你确认") : session.state.label
+        let color = session.isArchived ? Color.gray : Theme.color(session.state)
+        let baseLabel = session.isArchived ? L.t("Archived", "已归档")
+            : (session.attentionHint ?? session.state.label)
+        let activeTasks = session.visibleActiveTasks
+        let tipText = activeTasks?.iconTooltip(base: baseLabel) ?? baseLabel
+        let accessibilityText = activeTasks?.iconAccessibilityLabel(base: baseLabel) ?? baseLabel
+        let badge = activeTasks?.primaryBadge
         return ZStack {
             RoundedRectangle(cornerRadius: 6)
                 .fill(color.opacity(scheme == .dark ? 0.22 : 0.14))
             if session.isArchived {
                 Image(systemName: Icons.archive)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(color)
-            } else if session.needsYou {
-                Image(systemName: Icons.needsYou)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(color)
             } else if session.state == .working {
@@ -414,8 +465,44 @@ struct SessionRow: View {
             }
         }
         .frame(width: 24, height: 24)
-        .tip(label)
-        .accessibilityLabel(label)
+        .overlay(alignment: .bottomTrailing) {
+            if badge != nil {
+                Circle()
+                    .frame(width: 14, height: 14)
+                    .offset(x: 3, y: 3)
+                    .blendMode(.destinationOut)
+            }
+        }
+        .compositingGroup()
+        .overlay(alignment: .bottomTrailing) {
+            if let badge {
+                ActiveTaskBadge(kind: badge)
+                    .offset(x: 3, y: 3)
+            }
+        }
+        .tip(tipText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityHint("")
+    }
+}
+
+/// 11×11 circular active-task badge overlaid onto the destinationOut cutout
+/// at the bottom-trailing corner of `SessionRow.stateIcon`.
+private struct ActiveTaskBadge: View {
+    let kind: ActiveTasks.BadgeKind
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(Theme.activeTaskColor(kind))
+                .frame(width: 11, height: 11)
+            Image(systemName: Icons.activeTask(kind))
+                .font(.system(size: 6, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 14, height: 14)
+        .accessibilityHidden(true)
     }
 }
 

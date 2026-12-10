@@ -34,6 +34,7 @@ public enum Filter {
 /// `interrupted` counts only the recent ones; those that stopped long ago
 /// are counted apart, in `olderInterrupted` (they fold into their own group).
 public struct StateCounts: Equatable, Sendable {
+    public var needsYou = 0
     public var working = 0
     public var waiting = 0
     public var interrupted = 0
@@ -42,6 +43,7 @@ public struct StateCounts: Equatable, Sendable {
     public init(_ sessions: [Session], now: Date = L.clock()) {
         for s in sessions {
             switch s.state {
+            case .needsYou: needsYou += 1
             case .working: working += 1
             case .waiting: waiting += 1
             case .interrupted:

@@ -40,10 +40,12 @@ pub fn run(all: bool, archived: bool, as_json: bool) -> Result<()> {
         let queue = super::provider::queued(&store_dir::state_dir());
         let mut source_planner = super::restore_source::Planner::current();
         let mut cwd_checks = super::working_directory::Checks::new();
+        let now = now_ms();
+        let active_tasks = crate::reconcile::probe_active_tasks(&rows, now);
         let sessions: Vec<Value> = rows
             .iter()
             .map(|(st, s)| {
-                let mut v = to_json(*st, s);
+                let mut v = to_json(*st, s, now);
                 v["working_directory"] = cwd_checks.session(s);
                 if matches!(*st, Status::Interrupted | Status::Closed)
                     && !s.is_archived()
@@ -80,6 +82,11 @@ pub fn run(all: bool, archived: bool, as_json: bool) -> Result<()> {
                 } else {
                     Value::Null
                 };
+                // Protocol literal mirrored in apps/macos/Sources/MossKit/ActiveTasks.swift
+                // and apps/macos/Sources/MossKit/Snapshot.swift (schema: 1).
+                v["active_tasks"] =
+                    serde_json::to_value(active_tasks.get(&s.slot_id).copied().unwrap_or_default())
+                        .expect("active tasks are serializable");
                 v
             })
             .collect();
@@ -135,7 +142,7 @@ pub fn snapshot(rows: &[(Status, Slot)], now: i64, host: Option<&str>) -> String
     let sessions: Vec<Value> = kept
         .iter()
         .map(|(st, s)| {
-            let mut v = to_json(*st, s);
+            let mut v = to_json(*st, s, now);
             if let Some(o) = v.as_object_mut() {
                 o.remove("last_prompt");
             }
@@ -227,10 +234,12 @@ fn rank(st: Status) -> u8 {
     }
 }
 
-fn to_json(st: Status, s: &Slot) -> Value {
+fn to_json(st: Status, s: &Slot, now: i64) -> Value {
+    let activity = crate::reconcile::resolve_slot_activity(s, st, now);
     json!({
         "id": s.slot_id,
         "agent": s.agent,
+        "backend": s.backend.as_str(),
         "name": s.name,
         "status": st.as_str(),
         "session_id": s.session_id,
@@ -246,12 +255,13 @@ fn to_json(st: Status, s: &Slot) -> Value {
         // Claude Code runs it in the background, outside any terminal:
         // `cc-moss attach` opens it, nothing types into it.
         "background": st == Status::Running
-            && s.tmux.is_none()
+            && s.resolved_host_handle().is_none()
             && super::attach::background_job(s).is_some(),
         "end_reason": s.end_reason,
         "busy": s.busy,
         // Only a live session can be waiting for you.
         "attention": s.attention.as_deref().filter(|_| st == Status::Running),
+        "activity": activity,
         "last_prompt": s.last_prompt,
         "notes": { "goal": s.notes.goal, "state": s.notes.state, "note": s.notes.note },
         "created_at": rfc3339(s.created_at_ms),
@@ -281,6 +291,14 @@ fn print_table(rows: &[(Status, Slot)]) {
                     s.tmux
                         .as_ref()
                         .and_then(|t| t.session_name.clone())
+                        .or_else(|| {
+                            (s.backend == moss_core::host::BackendKind::Rex).then(|| {
+                                s.resolved_host_handle()
+                                    .and_then(|h| h.session_name.or(h.session_id))
+                                    .map(|n| format!("rex:{n}"))
+                                    .unwrap_or_else(|| "rex".into())
+                            })
+                        })
                         .unwrap_or_else(|| "-".into()),
                     s.notes
                         .state
@@ -389,6 +407,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: moss_core::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 

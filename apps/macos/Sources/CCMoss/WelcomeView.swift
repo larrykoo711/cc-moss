@@ -12,6 +12,10 @@ struct WelcomeView: View {
     @Bindable var model: AppModel
     /// False for screenshots: nothing is asked of the CLI or the system.
     var live = true
+    /// Optional overrides used only for deterministic off-screen screenshots.
+    var accessibilityAllowedOverride: Bool? = nil
+    var accessibilityDragOverride: PermissionDragTarget? = nil
+    var fdaDragOverride: PermissionDragTarget? = nil
     var finish: (_ openPanel: Bool) -> Void = { _ in }
 
     @State private var flow: WelcomeFlow
@@ -33,7 +37,7 @@ struct WelcomeView: View {
     @State private var copiedCommand: String?
     /// Double Control pressed while on the shortcut step.
     @State private var shortcutHits = 0
-    @State private var shortcut = PanelShortcut.load(.standard)
+    @State private var shortcut: PanelShortcut
     @State private var asking = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,10 +46,17 @@ struct WelcomeView: View {
     static let size = CGSize(width: 760, height: 560)
 
     init(model: AppModel, start: WelcomeFlow.Step = .welcome, plan: InstallPlan? = nil,
-         agent: AgentKind? = nil, mode: MossMode? = nil, live: Bool = true,
+         agent: AgentKind? = nil, mode: MossMode? = nil, fullDiskAccess: Grant = .unknown,
+         accessibilityAllowedOverride: Bool? = nil,
+         accessibilityDragOverride: PermissionDragTarget? = nil,
+         fdaDragOverride: PermissionDragTarget? = nil,
+         live: Bool = true,
          finish: @escaping (_ openPanel: Bool) -> Void = { _ in }) {
         self.model = model
         self.live = live
+        self.accessibilityAllowedOverride = accessibilityAllowedOverride
+        self.accessibilityDragOverride = accessibilityDragOverride
+        self.fdaDragOverride = fdaDragOverride
         self.finish = finish
         var flow = WelcomeFlow()
         while flow.step != start { flow.next() }
@@ -53,8 +64,25 @@ struct WelcomeView: View {
         _plan = State(initialValue: plan)
         _selectedAgent = State(initialValue: agent ?? plan?.preferredAgent ?? model.defaultAgent)
         _selectedMode = State(initialValue: mode ?? model.mossDesk.status?.mode ?? .steward)
+        _fullDiskAccess = State(initialValue: fullDiskAccess)
+        _shortcut = State(initialValue: live ? PanelShortcut.load(.standard) : .default)
         _shown = State(initialValue: !live)
         _appeared = State(initialValue: !live)
+    }
+
+    private var fdaPollKey: String {
+        "\(flow.step.rawValue)-\(selectedMode.rawValue)-\(showHostSetupSheet)"
+    }
+
+    private var isCompactStartup: Bool {
+        flow.step == .startup && selectedMode == .host
+    }
+
+    private func refreshFullDiskAccess() async {
+        guard let resolved = await FullDiskAccess.probeEffective(client: model.client),
+              !Task.isCancelled else { return }
+        fullDiskAccess = resolved.grant
+        PermissionCenter.shared.syncFullDiskAccess(resolved.grant)
     }
 
     var body: some View {
@@ -77,15 +105,20 @@ struct WelcomeView: View {
             guard live else { return }
             withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { appeared = true }
             enter()
-            fullDiskAccess = await FullDiskAccess.statusAsync()
-            await refreshPlan()
-            await loadAssistantDefaults()
+            async let planTask: Void = refreshPlan()
+            async let defaultsTask: Void = loadAssistantDefaults()
+            async let fdaTask: Void = refreshFullDiskAccess()
+            _ = await (planTask, defaultsTask, fdaTask)
         }
-        .task(id: flow.step) {
-            guard live, flow.step == .startup || flow.step == .assistant else { return }
+        .task(id: fdaPollKey) {
+            guard live, flow.step == .startup, selectedMode == .host, !showHostSetupSheet else { return }
             while !Task.isCancelled {
-                fullDiskAccess = await FullDiskAccess.statusAsync()
-                try? await Task.sleep(for: .seconds(2))
+                await refreshFullDiskAccess()
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    break
+                }
             }
         }
         .sheet(isPresented: $showHostSetupSheet) {
@@ -99,6 +132,7 @@ struct WelcomeView: View {
                 preventSleep = sleepOn
                 autoRestoreOnBoot = restoreOn
                 fullDiskAccess = .allowed
+                PermissionCenter.shared.syncFullDiskAccess(.allowed)
             }
         }
         .onChange(of: NotificationStatus.shared.auth) { _, new in
@@ -136,9 +170,9 @@ struct WelcomeView: View {
                         .handCursor()
                 }
             }
-            .padding(.top, 34)
-            Spacer(minLength: 18)
-            VStack(alignment: .leading, spacing: 12) {
+            .padding(.top, isCompactStartup ? 24 : 34)
+            Spacer(minLength: isCompactStartup ? 8 : 18)
+            VStack(alignment: .leading, spacing: isCompactStartup ? 8 : 12) {
                 Text(copy.eyebrow)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.brand)
@@ -154,13 +188,13 @@ struct WelcomeView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .rise(shown, order: 2, forward: forward)
                 controls
-                    .padding(.top, 8)
+                    .padding(.top, isCompactStartup ? 2 : 8)
                     .rise(shown, order: 3, forward: forward)
             }
             .id(flow.step)
-            Spacer(minLength: 18)
+            Spacer(minLength: isCompactStartup ? 8 : 18)
             footer
-                .padding(.bottom, 26)
+                .padding(.bottom, isCompactStartup ? 20 : 26)
         }
         .padding(.horizontal, 32)
     }
@@ -230,12 +264,19 @@ struct WelcomeView: View {
                 ChoiceCard { TerminalChoice(prefs: model.terminals) }
             }
         case .shortcut:
-            ShortcutChoice(tried: shortcutHits > 0, shortcut: $shortcut)
+            ShortcutChoice(
+                tried: shortcutHits > 0,
+                shortcut: $shortcut,
+                accessibilityAllowedOverride: accessibilityAllowedOverride,
+                dragTargetOverride: accessibilityDragOverride
+            )
         case .startup:
             StartupChoice(
                 live: live,
                 isHostMode: selectedMode == .host,
                 fullDiskAccess: fullDiskAccess,
+                cliPath: model.cliPath ?? model.client?.executable,
+                fdaDragOverride: fdaDragOverride,
                 preventSleep: $preventSleep,
                 autoRestoreOnBoot: $autoRestoreOnBoot,
                 onPreventSleep: { saveHostFlag(HostReadiness.preventSleepKey, $0) },
@@ -252,16 +293,24 @@ struct WelcomeView: View {
 
     private static let parts: [(id: String, icon: String, en: String, zh: String)] = [
         ("hooks", "waveform", "Hear what sessions are doing", "听见会话的动静"),
+        ("skills", "sparkles", ToolkitSkillStatus.welcomePartLabel(lang: .en), ToolkitSkillStatus.welcomePartLabel(lang: .zh)),
         ("tmux", "arrow.counterclockwise", "Bring stopped sessions back", "断了也能找回来"),
         ("starship", "tag", "Name each session in the terminal", "终端里认出每个会话"),
         ("shell", "command", "Type t to pick a session", "敲 t 就能挑会话"),
     ]
 
+    /// Hides the skills row on older CLIs whose install plan predates it, so it never shows a false tick.
+    private var visibleParts: [(id: String, icon: String, en: String, zh: String)] {
+        guard let plan else { return Self.parts }
+        let present = Set(plan.parts.map(\.part))
+        return Self.parts.filter { $0.id != "skills" || present.contains($0.id) }
+    }
+
     private var connectControls: some View {
         VStack(alignment: .leading, spacing: 9) {
             detectedAgentsStrip
-            ForEach(Array(Self.parts.enumerated()), id: \.element.id) { i, part in
-                let ready = plan?.parts.first { $0.part == part.id }?.state != .changes && plan != nil
+            ForEach(Array(visibleParts.enumerated()), id: \.element.id) { i, part in
+                let ready = plan?.parts.first { $0.part == part.id }.map { $0.state != .changes } ?? false
                 HStack(spacing: 10) {
                     ZStack {
                         Circle().fill(ready ? Color.green.opacity(0.15) : Color.primary.opacity(0.06))
@@ -818,12 +867,13 @@ private struct BigButton: View {
 
 /// A soft card around a choice.
 private struct ChoiceCard<Content: View>: View {
+    var padding: CGFloat = 12
     @ViewBuilder let content: () -> Content
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         content()
-            .padding(12)
+            .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.035)))
@@ -889,17 +939,38 @@ private struct TerminalChoice: View {
 private struct ShortcutChoice: View {
     let tried: Bool
     @Binding var shortcut: PanelShortcut
-    private var trust: HotKeyCenter.Trust { HotKeyCenter.shared.trust }
+    var accessibilityAllowedOverride: Bool? = nil
+    var dragTargetOverride: PermissionDragTarget? = nil
+    @Environment(\.demoPermissionDragTargets) private var demoDragTargets
+
+    private var trustAllowed: Bool {
+        accessibilityAllowedOverride ?? HotKeyCenter.shared.trust.allowed
+    }
+
+    private var dragTarget: PermissionDragTarget {
+        dragTargetOverride
+            ?? demoDragTargets[.accessibility]
+            ?? PermissionDragCache.resolve(
+                for: .accessibility,
+                bundleURL: Bundle.main.bundleURL,
+                cliPath: nil
+            )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HotKeyRecorder(onSave: { shortcut = $0 }, large: true)
-            if shortcut.tapKey != nil, !trust.allowed {
-                Label(L.t("macOS asks you to allow this once.", "macOS 需要你允许一次，点下面的按钮就好。"),
-                      systemImage: "hand.raised.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .transition(.opacity)
+            if shortcut.tapKey != nil, !trustAllowed {
+                if dragTarget.isDraggable {
+                    DraggablePermissionTargetView(target: dragTarget, style: .compact)
+                        .transition(.opacity)
+                } else {
+                    Label(L.t("macOS asks you to allow this once.", "macOS 需要你允许一次，点下面的按钮就好。"),
+                          systemImage: "hand.raised.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                }
             } else if shortcut != .none {
                 Label(tried ? L.t("Nice, that's it. Again?", "成功！再按一次试试？")
                             : L.t("Try it now: \(shortcut.spoken).", "现在就试试：\(shortcut.spoken)。"),
@@ -909,7 +980,7 @@ private struct ShortcutChoice: View {
                     .transition(.opacity)
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: trust.allowed)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: trustAllowed)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: shortcut)
     }
 }
@@ -920,6 +991,8 @@ private struct StartupChoice: View {
     let live: Bool
     var isHostMode = false
     var fullDiskAccess: Grant = .unknown
+    var cliPath: String? = nil
+    var fdaDragOverride: PermissionDragTarget? = nil
     @Binding var preventSleep: Bool
     @Binding var autoRestoreOnBoot: Bool
     var onPreventSleep: (Bool) -> Void = { _ in }
@@ -929,11 +1002,25 @@ private struct StartupChoice: View {
     /// A change is on its way to the system: the switch waits for it.
     @State private var loginBusy = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.demoPermissionDragTargets) private var demoDragTargets
     private var status: NotificationStatus { NotificationStatus.shared }
 
+    private var fdaDragTarget: PermissionDragTarget? {
+        guard isHostMode, fullDiskAccess != .allowed else { return nil }
+        let target = fdaDragOverride
+            ?? demoDragTargets[.fullDiskAccess]
+            ?? PermissionDragCache.resolve(
+                for: .fullDiskAccess,
+                bundleURL: Bundle.main.bundleURL,
+                cliPath: cliPath
+            )
+        return target.isDraggable ? target : nil
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            ChoiceCard {
+        let cardPadding: CGFloat = isHostMode ? 9 : 12
+        VStack(spacing: isHostMode ? 6 : 8) {
+            ChoiceCard(padding: cardPadding) {
                 HStack(spacing: 10) {
                     Image(systemName: "power").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
@@ -947,7 +1034,7 @@ private struct StartupChoice: View {
                         .onChange(of: openAtLogin) { _, on in apply(on) }
                 }
             }
-            ChoiceCard {
+            ChoiceCard(padding: cardPadding) {
                 HStack(spacing: 10) {
                     Image(systemName: "bell.badge").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
@@ -968,8 +1055,8 @@ private struct StartupChoice: View {
                 .animation(.spring(response: 0.35, dampingFraction: 0.6), value: status.auth)
             }
             if isHostMode {
-                ChoiceCard {
-                    VStack(alignment: .leading, spacing: 8) {
+                ChoiceCard(padding: cardPadding) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Image(systemName: "internaldrive").foregroundStyle(Theme.brand).frame(width: 18)
                             Text(L.t("Full Disk Access", "完全磁盘访问权限"))
@@ -990,6 +1077,9 @@ private struct StartupChoice: View {
                                 }
                                 .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
                             }
+                        }
+                        if let fdaDragTarget {
+                            DraggablePermissionTargetView(target: fdaDragTarget, style: .compact)
                         }
                         Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
                         HStack(spacing: 8) {
@@ -1139,7 +1229,6 @@ enum WelcomeWindow {
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
-        w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
         w.animationBehavior = .none
         w.title = L.t("Welcome to cc-moss", "欢迎使用 cc-moss")

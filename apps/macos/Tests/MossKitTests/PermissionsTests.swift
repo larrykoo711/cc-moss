@@ -15,6 +15,8 @@ import Testing
     @Test func scriptedTerminalsNeedAutomation() {
         #expect(PermissionNeeds.automation(for: installed(.iterm2), style: .tab) == [.terminal(.iterm2)])
         #expect(PermissionNeeds.automation(for: installed(.ghostty, "1.3.0"), style: .tab) == [.terminal(.ghostty)])
+        #expect(PermissionNeeds.automation(for: installed(.rex), style: .tab) == [.terminal(.rex)])
+        #expect(PermissionNeeds.automation(for: installed(.rex), style: .window) == [.terminal(.rex)])
     }
 
     @Test func terminalsStartedFromTheCommandLineNeedNothing() {
@@ -29,6 +31,7 @@ import Testing
         #expect(PermissionNeeds.accessibility(shortcut: .none, terminal: .terminal, style: .tab))
         #expect(!PermissionNeeds.accessibility(shortcut: .none, terminal: .terminal, style: .window))
         #expect(!PermissionNeeds.accessibility(shortcut: .combo(.default), terminal: .iterm2, style: .tab))
+        #expect(!PermissionNeeds.accessibility(shortcut: .combo(.default), terminal: .rex, style: .tab))
     }
 }
 

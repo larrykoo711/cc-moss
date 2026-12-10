@@ -3,24 +3,27 @@
 
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use moss_core::ask::{dir as ask_dir, Store as AskStore};
 use moss_core::config::Config;
+use moss_core::daemon::Paths as DaemonPaths;
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::proactive::{
     patrol_status_path, read_patrol_status, read_workers_status, workers_status_path, CronStore,
     PatrolStatusSnapshot, WorkersStatusSnapshot,
 };
+use moss_core::registry::CHANGED_FILE;
 use moss_core::skills_user;
 use moss_core::slack::step_up::{step_up_dir, StepUpStore};
 use moss_core::slack::{
     read_status as read_slack_status, status_path as slack_status_path, SlackStatus,
 };
 use moss_core::slot::{now_ms, rfc3339};
+use moss_core::watch::{PathWatcher, WatchEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -236,6 +239,24 @@ fn try_acquire_sse_slot(counter: &Arc<AtomicUsize>) -> Option<SseCounterGuard> {
 }
 
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SSE_NOOP_COALESCE: Duration = Duration::from_millis(50);
+const SSE_COALESCE_SLICE: Duration = Duration::from_millis(10);
+
+fn sleep_interruptible(ctx: &WebContext, initial_epoch: u64, duration: Duration) -> bool {
+    let Some(deadline) = Instant::now().checked_add(duration) else {
+        return !ctx.should_stop() && ctx.auth_epoch.load(Ordering::SeqCst) == initial_epoch;
+    };
+    loop {
+        if ctx.should_stop() || ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(SSE_COALESCE_SLICE));
+    }
+}
 
 struct TimedSseWriter {
     tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
@@ -402,6 +423,10 @@ fn run_sse_loop(
     }
 
     let moss_home = ctx.moss_home();
+    // Register filesystem watches BEFORE computing the initial fingerprint so
+    // any concurrent state mutation is delivered immediately after the pulse.
+    let mut watcher = PathWatcher::new(&sse_watch_paths(&ctx.state_dir, &moss_home, &ctx.cfg_path));
+
     let mut cache = SemanticSnapshotCache::default();
     let init_pending = pending_summary(&ctx.state_dir, &moss_home);
     let init_data = json!({
@@ -427,13 +452,14 @@ fn run_sse_loop(
     let mut last_heartbeat = Instant::now();
 
     while !ctx.should_stop() {
-        std::thread::sleep(Duration::from_millis(200));
+        let ev = watcher.wait_timeout(Duration::from_millis(200), Some(&ctx.web_stop));
         if ctx.should_stop() || ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
             break;
         }
         let now_inst = Instant::now();
 
-        if now_inst.duration_since(last_poll) >= Duration::from_secs(2) {
+        if ev == WatchEvent::Changed || now_inst.duration_since(last_poll) >= Duration::from_secs(2)
+        {
             last_poll = now_inst;
             let _ = ctx.sync_disk_token();
             if ctx.auth_epoch.load(Ordering::SeqCst) != initial_epoch {
@@ -447,6 +473,9 @@ fn run_sse_loop(
                 &pending,
                 &mut cache,
             );
+            // Non-blocking drain of any watch event self-produced during read probes
+            // (e.g. lockfile touch in `pending_summary`) before waiting again.
+            let _ = watcher.wait_timeout(Duration::ZERO, Some(&ctx.web_stop));
             if fp != last_fp {
                 let kinds = diff_kinds(&last_fp, &fp);
                 last_fp = fp;
@@ -465,6 +494,11 @@ fn run_sse_loop(
                 }
                 last_heartbeat = now_inst;
                 continue;
+            }
+            if ev == WatchEvent::Changed
+                && !sleep_interruptible(ctx, initial_epoch, SSE_NOOP_COALESCE)
+            {
+                break;
             }
         }
 
@@ -486,6 +520,34 @@ fn run_sse_loop(
     }
 
     let _ = writer.send_bytes(b"0\r\n\r\n".to_vec());
+}
+
+fn sse_watch_paths(state_dir: &Path, moss_home: &Path, cfg_path: &Path) -> Vec<PathBuf> {
+    let daemon_dir = DaemonPaths::new(state_dir).dir;
+    let mut paths = vec![
+        state_dir.join(CHANGED_FILE),
+        state_dir.to_path_buf(),
+        audit_path(state_dir),
+        daemon_dir.clone(),
+        daemon_dir.join("web-token"),
+        patrol_status_path(state_dir),
+        workers_status_path(state_dir),
+        slack_status_path(state_dir),
+        step_up_dir(state_dir),
+        ask_dir(state_dir),
+        moss_home.join("cron"),
+        moss_home.join("cron/jobs.json"),
+        moss_home.join("todos"),
+        moss_home.join("todos/index.json"),
+        skills_user::proposals_dir(moss_home),
+        cfg_path.to_path_buf(),
+    ];
+    if let Some(cfg_dir) = cfg_path.parent() {
+        if !cfg_dir.as_os_str().is_empty() {
+            paths.push(cfg_dir.to_path_buf());
+        }
+    }
+    paths
 }
 
 struct PendingSummary {
@@ -643,4 +705,180 @@ fn dir_sig(path: &Path) -> DirSig {
         .map(|rd| rd.flatten().take(256).count())
         .unwrap_or(0);
     (mtime, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+
+    use moss_core::moss::home_dir as moss_home_dir;
+    use moss_core::proactive::{CronJob, CronMode};
+
+    #[test]
+    fn sse_wakes_promptly_on_cron_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&cfg, "").unwrap();
+
+        let daemon_stop = Arc::new(AtomicBool::new(false));
+        let mut handle =
+            super::super::spawn_server(state.clone(), cfg, 0, Arc::clone(&daemon_stop)).unwrap();
+        let token = std::fs::read_to_string(state.join("daemon/web-token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Open SSE stream directly with Bearer token.
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\r\n",
+            handle.port
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut head = String::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap();
+            head.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if head.contains("event: pulse") {
+                break;
+            }
+        }
+        assert!(
+            head.contains("event: pulse"),
+            "missing initial pulse: {head}"
+        );
+
+        // Wait briefly so the watcher is settled in wait_timeout, then mutate cron/jobs.json.
+        std::thread::sleep(Duration::from_millis(60));
+        let moss_home = moss_home_dir(&state);
+        let started = Instant::now();
+        CronStore::save_atomic(
+            &moss_home,
+            &[CronJob {
+                id: "fast-wake".into(),
+                name: "Fast Wake".into(),
+                schedule: "0 3 * * *".into(),
+                enabled: true,
+                mode: CronMode::NoAgent {
+                    command: vec!["/usr/bin/true".into()],
+                },
+                target_channel: None,
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+            }],
+        )
+        .unwrap();
+
+        stream
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let mut acc = String::new();
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if acc.contains("\"kind\":\"switches\"") {
+                break;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            acc.contains("event: state") && acc.contains("\"kind\":\"switches\""),
+            "expected switches SSE event within 800ms, got: {acc:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "SSE wake latency should be well under 2s poll period, got {elapsed:?}"
+        );
+
+        drop(stream);
+        handle.stop_and_join();
+    }
+
+    #[test]
+    fn sse_coalesces_noop_fs_churn_and_stops_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg = dir.path().join("config.toml");
+        std::fs::create_dir_all(state.join("step-up")).unwrap();
+        std::fs::write(&cfg, "").unwrap();
+
+        let daemon_stop = Arc::new(AtomicBool::new(false));
+        let mut handle =
+            super::super::spawn_server(state.clone(), cfg, 0, Arc::clone(&daemon_stop)).unwrap();
+        let token = std::fs::read_to_string(state.join("daemon/web-token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\r\n",
+            handle.port
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut head = String::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..10 {
+            let n = stream.read(&mut buf).unwrap();
+            head.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if head.contains("event: pulse") {
+                break;
+            }
+        }
+        assert!(head.contains("event: pulse"), "{head}");
+
+        // Generate rapid non-semantic filesystem churn (e.g. lockfile/WAL writes in watched dirs).
+        let lock = state.join("step-up/.lock");
+        std::fs::write(&lock, b"").unwrap();
+        for i in 0..10u8 {
+            let _ = std::fs::write(state.join("registry.db-wal"), [i]);
+            let _f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock)
+                .unwrap();
+        }
+
+        // No spurious `event: state` should be emitted for non-semantic churn.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(160)))
+            .unwrap();
+        let mut extra = String::new();
+        if let Ok(n) = stream.read(&mut buf) {
+            extra.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            !extra.contains("event: state"),
+            "non-semantic churn must not emit state events: {extra:?}"
+        );
+
+        // Server shutdown must interrupt the noop coalesce cooldown promptly.
+        let stop_started = Instant::now();
+        drop(stream);
+        handle.stop_and_join();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "SSE thread did not stop promptly: {:?}",
+            stop_started.elapsed()
+        );
+    }
 }

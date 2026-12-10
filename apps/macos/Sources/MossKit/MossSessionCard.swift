@@ -87,7 +87,7 @@ public struct MossSessionCard: Equatable, Identifiable, Sendable {
         switch s.state {
         case .interrupted: return s.isMoss ? nil : .bringBack
         case .closed: return nil
-        case .working, .waiting:
+        case .needsYou, .working, .waiting:
             if s.canOpen { return .open }
             return Adopt.availability(s) == .none ? nil : .moveIntoTmux
         }

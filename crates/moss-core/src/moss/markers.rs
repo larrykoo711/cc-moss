@@ -455,6 +455,10 @@ mod tests {
             archived_by: None,
             provider_started: None,
             provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: crate::host::BackendKind::Tmux,
+            host_handle: None,
         }
     }
 

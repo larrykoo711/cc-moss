@@ -567,44 +567,29 @@ struct WorkerPane {
     buffer: String,
 }
 
-impl WorkerPane {
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        match super::moss::tmux(&self.socket, args) {
-            Ok(out) if out.status.success() => {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            }
-            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-            Err(e) => Err(format!("{e:?}")),
-        }
-    }
-}
-
 impl Pane for WorkerPane {
     fn paste(&mut self, text: &str) -> Result<(), String> {
-        home::write_if_changed(&self.scratch, text).map_err(|e| e.to_string())?;
-        let file = self.scratch.to_string_lossy().into_owned();
-        let loaded = self.run(&["load-buffer", "-b", &self.buffer, &file]);
-        let _ = std::fs::remove_file(&self.scratch);
-        loaded?;
-        self.run(&[
-            "paste-buffer",
-            "-p",
-            "-d",
-            "-b",
-            &self.buffer,
-            "-t",
-            &self.target,
-        ])
-        .map(|_| ())
+        super::moss::isolated_tmux(&self.socket)
+            .paste_text(&self.target, &self.buffer, &self.scratch, text)
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn screen(&mut self) -> Result<String, String> {
-        self.run(&["capture-pane", "-p", "-J", "-e", "-t", &self.target])
+        super::moss::isolated_tmux(&self.socket)
+            .capture_pane(
+                &self.target,
+                moss_core::tmux::CaptureOptions {
+                    escape_sequences: true,
+                    start_line: None,
+                },
+            )
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn key(&mut self, key: &str) -> Result<(), String> {
-        self.run(&["send-keys", "-t", &self.target, key])
-            .map(|_| ())
+        super::moss::isolated_tmux(&self.socket)
+            .send_key(&self.target, key)
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn wait(&mut self, how_long: Duration) {
@@ -612,9 +597,7 @@ impl Pane for WorkerPane {
     }
 
     fn attached(&mut self) -> Option<bool> {
-        self.run(&["list-clients"])
-            .ok()
-            .map(|out| !out.trim().is_empty())
+        super::moss::isolated_tmux(&self.socket).has_clients()
     }
 }
 
@@ -626,8 +609,7 @@ struct TmuxWorkerRuntime {
 impl WorkerRuntime for TmuxWorkerRuntime {
     fn is_alive(&self, session_name: &str) -> bool {
         let target = format!("={session_name}");
-        super::moss::tmux(&self.socket, &["has-session", "-t", &target])
-            .is_ok_and(|out| out.status.success())
+        super::moss::isolated_tmux(&self.socket).has_session(&target)
     }
 
     fn spawn(
@@ -695,85 +677,35 @@ impl WorkerRuntime for TmuxWorkerRuntime {
         };
 
         let env = worker_session_env(channel_id, backend, state, &session_id);
-        let cwd = home.to_string_lossy().replace('#', "##");
-        let target = format!("={session_name}:");
-        let columns = inbox::COLUMNS.to_string();
-        let rows = inbox::ROWS.to_string();
-
-        let mut command: Vec<&str> = vec![
-            "new-session",
-            "-d",
-            "-x",
-            &columns,
-            "-y",
-            &rows,
-            "-s",
-            session_name,
-            "-c",
-            &cwd,
-        ];
-        for e in &env {
-            command.extend(["-e", e.as_str()]);
-        }
-        command.extend(launch_env.iter().map(String::as_str));
-        command.push(&bin);
-        command.extend(args.iter().map(String::as_str));
+        let cwd = home.to_string_lossy();
+        let mut argv: Vec<&str> = launch_env.iter().map(String::as_str).collect();
+        argv.push(&bin);
+        argv.extend(args.iter().map(String::as_str));
 
         moss_core::working_directory::recheck(&working)?;
-        let extra = [
-            ";",
-            "set-option",
-            "-p",
-            "-t",
-            &target,
-            moss::ROLE_OPTION,
-            WORKER_ROLE,
-            ";",
-            "set-option",
-            "-t",
-            &target,
-            "destroy-unattached",
-            "off",
-            ";",
-            "set-option",
-            "-w",
-            "-t",
-            &target,
-            "remain-on-exit",
-            "off",
-            ";",
-            "set-option",
-            "-w",
-            "-t",
-            &target,
-            "window-size",
-            "manual",
-        ];
-        let full: Vec<&str> = command.into_iter().chain(extra).collect();
-        let out = super::moss::tmux(&self.socket, &full)
-            .map_err(|e| anyhow::anyhow!("tmux did not answer: {e:?}"))?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() && !stderr.to_ascii_lowercase().contains("duplicate session") {
-            bail!(
-                "tmux new-session for {session_name} failed: {}",
-                stderr.trim()
-            );
-        }
+        let spec = moss_core::tmux::IsolatedSessionSpec {
+            session_name,
+            cwd: &cwd,
+            columns: inbox::COLUMNS,
+            rows: inbox::ROWS,
+            env: &env,
+            argv: &argv,
+            role_option: moss::ROLE_OPTION,
+            role_value: WORKER_ROLE,
+            display_name: None,
+            lock_keys: false,
+        };
+        super::moss::isolated_tmux(&self.socket)
+            .new_isolated_session(&spec)
+            .with_context(|| format!("tmux new-session for {session_name} failed"))?;
         Ok(())
     }
 
     fn kill(&mut self, session_name: &str) {
         let target = format!("={session_name}");
-        let pids = match super::moss::tmux(
-            &self.socket,
-            &["list-panes", "-t", &target, "-F", "#{pane_pid}"],
-        ) {
-            Ok(out) if out.status.success() => {
-                super::moss::parse_pane_pids(&String::from_utf8_lossy(&out.stdout))
-            }
-            _ => Vec::new(),
-        };
-        let _ = super::moss::tmux(&self.socket, &["kill-session", "-t", &target]);
+        let tmux = super::moss::isolated_tmux(&self.socket);
+        let pids = tmux.pane_pids(&target);
+        let _ = tmux.kill_session(&target);
         super::moss::terminate_pane_pids(&pids);
     }
 

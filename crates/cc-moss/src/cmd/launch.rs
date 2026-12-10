@@ -37,6 +37,56 @@ pub fn require_tmux() -> Result<()> {
     ))
 }
 
+/// Locate the `rex` binary (`CC_MOSS_REX_BIN`, else `rex` on `PATH`) without
+/// spawning any subprocess.
+pub fn rex_bin() -> Option<PathBuf> {
+    let wanted = std::env::var("CC_MOSS_REX_BIN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    match wanted.as_deref() {
+        Some(p) if p.contains('/') => is_executable(Path::new(p)).then(|| PathBuf::from(p)),
+        Some(name) => find_on_path(name),
+        None => find_on_path("rex"),
+    }
+}
+
+/// Fails with a hint when `rex` (or `CC_MOSS_REX_BIN`) is not installed or not executable.
+pub fn require_rex() -> Result<PathBuf> {
+    if let Some(wanted) = std::env::var("CC_MOSS_REX_BIN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        if wanted.contains('/') {
+            let p = PathBuf::from(&wanted);
+            if !is_executable(&p) {
+                bail!(tr!(
+                    format!("Rex: CC_MOSS_REX_BIN is {wanted}, which is not an executable file"),
+                    format!("Rex：CC_MOSS_REX_BIN 指向 {wanted}，但它不是可执行文件")
+                ));
+            }
+            return Ok(std::path::absolute(&p).unwrap_or(p));
+        }
+        if let Some(found) = find_on_path(&wanted) {
+            return Ok(std::path::absolute(&found).unwrap_or(found));
+        }
+        bail!(tr!(
+            format!(
+                "Rex (`{wanted}`) was not found on your PATH. Install Rex, or set CC_MOSS_REX_BIN to its path; `cc-moss doctor` checks the setup"
+            ),
+            format!(
+                "没找到 Rex（`{wanted}` 不在 PATH 里）。先装好 Rex，或者把 CC_MOSS_REX_BIN 设成它的路径；`cc-moss doctor` 可以检查"
+            )
+        ));
+    }
+    if let Some(found) = find_on_path("rex") {
+        return Ok(std::path::absolute(&found).unwrap_or(found));
+    }
+    bail!(tr!(
+        "rex is not installed (or not on your PATH). Install Rex, set CC_MOSS_REX_BIN, or switch back to tmux with `cc-moss config set multiplexer.backend tmux`",
+        "没找到 rex（没装，或者不在 PATH 里）。请安装 Rex、设置 CC_MOSS_REX_BIN，或运行 `cc-moss config set multiplexer.backend tmux` 切回 tmux"
+    ))
+}
+
 /// The `claude` to run, as an absolute path: `CC_MOSS_CLAUDE_BIN` (a path,
 /// or a name looked up on the PATH), else `claude` on the PATH, else where
 /// Claude Code's installers put it.
@@ -157,18 +207,7 @@ fn is_executable(path: &Path) -> bool {
 pub fn exited_at_start<R: Runner>(tmux: &Tmux<R>, pane: &Pane) -> bool {
     let deadline = Instant::now() + startup_grace();
     loop {
-        let dead = match tmux.runner().run(&[
-            "display-message".into(),
-            "-p".into(),
-            "-t".into(),
-            pane.pane_id.clone(),
-            "#{pane_dead}".into(),
-        ]) {
-            Ok(out) => out.trim() == "1",
-            // The pane, and with it the session, is gone.
-            Err(_) => true,
-        };
-        if dead {
+        if tmux.pane_dead_or_gone(&pane.pane_id) {
             return true;
         }
         if Instant::now() >= deadline {

@@ -150,6 +150,104 @@ private struct Child: @unchecked Sendable {
     func stop() { if process.isRunning { process.terminate() } }
 }
 
+/// Synchronous subprocess runner with wall-clock timeout (`SIGTERM`, grace window, then `SIGKILL`)
+/// and a dedicated stderr draining thread so a full pipe or hung child can never deadlock the caller.
+public enum BoundedSubprocess {
+    public static let maxStderrBytes = 64 * 1024
+
+    public enum Outcome: Equatable, Sendable {
+        case exited(status: Int32, stderr: String)
+        case timedOut(seconds: TimeInterval, stderr: String)
+        case launchFailed(String)
+    }
+
+    private final class Buffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private let limit: Int
+
+        init(limit: Int = BoundedSubprocess.maxStderrBytes) {
+            self.limit = limit
+        }
+
+        func append(_ chunk: Data) {
+            lock.withLock {
+                guard data.count < limit else { return }
+                data.append(chunk.prefix(limit - data.count))
+            }
+        }
+
+        func string() -> String {
+            lock.withLock { String(decoding: data, as: UTF8.self) }
+        }
+    }
+
+    public static func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval = 15,
+        killGrace: TimeInterval = 1
+    ) -> Outcome {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let environment { process.environment = environment }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        process.standardError = errPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
+            return .launchFailed(error.localizedDescription)
+        }
+
+        let errBuffer = Buffer()
+        let errDone = DispatchSemaphore(value: 0)
+        let readHandle = errPipe.fileHandleForReading
+        // The reader thread exclusively owns `readHandle` and closes it in `defer`,
+        // using throwing `read(upToCount:)` so bad-descriptor or pipe errors never raise
+        // an uncatchable Objective-C exception.
+        Thread.detachNewThread {
+            defer {
+                try? readHandle.close()
+                errDone.signal()
+            }
+            while true {
+                guard let chunk = try? readHandle.read(upToCount: 4096), !chunk.isEmpty else { break }
+                errBuffer.append(chunk)
+            }
+        }
+
+        let waitResult = exited.wait(timeout: .now() + max(timeout, 0))
+        if waitResult == .success {
+            _ = errDone.wait(timeout: .now() + 1.0)
+            return .exited(status: process.terminationStatus, stderr: errBuffer.string())
+        }
+
+        // Timed out: escalate SIGTERM -> killGrace -> SIGKILL so callers never hang forever.
+        let pid = process.processIdentifier
+        if process.isRunning {
+            process.terminate()
+        }
+        if exited.wait(timeout: .now() + max(killGrace, 0)) == .timedOut {
+            if process.isRunning, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            _ = exited.wait(timeout: .now() + 2.0)
+        }
+        _ = errDone.wait(timeout: .now() + 0.25)
+        return .timedOut(seconds: timeout, stderr: errBuffer.string())
+    }
+}
+
 /// Answers every command with the same output. Used for demo screenshots
 /// and tests, never to talk to a real cc-moss.
 public struct CannedRunner: CommandRunner {

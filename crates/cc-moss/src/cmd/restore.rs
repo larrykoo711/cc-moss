@@ -8,10 +8,11 @@ use anyhow::{bail, Result};
 use moss_core::agent::{agy, AgentKind};
 use moss_core::config::{Config, PermissionMode};
 use moss_core::event::TmuxLoc;
+use moss_core::host::{HostBackend, SpawnSpec, TmuxBackend};
 use moss_core::registry::Registry;
-use moss_core::restore::{plan, plan_including_closed, Verdict};
+use moss_core::restore::{plan_including_closed_with_policy, plan_with_policy, Verdict};
 use moss_core::slot::{now_ms, Slot, Status};
-use moss_core::tmux::{ProcessRunner, Socket, Tmux};
+use moss_core::tmux::{Pane, ProcessRunner, Socket, Tmux};
 use moss_core::{naming, proc, store_dir};
 
 use super::confirm;
@@ -242,8 +243,12 @@ fn run_selected(args: RestoreArgs, exact_slot_id: Option<&str>) -> Result<()> {
         )
     });
     let include_closed = only.is_some();
+    let restore_dir_rules =
+        moss_core::working_directory::RestoreDirRules::from_config(&config.restore);
+    let target_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut cwd_probe = super::working_directory::PlanningChecks::new();
     let mut cwd_results = std::collections::HashMap::new();
+    let mut policy_results = std::collections::HashMap::new();
     let mut cwd_errors = std::collections::HashMap::new();
     for (status, slot) in &rows {
         let eligible_status =
@@ -256,18 +261,37 @@ fn run_selected(args: RestoreArgs, exact_slot_id: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        let result = cwd_probe.check(Path::new(&slot.cwd));
-        cwd_results.insert(Path::new(&slot.cwd), result);
-        if let Err(error) = result {
-            cwd_errors.insert(slot.slot_id.clone(), error);
+        let cwd = Path::new(&slot.cwd);
+        let result = cwd_probe.check(cwd);
+        cwd_results.insert(cwd, result);
+        match result {
+            Err(error) => {
+                cwd_errors.insert(slot.slot_id.clone(), error);
+            }
+            Ok(()) if !restore_dir_rules.is_empty() => {
+                let policy_result = match target_home.as_deref() {
+                    Some(home) => moss_core::working_directory::check_restore_dir_policy(
+                        cwd,
+                        &restore_dir_rules,
+                        home,
+                    ),
+                    None => Err(moss_core::working_directory::Error::Unavailable),
+                };
+                policy_results.insert(cwd, policy_result);
+                if let Err(error) = policy_result {
+                    cwd_errors.insert(slot.slot_id.clone(), error);
+                }
+            }
+            Ok(()) => {}
         }
     }
     // 旧plan只使用可恢复性；完整typed错误一直保留，返回时绝不由bool猜成missing。
     let exists_fn = |p: &Path| cwd_results.get(p).map_or_else(|| p.exists(), Result::is_ok);
+    let allowed_fn = |p: &Path| policy_results.get(p).is_none_or(Result::is_ok);
     let mut candidates = if let Some(ids) = only.as_ref() {
-        plan_including_closed(&rows, ids, now_ms(), exists_fn)
+        plan_including_closed_with_policy(&rows, ids, now_ms(), exists_fn, allowed_fn)
     } else {
-        plan(&rows, pool.as_ref(), now_ms(), exists_fn)
+        plan_with_policy(&rows, pool.as_ref(), now_ms(), exists_fn, allowed_fn)
     };
     // The registry can be behind the agent (a session it never heard of
     // carries on in the background): never start a second copy of one a
@@ -423,6 +447,10 @@ fn verdict_text(verdict: Verdict) -> &'static str {
             tr!("skip: no messages were ever sent", "跳过：一句话都没发过")
         }
         Verdict::MissingCwd => tr!("skip: its folder is gone", "跳过：目录已经不在了"),
+        Verdict::PolicyDenied => tr!(
+            "skip: blocked by [restore] directory rules",
+            "跳过：被 [restore] 目录规则拒绝"
+        ),
         Verdict::RestorePending => tr!("skip: already on its way back", "跳过：已经在恢复中"),
         Verdict::OpenElsewhere => tr!(
             "skip: this conversation is open in another session",
@@ -472,6 +500,12 @@ fn run_json(
                 *cwd_errors
                     .get(&c.slot.slot_id)
                     .expect("cwd rejection retains its typed error"),
+            )),
+            Verdict::PolicyDenied => Some(Reason::WorkingDirectory(
+                cwd_errors
+                    .get(&c.slot.slot_id)
+                    .copied()
+                    .unwrap_or(moss_core::working_directory::Error::RestoreDenied),
             )),
             Verdict::RestorePending | Verdict::OpenElsewhere | Verdict::Duplicate => {
                 Some(Reason::AlreadyRunning)
@@ -619,12 +653,14 @@ pub(super) fn launcher_home<'a>(
 
 /// Relaunches interrupted slots in tmux: claim, start, record the process.
 pub struct Launcher {
-    tmux: Tmux<ProcessRunner>,
+    backend: TmuxBackend<ProcessRunner>,
     prefix: Option<String>,
     taken: Vec<String>,
     claude: Option<String>,
     agy: Option<String>,
     agy_permission_mode: PermissionMode,
+    restore_config: moss_core::config::RestoreConfig,
+    in_sandbox: bool,
     /// Keep stdout clean (for `--json`): no "Started …" lines.
     quiet: bool,
     provider_default: bool,
@@ -637,21 +673,28 @@ pub struct Launcher {
 impl Launcher {
     pub fn new(config: &Config) -> Result<Self> {
         let socket = Socket::from_config(config.tmux_socket().as_deref());
-        let tmux = Tmux::with_timeout(socket.clone(), LAUNCH_TIMEOUT);
+        let backend = TmuxBackend::with_timeout(socket, LAUNCH_TIMEOUT);
         let prefix = if config.naming.host_prefix {
             naming::host_prefix()
         } else {
             None
         };
         super::launch::require_tmux()?;
-        let taken = tmux.session_names()?;
+        let taken: Vec<String> = backend
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
         Ok(Launcher {
-            tmux,
+            backend,
             prefix,
             taken,
             claude: None,
             agy: None,
             agy_permission_mode: config.agy.permission_mode,
+            restore_config: config.restore.clone(),
+            in_sandbox: moss_core::sandbox::detect().detected,
             quiet: false,
             provider_default: false,
             config_source: RestoreConfigSource::Recorded,
@@ -710,11 +753,18 @@ impl Launcher {
             let agy_bin = self.resolve_agy()?;
             let mut cfg = Config::default();
             cfg.agy.permission_mode = self.agy_permission_mode;
-            let mut argv = match super::restart::agy_resume_argv(&agy_bin, slot, &cfg) {
+            cfg.restore = self.restore_config.clone();
+            let mut argv = match super::restart::agy_resume_argv_with_sandbox(
+                &agy_bin,
+                slot,
+                &cfg,
+                self.in_sandbox,
+            ) {
                 Ok(argv) => argv,
                 Err(error) => return Ok(preflight_failure(error)),
             };
             let working = match super::working_directory::agy_context().and_then(|context| {
+                let context = context.with_restore_rules();
                 Ok(moss_core::working_directory::check(
                     Path::new(&slot.cwd),
                     &context,
@@ -761,17 +811,25 @@ impl Launcher {
                 let home = validated.home().to_string_lossy().into_owned();
                 (
                     Some(home),
-                    super::restart::resume_argv_with_validated_source(
+                    super::restart::resume_argv_with_validated_source_and_policy(
                         &claude_bin,
                         slot,
                         self.provider_default,
                         &validated,
+                        &self.restore_config,
+                        self.in_sandbox,
                     ),
                 )
             } else {
                 (
                     None,
-                    super::restart::resume_argv(&claude_bin, slot, self.provider_default),
+                    super::restart::resume_argv_with_policy(
+                        &claude_bin,
+                        slot,
+                        self.provider_default,
+                        &self.restore_config,
+                        self.in_sandbox,
+                    ),
                 )
             };
             let mut owned_argv = match argv {
@@ -787,6 +845,7 @@ impl Launcher {
             };
             let working =
                 match super::working_directory::context_for_source(&source).and_then(|context| {
+                    let context = context.with_restore_rules();
                     Ok(moss_core::working_directory::check(
                         Path::new(&slot.cwd),
                         &context,
@@ -833,7 +892,7 @@ impl Launcher {
             return Ok(preflight_failure(error.into()));
         }
         let argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
-        if let Err(e) = moss_core::tmux::ensure_access(&self.tmux, &cwd) {
+        if let Err(e) = moss_core::tmux::ensure_access(self.backend.tmux(), &cwd) {
             let message = tr!(
                 format!("could not restore {label}: {e:#}"),
                 format!("没能恢复 {label}：{e:#}")
@@ -850,12 +909,25 @@ impl Launcher {
         };
         // A timeout or error does not prove the session was not created:
         // look for it before deciding.
-        let pane = match self.tmux.new_session(&tmux_name, &cwd, &argv) {
-            Ok(pane) => Some(pane),
+        let pane = match self.backend.spawn(&SpawnSpec {
+            name: &tmux_name,
+            cwd: &cwd,
+            argv: &argv,
+        }) {
+            Ok(spawned) => match (spawned.handle.session_id, spawned.handle.pane_id) {
+                (Some(session_id), Some(pane_id)) => Some(Pane {
+                    pid: spawned.pid,
+                    session_id,
+                    pane_id,
+                    start_command: spawned.start_command,
+                }),
+                _ => None,
+            },
             // Only a pane that runs this very resume counts: a same-named
             // session someone else created must not be adopted.
             Err(e) => self
-                .tmux
+                .backend
+                .tmux()
                 .pane_of(&tmux_name)
                 .filter(|p| p.start_command.contains(&resume_marker))
                 .or_else(|| {
@@ -869,7 +941,7 @@ impl Launcher {
                 }),
         };
         let pane = pane.filter(|pane| {
-            let dead = super::launch::exited_at_start(&self.tmux, pane);
+            let dead = super::launch::exited_at_start(self.backend.tmux(), pane);
             if dead {
                 let message =
                     super::launch::exited_message_for(agent_kind, &label, &agent_bin, &slot.cwd);
@@ -893,10 +965,13 @@ impl Launcher {
             });
             return Ok(Launched::Failed(reason, message));
         };
-        let _ = self.tmux.set_display_name(&pane.session_id, &label);
-        let _ = self.tmux.mark_managed(&pane.session_id);
+        let _ = self
+            .backend
+            .tmux()
+            .set_display_name(&pane.session_id, &label);
+        let _ = self.backend.tmux().mark_managed(&pane.session_id);
         let loc = TmuxLoc {
-            socket: socket_path(&self.tmux),
+            socket: socket_path(self.backend.tmux()),
             session_id: Some(pane.session_id.clone()),
             session_name: Some(tmux_name.clone()),
             pane_id: pane.pane_id.clone(),

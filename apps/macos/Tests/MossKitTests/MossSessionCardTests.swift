@@ -139,4 +139,19 @@ import Testing
         let card = MossSessionCard.cards(["0ZZ"], among: [], waiting: ["0ZZ": .init(reason: .question, item: .ask("q"))])[0]
         #expect(card.isGone && card.main == nil && card.waiting == nil)
     }
+
+    @Test func needsYouCardStillOpensOrAdopts() {
+        let list = sessions([
+            sessionJSON(id: "01A", status: "running", busy: true, tmux: true, attention: "permission"),
+            sessionJSON(id: "01B", status: "running", busy: true, tmux: false, attention: "question"),
+        ])
+        let cards = MossSessionCard.cards(["01A", "01B"], among: list)
+        #expect(list[0].state == .needsYou)
+        #expect(cards[0].main == .open)
+        #expect(cards[0].canRename)
+        #expect(list[1].state == .needsYou)
+        #expect(cards[1].main == .moveIntoTmux)
+        #expect(cards[1].adopt == .waitingOnYou)
+        #expect(!cards[1].canRename)
+    }
 }

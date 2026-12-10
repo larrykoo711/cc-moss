@@ -15,7 +15,7 @@ public enum StartupCheck {
 
     /// The ids of the sessions running now, to remember for next time.
     public static func running(_ sessions: [Session]) -> Set<String> {
-        Set(sessions.filter { $0.state == .working || $0.state == .waiting }.map(\.id))
+        Set(sessions.filter { $0.state.isRunning }.map(\.id))
     }
 
     /// Running when the app last looked, interrupted now.

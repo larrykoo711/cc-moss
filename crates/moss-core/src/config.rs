@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentKind;
+use crate::host::BackendKind;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -15,11 +16,13 @@ pub struct Config {
     pub agy: AgyConfig,
     pub naming: NamingConfig,
     pub tmux: TmuxConfig,
+    pub multiplexer: MultiplexerConfig,
     pub ui: UiConfig,
     pub update: UpdateConfig,
     pub ask: AskConfig,
     pub moss: MossConfig,
     pub host: HostConfig,
+    pub restore: RestoreConfig,
     pub sessions: SessionsConfig,
     pub slack: SlackConfig,
     pub web: WebConfig,
@@ -108,6 +111,15 @@ impl Default for NamingConfig {
 pub struct TmuxConfig {
     /// A socket name (`tmux -L`) or path (`tmux -S`, contains `/`). Default server if unset.
     pub socket: Option<String>,
+}
+
+/// `[multiplexer]`: user-session multiplexer backend (`tmux` default, `rex` experimental opt-in).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MultiplexerConfig {
+    pub backend: BackendKind,
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub rex_server: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -241,6 +253,50 @@ impl Default for HostConfig {
             auto_restore_limit: DEFAULT_AUTO_RESTORE_LIMIT,
         }
     }
+}
+
+/// `[restore] bypass_policy`: whether restored sessions may carry permission-bypass flags.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BypassPolicy {
+    /// Keep bypass flags on restore (default, backwards-compatible).
+    #[default]
+    Allow,
+    /// Always strip bypass flags on restore and never auto-inject bypass for AGY.
+    Strip,
+    /// Keep bypass flags only when running inside an externally detected sandbox/container.
+    OnlyInSandbox,
+}
+
+impl BypassPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BypassPolicy::Allow => "allow",
+            BypassPolicy::Strip => "strip",
+            BypassPolicy::OnlyInSandbox => "only_in_sandbox",
+        }
+    }
+}
+
+/// `[restore]`: zero-trust directory boundaries and argument-replay rules applied
+/// when restoring interrupted sessions.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RestoreConfig {
+    /// If non-empty, only sessions in these absolute or `~/...` directories (or subtrees) may restore.
+    #[serde(deserialize_with = "path_list_or_csv")]
+    pub allowed_dirs: Vec<String>,
+    /// Directories (and their subtrees) blocked from restore; always overrides `allowed_dirs`.
+    #[serde(deserialize_with = "path_list_or_csv")]
+    pub denied_dirs: Vec<String>,
+    /// Policy for `--dangerously-skip-permissions` and `--permission-mode bypassPermissions`.
+    pub bypass_policy: BypassPolicy,
+    /// Extra flags allowed to survive restore replay (hard security denylist and `SECRET_HINTS` still win).
+    #[serde(deserialize_with = "flag_list_or_csv")]
+    pub extra_keep_flags: Vec<String>,
+    /// Flags always stripped during restore replay (overrides built-in whitelist and `extra_keep_flags`).
+    #[serde(deserialize_with = "flag_list_or_csv")]
+    pub drop_flags: Vec<String>,
 }
 
 /// `[sessions]`: how sessions are created and kept tidy.
@@ -433,6 +489,55 @@ where
     Ok(items)
 }
 
+fn path_list_or_csv<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrCsv {
+        List(Vec<String>),
+        Csv(String),
+    }
+    let raw = Option::<ListOrCsv>::deserialize(d)?;
+    let items = match raw {
+        None => Vec::new(),
+        // Preserve raw entries from TOML arrays so malformed paths fail closed at runtime.
+        Some(ListOrCsv::List(list)) => dedup_exact(list),
+        Some(ListOrCsv::Csv(csv)) => parse_path_list(&csv),
+    };
+    Ok(items)
+}
+
+fn flag_list_or_csv<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrCsv {
+        List(Vec<String>),
+        Csv(String),
+    }
+    let raw = Option::<ListOrCsv>::deserialize(d)?;
+    let items = match raw {
+        None => Vec::new(),
+        Some(ListOrCsv::List(list)) => dedup_exact(list),
+        Some(ListOrCsv::Csv(csv)) => parse_flag_list(&csv),
+    };
+    Ok(items)
+}
+
+fn dedup_exact(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn dedup_trimmed(items: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
@@ -450,6 +555,53 @@ pub fn parse_id_list(raw: &str) -> Vec<String> {
         raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .map(str::to_string),
     )
+}
+
+/// Split a comma-separated directory path list WITHOUT splitting on spaces,
+/// preserving paths that contain spaces (e.g. `"/Users/me/My Projects, ~/Work Space"`).
+pub fn parse_path_list(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    dedup_trimmed(raw.split(',').map(str::to_string))
+}
+
+/// Split a comma/semicolon/whitespace-separated flag list, trimming and deduplicating.
+pub fn parse_flag_list(raw: &str) -> Vec<String> {
+    parse_id_list(raw)
+}
+
+/// Valid `[restore] allowed_dirs` / `denied_dirs` entry:
+/// absolute path (`/...`) or `~` / `~/...`, without control characters or `..` components.
+pub fn is_valid_restore_dir(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let ok_root = s.starts_with('/') || s == "~" || s.starts_with("~/");
+    if !ok_root {
+        return false;
+    }
+    !Path::new(s)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Valid `[restore] extra_keep_flags` / `drop_flags` entry:
+/// starts with `-`, at least 2 chars, not `--`, no `=`, whitespace, or control chars.
+pub fn is_valid_restore_flag(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let s = raw.trim();
+    s.len() >= 2
+        && s.starts_with('-')
+        && s != "--"
+        && !s.contains('=')
+        && !s.chars().any(char::is_whitespace)
 }
 
 /// Valid Slack User ID: starts with `U` or `W`, 8–16 uppercase ASCII alphanumeric chars total.
@@ -553,6 +705,12 @@ pub const KEYS: &[&str] = &[
     "web.enabled",
     "web.port",
     "web.auto_open",
+    "restore.allowed_dirs",
+    "restore.denied_dirs",
+    "restore.bypass_policy",
+    "restore.extra_keep_flags",
+    "restore.drop_flags",
+    "multiplexer.backend",
     "update.check",
 ];
 
@@ -611,6 +769,24 @@ pub const SLACK_USER_IDS: &[&str] = &["comma-separated U.../W... IDs", "empty"];
 /// What `slack.allowed_channel_ids` may be.
 pub const SLACK_CHANNEL_IDS: &[&str] = &["comma-separated C.../D.../G... IDs", "empty"];
 
+/// What `restore.bypass_policy` may be.
+pub const BYPASS_POLICIES: &[&str] = &["allow", "strip", "only_in_sandbox"];
+
+/// What `restore.allowed_dirs` / `restore.denied_dirs` may be.
+pub const RESTORE_DIRS: &[&str] = &["comma-separated absolute or ~/... paths (no ..)", "empty"];
+
+/// What `restore.extra_keep_flags` may be.
+pub const RESTORE_EXTRA_KEEP_FLAGS: &[&str] = &[
+    "comma-separated -... flags (excluding hard-denied flags)",
+    "empty",
+];
+
+/// What `restore.drop_flags` may be.
+pub const RESTORE_DROP_FLAGS: &[&str] = &["comma-separated -... flags", "empty"];
+
+/// What `multiplexer.backend` may be.
+pub const MULTIPLEXER_BACKENDS: &[&str] = &["tmux", "rex"];
+
 /// Keys stored as TOML integers (days).
 const DAY_KEYS: &[&str] = &["sessions.archive_after_days"];
 
@@ -625,6 +801,12 @@ const PORT_KEYS: &[&str] = &["web.port"];
 
 /// Keys stored as TOML string arrays (comma-separated on the CLI).
 const LIST_KEYS: &[&str] = &["slack.allowed_user_ids", "slack.allowed_channel_ids"];
+
+/// Keys stored as TOML string arrays of filesystem paths (comma-separated ONLY, preserving spaces).
+const PATH_LIST_KEYS: &[&str] = &["restore.allowed_dirs", "restore.denied_dirs"];
+
+/// Keys stored as TOML string arrays of CLI flags (comma/whitespace-separated on the CLI).
+const FLAG_LIST_KEYS: &[&str] = &["restore.extra_keep_flags", "restore.drop_flags"];
 
 /// The longest a number of days may be (ten years).
 const MAX_DAYS: u32 = 3650;
@@ -755,6 +937,38 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
             }
             return Err(SettingError::BadValue(SLACK_CHANNEL_IDS));
         }
+        "restore.allowed_dirs" | "restore.denied_dirs" => {
+            if value.chars().any(char::is_control) {
+                return Err(SettingError::BadValue(RESTORE_DIRS));
+            }
+            let dirs = parse_path_list(value);
+            if dirs.iter().all(|d| is_valid_restore_dir(d)) {
+                return Ok(dirs.join(","));
+            }
+            return Err(SettingError::BadValue(RESTORE_DIRS));
+        }
+        "restore.extra_keep_flags" => {
+            if value.chars().any(char::is_control) {
+                return Err(SettingError::BadValue(RESTORE_EXTRA_KEEP_FLAGS));
+            }
+            let flags = parse_flag_list(value);
+            if flags.iter().all(|f| {
+                is_valid_restore_flag(f) && !crate::launch_args::is_hard_denied_extra_flag(f)
+            }) {
+                return Ok(flags.join(","));
+            }
+            return Err(SettingError::BadValue(RESTORE_EXTRA_KEEP_FLAGS));
+        }
+        "restore.drop_flags" => {
+            if value.chars().any(char::is_control) {
+                return Err(SettingError::BadValue(RESTORE_DROP_FLAGS));
+            }
+            let flags = parse_flag_list(value);
+            if flags.iter().all(|f| is_valid_restore_flag(f)) {
+                return Ok(flags.join(","));
+            }
+            return Err(SettingError::BadValue(RESTORE_DROP_FLAGS));
+        }
         _ => {}
     }
     let allowed = match key {
@@ -762,6 +976,8 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         "claude.permission_mode" | "agy.permission_mode" => PERMISSION_MODES,
         "sessions.default_agent" | "moss.backend" => AGENTS,
         "moss.mode" => MOSS_MODES,
+        "restore.bypass_policy" => BYPASS_POLICIES,
+        "multiplexer.backend" => MULTIPLEXER_BACKENDS,
         "ask.enabled"
         | "moss.enabled"
         | "moss.digest"
@@ -831,6 +1047,12 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "web.enabled" => Ok(config.web.enabled.to_string()),
         "web.port" => Ok(config.web.port.to_string()),
         "web.auto_open" => Ok(config.web.auto_open.to_string()),
+        "restore.allowed_dirs" => Ok(config.restore.allowed_dirs.join(",")),
+        "restore.denied_dirs" => Ok(config.restore.denied_dirs.join(",")),
+        "restore.bypass_policy" => Ok(config.restore.bypass_policy.as_str().into()),
+        "restore.extra_keep_flags" => Ok(config.restore.extra_keep_flags.join(",")),
+        "restore.drop_flags" => Ok(config.restore.drop_flags.join(",")),
+        "multiplexer.backend" => Ok(config.multiplexer.backend.as_str().into()),
         "update.check" => Ok(config.update.check.to_string()),
         _ => Err(SettingError::UnknownKey),
     }
@@ -853,6 +1075,18 @@ pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
     let mut new = if LIST_KEYS.contains(&key) {
         let mut arr = toml_edit::Array::new();
         for item in parse_id_list(value) {
+            arr.push(item);
+        }
+        toml_edit::Value::Array(arr)
+    } else if PATH_LIST_KEYS.contains(&key) {
+        let mut arr = toml_edit::Array::new();
+        for item in parse_path_list(value) {
+            arr.push(item);
+        }
+        toml_edit::Value::Array(arr)
+    } else if FLAG_LIST_KEYS.contains(&key) {
+        let mut arr = toml_edit::Array::new();
+        for item in parse_flag_list(value) {
             arr.push(item);
         }
         toml_edit::Value::Array(arr)

@@ -70,6 +70,26 @@ enum Command {
         #[arg(long, default_value_t = 500, value_name = "N",
               value_parser = clap::value_parser!(u64).range(1..))]
         limit: u64,
+        /// Keep streaming new events as they arrive (one JSON object per line with --json).
+        #[arg(long)]
+        follow: bool,
+        /// Only events for one session (name, tmux name, or id prefix).
+        #[arg(long, value_name = "TARGET")]
+        slot: Option<String>,
+    },
+    /// Wait until a session becomes idle, stops, or needs attention.
+    Wait {
+        /// Session name, tmux name, or id prefix.
+        target: String,
+        /// Condition to wait for: idle (default), stopped, attention, or any.
+        #[arg(long, value_enum, default_value_t = cmd::wait::WaitUntil::Idle)]
+        until: cmd::wait::WaitUntil,
+        /// Maximum time to wait (e.g. 500ms, 30s, 2m, 1h, 60); omit to wait indefinitely.
+        #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+        timeout: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
     },
     /// Start a named Claude Code session in its own tmux session.
     New {
@@ -81,6 +101,9 @@ enum Command {
         /// Which AI coding agent to start (default: [sessions] default_agent, or claude).
         #[arg(short = 'a', long = "agent", value_enum)]
         agent: Option<AgentArg>,
+        /// Which multiplexer backend to host this session in (default: [multiplexer] backend, or tmux).
+        #[arg(long = "backend", value_enum)]
+        backend: Option<BackendArg>,
         /// Do not attach to the new session.
         #[arg(long)]
         detach: bool,
@@ -389,6 +412,17 @@ enum Command {
         #[command(subcommand)]
         action: SlackCommand,
     },
+    /// Identify the current managed cc-moss session (read-only).
+    Whoami {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the bundled global agent toolkit skill (`cc-moss-toolkit` in ~/.claude & ~/.gemini); for Moss's own self-evolving skills, use `cc-moss moss skill`.
+    Skill {
+        #[command(subcommand)]
+        action: ToolkitSkillCommand,
+    },
     /// Always-on Host Mac readiness checks and recommended power tuning (read-only).
     Host {
         #[command(subcommand)]
@@ -418,6 +452,21 @@ impl From<AgentArg> for moss_core::agent::AgentKind {
         match arg {
             AgentArg::Claude => moss_core::agent::AgentKind::Claude,
             AgentArg::Agy => moss_core::agent::AgentKind::Agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BackendArg {
+    Tmux,
+    Rex,
+}
+
+impl From<BackendArg> for moss_core::host::BackendKind {
+    fn from(arg: BackendArg) -> Self {
+        match arg {
+            BackendArg::Tmux => moss_core::host::BackendKind::Tmux,
+            BackendArg::Rex => moss_core::host::BackendKind::Rex,
         }
     }
 }
@@ -743,7 +792,7 @@ enum MossCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Manage Moss's persistent user skills (`skills-user/`), proposals, approvals, and rollbacks.
+    /// Manage Moss's persistent user skills (`skills-user/`), proposals, approvals, and rollbacks (for the global `cc-moss-toolkit` skill, use `cc-moss skill`).
     Skill {
         #[command(subcommand)]
         action: SkillCommand,
@@ -983,6 +1032,55 @@ enum GrantCommand {
         #[arg(long, conflicts_with = "grant_id")]
         all: bool,
         /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolkitSkillCommand {
+    /// Install or update the bundled `cc-moss-toolkit` skill for detected (or selected) agents.
+    Setup {
+        /// Which agent's skill directory to manage: all (default), claude, or agy.
+        #[arg(long, value_enum, default_value_t = cmd::setup::SetupAgent::All)]
+        agent: cmd::setup::SetupAgent,
+        /// Show what would change; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without asking (required with --json unless --dry-run is set).
+        #[arg(long)]
+        yes: bool,
+        /// Machine-readable output (schema 1); requires --yes or --dry-run.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show five-state status (`current|outdated|missing|foreign|unsupported`) for each agent target.
+    Status {
+        /// Which agent's skill target to inspect: all (default), claude, or agy.
+        #[arg(long, value_enum, default_value_t = cmd::setup::SetupAgent::All)]
+        agent: cmd::setup::SetupAgent,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the complete, version-matched `cc-moss-toolkit` manual embedded in this binary.
+    Show {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove managed `cc-moss-toolkit` skill files (never removes user-customized foreign files).
+    Remove {
+        /// Which agent's skill directory to clean: all (default), claude, or agy.
+        #[arg(long, value_enum, default_value_t = cmd::setup::SetupAgent::All)]
+        agent: cmd::setup::SetupAgent,
+        /// Show what would be removed; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without asking (required with --json unless --dry-run is set).
+        #[arg(long)]
+        yes: bool,
+        /// Machine-readable output (schema 1); requires --yes or --dry-run.
         #[arg(long)]
         json: bool,
     },
@@ -1296,7 +1394,10 @@ enum ConfigCommand {
     ///
     /// `cc-moss config set ui.language zh` switches cc-moss to Chinese;
     /// `auto` follows the system again. Known keys: ui.language (auto, zh,
-    /// en), claude.permission_mode (bypass, default), and true/false ones:
+    /// en), claude.permission_mode (bypass, default), multiplexer.backend
+    /// (tmux, rex), restore policy (restore.allowed_dirs, restore.denied_dirs,
+    /// restore.bypass_policy: allow/strip/only_in_sandbox,
+    /// restore.extra_keep_flags, restore.drop_flags), and true/false ones:
     /// ask.enabled, moss.enabled, moss.digest, moss.actions,
     /// moss.daily_checkup, moss.daily_brief, moss.search_history.
     Set {
@@ -1402,6 +1503,7 @@ fn main() -> std::process::ExitCode {
             name,
             dir,
             agent,
+            backend,
             detach,
             json,
             yes,
@@ -1412,6 +1514,7 @@ fn main() -> std::process::ExitCode {
                 name,
                 dir,
                 agent: agent.map(Into::into),
+                backend: backend.map(Into::into),
                 detach,
                 yes,
                 safe,
@@ -1458,11 +1561,36 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Command::CheckDirectory { json, paths } => report(cmd::working_directory::run(paths, json)),
-        Command::Events { json, since, limit } => report(cmd::events::run(
-            since,
-            usize::try_from(limit).unwrap_or(usize::MAX),
+        Command::Events {
             json,
-        )),
+            since,
+            limit,
+            follow,
+            slot,
+        } => report(cmd::events::run(cmd::events::EventsArgs {
+            since,
+            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            json,
+            follow,
+            slot,
+        })),
+        Command::Wait {
+            target,
+            until,
+            timeout,
+            json,
+        } => match cmd::wait::run(cmd::wait::WaitArgs {
+            target,
+            until,
+            timeout,
+            json,
+        }) {
+            Ok(cmd::wait::WaitOutcome::Matched) => std::process::ExitCode::SUCCESS,
+            Ok(cmd::wait::WaitOutcome::TimedOut) => {
+                std::process::ExitCode::from(cmd::wait::TIMEOUT_EXIT_CODE)
+            }
+            Err(e) => report(Err(e)),
+        },
         Command::Pick { query } => report(pick::run(&query.join(" "))),
         Command::Install {
             with,
@@ -1993,6 +2121,35 @@ fn main() -> std::process::ExitCode {
             SlackCommand::Disconnect => cmd::slack::Action::Disconnect,
             SlackCommand::Test { json } => cmd::slack::Action::Test { json },
         }),
+        Command::Whoami { json } => report(cmd::whoami::run(json)),
+        Command::Skill { action } => report(cmd::skills::run_cli(match action {
+            ToolkitSkillCommand::Setup {
+                agent,
+                dry_run,
+                yes,
+                json,
+            } => cmd::skills::ToolkitSkillAction::Setup {
+                agent,
+                dry_run,
+                yes,
+                json,
+            },
+            ToolkitSkillCommand::Status { agent, json } => {
+                cmd::skills::ToolkitSkillAction::Status { agent, json }
+            }
+            ToolkitSkillCommand::Show { json } => cmd::skills::ToolkitSkillAction::Show { json },
+            ToolkitSkillCommand::Remove {
+                agent,
+                dry_run,
+                yes,
+                json,
+            } => cmd::skills::ToolkitSkillAction::Remove {
+                agent,
+                dry_run,
+                yes,
+                json,
+            },
+        })),
         Command::Host { action } => report(match action {
             HostCommand::Check { json } => cmd::host::check(json),
             HostCommand::Tune { print } => cmd::host::tune(print),

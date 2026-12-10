@@ -14,6 +14,8 @@ struct MossSettings: View {
     @State private var starting = false
     @State private var problem: String?
     @State private var liveMode: MossMode?
+    @State private var appActive = NSApp.isActive
+    @State private var lastRefreshAt = Date.distantPast
 
     private var shown: DaemonCheck { demo ?? check }
     private var currentMode: MossMode {
@@ -47,14 +49,26 @@ struct MossSettings: View {
             .padding(.horizontal, 12)
             .task(id: model.cliPath) {
                 guard demo == nil else { return }
+                await refresh()
                 while !Task.isCancelled {
-                    await refresh()
                     do {
                         try await Task.sleep(for: .seconds(5))
                     } catch {
                         break
                     }
+                    guard !Task.isCancelled else { break }
+                    if appActive {
+                        await refresh()
+                    }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                appActive = true
+                guard demo == nil, Date().timeIntervalSince(lastRefreshAt) >= 3 else { return }
+                Task { await refresh() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                appActive = false
             }
     }
 
@@ -78,6 +92,7 @@ struct MossSettings: View {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
+        lastRefreshAt = Date()
         guard let client = model.client else {
             check = .failed(L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。"))
             return
@@ -114,7 +129,7 @@ private struct MossCard: View {
     var demo: MossCheck?
     var onModeChange: (MossMode) -> Void = { _ in }
     @State private var check: MossCheck = .checking
-    @State private var refreshing = false
+    @State private var activeRefreshes = 0
     @State private var on: Bool
     @State private var busy = false
     @State private var problem: String?
@@ -131,6 +146,8 @@ private struct MossCard: View {
     @State private var switchingMode: MossMode?
     @State private var switchingModeUntil: Date?
     @State private var modeProblem: String?
+    @State private var appActive = NSApp.isActive
+    @State private var lastRefreshAt = Date.distantPast
 
     init(model: AppModel, demo: MossCheck? = nil, onModeChange: @escaping (MossMode) -> Void = { _ in }) {
         self.model = model
@@ -283,14 +300,26 @@ private struct MossCard: View {
             .task(id: model.cliPath) {
                 guard demo == nil else { return }
                 await loadConfig()
+                await refresh(skipIfBusy: false)
                 while !Task.isCancelled {
-                    await refresh()
                     do {
                         try await Task.sleep(for: .seconds(5))
                     } catch {
                         break
                     }
+                    guard !Task.isCancelled else { break }
+                    if appActive {
+                        await refresh(skipIfBusy: true)
+                    }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                appActive = true
+                guard demo == nil, Date().timeIntervalSince(lastRefreshAt) >= 3 else { return }
+                Task { await refresh(skipIfBusy: true) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                appActive = false
             }
             .alert(
                 L.t("Switch Moss assistant?", "切换 Moss 使用的助手？"),
@@ -324,9 +353,13 @@ private struct MossCard: View {
                     switchingModeUntil = Date().addingTimeInterval(15)
                     modeProblem = nil
                     onModeChange(.host)
-                    Task {
-                        await refresh()
-                        await model.refreshMossStatus()
+                    // `HostModeSetupSheet.enableHostMode()` already awaited `model.refreshMossStatus()`,
+                    // so sync directly instead of triggering a duplicate status refresh.
+                    if model.mossDesk.status != nil {
+                        lastRefreshAt = Date()
+                        syncFromModel()
+                    } else {
+                        Task { await refresh(skipIfBusy: false) }
                     }
                 }
             }
@@ -364,18 +397,30 @@ private struct MossCard: View {
         }
     }
 
-    private func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
-        guard let client = model.client else {
+    private func refresh(skipIfBusy: Bool = false) async {
+        if skipIfBusy, activeRefreshes > 0 { return }
+        activeRefreshes += 1
+        defer { activeRefreshes -= 1 }
+        lastRefreshAt = Date()
+        guard model.client != nil else {
             check = .failed(L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。"))
             return
         }
-        do {
-            let status = try await client.mossStatus()
+        await model.refreshMossStatus()
+        syncFromModel()
+    }
+
+    private func syncFromModel() {
+        guard model.client != nil else {
+            check = .failed(L.t("The app can't find cc-moss in Terminal.", "找不到终端里的 cc-moss。"))
+            return
+        }
+        if let error = model.lastMossStatusError {
+            check = .failed(error)
+            return
+        }
+        if let status = model.mossDesk.status {
             check = .known(status)
-            model.mossDesk.update(status: status)
             if !busy { on = status.enabled }
             if !switchingBackend { backend = status.backend }
             if !savingMode {
@@ -389,8 +434,6 @@ private struct MossCard: View {
                     mode = status.mode
                 }
             }
-        } catch {
-            check = .failed(AppModel.describe(error))
         }
     }
 
@@ -406,9 +449,9 @@ private struct MossCard: View {
                     ? L.t("Didn't turn on: \(error)", "没能打开：\(error)")
                     : L.t("Didn't turn off: \(error)", "没能关掉：\(error)")
             }
-            await refresh()
-            await model.refreshMossStatus()
+            await refresh(skipIfBusy: false)
             busy = false
+            syncFromModel()
         }
     }
 
@@ -462,9 +505,9 @@ private struct MossCard: View {
                 backendProblem = L.t("Couldn't switch: \(AppModel.describe(error))",
                                      "没能切换：\(AppModel.describe(error))")
             }
-            await refresh()
-            await model.refreshMossStatus()
+            await refresh(skipIfBusy: false)
             switchingBackend = false
+            syncFromModel()
         }
     }
 
@@ -488,8 +531,7 @@ private struct MossCard: View {
                                   "没能保存：\(AppModel.describe(error))")
             }
             savingMode = false
-            await refresh()
-            await model.refreshMossStatus()
+            await refresh(skipIfBusy: false)
         }
     }
 }
@@ -885,6 +927,7 @@ private struct HostReadinessCard: View {
 
         do {
             let fresh = try await client.hostCheck()
+            guard !Task.isCancelled else { return }
             readiness = fresh
             checkError = nil
             if !savingFlags.contains(HostReadiness.preventSleepKey) {
@@ -894,11 +937,18 @@ private struct HostReadinessCard: View {
                 autoRestoreOnBoot = fresh.autoRestoreOnBoot
             }
             loadedFlags = true
+            if let resolved = await FullDiskAccess.probeEffective(readiness: fresh), !Task.isCancelled {
+                PermissionCenter.shared.syncFullDiskAccess(resolved.grant)
+            }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             // Fall back to reading config keys directly if `host check` isn't in an older CLI.
             if savingFlags.isEmpty {
                 let sleepRaw = try? await client.config(HostReadiness.preventSleepKey)
                 let restoreRaw = try? await client.config(HostReadiness.autoRestoreOnBootKey)
+                guard !Task.isCancelled else { return }
                 preventSleep = HostReadiness.boolValue(sleepRaw, default: false)
                 autoRestoreOnBoot = HostReadiness.boolValue(restoreRaw, default: false)
                 loadedFlags = sleepRaw != nil || restoreRaw != nil

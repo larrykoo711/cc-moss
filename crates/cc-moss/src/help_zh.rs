@@ -47,6 +47,29 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     ("events", "limit", "最多返回这么多条（至少 1）"),
     (
+        "events",
+        "follow",
+        "持续流式输出新事件（配合 --json 按每行一条 NDJSON 实时刷新）",
+    ),
+    ("events", "slot", "只看指定会话的事件（名称、tmux 名或 id 前缀）"),
+    (
+        "wait",
+        "",
+        "阻塞等待指定会话进入空闲、停止或需要处理状态（命中返回 0，超时返回 124）",
+    ),
+    ("wait", "target", "会话名、tmux 名或 id 前缀"),
+    (
+        "wait",
+        "until",
+        "等待的目标状态：idle（默认）、stopped、attention 或 any",
+    ),
+    (
+        "wait",
+        "timeout",
+        "最长等待时长（如 500ms、30s、2m、1h、60）；不给则一直等待",
+    ),
+    ("wait", "json", "机器可读的输出（schema 1）"),
+    (
         "new",
         "",
         "新建一个命名的 Claude Code 会话，独占一个 tmux 会话",
@@ -54,6 +77,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("new", "name", "会话名，默认用目录名"),
     ("new", "dir", "工作目录（默认当前目录）"),
     ("new", "agent", "使用哪个代理：claude 或 agy（默认读取 config.toml 的 sessions.default_agent）"),
+    ("new", "backend", "使用哪个终端复用后端：tmux（默认）或 rex（实验性，默认读取 config.toml 的 multiplexer.backend）"),
     ("new", "detach", "建好后先不进入"),
     ("new", "yes", "兼容旧命令；新建不会恢复已有同名会话"),
     ("new", "json", "返回本次新会话的结构化回执，需配合 --detach"),
@@ -527,7 +551,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "moss skill",
         "",
-        "管理持久化用户技能库（skills-user/）的提案、安全扫描、审批与快照回滚",
+        "管理 Moss 持久化用户技能库（skills-user/）的提案、安全扫描、审批与快照回滚（全局工具包技能请用 `cc-moss skill`）",
     ),
     (
         "moss skill propose",
@@ -758,6 +782,76 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     ("slack test", "json", "机器可读的输出（schema 1）"),
     (
+        "whoami",
+        "",
+        "识别当前进程所属的 cc-moss 托管会话（只读，不修改注册表）",
+    ),
+    ("whoami", "json", "机器可读的输出（schema 1）"),
+    (
+        "skill",
+        "",
+        "管理全局代理工具包技能 `cc-moss-toolkit`（~/.claude 与 ~/.gemini）；Moss 自演化技能库请用 `cc-moss moss skill`",
+    ),
+    (
+        "skill setup",
+        "",
+        "安装或更新内置的全局 `cc-moss-toolkit` 技能（自动保留用户自定义的 foreign 文件）",
+    ),
+    (
+        "skill setup",
+        "agent",
+        "要配置哪个代理的技能目录：all（默认）、claude 或 agy",
+    ),
+    ("skill setup", "dry_run", "只看会改什么，不写入任何文件"),
+    (
+        "skill setup",
+        "yes",
+        "不问直接应用（配合 --json 且未传 --dry-run 时必填）",
+    ),
+    (
+        "skill setup",
+        "json",
+        "机器可读的输出（schema 1）；需配合 --yes 或 --dry-run",
+    ),
+    (
+        "skill status",
+        "",
+        "查看各代理目标的 `cc-moss-toolkit` 技能五态（current|outdated|missing|foreign|unsupported）",
+    ),
+    (
+        "skill status",
+        "agent",
+        "要检查哪个代理的目标：all（默认）、claude 或 agy",
+    ),
+    ("skill status", "json", "机器可读的输出（schema 1）"),
+    (
+        "skill show",
+        "",
+        "输出二进制内嵌的零漂移完整 `cc-moss-toolkit` 操作手册",
+    ),
+    ("skill show", "json", "机器可读的输出（schema 1）"),
+    (
+        "skill remove",
+        "",
+        "移除受托管的 `cc-moss-toolkit` 技能文件（绝不删除用户自定义的 foreign 文件）",
+    ),
+    (
+        "skill remove",
+        "agent",
+        "要清理哪个代理的技能目录：all（默认）、claude 或 agy",
+    ),
+    ("skill remove", "dry_run", "只看会删什么，不删除任何文件"),
+    (
+        "skill remove",
+        "yes",
+        "不问直接移除（配合 --json 且未传 --dry-run 时必填）",
+    ),
+    (
+        "skill remove",
+        "json",
+        "机器可读的输出（schema 1）；需配合 --yes 或 --dry-run",
+    ),
+    (
         "host",
         "",
         "24/7 常驻主人模式 Mac 的就绪度体检与电源建议（只读，不执行 sudo）",
@@ -817,7 +911,9 @@ const ALIAS_ADD_LONG: &str = "添加别名，或者修改它要运行的命令�
 
 const CONFIG_SET_LONG: &str = "修改一项设置；文件里的注释和其他内容原样保留。\n\n\
 `cc-moss config set ui.language zh` 把 cc-moss 换成中文；设回 `auto` 就重新跟随系统。\
-能用的键：ui.language（auto、zh、en）、claude.permission_mode（bypass、default），\
+能用的键：ui.language（auto、zh、en）、claude.permission_mode（bypass、default）、multiplexer.backend（tmux、rex）、\
+恢复策略（restore.allowed_dirs、restore.denied_dirs、restore.bypass_policy：allow/strip/only_in_sandbox、\
+restore.extra_keep_flags、restore.drop_flags），\
 以及 true/false 开关：ask.enabled、moss.enabled、moss.digest、moss.actions、moss.daily_checkup、moss.daily_brief、moss.search_history。";
 
 const SETUP_LONG: &str = "安装 Claude Code 钩子，让会话自动登记到 cc-moss。\n\n\

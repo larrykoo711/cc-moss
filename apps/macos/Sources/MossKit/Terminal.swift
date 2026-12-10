@@ -2,7 +2,7 @@ import Foundation
 
 /// A terminal app cc-moss knows how to open a session in.
 public enum Terminal: String, CaseIterable, Codable, Sendable {
-    case terminal, ghostty, iterm2, wezterm, kitty, alacritty
+    case terminal, ghostty, rex, iterm2, wezterm, kitty, alacritty
 
     /// What a fresh install uses, whatever else is installed: the one that
     /// comes with macOS.
@@ -12,6 +12,7 @@ public enum Terminal: String, CaseIterable, Codable, Sendable {
         switch self {
         case .terminal: "com.apple.Terminal"
         case .ghostty: "com.mitchellh.ghostty"
+        case .rex: "com.superlogical.rex"
         case .iterm2: "com.googlecode.iterm2"
         case .wezterm: "com.github.wez.wezterm"
         case .kitty: "net.kovidgoyal.kitty"
@@ -23,6 +24,7 @@ public enum Terminal: String, CaseIterable, Codable, Sendable {
         switch self {
         case .terminal: L.t("Terminal", "终端")
         case .ghostty: "Ghostty"
+        case .rex: "Rex"
         case .iterm2: "iTerm2"
         case .wezterm: "WezTerm"
         case .kitty: "kitty"
@@ -46,7 +48,7 @@ public enum Terminal: String, CaseIterable, Codable, Sendable {
     /// switched on and Alacritty has no tabs, so those always get a window.
     public func supportsTabs(version: String?) -> Bool {
         switch self {
-        case .terminal, .iterm2, .wezterm: true
+        case .terminal, .rex, .iterm2, .wezterm: true
         case .ghostty: Version.atLeast(version, [1, 3])
         case .kitty, .alacritty: false
         }

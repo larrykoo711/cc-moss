@@ -9,9 +9,9 @@ public enum Message {
         ["send", target, "--", text]
     }
 
-    /// Only a running session in tmux can be typed into.
+    /// Only a running session in a managed host backend (`tmux` or `rex`) can be typed into.
     public static func allowed(_ s: Session) -> Bool {
-        s.inTmux && (s.state == .working || s.state == .waiting)
+        s.inHostBackend && s.state.isRunning
     }
 
     public static func renameText(_ name: String) -> String {

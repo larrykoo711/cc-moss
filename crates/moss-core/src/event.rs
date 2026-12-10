@@ -98,6 +98,15 @@ impl AttentionReason {
             AttentionReason::Input => "input",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "permission" => Some(AttentionReason::Permission),
+            "question" => Some(AttentionReason::Question),
+            "input" => Some(AttentionReason::Input),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,4 +136,23 @@ pub struct Context {
 pub struct StartedProvider {
     pub started: String,
     pub seen_keys: String,
+}
+
+/// Environment variable carrying the slot ULID injected by `new` / `restore` / `restart`.
+pub const SLOT_ID_ENV: &str = "CC_MOSS_SLOT_ID";
+/// Environment variable carrying the display session name injected by `new` / `restore` / `restart`.
+pub const SESSION_NAME_ENV: &str = "CC_MOSS_SESSION_NAME";
+/// Environment variable carrying the expected session ID paired with [`SLOT_ID_ENV`]
+/// so subshells or subagents cannot hijack a parent slot.
+pub const SESSION_ID_ENV: &str = "CC_MOSS_SESSION_ID";
+
+/// Caller-provided slot ID hint captured from the process environment on `SessionStart`.
+///
+/// Only adopted by [`crate::registry::Registry`] when `expected_session_id` strictly
+/// matches the event's `session_id`, `slot_id` is a canonical 26-character ULID, and
+/// no row with that `slot_id` exists yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotHint {
+    pub slot_id: String,
+    pub expected_session_id: String,
 }

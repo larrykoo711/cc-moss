@@ -32,6 +32,7 @@ cc-moss doctor                           # checks that everything is in place
 | Part | What it does |
 |---|---|
 | `hooks` | Eight hooks in `~/.claude/settings.json` for Claude Code, plus the `"cc-moss"` hook group (six hooks, leaving other entries untouched) in `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present, so sessions report events and questions can be answered from elsewhere (see [Multi-agent sessions](#multi-agent-sessions-claude-code-and-antigravity) and [Answering a session's questions from elsewhere](#answering-a-sessions-questions-from-elsewhere)); `skipDangerousModePermissionPrompt` set to `true` if you haven't set it, so new sessions don't stall on the bypass warning (see [Permissions for new sessions](#permissions-for-new-sessions)); the `t` alias (`~/.local/bin/t`, see [Aliases](#aliases)) |
+| `skills` | Installs or updates the bundled `cc-moss-toolkit` skill for detected Claude Code (`~/.claude/skills/`) and Antigravity (`~/.gemini/skills/`) setups without overwriting user-customized copies (also managed standalone via `cc-moss skill`; see [Agent orchestration and built-in skills](#agent-orchestration-and-built-in-skills)) |
 | `tmux` | A tuned config in `~/.config/cc-moss/tmux.conf`, loaded from one line at the top of your `~/.tmux.conf`; anything you set below that line wins |
 | `starship` | A starship prompt, only if you have no starship config yet (`--replace-starship` to swap yours) |
 | `shell` | Resets the terminal after a dropped ssh, and gives non-interactive shells (`ssh host cmd`, cron) the Homebrew PATH |
@@ -55,7 +56,7 @@ cc-moss block in `~/.tmux.conf` to take any of them back.
 
 </details>
 
-Only want session tracking? `cc-moss setup` (or `cc-moss setup --agent claude|agy|all`) installs just the hooks and `t`.
+Only want session tracking? `cc-moss setup` (or `cc-moss setup --agent claude|agy|all`) installs just the hooks, built-in toolkit skill, and `t` (pass `--no-skills` to skip skills, or `--skills-only` to sync skills alone).
 
 ### Updating
 
@@ -144,32 +145,36 @@ Directory reasons are `cwd_forbidden`, `cwd_missing`, `cwd_not_directory`, `cwd_
 | Command | What it does |
 |---|---|
 | `cc-moss` / `cc-moss pick [QUERY]` | Pick a session, an interrupted session or a folder |
-| `cc-moss new [NAME] [-C DIR] [-a\|--agent claude\|agy] [--detach [--json]] [--yes] [--safe] [-- ARGS]` | Always create independently, numbering occupied names; never open or resume the old session. `--agent` picks Claude Code or Antigravity (defaults to `sessions.default_agent`). `--yes` is accepted only for compatibility. Bypass by default; `--safe` uses normal mode this time (see [Permissions for new sessions](#permissions-for-new-sessions)) |
-| `cc-moss ls [--all] [--archived] [--json]` | List sessions (`--archived`: only archived ones; `--json` for scripts; may still change before 1.0) |
-| `cc-moss events [--json] [--since SEQ] [--limit N]` | What just happened to your sessions, in order (for apps and scripts) |
-| `cc-moss restore [NAMES] [--dry-run] [--yes [--json]]` | Bring interrupted sessions back (`--json` reports each one, failures with a stable reason code: `empty`, `cwd_missing`, other `cwd_*` codes, `exited_at_once`, `tmux_failed`, `already_running`) |
-| `cc-moss attach NAME` | Jump to a session's tmux session |
+| `cc-moss new [NAME] [-C DIR] [-a\|--agent claude\|agy] [--backend tmux\|rex] [--detach [--json]] [--yes] [--safe] [-- ARGS]` | Always create independently, numbering occupied names; never open or resume the old session. `--agent` picks Claude Code or Antigravity (defaults to `sessions.default_agent`); `--backend` overrides the multiplexer for this session (defaults to `[multiplexer] backend`, i.e. `tmux`; `rex` is experimental opt-in). `--yes` is accepted only for compatibility. Bypass by default; `--safe` uses normal mode this time (see [Permissions for new sessions](#permissions-for-new-sessions)) |
+| `cc-moss ls [--all] [--archived] [--json]` | List sessions (`--archived`: only archived ones; `--json` for scripts, including `activity`, `active_tasks`, and `backend`; may still change before 1.0) |
+| `cc-moss events [--json] [--since SEQ] [--limit N] [--follow] [--slot TARGET]` | What just happened to your sessions, in order (for apps and scripts); add `--follow` for zero-polling native `kqueue`/`inotify` live streaming (line-delimited NDJSON with `--json`) and `--slot` to filter to one session |
+| `cc-moss wait TARGET [--until idle\|stopped\|attention\|any] [--timeout 30s] [--json]` | Block until a session reaches the requested state (`idle` by default); checks after arming the watcher to prevent races; exits `0` on match, `124` on timeout, and `1` on invalid arguments, missing slot, interrupt signal, or refused worker context (see [Agent orchestration and built-in skills](#agent-orchestration-and-built-in-skills)) |
+| `cc-moss whoami [--json]` | Read-only identification of the current managed session (`env` → terminal pane/block → ancestor PID; exits `0` with `managed: false` outside managed sessions) |
+| `cc-moss skill status\|setup\|show\|remove [--agent all\|claude\|agy] [--dry-run] [--yes] [--json]` | Manage the bundled global `cc-moss-toolkit` skill (five-state truth model and zero-drift manual; distinct from `cc-moss moss skill` for Moss's own self-evolving skills) |
+| `cc-moss restore [NAMES] [--dry-run] [--yes [--json]]` | Bring interrupted sessions back under `[restore]` zero-trust rules (`--json` reports each one, failures with a stable reason code: `empty`, `cwd_missing`, `restore_dir_denied`, other `cwd_*` codes, `exited_at_once`, `tmux_failed`, `already_running`) |
+| `cc-moss attach NAME` | Jump to a session's multiplexer target (tmux session, or experimental Rex block) |
 | `cc-moss note NAME [TEXT] [--goal G] [--state S] [--clear]` | Show or set a session's notes (an empty value clears just that one; put text starting with `-` after `--`) |
 | `cc-moss ask list [--json]` / `ask answer ID (--choice LABEL… \| --text TEXT… \| --allow \| --deny [--message WHY]) [--json]` / `ask take --name NAME` | See and answer the questions sessions are waiting on (see [Answering a session's questions from elsewhere](#answering-a-sessions-questions-from-elsewhere)) |
 | `cc-moss send NAME -- TEXT` | Type a message into a running session, as if you typed it in its terminal; several lines arrive whole |
 | `cc-moss find WORDS… [--limit N] [--json]` | Find sessions by what was said in them; see [Find sessions by what was said](#find-sessions-by-what-was-said) |
 | `cc-moss suggest NAME [--json]` | The next prompt Claude Code suggests in a session's input (the dim text); nothing while the session is busy or has no suggestion (`--json` prints `{"schema":1,"suggestion":…}`, `null` when there's none) |
 | `cc-moss adopt NAME [--dry-run] [--json]` | Move a session running outside tmux into tmux, conversation and all (see [Moving a session into tmux](#moving-a-session-into-tmux)) |
-| `cc-moss close NAMES` | Stop offering sessions for restore |
+| `cc-moss end NAMES [--archive] [--json]` | Cleanly stop running sessions (`closed-by-user` recorded before teardown, avoiding false "session stopped" alerts and orphan children; add `--archive` to archive immediately) |
+| `cc-moss close NAMES` | Stop offering already-interrupted sessions for restore (refuses running sessions) |
 | `cc-moss archive NAMES [--end] [--json]` / `unarchive NAMES [--json]` | Archive sessions, or bring them back (see [Archive](#archive)) |
 | `cc-moss restart NAMES [--now] [--yes] [--json]` / `restart --stale` | Restart sessions in their own pane after switching API providers (see [Switching API providers](#switching-api-providers)) |
-| `cc-moss install [--with aliases] [--skip PART] [--replace-starship] [--uninstall] [--dry-run [--json]] [--yes]` | Set up (or remove) hooks, tmux, starship and shell blocks, and the tools they need (`--dry-run --json` lists each part as `ready`, `changes`, `skipped` or `unsupported`, changing nothing) |
+| `cc-moss install [--with aliases] [--skip PART] [--replace-starship] [--uninstall] [--dry-run [--json]] [--yes]` | Set up (or remove) hooks, built-in skills, tmux, starship and shell blocks, and the tools they need (`--dry-run --json` lists each part as `ready`, `changes`, `skipped` or `unsupported`, changing nothing) |
 | `cc-moss alias ls [--json]` / `alias add NAME COMMAND…` / `alias rm NAME` | Manage aliases (see [Aliases](#aliases)) |
-| `cc-moss config get KEY [--json]` / `config set KEY VALUE [--json]` | Read or change a setting: `ui.language` (`auto`, `zh`, `en`), `claude.permission_mode` / `agy.permission_mode` (`bypass`, `default`), `sessions.default_agent` / `moss.backend` (`claude`, `agy`), `moss.mode` (`steward`, `host`), `sessions.archive_after_days` (`0`–`3650`), `ask.enabled` / `moss.*` booleans, and all `slack.*`, `host.*`, and `web.*` keys; `update.check` is read-only (edit `config.toml` to change it). `set` changes just that line and keeps comments and everything else (see [Configuration](#configuration)) |
+| `cc-moss config get KEY [--json]` / `config set KEY VALUE [--json]` | Read or change a setting: `ui.language` (`auto`, `zh`, `en`), `claude.permission_mode` / `agy.permission_mode` (`bypass`, `default`), `sessions.default_agent` / `moss.backend` (`claude`, `agy`), `moss.mode` (`steward`, `host`), `sessions.archive_after_days` (`0`–`3650`), `ask.enabled` / `moss.*` booleans, `multiplexer.backend` (`tmux`, `rex`), and all `restore.*`, `slack.*`, `host.*`, and `web.*` keys; `update.check` is read-only (edit `config.toml` to change it). `set` changes just that line and keeps comments and everything else (see [Configuration](#configuration)) |
 | `cc-moss daemon status [--json]` / `daemon start` / `daemon stop` | The daemon that stays in the background: its status, start it, stop it (macOS; see [The daemon](#the-daemon)) |
 | `cc-moss host check [--json]` / `host tune [--print]` | Read-only always-on Host Mac readiness audit (power, keep-awake, LaunchAgent, FileVault, TCC, agents) and prints the recommended `pmset` command (never runs `sudo`) |
 | `cc-moss moss status [--json]` / `moss start` / `moss stop` / `moss restart` / `moss attach` / `moss inspect SESSION [--lines N] [--json]` / `moss say [--json] -- TEXT` / `moss chat [--limit N] [--json]` / `moss progress [--status TEXT] [--say TEXT] [--channel ID] [--thread TS] [--json]` / `moss brain …` | Moss's switch, restart, read-only diagnostics, chat, Slack turn progress, and brain commands (macOS; see [Moss](#moss), [Moss's brain](#mosss-brain), and [Long-running turns and stall recovery](#long-running-turns-and-stall-recovery)) |
 | `cc-moss moss web [--print-url] [--rotate-token] [--port PORT] [--serve]` / `moss todo list\|add\|move\|edit\|done\|rm …` | Open or serve the embedded loopback Web Console (`127.0.0.1`), and manage the 4-column Todos Kanban board (see [Embedded localhost Web Console and Todos Kanban](#embedded-localhost-web-console-and-todos-kanban)) |
 | `cc-moss moss cron list\|add\|remove\|enable\|disable\|run …` / `moss patrol status [--json]` / `moss skill propose\|patch\|list\|show\|approve\|reject\|rollback …` / `moss grant list\|revoke …` | Scheduled isolated Cron jobs, 0-Token background patrol status, Owner skill proposals/approvals/rollbacks, and ephemeral per-session capability grants |
 | `cc-moss slack status [--json]` / `slack manifest` / `slack connect --stdin-json` / `slack disconnect` / `slack test [--json]` | Direct local Slack Socket Mode bridge: print manifest, manage Keychain credentials, check and test connectivity (macOS; see [Slack local bridge](#slack-local-bridge)) |
-| `cc-moss doctor [--fix]` / `doctor --sessions --json` | Check every piece and say how to fix what is off (`--fix` relinks broken aliases); `--sessions --json` lists the facts about each session that Moss's checkup reads (see [Checkup](#checkup)) |
+| `cc-moss doctor [--fix]` / `doctor --sessions --json` / `doctor --json` | Check every piece and say how to fix what is off (`--fix` relinks broken aliases); `--json` includes read-only `"sandbox"`, five-state `"toolkit_skill"`, and `"multiplexer"` status; `--sessions --json` lists the facts about each session that Moss's checkup reads (see [Checkup](#checkup)) |
 | `cc-moss update [--check] [--yes]` | Look for a new version and install it (`--check` only looks) |
-| `cc-moss setup [--agent all\|claude\|agy] [--uninstall] [--dry-run] [--yes]` | Install or remove hooks for the chosen agent (`all` by default) and the `t` alias |
+| `cc-moss setup [--agent all\|claude\|agy] [--skills-only\|--no-skills] [--uninstall] [--dry-run] [--yes]` | Install or remove hooks, built-in toolkit skill, and the `t` alias for the chosen agent (`all` by default) |
 
 `NAME` can be the session name, the tmux session name or the start of the session id.
 
@@ -255,11 +260,11 @@ cc-moss adopt NAME             # end its process in the old terminal and carry o
 - It then asks the old process to quit (waiting up to 10 seconds) and resumes the session in tmux the way restore
   does. The old terminal window stays open, with Claude no longer in it.
 - Only idle sessions move: one that's working or asking you something is refused until the turn is done. So are
-  sessions already in tmux, ones that aren't running (use `restore`), Moss, and any where cc-moss can't be sure which
+  sessions already in tmux or hosted in Rex, ones that aren't running (use `restore`), Moss, and any where cc-moss can't be sure which
   process is the session. If the process doesn't quit within 10 seconds, the session stays where it is and you're
   told to quit it in its own terminal and try again.
 - `--json` prints one line with `result` set to `moved`, `would-move`, `refused` or `failed`, and a `reason` when
-  refused (`busy`, `in-tmux`, `not-running`, `not-its-process`, `moss`, `background`). Every move is noted in `audit.jsonl` in the
+  refused (`busy`, `in-tmux`, `in-rex`, `not-running`, `not-its-process`, `moss`, `background`; `in-rex` means the session is already running in Rex and won't be moved into tmux). Every move is noted in `audit.jsonl` in the
   state directory.
 
 In the panel, a session outside tmux has a Move into tmux button at the end of its row (Tidy up and move into tmux
@@ -431,6 +436,55 @@ does no harm: older versions do nothing with those events.
 the session sent them) or `tool` (`name`, a `preview` of at most 300 characters, and the `input_hash` cc-moss uses
 to recognise the same call). Questions are kept in `~/.local/state/cc-moss/asks/`, readable only by you; once a
 question is settled it moves to `asks/done/`.
+
+### Agent orchestration and built-in skills
+
+When coordinating multiple Claude Code or Antigravity sessions from scripts or a leader agent, use cc-moss's zero-polling streaming, waiting, self-identification, and skill primitives instead of busy `sleep` loops:
+
+```sh
+# 1. Stream live session events (native kqueue/inotify, zero-polling, read-only NDJSON)
+cc-moss events --follow --json
+cc-moss events --follow --since 42 --slot worker-1 --json
+
+# 2. Block until a session reaches a target state (exit 0 on match, 124 on timeout, 1 on invalid args/missing slot/signal/refused worker context)
+cc-moss wait worker-1 --until idle --timeout 5m --json
+cc-moss wait worker-1 --until attention --timeout 30s --json
+
+# 3. Identify the current managed session (strictly read-only 3-tier verification)
+cc-moss whoami --json
+
+# 4. Manage the bundled global `cc-moss-toolkit` skill
+cc-moss skill status --json
+cc-moss skill setup --yes
+cc-moss skill show
+cc-moss skill remove --yes
+```
+
+- **Zero-polling `events --follow` and `cc-moss wait`.** Backed by native `kqueue` (macOS) and `inotify` (Linux) watching `registry.changed` and transcript/state paths (with a 1-second fallback tick and 200ms `stat` fallback on platforms without native watches), both commands open the registry strictly read-only so they never touch `registry.changed`. `events --follow --json` flushes one schema-1 NDJSON object per line as events arrive and supports `--since SEQ` and `--slot TARGET`; the embedded Web Console's SSE stream wakes from the same watcher. `wait` arms the watcher before the initial read to eliminate check-then-wait races: `--until` accepts `idle` (default—requires the session to be running, not mid-turn, and free of pending `attention`), `stopped`, `attention`, or `any`; `--timeout` accepts `500ms`, `30s`, `2m`, `1h`, or bare seconds (omit to wait indefinitely). Exit codes are `0` (condition matched), `124` (timed out), and `1` (invalid arguments, missing slot, interrupt signal, or refused worker context). `--json` includes `matched`, `timed_out`, `matched_reason`, `elapsed_ms`, and unified `activity`. Channel workers and subtasks are blocked from running `events` or `wait`.
+- **Zero-drift built-in skill (`cc-moss skill`).** Manages the bundled `cc-moss-toolkit` skill under `~/.claude/skills/cc-moss-toolkit/SKILL.md` and `~/.gemini/skills/cc-moss-toolkit/SKILL.md` (`cc-moss setup --skills-only` remains supported). `status` reports a five-state truth model shared across the CLI, `doctor --json`, the Web Console Skills view, and macOS Settings:
+  - `current`: matches the running `cc-moss` binary's template byte-for-byte;
+  - `outdated`: managed copy from an older version—run `cc-moss skill setup --yes` to update;
+  - `missing`: agent is detected on this machine, but `SKILL.md` is not installed yet;
+  - `foreign`: user-customized file without the managed header—**never overwritten or deleted**;
+  - `unsupported`: agent is not detected and no skill file exists.
+  The installed `SKILL.md` stays compact (~35 lines of core golden rules and quick commands), while `cc-moss skill show [--json]` prints the full version-matched manual embedded directly in the binary for zero drift. Note the distinction: **`cc-moss skill`** manages the global `cc-moss-toolkit` skill for all sessions, whereas **`cc-moss moss skill`** manages Moss's own persistent self-evolving skill library under `<state>/moss/skills-user/`.
+- **Dual-agent identity injection and `cc-moss whoami`.** Every Claude Code and Antigravity session launched through `cc-moss new`, `restore`, or `restart` receives `CC_MOSS_SLOT_ID`, `CC_MOSS_SESSION_ID`, and `CC_MOSS_SESSION_NAME`. To stop subshells or subagents inheriting a parent environment from hijacking a parent slot, `SessionStart` only adopts `CC_MOSS_SLOT_ID` when `CC_MOSS_SESSION_ID` strictly equals the new `session_id`, is a canonical ULID, and no row with that `slot_id` already exists. `cc-moss whoami [--json]` opens the registry read-only and verifies identity across three tiers: (1) `env` (`CC_MOSS_SLOT_ID` verified against the current terminal pane/block or ancestor PID, rejecting spoofed or cross-pane values and yielding to any closer inner running session), (2) `tmux_pane` / `rex_block`, and (3) `ancestor_pid` (up to 32 hops, nearest inner session first). Outside a managed session it exits `0` with `"managed": false`.
+
+### Experimental Rex multiplexer backend
+
+`tmux` remains cc-moss's default multiplexer. If you have [Rex](https://rex.superlogical.ai) installed (`rex 1.0.1` CLI contract), you can opt in to the experimental Rex backend per session or globally:
+
+```sh
+# Launch one session on Rex (`--backend` overrides config.toml and is never forwarded to the agent)
+cc-moss new api-review -C ~/work/api --backend rex --detach --json
+
+# Or switch the default user-session multiplexer to Rex (switch back to tmux anytime)
+cc-moss config set multiplexer.backend rex
+```
+
+- **Zero regression for tmux and strict Moss isolation.** Without `[multiplexer]` configured, cc-moss stays 100% on `tmux` and never probes `rex`; missing `rex` keeps `cc-moss doctor --json` at `ok: true` (reported as an optional note, never triggering `rex` autostart). Even with `[multiplexer] backend = "rex"`, **Moss itself and channel workers remain strictly isolated on their dedicated tmux server (`tmux -L cc-moss-moss`)** and are never moved to Rex.
+- **Supported commands and OSC 7501 bridge.** Works with `new`, `ls --json` (additive `"backend": "tmux" | "rex"`), `send`, `attach` (`rex focus -- <block_id>`), `end` (`rex kill`), `moss inspect`, `suggest`, `whoami` (recognizing `REX_BLOCK` / `REX_SESSION`, reporting `"matched_by": "rex_block"`), and `doctor --json` (additive `"multiplexer"` block). During `reconcile` passes, running Rex slots fetch `program_status` records (`rex block call ... program_status`) and bridge validated records into the unified [OSC 7501 status layer](#protocol-first-status-layer-and-active-background-tasks) (a streaming `rex events --json` parser is ready as a library capability, while the experimental phase does not spawn an extra persistent subscriber thread). Every `rex` invocation uses direct `execve` with `--shell=none` and `--`, and never persists secret environment variables via `rex --env`.
+- **Experimental limits and rollback.** `cc-moss restore` and in-place `cc-moss restart` remain tmux-only for now—running `cc-moss restart` on a Rex slot honestly returns `"unsupported-backend"` (run `cc-moss end` then `cc-moss new`). The macOS menubar app recognizes experimental Rex sessions and can open them or send messages to them (without mistakenly showing Move into tmux or unsupported in-place restarts), while full Rex workspace management and in-place restarts remain planned for a later iteration. To return to the default backend, set `multiplexer.backend` back to `"tmux"` or remove `[multiplexer]`; no database migration is required.
 
 ### Aliases
 
@@ -902,10 +956,7 @@ registry itself. It needs macOS 14 or newer. Linux has the terminal edition only
 The Homebrew install and the macOS release downloads both carry the app; a source install (`cargo install`) does not.
 `cc-moss doctor` tells you which version the app is and where it lives.
 
-The first time it opens, a short welcome walks you through: setting up the terminal side (hooks, tmux, the prompt: the
-same set as `cc-moss install`, in one click), Open at Login and notifications, the terminal you use, whether Mo should
-come out, and finally the shortcut that opens the panel. Every step can be skipped, and Settings › About shows the
-welcome again.
+The first time it opens, a short welcome walks you through: setting up the terminal side (hooks, built-in assistant skills "Let assistants manage sessions", tmux, and the prompt—the same set as `cc-moss install`, in one click), Open at Login and notifications, the terminal you use, whether Mo should come out, and the panel shortcut along with drag-to-Settings permission cards for Accessibility and Full Disk Access. Every step can be skipped, and Settings › About shows the welcome again.
 
 <p align="center">
   <img src="assets/app-welcome.png" alt="The first page of the welcome" width="70%">
@@ -945,14 +996,13 @@ it never does and shows none of this (Settings › About still checks when you a
 
 The panel picks its height as it opens, by how many sessions you have: shorter for 4 or fewer, medium for 5 to 9,
 and for 10 or more 70% of the screen's height (between 720 and 900 points). It keeps that height while it's open.
-It refreshes by itself when your sessions change, at most every 1.5 seconds while it's open and every 5 seconds
-while it's closed; ⌘R refreshes now.
+Live updates stream through `cc-moss events --follow --json` (with exponential-backoff reconnect and automatic fallback for older CLIs) alongside filesystem notifications, eliminating idle periodic polling fan-out; Accessibility trust polling stops automatically once granted, and Moss status refreshes share a single-flight channel. Press ⌘R anytime to refresh immediately.
 
 #### The Sessions page
 
-Sessions are grouped by project, with git worktrees marked; the row at the top filters by state (All, Working,
-Waiting, Interrupted), and Tab / ⇧Tab cycle it. Typing searches (see below). Moss isn't in this list; it has a page
-of its own (see [Talking to Moss](#talking-to-moss)).
+Across the top sits a 5-state filter bar (**All, Needs you, Working, Waiting, Interrupted**), cycled with Tab / ⇧Tab. Whenever a running session needs your input—even mid-turn—it classifies as **Needs you** ahead of **Working** and surfaces automatically in a pinned **Needs you · N** triage section right below Pinned and above project groups, ranked by `permission > question > input` with clear labels: **Needs your OK**, **Has a question**, or **Waiting for your reply**. Other sessions group by project, with git worktrees marked. Typing searches (see below). Moss isn't in this list; it has a page of its own (see [Talking to Moss](#talking-to-moss)).
+
+**Active-task corner badges.** When a running session has active sub-tasks, scheduled tasks, or background tasks (from `ls --json` `active_tasks`), its status icon overlays a cutout corner badge at the bottom right (priority: **sub-task > scheduled task > background task**). Hovering or using VoiceOver shows plain-language counts (for example, "2 sub-tasks running"). Archived and stopped sessions hide badges.
 
 When something doesn't work (bringing back, restarting, archiving, moving into tmux, replying…), a notice slides up at
 the bottom of the panel: what happened in plain words, what you can try, and Copy Details; while Moss is running there's
@@ -964,9 +1014,10 @@ several stopped at once (after a restart, say), a "2 sessions stopped" strip at 
 Sessions that stopped more than a week ago are folded under "Stopped earlier", and Stop Reminding sends any of them away
 for good.
 
-On a session you can open, Return opens a new window in your terminal, straight into the session. Terminal (the default),
-Ghostty (recommended), iTerm2, WezTerm, Kitty and Alacritty are supported; pick yours in Settings › General. Using
-another one? ⇧⌘C copies the command for you to paste.
+On a session you can open, Return opens it in your chosen terminal, straight into the session. Terminal (the default),
+Ghostty (recommended), **Rex** (`Rex.app`), iTerm2, WezTerm, Kitty, and Alacritty are supported; pick yours in Settings › General. When opening in a Rex tab, cc-moss checks whether Rex's active session is a remote host and safely falls back to opening a new local Rex session (`new session running`) so local commands are never sent to a remote SSH session. Using another terminal? ⇧⌘C copies the command for you to paste.
+
+**Panel-wide keyboard shortcuts and searchable command palette (⌘K / ⌘⇧P).** Root-level keyboard routing (guarded against active IME composition and standard text-editing shortcuts `⌘C/V/X/A/Z`) works consistently across Sessions, the inline reply line, To Do, and Moss (both Steward and Host modes). Press **⌘K** to open a searchable action palette for the selected session floating centered near the top of the panel (with fuzzy and pinyin matching; opens the global palette when nothing is selected or on other pages); press **⌘⇧P** from any page for the global command palette in the same top-centered overlay—Jump to Needs You, New Session (`⌘N`), Bring All Back, End and Archive, Refresh List (`⌘R`), Open Web Console (`⌘O`), Open Moss in Terminal, Switch Assistant, Sync Assistant Skills, page jumps (`⌘1`/`⌘2`/`⌘3`), and Open Settings (`⌘,`). Plain **⌘P** (without Shift) stays dedicated to Pin / Unpin on the Sessions page.
 
 **Pins.** Point at a session and a pin shows after its name; click it to pin the session. ⌘P does the same, and so
 does Pin under ⋯. Pinned sessions sit at the top under Pinned; click the pin again to unpin. Pins are kept by the app
@@ -978,7 +1029,7 @@ the folder path, stop reminding, pin. Send a Message and Rename are there for se
 waiting. A session outside tmux gets Move into tmux in front (see
 [Moving a session into tmux](#moving-a-session-into-tmux)): it's dimmed while the session works or asks you
 something, and pointing at it says why; clicking it says what will happen and waits for your OK. Right-click a
-session, or press ⌘K, for every action at once.
+session or click ⋯ for the full menu right beside the row, or press ⌘K for the searchable action palette floating centered near the top of the panel.
 
 **Reply right in the list.** Click a session waiting for your reply and a line opens under it, already holding
 Claude Code's own suggestion for your next message (the dim text in its terminal). The suggestion stays grey until
@@ -1004,12 +1055,14 @@ right where its conversation left off. When nothing matches, it says No match fo
 | Typing | Search sessions |
 | ↑ ↓ | Move the selection |
 | ↵ | Open the selected session; bring it back if it stopped |
-| Tab / ⇧Tab | Cycle the filter: all, working, waiting, interrupted |
+| Tab / ⇧Tab | Cycle the 5-state filter: all, needs you, working, waiting, interrupted |
 | ⌘1 / ⌘2 / ⌘3 | Sessions, To Do, Moss |
-| ⌘K | Every action for the selected session, next to it; ↑ ↓ and ↵ pick one. With nothing selected, the gear's menu |
+| ⌘K | Searchable action palette for the selected session, floating centered near the top of the panel; type to filter, ↑ ↓ and ↵ to run (right-click and the ⋯ menu anchor beside the row). Opens the global palette when nothing is selected or on other pages |
+| ⌘⇧P | Global searchable command palette, floating centered near the top of the panel from any page (Sessions, To Do, and Moss Steward/Host mode): Jump to Needs You, New Session, Bring All Back, Open Web Console, Switch Assistant, Sync Assistant Skills, and more |
+| ⌘O | Open the local Web Console (available when Moss runs in Host mode) |
 | ⌘N | New session: a name and a folder |
 | ⌘E | Send a message: types it into the session's terminal for you, with Claude Code's suggestion already filled in; Return for a new line, ⌘↩ sends (a session outside tmux gets a note instead) |
-| ⌘P | Pin or unpin |
+| ⌘P | Pin or unpin (Sessions page only, without Shift; separate from ⌘⇧P) |
 | ⇧⌘C | Copy the command (for a stopped session, the restore command) |
 | ⌘R | Refresh |
 | ⌘, | Settings |
@@ -1067,12 +1120,12 @@ Mo can make a sound too, under Settings › Mo › Voice:
 
 | Page | What's there |
 |---|---|
-| General | Open at Login, interface language, appearance (System, Light, Dark), default agent for new sessions (Claude Code / Antigravity), whether new sessions work on their own (bypass), workspace, the terminal sessions open in, new tab or new window |
+| General | Open at Login, interface language, appearance (System, Light, Dark), default agent for new sessions (Claude Code / Antigravity), whether new sessions work on their own (bypass), **Assistant skills** (sync status and one-click Update without overwriting custom versions), workspace, the terminal sessions open in (including Rex), new tab or new window |
 | Shortcuts | The shortcut for the panel; short names to type in a terminal (open the session list, start a session, bring stopped ones back…): click the keycap, type, Return saves, and it plays what the name does. Your own commands sit under the folded Your own; the same names as `cc-moss alias` (see [Aliases](#aliases)). The keys inside the panel |
 | Menu Bar | How the icon shows, motion |
 | Mo | On or off, size, interaction, voice |
 | Notifications | Who tells you, answering questions here, what to tell you; a word when notifications are turned off |
-| Permissions | Everything cc-moss asks macOS for, on one page: Accessibility, notifications, control of your terminal (Automation). Each says where it stands and what it's for, with Allow when one is missing. When one is off and something uses it, a small dot shows beside the page |
+| Permissions | Everything cc-moss asks macOS for, on one page: Accessibility, Full Disk Access, notifications, control of your terminal (Automation). Accessibility (dragging `cc-moss.app`) and Full Disk Access (dragging the symlink-resolved `cc-moss` CLI binary) show a drag card beneath the row so you can **drag the icon straight into System Settings**—the drag card itself carries no extra fallback button, while each permission row keeps its standard **Allow** button on the right to open System Settings directly; Full Disk Access status is unified across Welcome, Permissions, and Host Mode setup using the daemon CLI check (`host check --json`). When one is off and something uses it, a small dot shows beside the page |
 | Moss | Moss's switch and status (how long it has run, how often it restarted), Moss backend switch (Claude Code / Antigravity, restarts automatically while preserving memory), permission mode (Steward / Host), macOS Documents TCC banner (see [Moss](#moss)); Daily checkup and Daily brief (see [Checkup](#checkup)); Let Moss search conversations; and whether the daemon is running, with Start when it isn't (see [The daemon](#the-daemon)) |
 | Slack | Connection & OAuth (copy pre-filled manifest, open Slack Apps, connect/test/disconnect, Keychain locked banner), Identity & Access (`Owner`, Allow DMs, allowed member & channel ID lists), Presence & Forwarding (auto-route when away, away threshold, alert target, forward approvals), and the Remote Host Control kill switch (see [Slack local bridge](#slack-local-bridge)) |
 | About | App and command line versions, software update, where the `cc-moss` program is, the welcome again |
@@ -1141,16 +1194,18 @@ question for answering elsewhere, and only while someone is taking questions; th
 
 Besides what things look like now, the registry keeps what just happened: a session started, began working, finished
 its turn, needs you, was interrupted, ended, came back, was renamed or closed. Each is one numbered event, kept for 7
-days. `cc-moss events --json` reads them, and `--since <seq>` returns only the newer ones, which suits a menu bar app or
-your own script polling it:
+days. `cc-moss events --json` reads them in one shot (`--since <seq>` returns only newer ones), while `--follow` streams live events via native `kqueue` (macOS) / `inotify` (Linux) as line-delimited NDJSON with zero polling, and `--slot <target>` filters to a single session:
 
 ```sh
 cc-moss events --json --since 42
 # {"schema":1,"events":[{"seq":43,"slot_id":"…","name":"api","kind":"needs_you",
 #   "detail":{"reason":"permission","message":"Claude needs your permission"},"at":"2026-10-16T08:00:00Z"}],"last_seq":43}
+
+cc-moss events --follow --since 42 --slot api --json
+# {"schema":1,"seq":43,"slot_id":"…","name":"api","kind":"needs_you","detail":{…},"at":"2026-10-16T08:00:00Z"}
 ```
 
-Pass `last_seq` back as `--since` next time. `kind` is one of `started`, `working`, `finished`, `needs_you`, `renamed`,
+For one-shot reads, pass `last_seq` back as `--since` next time; for `--follow`, consume one JSON object per line. `kind` is one of `started`, `working`, `finished`, `needs_you`, `renamed`,
 `ended`, `interrupted`, `restored` and `closed`; events never hold your prompts.
 
 **Needs you**: when Claude Code shows a permission prompt, asks a question or waits for input, it sends a notification
@@ -1164,6 +1219,22 @@ The two hooks behind this (`Notification`, `PostToolUse`) came after 0.1.1, and 
 (`PreToolUse`, `PermissionRequest`) in 0.3.0. Coming from an older version, `cc-moss doctor` says some hooks are
 missing; run `cc-moss setup` once to add them. It adds just the missing ones and, as always, shows you the diff first.
 
+### Protocol-first status layer and active background tasks
+
+To give scripts, leader agents, and terminal backends one consistent machine-readable state, cc-moss resolves a unified **`ActivityState`** with explicit source provenance—added without breaking existing schema-1 fields in `cc-moss ls --json`, `cc-moss moss inspect --json`, and `cc-moss wait --json`:
+
+```json
+{ "state": "blocked", "reason": "permission", "source": "hook" }
+```
+
+- **Unified states and sources.** `state` is `idle`, `working`, `blocked` (always with `reason`: `permission`, `question`, or `input`), `done`, or `failed`; `source` names the winning layer: `hook`, `osc7501`, or `heuristic`.
+- **Three-tier precedence (`Hook > OSC 7501 > Heuristic`).** Explicit lifecycle hooks win first. If `Hook::Working` goes stale for more than 120 seconds and fresher OSC 7501 or heuristic evidence disagrees, it demotes automatically rather than staying stuck as busy. OSC 7501 signals stay fresh for 300 seconds (tolerating up to 30 seconds of forward clock skew).
+- **Fail-closed OSC 7501 validation.** The parser rejects oversized payloads (>1024 bytes, or >256 bytes decoded detail), too many pairs, unknown keys or states, malformed RFC 4648 base64, and all C0/C1/DEL control characters, line/paragraph separators, and Unicode BiDi override/isolate controls.
+- **Session-scoped active tasks (`active_tasks`).** `cc-moss ls --json` includes `"active_tasks": { "background": 0, "subagent": 0, "cron": 0 }` per session:
+  - `subagent`: counts active child subagents—recent `<session_id>/subagents/*.jsonl` activity for Claude, and `conversation_summaries.db` matched strictly along the `parent_id` chain for Antigravity so sibling sessions in the same folder never cross-attribute;
+  - `cron`: counts session-level scheduled loops (Claude `/loop` and `CronCreate`, Antigravity `schedule`), strictly separate from Moss's global cron jobs;
+  - `background`: counts active workload child processes from a single process-table snapshot, transparently traversing shells/wrappers while pruning persistent LSP, MCP, file-watcher, crashpad, and agent infrastructure helpers.
+
 ### What comes back
 
 A session you never said a word to has nothing to bring back: however it exits (closed normally, crashed, its process
@@ -1174,6 +1245,16 @@ kept. After an update, the first look closes any such sessions an older version 
 `restore` resumes the same conversation (`claude --resume <id>`) in the same folder and replays safe allowlisted flags: `--permission-mode`, `--effort`, `--add-dir`, `--agent` and `--dangerously-skip-permissions`. Ordinary recovery does not replay the old `--model`; Claude Code restores the conversation's selection. Only explicit `--provider-default` selects the current channel model. Secret-looking argument values are neither stored nor replayed, and system prompts are not automatically carried over.
 
 The configuration source must be known and safe to replay. Newly captured `--mcp-config`, `--strict-mcp-config`, `--settings` and `--setting-sources` leave blocking markers containing only their names. Unverifiable argument structure also blocks recovery instead of silently dropping the source and starting anyway. Older Unknown records do not fall back to a guessed default, and previously polluted Explicit records are not automatically corrected. Preserving the source is not a guarantee that MCP servers can connect.
+
+**Zero-trust `[restore]` policy rules and external sandbox detection.** To tighten which folders and flags may replay during recovery, configure `[restore]` in `config.toml` (all keys are also supported by `cc-moss config get/set`):
+
+- **Directory allow/deny rules (`allowed_dirs`, `denied_dirs`).** Accepts absolute or `~/...` paths (rejecting `..` and control characters). When `allowed_dirs` is non-empty, only sessions inside those folders (or their subtrees) may restore; `denied_dirs` always overrides `allowed_dirs`. Blocked directories fail closed with reason code `restore_dir_denied` and are pre-filtered during `[host] auto_restore_on_boot` so they never consume `auto_restore_limit` slots.
+- **Permission-bypass policy (`bypass_policy`).**
+  - `allow` (default, backwards-compatible): keeps original bypass flags on restore;
+  - `strip`: always strips `--dangerously-skip-permissions` and `--permission-mode bypassPermissions` on restore (and suppresses automatic bypass injection for Antigravity);
+  - `only_in_sandbox`: keeps bypass flags only when an external container or sandbox is detected, stripping them on bare hosts.
+- **Flag overrides and hard security floor (`extra_keep_flags`, `drop_flags`).** `drop_flags` always strips listed flags (overriding both the built-in allowlist and `extra_keep_flags`). `extra_keep_flags` preserves additional safe flags, but can **never** bypass the hard security denylist (`--print`/`-p`, `--prompt`, `--resume`/`-r`, `--continue`/`-c`, `--session-id`, `--conversation`, `--fork-session`, `--mcp-config`, `--strict-mcp-config`, `--system-prompt*`, `--settings`, `--setting-sources`, `--name`/`-n`, `-C`/`--dir`/`--cwd`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`) or secret-hint filtering (values matching `sk-`, `key`, `token`, `secret`, or containing control characters are always dropped).
+- **Read-only external sandbox probe.** cc-moss checks `/.dockerenv`, `/run/.containerenv`, a bounded read of `/proc/1/cgroup`, and standard container environment variables (`CODESPACES`, `REMOTE_CONTAINERS`, `APP_SANDBOX_CONTAINER_ID`, `KUBERNETES_SERVICE_HOST`, `container`) with zero subprocesses or privileged calls. The result is reported in `cc-moss doctor --json` under `"sandbox": {"detected": bool, "kind": …, "signals": […]}`.
 
 ## How it compares
 
@@ -1213,7 +1294,7 @@ cc-moss find 退款 --json
 
 cc-moss runs locally and sends nothing about you anywhere. It keeps:
 
-- `~/.local/state/cc-moss/registry.db`: for each session, its id, name, folder, launch flags, process id, tmux session,
+- `~/.local/state/cc-moss/registry.db`: for each session, its id, name, folder, launch flags, process id, multiplexer handle (tmux or experimental rex), validated OSC 7501 status,
   your notes, and the first 200 characters of your latest prompt (shown in the picker); plus the last 7 days of
   session events, without prompts (a permission prompt's text is kept to 200 characters).
 - `~/.local/state/cc-moss/hook.log`: hook errors, capped at 1 MB.
@@ -1300,6 +1381,17 @@ prevent_sleep = false        # keep this Mac awake via caffeinate while the daem
 auto_restore_on_boot = false # automatically restore interrupted sessions once after a restart (opt-in for always-on Macs)
 auto_restore_limit = 8       # maximum interrupted sessions to auto-restore on boot (1–32)
 
+[restore]
+allowed_dirs = []            # when non-empty, only absolute or ~/... directories (and subtrees) here may restore, e.g. ["~/work"]
+denied_dirs = []             # directories (and subtrees) blocked from restore; always overrides allowed_dirs
+bypass_policy = "allow"      # "allow" (default), "strip" (drop bypass on restore), or "only_in_sandbox" (keep only inside containers/sandboxes)
+extra_keep_flags = []        # extra safe flags to preserve on restore (never overrides hard security denylist or secret filters)
+drop_flags = []              # flags always stripped on restore (overrides built-in allowlist and extra_keep_flags)
+
+[multiplexer]
+backend = "tmux"             # user-session multiplexer backend: "tmux" (default) or "rex" (experimental opt-in; Moss stays on isolated tmux)
+# rex_server = ""            # optional `rex -S <server>` label or address
+
 [sessions]
 default_agent = "claude"  # default agent for `cc-moss new` when `--agent` is omitted: "claude" or "agy"
 archive_after_days = 30   # archive sessions that ended and saw no activity for this many days; 0: off
@@ -1336,6 +1428,9 @@ You can also change the interface language and common settings without opening t
 | `CC_MOSS_CONFIG` | Path to the config file |
 | `CC_MOSS_STATE_DIR` | Where the registry lives (default `$XDG_STATE_HOME/cc-moss` or `~/.local/state/cc-moss`) |
 | `CC_MOSS_TMUX_SOCKET` | Same as `[tmux] socket` |
+| `CC_MOSS_SLOT_ID`, `CC_MOSS_SESSION_ID`, `CC_MOSS_SESSION_NAME` | Injected into managed sessions by `new`/`restore`/`restart` for `whoami` and anti-hijack verification |
+| `CC_MOSS_REX_BIN` | Optional path to the `rex` binary for the experimental `rex` backend (defaults to `PATH`) |
+| `REX_BLOCK`, `REX_SESSION` | Read inside Rex terminals by `hook` and `whoami` to locate the current block/session |
 | `CC_MOSS_NO_UPDATE_CHECK` | `1` turns off the daily version check, like `[update] check = false` |
 | `CLAUDE_CONFIG_DIR` | Where Claude Code's `settings.json` is (default `~/.claude`) |
 | `GEMINI_CONFIG_DIR` | Where Antigravity (`agy`) keeps its config (default `~/.gemini`; hooks live at `<dir>/config/hooks.json`) |
