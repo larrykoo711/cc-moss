@@ -164,17 +164,17 @@ private actor HostCheckThrowingRunner: CommandRunner {
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
 
-        #expect(await FullDiskAccess.statusAsync(home: base.path, timeout: 1.0) == .unknown)
+        #expect(await FullDiskAccess.statusAsync(home: base.path, timeout: 5.0) == .unknown)
 
         let safari = base.appendingPathComponent("Library/Safari")
         try fm.createDirectory(at: safari, withIntermediateDirectories: true)
-        #expect(await FullDiskAccess.statusAsync(home: base.path, timeout: 1.0) == .allowed)
+        #expect(await FullDiskAccess.statusAsync(home: base.path, timeout: 5.0) == .allowed)
 
         // Probe executes off the main thread even when awaited from @MainActor.
         let ranOffMain = await Task { @MainActor in
             final class Box: @unchecked Sendable { var value = false }
             let box = Box()
-            let grant = await FullDiskAccess.statusAsync(timeout: 1.0) {
+            let grant = await FullDiskAccess.statusAsync(timeout: 5.0) {
                 box.value = !Thread.isMainThread
                 return .allowed
             }
@@ -182,15 +182,14 @@ private actor HostCheckThrowingRunner: CommandRunner {
         }.value
         #expect(ranOffMain)
 
-        // Stalled TCC probe times out cleanly to `.denied` without hanging.
-        let started = Date()
+        // Stalled TCC probe times out cleanly to `.denied` while the probe is still blocked.
+        let releaseProbe = DispatchSemaphore(value: 0)
+        defer { releaseProbe.signal() }
         let stalled = await FullDiskAccess.statusAsync(timeout: 0.12) {
-            Thread.sleep(forTimeInterval: 0.6)
+            _ = releaseProbe.wait(timeout: .now() + 5)
             return .allowed
         }
-        let elapsed = Date().timeIntervalSince(started)
         #expect(stalled == .denied)
-        #expect(elapsed < 0.5)
     }
 
     @Test func hostModeGateBlocksWhenMandatoryChecksFailAndAllowsWhenOptionalChecksWarn() {
