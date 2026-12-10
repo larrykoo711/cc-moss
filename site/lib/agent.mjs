@@ -22,7 +22,7 @@ const COPY = {
     how: "Install: `brew install larrykoo711/tap/cc-moss && cc-moss install` (x86_64 Linux too; arm64 Linux: download a binary from the releases page). Update: `cc-moss update`. Check the setup: `cc-moss doctor`.",
     pages: [
       ["Overview and FAQ", "/", "what cc-moss does, Moss, how it compares to claude --resume and tmux-resurrect, common questions"],
-      ["Changelog", "/changelog/", "every release in plain words, newest first, with links to the technical notes"],
+      ["Changelog", "/changelog/", "major releases in plain words, newest first, with links to the full technical notes"],
       ["Full guide", "/guide/", "every detail for assistants: install and update, Claude Code and Antigravity (`agy`), the t picker and every command, the menu bar app, Moss dual-backend/modes/brain, Slack Socket Mode bridge, configuration, privacy, troubleshooting"],
     ],
     other: ["中文版", "/zh/llms.txt"],
@@ -44,7 +44,7 @@ const COPY = {
     how: "安装：`brew install larrykoo711/tap/cc-moss && cc-moss install`（x86_64 Linux 同样适用；arm64 Linux 请在发布页下载二进制）。更新：`cc-moss update`。检查环境：`cc-moss doctor`。",
     pages: [
       ["概览与常见问题", "/", "cc-moss 能做什么、Moss、和 claude --resume / tmux-resurrect 的对比、常见问题"],
-      ["更新记录", "/changelog/", "每一版新增了什么，用大白话写，最新的在前，附技术记录链接"],
+      ["更新记录", "/changelog/", "每个大版本的新体验，用大白话写，最新的在前，附完整变更链接"],
       ["完整手册", "/guide/", "供 AI 助手查阅的全部细节：安装与更新、Claude Code 与 Antigravity（`agy`）、t 选择器和全部命令、状态栏 App、Moss 双后端/双模式/大脑、Slack 本机直连、配置、隐私、排错"],
     ],
     other: ["English", "/llms.txt"],

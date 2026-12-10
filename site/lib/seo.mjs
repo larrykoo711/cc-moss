@@ -74,7 +74,7 @@ export function structuredData({ page, locale, path, updated, faq, image }) {
         name: "cc-moss",
         description: page.description[locale],
         applicationCategory: "DeveloperApplication",
-        applicationSubCategory: "Session manager for Claude Code",
+        applicationSubCategory: "Session manager for Claude Code and Antigravity",
         operatingSystem: "macOS 14 or later, Linux",
         softwareVersion: VERSION,
         url: `${ORIGIN}/`,

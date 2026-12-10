@@ -1,5 +1,6 @@
-// The Changelog page for people: a timeline built from src/changelog.json (plain words, both
-// languages). CHANGELOG.md keeps the technical notes; the test makes sure no release is missing here.
+// The Changelog page for people: major/minor milestones built from src/changelog.json (plain
+// words, both languages). CHANGELOG.md keeps every patch release and technical note; the test
+// checks that each major.minor series has its milestone card here.
 import { readFileSync } from "node:fs";
 
 export const loadChangelog = (file = "src/changelog.json") => JSON.parse(readFileSync(file, "utf8")).versions;
@@ -8,6 +9,12 @@ export const loadChangelog = (file = "src/changelog.json") => JSON.parse(readFil
 export function changelogVersions(markdown) {
   return [...markdown.matchAll(/^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?/gm)].map((m) => ({ version: m[1], date: m[2] || null }));
 }
+
+/** `0.3.17` → `0.3`, the major.minor series a release belongs to. */
+export const seriesOf = (version) => version.split(".").slice(0, 2).join(".");
+
+/** `0.3.17` → `0.3.0`, the public milestone version for its series. */
+export const milestoneOf = (version) => `${seriesOf(version)}.0`;
 
 /** `0.3.1` → `v0-3-1`, the anchor of its card. */
 export const anchorOf = (version) => `v${version.replaceAll(".", "-")}`;
