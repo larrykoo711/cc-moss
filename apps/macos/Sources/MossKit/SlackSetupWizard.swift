@@ -58,6 +58,63 @@ public struct SlackSetupDraft: Equatable, Sendable {
         isBotTokenValid && isAppTokenValid && isOwnerIdValid
     }
 
+    /// True when an App-Level token (`xapp-`) was pasted into the Bot Token field.
+    public var isBotTokenActuallyAppToken: Bool {
+        SlackPolicyGuard.isValidAppToken(trimmedBotToken)
+    }
+
+    /// True when a Bot token (`xoxb-`) was pasted into the App Token field.
+    public var isAppTokenActuallyBotToken: Bool {
+        SlackPolicyGuard.isValidBotToken(trimmedAppToken)
+    }
+
+    /// True when at least one token field holds the other field's prefix and
+    /// swapping would move it into the right place.
+    public var areTokensSwapped: Bool {
+        isBotTokenActuallyAppToken || isAppTokenActuallyBotToken
+    }
+
+    /// Swaps `botToken` and `appToken` in place for one-click recovery.
+    public mutating func swapTokens() {
+        let oldBot = botToken
+        botToken = appToken
+        appToken = oldBot
+    }
+
+    /// Inline format guidance for Bot Token while typing (returns `nil` when empty or valid).
+    public func botTokenFieldHint(lang: Lang = L.lang) -> String? {
+        guard !trimmedBotToken.isEmpty, !isBotTokenValid else { return nil }
+        if isBotTokenActuallyAppToken {
+            return lang == .zh
+                ? "这是 App Token（xapp- 开头），放到下一格就行。"
+                : "This is an App Token (starts with xapp-). Move it to the next field."
+        }
+        return lang == .zh
+            ? "需要 xoxb- 开头（OAuth & Permissions → Bot User OAuth Token），不是 Signing Secret。"
+            : "Needs to start with xoxb- (OAuth & Permissions → Bot User OAuth Token), not Signing Secret."
+    }
+
+    /// Inline format guidance for App Token while typing (returns `nil` when empty or valid).
+    public func appTokenFieldHint(lang: Lang = L.lang) -> String? {
+        guard !trimmedAppToken.isEmpty, !isAppTokenValid else { return nil }
+        if isAppTokenActuallyBotToken {
+            return lang == .zh
+                ? "这是 Bot Token（xoxb- 开头），放到上一格就行。"
+                : "This is a Bot Token (starts with xoxb-). Move it to the field above."
+        }
+        return lang == .zh
+            ? "需要 xapp- 开头（Basic Information → App-Level Tokens 生成）。"
+            : "Needs to start with xapp- (Basic Information → App-Level Tokens)."
+    }
+
+    /// Inline format guidance for Owner Member ID while typing (returns `nil` when empty or valid).
+    public func ownerFieldHint(lang: Lang = L.lang) -> String? {
+        guard !trimmedOwnerUserId.isEmpty, !isOwnerIdValid else { return nil }
+        return lang == .zh
+            ? "需要以 U 或 W 开头（8–16 位大写字母或数字），可在 Slack 个人资料右侧菜单复制。"
+            : "Starts with U or W (8–16 uppercase letters or digits), found under your Slack Profile menu."
+    }
+
     /// Clears secret tokens from memory while keeping the non-secret Owner ID intact.
     public mutating func clearTokens() {
         botToken = ""
@@ -66,6 +123,11 @@ public struct SlackSetupDraft: Equatable, Sendable {
 
     /// Plain, calm validation message for the first invalid field, or `nil` when ready.
     public func validationError(lang: Lang = L.lang) -> String? {
+        if areTokensSwapped {
+            return lang == .zh
+                ? "Bot Token（xoxb-）和 App Token（xapp-）填反了，点一下互换即可。"
+                : "Bot Token (xoxb-) and App Token (xapp-) look swapped. Swap them to continue."
+        }
         if !isBotTokenValid {
             return lang == .zh
                 ? "Bot Token 需要以 xoxb- 开头，且不含空格。"

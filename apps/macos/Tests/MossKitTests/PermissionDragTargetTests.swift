@@ -269,6 +269,29 @@ import UniformTypeIdentifiers
         #expect(besideAir.side == .rightOfAnchor)
         #expect(besideAir.origin.x == 751)
         #expect(besideAir.origin.x + 480 <= airFrame.maxX - 14)
+
+        // Centered single-window morph keeps the midpoint intact and never jumps to an edge.
+        let welcomeFrame = CGRect(x: 900, y: 425, width: 760, height: 560) // mid=(1280, 705)
+        let hostMorphed = PermissionWindowLayout.centeredResizeFrame(
+            currentFrame: welcomeFrame,
+            targetSize: CGSize(width: 500, height: 620),
+            visibleFrame: wideFrame
+        )
+        #expect(hostMorphed.midX == welcomeFrame.midX)
+        #expect(hostMorphed.midY == welcomeFrame.midY)
+        #expect(hostMorphed.size == CGSize(width: 500, height: 620))
+
+        // Morphing near a screen edge clamps cleanly inside visibleFrame.
+        let nearEdge = CGRect(x: 20, y: 50, width: 480, height: 620)
+        let expanded = PermissionWindowLayout.centeredResizeFrame(
+            currentFrame: nearEdge,
+            targetSize: CGSize(width: 760, height: 560),
+            visibleFrame: wideFrame
+        )
+        #expect(expanded.minX >= wideFrame.minX + 16)
+        #expect(expanded.maxX <= wideFrame.maxX - 16)
+        #expect(expanded.minY >= wideFrame.minY + 16)
+        #expect(expanded.maxY <= wideFrame.maxY - 16)
     }
 
     @Test func degradesGracefullyWhenPathMissingOrBrokenSymlink() throws {

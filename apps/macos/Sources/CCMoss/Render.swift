@@ -566,10 +566,23 @@ enum Render {
                     demoChecklist.markCredentialsSaved()
                     demoChecklist.applyStatus(demoStatus, submittedOwnerId: "U0123456789")
                 }
+                let embedded = args.contains("--embedded")
+                let swapped = args.contains("--swapped")
+                let demoDraft: SlackSetupDraft? = if swapped {
+                    SlackSetupDraft(
+                        botToken: ["xapp", "0", "000000000000", "000000"].joined(separator: "-"),
+                        appToken: ["xoxb", "000000000000", "000000"].joined(separator: "-"),
+                        ownerUserId: "U0123456789"
+                    )
+                } else {
+                    nil
+                }
                 let wizard = SlackSetupWizardView(
                     model: model,
                     initialOwnerId: wizardStep == .credentials ? "U0123456789" : nil,
+                    embeddedBreadcrumbTitle: embedded ? L.t("Host Mode", "开启主人模式") : nil,
                     demoStep: wizardStep,
+                    demoDraft: demoDraft,
                     demoChecklist: wizardStep == .verify ? demoChecklist : nil,
                     demoStatus: wizardStep == .verify ? demoStatus : nil
                 )
@@ -600,11 +613,14 @@ enum Render {
                 let demoSlack = slackConnected
                     ? SlackStatus(connected: true, workspaceName: "demo-workspace", ownerUserId: "U0123456789", ownerUsername: "alice")
                     : SlackStatus(connected: false)
+                let embedded = args.contains("--embedded")
                 let sheet = HostModeSetupSheet(
                     model: model,
                     initialPreventSleep: true,
                     initialAutoRestore: true,
                     standalone: true,
+                    deferBackgroundService: embedded,
+                    embeddedBreadcrumbTitle: embedded ? L.t("Welcome", "欢迎引导") : nil,
                     demoReadiness: readiness,
                     demoFullDiskAccess: fdaAllowed ? .allowed : .denied,
                     demoSlackStatus: demoSlack,

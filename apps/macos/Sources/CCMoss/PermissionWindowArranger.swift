@@ -74,9 +74,28 @@ enum PermissionWindowArranger {
         }
     }
 
-    static func openURLBesideWindow(_ url: URL, window: NSWindow?) {
-        tileToRight(window ?? NSApp.keyWindow ?? NSApp.mainWindow)
+    /// Opens an external setup URL (e.g. Slack Apps in the user's browser)
+    /// without yanking or teleporting the current onboarding window away from
+    /// where the user placed it.
+    static func openURLWithoutMovingWindow(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    /// Resizes a window smoothly around its current center point (clamped inside
+    /// the active display's visible frame) for single-window wizard transitions.
+    static func resizeCentered(_ window: NSWindow?, to targetSize: CGSize, animated: Bool = true) {
+        guard let target = resolveMovableWindow(window) else { return }
+        guard let screen = target.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let frame = PermissionWindowLayout.centeredResizeFrame(
+            currentFrame: target.frame,
+            targetSize: targetSize,
+            visibleFrame: screen.visibleFrame
+        )
+        guard abs(target.frame.width - frame.width) > 0.5
+            || abs(target.frame.height - frame.height) > 0.5
+            || abs(target.frame.origin.x - frame.origin.x) > 1
+            || abs(target.frame.origin.y - frame.origin.y) > 1 else { return }
+        target.setFrame(frame, display: true, animate: animated)
     }
 
     static func resetDockState() {

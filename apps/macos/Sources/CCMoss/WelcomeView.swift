@@ -29,6 +29,15 @@ struct WelcomeView: View {
 
     @State private var flow: WelcomeFlow
     @State private var forward = true
+    /// In-place single-window subflow stack so Welcome, Host Mode setup, and
+    /// Slack setup never spawn nested floating windows on top of each other.
+    private enum Subflow: Equatable {
+        case none
+        case hostSetup
+        case slackSetup(initialOwnerId: String?)
+    }
+    @State private var subflow: Subflow
+    @State private var hostRefreshTick = 0
     /// Drives the staggered entrance; reset on every step change.
     @State private var shown = false
     @State private var appeared = false
@@ -78,6 +87,7 @@ struct WelcomeView: View {
         var flow = WelcomeFlow()
         while flow.step != start { flow.next() }
         _flow = State(initialValue: flow)
+        _subflow = State(initialValue: openHostSetupOnAppear ? .hostSetup : .none)
         _plan = State(initialValue: plan)
         _selectedAgent = State(initialValue: agent ?? plan?.preferredAgent ?? model.defaultAgent)
         _selectedMode = State(initialValue: mode ?? model.mossDesk.status?.mode ?? .steward)
@@ -102,33 +112,88 @@ struct WelcomeView: View {
         PermissionCenter.shared.syncFullDiskAccess(resolved.grant)
     }
 
+    private var activeSize: CGSize {
+        switch subflow {
+        case .none: Self.size
+        case .hostSetup: HostModeSetupWindow.size
+        case .slackSetup: SlackSetupWindow.size
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            left
-                .frame(width: 372)
-            stage
-                .padding(12)
+        ZStack {
+            switch subflow {
+            case .none:
+                HStack(spacing: 0) {
+                    left
+                        .frame(width: 372)
+                    stage
+                        .padding(12)
+                }
+                .frame(width: Self.size.width, height: Self.size.height)
+                .transition(.opacity)
+
+            case .hostSetup:
+                HostModeSetupSheet(
+                    model: model,
+                    initialPreventSleep: preventSleep,
+                    initialAutoRestore: autoRestoreOnBoot,
+                    standalone: true,
+                    deferBackgroundService: firstRunLocked,
+                    embeddedBreadcrumbTitle: L.t("Welcome", "欢迎引导"),
+                    refreshToken: hostRefreshTick,
+                    hostWindowProvider: { WelcomeWindow.currentWindow },
+                    onOpenSlack: { ownerId in
+                        enterSubflow(.slackSetup(initialOwnerId: ownerId))
+                    },
+                    onCancel: {
+                        exitToWelcome()
+                    },
+                    onEnabled: { sleepOn, restoreOn in
+                        userPickedMode = true
+                        selectedMode = .host
+                        hostGateReady = true
+                        preventSleep = sleepOn
+                        autoRestoreOnBoot = restoreOn
+                        fullDiskAccess = .allowed
+                        PermissionCenter.shared.syncFullDiskAccess(.allowed)
+                        exitToWelcome()
+                    }
+                )
+                .transition(.opacity)
+
+            case let .slackSetup(initialOwnerId):
+                SlackSetupWizardView(
+                    model: model,
+                    initialOwnerId: initialOwnerId,
+                    embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                    hostWindowProvider: { WelcomeWindow.currentWindow },
+                    onCancel: {
+                        returnToHostFromSlack(refresh: false)
+                    },
+                    onReady: {
+                        returnToHostFromSlack(refresh: true)
+                    }
+                )
+                .transition(.opacity)
+            }
         }
         // A language switch redraws every word in place: the step and what
         // you chose stay (the window doesn't rebuild the whole view).
         .id(LanguageState.shared.lang)
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: activeSize.width, height: activeSize.height)
         .background(Theme.surface(scheme).opacity(1))
         .focusEffectDisabled()
         .scaleEffect(appeared ? 1 : 0.96)
         .opacity(appeared ? 1 : 0)
         .tooltipLayer()
+        .animation(.easeInOut(duration: 0.2), value: subflow)
         .task {
             guard live else { return }
             WelcomeWindow.currentStep = flow.step
-            persistWelcomeCheckpoint(withHostSetup: openHostSetupOnAppear)
+            persistWelcomeCheckpoint(withHostSetup: subflow != .none)
             withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { appeared = true }
             enter()
-            if openHostSetupOnAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                    openHostSetupWindow()
-                }
-            }
             async let planTask: Void = refreshPlan()
             async let defaultsTask: Void = loadAssistantDefaults()
             async let fdaTask: Void = refreshFullDiskAccess()
@@ -146,7 +211,7 @@ struct WelcomeView: View {
         .task(id: fdaPollKey) {
             guard live, flow.step == .startup, selectedMode == .host else { return }
             while !Task.isCancelled {
-                if !HostModeSetupWindow.isShown {
+                if subflow == .none, !HostModeSetupWindow.isShown {
                     await refreshFullDiskAccess()
                 }
                 do {
@@ -192,6 +257,8 @@ struct WelcomeView: View {
                 }
             }
             .padding(.top, isCompactStartup ? 24 : 34)
+            WelcomeSegmentedProgress(flow: flow)
+                .padding(.top, 14)
             if isRestartRepair {
                 HStack(spacing: 6) {
                     Circle()
@@ -804,23 +871,40 @@ struct WelcomeView: View {
     }
 
     private func openHostSetupWindow() {
-        persistWelcomeCheckpoint(withHostSetup: true)
-        HostModeSetupWindow.show(
-            model: model,
-            initialPreventSleep: preventSleep,
-            initialAutoRestore: autoRestoreOnBoot,
-            deferBackgroundService: firstRunLocked
-        ) { sleepOn, restoreOn in
-            userPickedMode = true
-            selectedMode = .host
-            hostGateReady = true
-            preventSleep = sleepOn
-            autoRestoreOnBoot = restoreOn
-            fullDiskAccess = .allowed
-            PermissionCenter.shared.syncFullDiskAccess(.allowed)
-            persistWelcomeCheckpoint(withHostSetup: false)
-            WelcomeWindow.bringForward()
+        enterSubflow(.hostSetup)
+    }
+
+    private func enterSubflow(_ next: Subflow) {
+        if case .none = next {
+            PermissionWindowArranger.resetDockState()
+            WelcomeWindow.currentWindow?.level = .normal
+        } else if case .hostSetup = next {
+            WelcomeWindow.currentWindow?.level = .normal
+        } else if case .slackSetup = next {
+            PermissionWindowArranger.resetDockState()
         }
+        persistWelcomeCheckpoint(withHostSetup: next != .none)
+        let targetSize: CGSize = switch next {
+        case .none: Self.size
+        case .hostSetup: HostModeSetupWindow.size
+        case .slackSetup: SlackSetupWindow.size
+        }
+        WelcomeWindow.resize(to: targetSize)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            subflow = next
+        }
+    }
+
+    private func exitToWelcome() {
+        enterSubflow(.none)
+        WelcomeWindow.bringForward()
+    }
+
+    private func returnToHostFromSlack(refresh: Bool) {
+        if refresh {
+            hostRefreshTick += 1
+        }
+        enterSubflow(.hostSetup)
     }
 
     private func persistWelcomeCheckpoint(withHostSetup: Bool) {
@@ -1006,8 +1090,6 @@ struct WelcomeView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
                     .handCursor()
-            } else if flow.step != .done || selectedMode != .host {
-                StepDots(flow: flow)
             }
             Spacer(minLength: 6)
             if flow.step == .done, selectedMode == .host, !firstRunLocked {
@@ -1096,7 +1178,7 @@ struct WelcomeView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.1 : 0.15)) {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { change(&flow) }
             WelcomeWindow.currentStep = flow.step
-            persistWelcomeCheckpoint(withHostSetup: HostModeSetupWindow.isShown)
+            persistWelcomeCheckpoint(withHostSetup: subflow != .none)
             enter()
         }
     }
@@ -1597,26 +1679,31 @@ private struct MoChoice: View {
     }
 }
 
-/// The dots under a step: the current one long, done ones in colour.
-private struct StepDots: View {
+/// Raycast-grade segmented step progress bar across the top of Welcome's left pane.
+/// Each step is a clean slim capsule: completed steps softly filled, the active step
+/// lit in brand coral, and upcoming steps quiet hairlines.
+private struct WelcomeSegmentedProgress: View {
     let flow: WelcomeFlow
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             ForEach(WelcomeFlow.Step.allCases, id: \.self) { s in
                 Capsule()
                     .fill(fill(s))
-                    .frame(width: s == flow.step ? 16 : 5, height: 5)
+                    .frame(height: s == flow.step ? 4 : 3)
             }
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: flow.step)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: flow.step)
         .accessibilityLabel(L.t("Step \(flow.progress.0) of \(flow.progress.1)", "第 \(flow.progress.0) 步，共 \(flow.progress.1) 步"))
     }
 
     private func fill(_ s: WelcomeFlow.Step) -> Color {
         if s == flow.step { return Theme.brand }
-        if flow.state(of: s) == .done || s.rawValue < flow.step.rawValue { return Theme.brand.opacity(0.35) }
-        return Color.primary.opacity(0.15)
+        if flow.state(of: s) == .done || s.rawValue < flow.step.rawValue {
+            return Theme.brand.opacity(scheme == .dark ? 0.45 : 0.38)
+        }
+        return Color.primary.opacity(scheme == .dark ? 0.12 : 0.10)
     }
 }
 
@@ -1659,7 +1746,8 @@ enum WelcomeWindow {
         currentStep = start
         activeFirstRunLocked = firstRunLocked
         completedOnboarding = false
-        let w = NSWindow(contentRect: NSRect(origin: .zero, size: WelcomeView.size),
+        let initialSize = openHostSetupOnAppear ? HostModeSetupWindow.size : WelcomeView.size
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
@@ -1696,6 +1784,8 @@ enum WelcomeWindow {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
+                w.level = .normal
+                PermissionWindowArranger.resetDockState()
                 if let observer = closeObserver {
                     NotificationCenter.default.removeObserver(observer)
                     closeObserver = nil
@@ -1716,6 +1806,10 @@ enum WelcomeWindow {
         }
         window = w
         bring(w)
+    }
+
+    static func resize(to targetSize: CGSize, animated: Bool = true) {
+        PermissionWindowArranger.resizeCentered(window, to: targetSize, animated: animated)
     }
 
     /// Back in front, e.g. after allowing something in System Settings.

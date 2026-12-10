@@ -84,9 +84,28 @@ public enum PermissionWindowLayout: Sendable {
         return AdjacentPlacement(origin: CGPoint(x: x, y: y), side: side)
     }
 
-    /// Fallback placement when no anchor window is available yet (e.g. browser
-    /// hasn't spawned or System Settings timed out): docks cleanly on the right
-    /// edge of the active display.
+    /// Resizes a window in place around its current midpoint (used when morphing
+    /// a single onboarding window between Welcome, Host Setup, and Slack Setup),
+    /// clamping safely inside `visibleFrame` so it never jumps to a screen edge.
+    public static func centeredResizeFrame(
+        currentFrame: CGRect,
+        targetSize: CGSize,
+        visibleFrame: CGRect,
+        edgePadding: CGFloat = 16
+    ) -> CGRect {
+        let idealX = currentFrame.midX - targetSize.width / 2
+        let idealY = currentFrame.midY - targetSize.height / 2
+        let minX = visibleFrame.minX + edgePadding
+        let maxX = max(minX, visibleFrame.maxX - targetSize.width - edgePadding)
+        let minY = visibleFrame.minY + edgePadding
+        let maxY = max(minY, visibleFrame.maxY - targetSize.height - edgePadding)
+        let x = min(max(idealX, minX), maxX)
+        let y = min(max(idealY, minY), maxY)
+        return CGRect(origin: CGPoint(x: x, y: y), size: targetSize)
+    }
+
+    /// Fallback placement when no anchor window is available yet (e.g. System Settings
+    /// timed out): docks cleanly on the right edge of the active display.
     public static func rightDockedOrigin(
         windowSize: CGSize,
         visibleFrame: CGRect,

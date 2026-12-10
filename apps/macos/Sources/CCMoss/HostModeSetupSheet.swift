@@ -2,12 +2,14 @@ import AppKit
 import MossKit
 import SwiftUI
 
-/// Dedicated standalone window for the Host-mode setup wizard (`480 × 560`).
-/// Compact enough to snap `16 pt` right beside macOS System Settings even on a
-/// 13" MacBook Air, with progressive focus on one unfinished step at a time.
+/// Dedicated standalone window for the Host-mode setup wizard (`500 × 630`).
+/// Used when opened from Settings › Moss; transitions in-place to the 3-step
+/// Slack setup view inside the same single window (never stacking a second
+/// modal window on top). When launched from Welcome onboarding, `HostModeSetupSheet`
+/// is embedded directly inside `WelcomeWindow` instead.
 @MainActor
 enum HostModeSetupWindow {
-    static let size = CGSize(width: 480, height: 620)
+    static let size = CGSize(width: 500, height: 630)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -49,11 +51,10 @@ enum HostModeSetupWindow {
         w.standardWindowButton(.zoomButton)?.isHidden = true
 
         let host = NSHostingView(
-            rootView: HostModeSetupSheet(
+            rootView: HostModeSetupWindowContainer(
                 model: model,
                 initialPreventSleep: initialPreventSleep,
                 initialAutoRestore: initialAutoRestore,
-                standalone: true,
                 deferBackgroundService: deferBackgroundService,
                 onCancel: { close() },
                 onEnabled: { sleepOn, restoreOn in
@@ -75,6 +76,7 @@ enum HostModeSetupWindow {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
+                w.level = .normal
                 if let observer = closeObserver {
                     NotificationCenter.default.removeObserver(observer)
                     closeObserver = nil
@@ -99,6 +101,10 @@ enum HostModeSetupWindow {
         bringForward()
     }
 
+    static func resize(to targetSize: CGSize, animated: Bool = true) {
+        PermissionWindowArranger.resizeCentered(window, to: targetSize, animated: animated)
+    }
+
     static func bringForward() {
         guard let window else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -108,6 +114,69 @@ enum HostModeSetupWindow {
 
     static func close() {
         window?.close()
+    }
+}
+
+/// Hosts `HostModeSetupSheet` and transitions in-place to `SlackSetupWizardView`
+/// inside the same single window when opened standalone from Settings › Moss.
+private struct HostModeSetupWindowContainer: View {
+    let model: AppModel
+    var initialPreventSleep: Bool?
+    var initialAutoRestore: Bool?
+    var deferBackgroundService: Bool
+    var onCancel: () -> Void
+    var onEnabled: (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void
+
+    @State private var showingSlack = false
+    @State private var slackInitialOwnerId: String?
+    @State private var hostRefreshTick = 0
+
+    var body: some View {
+        ZStack {
+            if showingSlack {
+                SlackSetupWizardView(
+                    model: model,
+                    initialOwnerId: slackInitialOwnerId,
+                    embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                    hostWindowProvider: { HostModeSetupWindow.currentWindow },
+                    onCancel: { returnToHostSetup() },
+                    onReady: {
+                        hostRefreshTick += 1
+                        returnToHostSetup()
+                    }
+                )
+                .transition(.opacity)
+            } else {
+                HostModeSetupSheet(
+                    model: model,
+                    initialPreventSleep: initialPreventSleep,
+                    initialAutoRestore: initialAutoRestore,
+                    standalone: true,
+                    deferBackgroundService: deferBackgroundService,
+                    refreshToken: hostRefreshTick,
+                    hostWindowProvider: { HostModeSetupWindow.currentWindow },
+                    onOpenSlack: { ownerId in
+                        slackInitialOwnerId = ownerId
+                        HostModeSetupWindow.resize(to: SlackSetupWindow.size)
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showingSlack = true
+                        }
+                    },
+                    onCancel: onCancel,
+                    onEnabled: onEnabled
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: showingSlack)
+    }
+
+    private func returnToHostSetup() {
+        HostModeSetupWindow.currentWindow?.level = .normal
+        HostModeSetupWindow.resize(to: HostModeSetupWindow.size)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showingSlack = false
+        }
     }
 }
 
@@ -122,6 +191,16 @@ struct HostModeSetupSheet: View {
     /// True during first-run onboarding when the background daemon stays stopped
     /// until onboarding finishes.
     var deferBackgroundService: Bool = false
+    /// When embedded inside `WelcomeWindow`, shows a Raycast-style top back
+    /// breadcrumb (`← Welcome › Turn On Host Mode`).
+    var embeddedBreadcrumbTitle: String? = nil
+    /// External tick bumped when returning from an in-place Slack subflow.
+    var refreshToken: Int = 0
+    /// Resolves the hosting window so Full Disk Access snapping aligns the
+    /// single active window beside System Settings.
+    var hostWindowProvider: @MainActor () -> NSWindow? = { HostModeSetupWindow.currentWindow }
+    /// In-place Slack subflow trigger (avoids stacking a separate window).
+    var onOpenSlack: ((_ initialOwnerId: String?) -> Void)? = nil
     /// Canned readiness, Full Disk Access, and Slack state for off-screen screenshots.
     var demoReadiness: HostReadiness? = nil
     var demoFullDiskAccess: Grant? = nil
@@ -167,6 +246,10 @@ struct HostModeSetupSheet: View {
         initialAutoRestore: Bool? = nil,
         standalone: Bool = false,
         deferBackgroundService: Bool = false,
+        embeddedBreadcrumbTitle: String? = nil,
+        refreshToken: Int = 0,
+        hostWindowProvider: @escaping @MainActor () -> NSWindow? = { HostModeSetupWindow.currentWindow },
+        onOpenSlack: ((_ initialOwnerId: String?) -> Void)? = nil,
         demoReadiness: HostReadiness? = nil,
         demoFullDiskAccess: Grant? = nil,
         demoSlackStatus: SlackStatus? = nil,
@@ -180,6 +263,10 @@ struct HostModeSetupSheet: View {
         self.initialAutoRestore = initialAutoRestore
         self.standalone = standalone
         self.deferBackgroundService = deferBackgroundService
+        self.embeddedBreadcrumbTitle = embeddedBreadcrumbTitle
+        self.refreshToken = refreshToken
+        self.hostWindowProvider = hostWindowProvider
+        self.onOpenSlack = onOpenSlack
         self.demoReadiness = demoReadiness
         self.demoFullDiskAccess = demoFullDiskAccess
         self.demoSlackStatus = demoSlackStatus
@@ -252,10 +339,21 @@ struct HostModeSetupSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let breadcrumb = embeddedBreadcrumbTitle {
+                embeddedNavBar(parentTitle: breadcrumb)
+                    .padding(.top, 30)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+            }
+
             header
-                .padding(.top, standalone ? 32 : 20)
+                .padding(.top, embeddedBreadcrumbTitle == nil ? (standalone ? 30 : 20) : 2)
                 .padding(.horizontal, 20)
-                .padding(.bottom, 14)
+                .padding(.bottom, 12)
+
+            readinessProgressRail
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
 
             Rectangle()
                 .fill(Theme.hairline(scheme))
@@ -320,6 +418,10 @@ struct HostModeSetupSheet: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             appActive = false
         }
+        .onChange(of: refreshToken) { _, _ in
+            guard !isDemo else { return }
+            pollTrigger += 1
+        }
         .onDisappear {
             copyResetTask?.cancel()
         }
@@ -360,6 +462,67 @@ struct HostModeSetupSheet: View {
         // widens contentStack past the viewport and clips trailing text.
         .frame(width: HostModeSetupWindow.size.width, alignment: .leading)
         .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
+    }
+
+    // MARK: - Embedded Raycast Breadcrumb & Progress Rail
+
+    private func embeddedNavBar(parentTitle: String) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                closeSelf()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(parentTitle)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(PressStyle())
+            .focusable(false)
+            .handCursor()
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
+
+            Text(L.t("Turn On Host Mode", "开启主人模式"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var readinessProgressRail: some View {
+        let items = gate.requirements
+        let currentID = activeRequirement?.id
+        return HStack(spacing: 5) {
+            ForEach(items) { req in
+                let fill: Color = if !hasLoaded {
+                    Color.primary.opacity(scheme == .dark ? 0.12 : 0.09)
+                } else if req.satisfied {
+                    Theme.okText(scheme)
+                } else if req.id == currentID {
+                    Theme.brand
+                } else {
+                    Color.primary.opacity(scheme == .dark ? 0.12 : 0.09)
+                }
+                Capsule()
+                    .fill(fill)
+                    .frame(height: 3.5)
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: satisfiedCount)
+        .animation(.easeOut(duration: 0.2), value: currentID)
     }
 
     // MARK: - Header
@@ -643,12 +806,17 @@ struct HostModeSetupSheet: View {
                         prominent: true
                     ) {
                         guard !isDemo else { return }
-                        SlackSetupWindow.show(
-                            model: model,
-                            initialOwnerId: slackOwnerUserId ?? slackStatus?.ownerUserId
-                        ) {
-                            pollTrigger += 1
-                            HostModeSetupWindow.bringForward()
+                        let initialOwner = slackOwnerUserId ?? slackStatus?.ownerUserId
+                        if let onOpenSlack {
+                            onOpenSlack(initialOwner)
+                        } else {
+                            SlackSetupWindow.show(
+                                model: model,
+                                initialOwnerId: initialOwner
+                            ) {
+                                pollTrigger += 1
+                                bringHostWindowForward()
+                            }
                         }
                     }
                     .disabled(model.client == nil && !isDemo)
@@ -882,7 +1050,10 @@ struct HostModeSetupSheet: View {
 
             Spacer(minLength: 8)
 
-            SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
+            SoftButton(
+                title: embeddedBreadcrumbTitle != nil ? L.t("Back", "返回") : L.t("Cancel", "取消"),
+                icon: embeddedBreadcrumbTitle != nil ? "chevron.left" : "xmark"
+            ) {
                 closeSelf()
             }
             .disabled(applying)
@@ -913,15 +1084,22 @@ struct HostModeSetupSheet: View {
     private func openFullDiskAccessBeside() {
         guard !isDemo else { return }
         // Refresh checkpoint right before opening Full Disk Access so macOS's
-        // "Quit & Reopen" dialog reliably resumes this exact setup window.
+        // "Quit & Reopen" dialog reliably resumes this exact setup view.
         OnboardingResume(
             destination: WelcomeWindow.isShown ? .welcomeWithHostSetup : .hostSetupOnly,
             welcomeStep: WelcomeWindow.currentStep
         ).save(to: .standard)
         PermissionWindowArranger.openSettingsBesideCurrentWindow(
             url: Opener.fullDiskAccessSettings,
-            preferredWindow: HostModeSetupWindow.currentWindow
+            preferredWindow: hostWindowProvider()
         )
+    }
+
+    private func bringHostWindowForward() {
+        guard let win = hostWindowProvider() else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.orderFrontRegardless()
     }
 
     private func refresh() async {
@@ -956,7 +1134,7 @@ struct HostModeSetupSheet: View {
         PermissionCenter.shared.syncFullDiskAccess(fda.grant)
         if previouslyDenied && fda.grant == .allowed {
             PermissionWindowArranger.resetDockState()
-            HostModeSetupWindow.bringForward()
+            bringHostWindowForward()
         }
         readiness = freshReadiness
         slackStatus = freshSlackStatus

@@ -6,7 +6,7 @@ import SwiftUI
 /// Keeps setup calm, side-by-side with the browser, and verified until online.
 @MainActor
 enum SlackSetupWindow {
-    static let size = CGSize(width: 540, height: 580)
+    static let size = CGSize(width: 560, height: 656)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -64,6 +64,7 @@ enum SlackSetupWindow {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
+                w.level = .normal
                 if let observer = closeObserver {
                     NotificationCenter.default.removeObserver(observer)
                     closeObserver = nil
@@ -89,11 +90,19 @@ enum SlackSetupWindow {
     }
 }
 
-/// 3-step guided Slack setup view hosted inside `SlackSetupWindow` (and off-screen renders).
+/// 3-step guided Slack setup view hosted inside `SlackSetupWindow`, inside
+/// `WelcomeWindow`'s single-window subflow stack, or in off-screen renders.
 struct SlackSetupWizardView: View {
     let model: AppModel
     var initialOwnerId: String? = nil
+    /// When embedded inside Welcome or Host Setup, shows a Raycast-style top
+    /// back breadcrumb (`← <title> › Connect Slack`) instead of a second window.
+    var embeddedBreadcrumbTitle: String? = nil
+    /// Resolves the hosting NSWindow so the optional Pin-on-top toggle works in
+    /// both standalone and embedded single-window flows.
+    var hostWindowProvider: @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow }
     var demoStep: SlackSetupStep? = nil
+    var demoDraft: SlackSetupDraft? = nil
     var demoChecklist: SlackVerifyChecklist? = nil
     var demoStatus: SlackStatus? = nil
     var onCancel: () -> Void = {}
@@ -105,6 +114,7 @@ struct SlackSetupWizardView: View {
     @State private var draft: SlackSetupDraft
     @State private var submittedOwnerId: String
     @State private var step2Error: String?
+    @State private var pinnedOnTop = false
 
     @State private var copiedTemplate = false
     @State private var copyTask: Task<Void, Never>?
@@ -121,7 +131,10 @@ struct SlackSetupWizardView: View {
     init(
         model: AppModel,
         initialOwnerId: String? = nil,
+        embeddedBreadcrumbTitle: String? = nil,
+        hostWindowProvider: @escaping @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow },
         demoStep: SlackSetupStep? = nil,
+        demoDraft: SlackSetupDraft? = nil,
         demoChecklist: SlackVerifyChecklist? = nil,
         demoStatus: SlackStatus? = nil,
         onCancel: @escaping () -> Void = {},
@@ -129,39 +142,49 @@ struct SlackSetupWizardView: View {
     ) {
         self.model = model
         self.initialOwnerId = initialOwnerId
+        self.embeddedBreadcrumbTitle = embeddedBreadcrumbTitle
+        self.hostWindowProvider = hostWindowProvider
         self.demoStep = demoStep
+        self.demoDraft = demoDraft
         self.demoChecklist = demoChecklist
         self.demoStatus = demoStatus
         self.onCancel = onCancel
         self.onReady = onReady
         let cleanOwner = initialOwnerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         _step = State(initialValue: demoStep ?? .createApp)
-        _draft = State(initialValue: SlackSetupDraft(ownerUserId: cleanOwner))
-        _submittedOwnerId = State(initialValue: cleanOwner)
+        _draft = State(initialValue: demoDraft ?? SlackSetupDraft(ownerUserId: cleanOwner))
+        _submittedOwnerId = State(initialValue: demoDraft?.trimmedOwnerUserId ?? cleanOwner)
         _checklist = State(initialValue: demoChecklist ?? .initial())
         _verifiedStatus = State(initialValue: demoStatus)
     }
 
     private var isDemo: Bool {
-        demoStep != nil || demoChecklist != nil || demoStatus != nil
+        demoStep != nil || demoDraft != nil || demoChecklist != nil || demoStatus != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let breadcrumb = embeddedBreadcrumbTitle {
+                embeddedNavBar(parentTitle: breadcrumb)
+                    .padding(.top, 30)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
             header
-                .padding(.top, 32)
+                .padding(.top, embeddedBreadcrumbTitle == nil ? 30 : 2)
                 .padding(.horizontal, 24)
                 .padding(.bottom, 16)
 
             stepperBar
                 .padding(.horizontal, 24)
-                .padding(.bottom, 18)
+                .padding(.bottom, 16)
 
             Rectangle()
                 .fill(Theme.hairline(scheme))
                 .frame(height: 1)
 
-            ScrollView {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 14) {
                     switch step {
                     case .createApp:
@@ -173,8 +196,8 @@ struct SlackSetupWizardView: View {
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.vertical, 18)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 16)
+                .frame(width: SlackSetupWindow.size.width, alignment: .leading)
             }
             .scrollIndicators(.never)
 
@@ -197,67 +220,198 @@ struct SlackSetupWizardView: View {
         .onDisappear {
             copyTask?.cancel()
             draft.clearTokens()
+            setPinnedOnTop(false)
         }
     }
 
-    // MARK: - Header & Stepper
+    // MARK: - Embedded Raycast Breadcrumb & Header
+
+    private func embeddedNavBar(parentTitle: String) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                onCancel()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(parentTitle)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(PressStyle())
+            .focusable(false)
+            .handCursor()
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
+
+            Text(L.t("Connect Slack", "连接 Slack"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Spacer(minLength: 8)
+
+            pinToggleButton
+        }
+    }
+
+    private var pinToggleButton: some View {
+        Button {
+            setPinnedOnTop(!pinnedOnTop)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: pinnedOnTop ? "pin.fill" : "pin")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(pinnedOnTop ? L.t("Pinned", "已置顶") : L.t("Keep on Top", "置顶"))
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(pinnedOnTop ? Theme.brand : .secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule().fill(
+                    pinnedOnTop
+                        ? Theme.brand.opacity(scheme == .dark ? 0.18 : 0.12)
+                        : Color.primary.opacity(scheme == .dark ? 0.06 : 0.045)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    pinnedOnTop ? Theme.brand.opacity(0.32) : Theme.hairline(scheme),
+                    lineWidth: 0.5
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressStyle())
+        .focusable(false)
+        .handCursor()
+        .tip(L.t("Keep this window above your browser while copying tokens.",
+                 "置顶在浏览器上方，复制凭据时不用来回切窗口。"))
+    }
+
+    private func setPinnedOnTop(_ on: Bool) {
+        pinnedOnTop = on
+        guard !isDemo, let win = hostWindowProvider() else { return }
+        win.level = on ? .floating : .normal
+    }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 12) {
-            BrandTile(.slack, size: 30)
+            BrandTile(.slack, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L.t("Connect Slack", "连接 Slack"))
                     .font(.system(size: 16, weight: .semibold))
-                Text(L.t("Set up your Slack bridge in three steps.", "三步完成 Slack 连接与验证。"))
+                Text(L.t("Three short steps to link your workspace and verify it's live.",
+                         "三步连上你的 Slack 工作区，并自动验证在线状态。"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            if embeddedBreadcrumbTitle == nil {
+                pinToggleButton
+            }
         }
     }
 
+    /// Raycast-grade 3-step horizontal rail stepper with active halo ring,
+    /// animated progress segments, and clickable back-navigation on completed steps.
     private var stepperBar: some View {
         HStack(spacing: 0) {
             ForEach(Array(SlackSetupStep.allCases.enumerated()), id: \.element) { idx, item in
                 let isCurrent = item == step
                 let isDone = item.rawValue < step.rawValue || (item == .verify && checklist.isReady)
+                let canJumpBack = !isDemo && item.rawValue < step.rawValue && !checklist.isRunning
 
-                HStack(spacing: 7) {
-                    ZStack {
-                        Circle()
-                            .fill(stepBadgeFill(current: isCurrent, done: isDone))
-                        if isDone {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(.white)
-                        } else {
-                            Text("\(item.number)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(isCurrent ? Color.white : Color.secondary)
+                Button {
+                    guard canJumpBack else { return }
+                    step2Error = nil
+                    withAnimation(.easeOut(duration: 0.18)) { step = item }
+                } label: {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            if isCurrent {
+                                Circle()
+                                    .fill((isDone ? Theme.okText(scheme) : Theme.brand).opacity(scheme == .dark ? 0.24 : 0.16))
+                                    .frame(width: 28, height: 28)
+                            }
+                            Circle()
+                                .fill(stepBadgeFill(current: isCurrent, done: isDone))
+                                .frame(width: 21, height: 21)
+                            if isDone {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Text("\(item.number)")
+                                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isCurrent ? Color.white : Color.secondary)
+                            }
+                        }
+                        .frame(width: 28, height: 28)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(L.t("Step \(item.number)", "第 \(item.number) 步"))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(isCurrent
+                                                 ? AnyShapeStyle(isDone ? Theme.okText(scheme) : Theme.brand)
+                                                 : AnyShapeStyle(.tertiary))
+                            Text(item.title())
+                                .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
+                                .foregroundStyle(isCurrent ? AnyShapeStyle(.primary) : (isDone ? AnyShapeStyle(.primary.opacity(0.8)) : AnyShapeStyle(.secondary)))
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                     }
-                    .frame(width: 20, height: 20)
-
-                    Text(item.title())
-                        .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
-                        .foregroundStyle(isCurrent ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                        .lineLimit(1)
-                        .fixedSize()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(isCurrent
+                                  ? (isDone ? Theme.okText(scheme) : Theme.brand).opacity(scheme == .dark ? 0.10 : 0.06)
+                                  : .clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .disabled(!canJumpBack)
+                .cursor(canJumpBack ? .pointingHand : .arrow)
                 .accessibilityElement(children: .combine)
 
                 if idx < SlackSetupStep.allCases.count - 1 {
-                    Rectangle()
-                        .fill(item.rawValue < step.rawValue
-                              ? Theme.okText(scheme).opacity(0.45)
-                              : Theme.hairline(scheme))
-                        .frame(height: 1.5)
+                    let segmentDone = item.rawValue < step.rawValue
+                    Capsule()
+                        .fill(segmentDone
+                              ? Theme.okText(scheme).opacity(0.60)
+                              : Color.primary.opacity(scheme == .dark ? 0.12 : 0.10))
+                        .frame(height: 2)
                         .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                 }
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.04 : 0.025))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline(scheme), lineWidth: 0.75)
+        )
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: step)
     }
 
     private func stepBadgeFill(current: Bool, done: Bool) -> Color {
@@ -309,26 +463,39 @@ struct SlackSetupWizardView: View {
                     title: L.t("Open Slack Apps", "打开 Slack 后台"),
                     icon: Icons.open
                 ) {
-                    openSlackAppsBeside()
+                    openSlackApps()
                 }
-                .tip(L.t("Arranges this window on the right so Slack opens beside it.",
-                         "窗口会自动靠右并排，方便对照操作。"))
 
                 Spacer(minLength: 0)
             }
 
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11.5, weight: .medium))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "key.horizontal")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.brand)
+                        .padding(.top, 1)
+                    Text(L.t(
+                        "Next step asks for three values: Bot Token (xoxb-), App Token (xapp-), and your Owner Member ID (U…).",
+                        "下一步只需填 3 个值：Bot Token（xoxb-）、App Token（xapp-）和你的 Owner 成员 ID（U…）。"
+                    ))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                    .padding(.top, 1)
-                Text(L.t(
-                    "Use one Slack App per Mac so alerts and approvals stay tied to the right machine.",
-                    "每台 Mac 建议单独创建一个应用，提醒与审批不会串台。"
-                ))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 1)
+                    Text(L.t(
+                        "Use one Slack App per Mac so alerts and approvals stay tied to the right machine.",
+                        "每台 Mac 建议单独创建一个应用，提醒与审批不会串台。"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.horizontal, 4)
         }
@@ -365,13 +532,50 @@ struct SlackSetupWizardView: View {
     // MARK: - Step 2: Credentials & Owner
 
     private var step2Credentials: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 12) {
+            if draft.areTokensSwapped {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.up.arrow.down.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.amberText(scheme))
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(L.t("Bot Token and App Token look swapped",
+                                 "Bot Token 和 App Token 好像填反了"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.amberText(scheme))
+                        Text(L.t("Bot Token starts with xoxb- and App Token starts with xapp-.",
+                                 "Bot Token 以 xoxb- 开头，App Token 以 xapp- 开头。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    SoftButton(title: L.t("Swap", "一键互换"), icon: "arrow.up.arrow.down", prominent: true) {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            draft.swapTokens()
+                            step2Error = nil
+                        }
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.32 : 0.26), lineWidth: 1))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
                 credentialFieldBlock(
                     label: "Bot Token",
+                    prefixTag: "xoxb-",
                     valid: draft.isBotTokenValid,
-                    hint: L.t("OAuth & Permissions › Bot User OAuth Token",
-                              "OAuth & Permissions › Bot User OAuth Token")
+                    pathSteps: ["OAuth & Permissions", "Install to Workspace", "Bot User OAuth Token"],
+                    note: L.t(
+                        "Generated after installing to workspace. Not Signing Secret or Verification Token.",
+                        "先点 Install to Workspace 才会生成；不是 Basic Information 里的 Signing Secret。"
+                    ),
+                    fieldError: draft.botTokenFieldHint()
                 ) {
                     SecureFilledField(
                         placeholder: "xoxb-…",
@@ -381,11 +585,18 @@ struct SlackSetupWizardView: View {
                     )
                 }
 
+                rowDivider
+
                 credentialFieldBlock(
                     label: "App Token",
+                    prefixTag: "xapp-",
                     valid: draft.isAppTokenValid,
-                    hint: L.t("Basic Information › App-Level Tokens (enable connections:write).",
-                              "Basic Information › App-Level Tokens，勾选 connections:write。")
+                    pathSteps: ["Basic Information", "App-Level Tokens", "Generate Token and Scopes"],
+                    note: L.t(
+                        "Name it anything (e.g. socket), add connections:write, then click Generate.",
+                        "随便填个名称（如 socket），勾选 connections:write 后点 Generate 获取。"
+                    ),
+                    fieldError: draft.appTokenFieldHint()
                 ) {
                     SecureFilledField(
                         placeholder: "xapp-…",
@@ -395,11 +606,21 @@ struct SlackSetupWizardView: View {
                     )
                 }
 
+                rowDivider
+
                 credentialFieldBlock(
-                    label: L.t("Owner Member ID (required)", "Owner 成员 ID（必填）"),
+                    label: L.t("Owner Member ID", "Owner 成员 ID"),
+                    prefixTag: "U…",
+                    requiredBadge: true,
                     valid: draft.isOwnerIdValid,
-                    hint: L.t("In Slack, click your photo › Profile › More (⋯) › Copy member ID.",
-                              "在 Slack 点击头像 › 查看个人资料 › 更多（⋯）› 复制成员 ID。")
+                    pathSteps: [
+                        L.t("Your Slack photo", "Slack 头像"),
+                        "Profile",
+                        "⋮",
+                        "Copy member ID",
+                    ],
+                    note: nil,
+                    fieldError: draft.ownerFieldHint()
                 ) {
                     FilledField(
                         placeholder: "U0123456789",
@@ -436,6 +657,7 @@ struct SlackSetupWizardView: View {
                     .padding(.horizontal, 4)
             }
         }
+        .animation(.easeOut(duration: 0.16), value: draft.areTokensSwapped)
     }
 
     private func fieldTint(text: String, valid: Bool) -> Color? {
@@ -445,30 +667,91 @@ struct SlackSetupWizardView: View {
 
     private func credentialFieldBlock<Field: View>(
         label: String,
+        prefixTag: String,
+        requiredBadge: Bool = false,
         valid: Bool,
-        hint: String,
+        pathSteps: [String],
+        note: String?,
+        fieldError: String?,
         @ViewBuilder field: () -> Field
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
+                Text(prefixTag)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(valid ? Theme.okText(scheme) : Theme.brand)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill((valid ? Theme.okText(scheme) : Theme.brand).opacity(scheme == .dark ? 0.16 : 0.10))
+                    )
+                if requiredBadge {
+                    Text(L.t("Required", "必填"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.055))
+                        )
+                }
                 if valid {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(Theme.okText(scheme))
                         .transition(.scale.combined(with: .opacity))
                 }
                 Spacer(minLength: 0)
             }
+
             field()
-            Text(hint)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.caption)
-                .fixedSize(horizontal: false, vertical: true)
+
+            // Crisp Raycast-style location trail so the user immediately sees
+            // where in Slack Apps to copy the value.
+            pathBreadcrumbRow(pathSteps)
+
+            if let fieldError {
+                Text(fieldError)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.amberText(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let note {
+                Text(note)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .animation(.easeOut(duration: 0.14), value: valid)
+    }
+
+    private func pathBreadcrumbRow(_ steps: [String]) -> some View {
+        HStack(spacing: 4) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { idx, part in
+                let isLast = idx == steps.count - 1
+                Text(part)
+                    .font(.system(size: 10.5, weight: isLast ? .semibold : .medium))
+                    .foregroundStyle(isLast ? AnyShapeStyle(.primary.opacity(0.88)) : AnyShapeStyle(.secondary))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.primary.opacity(isLast ? (scheme == .dark ? 0.10 : 0.065) : (scheme == .dark ? 0.05 : 0.035)))
+                    )
+                    .lineLimit(1)
+                if !isLast {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     // MARK: - Step 3: Verify & Ready
@@ -678,7 +961,10 @@ struct SlackSetupWizardView: View {
         HStack(spacing: 10) {
             switch step {
             case .createApp:
-                SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
+                SoftButton(
+                    title: embeddedBreadcrumbTitle != nil ? L.t("Back", "返回") : L.t("Cancel", "取消"),
+                    icon: embeddedBreadcrumbTitle != nil ? "chevron.left" : "xmark"
+                ) {
                     onCancel()
                 }
                 Spacer(minLength: 8)
@@ -780,9 +1066,9 @@ struct SlackSetupWizardView: View {
         }
     }
 
-    private func openSlackAppsBeside() {
+    private func openSlackApps() {
         guard !isDemo else { return }
-        PermissionWindowArranger.openURLBesideWindow(Self.slackAppsURL, window: SlackSetupWindow.currentWindow)
+        PermissionWindowArranger.openURLWithoutMovingWindow(Self.slackAppsURL)
     }
 
     private func submitCredentials() {

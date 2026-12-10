@@ -145,6 +145,14 @@ import Testing
             if let e = SlackSetupDraft(botToken: fakeBot, appToken: fakeApp).validationError(lang: lang) {
                 texts.append(e)
             }
+            let swapped = SlackSetupDraft(botToken: fakeApp, appToken: fakeBot, ownerUserId: "U0123456789")
+            if let e = swapped.validationError(lang: lang) { texts.append(e) }
+            if let h = swapped.botTokenFieldHint(lang: lang) { texts.append(h) }
+            if let h = swapped.appTokenFieldHint(lang: lang) { texts.append(h) }
+            let wrong = SlackSetupDraft(botToken: "signing-secret-xyz", appToken: "other-secret", ownerUserId: "bad")
+            if let h = wrong.botTokenFieldHint(lang: lang) { texts.append(h) }
+            if let h = wrong.appTokenFieldHint(lang: lang) { texts.append(h) }
+            if let h = wrong.ownerFieldHint(lang: lang) { texts.append(h) }
             var c = SlackVerifyChecklist.initial()
             c.markCredentialsSaved(lang: lang)
             if let d = c.credentialsSaved.detailText { texts.append(d) }
@@ -165,5 +173,26 @@ import Testing
                 #expect(!text.contains(sub), "Banned substring '\(sub)' in '\(text)'")
             }
         }
+    }
+
+    @Test func detectsSwappedTokensAndRecoversInOneClick() {
+        let fakeBot = ["xoxb", "000000000000", "000000"].joined(separator: "-")
+        let fakeApp = ["xapp", "0", "000000000000", "000000"].joined(separator: "-")
+
+        var draft = SlackSetupDraft(botToken: fakeApp, appToken: fakeBot, ownerUserId: "U0123456789")
+        #expect(draft.isBotTokenActuallyAppToken)
+        #expect(draft.isAppTokenActuallyBotToken)
+        #expect(draft.areTokensSwapped)
+        #expect(!draft.canSubmit)
+        #expect(draft.botTokenFieldHint(lang: .zh)?.contains("App Token") == true)
+        #expect(draft.appTokenFieldHint(lang: .zh)?.contains("Bot Token") == true)
+
+        draft.swapTokens()
+        #expect(!draft.areTokensSwapped)
+        #expect(draft.isBotTokenValid)
+        #expect(draft.isAppTokenValid)
+        #expect(draft.canSubmit)
+        #expect(draft.botTokenFieldHint(lang: .en) == nil)
+        #expect(draft.appTokenFieldHint(lang: .en) == nil)
     }
 }
