@@ -4,8 +4,8 @@ import Testing
 
 @Suite struct RunnerTests {
     @Test func augmentsPath() {
-        let path = augmentedPath(for: "/home/u/.cargo/bin/cc-moss", current: "/usr/bin:/bin")
-        #expect(path == "/home/u/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        let path = augmentedPath(for: "/home/u/.cargo/bin/cc-moss", current: "/usr/bin:/bin", home: "/home/u")
+        #expect(path == "/home/u/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/home/u/.local/bin:/home/u/.gemini/antigravity-cli/bin:/home/u/.claude/local:/usr/bin:/bin:/usr/sbin:/sbin")
     }
 
     @Test func capturesOutputAndStatus() async throws {

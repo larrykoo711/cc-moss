@@ -196,9 +196,10 @@ public enum FirstRunLaunchGate {
             plan: InstallPlan?,
             selectedAgent: AgentKind? = nil,
             mode: MossMode,
-            hostGateReady: Bool
+            hostGateReady: Bool,
+            requireAllParts: Bool = true
         ) -> Prerequisites {
-            let toolsConnected = plan?.isReady == true
+            let toolsConnected = requireAllParts ? (plan?.isReady == true) : (plan?.coreToolsReady == true)
             let effectiveAgent = selectedAgent ?? plan?.preferredAgent ?? .claude
             // Older CLIs without `agents` / `missing_tools` fields stay backward compatible.
             let hasAssistant = plan.map { $0.agents == nil || $0.hasAnyAgent } ?? false

@@ -30,12 +30,28 @@ public extension CommandRunner {
     }
 }
 
-/// The PATH a command gets: the executable's own folder, then Homebrew's,
-/// then the system's. cc-moss runs `tmux` by name, which a bare app PATH
-/// would not find.
-public func augmentedPath(for executable: String, current: String?) -> String {
-    var dirs = [(executable as NSString).deletingLastPathComponent,
-                "/opt/homebrew/bin", "/usr/local/bin"]
+/// The PATH a command gets: the executable's own folder, Homebrew, standard
+/// user CLI install directories (`~/.local/bin`, Antigravity, Claude Code),
+/// then the inherited and system paths. When launched from Finder/Dock with a
+/// minimal PATH and embedded `cc-moss-cli`, this ensures `tmux`, `claude`, and
+/// `agy` are always found.
+public func augmentedPath(
+    for executable: String,
+    current: String?,
+    home: String = NSHomeDirectory()
+) -> String {
+    var dirs = [
+        (executable as NSString).deletingLastPathComponent,
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    if !home.isEmpty {
+        dirs += [
+            (home as NSString).appendingPathComponent(".local/bin"),
+            (home as NSString).appendingPathComponent(".gemini/antigravity-cli/bin"),
+            (home as NSString).appendingPathComponent(".claude/local"),
+        ]
+    }
     dirs += (current ?? "").split(separator: ":").map(String.init)
     dirs += ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     var seen = Set<String>()

@@ -308,7 +308,30 @@ import Testing
             Issue.record("Expected restart preflight to gate at .tools when tmux/hooks are missing")
         }
 
-        // 5. First-run with Quit & Reopen resume checkpoint -> preserves exact step + Host setup.
+        // 5. Returning Mac where only optional skills changed (hooks & tmux still ready) -> launches runtime.
+        let skillsUpdatePlan = InstallPlan(
+            schema: 1,
+            parts: [
+                .init(part: "hooks", state: .ready, summary: nil),
+                .init(part: "skills", state: .changes, summary: "SKILL.md"),
+                .init(part: "tmux", state: .ready, summary: nil),
+                .init(part: "starship", state: .ready, summary: nil),
+                .init(part: "shell", state: .ready, summary: nil),
+            ],
+            agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
+            missingTools: []
+        )
+        let restartWithSkillUpdate = FirstRunLaunchGate.Prerequisites.evaluate(
+            cliAvailable: true,
+            plan: skillsUpdatePlan,
+            selectedAgent: .agy,
+            mode: .host,
+            hostGateReady: true,
+            requireAllParts: false
+        )
+        #expect(StartupPreflight.evaluate(welcomeSeen: true, resume: nil, prerequisites: restartWithSkillUpdate) == .launchRuntime)
+
+        // 6. First-run with Quit & Reopen resume checkpoint -> preserves exact step + Host setup.
         let resume = OnboardingResume(destination: .welcomeWithHostSetup, welcomeStep: .assistant)
         if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
             welcomeSeen: false,

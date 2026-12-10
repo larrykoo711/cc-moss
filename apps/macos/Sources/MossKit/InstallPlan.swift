@@ -89,6 +89,16 @@ public struct InstallPlan: Decodable, Equatable, Sendable {
     /// Nothing left to do.
     public var isReady: Bool { visible.allSatisfy { $0.state != .changes } }
 
+    /// Core terminal prerequisites (`hooks` and `tmux`) are ready and `tmux` is installed.
+    /// Used by restart preflight so a minor bundled skill/prompt template update on upgrade
+    /// does not block a healthy returning Mac from launching.
+    public var coreToolsReady: Bool {
+        guard !missingTmux else { return false }
+        return ["hooks", "tmux"].allSatisfy { id in
+            parts.first(where: { $0.part == id }).map { $0.state != .changes } ?? true
+        }
+    }
+
     public func agentStatus(for kind: AgentKind) -> AgentStatus? {
         agents?.first(where: { $0.id == kind.rawValue })
     }

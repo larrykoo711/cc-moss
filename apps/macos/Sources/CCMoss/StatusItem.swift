@@ -618,7 +618,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             plan: plan,
             selectedAgent: effectiveAgent,
             mode: mode,
-            hostGateReady: hostGateReady
+            hostGateReady: hostGateReady,
+            requireAllParts: false
         )
     }
 

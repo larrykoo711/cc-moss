@@ -706,7 +706,8 @@ struct WelcomeView: View {
             plan: plan,
             selectedAgent: selectedAgent,
             mode: selectedMode,
-            hostGateReady: hostGateReady
+            hostGateReady: hostGateReady,
+            requireAllParts: !isRestartRepair
         )
     }
 
