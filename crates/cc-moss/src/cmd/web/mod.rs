@@ -1228,10 +1228,16 @@ mod tests {
         sup.tick(t0 + Duration::from_secs(12), &noop);
         assert!(!sup.is_running());
         assert!(!state_dir.join("daemon/web-port").exists());
-        assert!(
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "loopback port must be unbound after moss-kube turns off"
-        );
+        // `tiny_http::Server::drop()` signals its internal accept thread asynchronously
+        // without joining it, so wait briefly for the OS listener socket to unbind.
+        let unbind_deadline = Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(
+                Instant::now() < unbind_deadline,
+                "loopback port must be unbound after moss-kube turns off"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         sup.stop_and_join();
     }
 }

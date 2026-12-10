@@ -1871,7 +1871,7 @@ pub fn detect_for_slot(
     } else {
         slot.pid_start
             .as_deref()
-            .and_then(crate::proc::parse_start_time_secs)
+            .and_then(crate::proc::start_time_epoch_secs)
             .map(|secs| {
                 secs.saturating_mul(1000)
                     .saturating_sub(CRON_PID_START_SLACK_MS)

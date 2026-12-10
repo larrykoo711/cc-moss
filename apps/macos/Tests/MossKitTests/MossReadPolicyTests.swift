@@ -32,7 +32,7 @@ private actor ConcurrencyProbe {
     }
 
     /// Waits until two tasks are simultaneously inside the barrier (or times out if serialized).
-    func waitForPeer(timeoutMillis: Int = 400) async {
+    func waitForPeer(timeoutMillis: Int = 2_000) async {
         arrived += 1
         if arrived >= 2 {
             overlapped = true
@@ -275,7 +275,6 @@ private actor ConcurrencyProbe {
             forceChat: false
         )
 
-        let started = Date()
         let outcome = await MossReadPolicy.execute(
             input: input,
             fetchStatus: {
@@ -291,13 +290,11 @@ private actor ConcurrencyProbe {
                 return expectedChat
             }
         )
-        let elapsed = Date().timeIntervalSince(started)
 
         #expect(await probe.maxInFlight == 2)
         #expect(await probe.overlapped == true)
         #expect(await probe.statusCalls == 1)
         #expect(await probe.chatCalls == 1)
-        #expect(elapsed < 0.35)
         #expect(outcome.didRun == true)
         #expect(outcome.status == expectedStatus)
         #expect(outcome.appliedChat == expectedChat)

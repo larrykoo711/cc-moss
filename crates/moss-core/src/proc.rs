@@ -308,6 +308,43 @@ pub fn parse_start_time_secs(recorded: &str) -> Option<i64> {
     )
 }
 
+/// Resolve a recorded [`start_time`] value back to Unix epoch seconds across platforms:
+/// - macOS / BSD `ps -o lstart=` timestamps via [`parse_start_time_secs`];
+/// - Linux `proc:<ticks>` values via cached [`boot_time_ms`] and `_SC_CLK_TCK`.
+pub fn start_time_epoch_secs(recorded: &str) -> Option<i64> {
+    if let Some(rest) = recorded.strip_prefix(PROC_PREFIX) {
+        #[cfg(target_os = "linux")]
+        {
+            let boot_secs = boot_time_ms()? / 1000;
+            let clk_tck = linux_clk_tck()?;
+            return proc_ticks_to_epoch_secs(rest, boot_secs, clk_tck);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = rest;
+            return None;
+        }
+    }
+    parse_start_time_secs(recorded)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clk_tck() -> Option<i64> {
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and takes no pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then_some(hz as i64)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn proc_ticks_to_epoch_secs(ticks_str: &str, boot_secs: i64, clk_tck: i64) -> Option<i64> {
+    if clk_tck <= 0 {
+        return None;
+    }
+    let ticks: u64 = ticks_str.parse().ok()?;
+    let delta = i64::try_from(ticks / (clk_tck as u64)).ok()?;
+    boot_secs.checked_add(delta)
+}
+
 /// When the machine booted, in Unix milliseconds; cached. `None` if unknown.
 pub fn boot_time_ms() -> Option<i64> {
     static BOOT: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
@@ -709,6 +746,25 @@ mod tests {
         }
         assert_eq!(parse_start_time_secs("proc:987654"), None);
         assert_eq!(parse_start_time_secs("not a timestamp"), None);
+    }
+
+    #[test]
+    fn start_time_epoch_secs_resolves_proc_ticks_and_current_process() {
+        assert_eq!(
+            proc_ticks_to_epoch_secs("12345", 1_700_000_000, 100),
+            Some(1_700_000_123)
+        );
+        assert_eq!(proc_ticks_to_epoch_secs("bad", 1_700_000_000, 100), None);
+        assert_eq!(proc_ticks_to_epoch_secs("12345", 1_700_000_000, 0), None);
+
+        let me = std::process::id();
+        let start = start_time(me).expect("own start time");
+        let epoch = start_time_epoch_secs(&start).expect("own start epoch secs");
+        let now_secs = crate::slot::now_ms() / 1000;
+        assert!(
+            epoch > 1_700_000_000 && epoch <= now_secs + 5,
+            "unexpected epoch {epoch} vs now {now_secs} (raw={start})"
+        );
     }
 
     #[test]

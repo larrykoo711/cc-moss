@@ -252,7 +252,7 @@ fn slot_precedes_boot(slot: &Slot, boot_time_ms: Option<i64>) -> bool {
     if let Some(secs) = slot
         .pid_start
         .as_deref()
-        .and_then(proc::parse_start_time_secs)
+        .and_then(proc::start_time_epoch_secs)
     {
         return secs.saturating_mul(1000) < boot_ms;
     }
@@ -285,7 +285,7 @@ fn classify_tmux_pane(
     let slot_start_secs = slot
         .pid_start
         .as_deref()
-        .and_then(proc::parse_start_time_secs);
+        .and_then(proc::start_time_epoch_secs);
     if let Some(slot_start) = slot_start_secs {
         // A tmux server or session created after `slot.pid` started cannot have
         // hosted `slot.pid`: `%N` was recycled on a newer server.
@@ -348,7 +348,7 @@ fn tmux_pane_death(
         raw.pane_pid
             .and_then(proc::start_time)
             .as_deref()
-            .and_then(proc::parse_start_time_secs)
+            .and_then(proc::start_time_epoch_secs)
     } else {
         None
     };
@@ -395,7 +395,7 @@ fn is_agy_interrupted_in(
     let run_floor_ms = slot
         .pid_start
         .as_deref()
-        .and_then(proc::parse_start_time_secs)
+        .and_then(proc::start_time_epoch_secs)
         .map(|s| s.saturating_mul(1000).saturating_sub(2_000))
         .or(slot.restore_started_at_ms)
         .or_else(|| Some(slot.created_at_ms.saturating_sub(2_000)));
