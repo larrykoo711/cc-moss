@@ -141,7 +141,6 @@ private struct MossCard: View {
     @State private var switchingBackend = false
     @State private var backendProblem: String?
     @State private var mode: MossMode
-    @State private var confirmingHostMode = false
     @State private var savingMode = false
     @State private var switchingMode: MossMode?
     @State private var switchingModeUntil: Date?
@@ -214,7 +213,22 @@ private struct MossCard: View {
             set: { next in
                 guard demo == nil, !savingMode, next != currentMode else { return }
                 if MossSwitchPolicy.modeSwitchRequiresConfirmation(from: currentMode, to: next) {
-                    confirmingHostMode = true
+                    HostModeSetupWindow.show(model: model) { _, _ in
+                        mode = .host
+                        switchingMode = .host
+                        switchingModeUntil = Date().addingTimeInterval(15)
+                        modeProblem = nil
+                        onModeChange(.host)
+                        // `HostModeSetupSheet.enableHostMode()` already awaited `model.refreshMossStatus()`,
+                        // so sync directly instead of triggering a duplicate status refresh.
+                        if model.mossDesk.status != nil {
+                            lastRefreshAt = Date()
+                            syncFromModel()
+                        } else {
+                            Task { await refresh(skipIfBusy: false) }
+                        }
+                        SettingsWindow.bringToFront()
+                    }
                 } else {
                     applyMode(next)
                 }
@@ -344,23 +358,6 @@ private struct MossCard: View {
                 } else {
                     Text(L.t("Moss will use \(target.displayName) next time it starts. Its memory and files stay intact.",
                              "下次启动时，Moss 会改用 \(target.displayName)，历史记忆与档案都会保留。"))
-                }
-            }
-            .sheet(isPresented: $confirmingHostMode) {
-                HostModeSetupSheet(model: model) { _, _ in
-                    mode = .host
-                    switchingMode = .host
-                    switchingModeUntil = Date().addingTimeInterval(15)
-                    modeProblem = nil
-                    onModeChange(.host)
-                    // `HostModeSetupSheet.enableHostMode()` already awaited `model.refreshMossStatus()`,
-                    // so sync directly instead of triggering a duplicate status refresh.
-                    if model.mossDesk.status != nil {
-                        lastRefreshAt = Date()
-                        syncFromModel()
-                    } else {
-                        Task { await refresh(skipIfBusy: false) }
-                    }
                 }
             }
         if let notice = shown.status?.blockedNotice() {

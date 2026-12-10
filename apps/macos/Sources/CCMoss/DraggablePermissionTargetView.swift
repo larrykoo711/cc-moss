@@ -114,41 +114,41 @@ struct DraggablePermissionTargetView: View {
         let stageFill = scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
 
         return HStack(alignment: .center, spacing: 14) {
-            // Left focal pedestal: draggable coral app icon + leftward drag cue.
-            HStack(spacing: 6) {
-                DragCueHint(hovering: hovering, compact: false)
+            // Left focal drag well: real macOS app icon (no clunky double-frame) + leftward drag cue.
+            VStack(spacing: 4) {
+                HStack(spacing: 5) {
+                    DragCueHint(hovering: hovering, compact: false)
 
-                VStack(spacing: 5) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Theme.raised(scheme))
-                            .shadow(
-                                color: .black.opacity(scheme == .dark ? (hovering ? 0.48 : 0.30) : (hovering ? 0.14 : 0.08)),
-                                radius: hovering ? 10 : 5,
-                                y: hovering ? 4 : 2
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(
-                                        hovering ? Theme.brand.opacity(0.62) : Theme.hairline(scheme),
-                                        lineWidth: hovering ? 1.5 : 0.75
-                                    )
-                            )
-
-                        targetIcon(for: url, size: 48)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(width: 62, height: 62)
-                    .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
-                    .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.76), value: hovering)
-
-                    Text(target.displayName())
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
-                        .lineLimit(1)
+                    targetIcon(for: url, size: 52)
+                        .padding(3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(hovering ? Theme.brand.opacity(scheme == .dark ? 0.14 : 0.08) : .clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    hovering ? Theme.brand.opacity(0.65) : .clear,
+                                    lineWidth: 1.5
+                                )
+                        )
+                        .shadow(
+                            color: .black.opacity(scheme == .dark ? (hovering ? 0.45 : 0.25) : (hovering ? 0.20 : 0.10)),
+                            radius: hovering ? 8 : 3,
+                            y: hovering ? 3 : 1.5
+                        )
+                        .scaleEffect(hovering && !reduceMotion ? 1.05 : 1.0)
+                        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.76), value: hovering)
+                        .accessibilityHidden(true)
                 }
+
+                Text(target.displayName())
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(hovering ? AnyShapeStyle(Theme.brand) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .padding(.leading, 18)
             }
-            .padding(.leading, 2)
+            .frame(width: 90)
             .contentShape(Rectangle())
             .cursor(.openHand)
             .delayedHover(HoverTiming.control, animation: reduceMotion ? nil : .easeOut(duration: 0.14)) { inside in
@@ -163,6 +163,11 @@ struct DraggablePermissionTargetView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel(target.displayName())
             .accessibilityHint(target.accessibilityHint())
+
+            Rectangle()
+                .fill(Theme.hairline(scheme))
+                .frame(width: 1)
+                .padding(.vertical, 4)
 
             // Right side: clean numbered 2-step guide.
             VStack(alignment: .leading, spacing: 9) {
@@ -193,8 +198,8 @@ struct DraggablePermissionTargetView: View {
                     stepBadge(2, highlighted: hovering)
                         .padding(.top, 0.5)
                     Text(L.t(
-                        "Drag the icon into the list and turn the switch on",
-                        "按住左侧图标，拖进列表并打开开关"
+                        "Drag the cc-moss icon into the list and turn it on",
+                        "按住左侧 cc-moss 图标，拖进列表并打开开关"
                     ))
                     .font(.system(size: 12))
                     .foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
@@ -203,9 +208,10 @@ struct DraggablePermissionTargetView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(stageShape.fill(stageFill))
         .overlay(
             stageShape.strokeBorder(
@@ -240,27 +246,15 @@ struct DraggablePermissionTargetView: View {
             HStack(spacing: 4) {
                 DragCueHint(hovering: hovering, compact: true)
 
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Theme.raised(scheme))
-                        .shadow(
-                            color: .black.opacity(scheme == .dark ? (hovering ? 0.42 : 0.25) : (hovering ? 0.13 : 0.07)),
-                            radius: hovering ? 6 : 3,
-                            y: hovering ? 2.5 : 1
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(
-                                    hovering ? Theme.brand.opacity(0.58) : Theme.hairline(scheme),
-                                    lineWidth: hovering ? 1.25 : 0.5
-                                )
-                        )
-                    targetIcon(for: url, size: 36)
-                        .accessibilityHidden(true)
-                }
-                .frame(width: 42, height: 42)
-                .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
-                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: hovering)
+                targetIcon(for: url, size: 38)
+                    .shadow(
+                        color: .black.opacity(scheme == .dark ? (hovering ? 0.42 : 0.22) : (hovering ? 0.18 : 0.09)),
+                        radius: hovering ? 5 : 2,
+                        y: hovering ? 2 : 1
+                    )
+                    .scaleEffect(hovering && !reduceMotion ? 1.05 : 1.0)
+                    .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: hovering)
+                    .accessibilityHidden(true)
             }
 
             VStack(alignment: .leading, spacing: 2) {

@@ -30,7 +30,6 @@ struct WelcomeView: View {
     @State private var userPickedAgent = false
     @State private var selectedMode: MossMode
     @State private var userPickedMode = false
-    @State private var showHostSetupSheet = false
     @State private var preventSleep = false
     @State private var autoRestoreOnBoot = false
     @State private var fullDiskAccess: Grant = .unknown
@@ -70,7 +69,7 @@ struct WelcomeView: View {
     }
 
     private var fdaPollKey: String {
-        "\(flow.step.rawValue)-\(selectedMode.rawValue)-\(showHostSetupSheet)"
+        "\(flow.step.rawValue)-\(selectedMode.rawValue)"
     }
 
     private var isCompactStartup: Bool {
@@ -110,28 +109,16 @@ struct WelcomeView: View {
             _ = await (planTask, defaultsTask, fdaTask)
         }
         .task(id: fdaPollKey) {
-            guard live, flow.step == .startup, selectedMode == .host, !showHostSetupSheet else { return }
+            guard live, flow.step == .startup, selectedMode == .host else { return }
             while !Task.isCancelled {
-                await refreshFullDiskAccess()
+                if !HostModeSetupWindow.isShown {
+                    await refreshFullDiskAccess()
+                }
                 do {
                     try await Task.sleep(for: .seconds(2))
                 } catch {
                     break
                 }
-            }
-        }
-        .sheet(isPresented: $showHostSetupSheet) {
-            HostModeSetupSheet(
-                model: model,
-                initialPreventSleep: preventSleep,
-                initialAutoRestore: autoRestoreOnBoot
-            ) { sleepOn, restoreOn in
-                userPickedMode = true
-                selectedMode = .host
-                preventSleep = sleepOn
-                autoRestoreOnBoot = restoreOn
-                fullDiskAccess = .allowed
-                PermissionCenter.shared.syncFullDiskAccess(.allowed)
             }
         }
         .onChange(of: NotificationStatus.shared.auth) { _, new in
@@ -543,7 +530,19 @@ struct WelcomeView: View {
 
     private func chooseMode(_ next: MossMode) {
         if next == .host, selectedMode != .host, live {
-            showHostSetupSheet = true
+            HostModeSetupWindow.show(
+                model: model,
+                initialPreventSleep: preventSleep,
+                initialAutoRestore: autoRestoreOnBoot
+            ) { sleepOn, restoreOn in
+                userPickedMode = true
+                selectedMode = .host
+                preventSleep = sleepOn
+                autoRestoreOnBoot = restoreOn
+                fullDiskAccess = .allowed
+                PermissionCenter.shared.syncFullDiskAccess(.allowed)
+                WelcomeWindow.bringForward()
+            }
             return
         }
         userPickedMode = true

@@ -2,19 +2,112 @@ import AppKit
 import MossKit
 import SwiftUI
 
-/// Dedicated readiness gate modal presented before switching Moss from Steward to Host mode.
+/// Dedicated standalone window for the Host-mode readiness gate (`540 × 650`).
+/// Keeps all four prerequisites, the drag-to-System-Settings stage, and always-on
+/// toggles spacious, scrollable when advisories appear, and able to tile neatly
+/// beside System Settings without being crushed inside a 560 pt parent sheet.
+@MainActor
+enum HostModeSetupWindow {
+    static let size = CGSize(width: 540, height: 690)
+
+    private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
+    private static var onEnabledHandler: (@MainActor (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void)?
+
+    static var currentWindow: NSWindow? { window }
+    static var isShown: Bool { window != nil }
+
+    static func show(
+        model: AppModel,
+        initialPreventSleep: Bool? = nil,
+        initialAutoRestore: Bool? = nil,
+        onEnabled: @escaping @MainActor (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
+    ) {
+        onEnabledHandler = onEnabled
+        if window != nil {
+            bringForward()
+            return
+        }
+
+        let w = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.isReleasedWhenClosed = false
+        w.title = L.t("Turn On Host Mode", "开启主人模式")
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+
+        let host = NSHostingView(
+            rootView: HostModeSetupSheet(
+                model: model,
+                initialPreventSleep: initialPreventSleep,
+                initialAutoRestore: initialAutoRestore,
+                standalone: true,
+                onCancel: { close() },
+                onEnabled: { sleepOn, restoreOn in
+                    let callback = onEnabledHandler
+                    onEnabledHandler = nil
+                    callback?(sleepOn, restoreOn)
+                    close()
+                }
+            )
+            .followsLanguage()
+        )
+        host.safeAreaRegions = []
+        w.contentView = host
+        w.center()
+
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: w,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                if let observer = closeObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    closeObserver = nil
+                }
+                window = nil
+                onEnabledHandler = nil
+            }
+        }
+
+        window = w
+        bringForward()
+    }
+
+    static func bringForward() {
+        guard let window else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+
+    static func close() {
+        window?.close()
+    }
+}
+
+/// Dedicated readiness gate view presented before switching Moss from Steward to Host mode.
 /// Enforces mandatory prerequisites (coding assistant, Full Disk Access, background service,
 /// and Slack + Owner) and offers optional always-on Mac toggles without blocking enablement.
 struct HostModeSetupSheet: View {
     let model: AppModel
     var initialPreventSleep: Bool? = nil
     var initialAutoRestore: Bool? = nil
+    var standalone: Bool = false
     /// Canned readiness, Full Disk Access, and Slack state for off-screen screenshots.
     var demoReadiness: HostReadiness? = nil
     var demoFullDiskAccess: Grant? = nil
     var demoSlackStatus: SlackStatus? = nil
     var demoSlackOwnerUserId: String? = nil
     var fdaDragOverride: PermissionDragTarget? = nil
+    var onCancel: (() -> Void)? = nil
     /// Called once Host mode and optional always-on toggles have been saved successfully.
     var onEnabled: (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
 
@@ -48,21 +141,25 @@ struct HostModeSetupSheet: View {
         model: AppModel,
         initialPreventSleep: Bool? = nil,
         initialAutoRestore: Bool? = nil,
+        standalone: Bool = false,
         demoReadiness: HostReadiness? = nil,
         demoFullDiskAccess: Grant? = nil,
         demoSlackStatus: SlackStatus? = nil,
         demoSlackOwnerUserId: String? = nil,
         fdaDragOverride: PermissionDragTarget? = nil,
+        onCancel: (() -> Void)? = nil,
         onEnabled: @escaping (_ preventSleep: Bool, _ autoRestoreOnBoot: Bool) -> Void = { _, _ in }
     ) {
         self.model = model
         self.initialPreventSleep = initialPreventSleep
         self.initialAutoRestore = initialAutoRestore
+        self.standalone = standalone
         self.demoReadiness = demoReadiness
         self.demoFullDiskAccess = demoFullDiskAccess
         self.demoSlackStatus = demoSlackStatus
         self.demoSlackOwnerUserId = demoSlackOwnerUserId
         self.fdaDragOverride = fdaDragOverride
+        self.onCancel = onCancel
         self.onEnabled = onEnabled
         let isDemo = demoReadiness != nil || demoFullDiskAccess != nil || demoSlackStatus != nil
         _readiness = State(initialValue: demoReadiness)
@@ -106,22 +203,41 @@ struct HostModeSetupSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 0) {
             header
-            mandatorySection
-            alwaysOnSection
+                .padding(.top, standalone ? 32 : 20)
+                .padding(.horizontal, 22)
+                .padding(.bottom, 14)
 
-            if let problem {
-                Text(problem)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.amberText(scheme))
-                    .fixedSize(horizontal: false, vertical: true)
+            Rectangle()
+                .fill(Theme.hairline(scheme))
+                .frame(height: 1)
+
+            Group {
+                if isDemo && !standalone {
+                    contentStack
+                } else {
+                    ScrollView {
+                        contentStack
+                    }
+                    .scrollIndicators(.automatic)
+                }
             }
 
+            Rectangle()
+                .fill(Theme.hairline(scheme))
+                .frame(height: 1)
+
             footer
+                .padding(.horizontal, 22)
+                .padding(.vertical, 14)
         }
-        .padding(20)
-        .frame(width: 520)
+        .frame(
+            width: HostModeSetupWindow.size.width,
+            height: standalone ? HostModeSetupWindow.size.height : nil
+        )
+        .background(standalone ? Theme.surface(scheme).opacity(1) : Color.clear)
+        .focusEffectDisabled()
         .tooltipLayer()
         .onAppear {
             if !flagsInitialized {
@@ -159,6 +275,25 @@ struct HostModeSetupSheet: View {
         .onDisappear {
             copyResetTask?.cancel()
         }
+    }
+
+    // MARK: - Content Stack
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            mandatorySection
+            alwaysOnSection
+
+            if let problem {
+                Text(problem)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.amberText(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Header
@@ -273,7 +408,10 @@ struct HostModeSetupSheet: View {
                     target: target,
                     style: .card,
                     onOpenSettings: {
-                        PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
+                        PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                            url: Opener.fullDiskAccessSettings,
+                            preferredWindow: HostModeSetupWindow.currentWindow
+                        )
                     }
                 )
                 .padding(.top, 2)
@@ -282,6 +420,7 @@ struct HostModeSetupSheet: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(minHeight: 44)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
     }
 
@@ -295,7 +434,10 @@ struct HostModeSetupSheet: View {
                     .foregroundStyle(Theme.amberText(scheme))
             } else {
                 SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
-                    PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
+                    PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                        url: Opener.fullDiskAccessSettings,
+                        preferredWindow: HostModeSetupWindow.currentWindow
+                    )
                 }
                 .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
             }
@@ -335,6 +477,7 @@ struct HostModeSetupSheet: View {
                         initialOwnerId: slackOwnerUserId ?? slackStatus?.ownerUserId
                     ) {
                         pollTrigger += 1
+                        HostModeSetupWindow.bringForward()
                     }
                 }
                 .disabled(model.client == nil && !isDemo)
@@ -409,6 +552,7 @@ struct HostModeSetupSheet: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .frame(minHeight: 44)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func advisoryRow(_ advisory: HostModeGate.Advisory) -> some View {
@@ -459,7 +603,7 @@ struct HostModeSetupSheet: View {
             Spacer(minLength: 8)
 
             SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
-                dismiss()
+                closeSelf()
             }
             .disabled(applying)
 
@@ -586,12 +730,22 @@ struct HostModeSetupSheet: View {
                 try await client.setMossMode(.host)
                 await model.refreshMossStatus()
                 onEnabled(saveSleep, saveRestore)
-                dismiss()
+                if !standalone {
+                    dismiss()
+                }
             } catch {
                 problem = L.t("Couldn't turn on Host mode: \(AppModel.describe(error))",
                               "没能开启主人模式：\(AppModel.describe(error))")
                 applying = false
             }
+        }
+    }
+
+    private func closeSelf() {
+        if let onCancel {
+            onCancel()
+        } else {
+            dismiss()
         }
     }
 

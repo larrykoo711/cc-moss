@@ -602,13 +602,13 @@ enum Render {
                     model: model,
                     initialPreventSleep: true,
                     initialAutoRestore: true,
+                    standalone: true,
                     demoReadiness: readiness,
                     demoFullDiskAccess: .denied,
                     demoSlackStatus: demoSlack,
                     demoSlackOwnerUserId: args.contains("--slack-connected") ? "U0123456789" : nil,
                     fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
                 )
-                .background(Theme.surface(dark ? .dark : .light).opacity(1))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(dark ? .dark : .light)))
                 .padding(20)
