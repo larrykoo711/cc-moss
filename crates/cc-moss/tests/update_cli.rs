@@ -6,7 +6,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
-use common::releases::{Env, CURRENT, DAY, OLD_EXE, RELEASES};
+use common::releases::{current_release, Env, DAY, OLD_EXE, RELEASES};
 
 fn text(out: &Output) -> String {
     format!(
@@ -22,7 +22,7 @@ fn text(out: &Output) -> String {
 fn check_a_fresh_cache_is_not_rechecked() {
     let env = Env::new();
     env.serve_latest("9.9.9");
-    env.seed_cache(60, Some(CURRENT));
+    env.seed_cache(60, Some(current_release()));
     let out = env.run(&["doctor"]);
     assert!(env.log("curl").is_empty(), "{:?}", env.log("curl"));
     assert!(text(&out).contains("the latest"), "{}", text(&out));
@@ -32,7 +32,7 @@ fn check_a_fresh_cache_is_not_rechecked() {
 fn check_a_day_old_cache_is_rechecked_once() {
     let env = Env::new();
     env.serve_latest("9.9.9");
-    env.seed_cache(DAY + 60, Some(CURRENT));
+    env.seed_cache(DAY + 60, Some(current_release()));
     env.run(&["doctor"]);
     env.run(&["doctor"]);
     let calls = env.log("curl");
@@ -125,13 +125,13 @@ fn hooks_never_check_for_updates() {
 fn check_update_always_asks_afresh() {
     let env = Env::new();
     env.serve_latest("9.9.9");
-    env.seed_cache(60, Some(CURRENT));
+    env.seed_cache(60, Some(current_release()));
     let exe = env.installed("opt/bin/cc-moss");
     let out = env.update(&exe, &["--check"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(env.log("curl").len(), 1, "{:?}", env.log("curl"));
     let t = text(&out);
-    assert!(t.contains("9.9.9") && t.contains(CURRENT), "{t}");
+    assert!(t.contains("9.9.9") && t.contains(current_release()), "{t}");
     assert!(t.contains(&format!("{RELEASES}/tag/v9.9.9")), "{t}");
     assert_eq!(
         std::fs::read_to_string(&exe).unwrap(),
@@ -144,7 +144,7 @@ fn check_update_always_asks_afresh() {
 #[test]
 fn check_update_works_even_with_checking_off() {
     let env = Env::new();
-    env.serve_latest(CURRENT);
+    env.serve_latest(current_release());
     std::fs::write(env.path("config.toml"), "[update]\ncheck = false\n").unwrap();
     let exe = env.installed("opt/bin/cc-moss");
     let out = env.update(&exe, &[]);
@@ -294,7 +294,7 @@ fn binary_asks_first_and_refuses_without_a_terminal() {
 #[test]
 fn binary_already_latest_is_a_friendly_no_op() {
     let env = Env::new();
-    env.serve_latest(CURRENT);
+    env.serve_latest(current_release());
     let exe = env.installed("opt/bin/cc-moss");
     let out = env.update(&exe, &["--yes"]);
     assert!(out.status.success());
@@ -470,10 +470,10 @@ fn version_row(out: &Output) -> String {
 #[test]
 fn doctor_says_when_cc_moss_is_up_to_date() {
     let env = Env::new();
-    env.serve_latest(CURRENT);
+    env.serve_latest(current_release());
     let row = version_row(&env.run(&["doctor"]));
     assert!(
-        row.contains('✓') && row.contains(CURRENT) && row.contains("the latest"),
+        row.contains('✓') && row.contains(current_release()) && row.contains("the latest"),
         "{row}"
     );
 }
@@ -501,7 +501,7 @@ fn doctor_skips_the_version_when_checking_is_off() {
         .unwrap();
     let row = version_row(&out);
     assert!(
-        row.contains('·') && row.contains(CURRENT) && row.contains("skipped"),
+        row.contains('·') && row.contains(current_release()) && row.contains("skipped"),
         "{row}"
     );
 }
@@ -515,7 +515,7 @@ fn check_json_reports_a_newer_version() {
     assert!(out.status.success(), "{}", text(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
     assert_eq!(v["schema"], 1);
-    assert_eq!(v["current"], CURRENT);
+    assert_eq!(v["current"], current_release());
     assert_eq!(v["latest"], "9.9.9");
     assert_eq!(v["available"], true);
     assert_eq!(v["notes"], format!("{RELEASES}/tag/v9.9.9"));
@@ -524,13 +524,13 @@ fn check_json_reports_a_newer_version() {
 #[test]
 fn check_json_when_already_latest() {
     let env = Env::new();
-    env.serve_latest(CURRENT);
+    env.serve_latest(current_release());
     let exe = env.installed("opt/bin/cc-moss");
     let out = env.update(&exe, &["--check", "--json"]);
     assert!(out.status.success(), "{}", text(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
     assert_eq!(v["available"], false);
-    assert_eq!(v["latest"], CURRENT);
+    assert_eq!(v["latest"], current_release());
     assert!(v["notes"].is_null());
 }
 

@@ -1153,12 +1153,13 @@ fn app_newer_installed_is_not_downgraded() {
 fn app_prerelease_is_older_than_its_release() {
     let h = Home::with_all();
     app::stubs(&h.stubs, &h.logs(), false);
-    let keg = h.bundled_app(CURRENT);
-    app::fake_app(&h.user_app(), &format!("{CURRENT}-rc.1"));
+    let release = CURRENT.split('-').next().unwrap_or(CURRENT);
+    let keg = h.bundled_app(release);
+    app::fake_app(&h.user_app(), &format!("{release}-rc.1"));
     let out = ok(h.run_mac(&["install", "--yes"], Some(&keg)));
     assert_eq!(
         app::version(&h.user_app()).as_deref(),
-        Some(CURRENT),
+        Some(release),
         "{out}"
     );
 }

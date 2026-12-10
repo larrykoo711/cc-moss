@@ -1,6 +1,6 @@
 // What search engines read: head tags, structured data, sitemap, robots.txt. Every claim here is
 // built from something the page shows or the repo records; nothing is declared for show.
-import { HTML_LANG, LOCALES, ORIGIN, REPO, VERSION, localePath, url } from "./site.mjs";
+import { HTML_LANG, LOCALES, ORIGIN, PUBLIC_VERSION, REPO, localePath, url } from "./site.mjs";
 
 const OG_LOCALE = { en: "en_US", zh: "zh_CN" };
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
@@ -76,7 +76,7 @@ export function structuredData({ page, locale, path, updated, faq, image }) {
         applicationCategory: "DeveloperApplication",
         applicationSubCategory: "Session manager for Claude Code and Antigravity",
         operatingSystem: "macOS 14 or later, Linux",
-        softwareVersion: VERSION,
+        softwareVersion: PUBLIC_VERSION,
         url: `${ORIGIN}/`,
         downloadUrl: `${REPO}/releases/latest`,
         installUrl: url(localePath(locale, "/#install")),

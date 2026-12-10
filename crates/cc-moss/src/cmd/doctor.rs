@@ -1465,7 +1465,7 @@ fn app_check() -> Option<Check> {
         return None;
     }
     let what = tr!("menubar app", "状态栏 App");
-    let current = moss_core::update::Version::current().to_string();
+    let current = env!("CARGO_PKG_VERSION");
     let bundled = app::bundled();
     let fix_install = Some("cc-moss install".to_string());
     let Some(installed) = app::installed() else {
@@ -1528,7 +1528,7 @@ fn app_check() -> Option<Check> {
         .as_deref()
         .and_then(app::version)
         .is_some_and(|v| v == current)
-        && app::is_older(&have, &current);
+        && app::is_older(&have, current);
     Some(check(
         Mark::Warn,
         what,

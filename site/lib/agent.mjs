@@ -1,14 +1,14 @@
 // What AI assistants and agents read: llms.txt, the full text, search records for the MCP
 // server, the agent skill and the catalogs that point at them. Only what exists is listed.
 import { createHash } from "node:crypto";
-import { ORIGIN, REPO, VERSION, localePath, url } from "./site.mjs";
+import { ORIGIN, PUBLIC_VERSION, REPO, localePath, url } from "./site.mjs";
 import { mcpManifest, registryManifest, serverCard } from "../worker/tools.mjs";
 
 const COPY = {
   en: {
     summary:
       "cc-moss is an open-source session manager for Claude Code and Google Antigravity (`agy`). It tracks every session (busy, waiting for you, or stopped) and brings interrupted ones back to the same conversation after a restart or a crash, with one command or one click. Free (MIT), for macOS and Linux, with a menu bar app on macOS 14+, where it also runs Moss (a dual-backend Claude Code or Antigravity helper with Steward/Host permission modes and a scoped 4-pillar local brain) and an optional direct local Slack Socket Mode bridge. Every page has a Markdown version: append `index.md` to its URL or send `Accept: text/markdown`.",
-    facts: [`Version: ${VERSION}`, "License: MIT, free", "Platforms: macOS (terminal + menu bar app, macOS 14+), Linux (terminal)", "Needs: Claude Code or Google Antigravity (`agy`), tmux"],
+    facts: [`Version: ${PUBLIC_VERSION}`, "License: MIT, free", "Platforms: macOS (terminal + menu bar app, macOS 14+), Linux (terminal)", "Needs: Claude Code or Google Antigravity (`agy`), tmux"],
     when: [
       "You run several Claude Code or Antigravity (`agy`) sessions at once and want to see which are busy, waiting for your approval, or stopped.",
       "Your Mac restarted, the terminal crashed or a window closed, and you want every interrupted conversation back in its own folder: `cc-moss restore` (or Bring them back in the menu bar).",
@@ -31,7 +31,7 @@ const COPY = {
   zh: {
     summary:
       "cc-moss 是开源的 Claude Code 与 Google Antigravity（`agy`）会话管理工具。它照看每个会话（在忙、在等你、断了），电脑重启或终端崩溃后，一条命令或一次点击，把中断的会话接回原来的对话。免费（MIT），支持 macOS 和 Linux，macOS 14+ 上有状态栏 App，还会替你一直开着 Moss（支持 Claude Code / Antigravity 双后端、管家/主人双模式与分作用域四支柱本地大脑），并支持可选的 Slack Socket Mode 本机直连。每个页面都有 Markdown 版本：在网址后加 `index.md`，或请求时带 `Accept: text/markdown`。",
-    facts: [`版本：${VERSION}`, "许可：MIT，免费", "平台：macOS（终端 + 状态栏 App，需 macOS 14+）、Linux（终端）", "依赖：Claude Code 或 Google Antigravity（`agy`）、tmux"],
+    facts: [`版本：${PUBLIC_VERSION}`, "许可：MIT，免费", "平台：macOS（终端 + 状态栏 App，需 macOS 14+）、Linux（终端）", "依赖：Claude Code 或 Google Antigravity（`agy`）、tmux"],
     when: [
       "同时开着好几个 Claude Code 或 Antigravity（`agy`）会话，想一眼看清谁在忙、谁在等你点头、谁断了。",
       "电脑重启、终端崩溃或窗口关错了，想把每个中断的对话在原目录接回来：`cc-moss restore`（或状态栏里的「全部找回」）。",

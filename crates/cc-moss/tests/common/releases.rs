@@ -11,6 +11,11 @@ use std::process::{Command, Output};
 pub const RELEASES: &str = "https://releases.invalid/acme/cc-moss/releases";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+/// Numeric release core (`0.4.1-dev.1` → `0.4.1`), matching `moss_core::update::Version::current()`.
+pub fn current_release() -> &'static str {
+    CURRENT.split('-').next().unwrap_or(CURRENT)
+}
+
 /// Answers `curl -I <url>` with `<files>/<last path part>.headers` and
 /// `curl -o <out> <url>` with a copy of `<files>/<last path part>`; anything
 /// missing fails like a network error.

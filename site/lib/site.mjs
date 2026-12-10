@@ -11,6 +11,9 @@ export const HTML_LANG = { en: "en", zh: "zh-CN" };
 /** The workspace version, so the site never states a version the code doesn't have. */
 export const VERSION = readFileSync("../Cargo.toml", "utf8").match(/\[workspace\.package\][^[]*?version\s*=\s*"([^"]+)"/)[1];
 
+/** Public consumer-facing version (strips `-dev.N` / prerelease suffixes to the X.Y.0 milestone). */
+export const PUBLIC_VERSION = VERSION.includes("-") ? `${VERSION.split(".").slice(0, 2).join(".")}.0` : VERSION;
+
 /** `/` for English, `/zh/` for Chinese, then the page's own path. */
 export function localePath(locale, path = "/") {
   return (locale === DEFAULT_LOCALE ? "" : `/${locale}`) + path;
