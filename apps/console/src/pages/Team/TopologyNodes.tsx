@@ -198,6 +198,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   const { session, parentLabel, enrolling, onQuickEnroll, highlighted, dimmed } = data
   const statusInfo = sessionStatusMeta(session)
   const roleText = roleLabel(session.org_role)
+  const isLeader = (session.org_role ?? '').trim().toLowerCase() === 'leader'
   const isOrphan = !session.enrolled
 
   return (
@@ -205,10 +206,12 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       data-slot="topology-session-node"
       data-enrolled={session.enrolled ? 'true' : 'false'}
       className={[
-        'w-[274px] cursor-pointer rounded-[var(--r-card)] border px-3.5 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        'flex min-h-[164px] w-[274px] cursor-pointer flex-col rounded-[var(--r-card)] border px-3.5 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
         isOrphan
           ? 'border-dashed border-amber-border bg-amber-soft/35'
-          : 'border-border bg-card',
+          : isLeader
+            ? 'border-border border-t-2 border-t-indigo bg-card'
+            : 'border-border bg-card',
         selected || highlighted
           ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-hover)]'
           : isOrphan
@@ -241,8 +244,9 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1">
           {roleText && (
-            <span className="inline-flex items-center rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 text-[10px] font-semibold text-indigo-ink">
-              {roleText}
+            <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 text-[10px] font-semibold text-indigo-ink">
+              {isLeader && <RiVipCrownFill className="size-2.5 shrink-0" aria-hidden="true" />}
+              <span>{roleText}</span>
             </span>
           )}
           {session.team_group && (
@@ -271,9 +275,11 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             已入编
           </StatusPill>
         ) : (
-          <StatusPill tone="amber" size="xs">
-            待注入
-          </StatusPill>
+          <span title="组织关系已更新，将在该会话下次发消息或唤醒时自动注入最新任命书">
+            <StatusPill tone="amber" size="xs">
+              待注入
+            </StatusPill>
+          </span>
         )}
       </div>
 
@@ -324,7 +330,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       )}
 
       {/* Compact Relation Footer: ↑ Parent · ↔ N Peer · ↓ M Sub */}
-      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/80 pt-2 text-[10.5px] text-muted-foreground">
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/80 pt-2 text-[10.5px] text-muted-foreground">
         <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
           <RiArrowUpLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
           <span className="truncate">{parentLabel}</span>
@@ -488,7 +494,7 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
 export const DirectFleetNode = memo(function DirectFleetNode({
   data,
 }: NodeProps & { data: DirectFleetNodeData }) {
-  const { managerName, count, busyCount, runningCount, dimmed } = data
+  const { squadTitle, count, leaderCount, busyCount, runningCount, dimmed } = data
   return (
     <div
       data-slot="topology-direct-fleet-node"
@@ -511,13 +517,19 @@ export const DirectFleetNode = memo(function DirectFleetNode({
             <RiLayoutGrid2Line className="size-3.5" aria-hidden="true" />
           </span>
           <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-foreground">
-            <span>{managerName} 直属编队</span>
+            <span className="truncate">{squadTitle}</span>
             <span className="inline-flex items-center rounded-full border border-moss-border bg-card px-2 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-moss-ink">
               {count}
             </span>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2 text-[11px] font-medium tabular-nums text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] font-medium tabular-nums text-muted-foreground">
+          {leaderCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border/70 bg-indigo-soft/75 px-2 py-0.5 text-indigo-ink">
+              <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+              Leader {leaderCount}
+            </span>
+          )}
           {busyCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-2 py-0.5 text-primary">
               <span className="size-1.5 rounded-full bg-primary" />
@@ -526,7 +538,7 @@ export const DirectFleetNode = memo(function DirectFleetNode({
           )}
           <span className="inline-flex items-center gap-1 rounded-full border border-border-control bg-card px-2 py-0.5 text-foreground">
             <span className="size-1.5 rounded-full bg-moss" />
-            运行中 {runningCount}
+            运行 {runningCount}
           </span>
         </div>
       </div>

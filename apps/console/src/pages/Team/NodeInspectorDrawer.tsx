@@ -204,6 +204,21 @@ export function NodeInspectorDrawer({
       .filter((entry) => entry.peer !== null)
   }, [data.links, selectedSession, sessionBySlot])
 
+  const siblingPeers = useMemo(() => {
+    if (!selectedSession || !selectedSession.enrolled) return []
+    const explicitSet = new Set(peerEntries.map((e) => e.peerSlotId))
+    const myParent = selectedSession.parent_slot_id ?? MOSS_PARENT_VALUE
+    return sortSessionsByStatus(
+      data.nodes.filter(
+        (n) =>
+          n.enrolled &&
+          n.slot_id !== selectedSession.slot_id &&
+          !explicitSet.has(n.slot_id) &&
+          (n.parent_slot_id ?? MOSS_PARENT_VALUE) === myParent,
+      ),
+    )
+  }, [data.nodes, peerEntries, selectedSession])
+
   const availablePeerOptions = useMemo<SelectMenuOption[]>(() => {
     if (!selectedSession) return []
     const linked = new Set(peerEntries.map((e) => e.peerSlotId))
@@ -493,11 +508,11 @@ export function NodeInspectorDrawer({
           <div className="flex items-center justify-between gap-2">
             <h3 className="m-0 inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <RiArrowLeftRightLine className="size-3.5 text-indigo" aria-hidden="true" />
-              <span>平级协作者 ({peerEntries.length})</span>
+              <span>平级协作者 ({peerEntries.length + siblingPeers.length})</span>
             </h3>
           </div>
 
-          {peerEntries.length === 0 ? (
+          {peerEntries.length === 0 && siblingPeers.length === 0 ? (
             <p className="m-0 text-xs text-muted-foreground">暂无平级协作关系。</p>
           ) : (
             <div className="space-y-1.5">
@@ -542,6 +557,39 @@ export function NodeInspectorDrawer({
                     >
                       <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
                     </button>
+                  </div>
+                )
+              })}
+              {siblingPeers.map((peer) => {
+                const peerStatus = sessionStatusMeta(peer)
+                return (
+                  <div
+                    key={`sibling:${peer.slot_id}`}
+                    className={[
+                      'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border/75 bg-surface-stage/60 px-2.5 py-2',
+                      !peerStatus.live && 'opacity-70',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode(sessionNodeId(peer.slot_id))}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left transition-colors hover:text-primary-ink"
+                    >
+                      <AgentIcon agent={peer.agent} size="xs" showTooltip={false} />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-foreground">
+                          {peer.name}
+                        </div>
+                        <div className="truncate text-[11px] text-muted-foreground">
+                          同上级自动平级互通{peer.team_group ? ` · ${peer.team_group}` : ''}
+                        </div>
+                      </div>
+                    </button>
+                    <StatusPill tone={peerStatus.tone} size="xs" dot pulse={peerStatus.pulse}>
+                      {peerStatus.label}
+                    </StatusPill>
                   </div>
                 )
               })}

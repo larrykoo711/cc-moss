@@ -57,8 +57,10 @@ export function isSessionRecentlyActive(session: TeamSessionNode, nowMs: number 
 
 export interface DirectFleetNodeData extends Record<string, unknown> {
   kind: 'directFleet'
+  squadTitle: string
   managerName: string
   count: number
+  leaderCount: number
   busyCount: number
   runningCount: number
   highlighted: boolean
@@ -103,7 +105,7 @@ export type TopologyNode = Node<TopologyNodeData>
 export const NODE_DIMENSIONS = {
   owner: { width: 240, height: 78 },
   moss: { width: 280, height: 112 },
-  session: { width: 274, height: 152 },
+  session: { width: 274, height: 168 },
   directFleet: { width: 320, height: 50 },
   orphanPool: { width: 320, height: 54 },
   slackChannel: { width: 236, height: 96 },
@@ -270,8 +272,23 @@ export function buildTopologyGraph({
   }
   const visibleSlotSet = new Set(visibleSessions.map((s) => s.slot_id))
 
+  const roleOrder = (role: string | null): number => {
+    switch ((role ?? '').trim().toLowerCase()) {
+      case 'leader':
+        return 0
+      case 'reviewer':
+        return 1
+      case 'worker':
+        return 2
+      default:
+        return 3
+    }
+  }
+
   const sortSessions = (list: TeamSessionNode[]): TeamSessionNode[] =>
     [...list].sort((a, b) => {
+      const rCmp = roleOrder(a.org_role) - roleOrder(b.org_role)
+      if (rCmp !== 0) return rCmp
       if ((a.status === 'running') !== (b.status === 'running')) {
         return a.status === 'running' ? -1 : 1
       }
@@ -295,7 +312,10 @@ export function buildTopologyGraph({
     const parentVisible = s.parent_slot_id !== null && visibleSlotSet.has(s.parent_slot_id)
     return !parentVisible && !hasVisibleChild.has(s.slot_id)
   })
-  const wrapManagedLeaves = directMossLeaves.length > GRID_COLUMNS
+  const distinctDirectGroups = new Set(directMossLeaves.map((s) => s.team_group?.trim() || '直属编队'))
+  const wrapManagedLeaves =
+    directMossLeaves.length > GRID_COLUMNS ||
+    (directMossLeaves.length >= 3 && distinctDirectGroups.size >= 2)
   const wrappedManagedSet = new Set(wrapManagedLeaves ? directMossLeaves.map((s) => s.slot_id) : [])
 
   const makeSessionNodeData = (session: TeamSessionNode, id: string): SessionAgentNodeData => {
@@ -402,93 +422,193 @@ export function buildTopologyGraph({
     coreMaxX = Math.max(coreMaxX, n.position.x + dim.width)
   }
 
-  // Wrapped direct managed leaves under moss-kube (when >4 direct enrolled leaves):
-  // Wrap all rows inside ONE solid "直属已入编编队" group frame linked directly from moss-kube
-  // so Row 2+ never look detached and zero overlapping edges cut across Row 1 cards.
+  // Project-Squad Branching Layer under moss-kube:
+  // Group direct enrolled leaves by `team_group` into horizontal Project Squad frames
+  // (or direct leaf cards for single-member groups), each connected by its own crisp
+  // branching edge straight from moss-kube — zero floating rows, crystal-clear org hierarchy.
   if (wrapManagedLeaves && directMossLeaves.length > 0) {
     const FLEET_HEADER_H = 50
-    const FLEET_PAD_X = 22
-    const FLEET_PAD_BOTTOM = 22
+    const FLEET_PAD_X = 20
+    const FLEET_PAD_BOTTOM = 20
     const FLEET_HEADER_GAP = 14
-
-    const cols = Math.min(GRID_COLUMNS, directMossLeaves.length)
-    const rows = Math.ceil(directMossLeaves.length / cols)
+    const SQUAD_GAP_X = 32
+    const SQUAD_GAP_Y = 30
+    const MAX_ROW_WIDTH = 2160
     const cardW = NODE_DIMENSIONS.session.width
     const cardH = NODE_DIMENSIONS.session.height
-    const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
-    const gridH = rows * cardH + (rows - 1) * GRID_GAP_Y
-    const boxW = Math.max(420, gridW + FLEET_PAD_X * 2)
-    const boxH = FLEET_HEADER_H + FLEET_HEADER_GAP + gridH + FLEET_PAD_BOTTOM
 
-    const fleetY = cursorY + SECTION_GAP_Y
-    const fleetX = Math.round(anchorCenterX - boxW / 2)
-    const fleetId = 'direct-fleet'
-    const busyCount = directMossLeaves.filter((s) => s.status === 'running' && s.busy).length
-    const runningCount = directMossLeaves.filter((s) => s.status === 'running').length
-    const anyBusy = busyCount > 0
+    const groupsMap = new Map<string, TeamSessionNode[]>()
+    for (const s of directMossLeaves) {
+      const key = s.team_group?.trim() || `${data.moss_kube.name || 'moss-kube'} 直属`
+      const arr = groupsMap.get(key)
+      if (arr) arr.push(s)
+      else groupsMap.set(key, [s])
+    }
 
-    nodePosById.set(fleetId, { x: fleetX, y: fleetY })
-    nodes.push({
-      id: fleetId,
-      type: 'directFleet',
-      position: { x: fleetX, y: fleetY },
-      width: boxW,
-      height: boxH,
-      style: { width: boxW, height: boxH },
-      zIndex: 0,
-      draggable: false,
-      selectable: false,
-      data: {
-        kind: 'directFleet',
-        managerName: data.moss_kube.name || 'moss-kube',
-        count: directMossLeaves.length,
-        busyCount,
-        runningCount,
-        highlighted: false,
-        dimmed: hasQuery && matchedNodeIds.length > 0,
-      },
-    })
-
-    structuralEdges.push({
-      id: `edge:moss-kube->${fleetId}`,
-      source: 'moss-kube',
-      target: fleetId,
-      sourceHandle: 'bottom',
-      targetHandle: 'top',
-      type: 'smoothstep',
-      animated: anyBusy,
-      style: {
-        stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
-        strokeWidth: anyBusy ? 2 : 1.6,
-      },
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        color: anyBusy ? 'var(--primary)' : 'var(--moss)',
-        width: 14,
-        height: 14,
-      },
-    })
-
-    const innerStartX = Math.round((boxW - gridW) / 2)
-    const innerStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
-    directMossLeaves.forEach((session, idx) => {
-      const col = idx % cols
-      const row = Math.floor(idx / cols)
-      const relX = innerStartX + col * (cardW + GRID_GAP_X)
-      const relY = innerStartY + row * (cardH + GRID_GAP_Y)
-      const id = sessionNodeId(session.slot_id)
-      nodePosById.set(id, { x: fleetX + relX, y: fleetY + relY })
-      nodes.push({
-        id,
-        type: 'session',
-        parentId: fleetId,
-        extent: 'parent',
-        zIndex: 10,
-        position: { x: relX, y: relY },
-        data: makeSessionNodeData(session, id),
+    const squads = [...groupsMap.entries()]
+      .map(([groupName, members]) => {
+        const sorted = sortSessions(members)
+        const isSingle = sorted.length === 1
+        const cols = isSingle ? 1 : sorted.length <= 4 ? 2 : sorted.length <= 9 ? 3 : 4
+        const rows = Math.ceil(sorted.length / cols)
+        const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
+        const gridH = rows * cardH + (rows - 1) * GRID_GAP_Y
+        const boxW = isSingle ? cardW : Math.max(360, gridW + FLEET_PAD_X * 2)
+        const boxH = isSingle
+          ? cardH
+          : FLEET_HEADER_H + FLEET_HEADER_GAP + gridH + FLEET_PAD_BOTTOM
+        const busyCount = sorted.filter((s) => s.status === 'running' && s.busy).length
+        const runningCount = sorted.filter((s) => s.status === 'running').length
+        const leaderCount = sorted.filter((s) => (s.org_role ?? '').toLowerCase() === 'leader').length
+        return {
+          groupName,
+          members: sorted,
+          isSingle,
+          cols,
+          gridW,
+          boxW,
+          boxH,
+          busyCount,
+          runningCount,
+          leaderCount,
+        }
       })
-    })
-    cursorY = fleetY + boxH
+      .sort((a, b) => {
+        if (b.members.length !== a.members.length) return b.members.length - a.members.length
+        if (b.busyCount !== a.busyCount) return b.busyCount - a.busyCount
+        return a.groupName.localeCompare(b.groupName)
+      })
+
+    // Partition squads into balanced horizontal rows (usually 1 single crisp tier!)
+    const squadRows: typeof squads[] = []
+    let currentRow: typeof squads = []
+    let currentWidth = 0
+    for (const sq of squads) {
+      const addedW = currentRow.length === 0 ? sq.boxW : SQUAD_GAP_X + sq.boxW
+      if (currentRow.length > 0 && currentWidth + addedW > MAX_ROW_WIDTH) {
+        squadRows.push(currentRow)
+        currentRow = [sq]
+        currentWidth = sq.boxW
+      } else {
+        currentRow.push(sq)
+        currentWidth += addedW
+      }
+    }
+    if (currentRow.length > 0) squadRows.push(currentRow)
+
+    let rowTopY = cursorY + SECTION_GAP_Y
+    for (const row of squadRows) {
+      const totalRowW =
+        row.reduce((sum, sq) => sum + sq.boxW, 0) + Math.max(0, row.length - 1) * SQUAD_GAP_X
+      let xCursor = Math.round(anchorCenterX - totalRowW / 2)
+      let rowMaxH = 0
+
+      for (const sq of row) {
+        const anyBusy = sq.busyCount > 0
+        if (sq.isSingle) {
+          const session = sq.members[0]!
+          const id = sessionNodeId(session.slot_id)
+          nodePosById.set(id, { x: xCursor, y: rowTopY })
+          nodes.push({
+            id,
+            type: 'session',
+            zIndex: 10,
+            position: { x: xCursor, y: rowTopY },
+            data: makeSessionNodeData(session, id),
+          })
+          structuralEdges.push({
+            id: `edge:moss-kube->${id}`,
+            source: 'moss-kube',
+            target: id,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            animated: anyBusy,
+            style: {
+              stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              strokeWidth: anyBusy ? 2 : 1.5,
+            },
+            markerEnd: {
+              type: MarkerType.ArrowClosed,
+              color: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              width: 13,
+              height: 13,
+            },
+          })
+        } else {
+          const slug = sq.groupName.replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase()
+          const fleetId = `direct-fleet:${slug}`
+          nodePosById.set(fleetId, { x: xCursor, y: rowTopY })
+          nodes.push({
+            id: fleetId,
+            type: 'directFleet',
+            position: { x: xCursor, y: rowTopY },
+            width: sq.boxW,
+            height: sq.boxH,
+            style: { width: sq.boxW, height: sq.boxH },
+            zIndex: 0,
+            draggable: false,
+            selectable: false,
+            data: {
+              kind: 'directFleet',
+              squadTitle: `${sq.groupName} 编队`,
+              managerName: data.moss_kube.name || 'moss-kube',
+              count: sq.members.length,
+              leaderCount: sq.leaderCount,
+              busyCount: sq.busyCount,
+              runningCount: sq.runningCount,
+              highlighted: false,
+              dimmed: hasQuery && matchedNodeIds.length > 0,
+            },
+          })
+
+          structuralEdges.push({
+            id: `edge:moss-kube->${fleetId}`,
+            source: 'moss-kube',
+            target: fleetId,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            animated: anyBusy,
+            style: {
+              stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              strokeWidth: anyBusy ? 2 : 1.6,
+            },
+            markerEnd: {
+              type: MarkerType.ArrowClosed,
+              color: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              width: 14,
+              height: 14,
+            },
+          })
+
+          const innerStartX = Math.round((sq.boxW - sq.gridW) / 2)
+          const innerStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
+          sq.members.forEach((session, idx) => {
+            const col = idx % sq.cols
+            const r = Math.floor(idx / sq.cols)
+            const relX = innerStartX + col * (cardW + GRID_GAP_X)
+            const relY = innerStartY + r * (cardH + GRID_GAP_Y)
+            const id = sessionNodeId(session.slot_id)
+            nodePosById.set(id, { x: xCursor + relX, y: rowTopY + relY })
+            nodes.push({
+              id,
+              type: 'session',
+              parentId: fleetId,
+              extent: 'parent',
+              zIndex: 10,
+              position: { x: relX, y: relY },
+              data: makeSessionNodeData(session, id),
+            })
+          })
+        }
+
+        xCursor += sq.boxW + SQUAD_GAP_X
+        rowMaxH = Math.max(rowMaxH, sq.boxH)
+      }
+      cursorY = rowTopY + rowMaxH
+      rowTopY = cursorY + SQUAD_GAP_Y
+    }
   }
 
   // Unmanaged / Orphan Pool Zone: ONE large dashed container box wrapping all stray sessions

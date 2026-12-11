@@ -71,9 +71,25 @@ struct WelcomeArtImage: View {
         let dy = CGFloat(sin(t * floatSpeed)) * floatAmplitude
         let bloomW = maxWidth * 1.55
         let bloomH = maxHeight * 1.45
-        ZStack {
-            // Seamless studio rim bloom behind the floating transparent object:
-            // endRadius stays strictly inside half the minor axis so zero oval edge ever appears.
+        Group {
+            if let nsImage = artwork.image {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth, maxHeight: maxHeight)
+                    .shadow(color: .black.opacity(dark ? 0.45 : 0.18), radius: 22, y: 12)
+                    .shadow(color: glowColor.opacity(dark ? 0.22 : 0.12), radius: 14, y: 4)
+                    .offset(y: dy)
+            } else {
+                Color.clear
+                    .frame(width: maxWidth * 0.5, height: maxHeight * 0.5)
+            }
+        }
+        // Studio rim bloom lives in `.background` (never a ZStack sibling) so it
+        // NEVER inflates layout width or pushes sibling HStack columns off-screen.
+        .background {
             Ellipse()
                 .fill(
                     RadialGradient(
@@ -91,18 +107,6 @@ struct WelcomeArtImage: View {
                 .frame(width: bloomW, height: bloomH)
                 .offset(y: 8 + dy * 0.35)
                 .allowsHitTesting(false)
-
-            if let nsImage = artwork.image {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                    .shadow(color: .black.opacity(dark ? 0.45 : 0.18), radius: 22, y: 12)
-                    .shadow(color: glowColor.opacity(dark ? 0.22 : 0.12), radius: 14, y: 4)
-                    .offset(y: dy)
-            }
         }
     }
 }
@@ -356,6 +360,7 @@ struct WelcomeGlassStageCard<Content: View>: View {
                 )
 
             content()
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(

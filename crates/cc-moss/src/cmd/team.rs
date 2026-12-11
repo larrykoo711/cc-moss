@@ -426,19 +426,44 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
         .collect();
 
     // Precompute subordinate_count and peer_count for each active node.
+    // Match `whoami` / OrgCharterContext: peers = explicit peer links UNION
+    // enrolled active siblings sharing the same effective parent.
     let mut subordinate_counts: HashMap<String, usize> = HashMap::new();
+    let mut siblings_by_parent: HashMap<String, Vec<String>> = HashMap::new();
     for (slot, _) in &active_slots {
         if let Some(m) = member_map.get(&slot.slot_id) {
             if m.enrolled {
-                let parent = m.effective_parent();
-                if parent != MOSS_ROOT_ID && active_slot_ids.contains(parent) {
-                    *subordinate_counts.entry(parent.to_string()).or_insert(0) += 1;
+                let raw_parent = m.effective_parent();
+                let effective_parent =
+                    if raw_parent != MOSS_ROOT_ID && !active_slot_ids.contains(raw_parent) {
+                        MOSS_ROOT_ID
+                    } else {
+                        raw_parent
+                    };
+                if effective_parent != MOSS_ROOT_ID {
+                    *subordinate_counts
+                        .entry(effective_parent.to_string())
+                        .or_insert(0) += 1;
                 }
+                siblings_by_parent
+                    .entry(effective_parent.to_string())
+                    .or_default()
+                    .push(slot.slot_id.clone());
             }
         }
     }
 
     let mut peer_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    for siblings in siblings_by_parent.values() {
+        for a in siblings {
+            let entry = peer_sets.entry(a.clone()).or_default();
+            for b in siblings {
+                if a != b {
+                    entry.insert(b.clone());
+                }
+            }
+        }
+    }
     for link in &links {
         peer_sets
             .entry(link.from_slot_id.clone())

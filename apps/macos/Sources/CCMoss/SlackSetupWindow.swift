@@ -239,7 +239,7 @@ struct SlackSetupWizardView: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(width: SlackSetupWindow.size.width, alignment: .leading)
             }
             .scrollIndicators(.never)
 
@@ -303,7 +303,7 @@ struct SlackSetupWizardView: View {
                                 }
                             }
                             .padding(22)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                         }
                         .scrollIndicators(.never)
 

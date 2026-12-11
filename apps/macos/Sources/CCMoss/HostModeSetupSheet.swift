@@ -515,7 +515,7 @@ struct HostModeSetupSheet: View {
                                 }
                             }
                             .padding(20)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                             .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
                         }
                         .scrollIndicators(.never)

@@ -527,15 +527,18 @@ struct WelcomeView: View {
                 }
                 .id(flow.step)
                 .padding(.vertical, 16)
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, minHeight: 494, alignment: .leading)
+                .padding(.leading, 12)
+                .padding(.trailing, 8)
+                .frame(width: Self.leftWidth, alignment: .leading)
+                .frame(minHeight: 494, alignment: .center)
             }
             .scrollIndicators(.never)
             .frame(width: Self.leftWidth)
 
             stage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(width: Self.size.width - 36)
         .padding(.horizontal, 18)
         .padding(.top, 4)
         .padding(.bottom, 12)
