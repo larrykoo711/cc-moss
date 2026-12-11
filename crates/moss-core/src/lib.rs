@@ -33,6 +33,7 @@ pub mod settings_json;
 pub mod skills_user;
 pub mod slack;
 pub mod slot;
+pub mod stale_binary;
 pub mod status;
 pub mod store_dir;
 pub mod tmux;

@@ -87,8 +87,28 @@ pub fn worker_instruction(channel_id: &str) -> String {
          - Always pass `--scope channel:{channel_id}` to every `cc-moss moss brain recall`, `contact`, and `kb` command.\n\
          - Never request `--scope owner` or attempt to read Owner private files (`USER.md`, `journal/`, `decisions/`, `contacts/` private notes, or other channels).\n\
          - Keep replies concise, accurate, and appropriate for a shared Slack channel.\n\
-         - Follow `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and the `moss-voice` skill in this workspace.\n"
+         - Follow `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and the `moss-voice` skill in this workspace (do not waste tool calls re-reading embedded files).\n"
     )
+}
+
+/// Render AGY worker `AGENTS.md` with channel-safe bootstrap context
+/// (`SECURITY.md`, `IDENTITY.md`, `SOUL.md` — strictly NEVER `USER.md`!).
+fn worker_agy_instruction(
+    channel_id: &str,
+    security_md: &str,
+    identity_md: &str,
+    soul_md: &str,
+) -> String {
+    let mut out = worker_instruction(channel_id);
+    out.push_str("\n---\n\n## Embedded Bootstrap Context (Channel-Scoped)\n\n");
+    out.push_str("### 1. SECURITY.md\n\n");
+    out.push_str(security_md.trim());
+    out.push_str("\n\n### 2. IDENTITY.md\n\n");
+    out.push_str(identity_md.trim());
+    out.push_str("\n\n### 3. SOUL.md\n\n");
+    out.push_str(soul_md.trim());
+    out.push('\n');
+    out
 }
 
 /// Pure check for whether the current process belongs to a Plane B channel worker
@@ -400,6 +420,26 @@ pub fn lay_out_channel_worker(
     let main_existed = std::fs::symlink_metadata(&main_home).is_ok_and(|m| m.file_type().is_dir());
     let base_files = super::moss::files_for_mode(backend, MossMode::Steward, exe, state);
 
+    let security_text = base_files
+        .iter()
+        .find(|f| f.path == "SECURITY.md")
+        .map(|f| f.text.clone())
+        .unwrap_or_default();
+    let identity_text = read_plain_file(&main_home, "IDENTITY.md").unwrap_or_else(|| {
+        base_files
+            .iter()
+            .find(|f| f.path == "IDENTITY.md")
+            .map(|f| f.text.clone())
+            .unwrap_or_default()
+    });
+    let soul_text = read_plain_file(&main_home, "SOUL.md").unwrap_or_else(|| {
+        base_files
+            .iter()
+            .find(|f| f.path == "SOUL.md")
+            .map(|f| f.text.clone())
+            .unwrap_or_default()
+    });
+
     let mut worker_files: Vec<File> = Vec::with_capacity(base_files.len());
     for file in base_files {
         // Never copy or create Owner private files, patrol/cron assets, or privileged skills in worker homes.
@@ -421,9 +461,19 @@ pub fn lay_out_channel_worker(
             continue;
         }
         let transformed = match file.path {
-            "CLAUDE.md" | "AGENTS.md" => File {
+            "CLAUDE.md" => File {
                 path: file.path,
                 text: worker_instruction(channel_id),
+                kind: Kind::Managed,
+            },
+            "AGENTS.md" => File {
+                path: file.path,
+                text: worker_agy_instruction(
+                    channel_id,
+                    &security_text,
+                    &identity_text,
+                    &soul_text,
+                ),
                 kind: Kind::Managed,
             },
             "IDENTITY.md" | "SOUL.md" => File {
@@ -657,11 +707,22 @@ impl WorkerRuntime for TmuxWorkerRuntime {
             }
             AgentKind::Agy => {
                 let settings_path = home.join(".agents/settings.json");
-                let args = vec![
+                let moss_cfg = Config::load_from(&super::moss::config_file())
+                    .map(|c| c.moss)
+                    .unwrap_or_default();
+                let mut args = vec![
                     "--sandbox".to_string(),
                     "--settings".to_string(),
                     settings_path.to_string_lossy().into_owned(),
                 ];
+                if let Some(eff) = moss_cfg.resolved_agy_worker_effort() {
+                    args.push("--effort".to_string());
+                    args.push(eff.to_string());
+                }
+                if let Some(m) = moss_cfg.resolved_model() {
+                    args.push("--model".to_string());
+                    args.push(m.to_string());
+                }
                 let lenv = vec![
                     "env".to_string(),
                     "-u".to_string(),

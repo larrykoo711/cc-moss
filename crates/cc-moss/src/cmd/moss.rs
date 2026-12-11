@@ -149,27 +149,30 @@ fn files_in_for_mode(
             user("USER.md", USER_MD),
             user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
         ],
-        AgentKind::Agy => vec![
-            managed("AGENTS.md", AGENTS_MD),
-            managed("SECURITY.md", SECURITY_MD),
-            managed(
-                ".agents/hooks.json",
-                &agy_hooks_json_for_mode(mode, exe, state),
-            ),
-            managed(
-                ".agents/settings.json",
-                &agy_settings_json_for_mode(mode, state, claude_config_dir, agy_config_dir),
-            ),
-            managed(".agents/skills/moss-profile/SKILL.md", PROFILE_SKILL),
-            managed(".agents/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
-            managed(".agents/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
-            managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
-            managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
-            user("IDENTITY.md", IDENTITY_MD),
-            user("SOUL.md", SOUL_MD),
-            user("USER.md", USER_MD),
-            user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
-        ],
+        AgentKind::Agy => {
+            let rendered_agents = render_agy_agents_md(&moss::home_dir(state));
+            vec![
+                managed("AGENTS.md", &rendered_agents),
+                managed("SECURITY.md", SECURITY_MD),
+                managed(
+                    ".agents/hooks.json",
+                    &agy_hooks_json_for_mode(mode, exe, state),
+                ),
+                managed(
+                    ".agents/settings.json",
+                    &agy_settings_json_for_mode(mode, state, claude_config_dir, agy_config_dir),
+                ),
+                managed(".agents/skills/moss-profile/SKILL.md", PROFILE_SKILL),
+                managed(".agents/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
+                managed(".agents/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
+                managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
+                managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
+                user("IDENTITY.md", IDENTITY_MD),
+                user("SOUL.md", SOUL_MD),
+                user("USER.md", USER_MD),
+                user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
+            ]
+        }
     }
 }
 
@@ -658,11 +661,68 @@ fn liveness(socket: &str) -> Liveness {
     look(socket).liveness
 }
 
+/// Maximum bytes embedded per user profile file inside AGY's rendered
+/// `AGENTS.md` so oversized edits cannot bloat the system prompt.
+const MAX_EMBEDDED_BOOTSTRAP_BYTES: usize = 16 * 1024;
+
+/// Read `<home>/<name>` only when it is a plain regular file (never following
+/// symlinks), bounded to `MAX_EMBEDDED_BOOTSTRAP_BYTES`.
+fn read_plain_bootstrap_file(home: &Path, name: &str) -> Option<String> {
+    let path = home.join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read(&path).ok()?;
+    let slice = if raw.len() > MAX_EMBEDDED_BOOTSTRAP_BYTES {
+        &raw[..MAX_EMBEDDED_BOOTSTRAP_BYTES]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Render AGY's `AGENTS.md` with `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and
+/// `USER.md` embedded directly in precedence order (matching Claude Code's
+/// zero-latency `@file` includes and eliminating Turn-1 sequential file reads).
+pub(crate) fn render_agy_agents_md(home: &Path) -> String {
+    let identity = read_plain_bootstrap_file(home, "IDENTITY.md")
+        .unwrap_or_else(|| IDENTITY_MD.trim().to_string());
+    let soul =
+        read_plain_bootstrap_file(home, "SOUL.md").unwrap_or_else(|| SOUL_MD.trim().to_string());
+    let user =
+        read_plain_bootstrap_file(home, "USER.md").unwrap_or_else(|| USER_MD.trim().to_string());
+    let mut out = String::from(AGENTS_MD.trim_end());
+    out.push_str("\n\n---\n\n## Embedded Bootstrap Context (Precedence Order)\n\n");
+    out.push_str("### 1. SECURITY.md\n\n");
+    out.push_str(SECURITY_MD.trim());
+    out.push_str("\n\n### 2. IDENTITY.md\n\n");
+    out.push_str(&identity);
+    out.push_str("\n\n### 3. SOUL.md\n\n");
+    out.push_str(&soul);
+    out.push_str("\n\n### 4. USER.md\n\n");
+    out.push_str(&user);
+    out.push('\n');
+    out
+}
+
 /// What Moss is asked first after every start.
 fn boot_prompt() -> &'static str {
     tr!(
         "You are Moss. Read SESSIONS.md and today's journal first, then carry on with what was left unfinished; if there is nothing, wait quietly.",
         "你是 Moss。先读 SESSIONS.md 和今天的 journal，接着上次没做完的事；没有就安静待命。"
+    )
+}
+
+/// Lean startup warm-up prompt for AGY Moss (`--prompt-interactive`): reads
+/// `SESSIONS.md` and today's journal in a single command, warms the prompt
+/// cache and registers `transcriptPath` via Stop hook before any user message
+/// arrives, and exits quietly with `[[silent]]` when nothing is pending.
+fn agy_boot_prompt() -> &'static str {
+    tr!(
+        "You are Moss. Read SESSIONS.md and today's journal in one single command (skip if missing); carry on with unfinished work, otherwise reply only [[silent]] and wait quietly.",
+        "你是 Moss。用一条命令读 SESSIONS.md 和今天的 journal（没有就跳过）；有未完成事项就接着做，没有就只回复 [[silent]] 安静待命。"
     )
 }
 
@@ -1879,6 +1939,11 @@ pub fn profile(name: &str, from: Option<&Path>) -> Result<()> {
             .write(&format!("{stem}-{stamp}.md"), &old)?;
     }
     dir.write(file, &text)?;
+    // Keep AGY's embedded bootstrap snapshot in `AGENTS.md` in sync immediately
+    // whenever `IDENTITY.md`, `SOUL.md`, or `USER.md` changes.
+    if std::fs::symlink_metadata(home.join("AGENTS.md")).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = dir.write("AGENTS.md", &render_agy_agents_md(&home));
+    }
     println!(
         "{}",
         tr!(format!("Saved {file}."), format!("已保存 {file}。"))
@@ -3398,7 +3463,14 @@ fn launch_moss(
         AgentKind::Agy => {
             let settings_path = home.join(".agents/settings.json");
             let env = agy_session_env();
-            let args = agy_args_for_mode(mode, &settings_path);
+            let moss_cfg = switches().unwrap_or_default();
+            let args = agy_args_for_launch(
+                mode,
+                &settings_path,
+                moss_cfg.resolved_agy_effort(),
+                moss_cfg.resolved_model(),
+                Some(agy_boot_prompt()),
+            );
             let lenv = vec![
                 "env".to_string(),
                 "-u".to_string(),
@@ -3708,8 +3780,21 @@ fn agy_args(settings_path: &Path) -> Vec<String> {
 
 /// Antigravity CLI (`agy`) arguments for `mode`: Steward includes `--sandbox`,
 /// Host omits `--sandbox` while still passing `--settings <canonical>`.
+#[cfg(test)]
 fn agy_args_for_mode(mode: MossMode, settings_path: &Path) -> Vec<String> {
-    match mode {
+    agy_args_for_launch(mode, settings_path, Some("medium"), None, None)
+}
+
+/// Full AGY launch argument builder supporting reasoning `--effort`, optional
+/// `--model` override, and `--prompt-interactive` startup warm-up.
+fn agy_args_for_launch(
+    mode: MossMode,
+    settings_path: &Path,
+    effort: Option<&str>,
+    model: Option<&str>,
+    boot_prompt: Option<&str>,
+) -> Vec<String> {
+    let mut args = match mode {
         MossMode::Steward => vec![
             "--sandbox".to_string(),
             "--settings".to_string(),
@@ -3719,7 +3804,20 @@ fn agy_args_for_mode(mode: MossMode, settings_path: &Path) -> Vec<String> {
             "--settings".to_string(),
             settings_path.to_string_lossy().into_owned(),
         ],
+    };
+    if let Some(eff) = effort.filter(|s| !s.is_empty()) {
+        args.push("--effort".to_string());
+        args.push(eff.to_string());
     }
+    if let Some(m) = model.filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+    if let Some(prompt) = boot_prompt.filter(|s| !s.is_empty()) {
+        args.push("--prompt-interactive".to_string());
+        args.push(prompt.to_string());
+    }
+    args
 }
 
 /// How long a fresh Moss has to stay up to count as started.
@@ -5050,5 +5148,55 @@ mod tests {
         std::fs::create_dir_all(&sym_home).unwrap();
         let snap_sym_daemon = build_kube_snapshot(&sym_state, &sym_home, &cfg);
         assert_eq!(snap_sym_daemon.bot_avatar_path, None);
+    }
+
+    #[test]
+    fn render_agy_agents_md_embeds_bootstrap_files_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+        std::fs::create_dir_all(&home).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "DO_NOT_LEAK_SECRET").unwrap();
+
+        std::fs::write(home.join("IDENTITY.md"), "Name: Cobb\n").unwrap();
+        std::fs::write(home.join("SOUL.md"), "Style: Crisp\n").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("USER.md")).unwrap();
+
+        let rendered = render_agy_agents_md(&home);
+        assert!(rendered.contains("## Embedded Bootstrap Context"));
+        assert!(rendered.contains("### 1. SECURITY.md"));
+        assert!(rendered.contains("Name: Cobb"));
+        assert!(rendered.contains("Style: Crisp"));
+        assert!(
+            !rendered.contains("DO_NOT_LEAK_SECRET"),
+            "symlinked USER.md must fall back to template and never leak outside file"
+        );
+    }
+
+    #[test]
+    fn agy_args_for_launch_includes_effort_model_and_boot_prompt() {
+        let settings = Path::new("/tmp/moss/.agents/settings.json");
+        let host = agy_args_for_launch(
+            MossMode::Host,
+            settings,
+            Some("medium"),
+            Some("gemini-4-neon-medium"),
+            Some("warm boot"),
+        );
+        assert_eq!(host[0], "--settings");
+        assert_eq!(host[1], "/tmp/moss/.agents/settings.json");
+        assert!(host.windows(2).any(|w| w == ["--effort", "medium"]));
+        assert!(host
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-neon-medium"]));
+        assert!(host
+            .windows(2)
+            .any(|w| w == ["--prompt-interactive", "warm boot"]));
+
+        let steward = agy_args_for_launch(MossMode::Steward, settings, None, None, None);
+        assert_eq!(
+            steward,
+            vec!["--sandbox", "--settings", "/tmp/moss/.agents/settings.json"]
+        );
     }
 }

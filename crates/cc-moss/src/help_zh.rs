@@ -258,6 +258,11 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("restart", "", "在原来的 tmux 窗格里重开，继续同一个会话"),
     ("restart", "names", "会话名（Claude 名、tmux 名或 id 前缀）"),
     ("restart", "stale", "所有还没用上新供应商、在运行的会话"),
+    (
+        "restart",
+        "stale_binary",
+        "所有正在运行旧版或已删除二进制（agy / claude）的会话",
+    ),
     ("restart", "now", "忙着的会话也立刻重开；这一轮会丢"),
     ("restart", "yes", "配合 --now：不再问"),
     ("restart", "provider_default", "应用当前渠道的模型设置并重开"),

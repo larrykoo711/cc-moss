@@ -121,6 +121,8 @@ mod setting {
                 "moss.daily_checkup",
                 "moss.daily_brief",
                 "moss.search_history",
+                "moss.effort",
+                "moss.model",
                 "host.prevent_sleep",
                 "host.auto_restore_on_boot",
                 "host.auto_restore_limit",

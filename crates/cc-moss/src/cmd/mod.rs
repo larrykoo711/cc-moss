@@ -36,6 +36,7 @@ pub mod provider;
 pub mod restart;
 pub mod restore;
 mod restore_source;
+pub mod runtime_binaries;
 pub mod send;
 pub mod setup;
 pub mod skill;

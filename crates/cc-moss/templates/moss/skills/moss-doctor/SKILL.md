@@ -48,6 +48,8 @@ archived session is still restorable, `claude --resume` takes it back out, and t
 | updating a session's note | `cc-moss moss act note <session> <text> --wait` (single line, <= 240 chars) | no |
 | queued restart to cancel | `cc-moss moss act restart-cancel <session> --wait` | no |
 | running tmux session needs restart | ask with `[[confirm: restart <session>]]`, then `cc-moss moss act restart <session> --because <id> --wait` | yes |
+| `binary_state` is `"unlinked"` (agy/claude) | urgent warning (on macOS, an unlinked binary can poison `~/Documents` TCC for the whole tmux server): ask with `[[confirm: restart <session>]]` (or recommend `cc-moss restart --stale-binary`) | yes |
+| `binary_state` is `"outdated"` or `runtime_binaries.tmux_servers` has stale tmux | mention concisely in the brief (older binary may be deleted on next auto-update; for Homebrew `tmux` on macOS, note Full Disk Access must be re-granted after restarting tmux) | yes |
 | running outside tmux, move into tmux | ask with `[[confirm: adopt <session>]]`, then `cc-moss moss act adopt <session> --because <id> --wait` | yes |
 | send instruction to running tmux session | ask with `[[confirm: send <session>]]`, then `cc-moss moss act send <session> <text> --because <id> --wait` | yes |
 | start a new session in a project folder | ask with `[[confirm: new <dir>]]`, then `cc-moss moss act new <dir> [--agent claude\|agy] [--name <name>] --because <id> --wait` | yes |

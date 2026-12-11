@@ -63,6 +63,7 @@ pub struct RestartArgs {
     pub now: bool,
     pub yes: bool,
     pub stale: bool,
+    pub stale_binary: bool,
     pub json: bool,
     pub provider_default: bool,
     pub cancel: bool,
@@ -542,6 +543,23 @@ pub fn run(args: RestartArgs) -> Result<bool> {
                 .any(|(_, s, _)| s.as_ref().is_some_and(|s| s.slot_id == slot.slot_id));
             if stale && !listed {
                 stale_ids.push(slot.slot_id.clone());
+                targets.push((super::restore::display_name(slot), Some(slot.clone()), None));
+            }
+        }
+    }
+    if args.stale_binary {
+        let expected = super::runtime_binaries::ExpectedBinaries::detect();
+        for slot in &slots {
+            if slot.is_moss() || slot.is_archived() {
+                continue;
+            }
+            let status = slot.effective_status(proc::is_alive);
+            let is_stale_bin = super::runtime_binaries::inspect_slot(slot, status, &expected)
+                .is_some_and(|obs| obs.state.is_stale());
+            let listed = targets
+                .iter()
+                .any(|(_, s, _)| s.as_ref().is_some_and(|s| s.slot_id == slot.slot_id));
+            if is_stale_bin && !listed {
                 targets.push((super::restore::display_name(slot), Some(slot.clone()), None));
             }
         }

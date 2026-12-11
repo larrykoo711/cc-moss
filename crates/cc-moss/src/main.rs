@@ -298,11 +298,14 @@ enum Command {
     /// A busy session restarts after its turn, unless --now.
     Restart {
         /// Session names (Claude name, tmux name or id prefix).
-        #[arg(required_unless_present = "stale")]
+        #[arg(required_unless_present_any = ["stale", "stale_binary"])]
         names: Vec<String>,
         /// Every running session the provider switch didn't reach.
         #[arg(long)]
         stale: bool,
+        /// Every running session (agy or claude) executing an outdated or unlinked binary.
+        #[arg(long)]
+        stale_binary: bool,
         /// Restart a busy session right away; its current turn is lost.
         #[arg(long)]
         now: bool,
@@ -310,12 +313,12 @@ enum Command {
         #[arg(long)]
         provider_default: bool,
         /// Cancel a queued restart without stopping the session.
-        #[arg(long, conflicts_with_all = ["now", "provider_default", "stale", "from_queue"])]
+        #[arg(long, conflicts_with_all = ["now", "provider_default", "stale", "stale_binary", "from_queue"])]
         cancel: bool,
         #[arg(long, hide = true)]
         from_queue: bool,
         /// Rebuild this pane, ending its terminal integration and other tasks.
-        #[arg(long, requires_all = ["yes", "rebuild_identity"], conflicts_with_all = ["stale", "cancel", "from_queue", "now"])]
+        #[arg(long, requires_all = ["yes", "rebuild_identity"], conflicts_with_all = ["stale", "stale_binary", "cancel", "from_queue", "now"])]
         rebuild_pane: bool,
         /// The complete identity returned by a pty-proxy refusal, unchanged.
         #[arg(long, requires = "rebuild_pane")]
@@ -1541,6 +1544,7 @@ fn main() -> std::process::ExitCode {
             from_queue,
             names,
             stale,
+            stale_binary,
             now,
             yes,
             json,
@@ -1554,6 +1558,7 @@ fn main() -> std::process::ExitCode {
             now,
             yes,
             stale,
+            stale_binary,
             json,
         })),
         Command::LaunchMode { args } => {

@@ -71,3 +71,37 @@ fn a_pinned_claude_that_is_not_executable_says_why() {
     assert!(line.contains("✗"), "{line}");
     assert!(line.contains("CC_MOSS_CLAUDE_BIN"), "{line}");
 }
+
+#[test]
+fn doctor_json_includes_runtime_binaries_and_restart_stale_binary_handles_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+
+    let doc = bin()
+        .env("HOME", home.path())
+        .env("CC_MOSS_STATE_DIR", &state)
+        .env("CC_MOSS_FORBID_LAUNCHCTL", "1")
+        .env("CC_MOSS_LANG", "en")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    // `doctor` exits non-zero in a blank HOME when Claude/hooks are missing;
+    // verify the JSON payload still includes the structured `runtime_binaries` report.
+    let v: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(v["runtime_binaries"]["unlinked_count"], 0, "{v}");
+    assert_eq!(v["runtime_binaries"]["outdated_count"], 0, "{v}");
+    assert!(v["runtime_binaries"]["sessions"].is_array(), "{v}");
+    assert!(v["runtime_binaries"]["tmux_servers"].is_array(), "{v}");
+
+    let restart = bin()
+        .env("HOME", home.path())
+        .env("CC_MOSS_STATE_DIR", &state)
+        .env("CC_MOSS_FORBID_LAUNCHCTL", "1")
+        .env("CC_MOSS_LANG", "en")
+        .args(["restart", "--stale-binary", "--json"])
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    let rv: serde_json::Value = serde_json::from_slice(&restart.stdout).unwrap();
+    assert!(rv.is_array() || rv.is_object(), "{rv}");
+}

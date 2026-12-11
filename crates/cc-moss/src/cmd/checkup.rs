@@ -112,6 +112,7 @@ pub fn name_facts(slots: &[&Slot]) -> HashMap<String, (Option<String>, Option<St
 }
 
 /// The facts about one session.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn session_facts(
     slot: &Slot,
     status: Status,
@@ -119,6 +120,20 @@ pub fn session_facts(
     folder: Fact,
     tmux_matches: Option<Fact>,
     names: (Option<String>, Option<String>),
+) -> Value {
+    session_facts_with_binary(slot, status, now_ms, folder, tmux_matches, names, None)
+}
+
+/// The facts about one session, optionally enriched with its live runtime
+/// executable state (`current` | `outdated` | `unlinked` | `unknown`).
+pub fn session_facts_with_binary(
+    slot: &Slot,
+    status: Status,
+    now_ms: i64,
+    folder: Fact,
+    tmux_matches: Option<Fact>,
+    names: (Option<String>, Option<String>),
+    binary_state: Option<moss_core::stale_binary::BinaryState>,
 ) -> Value {
     let secs = |since: i64| ((now_ms - since).max(0)) / 1000;
     let dropped = (status == Status::Interrupted)
@@ -141,6 +156,7 @@ pub fn session_facts(
         "tmux_name_matches": tmux_matches.map(Fact::json),
         "name_fix": names.0,
         "name_suggestion": names.1,
+        "binary_state": binary_state.map(moss_core::stale_binary::BinaryState::as_str),
     })
 }
 
@@ -192,6 +208,13 @@ pub fn report() -> Result<Value> {
         Vec::new()
     };
     let prefix = prefix();
+    let expected_bins = super::runtime_binaries::ExpectedBinaries::detect();
+    let runtime_bins = super::runtime_binaries::scan_slots_and_tmux(&slots, &expected_bins);
+    let bin_by_slot: HashMap<&str, moss_core::stale_binary::BinaryState> = runtime_bins
+        .sessions
+        .iter()
+        .map(|s| (s.slot_id.as_str(), s.state))
+        .collect();
     let mut servers: HashMap<String, TmuxNames> = HashMap::new();
     let mut sessions = Vec::new();
     let open: Vec<(&Slot, Status)> = slots
@@ -214,13 +237,25 @@ pub fn report() -> Result<Value> {
             _ => None,
         };
         let named = names.get(&slot.slot_id).cloned().unwrap_or_default();
-        sessions.push(session_facts(slot, status, now, folder, tmux, named));
+        let binary_state = (status == Status::Running)
+            .then(|| bin_by_slot.get(slot.slot_id.as_str()).copied())
+            .flatten();
+        sessions.push(session_facts_with_binary(
+            slot,
+            status,
+            now,
+            folder,
+            tmux,
+            named,
+            binary_state,
+        ));
     }
     Ok(json!({
         "schema": 1,
         "sessions": sessions,
         "archived": archived_facts(&slots, now),
         "install": install_facts(),
+        "runtime_binaries": runtime_bins,
     }))
 }
 

@@ -116,7 +116,8 @@ pub fn run(fix: bool) -> Result<bool> {
         println!();
     }
     let mux_probe = probe_multiplexer();
-    let checks = checks(&mux_probe)?;
+    let runtime_bins = super::runtime_binaries::scan_all();
+    let checks = checks(&mux_probe, &runtime_bins)?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     println!("{}", tr!("cc-moss doctor", "cc-moss 体检"));
     for c in &checks {
@@ -171,7 +172,8 @@ pub fn run(fix: bool) -> Result<bool> {
 /// Antigravity (`agy`) binary and `~/.gemini/config/hooks.json` status.
 pub fn run_json() -> Result<bool> {
     let mux_probe = probe_multiplexer();
-    let checks = checks(&mux_probe)?;
+    let runtime_bins = super::runtime_binaries::scan_all();
+    let checks = checks(&mux_probe, &runtime_bins)?;
     let broken = checks.iter().filter(|c| c.mark == Mark::Fail).count();
     let agy_bin = super::launch::agy_bin().ok();
     let agy_hooks_json = if agy_bin.is_some()
@@ -234,6 +236,7 @@ pub fn run_json() -> Result<bool> {
             "ok": broken == 0,
             "checks": check_rows,
             "tcc_documents_access": tcc_documents_access,
+            "runtime_binaries": runtime_bins,
             "sandbox": sandbox,
             "multiplexer": {
                 "backend": mux_probe.backend.as_str(),
@@ -745,7 +748,169 @@ fn provider_check() -> Option<Check> {
     })
 }
 
-fn checks(mux_probe: &MultiplexerProbe) -> Result<Vec<Check>> {
+fn runtime_binaries_check(report: &super::runtime_binaries::RuntimeBinaryReport) -> Option<Check> {
+    if report.sessions.is_empty() && report.tmux_servers.is_empty() {
+        return None;
+    }
+    let what = tr!("runtime binaries", "运行时二进制");
+    let unlinked_sessions = report.unlinked_sessions();
+    let outdated_sessions = report.outdated_sessions();
+    let stale_tmux = report.stale_tmux_servers();
+
+    if report.unlinked_count > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if !unlinked_sessions.is_empty() {
+            let names: Vec<String> = unlinked_sessions
+                .iter()
+                .take(4)
+                .map(|s| {
+                    let label = s.name.as_deref().unwrap_or(&s.slot_id);
+                    format!("{label} ({})", s.agent)
+                })
+                .collect();
+            let more = if unlinked_sessions.len() > 4 {
+                format!(" +{}", unlinked_sessions.len() - 4)
+            } else {
+                String::new()
+            };
+            parts.push(tr!(
+                format!(
+                    "{} session(s) running deleted binary: {}{more}",
+                    unlinked_sessions.len(),
+                    names.join(", ")
+                ),
+                format!(
+                    "{} 个会话正在运行磁盘上已删除的旧二进制：{}{more}",
+                    unlinked_sessions.len(),
+                    names.join("、")
+                )
+            ));
+        }
+        if !outdated_sessions.is_empty() {
+            parts.push(tr!(
+                format!("{} outdated", outdated_sessions.len()),
+                format!("{} 个版本滞后", outdated_sessions.len())
+            ));
+        }
+        let unlinked_tmux: Vec<_> = stale_tmux
+            .iter()
+            .filter(|t| t.state == moss_core::stale_binary::BinaryState::Unlinked)
+            .collect();
+        if !unlinked_tmux.is_empty() {
+            let labels: Vec<&str> = unlinked_tmux.iter().map(|t| t.label.as_str()).collect();
+            parts.push(tr!(
+                format!("tmux server binary deleted ({})", labels.join(", ")),
+                format!("tmux 服务二进制已被删除（{}）", labels.join("、"))
+            ));
+        }
+        let mut detail = parts.join(tr!("; ", "；"));
+        if cfg!(target_os = "macos") {
+            detail.push_str(tr!(
+                " — critical: may poison macOS ~/Documents TCC cache for all sessions in this tmux server",
+                " — 严重风险：可能触发 macOS tccd 路径校验失败，连带毒化同 tmux 服务的 ~/Documents 权限缓存"
+            ));
+        }
+        let mut fixes: Vec<String> = Vec::new();
+        if report.has_stale_non_moss_sessions() {
+            fixes.push("cc-moss restart --stale-binary".to_string());
+        }
+        if report.has_stale_moss() {
+            fixes.push("cc-moss moss restart".to_string());
+        }
+        if !unlinked_tmux.is_empty() {
+            fixes.push(
+                tr!(
+                    "restart the stale tmux server (on macOS, re-grant Full Disk Access if Cellar path changed)",
+                    "重启旧版 tmux 服务（macOS 若 Cellar 路径变更需同步在「完全磁盘访问权限」重授权）"
+                )
+                .to_string(),
+            );
+        }
+        return Some(check(
+            Mark::Warn,
+            what,
+            detail,
+            (!fixes.is_empty()).then(|| fixes.join(" · ")),
+        ));
+    }
+
+    if report.outdated_count > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if !outdated_sessions.is_empty() {
+            let mut by_agent: std::collections::BTreeMap<&str, usize> =
+                std::collections::BTreeMap::new();
+            for s in &outdated_sessions {
+                *by_agent.entry(s.agent.as_str()).or_default() += 1;
+            }
+            let breakdown: Vec<String> = by_agent
+                .iter()
+                .map(|(a, n)| format!("{a}×{n}"))
+                .collect();
+            parts.push(tr!(
+                format!(
+                    "{} session(s) on older binary ({}); next auto-update may unlink it",
+                    outdated_sessions.len(),
+                    breakdown.join(", ")
+                ),
+                format!(
+                    "{} 个会话仍在跑旧版二进制（{}），下次自动更新可能删除其映像",
+                    outdated_sessions.len(),
+                    breakdown.join("、")
+                )
+            ));
+        }
+        if !stale_tmux.is_empty() {
+            let labels: Vec<&str> = stale_tmux.iter().map(|t| t.label.as_str()).collect();
+            let tcc_note = stale_tmux.iter().any(|t| t.macos_tcc_regrant_needed);
+            let mut msg = tr!(
+                format!(
+                    "tmux server running older binary ({})",
+                    labels.join(", ")
+                ),
+                format!("tmux 服务仍在跑旧版二进制（{}）", labels.join("、"))
+            );
+            if tcc_note {
+                msg.push_str(tr!(
+                    "; restarting onto a new Homebrew Cellar version requires re-granting Full Disk Access on macOS",
+                    "；重启切到新版 Homebrew Cellar 路径后需在 macOS「完全磁盘访问权限」重新授权"
+                ));
+            }
+            parts.push(msg);
+        }
+        let mut fixes: Vec<String> = Vec::new();
+        if report.has_stale_non_moss_sessions() {
+            fixes.push("cc-moss restart --stale-binary".to_string());
+        }
+        if report.has_stale_moss() {
+            fixes.push("cc-moss moss restart".to_string());
+        }
+        return Some(check(
+            Mark::Warn,
+            what,
+            parts.join(tr!("; ", "；")),
+            (!fixes.is_empty()).then(|| fixes.join(" · ")),
+        ));
+    }
+
+    let detail = tr!(
+        format!(
+            "all current ({} session(s), {} tmux server(s))",
+            report.sessions.len(),
+            report.tmux_servers.len()
+        ),
+        format!(
+            "全部为最新二进制（{} 个运行中会话、{} 个 tmux 服务）",
+            report.sessions.len(),
+            report.tmux_servers.len()
+        )
+    );
+    Some(check(Mark::Ok, what, detail, None))
+}
+
+fn checks(
+    mux_probe: &MultiplexerProbe,
+    runtime_bins: &super::runtime_binaries::RuntimeBinaryReport,
+) -> Result<Vec<Check>> {
     let paths = Paths::detect()?;
     let zshrc = read_optional(&paths.zshrc)?.unwrap_or_default();
     let zshenv = read_optional(&paths.zshenv)?.unwrap_or_default();
@@ -771,6 +936,7 @@ fn checks(mux_probe: &MultiplexerProbe) -> Result<Vec<Check>> {
     out.extend(super::moss::facts().map(|f| moss_check(&f)));
     out.extend(host_readiness_check());
     out.extend(tcc_check());
+    out.extend(runtime_binaries_check(runtime_bins));
     out.push(sandbox_check());
     out.push(multiplexer_check(mux_probe));
     out.extend(provider_check());

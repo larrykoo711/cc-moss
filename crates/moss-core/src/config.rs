@@ -208,6 +208,16 @@ pub struct MossConfig {
     /// Let Moss search what was said in your sessions (`moss act find`, F44):
     /// off by default, since what it finds goes to the model.
     pub search_history: bool,
+    /// Optional reasoning effort for Moss (`auto` | `none` | `low` | `medium` |
+    /// `high` | `xhigh` | `max` | `inherit`). When unset or `auto`, AGY OwnerMain
+    /// defaults to `medium` (and Plane B channel workers default to `low`) for
+    /// faster Slack/panel turns; `inherit` leaves the backend default untouched.
+    #[serde(default, deserialize_with = "opt_non_empty_string")]
+    pub effort: Option<String>,
+    /// Optional explicit model override for Moss (`auto`/`inherit` or empty =
+    /// use backend default).
+    #[serde(default, deserialize_with = "opt_non_empty_string")]
+    pub model: Option<String>,
 }
 
 impl MossConfig {
@@ -216,6 +226,55 @@ impl MossConfig {
     pub fn is_kube_enabled(&self) -> bool {
         self.enabled && self.mode == MossMode::Host
     }
+
+    /// Resolved `--effort` value for AGY OwnerMain Moss.
+    /// `None` means omit `--effort` (`inherit`).
+    pub fn resolved_agy_effort(&self) -> Option<&str> {
+        resolve_agy_effort_value(self.effort.as_deref(), "medium")
+    }
+
+    /// Resolved `--effort` value for AGY Plane B channel workers.
+    /// `None` means omit `--effort` (`inherit`).
+    pub fn resolved_agy_worker_effort(&self) -> Option<&str> {
+        resolve_agy_effort_value(self.effort.as_deref(), "low")
+    }
+
+    /// Resolved explicit `--model` override for Moss, if configured.
+    pub fn resolved_model(&self) -> Option<&str> {
+        let raw = self.model.as_deref()?.trim();
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("auto")
+            || raw.eq_ignore_ascii_case("inherit")
+            || !is_valid_model_id(raw)
+        {
+            return None;
+        }
+        Some(raw)
+    }
+}
+
+fn resolve_agy_effort_value<'a>(raw: Option<&'a str>, auto_default: &'static str) -> Option<&'a str> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(auto_default),
+        Some(v) if v.eq_ignore_ascii_case("auto") => Some(auto_default),
+        Some(v) if v.eq_ignore_ascii_case("inherit") => None,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "none" => Some("none"),
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" => Some("xhigh"),
+            "max" => Some("max"),
+            _ => Some(auto_default),
+        },
+    }
+}
+
+fn is_valid_model_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && raw.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Default for MossConfig {
@@ -229,6 +288,8 @@ impl Default for MossConfig {
             daily_checkup: true,
             daily_brief: true,
             search_history: false,
+            effort: None,
+            model: None,
         }
     }
 }
@@ -684,6 +745,8 @@ pub const KEYS: &[&str] = &[
     "moss.daily_checkup",
     "moss.daily_brief",
     "moss.search_history",
+    "moss.effort",
+    "moss.model",
     "host.prevent_sleep",
     "host.auto_restore_on_boot",
     "host.auto_restore_limit",
@@ -729,6 +792,14 @@ pub const AGENTS: &[&str] = &["claude", "agy"];
 
 /// What `moss.mode` may be set to.
 pub const MOSS_MODES: &[&str] = &["steward", "host"];
+
+/// What `moss.effort` may be set to.
+pub const MOSS_EFFORTS: &[&str] = &[
+    "auto", "none", "low", "medium", "high", "xhigh", "max", "inherit",
+];
+
+/// What `moss.model` may be set to.
+pub const MOSS_MODEL_HINT: &[&str] = &["auto (inherit default)", "<model-id>"];
 
 /// What a true/false setting may be set to.
 pub const BOOLS: &[&str] = &["true", "false"];
@@ -828,6 +899,8 @@ const BOOL_KEYS: &[&str] = &[
     "moss.daily_checkup",
     "moss.daily_brief",
     "moss.search_history",
+    "moss.effort",
+    "moss.model",
     "host.prevent_sleep",
     "host.auto_restore_on_boot",
     "slack.enabled",
@@ -969,6 +1042,19 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
             }
             return Err(SettingError::BadValue(RESTORE_DROP_FLAGS));
         }
+        "moss.model" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("inherit")
+            {
+                return Ok(String::new());
+            }
+            if is_valid_model_id(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            return Err(SettingError::BadValue(MOSS_MODEL_HINT));
+        }
         _ => {}
     }
     let allowed = match key {
@@ -976,6 +1062,7 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         "claude.permission_mode" | "agy.permission_mode" => PERMISSION_MODES,
         "sessions.default_agent" | "moss.backend" => AGENTS,
         "moss.mode" => MOSS_MODES,
+        "moss.effort" => MOSS_EFFORTS,
         "restore.bypass_policy" => BYPASS_POLICIES,
         "multiplexer.backend" => MULTIPLEXER_BACKENDS,
         "ask.enabled"
@@ -1026,6 +1113,14 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "moss.daily_checkup" => Ok(config.moss.daily_checkup.to_string()),
         "moss.daily_brief" => Ok(config.moss.daily_brief.to_string()),
         "moss.search_history" => Ok(config.moss.search_history.to_string()),
+        "moss.effort" => Ok(config
+            .moss
+            .effort
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "auto".into())),
+        "moss.model" => Ok(config.moss.model.clone().unwrap_or_default()),
         "host.prevent_sleep" => Ok(config.host.prevent_sleep.to_string()),
         "host.auto_restore_on_boot" => Ok(config.host.auto_restore_on_boot.to_string()),
         "host.auto_restore_limit" => Ok(config.host.auto_restore_limit.to_string()),
@@ -1411,5 +1506,40 @@ mod tests {
         cfg.web.enabled = true;
         assert!(cfg.is_moss_kube_enabled());
         assert!(cfg.is_web_console_enabled());
+    }
+
+    #[test]
+    fn moss_effort_and_model_defaults_validation_and_resolution() {
+        let def = Config::default();
+        assert_eq!(get_setting(&def, "moss.effort"), Ok("auto".into()));
+        assert_eq!(get_setting(&def, "moss.model"), Ok("".into()));
+        assert_eq!(def.moss.resolved_agy_effort(), Some("medium"));
+        assert_eq!(def.moss.resolved_agy_worker_effort(), Some("low"));
+        assert_eq!(def.moss.resolved_model(), None);
+
+        assert_eq!(check_setting("moss.effort", "LOW"), Ok("low".into()));
+        assert_eq!(check_setting("moss.effort", "inherit"), Ok("inherit".into()));
+        assert!(check_setting("moss.effort", "turbo").is_err());
+
+        assert_eq!(
+            check_setting("moss.model", "gemini-4-neon-medium"),
+            Ok("gemini-4-neon-medium".into())
+        );
+        assert_eq!(check_setting("moss.model", "auto"), Ok("".into()));
+        assert!(check_setting("moss.model", "--evil").is_err());
+        assert!(check_setting("moss.model", "bad model").is_err());
+
+        let mut text = set_in_text("", "moss.effort", "low").unwrap();
+        text = set_in_text(&text, "moss.model", "gemini-4-neon-medium").unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.moss.resolved_agy_effort(), Some("low"));
+        assert_eq!(parsed.moss.resolved_agy_worker_effort(), Some("low"));
+        assert_eq!(parsed.moss.resolved_model(), Some("gemini-4-neon-medium"));
+
+        let inherit_toml = "[moss]\neffort = \"inherit\"\nmodel = \"inherit\"\n";
+        let inherit_cfg: Config = toml::from_str(inherit_toml).unwrap();
+        assert_eq!(inherit_cfg.moss.resolved_agy_effort(), None);
+        assert_eq!(inherit_cfg.moss.resolved_agy_worker_effort(), None);
+        assert_eq!(inherit_cfg.moss.resolved_model(), None);
     }
 }
