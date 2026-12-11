@@ -363,6 +363,7 @@ pub fn plan_json(opts: &Options) -> Result<()> {
 }
 
 const AGENT_AUTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3500);
+const AGY_MODELS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8000);
 
 struct CommandResult {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -406,7 +407,26 @@ fn run_probe_command(
 
 fn parse_claude_auth_status(stdout: &str) -> Option<bool> {
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    v.get("loggedIn").and_then(serde_json::Value::as_bool)
+    if let Some(logged_in) = v.get("loggedIn").and_then(serde_json::Value::as_bool) {
+        if logged_in {
+            return Some(true);
+        }
+        // Some custom API-key / cloud-provider builds report a non-empty
+        // `authMethod` (e.g. `api_key`, `bedrock`, `vertex`) or `apiKeySource`.
+        let has_method = v
+            .get("authMethod")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("none"));
+        let has_key_source = v
+            .get("apiKeySource")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"));
+        if has_method || has_key_source {
+            return Some(true);
+        }
+        return Some(false);
+    }
+    None
 }
 
 fn classify_agy_models_output(success: bool, stdout: &str, stderr: &str) -> Option<bool> {
@@ -424,43 +444,207 @@ fn classify_agy_models_output(success: bool, stdout: &str, stderr: &str) -> Opti
     if needs_login {
         return Some(false);
     }
-    if success && stdout.lines().any(|line| line.contains('\t')) {
+    if success
+        && stdout.lines().any(|line| {
+            let trimmed = line.trim();
+            line.contains('\t')
+                || (trimmed.contains("  ")
+                    && (trimmed.starts_with("gemini-") || trimmed.starts_with("claude-")))
+        })
+    {
         return Some(true);
     }
     None
 }
 
+/// Fast, zero-network local credential check for Antigravity CLI:
+/// modern `antigravity-cli` stores its OAuth token at
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+fn has_local_agy_token(home: &Path) -> bool {
+    let token_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::metadata(&token_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn is_truthy_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn claude_settings_has_auth(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if v.get("apiKeyHelper")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(env_obj) = v.get("env").and_then(serde_json::Value::as_object) {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_CUSTOM_HEADERS",
+        ] {
+            if env_obj
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        for flag in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            if env_obj
+                .get(flag)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(is_truthy_flag)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when Claude Code is configured with a non-empty API key / auth token,
+/// `apiKeyHelper`, cloud provider (Bedrock / Vertex / Foundry), or `~/.claude.json`
+/// `primaryApiKey`, so both OAuth and API-key / custom-provider setups are recognized.
+fn has_local_claude_api_auth(claude_dir: &Path, home: &Path) -> bool {
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+    ] {
+        if std::env::var(var)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    for flag in [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        if std::env::var(flag).ok().as_deref().is_some_and(is_truthy_flag) {
+            return true;
+        }
+    }
+    for name in ["settings.json", "settings.local.json"] {
+        if claude_settings_has_auth(&claude_dir.join(name)) {
+            return true;
+        }
+    }
+    // Legacy/CLI `primaryApiKey` stored in `~/.claude.json` (or `<claude_dir>/.claude.json`).
+    for candidate in [home.join(".claude.json"), claude_dir.join(".claude.json")] {
+        if let Ok(raw) = std::fs::read_to_string(&candidate) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("primaryApiKey")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_local_claude_oauth_credentials(claude_dir: &Path) -> bool {
+    let creds = claude_dir.join(".credentials.json");
+    std::fs::metadata(&creds)
+        .map(|m| m.is_file() && m.len() > 2)
+        .unwrap_or(false)
+}
+
+fn resolve_claude_config_dir(home: &Path) -> PathBuf {
+    if let Some(dir) = super::moss::config_dir() {
+        return dir;
+    }
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home.join(".claude")
+}
+
 fn probe_claude_logged_in(bin: &Path) -> Option<bool> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let claude_dir = home.as_deref().map(resolve_claude_config_dir);
+
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["auth", "status", "--json"]);
-    let res = run_probe_command(cmd, AGENT_AUTH_PROBE_TIMEOUT)?;
-    parse_claude_auth_status(&res.stdout)
+    if let Some(dir) = claude_dir.as_deref() {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    let verdict = run_probe_command(cmd, AGENT_AUTH_PROBE_TIMEOUT)
+        .and_then(|res| parse_claude_auth_status(&res.stdout));
+    if verdict == Some(true) {
+        return Some(true);
+    }
+    if let (Some(home), Some(dir)) = (home.as_deref(), claude_dir.as_deref()) {
+        if has_local_claude_api_auth(dir, home) {
+            return Some(true);
+        }
+        // Only fall back to file-backed OAuth credentials when `claude auth status`
+        // timed out or failed to answer (not when it explicitly said `loggedIn: false`).
+        if verdict.is_none() && has_local_claude_oauth_credentials(dir) {
+            return Some(true);
+        }
+    }
+    verdict
 }
 
 fn probe_agy_logged_in(bin: &Path) -> Option<bool> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("models")
-        .env_remove("SSH_CONNECTION")
-        .env_remove("SSH_CLIENT")
-        .env_remove("SSH_TTY");
-    if let Some(res) = run_probe_command(cmd, AGENT_AUTH_PROBE_TIMEOUT) {
-        if let Some(verdict) = classify_agy_models_output(res.success, &res.stdout, &res.stderr) {
-            return Some(verdict);
+    // 1. Zero-latency local OAuth token check (avoids 5s+ network flakiness and
+    //    works offline; modern `antigravity-cli` writes this file on `agy login`).
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if has_local_agy_token(&home) {
+            return Some(true);
         }
     }
-    // Offline/timeout fallback on macOS: metadata-only Keychain lookup (never `-w`,
-    // never triggers a Keychain password prompt). Exit code 44 = errSecItemNotFound.
+    // 2. Legacy macOS Keychain check (metadata-only, never `-w`). Only treat
+    //    exit 0 as confirmed signed-in; exit 44 is NOT conclusive because modern
+    //    `antigravity-cli` stores tokens on disk rather than this Keychain entry.
     #[cfg(target_os = "macos")]
     {
         let mut kc = std::process::Command::new("/usr/bin/security");
         kc.args(["find-generic-password", "-s", "gemini", "-a", "antigravity"]);
         if let Some(res) = run_probe_command(kc, std::time::Duration::from_secs(1)) {
-            if res.status_code == Some(44) {
-                return Some(false);
+            if res.status_code == Some(0) {
+                return Some(true);
             }
         }
     }
-    None
+    // 3. Live CLI fallback when no local credential was found.
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("models")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY");
+    if let Some(res) = run_probe_command(cmd, AGY_MODELS_PROBE_TIMEOUT) {
+        if let Some(verdict) = classify_agy_models_output(res.success, &res.stdout, &res.stderr) {
+            return Some(verdict);
+        }
+    }
+    // No local token file, no legacy Keychain entry, and live `agy models` did
+    // not list any models: treat as not signed in.
+    Some(false)
 }
 
 fn detect_agents_json() -> Vec<serde_json::Value> {
@@ -1108,8 +1292,69 @@ mod tests {
             Some(false)
         );
         assert_eq!(
+            classify_agy_models_output(
+                true,
+                "gemini-4-neon-high             Gemini 4 Neon (High)\n",
+                ""
+            ),
+            Some(true)
+        );
+        assert_eq!(
             classify_agy_models_output(false, "", "dial tcp: i/o timeout"),
             None
         );
+    }
+
+    #[test]
+    fn local_agy_token_and_claude_api_auth_detect_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_local_agy_token(dir.path()));
+
+        let token_file = dir
+            .path()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(token_file.parent().unwrap()).unwrap();
+        std::fs::write(&token_file, "").unwrap();
+        assert!(!has_local_agy_token(dir.path()), "empty token file is not signed in");
+
+        std::fs::write(&token_file, "opaque-token-placeholder").unwrap();
+        assert!(has_local_agy_token(dir.path()));
+
+        let claude_dir = dir.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        assert!(!has_local_claude_api_auth(&claude_dir, dir.path()));
+
+        // 1. `apiKeyHelper` in settings.json
+        let claude_settings = claude_dir.join("settings.json");
+        std::fs::write(&claude_settings, r#"{"apiKeyHelper":"/usr/local/bin/helper"}"#).unwrap();
+        assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
+        std::fs::remove_file(&claude_settings).unwrap();
+
+        // 2. `env.ANTHROPIC_AUTH_TOKEN` in settings.local.json
+        let local_settings = claude_dir.join("settings.local.json");
+        std::fs::write(
+            &local_settings,
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"placeholder-token"}}"#,
+        )
+        .unwrap();
+        assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
+        std::fs::remove_file(&local_settings).unwrap();
+
+        // 3. Cloud provider flag (`CLAUDE_CODE_USE_BEDROCK`) in settings.json
+        std::fs::write(
+            &claude_settings,
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+        )
+        .unwrap();
+        assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
+        std::fs::remove_file(&claude_settings).unwrap();
+
+        // 4. `primaryApiKey` in ~/.claude.json
+        std::fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"primaryApiKey":"placeholder-key"}"#,
+        )
+        .unwrap();
+        assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
     }
 }

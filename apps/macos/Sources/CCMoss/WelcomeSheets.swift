@@ -42,7 +42,7 @@ enum WelcomeSheets {
                 PetSheets.snapshot(view, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-\(step.rawValue + 1)-\(tag).png"))
             }
             // Step 6 in Host mode with Full Disk Access not yet granted: verifies
-            // the compact drag tray fits inside the fixed 760×560 frame with zero clip.
+            // the compact drag tray fits inside the fixed 880×620 frame with zero clip.
             let hostStartup = WelcomeView(
                 model: model,
                 start: .startup,
@@ -56,7 +56,7 @@ enum WelcomeSheets {
             PetSheets.snapshot(hostStartup, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-6-host-\(tag).png"))
             // The shortcut step once you've tried it: keys up, the panel in miniature.
             let tried = WelcomeStage(step: .shortcut, dark: dark, hits: 1, still: 2.0)
-                .frame(width: 380, height: WelcomeView.size.height - 24)
+                .frame(width: WelcomeView.size.width - WelcomeView.leftWidth - 28, height: WelcomeView.size.height - 28)
                 .background(Theme.surface(dark ? .dark : .light).opacity(1))
             PetSheets.snapshot(tried, dark: dark, to: (outDir as NSString).appendingPathComponent("welcome-5-tried-\(tag).png"))
         }

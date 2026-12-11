@@ -52,6 +52,7 @@ struct WelcomeView: View {
     @State private var autoRestoreOnBoot = false
     @State private var fullDiskAccess: Grant = .unknown
     @State private var copiedCommand: String?
+    @State private var recheckingPlan = false
     /// Double Control pressed while on the shortcut step.
     @State private var shortcutHits = 0
     @State private var shortcut: PanelShortcut
@@ -63,7 +64,8 @@ struct WelcomeView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static let size = CGSize(width: 760, height: 560)
+    static let size = CGSize(width: 880, height: 620)
+    static let leftWidth: CGFloat = 456
 
     init(model: AppModel, start: WelcomeFlow.Step = .welcome, plan: InstallPlan? = nil,
          agent: AgentKind? = nil, mode: MossMode? = nil, fullDiskAccess: Grant = .unknown,
@@ -126,9 +128,9 @@ struct WelcomeView: View {
             case .none:
                 HStack(spacing: 0) {
                     left
-                        .frame(width: 372)
+                        .frame(width: Self.leftWidth)
                     stage
-                        .padding(12)
+                        .padding(14)
                 }
                 .frame(width: Self.size.width, height: Self.size.height)
                 .transition(.opacity)
@@ -256,7 +258,7 @@ struct WelcomeView: View {
                         .handCursor()
                 }
             }
-            .padding(.top, isCompactStartup ? 24 : 34)
+            .padding(.top, isCompactStartup ? 24 : 32)
             WelcomeSegmentedProgress(flow: flow)
                 .padding(.top, 14)
             if isRestartRepair {
@@ -266,41 +268,41 @@ struct WelcomeView: View {
                         .frame(width: 6, height: 6)
                     Text(L.t("Startup check: finish setup below to continue",
                              "启动自检未通过 · 完成以下配置后即可进入"))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Theme.amberText(scheme))
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .background(Capsule().fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
-                .padding(.top, 10)
+                .padding(.top, 12)
             }
-            Spacer(minLength: isCompactStartup ? 8 : 18)
-            VStack(alignment: .leading, spacing: isCompactStartup ? 8 : 12) {
+            Spacer(minLength: isCompactStartup ? 10 : 20)
+            VStack(alignment: .leading, spacing: isCompactStartup ? 10 : 14) {
                 Text(copy.eyebrow)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                     .rise(shown, order: 0, forward: forward)
                 Text(copy.title)
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.system(size: 27, weight: .bold))
                     .fixedSize(horizontal: false, vertical: true)
                     .rise(shown, order: 1, forward: forward)
                 Text(copy.body)
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
-                    .lineSpacing(3)
+                    .lineSpacing(3.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .rise(shown, order: 2, forward: forward)
                 controls
-                    .padding(.top, isCompactStartup ? 2 : 8)
+                    .padding(.top, isCompactStartup ? 4 : 8)
                     .rise(shown, order: 3, forward: forward)
             }
             .id(flow.step)
-            Spacer(minLength: isCompactStartup ? 8 : 18)
+            Spacer(minLength: isCompactStartup ? 12 : 22)
             footer
-                .padding(.bottom, isCompactStartup ? 20 : 26)
+                .padding(.bottom, isCompactStartup ? 22 : 28)
         }
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 36)
     }
 
     private struct Copy {
@@ -538,7 +540,7 @@ struct WelcomeView: View {
     private static func loginCommand(for agent: AgentKind) -> String {
         switch agent {
         case .claude: "claude auth login"
-        case .agy: "agy"
+        case .agy: "agy login"
         }
     }
 
@@ -562,27 +564,41 @@ struct WelcomeView: View {
 
     private func dependencyBanner(message: String, command: String, canOpenTerminal: Bool = false) -> some View {
         let isCopied = copiedCommand == command
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
                 Text(message)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(Theme.amberText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
                 if live {
                     Button {
-                        Task { await refreshPlan() }
+                        guard !recheckingPlan else { return }
+                        recheckingPlan = true
+                        Task {
+                            await refreshPlan()
+                            recheckingPlan = false
+                        }
                     } label: {
-                        Text(L.t("Re-check", "重新检测"))
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Theme.amberText(scheme))
+                        HStack(spacing: 4) {
+                            if recheckingPlan {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(recheckingPlan
+                                 ? L.t("Checking…", "检测中…")
+                                 : L.t("Re-check", "重新检测"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Theme.amberText(scheme))
+                                .fixedSize()
+                        }
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
+                    .disabled(recheckingPlan)
                     .handCursor()
                 }
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(command, forType: .string)
@@ -593,7 +609,7 @@ struct WelcomeView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Text(command)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -601,13 +617,13 @@ struct WelcomeView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
                         Text(isCopied ? L.t("Copied", "已复制") : L.t("Copy", "复制"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(isCopied ? Theme.okText(scheme) : Color.secondary)
                     }
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised(scheme).opacity(0.85)))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.raised(scheme).opacity(0.85)))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.hairline(scheme), lineWidth: 0.5))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
@@ -619,11 +635,11 @@ struct WelcomeView: View {
                         openCommandInTerminal(command)
                     } label: {
                         Text(L.t("Sign In", "去登录"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.brand))
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.brand))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PressStyle())
@@ -632,11 +648,11 @@ struct WelcomeView: View {
                 }
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
             .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
             .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
     }
 
@@ -745,9 +761,16 @@ struct WelcomeView: View {
                 false
             )
         }
+        let message: String = switch selectedAgent {
+        case .claude:
+            L.t("Claude Code isn't signed in or configured with an API key yet.",
+                "Claude Code 尚未登录或未配置 API Key，请先完成后再继续。")
+        case .agy:
+            L.t("Antigravity isn't signed in yet. Sign in to continue.",
+                "Antigravity 尚未登录，请先完成登录再继续。")
+        }
         return (
-            L.t("\(selectedAgent.displayName) isn't signed in yet. Sign in to continue.",
-                "\(selectedAgent.displayName) 尚未登录，请先完成登录再继续。"),
+            message,
             Self.loginCommand(for: selectedAgent),
             true
         )
