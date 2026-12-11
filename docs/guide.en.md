@@ -899,11 +899,13 @@ cc-moss moss progress --say "Checks complete" --channel C0123456789 --thread 170
 - Button clicks are access-checked: external Slack Connect channels are always refused; Owner DM cards respond only to the bound `Owner`; shared channels allow only the `Owner` or members listed in `slack.allowed_user_ids`.
 - Reaching the **30-minute** hard ceiling clears indicators and placeholders, removes any queued copy, posts an honest timeout notice, and writes an out-of-band abort if the turn had stalled.
 
-#### Owner DM Assistant thread routing
+#### Owner DM thread routing & modern Agent experience
 
-In Slack's Agents & AI Apps view, messaging the bot opens a dedicated Assistant thread in the **Chat** tab. Whenever your bound `Owner` opens an Assistant thread (`assistant_thread_started` in a DM) or replies in a DM thread, the daemon saves that active `thread_ts` in `<state>/daemon/slack-owner-dm-thread.json` (`0600`; non-Owner events never overwrite it).
+`cc-moss slack manifest` defaults to Slack's modern **Agent experience (`agent_view`)** with a unified **Messages** tab across desktop and mobile, while keeping `is_mcp_enabled: false` so Slack MCP cannot bypass Plane B channel isolation.
 
-Proactive notices, boot recovery notices, and approval cards sent to Owner DM without an explicit `thread_ts` route automatically into that active Assistant thread so they appear right in the open **Chat** tab instead of vanishing into a detached History thread. If Slack reports a stale thread (`thread_not_found` or `cannot_reply_to_message`), the daemon clears the stored pointer and retries once in the DM root.
+For full compatibility with both `agent_view` and legacy `assistant_view`, whenever your bound `Owner` starts an assistant thread (`assistant_thread_started` in a DM) or replies in a DM thread, the daemon saves that active `thread_ts` in `<state>/daemon/slack-owner-dm-thread.json` (`0600`; non-Owner events never overwrite it).
+
+Proactive notices, boot recovery notices, and approval cards sent to Owner DM without an explicit `thread_ts` route automatically into that active thread. If Slack reports a stale thread (`thread_not_found` or `cannot_reply_to_message`), the daemon clears the stored pointer and retries once in the DM root. The daemon also handles Slack's `agent_session_stopped` event so authorized stop signals trigger an immediate out-of-band abort.
 
 ### Embedded localhost Web Console and Todos Kanban
 

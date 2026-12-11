@@ -2,12 +2,10 @@ import {
   RiArrowRightSLine,
   RiCheckboxCircleFill,
   RiCloseCircleFill,
-  RiErrorWarningFill,
   RiFileTextLine,
   RiFireFill,
   RiKanbanView2,
   RiMoonClearLine,
-  RiPlayCircleFill,
   RiRefreshLine,
   RiShieldCheckLine,
   RiShieldLine,
@@ -103,38 +101,32 @@ function MossChartTooltip({ active, label, payload }: Readonly<MossChartTooltipP
 function CloneStatusGlyph({ status, label }: Readonly<{ status: string; label: string }>) {
   if (status === 'waiting') {
     return (
-      <MossTooltip content={label || '等待确认'}>
-        <span aria-label={label || '等待确认'} className="inline-flex shrink-0 text-amber">
-          <RiErrorWarningFill className="size-4" aria-hidden="true" />
-        </span>
-      </MossTooltip>
+      <StatusPill tone="amber" size="xs" dot pulse>
+        {label || '等你确认'}
+      </StatusPill>
     )
   }
   if (status === 'running') {
     return (
-      <MossTooltip content={label || '推进中'}>
-        <span aria-label={label || '推进中'} className="inline-flex shrink-0 text-moss">
-          <RiPlayCircleFill className="size-4" aria-hidden="true" />
-        </span>
-      </MossTooltip>
+      <StatusPill tone="primary" size="xs" dot pulse>
+        {label || '忙碌'}
+      </StatusPill>
     )
   }
   if (status === 'warm_pool') {
     return (
       <MossTooltip content={`群聊隔离温池 · ${label}`}>
-        <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] font-medium text-moss-ink tabular-nums">
-          <RiFireFill className="size-3.5" aria-hidden="true" />
+        <StatusPill tone="moss" size="xs" dot mono>
+          <RiFireFill className="size-2.5" aria-hidden="true" />
           <span>{label.replace(/^剩\s*/, '')}</span>
-        </span>
+        </StatusPill>
       </MossTooltip>
     )
   }
   return (
-    <MossTooltip content={label || '空闲'}>
-      <span aria-label={label || '空闲'} className="inline-flex shrink-0 text-subtle/75">
-        <RiMoonClearLine className="size-3.5" aria-hidden="true" />
-      </span>
-    </MossTooltip>
+    <StatusPill tone="neutral" size="xs" dot>
+      {label || '待命'}
+    </StatusPill>
   )
 }
 

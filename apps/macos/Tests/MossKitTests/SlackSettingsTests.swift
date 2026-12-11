@@ -306,16 +306,20 @@ private actor StdinRecordingRunner: CommandRunner {
         #expect(channels.invalid.isEmpty)
 
         // Fallback manifest matches canonical Rust manifest.rs (17 sorted bot scopes,
-        // assistant_view, and 7 sorted bot_events).
+        // modern agent_view, is_mcp_enabled: false, and 7 sorted bot_events).
         let yaml = SlackManifestFallback.yaml
         #expect(yaml.contains("display_name: Moss"))
         #expect(yaml.contains("messages_tab_enabled: true"))
         #expect(yaml.contains("messages_tab_read_only_enabled: false"))
-        #expect(yaml.contains("assistant_view:"))
-        #expect(yaml.contains("assistant_description: Local Moss assistant for cc-moss."))
+        #expect(!yaml.contains("assistant_view:"))
+        #expect(yaml.contains("agent_view:"))
+        #expect(yaml.contains("agent_description: Local Moss assistant for cc-moss."))
         #expect(yaml.contains("suggested_prompts: []"))
+        #expect(yaml.contains("pkce_enabled: false"))
+        #expect(yaml.contains("is_mcp_enabled: false"))
         #expect(yaml.contains("socket_mode_enabled: true"))
         #expect(yaml.contains("token_rotation_enabled: false"))
+        #expect(yaml.contains("app_level_token_rotation_enabled: false"))
         #expect(yaml.contains("is_enabled: true"))
 
         let expectedBotScopes = [

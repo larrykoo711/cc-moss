@@ -2562,6 +2562,22 @@ fn handle_socket_frame_with_dm_guard(
                 return;
             }
 
+            if ev_type == "agent_session_stopped" {
+                handle_agent_session_stopped(
+                    state,
+                    paths,
+                    api,
+                    bot_token,
+                    cfg,
+                    event,
+                    is_ext_shared,
+                    active_threads,
+                    burst_state,
+                    pending_replies,
+                );
+                return;
+            }
+
             if !matches!(ev_type, "message" | "app_mention") {
                 return;
             }
@@ -3135,6 +3151,163 @@ fn sanitize_slack_inbound_text(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Handles Slack's modern Agentic App `agent_session_stopped` event (native Stop button).
+/// Strictly access-checked (rejects external shared channels; DM requires Owner; shared
+/// channels require an allowlisted channel + Owner or allowlisted user) and performs an
+/// out-of-band abort + `agents.sessions.setStatus("active")` cleanup.
+#[allow(clippy::too_many_arguments)]
+fn handle_agent_session_stopped(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    event: &Value,
+    is_ext_shared: bool,
+    active_threads: &mut ActiveThreadTracker,
+    burst_state: &mut BurstState,
+    pending_replies: &mut HashMap<String, PendingReply>,
+) {
+    if is_ext_shared {
+        return;
+    }
+    let channel_id = event
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if routing::validate_channel_id(channel_id).is_err() {
+        return;
+    }
+    let user_id = event
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if user_id.is_empty() {
+        return;
+    }
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|owner| !owner.is_empty() && owner == user_id);
+    let is_dm = channel_id.starts_with('D');
+    let authorized = if is_dm {
+        is_owner
+    } else {
+        let ch_ok = cfg
+            .slack
+            .allowed_channel_ids
+            .iter()
+            .any(|c| c.trim() == channel_id);
+        let user_ok = is_owner
+            || cfg
+                .slack
+                .allowed_user_ids
+                .iter()
+                .any(|u| u.trim() == user_id);
+        ch_ok && user_ok
+    };
+    if !authorized {
+        log_daemon(
+            paths,
+            &format!("ignored unauthorized agent_session_stopped in {channel_id}"),
+        );
+        return;
+    }
+
+    let thread_ts = event
+        .get("thread_ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && routing::validate_thread_ts(s).is_ok());
+    if let Some(ts) = thread_ts {
+        active_threads.deactivate(channel_id, ts);
+        for cancelled in burst_state.buffer.cancel_thread(channel_id, ts) {
+            burst_state.files.remove(&cancelled.key);
+            if let Some(ind) = burst_state.indicators.remove(&cancelled.key) {
+                clear_reply_indicators(
+                    paths,
+                    api,
+                    bot_token,
+                    &cancelled.meta.inbound.channel_id,
+                    &cancelled.meta.reply_thread,
+                    Some(&ind.source_ts),
+                    ind.eyes_attached,
+                    ind.status_active,
+                );
+            }
+        }
+    }
+
+    let cancelled_ids: Vec<String> = pending_replies
+        .iter()
+        .filter(|(_, p)| {
+            p.channel == channel_id
+                && match thread_ts {
+                    Some(ts) => p.thread_ts == ts,
+                    None => is_dm && p.top_level_dm,
+                }
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let mut in_flight_by_home: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for id in cancelled_ids {
+        if let Some(target) = pending_replies.remove(&id) {
+            clear_reply_indicators(
+                paths,
+                api,
+                bot_token,
+                &target.channel,
+                &target.thread_ts,
+                target.source_ts.as_deref(),
+                target.eyes_attached,
+                target.status_active,
+            );
+            if let Some(ref ts) = target.sla.progress_msg_ts {
+                let _ = api.chat_delete(bot_token, &target.channel, ts);
+            }
+            let mut removed_from_inbox = false;
+            for (path, msg) in inbox::waiting(&target.worker_home) {
+                if msg.as_ref().is_some_and(|m| m.id == id) {
+                    let _ = inbox::take(&target.worker_home, &path);
+                    removed_from_inbox = true;
+                }
+            }
+            if !removed_from_inbox {
+                in_flight_by_home
+                    .entry(target.worker_home)
+                    .or_default()
+                    .push(id);
+            }
+        }
+    }
+    for (worker_home, mut ids) in in_flight_by_home {
+        ids.sort();
+        let active_id = progress::read(&worker_home).map(|p| p.active_msg_id);
+        let abort_id = active_id
+            .filter(|aid| ids.iter().any(|id| id == aid))
+            .or_else(|| ids.pop());
+        if let Some(id) = abort_id {
+            progress::clear_active_target(&worker_home, Some(&id));
+            let _ = progress::write_abort(
+                &worker_home,
+                &progress::TurnAbort {
+                    schema: progress::PROGRESS_SCHEMA,
+                    msg_id: id,
+                    requested_at_ms: now_ms(),
+                    reason: "agent_session_stopped".into(),
+                },
+            );
+        }
+    }
+    persist_pending_replies(state, pending_replies);
+    let _ = api.agents_sessions_set_status(bot_token, channel_id, thread_ts, "active");
 }
 
 #[allow(clippy::too_many_arguments)]

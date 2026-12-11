@@ -29,7 +29,6 @@ import {
   SelectMenu,
   StatusPill,
   type SelectMenuOption,
-  type StatusPillTone,
 } from '../../components/larry-ui'
 import type {
   TeamSessionNode,
@@ -37,6 +36,7 @@ import type {
   TeamSlackColleague,
   TeamTopologyResponse,
 } from '../../lib/types'
+import { sessionStatusMeta, sortSessionsByStatus } from './sessionStatus'
 import {
   channelNodeId,
   colleagueNodeId,
@@ -79,17 +79,6 @@ function formatIdleSecs(secs: number | null): string {
   if (min < 60) return `${min}m`
   const hr = Math.floor(min / 60)
   return `${hr}h ${min % 60}m`
-}
-
-function sessionTone(session: TeamSessionNode): { label: string; tone: StatusPillTone; pulse: boolean } {
-  if (session.attention) return { label: '等你确认', tone: 'amber', pulse: true }
-  if (session.status === 'running') {
-    return session.busy
-      ? { label: '忙碌', tone: 'primary', pulse: true }
-      : { label: '待命', tone: 'moss', pulse: false }
-  }
-  if (session.status === 'interrupted') return { label: '已中断', tone: 'crimson', pulse: false }
-  return { label: '已关闭', tone: 'neutral', pulse: false }
 }
 
 function copyText(text: string, successMessage: string) {
@@ -154,6 +143,7 @@ export function NodeInspectorDrawer({
   const [parentDraft, setParentDraft] = useState<string>(MOSS_PARENT_VALUE)
   const [newPeerSlot, setNewPeerSlot] = useState<string>('')
   const [newPeerNote, setNewPeerNote] = useState('')
+  const [mossShowDisconnected, setMossShowDisconnected] = useState(false)
 
   useEffect(() => {
     if (!selectedSession) return
@@ -215,8 +205,8 @@ export function NodeInspectorDrawer({
 
   const directSubordinates = useMemo(() => {
     if (!selectedSession) return []
-    return data.nodes.filter(
-      (n) => n.enrolled && n.parent_slot_id === selectedSession.slot_id,
+    return sortSessionsByStatus(
+      data.nodes.filter((n) => n.enrolled && n.parent_slot_id === selectedSession.slot_id),
     )
   }, [data.nodes, selectedSession])
 
@@ -230,11 +220,12 @@ export function NodeInspectorDrawer({
 
   // 1. Session Node Inspector
   if (selectedSession) {
-    const statusInfo = sessionTone(selectedSession)
+    const statusInfo = sessionStatusMeta(selectedSession)
     const parentSession =
       selectedSession.enrolled && selectedSession.parent_slot_id
         ? sessionBySlot.get(selectedSession.parent_slot_id) ?? null
         : null
+    const parentStatus = parentSession ? sessionStatusMeta(parentSession) : null
     const currentParentValue = selectedSession.parent_slot_id ?? MOSS_PARENT_VALUE
     const hasMetaChanges =
       roleDraft.trim() !== (selectedSession.org_role ?? '') ||
@@ -341,9 +332,14 @@ export function NodeInspectorDrawer({
                 onClick={() =>
                   onSelectNode(parentSession ? sessionNodeId(parentSession.slot_id) : 'moss-kube')
                 }
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
               >
                 <span>{parentSession ? parentSession.name : `${data.moss_kube.name} (moss-kube)`}</span>
+                {parentStatus && (
+                  <StatusPill tone={parentStatus.tone} size="xs" dot pulse={parentStatus.pulse}>
+                    {parentStatus.label}
+                  </StatusPill>
+                )}
                 <RiArrowRightUpLine className="size-3" aria-hidden="true" />
               </button>
             )}
@@ -473,39 +469,50 @@ export function NodeInspectorDrawer({
             <p className="m-0 text-xs text-muted-foreground">暂无平级协作关系。</p>
           ) : (
             <div className="space-y-1.5">
-              {peerEntries.map(({ peerSlotId, link, peer }) => (
-                <div
-                  key={`${link.from_slot_id}:${link.to_slot_id}`}
-                  className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectNode(sessionNodeId(peerSlotId))}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left transition-colors hover:text-primary-ink"
+              {peerEntries.map(({ peerSlotId, link, peer }) => {
+                const peerStatus = sessionStatusMeta(peer!)
+                return (
+                  <div
+                    key={`${link.from_slot_id}:${link.to_slot_id}`}
+                    className={[
+                      'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2',
+                      !peerStatus.live && 'opacity-70',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
                   >
-                    <AgentIcon agent={peer!.agent} size="xs" showTooltip={false} />
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-foreground">
-                        {peer!.name}
-                      </div>
-                      {link.note && (
-                        <div className="truncate text-[11px] text-muted-foreground">
-                          {link.note}
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode(sessionNodeId(peerSlotId))}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left transition-colors hover:text-primary-ink"
+                    >
+                      <AgentIcon agent={peer!.agent} size="xs" showTooltip={false} />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-foreground">
+                          {peer!.name}
                         </div>
-                      )}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`移除与 ${peer!.name} 的平级协作`}
-                    disabled={mutating}
-                    onClick={() => void onRemoveLink(link.from_slot_id, link.to_slot_id)}
-                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
+                        {link.note && (
+                          <div className="truncate text-[11px] text-muted-foreground">
+                            {link.note}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    <StatusPill tone={peerStatus.tone} size="xs" dot pulse={peerStatus.pulse}>
+                      {peerStatus.label}
+                    </StatusPill>
+                    <button
+                      type="button"
+                      aria-label={`移除与 ${peer!.name} 的平级协作`}
+                      disabled={mutating}
+                      onClick={() => void onRemoveLink(link.from_slot_id, link.to_slot_id)}
+                      className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )
+              })}
             </div>
           )}
 
@@ -566,13 +573,18 @@ export function NodeInspectorDrawer({
           ) : (
             <div className="space-y-1.5">
               {directSubordinates.map((sub) => {
-                const subTone = sessionTone(sub)
+                const subTone = sessionStatusMeta(sub)
                 return (
                   <button
                     key={sub.slot_id}
                     type="button"
                     onClick={() => onSelectNode(sessionNodeId(sub.slot_id))}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2 text-left transition-colors hover:border-primary-border hover:bg-primary-soft/50"
+                    className={[
+                      'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2 text-left transition-colors hover:border-primary-border hover:bg-primary-soft/50',
+                      !subTone.live && 'opacity-70',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <AgentIcon agent={sub.agent} size="xs" showTooltip={false} />
@@ -622,10 +634,18 @@ export function NodeInspectorDrawer({
     )
   }
 
-  // 2. Moss-Kube Node Inspector
-  if (nodeId === 'moss-kube') {
-    const directReports = data.nodes.filter((n) => n.enrolled && !n.parent_slot_id)
-    const orphans = data.nodes.filter((n) => !n.enrolled)
+  // 2. Moss-Kube Node Inspector (also opened when clicking the orphan pool node)
+  if (nodeId === 'moss-kube' || nodeId === 'orphan-pool') {
+    const allDirectReports = sortSessionsByStatus(
+      data.nodes.filter((n) => n.enrolled && !n.parent_slot_id),
+    )
+    const allOrphans = sortSessionsByStatus(data.nodes.filter((n) => !n.enrolled))
+    const disconnectedCount = data.nodes.filter((n) => !sessionStatusMeta(n).live).length
+    const liveDirectReports = allDirectReports.filter((s) => sessionStatusMeta(s).live)
+    const liveOrphans = allOrphans.filter((s) => sessionStatusMeta(s).live)
+    const directReports = mossShowDisconnected ? allDirectReports : liveDirectReports
+    const orphans = mossShowDisconnected ? allOrphans : liveOrphans
+    const hiddenOrphans = allOrphans.length - liveOrphans.length
 
     return (
       <DetailSheet
@@ -657,9 +677,10 @@ export function NodeInspectorDrawer({
             </div>
           </div>
           <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
-            <div className="text-[11px] text-muted-foreground">游离待收编</div>
+            <div className="text-[11px] text-muted-foreground">运行中 / 游离</div>
             <div className="mt-1 font-mono text-lg font-bold text-amber-ink tabular-nums">
-              {data.stats.unmanaged}
+              {liveOrphans.length}
+              <span className="text-xs font-medium text-muted-foreground"> / {data.stats.unmanaged}</span>
             </div>
           </div>
           <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
@@ -690,63 +711,141 @@ export function NodeInspectorDrawer({
           </div>
         </section>
 
+        {/* Session Status Visibility Toggle */}
+        {disconnectedCount > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-surface-stage px-3 py-2 text-xs">
+            <span className="text-muted-foreground">
+              {mossShowDisconnected ? (
+                <>
+                  当前展示全部会话（含 <strong className="font-mono text-foreground">{disconnectedCount}</strong> 个已中断/关闭）
+                </>
+              ) : (
+                <>
+                  仅展示运行中会话（已隐藏 <strong className="font-mono text-foreground">{disconnectedCount}</strong> 个已中断/关闭）
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMossShowDisconnected((v) => !v)}
+              className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              {mossShowDisconnected ? '隐藏已中断' : `显示全部 (${data.nodes.length})`}
+            </button>
+          </div>
+        )}
+
         <section className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3.5">
-          <h3 className="m-0 text-xs font-semibold text-foreground">
-            直属会话 ({directReports.length})
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="m-0 text-xs font-semibold text-foreground">
+              直属会话 ({directReports.length}
+              {!mossShowDisconnected && allDirectReports.length > directReports.length
+                ? ` / ${allDirectReports.length}`
+                : ''}
+              )
+            </h3>
+          </div>
           {directReports.length === 0 ? (
-            <p className="m-0 text-xs text-muted-foreground">暂无直属已入编会话。</p>
+            <p className="m-0 text-xs text-muted-foreground">
+              {allDirectReports.length > 0
+                ? '直属已入编会话当前均处于中断/关闭状态。'
+                : '暂无直属已入编会话。'}
+            </p>
           ) : (
             <div className="space-y-1.5">
-              {directReports.map((s) => (
-                <button
-                  key={s.slot_id}
-                  type="button"
-                  onClick={() => onSelectNode(sessionNodeId(s.slot_id))}
-                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2 text-left transition-colors hover:border-primary-border hover:bg-primary-soft/50"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
-                    <span className="truncate text-xs font-semibold text-foreground">{s.name}</span>
-                  </span>
-                  <RiArrowRightUpLine className="size-3.5 text-subtle" aria-hidden="true" />
-                </button>
-              ))}
+              {directReports.map((s) => {
+                const st = sessionStatusMeta(s)
+                return (
+                  <button
+                    key={s.slot_id}
+                    type="button"
+                    onClick={() => onSelectNode(sessionNodeId(s.slot_id))}
+                    className={[
+                      'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-2 text-left transition-colors hover:border-primary-border hover:bg-primary-soft/50',
+                      !st.live && 'opacity-65',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
+                      <span className="truncate text-xs font-semibold text-foreground">{s.name}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <StatusPill tone={st.tone} size="xs" dot pulse={st.pulse}>
+                        {st.label}
+                      </StatusPill>
+                      <RiArrowRightUpLine className="size-3.5 text-subtle" aria-hidden="true" />
+                    </span>
+                  </button>
+                )
+              })}
             </div>
           )}
         </section>
 
-        {orphans.length > 0 && (
+        {allOrphans.length > 0 && (
           <section className="space-y-2 rounded-[var(--r-card)] border border-dashed border-amber-border bg-amber-soft/35 p-3.5">
-            <h3 className="m-0 text-xs font-semibold text-amber-ink">
-              游离待收编会话 ({orphans.length})
-            </h3>
-            <div className="space-y-1.5">
-              {orphans.map((s) => (
-                <div
-                  key={s.slot_id}
-                  className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-amber-border/70 bg-card px-2.5 py-1.5"
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="m-0 text-xs font-semibold text-amber-ink">
+                游离待收编会话 ({orphans.length}
+                {!mossShowDisconnected && hiddenOrphans > 0 ? ` / ${allOrphans.length}` : ''})
+              </h3>
+              {!mossShowDisconnected && hiddenOrphans > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setMossShowDisconnected(true)}
+                  className="cursor-pointer text-[11px] font-medium text-amber-ink underline-offset-2 hover:underline"
                 >
-                  <button
-                    type="button"
-                    onClick={() => onSelectNode(sessionNodeId(s.slot_id))}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                  >
-                    <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
-                    <span className="truncate text-xs font-semibold text-foreground">{s.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={mutating}
-                    onClick={() => void onEnroll(s.slot_id)}
-                    className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <RiUserAddLine className="size-3" aria-hidden="true" />
-                    <span>收编</span>
-                  </button>
-                </div>
-              ))}
+                  +{hiddenOrphans} 个已中断
+                </button>
+              )}
             </div>
+            {orphans.length === 0 ? (
+              <p className="m-0 text-xs text-muted-foreground">
+                没有运行中的游离会话（其余 {hiddenOrphans} 个已中断）。
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {orphans.map((s) => {
+                  const st = sessionStatusMeta(s)
+                  return (
+                    <div
+                      key={s.slot_id}
+                      className={[
+                        'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-amber-border/70 bg-card px-2.5 py-1.5',
+                        !st.live && 'opacity-65',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectNode(sessionNodeId(s.slot_id))}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                      >
+                        <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
+                        <span className="truncate text-xs font-semibold text-foreground">{s.name}</span>
+                      </button>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <StatusPill tone={st.tone} size="xs" dot pulse={st.pulse}>
+                          {st.label}
+                        </StatusPill>
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={() => void onEnroll(s.slot_id)}
+                          className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <RiUserAddLine className="size-3" aria-hidden="true" />
+                          <span>收编</span>
+                        </button>
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </section>
         )}
       </DetailSheet>

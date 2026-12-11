@@ -486,6 +486,17 @@ pub trait SlackApi: Send + Sync {
     ) -> Result<(), SlackApiError> {
         self.assistant_threads_set_status(bot_token, channel_id, thread_ts, status)
     }
+    /// Update a modern Agentic App session lifecycle state via `agents.sessions.setStatus`
+    /// (`status`: `"active" | "processing" | "suspended" | "closed"`, requires `chat:write`).
+    fn agents_sessions_set_status(
+        &self,
+        _bot_token: &str,
+        _channel_id: &str,
+        _thread_ts: Option<&str>,
+        _status: &str,
+    ) -> Result<(), SlackApiError> {
+        Ok(())
+    }
     /// Step 1 of modern Slack file upload (`files.getUploadURLExternal`, form-urlencoded + Bearer).
     fn files_get_upload_url_external(
         &self,
@@ -1403,6 +1414,24 @@ impl SlackApi for HttpSlackApi {
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn agents_sessions_set_status(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        thread_ts: Option<&str>,
+        status: &str,
+    ) -> Result<(), SlackApiError> {
+        let mut body = json!({
+            "channel_id": channel_id,
+            "status": status,
+        });
+        if let Some(ts) = thread_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            body["thread_ts"] = json!(ts);
+        }
+        self.post_json("agents.sessions.setStatus", bot_token, &body)?;
+        Ok(())
     }
 
     fn files_get_upload_url_external(

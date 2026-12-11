@@ -1063,8 +1063,8 @@ cc-moss slack test</pre>
           messages_tab_enabled: true,
           messages_tab_read_only_enabled: false
         },
-        assistant_view: {
-          assistant_description: 'Local Moss assistant for cc-moss.',
+        agent_view: {
+          agent_description: 'Local Moss assistant for cc-moss.',
           suggested_prompts: []
         },
         bot_user: {
@@ -1073,6 +1073,7 @@ cc-moss slack test</pre>
         }
       },
       oauth_config: {
+        pkce_enabled: false,
         scopes: {
           bot: [
             'app_mentions:read', 'assistant:write', 'canvases:write',
@@ -1086,6 +1087,7 @@ cc-moss slack test</pre>
         }
       },
       settings: {
+        app_level_token_rotation_enabled: false,
         event_subscriptions: {
           bot_events: [
             'app_mention',
@@ -1095,6 +1097,7 @@ cc-moss slack test</pre>
           ]
         },
         interactivity: { is_enabled: true },
+        is_mcp_enabled: false,
         org_deploy_enabled: false,
         socket_mode_enabled: true,
         token_rotation_enabled: false

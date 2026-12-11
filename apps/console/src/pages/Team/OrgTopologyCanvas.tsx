@@ -73,6 +73,8 @@ function miniMapNodeColor(node: Node): string {
       return '#ff5000'
     case 'moss':
       return '#1b7713'
+    case 'orphanPool':
+      return '#d46b08'
     case 'slackChannel':
     case 'slackColleague':
       return '#3b5bdb'
@@ -101,7 +103,7 @@ function OrgTopologyCanvasInner({
 }: Readonly<OrgTopologyCanvasProps>) {
   const { fitView } = useReactFlow()
   const [scope, setScope] = useState<TopologyScope>('all')
-  const [runningOnly, setRunningOnly] = useState(false)
+  const [runningOnly, setRunningOnly] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
@@ -310,6 +312,11 @@ function OrgTopologyCanvasInner({
           <StatusPill tone={data.stats.busy > 0 ? 'primary' : 'neutral'} size="xs" mono dot={data.stats.busy > 0} pulse={data.stats.busy > 0}>
             忙碌 {data.stats.busy}
           </StatusPill>
+          {data.stats.interrupted > 0 && (
+            <StatusPill tone="crimson" size="xs" mono dot>
+              已中断 {data.stats.interrupted}
+            </StatusPill>
+          )}
           <StatusPill tone="indigo" size="xs" mono>
             Slack 同事 {data.stats.slack_humans + data.stats.slack_agents}
           </StatusPill>

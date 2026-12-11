@@ -428,8 +428,8 @@ struct SlackSetupWizardView: View {
                 guideStepRow(
                     number: 1,
                     title: L.t("Copy the app setup template", "复制下方应用配置模板"),
-                    detail: L.t("Contains all messaging, mention, and file permissions ready to paste.",
-                                "已配好消息、提及与文件权限，不用逐项勾选。")
+                    detail: L.t("Pre-configured with Slack's latest Agent experience, messaging, mention, and file permissions.",
+                                "已配好最新 Slack Agent 体验、消息、提及与文件权限，不用逐项勾选。")
                 )
                 rowDivider
                 guideStepRow(

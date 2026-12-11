@@ -434,7 +434,8 @@ public enum SlackPolicyGuard: Sendable {
 }
 
 /// Built-in fallback Slack App Manifest (used only if an older CLI lacks `cc-moss slack manifest`).
-/// Keeps `bot_user.display_name` strictly ASCII and disables read-only Messages tab.
+/// Uses Slack's modern `agent_view` experience, keeps `bot_user.display_name` strictly ASCII,
+/// keeps `is_mcp_enabled: false`, and disables read-only Messages tab.
 public enum SlackManifestFallback {
     public static let yaml = """
     display_information:
@@ -445,13 +446,14 @@ public enum SlackManifestFallback {
         home_tab_enabled: false
         messages_tab_enabled: true
         messages_tab_read_only_enabled: false
-      assistant_view:
-        assistant_description: Local Moss assistant for cc-moss.
+      agent_view:
+        agent_description: Local Moss assistant for cc-moss.
         suggested_prompts: []
       bot_user:
         display_name: Moss
         always_online: true
     oauth_config:
+      pkce_enabled: false
       scopes:
         bot:
           - app_mentions:read
@@ -472,6 +474,7 @@ public enum SlackManifestFallback {
           - reactions:write
           - users:read
     settings:
+      app_level_token_rotation_enabled: false
       event_subscriptions:
         bot_events:
           - app_mention
@@ -483,6 +486,7 @@ public enum SlackManifestFallback {
           - message.mpim
       interactivity:
         is_enabled: true
+      is_mcp_enabled: false
       org_deploy_enabled: false
       socket_mode_enabled: true
       token_rotation_enabled: false

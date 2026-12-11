@@ -6,8 +6,9 @@
 //!   derive `@username` without failing
 //! - `features.app_home.messages_tab_enabled = true` and
 //!   `messages_tab_read_only_enabled = false` so users can DM Moss
+//! - `features.agent_view` (Slack's modern Agentic App experience with unified Messages tab)
 //! - `settings.socket_mode_enabled = true`, `interactivity.is_enabled = true`,
-//!   `token_rotation_enabled = false`, `org_deploy_enabled = false`
+//!   `is_mcp_enabled = false`, `token_rotation_enabled = false`, `org_deploy_enabled = false`
 
 use serde_json::{json, Value};
 
@@ -24,8 +25,8 @@ pub fn manifest_value() -> Value {
                 "messages_tab_enabled": true,
                 "messages_tab_read_only_enabled": false
             },
-            "assistant_view": {
-                "assistant_description": "Local Moss assistant for cc-moss.",
+            "agent_view": {
+                "agent_description": "Local Moss assistant for cc-moss.",
                 "suggested_prompts": []
             },
             "bot_user": {
@@ -34,6 +35,7 @@ pub fn manifest_value() -> Value {
             }
         },
         "oauth_config": {
+            "pkce_enabled": false,
             "scopes": {
                 "bot": [
                     "app_mentions:read",
@@ -57,6 +59,7 @@ pub fn manifest_value() -> Value {
             }
         },
         "settings": {
+            "app_level_token_rotation_enabled": false,
             "event_subscriptions": {
                 "bot_events": [
                     "app_mention",
@@ -71,6 +74,7 @@ pub fn manifest_value() -> Value {
             "interactivity": {
                 "is_enabled": true
             },
+            "is_mcp_enabled": false,
             "org_deploy_enabled": false,
             "socket_mode_enabled": true,
             "token_rotation_enabled": false
@@ -102,9 +106,20 @@ mod tests {
             v["features"]["app_home"]["messages_tab_read_only_enabled"],
             false
         );
+        assert!(
+            v["features"].get("assistant_view").is_none(),
+            "legacy assistant_view must be replaced by agent_view"
+        );
+        assert_eq!(
+            v["features"]["agent_view"]["agent_description"],
+            "Local Moss assistant for cc-moss."
+        );
+        assert_eq!(v["oauth_config"]["pkce_enabled"], false);
         assert_eq!(v["settings"]["socket_mode_enabled"], true);
         assert_eq!(v["settings"]["interactivity"]["is_enabled"], true);
+        assert_eq!(v["settings"]["is_mcp_enabled"], false);
         assert_eq!(v["settings"]["token_rotation_enabled"], false);
+        assert_eq!(v["settings"]["app_level_token_rotation_enabled"], false);
         assert_eq!(v["settings"]["org_deploy_enabled"], false);
 
         let events: Vec<&str> = v["settings"]["event_subscriptions"]["bot_events"]

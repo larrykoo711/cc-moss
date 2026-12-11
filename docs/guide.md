@@ -635,11 +635,13 @@ cc-moss moss progress --say "已完成核查" --channel C0123456789 --thread 170
 - 卡片点击同样校验权限：拒绝外部 Slack Connect 频道；Owner 私信的卡片只能由已绑定的 `Owner` 操作；共享频道仅允许 `Owner` 或 `slack.allowed_user_ids` 中的成员点击。
 - 超过 **30 分钟**硬上限时，守护进程自动清理状态与占位，发出如实的超时提示，若此时处于卡顿状态也会同时触发带外中止。
 
-#### Owner 私信助手线索路由
+#### Owner 私信助手线索路由与新版 Agent 体验
 
-在 Slack 的 Agents & AI Apps 界面中，打开与机器人的私信时会进入独立的「Chat」助手线索。每当已绑定的 `Owner` 在私信里开启助手线索（`assistant_thread_started`）或在私信线索中回复时，守护进程会把最近活跃的私信 `thread_ts` 记在 `<state>/daemon/slack-owner-dm-thread.json`（`0600`；非 Owner 的事件绝不会覆盖它）。
+`cc-moss slack manifest` 默认启用 Slack 新版 **Agent 体验（`agent_view`）**，私信统一收拢在 **Messages** 页签（桌面端与手机端一致，无需在旧版 Chat / History 之间切换），同时保持 `is_mcp_enabled: false` 以避免 Slack MCP 绕过群聊隔离边界。
 
-之后发往 Owner 私信、但未显式指定 `thread_ts` 的主动通知、重启恢复提示与审批卡片，都会自动投递到这条当前活跃的助手线索里，直接出现在你正在看的「Chat」页签，不会悄悄掉进历史列表。如果该线索已经失效（Slack 返回 `thread_not_found` 或 `cannot_reply_to_message`），守护进程会清掉过期指针并自动回退到私信根消息重试一次。
+同时向下兼容旧版 Agents & AI Apps（`assistant_view`）：每当已绑定的 `Owner` 在私信里开启助手线索（`assistant_thread_started`）或在私信线索中回复时，守护进程会把最近活跃的私信 `thread_ts` 记在 `<state>/daemon/slack-owner-dm-thread.json`（`0600`；非 Owner 的事件绝不会覆盖它）。
+
+之后发往 Owner 私信、但未显式指定 `thread_ts` 的主动通知、重启恢复提示与审批卡片，都会自动投递到这条当前活跃的线索里；如果该线索已经失效（Slack 返回 `thread_not_found` 或 `cannot_reply_to_message`），守护进程会清掉过期指针并自动回退到私信根消息重试一次。此外，守护进程也已兼容新版 Agent 原生停止事件 `agent_session_stopped`，收到已授权停止信号时会立即触发带外中止。
 
 ### 本机内嵌 Web 控制台与 Todos 看板
 
