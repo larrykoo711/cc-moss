@@ -3420,11 +3420,18 @@ fn handle_thread_command(
     pushed_asks: &mut HashMap<String, PushedAsk>,
     pending_replies: &mut HashMap<String, PendingReply>,
 ) {
+    let is_top_level_dm = inbound.channel_kind == ChannelKind::Dm
+        && inbound
+            .thread_ts
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    let post_reply_thread =
+        (!is_top_level_dm && !reply_thread.trim().is_empty()).then(|| reply_thread.to_string());
     let post_reply = |text: &str| {
         let req = PostMessageRequest {
             channel: inbound.channel_id.clone(),
             text: text.to_string(),
-            thread_ts: Some(reply_thread.to_string()),
+            thread_ts: post_reply_thread.clone(),
             blocks: None,
         };
         if let Err(e) = api.chat_post_message(bot_token, &req) {
@@ -4059,6 +4066,16 @@ fn format_relative_age_short(last_active_ms: i64, now_ms_val: i64, zh: bool) -> 
     }
 }
 
+fn format_local_hhmm(epoch_ms: i64) -> String {
+    let secs = (epoch_ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` initializes `tm` via a valid stack out-pointer.
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 fn build_owner_home_snapshot(state: &Path, cfg: &Config) -> OwnerHomeSnapshot {
     let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
     let now = now_ms();
@@ -4073,16 +4090,12 @@ fn build_owner_home_snapshot(state: &Path, cfg: &Config) -> OwnerHomeSnapshot {
         .unwrap_or_else(|| "Moss".into());
     let moss_running = topo.as_ref().is_some_and(|t| t.moss_kube.running);
     let mode_label = match (cfg.moss.mode, zh) {
-        (MossMode::Host, true) => "主人模式 (Host)".into(),
-        (MossMode::Steward, true) => "管家模式 (Steward)".into(),
+        (MossMode::Host, true) => "主人模式".into(),
+        (MossMode::Steward, true) => "管家模式".into(),
         (MossMode::Host, false) => "Host Mode".into(),
         (MossMode::Steward, false) => "Steward Mode".into(),
     };
-    let updated_at = rfc3339(now)
-        .split('T')
-        .nth(1)
-        .map(|t| t.trim_end_matches('Z').chars().take(8).collect())
-        .unwrap_or_else(|| rfc3339(now));
+    let updated_at = format_local_hhmm(now);
 
     let (
         active_count,
@@ -4241,18 +4254,35 @@ fn publish_app_home_for_user(
         .map(str::trim)
         .is_some_and(|o| !o.is_empty() && o == user_id);
     let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
-    let view = if is_owner {
+    if is_owner {
         let snap = build_owner_home_snapshot(state, cfg);
-        app_home::render_owner_home_view(&snap)
+        let view = app_home::render_owner_home_view(&snap);
+        match api.views_publish(bot_token, user_id, &view) {
+            Ok(()) => {}
+            Err(SlackApiError::SlackErrorCode(ref code))
+                if code == "invalid_blocks" || code == "invalid_arguments" =>
+            {
+                let fb = app_home::render_owner_home_view_fallback(&snap);
+                if let Err(e) = api.views_publish(bot_token, user_id, &fb) {
+                    log_daemon(
+                        paths,
+                        &format!("views.publish(app_home fallback) ignored: {e}"),
+                    );
+                }
+            }
+            Err(e) => {
+                log_daemon(paths, &format!("views.publish(app_home) ignored: {e}"));
+            }
+        }
     } else {
         let bot_name = slack::read_status(state)
             .and_then(|s| s.bot_display_name.or(s.bot_name))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Moss".into());
-        app_home::render_non_owner_home_view(&bot_name, zh)
-    };
-    if let Err(e) = api.views_publish(bot_token, user_id, &view) {
-        log_daemon(paths, &format!("views.publish(app_home) ignored: {e}"));
+        let view = app_home::render_non_owner_home_view(&bot_name, zh);
+        if let Err(e) = api.views_publish(bot_token, user_id, &view) {
+            log_daemon(paths, &format!("views.publish(app_home) ignored: {e}"));
+        }
     }
 }
 
@@ -4655,11 +4685,18 @@ fn handle_percent_command(
     owner_dm_cache: &mut Option<(String, String)>,
 ) {
     let is_dm = inbound.channel_kind == ChannelKind::Dm;
+    let is_top_level_dm = is_dm
+        && inbound
+            .thread_ts
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    let post_here_thread =
+        (!is_top_level_dm && !reply_thread.trim().is_empty()).then(|| reply_thread.to_string());
     let post_here = |text: &str| {
         let req = PostMessageRequest {
             channel: inbound.channel_id.clone(),
             text: text.to_string(),
-            thread_ts: Some(reply_thread.to_string()),
+            thread_ts: post_here_thread.clone(),
             blocks: None,
         };
         if let Err(e) = api.chat_post_message(bot_token, &req) {
@@ -4883,13 +4920,15 @@ fn handle_percent_command(
     let now_epoch = now_ms();
     let msg_id = inbox::new_id(now_epoch);
     let main_home = moss::home_dir(state);
-    let target_thread_opt = (!reply_thread_ts.is_empty()).then_some(reply_thread_ts.as_str());
+    let top_level_dm =
+        reply_channel.starts_with('D') && (is_top_level_dm || reply_thread_ts.is_empty());
+    let target_thread_opt =
+        (!top_level_dm && !reply_thread_ts.is_empty()).then_some(reply_thread_ts.as_str());
     let chat_key = ChatKey {
         team_id: team_id.to_string(),
         channel_id: reply_channel.clone(),
         thread_ts: target_thread_opt.map(str::to_string),
     };
-    let top_level_dm = reply_channel.starts_with('D') && target_thread_opt.is_none();
 
     if let Err(e) = enqueue_to_home_with_id(
         &main_home,
@@ -5115,7 +5154,13 @@ fn flush_due_bursts(
             meta.reply_thread.clone()
         };
         if meta.inbound.channel_kind == ChannelKind::Dm && meta.from_owner {
-            record_owner_dm_thread(paths, &channel_id, &reply_thread);
+            if is_top_level_dm {
+                // Owner is chatting directly in DM main stream: clear any old thread pointer
+                // so proactive notices also land cleanly in DM root instead of a past thread.
+                let _ = std::fs::remove_file(owner_dm_thread_path(paths));
+            } else {
+                record_owner_dm_thread(paths, &channel_id, &reply_thread);
+            }
         }
 
         let brain_summary = if flushed.merged_text.trim().is_empty() && !burst_files.is_empty() {
@@ -5277,6 +5322,7 @@ fn flush_due_bursts(
         });
         let now_epoch = now_ms();
         let msg_id = inbox::new_id(now_epoch);
+        let slack_target_thread = (!is_top_level_dm).then_some(reply_thread.as_str());
         if enqueue_to_home_with_id(
             &worker_home,
             &msg_id,
@@ -5286,7 +5332,7 @@ fn flush_due_bursts(
             &display_text,
             taint_sources,
             Some(&channel_id),
-            Some(&reply_thread),
+            slack_target_thread,
         )
         .is_ok()
         {
@@ -5805,6 +5851,12 @@ fn flush_moss_replies(
 
     for (msg_id, target) in pending_replies.iter_mut() {
         let is_owner_dm = target.worker_home == main_home && target.channel.starts_with('D');
+        // In modern `agent_view` DMs, top-level DM turns reply directly in the DM main stream
+        // (`thread_ts: None`) like a real human colleague, while explicit DM threads and all
+        // group channels keep their thread_ts cleanly anchored.
+        let post_thread_default: Option<String> = (!target.top_level_dm
+            && !target.thread_ts.trim().is_empty())
+        .then(|| target.thread_ts.clone());
         let lines = cached_lines
             .entry(target.worker_home.clone())
             .or_insert_with(|| chat::lines(&target.worker_home));
@@ -5884,13 +5936,13 @@ fn flush_moss_replies(
                             let key_str = ck.to_string();
                             (
                                 ck.channel_id,
-                                ck.thread_ts.or_else(|| Some(target.thread_ts.clone())),
+                                ck.thread_ts.or_else(|| post_thread_default.clone()),
                                 key_str,
                             )
                         }
                         None => (
                             target.channel.clone(),
-                            Some(target.thread_ts.clone()),
+                            post_thread_default.clone(),
                             target.chat_key.to_string(),
                         ),
                     };
@@ -5999,7 +6051,7 @@ fn flush_moss_replies(
                 let req = PostMessageRequest {
                     channel: target.channel.clone(),
                     text: notice,
-                    thread_ts: Some(target.thread_ts.clone()),
+                    thread_ts: post_thread_default.clone(),
                     blocks: None,
                 };
                 if let Err(e) = api.chat_post_message(bot_token, &req) {
@@ -6136,7 +6188,7 @@ fn flush_moss_replies(
                         let req = PostMessageRequest {
                             channel: target.channel.clone(),
                             text: fallback.clone(),
-                            thread_ts: Some(target.thread_ts.clone()),
+                            thread_ts: post_thread_default.clone(),
                             blocks: Some(vec![plan_block]),
                         };
                         match api.chat_post_message(bot_token, &req) {
@@ -6149,7 +6201,7 @@ fn flush_moss_replies(
                                 let fb_req = PostMessageRequest {
                                     channel: target.channel.clone(),
                                     text: fallback,
-                                    thread_ts: Some(target.thread_ts.clone()),
+                                    thread_ts: post_thread_default.clone(),
                                     blocks: None,
                                 };
                                 if let Ok(resp) = api.chat_post_message(bot_token, &fb_req) {
@@ -6189,7 +6241,7 @@ fn flush_moss_replies(
                         let req = PostMessageRequest {
                             channel: target.channel.clone(),
                             text,
-                            thread_ts: Some(target.thread_ts.clone()),
+                            thread_ts: post_thread_default.clone(),
                             blocks: None,
                         };
                         match api.chat_post_message(bot_token, &req) {
@@ -6230,7 +6282,7 @@ fn flush_moss_replies(
                             let req = PostMessageRequest {
                                 channel: target.channel.clone(),
                                 text,
-                                thread_ts: Some(target.thread_ts.clone()),
+                                thread_ts: post_thread_default.clone(),
                                 blocks: Some(blocks),
                             };
                             match api.chat_post_message(bot_token, &req) {
@@ -6305,7 +6357,7 @@ fn flush_moss_replies(
                             let req = PostMessageRequest {
                                 channel: target.channel.clone(),
                                 text: notice,
-                                thread_ts: Some(target.thread_ts.clone()),
+                                thread_ts: post_thread_default.clone(),
                                 blocks: None,
                             };
                             if let Err(e) = api.chat_post_message(bot_token, &req) {
@@ -15526,19 +15578,27 @@ mod tests {
             &mut pending,
             Instant::now() + Duration::from_secs(2),
         );
+        // Modern `agent_view`: top-level DM bursts reply directly in DM root (`thread_ts: None`)
+        // instead of creating a hidden thread, so no Owner DM thread pointer is written.
         assert_eq!(
-            read_owner_dm_thread(&paths, "D0123456789").as_deref(),
-            Some("1733000900.000100"),
-            "coalesced DM burst must record first_ts, not second message ts"
+            read_owner_dm_thread(&paths, "D0123456789"),
+            None,
+            "top-level DM burst must stay in DM root without pinning a thread"
         );
         // Dispatch-time target invariant: enqueueing MUST NOT write `active-slack-target.json` yet,
-        // and inbox::Message MUST carry `target_channel` + `target_thread_ts` for dispatch!
+        // and inbox::Message carries `target_channel` with `target_thread_ts: None` for top-level DM.
         assert!(progress::read_active_target(&home).is_none());
         let queued = inbox::waiting(&home);
         assert_eq!(queued.len(), 1);
         let qmsg = queued[0].1.as_ref().unwrap();
         assert_eq!(qmsg.target_channel.as_deref(), Some("D0123456789"));
-        assert_eq!(qmsg.target_thread_ts.as_deref(), Some("1733000900.000100"));
+        assert_eq!(qmsg.target_thread_ts, None);
+        assert_eq!(
+            pending.get(&qmsg.id).map(|p| p.thread_ts.as_str()),
+            Some("1733000900.000100"),
+            "status bar anchor still tracks first_ts"
+        );
+        assert_eq!(pending.get(&qmsg.id).map(|p| p.top_level_dm), Some(true));
 
         // 2. Decoupled `chat.jsonl` display text has clean human words, NOT `[Slack DM ...]` wrapper.
         let chat_lines = chat::lines(&home);
@@ -15550,9 +15610,11 @@ mod tests {
         assert!(qmsg.text.contains("[Slack DM"));
 
         // 3. Top-level `!stop` with in-flight `m1` (not in inbox) + queued `m2` (in inbox):
-        //    - MUST NOT overwrite `slack-owner-dm-thread.json`
+        //    - MUST NOT overwrite an existing explicit DM thread pointer
+        //    - MUST reply in DM root (`thread_ts: None`)
         //    - MUST remove `m2` from `inbox/`
         //    - MUST write `turn-abort.json` targeting `m1`, NEVER `m2`!
+        record_owner_dm_thread(&paths, "D0123456789", "1733000900.000100");
         let m2_id = qmsg.id.clone();
         let m1_id = "1733000899000-000001".to_string();
         pending.insert(
@@ -15611,6 +15673,15 @@ mod tests {
             read_owner_dm_thread(&paths, "D0123456789").as_deref(),
             Some("1733000900.000100"),
             "top-level !stop must NOT overwrite active Owner DM thread"
+        );
+        assert_eq!(
+            api.posted
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|p| p.thread_ts.clone()),
+            None,
+            "top-level DM !stop acknowledgement must post in DM root without threading"
         );
         assert_eq!(
             inbox::count(&home),
@@ -16655,7 +16726,7 @@ mod tests {
             assert_eq!(views[0].0, "U0123456789");
             let raw = views[0].1.to_string();
             assert!(raw.contains("验收 Slack App Home 看板"));
-            assert!(raw.contains(&format!("moss_home:todo_done:{}", created.id)));
+            assert!(raw.contains(&format!("moss_home:todo_menu:{}", created.id)));
         }
         api.published_views.lock().unwrap().clear();
 
@@ -16698,7 +16769,7 @@ mod tests {
         );
         api.published_views.lock().unwrap().clear();
 
-        // 4. Owner marks todo done -> moves to Done and re-publishes Home view.
+        // 4. Owner marks todo done via overflow menu -> moves to Done and re-publishes Home view.
         handle_socket_frame_with_dm_guard(
             state,
             &paths,
@@ -16714,8 +16785,9 @@ mod tests {
                     "type": "block_actions",
                     "user": { "id": "U0123456789" },
                     "actions": [{
-                        "action_id": format!("moss_home:todo_done:{}", created.id),
-                        "value": created.id
+                        "type": "overflow",
+                        "action_id": format!("moss_home:todo_menu:{}", created.id),
+                        "selected_option": { "value": format!("done:{}", created.id) }
                     }]
                 }),
             },
