@@ -151,7 +151,7 @@ export function StatusCapsule({
                   className={shouldPulse ? 'dot-live' : 'inline-block size-[7px] shrink-0 rounded-full'}
                   style={{ backgroundColor: dotColor }}
                 />
-                <RiHeartPulseLine className="size-3.5 shrink-0" aria-hidden="true" />
+                <RiHeartPulseLine className="hidden size-3.5 shrink-0 sm:inline-block" aria-hidden="true" />
               </>
             )}
 

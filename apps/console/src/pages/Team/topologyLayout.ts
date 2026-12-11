@@ -527,7 +527,7 @@ export function buildTopologyGraph({
                 Math.max(0, effectiveChannels.length - 1) * SLACK_CHANNEL_GAP_X) /
                 2,
           )
-      const wingStartY = isRightWing ? mossPos.y + 8 : cursorY + SECTION_GAP_Y
+      const wingStartY = isRightWing ? mossPos.y - 54 : cursorY + SECTION_GAP_Y
 
       const placedColleagues = new Set<string>()
       effectiveChannels.forEach((ch, chIdx) => {

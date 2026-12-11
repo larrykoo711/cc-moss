@@ -213,7 +213,7 @@ export function KanbanBoard({
   return (
     <div
       data-slot="kanban-board"
-      className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto overscroll-contain md:grid-cols-2 md:overflow-hidden xl:grid-cols-4"
+      className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain md:grid md:grid-cols-2 md:gap-3 md:overflow-hidden xl:grid-cols-4"
     >
       {COLUMNS.map((col) => {
         const colItems = items.filter((t) => t.column === col.id)

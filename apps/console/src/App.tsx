@@ -729,12 +729,14 @@ function ConsoleAppInner() {
             {chrome.right && hasGlobalRefresh && (
               <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
-            <HeaderRefresh
-              intervals={[10, 30, 60, 300]}
-              defaultInterval={30}
-              defaultEnabled
-              storageKey="cc-moss:auto-refresh"
-            />
+            <div className="hidden items-center sm:flex">
+              <HeaderRefresh
+                intervals={[10, 30, 60, 300]}
+                defaultInterval={30}
+                defaultEnabled
+                storageKey="cc-moss:auto-refresh"
+              />
+            </div>
             {(chrome.right || hasGlobalRefresh) && (
               <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}

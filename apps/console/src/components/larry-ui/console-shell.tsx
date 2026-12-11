@@ -622,7 +622,10 @@ export function ConsoleShell({
                         : '展开侧边栏'
                   }
                   onClick={handleToggleSidebar}
-                  className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-foreground"
+                  className={joinClass(
+                    'size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-foreground',
+                    showMobileBottomNav ? 'hidden md:inline-flex' : 'inline-flex',
+                  )}
                 >
                   <RiSideBarFill
                     className={joinClass(
