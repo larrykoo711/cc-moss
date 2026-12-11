@@ -97,6 +97,10 @@ printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_en" > "$app/Cont
 printf '"NSAppleEventsUsageDescription" = "%s";\n' "$automation_zh" > "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
 # The site's changelog: the "what's new" card after an upgrade reads this version's entry.
 cp "$root/site/src/changelog.json" "$app/Contents/Resources/changelog.json"
+# Welcome onboarding bespoke transparent artwork assets.
+if [[ -d "$here/Resources/welcome-art" ]]; then
+  cp -R "$here/Resources/welcome-art" "$app/Contents/Resources/welcome-art"
+fi
 bundle_id="io.github.larrykoo711.cc-moss"
 sign_identity="${CC_MOSS_SIGN_IDENTITY:--}"
 entitlements="$here/Resources/entitlements.plist"

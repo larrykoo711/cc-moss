@@ -72,6 +72,7 @@ function miniMapNodeColor(node: Node): string {
     case 'owner':
       return 'var(--primary)'
     case 'moss':
+    case 'directFleet':
       return 'var(--moss)'
     case 'orphanPool':
       return 'var(--amber)'

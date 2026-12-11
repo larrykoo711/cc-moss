@@ -578,15 +578,33 @@ enum Render {
                 } else {
                     nil
                 }
-                let wizard = SlackSetupWizardView(
-                    model: model,
-                    initialOwnerId: wizardStep == .credentials ? "U0123456789" : nil,
-                    embeddedBreadcrumbTitle: embedded ? L.t("Host Mode", "开启主人模式") : nil,
-                    demoStep: wizardStep,
-                    demoDraft: demoDraft,
-                    demoChecklist: wizardStep == .verify ? demoChecklist : nil,
-                    demoStatus: wizardStep == .verify ? demoStatus : nil
-                )
+                let wizard = Group {
+                    if embedded {
+                        ZStack {
+                            WelcomeAtmosphericBackdrop(mood: .slackSubflow, live: false)
+                            SlackSetupWizardView(
+                                model: model,
+                                initialOwnerId: wizardStep == .credentials ? "U0123456789" : nil,
+                                embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                                wideCanvas: true,
+                                demoStep: wizardStep,
+                                demoDraft: demoDraft,
+                                demoChecklist: wizardStep == .verify ? demoChecklist : nil,
+                                demoStatus: wizardStep == .verify ? demoStatus : nil
+                            )
+                        }
+                        .frame(width: WelcomeView.size.width, height: WelcomeView.size.height)
+                    } else {
+                        SlackSetupWizardView(
+                            model: model,
+                            initialOwnerId: wizardStep == .credentials ? "U0123456789" : nil,
+                            demoStep: wizardStep,
+                            demoDraft: demoDraft,
+                            demoChecklist: wizardStep == .verify ? demoChecklist : nil,
+                            demoStatus: wizardStep == .verify ? demoStatus : nil
+                        )
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(dark ? .dark : .light)))
                 .padding(20)
@@ -615,19 +633,41 @@ enum Render {
                     ? SlackStatus(connected: true, workspaceName: "demo-workspace", ownerUserId: "U0123456789", ownerUsername: "alice")
                     : SlackStatus(connected: false)
                 let embedded = args.contains("--embedded")
-                let sheet = HostModeSetupSheet(
-                    model: model,
-                    initialPreventSleep: true,
-                    initialAutoRestore: true,
-                    standalone: true,
-                    deferBackgroundService: embedded,
-                    embeddedBreadcrumbTitle: embedded ? L.t("Welcome", "欢迎引导") : nil,
-                    demoReadiness: readiness,
-                    demoFullDiskAccess: fdaAllowed ? .allowed : .denied,
-                    demoSlackStatus: demoSlack,
-                    demoSlackOwnerUserId: slackConnected ? "U0123456789" : nil,
-                    fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
-                )
+                let sheet = Group {
+                    if embedded {
+                        ZStack {
+                            WelcomeAtmosphericBackdrop(mood: .hostSubflow, live: false)
+                            HostModeSetupSheet(
+                                model: model,
+                                initialPreventSleep: true,
+                                initialAutoRestore: true,
+                                standalone: true,
+                                deferBackgroundService: true,
+                                embeddedBreadcrumbTitle: L.t("Welcome", "欢迎引导"),
+                                wideCanvas: true,
+                                demoReadiness: readiness,
+                                demoFullDiskAccess: fdaAllowed ? .allowed : .denied,
+                                demoSlackStatus: demoSlack,
+                                demoSlackOwnerUserId: slackConnected ? "U0123456789" : nil,
+                                fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
+                            )
+                        }
+                        .frame(width: WelcomeView.size.width, height: WelcomeView.size.height)
+                    } else {
+                        HostModeSetupSheet(
+                            model: model,
+                            initialPreventSleep: true,
+                            initialAutoRestore: true,
+                            standalone: true,
+                            deferBackgroundService: false,
+                            demoReadiness: readiness,
+                            demoFullDiskAccess: fdaAllowed ? .allowed : .denied,
+                            demoSlackStatus: demoSlack,
+                            demoSlackOwnerUserId: slackConnected ? "U0123456789" : nil,
+                            fdaDragOverride: Self.demoDragTargets[.fullDiskAccess]
+                        )
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline(dark ? .dark : .light)))
                 .padding(20)

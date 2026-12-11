@@ -99,6 +99,10 @@ struct SlackSetupWizardView: View {
     /// When embedded inside Welcome or Host Setup, shows a Raycast-style top
     /// back breadcrumb (`← <title> › Connect Slack`) instead of a second window.
     var embeddedBreadcrumbTitle: String? = nil
+    /// When true (embedded inside the 960×640 Welcome canvas), renders a
+    /// balanced 2-column Raycast split (left Slack bridge artwork + vertical
+    /// 3-step rail, right focused workspace) instead of a centered single column.
+    var wideCanvas: Bool = false
     /// Resolves the hosting NSWindow so the optional Pin-on-top toggle works in
     /// both standalone and embedded single-window flows.
     var hostWindowProvider: @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow }
@@ -135,6 +139,7 @@ struct SlackSetupWizardView: View {
         model: AppModel,
         initialOwnerId: String? = nil,
         embeddedBreadcrumbTitle: String? = nil,
+        wideCanvas: Bool = false,
         hostWindowProvider: @escaping @MainActor () -> NSWindow? = { SlackSetupWindow.currentWindow },
         demoStep: SlackSetupStep? = nil,
         demoDraft: SlackSetupDraft? = nil,
@@ -146,6 +151,7 @@ struct SlackSetupWizardView: View {
         self.model = model
         self.initialOwnerId = initialOwnerId
         self.embeddedBreadcrumbTitle = embeddedBreadcrumbTitle
+        self.wideCanvas = wideCanvas
         self.hostWindowProvider = hostWindowProvider
         self.demoStep = demoStep
         self.demoDraft = demoDraft
@@ -166,6 +172,39 @@ struct SlackSetupWizardView: View {
     }
 
     var body: some View {
+        Group {
+            if wideCanvas {
+                wideBody
+            } else {
+                compactBody
+            }
+        }
+        .overlay {
+            ConfettiCelebrationView(trigger: celebrationBurst)
+        }
+        .focusEffectDisabled()
+        .tooltipLayer()
+        .task(id: verifyRunID) {
+            guard !isDemo, step == .verify, verifyRunID > 0 else { return }
+            await runVerification(saveCredentials: verifyNeedsSave)
+        }
+        .onChange(of: checklist.isReady) { _, ready in
+            if ready, !isDemo, !celebratedReady {
+                celebratedReady = true
+                WelcomeSound.success()
+                celebrationBurst += 1
+            } else if !ready {
+                celebratedReady = false
+            }
+        }
+        .onDisappear {
+            copyTask?.cancel()
+            draft.clearTokens()
+            setPinnedOnTop(false)
+        }
+    }
+
+    private var compactBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let breadcrumb = embeddedBreadcrumbTitle {
                 embeddedNavBar(parentTitle: breadcrumb)
@@ -212,38 +251,163 @@ struct SlackSetupWizardView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
         }
-        .frame(maxWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : 620, maxHeight: .infinity)
-        .frame(
-            minWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : nil,
-            idealWidth: SlackSetupWindow.size.width,
-            maxWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : .infinity,
-            minHeight: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.height : nil,
-            idealHeight: SlackSetupWindow.size.height,
-            maxHeight: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.height : .infinity
-        )
+        .frame(width: SlackSetupWindow.size.width, height: SlackSetupWindow.size.height)
         .background(Theme.surface(scheme).opacity(1))
-        .overlay {
-            ConfettiCelebrationView(trigger: celebrationBurst)
+    }
+
+    /// Balanced 2-column Raycast split for the 960×640 Welcome canvas:
+    /// Left 344px Slack Bridge visual rail + vertical 3-step tracker,
+    /// Right ~568px glass workspace card + docked footer.
+    private var wideBody: some View {
+        let accent: Color = checklist.isReady ? Color.green : Color(red: 0.58, green: 0.28, blue: 0.92)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                if let breadcrumb = embeddedBreadcrumbTitle {
+                    embeddedNavBar(parentTitle: breadcrumb)
+                } else {
+                    Spacer(minLength: 8)
+                    pinToggleButton
+                }
+            }
+            .padding(.leading, 76)
+            .padding(.trailing, 18)
+            .frame(height: 44)
+
+            HStack(spacing: 16) {
+                WelcomeEmbeddedShowcaseRail(
+                    artwork: .slackBridge,
+                    glowColor: accent,
+                    badge: L.t("Slack Agent Bridge", "Slack 远程协同"),
+                    title: L.t("Connect Slack", "连接 Slack"),
+                    subtitle: L.t(
+                        "Three short steps to link your workspace, pair your bot, and verify it's live.",
+                        "三步连上你的 Slack 工作区，自动校验权限与实时在线状态。"
+                    )
+                ) {
+                    verticalStepperRail
+                }
+                .frame(width: 344)
+                .frame(maxHeight: .infinity)
+
+                WelcomeGlassStageCard(accent: accent, cornerRadius: 20) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                switch step {
+                                case .createApp:
+                                    step1CreateApp
+                                case .credentials:
+                                    step2Credentials
+                                case .verify:
+                                    step3Verify
+                                }
+                            }
+                            .padding(22)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .scrollIndicators(.never)
+
+                        Rectangle()
+                            .fill(Theme.hairline(scheme))
+                            .frame(height: 1)
+
+                        footer
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 14)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
         }
-        .focusEffectDisabled()
-        .tooltipLayer()
-        .task(id: verifyRunID) {
-            guard !isDemo, step == .verify, verifyRunID > 0 else { return }
-            await runVerification(saveCredentials: verifyNeedsSave)
-        }
-        .onChange(of: checklist.isReady) { _, ready in
-            if ready, !isDemo, !celebratedReady {
-                celebratedReady = true
-                WelcomeSound.success()
-                celebrationBurst += 1
-            } else if !ready {
-                celebratedReady = false
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var verticalStepperRail: some View {
+        VStack(spacing: 6) {
+            ForEach(SlackSetupStep.allCases, id: \.self) { item in
+                let isCurrent = item == step
+                let isDone = item.rawValue < step.rawValue || (item == .verify && checklist.isReady)
+                let canJumpBack = !isDemo && item.rawValue < step.rawValue && !checklist.isRunning
+
+                Button {
+                    guard canJumpBack else { return }
+                    step2Error = nil
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                        step = item
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(isDone ? Theme.okText(scheme)
+                                      : (isCurrent ? Theme.brand : Color.primary.opacity(scheme == .dark ? 0.10 : 0.07)))
+                            if isDone {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                Text("\(item.rawValue + 1)")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isCurrent ? .white : .secondary)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                        .shadow(color: isCurrent ? Theme.brand.opacity(0.45) : .clear, radius: 6)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title(lang: LanguageState.shared.lang))
+                                .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                                .foregroundStyle(isCurrent || isDone ? .primary : .secondary)
+                            Text(verticalStepHint(item))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(isCurrent ? .secondary : .tertiary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if isDone {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.okText(scheme))
+                        } else if isCurrent {
+                            Circle()
+                                .fill(Theme.brand)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(isCurrent
+                                  ? Color.primary.opacity(scheme == .dark ? 0.085 : 0.06)
+                                  : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(
+                                isCurrent ? Theme.brand.opacity(scheme == .dark ? 0.38 : 0.28) : Color.clear,
+                                lineWidth: 0.8
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .cursor(canJumpBack ? .pointingHand : .arrow)
             }
         }
-        .onDisappear {
-            copyTask?.cancel()
-            draft.clearTokens()
-            setPinnedOnTop(false)
+    }
+
+    private func verticalStepHint(_ item: SlackSetupStep) -> String {
+        switch item {
+        case .createApp: L.t("Paste Manifest & install", "粘贴模板并安装到工作区")
+        case .credentials: L.t("Bot Token, App Token & Owner ID", "填入 Bot/App Token 与成员 ID")
+        case .verify: L.t("Auto-check scopes & live socket", "自动校验权限与在线连接")
         }
     }
 

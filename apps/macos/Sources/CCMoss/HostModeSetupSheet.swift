@@ -205,6 +205,10 @@ struct HostModeSetupSheet: View {
     /// When embedded inside `WelcomeWindow`, shows a Raycast-style top back
     /// breadcrumb (`← Welcome › Turn On Host Mode`).
     var embeddedBreadcrumbTitle: String? = nil
+    /// When true (embedded inside the 960×640 Welcome canvas), renders a
+    /// balanced 2-column Raycast split (left artwork + readiness rail, right
+    /// active action workspace) instead of a narrow centered single column.
+    var wideCanvas: Bool = false
     /// External tick bumped when returning from an in-place Slack subflow.
     var refreshToken: Int = 0
     /// Resolves the hosting window so Full Disk Access snapping aligns the
@@ -258,6 +262,7 @@ struct HostModeSetupSheet: View {
         standalone: Bool = false,
         deferBackgroundService: Bool = false,
         embeddedBreadcrumbTitle: String? = nil,
+        wideCanvas: Bool = false,
         refreshToken: Int = 0,
         hostWindowProvider: @escaping @MainActor () -> NSWindow? = { HostModeSetupWindow.currentWindow },
         onOpenSlack: ((_ initialOwnerId: String?) -> Void)? = nil,
@@ -275,6 +280,7 @@ struct HostModeSetupSheet: View {
         self.standalone = standalone
         self.deferBackgroundService = deferBackgroundService
         self.embeddedBreadcrumbTitle = embeddedBreadcrumbTitle
+        self.wideCanvas = wideCanvas
         self.refreshToken = refreshToken
         self.hostWindowProvider = hostWindowProvider
         self.onOpenSlack = onOpenSlack
@@ -349,52 +355,13 @@ struct HostModeSetupSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let breadcrumb = embeddedBreadcrumbTitle {
-                embeddedNavBar(parentTitle: breadcrumb)
-                    .padding(.top, 30)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 10)
+        Group {
+            if wideCanvas {
+                wideBody
+            } else {
+                compactBody
             }
-
-            header
-                .padding(.top, embeddedBreadcrumbTitle == nil ? (standalone ? 30 : 20) : 2)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
-
-            readinessProgressRail
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
-
-            Rectangle()
-                .fill(Theme.hairline(scheme))
-                .frame(height: 1)
-
-            Group {
-                if isDemo && !standalone {
-                    contentStack
-                } else {
-                    ScrollView(.vertical) {
-                        contentStack
-                    }
-                    .scrollIndicators(.never)
-                }
-            }
-
-            Rectangle()
-                .fill(Theme.hairline(scheme))
-                .frame(height: 1)
-
-            footer
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
         }
-        .frame(maxWidth: standalone ? 620 : HostModeSetupWindow.size.width, maxHeight: .infinity)
-        .frame(
-            maxWidth: standalone ? .infinity : HostModeSetupWindow.size.width,
-            maxHeight: standalone ? .infinity : nil
-        )
-        .background(standalone ? Theme.surface(scheme).opacity(1) : Color.clear)
         .focusEffectDisabled()
         .tooltipLayer()
         .onAppear {
@@ -439,6 +406,137 @@ struct HostModeSetupSheet: View {
         }
     }
 
+    private var compactBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let breadcrumb = embeddedBreadcrumbTitle {
+                embeddedNavBar(parentTitle: breadcrumb)
+                    .padding(.top, 30)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+            }
+
+            header
+                .padding(.top, embeddedBreadcrumbTitle == nil ? (standalone ? 30 : 20) : 2)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+
+            readinessProgressRail
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Theme.hairline(scheme))
+                .frame(height: 1)
+
+            Group {
+                if isDemo && !standalone {
+                    contentStack
+                } else {
+                    ScrollView(.vertical) {
+                        contentStack
+                    }
+                    .scrollIndicators(.never)
+                }
+            }
+
+            Rectangle()
+                .fill(Theme.hairline(scheme))
+                .frame(height: 1)
+
+            footer
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+        }
+        .frame(width: HostModeSetupWindow.size.width)
+        .frame(maxHeight: standalone ? .infinity : nil)
+        .background(standalone ? Theme.surface(scheme).opacity(1) : Color.clear)
+    }
+
+    /// Balanced 2-column Raycast split for the 960×640 Welcome canvas:
+    /// Left 344px visual showcase rail (3D workstation + readiness checklist),
+    /// Right ~568px elevated glass action workspace + docked footer.
+    private var wideBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                if let breadcrumb = embeddedBreadcrumbTitle {
+                    embeddedNavBar(parentTitle: breadcrumb)
+                }
+                Spacer(minLength: 8)
+                progressPill
+            }
+            .padding(.leading, 76)
+            .padding(.trailing, 18)
+            .frame(height: 44)
+
+            HStack(spacing: 16) {
+                WelcomeEmbeddedShowcaseRail(
+                    artwork: .hostMac,
+                    glowColor: Theme.brand,
+                    badge: L.t("24/7 Host Mode", "24/7 主人模式"),
+                    title: L.t("Turn On Host Mode", "开启主人模式"),
+                    subtitle: L.t(
+                        "Finish each prerequisite so this Mac stays reachable and runs tasks remotely via Slack.",
+                        "完成以下必要检查，让这台 Mac 通过 Slack 全天候待命。"
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        readinessProgressRail
+                        readinessSummaryCard
+                    }
+                }
+                .frame(width: 344)
+                .frame(maxHeight: .infinity)
+
+                WelcomeGlassStageCard(accent: gate.isReady ? Color.green : Theme.brand, cornerRadius: 20) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                if !hasLoaded {
+                                    loadingStageCard
+                                } else if let current = activeRequirement {
+                                    activeStageCard(for: current)
+                                        .transition(.opacity)
+                                } else {
+                                    readyStageCard
+                                        .transition(.opacity)
+                                }
+
+                                if !hasLoaded || activeRequirement != nil {
+                                    alwaysOnDisclosure
+                                } else {
+                                    alwaysOnSection
+                                }
+
+                                if let problem {
+                                    Text(problem)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(Theme.amberText(scheme))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(20)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
+                        }
+                        .scrollIndicators(.never)
+
+                        Rectangle()
+                            .fill(Theme.hairline(scheme))
+                            .frame(height: 1)
+
+                        footer
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     // MARK: - Content Stack (Explicit Width Prevents Right-Edge Clipping in ScrollView)
 
     private var contentStack: some View {
@@ -470,9 +568,9 @@ struct HostModeSetupSheet: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        // Explicit width equal to the active column width guarantees ScrollView
+        // Explicit width equal to the compact window width guarantees ScrollView
         // never widens contentStack past the viewport and clips trailing text.
-        .frame(width: embeddedBreadcrumbTitle != nil ? 620 : HostModeSetupWindow.size.width, alignment: .leading)
+        .frame(width: HostModeSetupWindow.size.width, alignment: .leading)
         .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
     }
 

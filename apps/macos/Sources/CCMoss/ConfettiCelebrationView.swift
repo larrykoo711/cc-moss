@@ -1,211 +1,286 @@
 import SwiftUI
 
-/// Raycast-inspired celebration fireworks & confetti burst overlay rendered on a
-/// lightweight 60fps SwiftUI `Canvas`.
+/// Raycast-inspired multi-wave Celebration Fireworks & Confetti Finale overlay.
 ///
-/// - Fires dual angled starburst fountains + a central shimmer pop when `trigger`
-///   increments (> 0), using realistic radial velocity, exponential air drag,
-///   gravity, 3D tumble foreshortening, and gentle fade-out.
-/// - Stops its `TimelineView` cleanly after `3.2s` so idle CPU drops to 0%.
-/// - Always `.allowsHitTesting(false)` and respects `accessibilityReduceMotion`.
+/// Orchestrates 3 choreographed waves over 3.8 seconds:
+/// 1. `0.00s` — Expanding luminous halo ring + central firework starburst
+/// 2. `0.20s` — Twin left/right celebration cannons sweeping glossy 3D-tumbling ribbons inward
+/// 3. `0.48s` — High-altitude prismatic sparkle bloom with fluttering gold & coral stars
+///
+/// Automatically stops its `TimelineView` once complete (0% idle CPU), never intercepts
+/// pointer events, and degrades gracefully under macOS Reduce Motion.
 struct ConfettiCelebrationView: View {
-    /// Increment to fire a fresh celebration burst (0 = dormant).
+    /// Incrementing this counter fires a fresh 3-wave celebration burst.
     let trigger: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var startedAt: Date?
+    @State private var burstStart: Date?
     @State private var particles: [Particle] = []
     @State private var active = false
+    @State private var stopTask: Task<Void, Never>?
 
-    private static let duration: Double = 3.1
+    private static let duration: TimeInterval = 3.85
 
-    private enum ShapeKind: CaseIterable {
+    private enum Kind: CaseIterable {
         case ribbon
-        case dot
         case diamond
+        case star
+        case dot
     }
 
     private struct Particle {
-        let originX: CGFloat // 0...1 relative to canvas width
-        let originY: CGFloat // 0...1 relative to canvas height
-        let vx: CGFloat
-        let vy: CGFloat
-        let gravity: CGFloat
-        let drag: CGFloat
-        let width: CGFloat
-        let height: CGFloat
+        let originX: Double
+        let originY: Double
+        let vx: Double
+        let vy: Double
+        let gravity: Double
+        let drag: Double
+        let size: Double
+        let aspect: Double
+        let rotation: Double
+        let angularVelocity: Double
+        let flutterFreq: Double
+        let flutterPhase: Double
         let color: Color
-        let kind: ShapeKind
-        let spinSpeed: Double
-        let flipSpeed: Double
-        let phase: Double
-        let driftAmp: CGFloat
-        let driftFreq: Double
+        let kind: Kind
         let delay: Double
+        let lifetime: Double
     }
 
     private static let palette: [Color] = [
-        Theme.brand,                                // #FF5A3C warm coral
-        Color(red: 0.98, green: 0.72, blue: 0.22),  // celebration gold
-        Color(red: 0.10, green: 0.72, blue: 0.65),  // fresh mint teal
-        Color(red: 0.42, green: 0.44, blue: 0.96),  // electric indigo
-        Color(red: 0.95, green: 0.36, blue: 0.58),  // vibrant rose
-        Color(red: 0.99, green: 0.95, blue: 0.84),  // warm pearl
+        Theme.brand,                                      // brand coral (#FF5A3C)
+        Color(red: 1.00, green: 0.78, blue: 0.28),        // champagne gold
+        Color(red: 0.24, green: 0.86, blue: 0.64),        // vibrant mint
+        Color(red: 0.44, green: 0.60, blue: 1.00),        // electric indigo
+        Color(red: 0.98, green: 0.44, blue: 0.68),        // neon rose
+        Color(red: 0.68, green: 0.46, blue: 1.00),        // luminous violet
+        Color(red: 1.00, green: 0.96, blue: 0.88),        // warm pearl
     ]
 
     var body: some View {
         Group {
-            if active, let startedAt {
-                if reduceMotion {
-                    reduceMotionHalo
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !active)) { timeline in
-                        let elapsed = timeline.date.timeIntervalSince(startedAt)
-                        Canvas { ctx, size in
-                            guard elapsed >= 0, elapsed <= Self.duration else { return }
-                            drawParticles(in: &ctx, size: size, elapsed: elapsed)
-                        }
+            if active, let start = burstStart {
+                TimelineView(.animation(paused: reduceMotion)) { timeline in
+                    let elapsed = max(0, timeline.date.timeIntervalSince(start))
+                    Canvas { ctx, size in
+                        drawShockwaves(ctx: &ctx, size: size, elapsed: elapsed)
+                        drawParticles(ctx: &ctx, size: size, elapsed: elapsed)
                     }
+                    .allowsHitTesting(false)
                 }
             }
         }
         .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .onChange(of: trigger, initial: true) { _, newValue in
-            guard newValue > 0 else { return }
-            fire(seed: UInt64(newValue) &* 0x9E37_79B9_7F4A_7C15 ^ 0x517C_C1B7_2722_0A95)
+        .onChange(of: trigger) { _, newValue in
+            guard newValue > 0, !reduceMotion else { return }
+            fire(seed: UInt64(newValue) &* 0x9E37_79B9_7F4A_7C15)
+        }
+        .onDisappear {
+            stopTask?.cancel()
+            active = false
         }
     }
 
-    private var reduceMotionHalo: some View {
-        RadialGradient(
-            colors: [
-                Theme.brand.opacity(0.18),
-                Color(red: 0.98, green: 0.72, blue: 0.22).opacity(0.08),
-                .clear,
-            ],
-            center: .center,
-            startRadius: 20,
-            endRadius: 340
-        )
-        .transition(.opacity)
-    }
-
-    private func fire(seed: UInt64) {
-        particles = Self.generateParticles(seed: seed)
-        startedAt = Date()
-        active = true
-        let currentTrigger = trigger
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(Int((Self.duration + 0.15) * 1000)))
-            if trigger == currentTrigger {
-                active = false
+    private func drawShockwaves(ctx: inout GraphicsContext, size: CGSize, elapsed: Double) {
+        // Subtle luminous Raycast-style radial shockwave rings on Wave 1 & Wave 3
+        let rings: [(delay: Double, cx: Double, cy: Double, maxR: Double, color: Color)] = [
+            (0.00, 0.50, 0.34, min(size.width, size.height) * 0.48, Theme.brand),
+            (0.46, 0.50, 0.28, min(size.width, size.height) * 0.36, Color(red: 1.0, green: 0.80, blue: 0.34)),
+        ]
+        for ring in rings {
+            let local = elapsed - ring.delay
+            guard local >= 0, local < 0.85 else { continue }
+            let p = local / 0.85
+            let eased = 1.0 - pow(1.0 - p, 3.0)
+            let radius = 18.0 + ring.maxR * eased
+            let alpha = (1.0 - p) * (1.0 - p) * 0.32
+            let center = CGPoint(x: size.width * ring.cx, y: size.height * ring.cy)
+            let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            ctx.drawLayer { layer in
+                layer.opacity = alpha
+                layer.stroke(
+                    Path(ellipseIn: rect),
+                    with: .color(ring.color),
+                    lineWidth: max(1.0, 3.2 * (1.0 - p))
+                )
             }
         }
     }
 
-    private func drawParticles(in ctx: inout GraphicsContext, size: CGSize, elapsed: Double) {
+    private func drawParticles(ctx: inout GraphicsContext, size: CGSize, elapsed: Double) {
         for p in particles {
-            let t = elapsed - p.delay
-            guard t > 0 else { continue }
-            let life = Self.duration - p.delay
-            guard t < life else { continue }
+            let local = elapsed - p.delay
+            guard local >= 0, local < p.lifetime else { continue }
+            let progress = local / p.lifetime
+            let k = p.drag
+            let dragFactor = (1.0 - exp(-k * local)) / k
+            let x = p.originX * size.width + p.vx * dragFactor
+            let y = p.originY * size.height + p.vy * dragFactor + 0.5 * p.gravity * local * local
+            guard y < size.height + 40, x > -40, x < size.width + 40 else { continue }
 
-            // Air-dragged displacement: x(t) = x0 + vx * (1 - e^(-k*t)) / k
-            let k = Double(p.drag)
-            let dragFactor = CGFloat((1.0 - exp(-k * t)) / k)
-            let x = p.originX * size.width
-                + p.vx * dragFactor
-                + sin(t * p.driftFreq + p.phase) * p.driftAmp * CGFloat(min(1.0, t * 1.4))
-            let y = p.originY * size.height
-                + p.vy * dragFactor
-                + 0.5 * p.gravity * CGFloat(t * t)
+            let fadeIn = min(1.0, local / 0.07)
+            let fadeOut = progress > 0.66 ? max(0.0, 1.0 - (progress - 0.66) / 0.34) : 1.0
+            let alpha = fadeIn * fadeOut * 0.96
+            guard alpha > 0.01 else { continue }
 
-            guard x > -30, x < size.width + 30, y > -40, y < size.height + 40 else { continue }
-
-            let progress = t / life
-            let fadeIn = min(1.0, t / 0.08)
-            let fadeOut = progress > 0.58 ? max(0.0, 1.0 - (progress - 0.58) / 0.42) : 1.0
-            let alpha = fadeIn * fadeOut * fadeOut
-
-            let angle = Angle.radians(p.phase + t * p.spinSpeed)
-            let tumble = max(0.22, abs(cos(p.phase + t * p.flipSpeed)))
+            let angle = p.rotation + p.angularVelocity * local
+            let tumble = cos(local * p.flutterFreq + p.flutterPhase)
+            let scaleY = max(0.20, abs(tumble))
+            // Subtle specular metallic shimmer peak when flat to viewer
+            let shimmer = tumble > 0.82 ? 1.0 : 0.0
 
             ctx.drawLayer { layer in
                 layer.opacity = alpha
                 layer.translateBy(x: x, y: y)
-                layer.rotate(by: angle)
-                layer.scaleBy(x: 1.0, y: tumble)
+                layer.rotate(by: .radians(angle))
+                layer.scaleBy(x: 1.0, y: scaleY)
+
+                let w = p.size
+                let h = p.size * p.aspect
+                let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+                let fillColor = shimmer > 0.5 ? Color.white.opacity(0.92) : p.color
 
                 switch p.kind {
                 case .ribbon:
-                    let rect = CGRect(x: -p.width / 2, y: -p.height / 2, width: p.width, height: p.height)
-                    layer.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(p.color))
-                case .dot:
-                    let r = p.width * 0.52
-                    let rect = CGRect(x: -r, y: -r, width: r * 2, height: r * 2)
-                    layer.fill(Path(ellipseIn: rect), with: .color(p.color))
+                    let path = Path(roundedRect: rect, cornerRadius: min(w, h) * 0.35)
+                    layer.fill(path, with: .color(fillColor))
                 case .diamond:
-                    let w = p.width * 0.65
-                    let h = p.height * 0.65
                     var path = Path()
-                    path.move(to: CGPoint(x: 0, y: -h))
-                    path.addLine(to: CGPoint(x: w, y: 0))
-                    path.addLine(to: CGPoint(x: 0, y: h))
-                    path.addLine(to: CGPoint(x: -w, y: 0))
+                    path.move(to: CGPoint(x: 0, y: -h * 0.68))
+                    path.addLine(to: CGPoint(x: w * 0.56, y: 0))
+                    path.addLine(to: CGPoint(x: 0, y: h * 0.68))
+                    path.addLine(to: CGPoint(x: -w * 0.56, y: 0))
                     path.closeSubpath()
-                    layer.fill(path, with: .color(p.color))
+                    layer.fill(path, with: .color(fillColor))
+                case .star:
+                    let path = starPath(radius: w * 0.62)
+                    layer.fill(path, with: .color(fillColor))
+                case .dot:
+                    let d = min(w, h) * 0.92
+                    let circle = CGRect(x: -d / 2, y: -d / 2, width: d, height: d)
+                    layer.fill(Path(ellipseIn: circle), with: .color(fillColor))
                 }
             }
         }
     }
 
-    private static func generateParticles(seed: UInt64) -> [Particle] {
-        var rng = SplitMix64(state: seed == 0 ? 0x1234_5678_9ABC_DEF0 : seed)
-        var out: [Particle] = []
-        out.reserveCapacity(92)
+    private func starPath(radius r: Double) -> Path {
+        let inner = r * 0.28
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: -r))
+        p.addQuadCurve(to: CGPoint(x: r, y: 0), control: CGPoint(x: inner, y: -inner))
+        p.addQuadCurve(to: CGPoint(x: 0, y: r), control: CGPoint(x: inner, y: inner))
+        p.addQuadCurve(to: CGPoint(x: -r, y: 0), control: CGPoint(x: -inner, y: inner))
+        p.addQuadCurve(to: CGPoint(x: 0, y: -r), control: CGPoint(x: -inner, y: -inner))
+        p.closeSubpath()
+        return p
+    }
 
-        // 3 coordinated starburst origins: left cannon, right cannon, and a delayed center crown pop.
-        let emitters: [(ox: CGFloat, oy: CGFloat, count: Int, minDeg: Double, maxDeg: Double, delay: Double)] = [
-            (0.28, 0.56, 34, -135, -35, 0.00),
-            (0.72, 0.56, 34, -145, -45, 0.06),
-            (0.50, 0.34, 24, -180, 180, 0.22),
+    private func fire(seed: UInt64) {
+        stopTask?.cancel()
+        var rng = SeededRNG(state: seed == 0 ? 0xCAFE_BABE : seed)
+        var created: [Particle] = []
+        created.reserveCapacity(148)
+
+        // Wave 1 (0.00s): Central radial firework starburst behind hero
+        for i in 0..<48 {
+            let angle = (Double(i) / 48.0) * 2.0 * .pi + rng.nextDouble(-0.14, 0.14)
+            let speed = rng.nextDouble(220, 560)
+            created.append(Particle(
+                originX: 0.50,
+                originY: 0.34,
+                vx: cos(angle) * speed,
+                vy: sin(angle) * speed - rng.nextDouble(60, 140),
+                gravity: rng.nextDouble(240, 380),
+                drag: rng.nextDouble(1.3, 2.0),
+                size: rng.nextDouble(5.5, 11.0),
+                aspect: rng.nextDouble(0.45, 0.95),
+                rotation: rng.nextDouble(0, .pi * 2),
+                angularVelocity: rng.nextDouble(-9, 9),
+                flutterFreq: rng.nextDouble(7, 14),
+                flutterPhase: rng.nextDouble(0, .pi * 2),
+                color: Self.palette[Int(rng.next() % UInt64(Self.palette.count))],
+                kind: Self.pickKind(rng: &rng),
+                delay: rng.nextDouble(0, 0.08),
+                lifetime: rng.nextDouble(2.3, 3.2)
+            ))
+        }
+
+        // Wave 2 (0.20s): Twin left & right celebration cannons sweeping inward
+        let cannons: [(ox: Double, oy: Double, minDeg: Double, maxDeg: Double)] = [
+            (0.08, 0.72, -74, -28),
+            (0.92, 0.72, -152, -106),
         ]
-
-        for emitter in emitters {
-            for _ in 0..<emitter.count {
-                let deg = rng.range(emitter.minDeg, emitter.maxDeg)
+        for c in cannons {
+            for _ in 0..<32 {
+                let deg = rng.nextDouble(c.minDeg, c.maxDeg)
                 let rad = deg * .pi / 180.0
-                let speed = CGFloat(rng.range(240, 620))
-                let kindIndex = Int(rng.next() % 10)
-                let kind: ShapeKind = kindIndex < 6 ? .ribbon : (kindIndex < 8 ? .diamond : .dot)
-                let color = palette[Int(rng.next() % UInt64(palette.count))]
-                let w = CGFloat(rng.range(5.5, 10.5))
-                let h = kind == .ribbon ? CGFloat(rng.range(3.2, 5.4)) : w
-
-                out.append(Particle(
-                    originX: emitter.ox + CGFloat(rng.range(-0.03, 0.03)),
-                    originY: emitter.oy + CGFloat(rng.range(-0.03, 0.03)),
+                let speed = rng.nextDouble(420, 760)
+                created.append(Particle(
+                    originX: c.ox,
+                    originY: c.oy,
                     vx: cos(rad) * speed,
                     vy: sin(rad) * speed,
-                    gravity: CGFloat(rng.range(260, 420)),
-                    drag: CGFloat(rng.range(1.6, 2.5)),
-                    width: w,
-                    height: h,
-                    color: color,
-                    kind: kind,
-                    spinSpeed: rng.range(-8.5, 8.5),
-                    flipSpeed: rng.range(4.0, 11.0),
-                    phase: rng.range(0, .pi * 2),
-                    driftAmp: CGFloat(rng.range(8, 26)),
-                    driftFreq: rng.range(2.2, 5.0),
-                    delay: emitter.delay + rng.range(0.0, 0.14)
+                    gravity: rng.nextDouble(290, 440),
+                    drag: rng.nextDouble(1.15, 1.85),
+                    size: rng.nextDouble(6.5, 12.5),
+                    aspect: rng.nextDouble(0.38, 0.78),
+                    rotation: rng.nextDouble(0, .pi * 2),
+                    angularVelocity: rng.nextDouble(-10, 10),
+                    flutterFreq: rng.nextDouble(6, 15),
+                    flutterPhase: rng.nextDouble(0, .pi * 2),
+                    color: Self.palette[Int(rng.next() % UInt64(Self.palette.count))],
+                    kind: (rng.next() % 3 == 0) ? .star : .ribbon,
+                    delay: 0.20 + rng.nextDouble(0, 0.14),
+                    lifetime: rng.nextDouble(2.4, 3.35)
                 ))
             }
         }
-        return out
+
+        // Wave 3 (0.48s): Upper prismatic gold & coral sparkle shower
+        for _ in 0..<36 {
+            let angle = rng.nextDouble(0, .pi * 2)
+            let speed = rng.nextDouble(140, 380)
+            created.append(Particle(
+                originX: rng.nextDouble(0.28, 0.72),
+                originY: rng.nextDouble(0.18, 0.34),
+                vx: cos(angle) * speed,
+                vy: sin(angle) * speed - 80,
+                gravity: rng.nextDouble(170, 270),
+                drag: rng.nextDouble(1.5, 2.3),
+                size: rng.nextDouble(5.0, 9.5),
+                aspect: 1.0,
+                rotation: rng.nextDouble(0, .pi * 2),
+                angularVelocity: rng.nextDouble(-6, 6),
+                flutterFreq: rng.nextDouble(8, 16),
+                flutterPhase: rng.nextDouble(0, .pi * 2),
+                color: Self.palette[Int(rng.next() % UInt64(Self.palette.count))],
+                kind: (rng.next() % 2 == 0) ? .star : .diamond,
+                delay: 0.46 + rng.nextDouble(0, 0.18),
+                lifetime: rng.nextDouble(2.1, 3.1)
+            ))
+        }
+
+        particles = created
+        burstStart = Date()
+        active = true
+
+        stopTask = Task {
+            try? await Task.sleep(for: .seconds(Self.duration + 0.1))
+            guard !Task.isCancelled else { return }
+            active = false
+        }
     }
 
-    private struct SplitMix64 {
+    private static func pickKind(rng: inout SeededRNG) -> Kind {
+        switch rng.next() % 10 {
+        case 0...4: .ribbon
+        case 5...6: .star
+        case 7...8: .diamond
+        default: .dot
+        }
+    }
+
+    private struct SeededRNG {
         var state: UInt64
         mutating func next() -> UInt64 {
             state &+= 0x9E37_79B9_7F4A_7C15
@@ -214,11 +289,9 @@ struct ConfettiCelebrationView: View {
             z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
             return z ^ (z >> 31)
         }
-        mutating func unit() -> Double {
-            Double(next() >> 11) / Double(1 << 53)
-        }
-        mutating func range(_ lo: Double, _ hi: Double) -> Double {
-            lo + (hi - lo) * unit()
+        mutating func nextDouble(_ low: Double, _ high: Double) -> Double {
+            let unit = Double(next() & 0x001F_FFFF_FFFF_FFFF) / Double(0x0020_0000_0000_0000)
+            return low + (high - low) * unit
         }
     }
 }

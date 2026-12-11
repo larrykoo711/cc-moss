@@ -67,8 +67,8 @@ struct WelcomeView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static let size = CGSize(width: 880, height: 620)
-    static let leftWidth: CGFloat = 456
+    static let size = CGSize(width: 960, height: 640)
+    static let leftWidth: CGFloat = 432
 
     init(model: AppModel, start: WelcomeFlow.Step = .welcome, plan: InstallPlan? = nil,
          agent: AgentKind? = nil, mode: MossMode? = nil, fullDiskAccess: Grant = .unknown,
@@ -129,18 +129,43 @@ struct WelcomeView: View {
         )
     }
 
+    private var activeMood: WelcomeMood {
+        switch subflow {
+        case .none:
+            WelcomeMood.forStep(flow.step, mode: selectedMode)
+        case .hostSetup:
+            .hostSubflow
+        case .slackSetup:
+            .slackSubflow
+        }
+    }
+
+    private var isCenteredHeroStep: Bool {
+        flow.step == .welcome || flow.step == .done
+    }
+
+    private var stepShortName: String {
+        switch flow.step {
+        case .welcome: L.t("Overview", "概览")
+        case .tools: L.t("Connect Terminal", "连接终端")
+        case .assistant: L.t("Assistant & Mode", "助手与模式")
+        case .workspace: L.t("Workspace", "工作区")
+        case .shortcut: L.t("Global Shortcut", "全局快捷键")
+        case .startup: L.t("Alerts & Startup", "提醒与自启")
+        case .mo: L.t("Desktop Companion", "桌面小莫")
+        case .done: L.t("Ready", "一切就绪")
+        }
+    }
+
     var body: some View {
         ZStack {
+            WelcomeAtmosphericBackdrop(mood: activeMood, live: live)
+
             switch subflow {
             case .none:
-                HStack(spacing: 0) {
-                    left
-                        .frame(width: Self.leftWidth)
-                    stage
-                        .padding(14)
-                }
-                .frame(width: Self.size.width, height: Self.size.height)
-                .transition(subflowTransition)
+                welcomeMainCanvas
+                    .frame(width: Self.size.width, height: Self.size.height)
+                    .transition(subflowTransition)
 
             case .hostSetup:
                 HostModeSetupSheet(
@@ -150,6 +175,7 @@ struct WelcomeView: View {
                     standalone: true,
                     deferBackgroundService: firstRunLocked,
                     embeddedBreadcrumbTitle: L.t("Welcome", "欢迎引导"),
+                    wideCanvas: true,
                     refreshToken: hostRefreshTick,
                     hostWindowProvider: { WelcomeWindow.currentWindow },
                     onOpenSlack: { ownerId in
@@ -177,6 +203,7 @@ struct WelcomeView: View {
                     model: model,
                     initialOwnerId: initialOwnerId,
                     embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                    wideCanvas: true,
                     hostWindowProvider: { WelcomeWindow.currentWindow },
                     onCancel: {
                         returnToHostFromSlack(refresh: false)
@@ -197,7 +224,6 @@ struct WelcomeView: View {
         // you chose stay (the window doesn't rebuild the whole view).
         .id(LanguageState.shared.lang)
         .frame(width: Self.size.width, height: Self.size.height)
-        .background(Theme.surface(scheme).opacity(1))
         .focusEffectDisabled()
         .scaleEffect(appeared ? 1 : 0.96)
         .opacity(appeared ? 1 : 0)
@@ -258,73 +284,261 @@ struct WelcomeView: View {
         .onAppear { if live { WelcomeWindow.onShortcut = { triedIt() } } }
     }
 
-    // MARK: - Left: words and choices
+    // MARK: - Raycast-Craft Full-Canvas Main Welcome Shell
 
-    private var left: some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private var welcomeMainCanvas: some View {
+        VStack(spacing: 0) {
+            topUtilityBar
+
+            Group {
+                if isCenteredHeroStep {
+                    centeredHeroContent
+                } else {
+                    splitStepContent
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            WelcomeFloatingDock(
+                flow: flow,
+                stepSubtitle: L.t(
+                    "Step \(flow.progress.0) of \(flow.progress.1) · \(stepShortName)",
+                    "第 \(flow.progress.0) / \(flow.progress.1) 步 · \(stepShortName)"
+                ),
+                onJumpToStep: { target in
+                    move(forward: target.rawValue > flow.step.rawValue) { f in
+                        while f.step != target {
+                            if target.rawValue < f.step.rawValue, f.canGoBack {
+                                f.back()
+                            } else if target.rawValue > f.step.rawValue {
+                                f.next()
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+            ) {
+                dockActions
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private var topUtilityBar: some View {
+        HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Continuum(phase: 0.25)
                     .stroke(style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
                     .foregroundStyle(Theme.brand)
-                    .frame(width: 20, height: 20)
-                Text("cc-moss").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                LanguageSwitch(client: model.client)
-                    .padding(.trailing, 10)
-                if flow.step != .done, !firstRunLocked {
-                    Button(L.t("Skip", "跳过")) { close(openPanel: false) }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                        .handCursor()
-                }
+                    .frame(width: 18, height: 18)
+                Text("cc-moss")
+                    .font(.system(size: 13, weight: .semibold))
             }
-            .padding(.top, isCompactStartup ? 24 : 32)
-            WelcomeSegmentedProgress(flow: flow)
-                .padding(.top, 14)
+
             if isRestartRepair {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(Theme.amber)
                         .frame(width: 6, height: 6)
-                    Text(L.t("Startup check: finish setup below to continue",
+                    Text(L.t("Startup check · finish setup to continue",
                              "启动自检未通过 · 完成以下配置后即可进入"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Theme.amberText(scheme))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
-                .padding(.top, 12)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.11)))
+                .padding(.leading, 8)
             }
-            Spacer(minLength: isCompactStartup ? 10 : 20)
-            VStack(alignment: .leading, spacing: isCompactStartup ? 10 : 14) {
+
+            Spacer(minLength: 8)
+
+            LanguageSwitch(client: model.client)
+
+            if flow.step != .done, !firstRunLocked {
+                Button(L.t("Skip", "跳过")) { close(openPanel: false) }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 6)
+                    .handCursor()
+            }
+        }
+        .padding(.leading, 76)
+        .padding(.trailing, 20)
+        .frame(height: 44)
+    }
+
+    /// Full-bleed centered hero layout for `.welcome` (grand entry) and `.done` (celebration finale).
+    private var centeredHeroContent: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 8)
+
+            WelcomeStage(
+                step: flow.step,
+                dark: scheme == .dark,
+                hits: shortcutHits,
+                shortcut: shortcut,
+                ready: plan?.isReady == true,
+                agent: selectedAgent,
+                mode: selectedMode,
+                still: live ? nil : 2.0
+            )
+            .id(flow.step)
+            .frame(maxWidth: 680)
+            .frame(height: flow.step == .welcome ? 250 : 230)
+            .scaleEffect(shown ? 1 : 0.92)
+            .opacity(shown ? 1 : 0)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if flow.step == .done, !primaryStepBlocked {
+                    WelcomeSound.finish()
+                    celebrationBurst += 1
+                }
+            }
+
+            VStack(spacing: 10) {
                 Text(copy.eyebrow)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.16 : 0.10)))
+                    .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.28), lineWidth: 0.6))
                     .rise(shown, order: 0, forward: forward)
+
                 Text(copy.title)
-                    .font(.system(size: 27, weight: .bold))
+                    .font(.system(size: 31, weight: .bold))
+                    .tracking(-0.4)
+                    .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .rise(shown, order: 1, forward: forward)
+
                 Text(copy.body)
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
-                    .lineSpacing(3.5)
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 540)
                     .fixedSize(horizontal: false, vertical: true)
                     .rise(shown, order: 2, forward: forward)
-                controls
-                    .padding(.top, isCompactStartup ? 4 : 8)
-                    .rise(shown, order: 3, forward: forward)
+
+                if flow.step == .welcome {
+                    welcomeCapabilityStrip
+                        .padding(.top, 8)
+                        .rise(shown, order: 3, forward: forward)
+                } else {
+                    doneSummary
+                        .frame(maxWidth: 500)
+                        .padding(.top, 6)
+                        .rise(shown, order: 3, forward: forward)
+                }
             }
             .id(flow.step)
-            Spacer(minLength: isCompactStartup ? 12 : 22)
-            footer
-                .padding(.bottom, isCompactStartup ? 22 : 28)
+            .padding(.horizontal, 36)
+
+            Spacer(minLength: 14)
         }
-        .padding(.horizontal, 36)
+    }
+
+    private var welcomeCapabilityStrip: some View {
+        let dark = scheme == .dark
+        return HStack(spacing: 10) {
+            HStack(spacing: 5) {
+                BrandGlyphMark(glyph: .claude, size: 12)
+                Text("Claude Code")
+            }
+            Text("·").opacity(0.35)
+            HStack(spacing: 5) {
+                BrandGlyphMark(glyph: .agy, size: 12)
+                Text("Antigravity")
+            }
+            Text("·").opacity(0.35)
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(L.t("Reboot-proof", "断电自恢复"))
+            }
+            Text("·").opacity(0.35)
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(L.t("24/7 Moss Host", "24/7 Moss 主人"))
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 16)
+        .frame(height: 32)
+        .background(Capsule().fill(.ultraThinMaterial))
+        .background(Capsule().fill(Theme.raised(scheme).opacity(dark ? 0.50 : 0.78)))
+        .overlay(
+            Capsule().strokeBorder(
+                LinearGradient(
+                    colors: dark
+                        ? [Color.white.opacity(0.18), Color.white.opacity(0.05)]
+                        : [Color.white, Color.black.opacity(0.07)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.8
+            )
+        )
+        .shadow(color: .black.opacity(dark ? 0.22 : 0.06), radius: 10, y: 3)
+    }
+
+    /// Balanced 2-column split layout for interactive configuration steps (2–7):
+    /// Left 432px narrative + glass controls, Right ~476px elevated visual stage card.
+    private var splitStepContent: some View {
+        HStack(spacing: 18) {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: isCompactStartup ? 10 : 14) {
+                    Text(copy.eyebrow)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.16 : 0.10)))
+                        .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.26), lineWidth: 0.5))
+                        .rise(shown, order: 0, forward: forward)
+
+                    Text(copy.title)
+                        .font(.system(size: 25, weight: .bold))
+                        .tracking(-0.3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .rise(shown, order: 1, forward: forward)
+
+                    Text(copy.body)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(3.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .rise(shown, order: 2, forward: forward)
+
+                    controls
+                        .padding(.top, isCompactStartup ? 2 : 6)
+                        .rise(shown, order: 3, forward: forward)
+                }
+                .id(flow.step)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, minHeight: 494, alignment: .leading)
+            }
+            .scrollIndicators(.never)
+            .frame(width: Self.leftWidth)
+
+            stage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
+        .padding(.bottom, 12)
     }
 
     private struct Copy {
@@ -824,19 +1038,19 @@ struct WelcomeView: View {
     }
 
     private var doneSummary: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .center, spacing: 10) {
             HStack(spacing: 8) {
                 MossIdentityPill(backend: selectedAgent, mode: selectedMode)
                 if shortcut != .none {
                     Text(shortcut.display)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)))
+                            .fill(scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)))
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5))
+                            .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.06), lineWidth: 0.5))
                 }
             }
             if live, firstRunLocked {
@@ -1126,22 +1340,53 @@ struct WelcomeView: View {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.55)) { shortcutHits += 1 }
     }
 
-    // MARK: - Footer
+    // MARK: - Floating Dock Actions
 
-    private var footer: some View {
-        // Back on the left, the choices on the right; where you are shows
-        // above the title (4/8), so no dots here to crowd the button.
+    private var dockActions: some View {
         HStack(spacing: 10) {
             if flow.canGoBack, flow.step != .done {
-                Button(L.t("Back", "上一步")) { move(forward: false) { $0.back() } }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .font(.system(size: 13))
+                Button {
+                    move(forward: false) { $0.back() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(L.t("Back", "上一步"))
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
                     .foregroundStyle(.secondary)
-                    .fixedSize()
-                    .handCursor()
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .background(Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressStyle())
+                .focusable(false)
+                .handCursor()
             }
-            Spacer(minLength: 6)
+
+            if flow.step == .done, !primaryStepBlocked {
+                Button {
+                    WelcomeSound.finish()
+                    celebrationBurst += 1
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(L.t("Celebrate", "再放烟花"))
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 34)
+                    .background(Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressStyle())
+                .focusable(false)
+                .handCursor()
+            }
+
             if flow.step == .done, selectedMode == .host, !firstRunLocked {
                 SoftButton(title: L.t("Connect Slack…", "连接 Slack…"),
                            icon: "bubble.left.and.bubble.right") {
@@ -1152,13 +1397,15 @@ struct WelcomeView: View {
                 Button(L.t("Later", "以后再说")) { move(forward: true) { $0.skipStep() } }
                     .buttonStyle(.plain)
                     .focusable(false)
-                    .font(.system(size: 13))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
                     .fixedSize()
                     .handCursor()
                     .transition(.opacity)
             }
-            BigButton(title: primaryTitle, icon: primaryIcon, busy: connecting || asking || launching) {
+
+            WelcomeStandoutButton(title: primaryTitle, icon: primaryIcon, busy: connecting || asking || launching) {
                 if let p = pending {
                     doPending(p)
                 } else if flow.step == .done {
@@ -1293,41 +1540,23 @@ struct WelcomeView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finish(openPanel) }
     }
 
-    // MARK: - Right: the stage
+    // MARK: - Right: Glass Showcase Stage
 
     private var stage: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(LinearGradient(colors: stageColors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .animation(.easeInOut(duration: 0.5), value: flow.step)
-            WelcomeStage(step: flow.step, dark: scheme == .dark, hits: shortcutHits,
-                         shortcut: shortcut, ready: plan?.isReady == true,
-                         agent: selectedAgent, mode: selectedMode,
-                         still: live ? nil : 2.0)
-                .id(flow.step)
-                .scaleEffect(shown ? 1 : 0.94)
-                .opacity(shown ? 1 : 0)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline(scheme)))
-    }
-
-    private var stageColors: [Color] {
-        let dark = scheme == .dark
-        func c(_ r: Double, _ g: Double, _ b: Double) -> Color {
-            dark ? Color(red: r * 0.32, green: g * 0.32, blue: b * 0.36) : Color(red: r, green: g, blue: b)
-        }
-        switch flow.step {
-        case .welcome, .done: return [c(1.0, 0.86, 0.80), c(0.99, 0.94, 0.90)]
-        case .tools: return [c(0.86, 0.90, 1.0), c(0.94, 0.96, 1.0)]
-        case .assistant:
-            return selectedMode == .host
-                ? [c(1.0, 0.87, 0.82), c(0.99, 0.95, 0.92)]
-                : [c(0.87, 0.92, 0.99), c(0.95, 0.97, 1.0)]
-        case .workspace: return [c(0.99, 0.92, 0.80), c(1.0, 0.96, 0.91)]
-        case .shortcut: return [c(0.90, 0.86, 1.0), c(0.96, 0.94, 1.0)]
-        case .startup: return [c(1.0, 0.87, 0.87), c(1.0, 0.94, 0.93)]
-        case .mo: return [c(0.82, 0.95, 0.91), c(0.92, 0.98, 0.96)]
+        WelcomeGlassStageCard(accent: activeMood.primary, cornerRadius: 20) {
+            WelcomeStage(
+                step: flow.step,
+                dark: scheme == .dark,
+                hits: shortcutHits,
+                shortcut: shortcut,
+                ready: plan?.isReady == true,
+                agent: selectedAgent,
+                mode: selectedMode,
+                still: live ? nil : 2.0
+            )
+            .id(flow.step)
+            .scaleEffect(shown ? 1 : 0.94)
+            .opacity(shown ? 1 : 0)
         }
     }
 }
@@ -1395,18 +1624,35 @@ private struct BigButton: View {
     }
 }
 
-/// A soft card around a choice.
+/// A tactile glass choice card adapted for the atmospheric Welcome canvas.
 private struct ChoiceCard<Content: View>: View {
-    var padding: CGFloat = 12
+    var padding: CGFloat = 13
     @ViewBuilder let content: () -> Content
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let dark = scheme == .dark
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.035)))
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(dark ? Color.white.opacity(0.055) : Color.white.opacity(0.76))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: dark
+                                ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
+                                : [Color.white, Color.black.opacity(0.07)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.8
+                    )
+            )
+            .shadow(color: .black.opacity(dark ? 0.16 : 0.04), radius: 8, y: 2)
     }
 }
 

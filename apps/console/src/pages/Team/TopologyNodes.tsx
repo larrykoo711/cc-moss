@@ -23,6 +23,7 @@ import { CcMossIcon } from '../../components/CcMossIcon'
 import { StatusPill } from '../../components/larry-ui'
 import { sessionStatusMeta } from './sessionStatus'
 import type {
+  DirectFleetNodeData,
   MossKubeNodeData,
   OrphanPoolNodeData,
   OwnerNodeData,
@@ -484,6 +485,55 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
   )
 })
 
+export const DirectFleetNode = memo(function DirectFleetNode({
+  data,
+}: NodeProps & { data: DirectFleetNodeData }) {
+  const { managerName, count, busyCount, runningCount, dimmed } = data
+  return (
+    <div
+      data-slot="topology-direct-fleet-node"
+      className={[
+        'h-full w-full rounded-[var(--r-panel)] border border-moss-border/75 bg-moss-soft/15 transition-opacity duration-150',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle
+        id="top"
+        type="target"
+        position={Position.Top}
+        className="!size-2 !border-card !bg-moss"
+      />
+      <div className="flex h-[50px] items-center justify-between gap-3 border-b border-moss-border/60 bg-moss-soft/35 px-4 rounded-t-[var(--r-panel)]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-moss-border bg-card text-moss-ink">
+            <RiLayoutGrid2Line className="size-3.5" aria-hidden="true" />
+          </span>
+          <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-foreground">
+            <span>{managerName} 直属编队</span>
+            <span className="inline-flex items-center rounded-full border border-moss-border bg-card px-2 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-moss-ink">
+              {count}
+            </span>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2 text-[11px] font-medium tabular-nums text-muted-foreground">
+          {busyCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-2 py-0.5 text-primary">
+              <span className="size-1.5 rounded-full bg-primary" />
+              忙碌 {busyCount}
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1 rounded-full border border-border-control bg-card px-2 py-0.5 text-foreground">
+            <span className="size-1.5 rounded-full bg-moss" />
+            运行中 {runningCount}
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+})
+
 export const OrphanPoolNode = memo(function OrphanPoolNode({
   data,
   selected,
@@ -532,6 +582,7 @@ export const TOPOLOGY_NODE_TYPES: NodeTypes = {
   owner: OwnerNode as NodeTypes['owner'],
   moss: MossKubeNode as NodeTypes['moss'],
   session: SessionAgentNode as NodeTypes['session'],
+  directFleet: DirectFleetNode as NodeTypes['directFleet'],
   orphanPool: OrphanPoolNode as NodeTypes['orphanPool'],
   slackChannel: SlackChannelNode as NodeTypes['slackChannel'],
   slackColleague: SlackColleagueNode as NodeTypes['slackColleague'],

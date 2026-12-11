@@ -2,9 +2,10 @@ import AppKit
 import MossKit
 import SwiftUI
 
-/// The right half of the welcome: one small, quietly moving scene per step,
-/// drawn from the app's own pieces (Mo, the icon, keycaps, a notification).
-/// Still under Reduce Motion.
+/// The visual showcase stage for each Welcome step: combines bespoke transparent
+/// 3D glass artwork (`WelcomeArtwork`), ambient studio lighting, and live
+/// interactive macOS components (keycaps, menu bar notifications, Mo pet).
+/// Still under Reduce Motion or off-screen screenshot rendering.
 struct WelcomeStage: View {
     let step: WelcomeFlow.Step
     let dark: Bool
@@ -33,9 +34,7 @@ struct WelcomeStage: View {
 
     var body: some View {
         TimelineView(.animation(paused: reduceMotion || still != nil)) { context in
-            // Under Reduce Motion: a moment after every entrance, held still.
             let t = still ?? (reduceMotion ? 2.0 : context.date.timeIntervalSince(start))
-            // Seconds since the last success (screenshots: just after one).
             let sinceHit = still != nil ? (hits > 0 ? 0.6 : .infinity)
                 : hitAt.map { context.date.timeIntervalSince($0) } ?? .infinity
             scene(t, sinceHit: sinceHit)
@@ -57,134 +56,152 @@ struct WelcomeStage: View {
         }
     }
 
-    // MARK: Scenes
+    // MARK: - Scenes
 
-    /// Mo, bobbing, with the three things it tells you floating round it,
-    /// plus subtle Claude Code & Antigravity marks underneath.
+    /// Bespoke obsidian-glass Continuum monolith with floating glass status pills.
     private func welcome(_ t: Double) -> some View {
-        let s: ColorScheme = dark ? .dark : .light
-        return ZStack {
-            LayerPet(pose: .happy, size: 118, dark: dark)
-                .offset(y: -10 + sin(t * 1.6) * 5)
+        ZStack {
+            WelcomeTwinkleSparkles(tint: Theme.brand, t: t)
+            WelcomeArtImage(
+                artwork: .hero,
+                maxWidth: 230,
+                maxHeight: 206,
+                glowColor: Theme.brand,
+                glowRadius: 54,
+                floatAmplitude: 6,
+                t: t
+            )
             chip(L.t("Busy", "在忙"), icon: "waveform", tint: Theme.brand)
-                .offset(x: -108, y: -96 + sin(t * 1.3) * 4)
-                .entrance(t, after: 0.3)
+                .offset(x: -148, y: -74 + sin(t * 1.3) * 4)
+                .entrance(t, after: 0.25)
             chip(L.t("Waiting for you", "在等你"), icon: "bubble.left.fill", tint: Theme.amber)
-                .offset(x: 102, y: -48 + sin(t * 1.1 + 1) * 4)
-                .entrance(t, after: 0.55)
-            chip(L.t("Stopped", "断了"), icon: "arrow.counterclockwise", tint: Theme.red)
-                .offset(x: -84, y: 78 + sin(t * 1.2 + 2) * 4)
-                .entrance(t, after: 0.8)
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    BrandGlyphMark(glyph: .claude, size: 12)
-                    Text("Claude Code")
-                }
-                Text("·").opacity(0.45)
-                HStack(spacing: 5) {
-                    BrandGlyphMark(glyph: .agy, size: 12)
-                    Text("Antigravity")
-                }
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(Capsule().fill(Theme.raised(s).opacity(0.92)))
-            .overlay(Capsule().strokeBorder(Theme.hairline(s), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
-            .offset(y: 158)
-            .entrance(t, after: 0.95)
+                .offset(x: 152, y: -32 + sin(t * 1.1 + 1) * 4)
+                .entrance(t, after: 0.45)
+            chip(L.t("Auto-recovered", "断了可找回"), icon: "arrow.counterclockwise", tint: Color.green)
+                .offset(x: -124, y: 72 + sin(t * 1.2 + 2) * 4)
+                .entrance(t, after: 0.65)
         }
     }
 
-    /// The terminal and cc-moss, joined by a line that dots travel along.
+    /// Bespoke terminal-to-core energy bridge artwork + live ready status pill.
     private func tools(_ t: Double) -> some View {
-        HStack(spacing: 0) {
-            IconTile(symbol: "terminal", colors: [Color(white: 0.30), Color(white: 0.12)], size: 74)
-                .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+        let s: ColorScheme = dark ? .dark : .light
+        return VStack(spacing: 22) {
             ZStack {
-                Capsule().fill(Color.primary.opacity(0.1)).frame(height: 3)
-                GeometryReader { g in
-                    ForEach(0..<3, id: \.self) { i in
-                        let p = ((t * 0.6 + Double(i) / 3).truncatingRemainder(dividingBy: 1))
-                        Circle()
-                            .fill(ready ? Color.green : Theme.brand)
-                            .frame(width: 7, height: 7)
-                            .position(x: g.size.width * p, y: g.size.height / 2)
-                            .opacity(sin(p * .pi))
-                    }
-                }
+                WelcomeTwinkleSparkles(
+                    tint: ready ? Color.green : Theme.brand,
+                    t: t
+                )
+                .scaleEffect(0.85)
+                WelcomeArtImage(
+                    artwork: .tools,
+                    maxWidth: 376,
+                    maxHeight: 210,
+                    glowColor: ready ? Color.green : Theme.brand,
+                    glowRadius: 48,
+                    floatAmplitude: 5,
+                    t: t
+                )
             }
-            .frame(width: 110, height: 12)
-            ZStack(alignment: .topTrailing) {
-                AppIconTile(size: 74)
-                if ready {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.white, Color.green)
-                        .offset(x: 8, y: -8)
-                        .transition(.scale.combined(with: .opacity))
-                }
+            .frame(height: 224)
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(ready ? Color.green : Theme.brand)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: (ready ? Color.green : Theme.brand).opacity(0.8), radius: 5)
+                Text(ready
+                     ? L.t("Terminal hooks & tmux bridge active", "终端监听与 tmux 桥接已就绪")
+                     : L.t("Ready to connect hooks, skills & tmux", "一键接通监听、技能与断线恢复"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ready ? Theme.okText(s) : .secondary)
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.55), value: ready)
+            .padding(.horizontal, 14)
+            .frame(height: 32)
+            .background(Capsule().fill(Theme.raised(s).opacity(dark ? 0.72 : 0.92)))
+            .overlay(
+                Capsule().strokeBorder(
+                    ready ? Color.green.opacity(0.32) : Theme.hairline(s),
+                    lineWidth: 0.8
+                )
+            )
+            .shadow(color: .black.opacity(dark ? 0.22 : 0.06), radius: 8, y: 3)
+            .animation(.spring(response: 0.35, dampingFraction: 0.72), value: ready)
         }
     }
 
-    /// Chosen assistant + calm contrast between Steward (sandboxed workspace shield)
-    /// and Host (24/7 Mac + Slack remote pulse).
+    /// Chosen assistant + bespoke 3D glass contrast between Steward (obsidian glass shield)
+    /// and Host (anodized workstation + luminous halo rings + Slack remote badge).
     private func assistant(_ t: Double) -> some View {
         let s: ColorScheme = dark ? .dark : .light
         let isHost = mode == .host
         return VStack(spacing: 18) {
             ZStack {
                 if isHost {
-                    HStack(spacing: 0) {
-                        ZStack(alignment: .bottomTrailing) {
-                            IconTile(symbol: "macmini",
-                                     colors: [Color(white: dark ? 0.34 : 0.28), Color(white: dark ? 0.18 : 0.14)],
-                                     size: 68)
-                                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
-                            BrandTile(agent, size: 28)
-                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Theme.raised(s), lineWidth: 2))
-                                .offset(x: 6, y: 6)
-                        }
-                        ZStack {
-                            Capsule().fill(MossModeTone.hostBorder(s)).frame(height: 3)
-                            GeometryReader { g in
-                                ForEach(0..<3, id: \.self) { i in
-                                    let p = ((t * 0.55 + Double(i) / 3).truncatingRemainder(dividingBy: 1))
-                                    Circle()
-                                        .fill(Theme.brand)
-                                        .frame(width: 7, height: 7)
-                                        .position(x: g.size.width * p, y: g.size.height / 2)
-                                        .opacity(sin(p * .pi))
-                                }
-                            }
-                        }
-                        .frame(width: 96, height: 12)
-                        BrandTile(.slack, size: 58)
-                            .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                    ZStack {
+                        WelcomeTwinkleSparkles(
+                            tint: Theme.brand,
+                            secondaryTint: Color(red: 0.54, green: 0.48, blue: 1.0),
+                            t: t
+                        )
+                        .scaleEffect(0.85)
+                        WelcomeArtImage(
+                            artwork: .hostMac,
+                            maxWidth: 316,
+                            maxHeight: 220,
+                            glowColor: Theme.brand,
+                            glowRadius: 50,
+                            floatAmplitude: 5.5,
+                            t: t
+                        )
+                        // Floating orbiting brand tokens
+                        BrandTile(agent, size: 36)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(dark ? 0.20 : 0.85), lineWidth: 1.2)
+                            )
+                            .shadow(color: .black.opacity(0.24), radius: 10, y: 5)
+                            .offset(x: -132, y: -74 + sin(t * 1.3 + 0.6) * 4)
+                        BrandTile(.slack, size: 36)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(dark ? 0.20 : 0.85), lineWidth: 1.2)
+                            )
+                            .shadow(color: .black.opacity(0.24), radius: 10, y: 5)
+                            .offset(x: 136, y: 62 + sin(t * 1.2 + 1.8) * 4)
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 } else {
-                    HStack(spacing: 18) {
-                        BrandTile(agent, size: 68)
-                            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                        IconTile(symbol: "shield.lefthalf.filled",
-                                 colors: [Color(red: 0.36, green: 0.52, blue: 0.88),
-                                          Color(red: 0.24, green: 0.38, blue: 0.76)],
-                                 size: 56)
-                            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                    ZStack {
+                        WelcomeTwinkleSparkles(
+                            tint: Color(red: 0.32, green: 0.58, blue: 1.0),
+                            secondaryTint: Theme.brand,
+                            t: t
+                        )
+                        .scaleEffect(0.85)
+                        WelcomeArtImage(
+                            artwork: .stewardShield,
+                            maxWidth: 238,
+                            maxHeight: 224,
+                            glowColor: Color(red: 0.26, green: 0.54, blue: 1.0),
+                            glowRadius: 50,
+                            floatAmplitude: 5.5,
+                            t: t
+                        )
+                        BrandTile(agent, size: 40)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(dark ? 0.22 : 0.90), lineWidth: 1.5)
+                            )
+                            .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
+                            .offset(x: 108, y: 68 + sin(t * 1.35) * 4)
                     }
-                    .offset(y: sin(t * 1.4) * 3)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
-            .frame(height: 92)
+            .frame(height: 236)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 7) {
                 HStack(spacing: 6) {
                     BrandGlyphMark(glyph: agent.brandGlyph, size: 12)
                     Text(agent.displayName)
@@ -195,31 +212,54 @@ struct WelcomeStage: View {
                 .foregroundStyle(isHost ? AnyShapeStyle(MossModeTone.hostInk(s)) : AnyShapeStyle(.primary))
                 .padding(.horizontal, 14)
                 .frame(height: 30)
-                .background(Capsule().fill(isHost ? MossModeTone.hostFill(s) : Theme.raised(s)))
+                .background(Capsule().fill(isHost ? MossModeTone.hostFill(s) : Theme.raised(s).opacity(dark ? 0.78 : 0.94)))
                 .overlay(Capsule().strokeBorder(isHost ? MossModeTone.hostBorder(s) : Theme.hairline(s), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                .shadow(color: .black.opacity(dark ? 0.20 : 0.06), radius: 8, y: 3)
 
                 Text(isHost
-                     ? L.t("Remote control via Slack · ideal for 24/7 Macs",
-                           "支持 Slack 远程协同 · 适合常开 Mac")
-                     : L.t("Watches sessions · asks before acting",
-                           "照看会话 · 动手前先征求同意"))
+                     ? L.t("24/7 Mac control via Slack · auto-recover sessions",
+                           "Slack 远程协同 · 适合 24/7 常开主机")
+                     : L.t("Calm guardian · always asks before acting",
+                           "专注照看会话 · 动手前先征求你的同意"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             }
         }
-        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: mode)
-        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: agent)
+        .animation(.spring(response: 0.42, dampingFraction: 0.84), value: mode)
+        .animation(.spring(response: 0.34, dampingFraction: 0.85), value: agent)
     }
 
-    /// Your folder, named, with its full path under it and sessions
-    /// settling into it one by one.
+    /// Bespoke translucent amber-coral 3D glass folder with animated session pills
+    /// settling gently into the workspace.
     private func workspace(_ t: Double) -> some View {
-        ZStack {
-            VStack(spacing: 8) {
-                Spacer().frame(height: 200)
+        let s: ColorScheme = dark ? .dark : .light
+        return VStack(spacing: 16) {
+            ZStack {
+                WelcomeArtImage(
+                    artwork: .workspace,
+                    maxWidth: 274,
+                    maxHeight: 204,
+                    glowColor: Color(red: 0.96, green: 0.58, blue: 0.18),
+                    glowRadius: 48,
+                    floatAmplitude: 4.5,
+                    t: t
+                )
+                .offset(y: 16)
+
+                ForEach(0..<3, id: \.self) { i in
+                    let cycle = 3.2
+                    let p = ((t + Double(i) * cycle / 3).truncatingRemainder(dividingBy: cycle)) / cycle
+                    chip(Self.demoNames[i], icon: "bubble.left.fill", tint: Theme.brand)
+                        .scaleEffect(1 - p * 0.42)
+                        .offset(x: CGFloat(i - 1) * 76 * (1 - p), y: -128 + p * 126)
+                        .opacity(p < 0.15 ? p / 0.15 : (p < 0.82 ? 1 : (1 - p) / 0.18))
+                }
+            }
+            .frame(height: 236)
+
+            VStack(spacing: 6) {
                 Text(workspace.isEmpty ? L.t("The folder you used last", "上次用的目录") : (workspace as NSString).lastPathComponent)
                     .font(.system(size: 15, weight: .semibold))
                 if !workspace.isEmpty {
@@ -227,36 +267,22 @@ struct WelcomeStage: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .padding(.horizontal, 10)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(Theme.raised(dark ? .dark : .light).opacity(0.8)))
-                        .frame(maxWidth: 300)
+                        .background(Capsule().fill(Theme.raised(s).opacity(dark ? 0.72 : 0.92)))
+                        .overlay(Capsule().strokeBorder(Theme.hairline(s), lineWidth: 0.6))
+                        .frame(maxWidth: 340)
                         .transition(.opacity)
                 }
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.8), value: workspace)
-            Image(systemName: "folder.fill")
-                .font(.system(size: 120))
-                .foregroundStyle(LinearGradient(colors: [Color(red: 1.0, green: 0.78, blue: 0.35), Color(red: 0.96, green: 0.62, blue: 0.20)],
-                                                startPoint: .top, endPoint: .bottom))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
-            ForEach(0..<3, id: \.self) { i in
-                let cycle = 3.0
-                let p = ((t + Double(i) * cycle / 3) .truncatingRemainder(dividingBy: cycle)) / cycle
-                chip(Self.demoNames[i], icon: "bubble.left.fill", tint: Theme.brand)
-                    .scaleEffect(1 - p * 0.5)
-                    .offset(x: CGFloat(i - 1) * 60 * (1 - p), y: -150 + p * 150)
-                    .opacity(p < 0.85 ? 1 : (1 - p) / 0.15)
-            }
         }
     }
 
-    /// The shortcut's keys: two Controls, or the combination you set. They
-    /// demo themselves until you press; double Control follows your real
-    /// presses (left, then right). Every time it works the keys go down,
-    /// dots burst once, and the little panel slides up again, just as the
-    /// real one will.
+    /// Physical Raycast-grade interactive keycaps with tactile press depth,
+    /// glow ring on hit, and miniature session panel preview sliding in.
     private func shortcut(_ t: Double, sinceHit: Double) -> some View {
         let keys = HotKeyCenter.shared.keys
         let count = keys.presses - keysAtStart
@@ -289,18 +315,18 @@ struct WelcomeStage: View {
                     keycap(cap.glyph, name: cap.name, pressed: pressed(i), small: caps.count > 2)
                 }
             }
-            .scaleEffect(succeeded ? 0.72 : 1)
+            .scaleEffect(succeeded ? 0.74 : 1)
             .offset(y: succeeded ? -96 : 0)
             if succeeded {
                 miniPanel
-                    .offset(y: 56)
+                    .offset(y: 58)
                     .id(hits)
                     .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
             } else if double, yours {
                 Text(count % 2 == 1 ? L.t("Once more!", "再按一下！") : L.t("Tap \(tapKey!.glyph) twice", "连按两下 \(tapKey!.glyph)"))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .offset(y: 84)
+                    .offset(y: 90)
             }
         }
         .animation(.spring(response: 0.45, dampingFraction: 0.78), value: hits)
@@ -353,8 +379,8 @@ struct WelcomeStage: View {
                 Spacer()
             }
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
             Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
             ForEach(Array([(Self.demoNames[0], Theme.brand, L.t("Busy", "在忙")),
                            (Self.demoNames[1], Theme.amber, L.t("Waiting", "在等你")),
@@ -365,18 +391,22 @@ struct WelcomeStage: View {
                     Spacer()
                     Text(row.2).font(.system(size: 10)).foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
                 .background(i == 0 ? Theme.selection(s) : .clear)
             }
         }
-        .frame(width: 230)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.raised(s)))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+        .frame(width: 256)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.raised(s)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(dark ? 0.14 : 0.8), lineWidth: 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: .black.opacity(dark ? 0.40 : 0.16), radius: 18, y: 8)
     }
 
-    /// A menu bar with the cc-moss icon, and a notification sliding in.
+    /// A refined macOS menu bar mockup with the cc-moss icon & sliding alert banner.
     private func startup(_ t: Double) -> some View {
         let cycle = 4.0
         let p = t.truncatingRemainder(dividingBy: cycle)
@@ -392,25 +422,37 @@ struct WelcomeStage: View {
                 Image(systemName: "battery.75percent").font(.system(size: 13))
                 Text("9:41").font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(.primary.opacity(0.7))
+            .foregroundStyle(.primary.opacity(0.76))
             .padding(.horizontal, 16)
-            .frame(height: 28)
+            .frame(height: 30)
             .background(.ultraThinMaterial)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+            }
             HStack {
                 Spacer()
                 banner
                     .offset(x: shown ? 0 : 340)
                     .animation(.spring(response: 0.5, dampingFraction: 0.82), value: shown)
             }
-            .padding(14)
+            .padding(16)
             Spacer()
+            if mode == .host {
+                WelcomeArtImage(
+                    artwork: .hostMac,
+                    maxWidth: 210,
+                    maxHeight: 140,
+                    glowColor: Color(red: 0.22, green: 0.68, blue: 0.98),
+                    glowRadius: 34,
+                    floatAmplitude: 4,
+                    t: t
+                )
+                .padding(.bottom, 26)
+            }
         }
     }
 
-    /// Mo on a little desktop, playing out what it does: says hello, tells
-    /// you a session is waiting, frets when one stops, cheers when it's
-    /// back, keeps an eye on a busy one. It answers your choices on the
-    /// left: dozes off at "Not now", says how it will speak up.
+    /// Mo on a sleek frosted desktop preview, responding live to your left-hand choices.
     private func mo(_ t: Double) -> some View {
         let scenes = Self.moScenes
         let n = Int(t / 3.4)
@@ -421,26 +463,26 @@ struct WelcomeStage: View {
             scene = (.happy, .hop, Self.voiceLine(voice))
         }
         return ZStack(alignment: .bottomTrailing) {
-            VStack(spacing: 12) {
-                window(width: 210, height: 112).offset(x: -40)
-                window(width: 170, height: 88).offset(x: 24)
+            VStack(spacing: 14) {
+                window(width: 236, height: 118).offset(x: -44)
+                window(width: 192, height: 94).offset(x: 28)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.top, 44)
+            .padding(.top, 46)
             VStack(alignment: .trailing, spacing: 2) {
                 moBubble(scene.2)
                     .id(scene.2)
-                    .transition(.scale(scale: 0.7, anchor: .bottomTrailing).combined(with: .opacity))
+                    .transition(.scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity))
                 Group {
                     if still != nil {
-                        LayerPet(pose: scene.0, size: 92, dark: dark)
+                        LayerPet(pose: scene.0, size: 94, dark: dark)
                     } else {
-                        MoLive(pose: scene.0, body: 72, move: scene.1, beat: n + (voiceSaidAt == nil ? 0 : 1000))
+                        MoLive(pose: scene.0, body: 74, move: scene.1, beat: n + (voiceSaidAt == nil ? 0 : 1000))
                     }
                 }
-                .padding(.trailing, 6)
+                .padding(.trailing, 8)
             }
-            .padding(16)
+            .padding(18)
             .animation(.spring(response: 0.38, dampingFraction: 0.7), value: scene.2)
         }
         .onChange(of: voice) { _, _ in voiceSaidAt = Date() }
@@ -475,29 +517,50 @@ struct WelcomeStage: View {
             .padding(.bottom, 9 + BubbleTail.height)
             .background(EndTailBubble().fill(Theme.raised(dark ? .dark : .light)))
             .overlay(EndTailBubble().stroke(Theme.hairline(dark ? .dark : .light)))
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            .shadow(color: .black.opacity(dark ? 0.28 : 0.12), radius: 10, y: 4)
     }
 
-    /// Mo cheering, with a burst.
+    /// Celebration crystal emblem with subtle twinkling stars.
     private func done(_ t: Double) -> some View {
         ZStack {
-            burst(t)
-            LayerPet(pose: .happy, size: 130, dark: dark)
-                .offset(y: -abs(sin(t * 2.4)) * 10)
+            WelcomeTwinkleSparkles(tint: Theme.brand, t: t)
+            WelcomeArtImage(
+                artwork: .readyFinale,
+                maxWidth: 260,
+                maxHeight: 210,
+                glowColor: Theme.brand,
+                glowRadius: 56,
+                floatAmplitude: 6,
+                t: t
+            )
         }
     }
 
-    // MARK: Pieces
+    // MARK: - Pieces
 
     private func chip(_ text: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 6) {
+        let s: ColorScheme = dark ? .dark : .light
+        return HStack(spacing: 6) {
             Image(systemName: icon).font(.system(size: 10, weight: .bold)).foregroundStyle(tint)
             Text(text).font(.system(size: 12, weight: .semibold))
         }
-        .padding(.horizontal, 10)
-        .frame(height: 28)
-        .background(Capsule().fill(Theme.raised(dark ? .dark : .light)))
-        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+        .padding(.horizontal, 11)
+        .frame(height: 30)
+        .background(Capsule().fill(.ultraThinMaterial))
+        .background(Capsule().fill(Theme.raised(s).opacity(dark ? 0.55 : 0.80)))
+        .overlay(
+            Capsule().strokeBorder(
+                LinearGradient(
+                    colors: dark
+                        ? [Color.white.opacity(0.20), Color.white.opacity(0.06)]
+                        : [Color.white.opacity(0.95), Color.black.opacity(0.08)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.8
+            )
+        )
+        .shadow(color: .black.opacity(dark ? 0.28 : 0.10), radius: 10, y: 4)
     }
 
     /// Sessions in the scenes, named in the interface language.
@@ -505,64 +568,84 @@ struct WelcomeStage: View {
         [L.t("acme-web", "官网改版"), L.t("api-review", "接口评审"), L.t("billing-fix", "账单修复")]
     }
 
-    /// A Mac key: the symbol, and its name small underneath.
+    /// A tactile Raycast-inspired physical Mac keycap with specular rim & press shadow.
     private func keycap(_ key: String, name: String, pressed: Bool, small: Bool = false) -> some View {
-        VStack(spacing: 6) {
-            Text(key).font(.system(size: small ? 28 : 34, weight: .medium))
+        let s: ColorScheme = dark ? .dark : .light
+        return VStack(spacing: 6) {
+            Text(key).font(.system(size: small ? 28 : 36, weight: .medium))
             if !name.isEmpty {
-                Text(name).font(.system(size: small ? 10 : 12, weight: .medium)).foregroundStyle(.secondary)
+                Text(name).font(.system(size: small ? 10 : 11.5, weight: .medium)).foregroundStyle(.secondary)
             }
         }
-            .frame(width: small ? 70 : 92, height: small ? 70 : 92)
-            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.raised(dark ? .dark : .light)))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(pressed ? Theme.brand.opacity(0.7) : Color.primary.opacity(0.08), lineWidth: pressed ? 2 : 1))
-            .shadow(color: .black.opacity(pressed ? 0.05 : 0.16), radius: pressed ? 2 : 10, y: pressed ? 1 : 6)
-            .offset(y: pressed ? 4 : 0)
-            .animation(.spring(response: 0.18, dampingFraction: 0.6), value: pressed)
+        .frame(width: small ? 74 : 98, height: small ? 74 : 98)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color(white: pressed ? 0.14 : 0.19), Color(white: pressed ? 0.10 : 0.12)]
+                            : [Color.white, Color(white: pressed ? 0.92 : 0.95)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    pressed
+                        ? AnyShapeStyle(Theme.brand.opacity(0.85))
+                        : AnyShapeStyle(LinearGradient(
+                            colors: dark
+                                ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
+                                : [Color.white, Theme.hairline(s)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )),
+                    lineWidth: pressed ? 2 : 1
+                )
+        )
+        .shadow(color: pressed ? Theme.brand.opacity(0.32) : .black.opacity(dark ? 0.45 : 0.14),
+                radius: pressed ? 10 : 12,
+                y: pressed ? 2 : 7)
+        .offset(y: pressed ? 4 : 0)
+        .animation(.spring(response: 0.18, dampingFraction: 0.6), value: pressed)
     }
 
     private var banner: some View {
         HStack(spacing: 10) {
-            AppIconTile(size: 30)
+            AppIconTile(size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L.t("\(Self.demoNames[1]) needs you", "\(Self.demoNames[1]) 需要你确认")).font(.system(size: 12, weight: .semibold))
                 Text(L.t("It wants to do something and is waiting for your OK.", "它想做一件事，等你点头。"))
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .padding(10)
-        .frame(width: 280, alignment: .leading)
+        .padding(11)
+        .frame(width: 288, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial))
-        .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(dark ? 0.15 : 0.7), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(dark ? 0.32 : 0.14), radius: 14, y: 6)
     }
 
     private func window(width: CGFloat, height: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Theme.raised(dark ? .dark : .light).opacity(0.85))
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Theme.raised(dark ? .dark : .light).opacity(dark ? 0.65 : 0.88))
             .frame(width: width, height: height)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(dark ? 0.10 : 0.8), lineWidth: 0.8)
+            )
             .overlay(alignment: .topLeading) {
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { _ in Circle().fill(Color.primary.opacity(0.15)).frame(width: 6, height: 6) }
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { _ in Circle().fill(Color.primary.opacity(0.16)).frame(width: 6, height: 6) }
                 }
-                .padding(8)
+                .padding(9)
             }
-            .shadow(color: .black.opacity(0.08), radius: 6, y: 3)
-    }
-
-    /// Little dots flying out and fading, again and again.
-    private func burst(_ t: Double) -> some View {
-        ZStack {
-            ForEach(0..<14, id: \.self) { i in
-                let angle = Double(i) / 14 * 2 * .pi
-                let p = ((t * 0.7 + Double(i % 3) * 0.12).truncatingRemainder(dividingBy: 1))
-                Circle()
-                    .fill([Theme.brand, Theme.amber, Color.green, Color(red: 0.55, green: 0.45, blue: 0.95)][i % 4])
-                    .frame(width: 7, height: 7)
-                    .offset(x: cos(angle) * (60 + p * 70), y: sin(angle) * (60 + p * 70))
-                    .opacity(1 - p)
-            }
-        }
+            .shadow(color: .black.opacity(dark ? 0.22 : 0.08), radius: 10, y: 4)
     }
 }
 

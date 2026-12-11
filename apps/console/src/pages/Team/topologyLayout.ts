@@ -55,6 +55,16 @@ export function isSessionRecentlyActive(session: TeamSessionNode, nowMs: number 
   )
 }
 
+export interface DirectFleetNodeData extends Record<string, unknown> {
+  kind: 'directFleet'
+  managerName: string
+  count: number
+  busyCount: number
+  runningCount: number
+  highlighted: boolean
+  dimmed: boolean
+}
+
 export interface OrphanPoolNodeData extends Record<string, unknown> {
   kind: 'orphanPool'
   count: number
@@ -83,6 +93,7 @@ export type TopologyNodeData =
   | OwnerNodeData
   | MossKubeNodeData
   | SessionAgentNodeData
+  | DirectFleetNodeData
   | OrphanPoolNodeData
   | SlackChannelNodeData
   | SlackColleagueNodeData
@@ -93,6 +104,7 @@ export const NODE_DIMENSIONS = {
   owner: { width: 240, height: 78 },
   moss: { width: 280, height: 112 },
   session: { width: 274, height: 152 },
+  directFleet: { width: 320, height: 50 },
   orphanPool: { width: 320, height: 54 },
   slackChannel: { width: 236, height: 96 },
   slackColleague: { width: 216, height: 78 },
@@ -390,63 +402,93 @@ export function buildTopologyGraph({
     coreMaxX = Math.max(coreMaxX, n.position.x + dim.width)
   }
 
-  // Helper to lay out a session array in a clean centered 4-column grid
-  const placeSessionGrid = (items: TeamSessionNode[], startY: number): number => {
-    if (items.length === 0) return startY
-    const cols = Math.min(GRID_COLUMNS, items.length)
+  // Wrapped direct managed leaves under moss-kube (when >4 direct enrolled leaves):
+  // Wrap all rows inside ONE solid "直属已入编编队" group frame linked directly from moss-kube
+  // so Row 2+ never look detached and zero overlapping edges cut across Row 1 cards.
+  if (wrapManagedLeaves && directMossLeaves.length > 0) {
+    const FLEET_HEADER_H = 50
+    const FLEET_PAD_X = 22
+    const FLEET_PAD_BOTTOM = 22
+    const FLEET_HEADER_GAP = 14
+
+    const cols = Math.min(GRID_COLUMNS, directMossLeaves.length)
+    const rows = Math.ceil(directMossLeaves.length / cols)
     const cardW = NODE_DIMENSIONS.session.width
     const cardH = NODE_DIMENSIONS.session.height
-    const totalW = cols * cardW + (cols - 1) * GRID_GAP_X
-    const startX = Math.round(anchorCenterX - totalW / 2)
+    const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
+    const gridH = rows * cardH + (rows - 1) * GRID_GAP_Y
+    const boxW = Math.max(420, gridW + FLEET_PAD_X * 2)
+    const boxH = FLEET_HEADER_H + FLEET_HEADER_GAP + gridH + FLEET_PAD_BOTTOM
 
-    let maxBottom = startY
-    items.forEach((session, idx) => {
+    const fleetY = cursorY + SECTION_GAP_Y
+    const fleetX = Math.round(anchorCenterX - boxW / 2)
+    const fleetId = 'direct-fleet'
+    const busyCount = directMossLeaves.filter((s) => s.status === 'running' && s.busy).length
+    const runningCount = directMossLeaves.filter((s) => s.status === 'running').length
+    const anyBusy = busyCount > 0
+
+    nodePosById.set(fleetId, { x: fleetX, y: fleetY })
+    nodes.push({
+      id: fleetId,
+      type: 'directFleet',
+      position: { x: fleetX, y: fleetY },
+      width: boxW,
+      height: boxH,
+      style: { width: boxW, height: boxH },
+      zIndex: 0,
+      draggable: false,
+      selectable: false,
+      data: {
+        kind: 'directFleet',
+        managerName: data.moss_kube.name || 'moss-kube',
+        count: directMossLeaves.length,
+        busyCount,
+        runningCount,
+        highlighted: false,
+        dimmed: hasQuery && matchedNodeIds.length > 0,
+      },
+    })
+
+    structuralEdges.push({
+      id: `edge:moss-kube->${fleetId}`,
+      source: 'moss-kube',
+      target: fleetId,
+      sourceHandle: 'bottom',
+      targetHandle: 'top',
+      type: 'smoothstep',
+      animated: anyBusy,
+      style: {
+        stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
+        strokeWidth: anyBusy ? 2 : 1.6,
+      },
+      markerEnd: {
+        type: MarkerType.ArrowClosed,
+        color: anyBusy ? 'var(--primary)' : 'var(--moss)',
+        width: 14,
+        height: 14,
+      },
+    })
+
+    const innerStartX = Math.round((boxW - gridW) / 2)
+    const innerStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
+    directMossLeaves.forEach((session, idx) => {
       const col = idx % cols
       const row = Math.floor(idx / cols)
-      const x = startX + col * (cardW + GRID_GAP_X)
-      const y = startY + row * (cardH + GRID_GAP_Y)
+      const relX = innerStartX + col * (cardW + GRID_GAP_X)
+      const relY = innerStartY + row * (cardH + GRID_GAP_Y)
       const id = sessionNodeId(session.slot_id)
-      nodePosById.set(id, { x, y })
+      nodePosById.set(id, { x: fleetX + relX, y: fleetY + relY })
       nodes.push({
         id,
         type: 'session',
-        position: { x, y },
+        parentId: fleetId,
+        extent: 'parent',
+        zIndex: 10,
+        position: { x: relX, y: relY },
         data: makeSessionNodeData(session, id),
       })
-      maxBottom = Math.max(maxBottom, y + cardH)
     })
-    return maxBottom
-  }
-
-  // Wrapped direct managed leaves under moss-kube (when >4 direct enrolled leaves)
-  if (wrapManagedLeaves && directMossLeaves.length > 0) {
-    const gridStartY = cursorY + SECTION_GAP_Y
-    cursorY = placeSessionGrid(directMossLeaves, gridStartY)
-    const firstRowCount = Math.min(GRID_COLUMNS, directMossLeaves.length)
-    for (let i = 0; i < firstRowCount; i++) {
-      const session = directMossLeaves[i]!
-      const id = sessionNodeId(session.slot_id)
-      const isBusy = session.status === 'running' && session.busy
-      structuralEdges.push({
-        id: `edge:moss-kube->${id}`,
-        source: 'moss-kube',
-        target: id,
-        sourceHandle: 'bottom',
-        targetHandle: 'top',
-        type: 'smoothstep',
-        animated: isBusy,
-        style: {
-          stroke: isBusy ? 'var(--primary)' : 'var(--border-control)',
-          strokeWidth: isBusy ? 2 : 1.4,
-        },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: isBusy ? 'var(--primary)' : 'var(--border-control)',
-          width: 13,
-          height: 13,
-        },
-      })
-    }
+    cursorY = fleetY + boxH
   }
 
   // Unmanaged / Orphan Pool Zone: ONE large dashed container box wrapping all stray sessions
