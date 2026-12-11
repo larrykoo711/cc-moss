@@ -43,6 +43,7 @@ pub mod skill;
 pub mod skills;
 pub mod slack;
 pub mod suggest;
+pub mod team;
 pub mod todo;
 pub mod update;
 pub mod wait;

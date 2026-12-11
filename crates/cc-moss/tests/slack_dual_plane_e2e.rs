@@ -451,7 +451,7 @@ fn owner_dm_and_channel_are_physically_isolated() {
         )
         .unwrap();
 
-    // 2. Send non-owner allowed user DM (must ALSO route to isolated worker, NEVER OwnerMain!).
+    // 2. Send non-owner allowed user DM (must be politely deflected, NEVER spawn a DM worker or enter OwnerMain!).
     tx_ws
         .send(
             json!({
@@ -487,13 +487,23 @@ fn owner_dm_and_channel_are_physically_isolated() {
             .map(|m| m.id)
     });
 
+    // Non-owner DM receives polite deflection reply in PEER_DM_ID and Owner receives notice in OWNER_DM_ID.
     wait_until(Duration::from_secs(10), || {
-        inbox::waiting(&peer_dm_worker)
-            .into_iter()
-            .filter_map(|(_, m)| m)
-            .find(|m| m.text.contains("peer dm question"))
-            .map(|m| m.id)
+        let reqs = mock_http.snapshot();
+        let deflected = reqs
+            .iter()
+            .any(|r| r.path == "/chat.postMessage" && r.body.contains(PEER_DM_ID));
+        let owner_notified = reqs.iter().any(|r| {
+            r.path == "/chat.postMessage"
+                && r.body.contains(OWNER_DM_ID)
+                && r.body.contains(PEER_ID)
+        });
+        (deflected && owner_notified).then_some(())
     });
+    assert!(
+        !peer_dm_worker.exists(),
+        "non-owner DM must NEVER create a Plane B DM worker directory"
+    );
 
     // CRITICAL: OwnerMain `<state>/moss/inbox/` MUST STILL BE COMPLETELY EMPTY!
     assert_eq!(
@@ -1005,7 +1015,7 @@ fn thread_commands_enforce_owner_for_approve_and_deny() {
 
     let (mock_http, tx_ws, _acks, _guard) = spawn_bridge_daemon(&env);
 
-    // 1. Non-owner allowed user attempts `!approve perm00000001` in DM -> MUST be denied, Ask stays OPEN!
+    // 1. Non-owner allowed user attempts `!approve perm00000001` in shared channel -> MUST be denied, Ask stays OPEN!
     tx_ws
         .send(
             json!({
@@ -1014,12 +1024,12 @@ fn thread_commands_enforce_owner_for_approve_and_deny() {
                 "payload": {
                     "team_id": TEAM_ID,
                     "event": {
-                        "type": "message",
-                        "channel": PEER_DM_ID,
-                        "channel_type": "im",
+                        "type": "app_mention",
+                        "channel": CHAN_ONE_ID,
+                        "channel_type": "channel",
                         "user": PEER_ID,
                         "ts": "1733004000.000100",
-                        "text": format!("!approve {ask_allow_id}")
+                        "text": format!("<@{BOT_USER_ID}> !approve {ask_allow_id}")
                     }
                 }
             })
@@ -1031,7 +1041,7 @@ fn thread_commands_enforce_owner_for_approve_and_deny() {
         mock_http.snapshot().into_iter().find(|r| {
             r.path == "/chat.postMessage"
                 && r.body.contains("Only the workspace Owner")
-                && r.body.contains(PEER_DM_ID)
+                && r.body.contains(CHAN_ONE_ID)
         })
     });
     assert!(

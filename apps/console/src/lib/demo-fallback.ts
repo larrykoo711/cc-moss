@@ -15,6 +15,14 @@ import type {
   SkillDetailResponse,
   SkillsResponse,
   SwitchesResponse,
+  TeamAddLinkInput,
+  TeamEnrollInput,
+  TeamPeerLink,
+  TeamSessionNode,
+  TeamSlackChannel,
+  TeamSlackColleague,
+  TeamTopologyResponse,
+  TeamUpdateMemberInput,
   TodoColumn,
   TodoItem,
   TodosResponse,
@@ -185,6 +193,306 @@ let demoSwitches: SwitchesResponse = {
     agent_blocked: true,
   },
   macos_owned_note: '其余 24 项客户端、引擎与 Slack 配置由 macOS cc-moss › 设置统一管理',
+}
+
+const DEMO_NOW_MS = Date.now()
+
+let demoTeamNodes: TeamSessionNode[] = [
+  {
+    slot_id: '01JMT001GATEWAY',
+    session_id: 'ses-gateway-01',
+    name: 'api-gateway',
+    agent: 'claude',
+    cwd: '~/workspace/api-gateway',
+    status: 'running',
+    busy: true,
+    attention: null,
+    enrolled: true,
+    parent_slot_id: null,
+    org_role: 'leader',
+    team_group: 'core-gateway',
+    org_rev: 4,
+    injected_rev: 4,
+    prompt_synced: true,
+    subordinate_count: 2,
+    peer_count: 1,
+    idle_for_secs: 0,
+    last_active_at_ms: DEMO_NOW_MS - 12_000,
+  },
+  {
+    slot_id: '01JMT002RETRY',
+    session_id: 'ses-retry-02',
+    name: 'gateway-retry',
+    agent: 'agy',
+    cwd: '~/workspace/api-gateway',
+    status: 'running',
+    busy: true,
+    attention: null,
+    enrolled: true,
+    parent_slot_id: '01JMT001GATEWAY',
+    org_role: 'worker',
+    team_group: 'core-gateway',
+    org_rev: 2,
+    injected_rev: 2,
+    prompt_synced: true,
+    subordinate_count: 0,
+    peer_count: 1,
+    idle_for_secs: 0,
+    last_active_at_ms: DEMO_NOW_MS - 25_000,
+  },
+  {
+    slot_id: '01JMT003TESTS',
+    session_id: 'ses-tests-03',
+    name: 'gateway-tests',
+    agent: 'claude',
+    cwd: '~/workspace/api-gateway',
+    status: 'running',
+    busy: false,
+    attention: null,
+    enrolled: true,
+    parent_slot_id: '01JMT001GATEWAY',
+    org_role: 'reviewer',
+    team_group: 'core-gateway',
+    org_rev: 2,
+    injected_rev: 2,
+    prompt_synced: true,
+    subordinate_count: 0,
+    peer_count: 1,
+    idle_for_secs: 185,
+    last_active_at_ms: DEMO_NOW_MS - 185_000,
+  },
+  {
+    slot_id: '01JMT004DIGEST',
+    session_id: 'ses-digest-04',
+    name: 'ops-digest',
+    agent: 'claude',
+    cwd: '~/workspace/ops-metrics',
+    status: 'running',
+    busy: false,
+    attention: '等你确认晚报发布窗口',
+    enrolled: true,
+    parent_slot_id: null,
+    org_role: 'watchdog',
+    team_group: 'ops-sre',
+    org_rev: 3,
+    injected_rev: 2,
+    prompt_synced: false,
+    subordinate_count: 0,
+    peer_count: 1,
+    idle_for_secs: 42,
+    last_active_at_ms: DEMO_NOW_MS - 42_000,
+  },
+  {
+    slot_id: '01JMT005AUDIT',
+    session_id: 'ses-audit-05',
+    name: 'sec-audit',
+    agent: 'agy',
+    cwd: '~/workspace/security-review',
+    status: 'interrupted',
+    busy: false,
+    attention: null,
+    enrolled: true,
+    parent_slot_id: null,
+    org_role: 'reviewer',
+    team_group: 'security',
+    org_rev: 1,
+    injected_rev: 1,
+    prompt_synced: true,
+    subordinate_count: 0,
+    peer_count: 0,
+    idle_for_secs: 1420,
+    last_active_at_ms: DEMO_NOW_MS - 1_420_000,
+  },
+  {
+    slot_id: '01JMT006LEGACY',
+    session_id: 'ses-legacy-06',
+    name: 'legacy-hotfix',
+    agent: 'claude',
+    cwd: '~/workspace/docs-site',
+    status: 'running',
+    busy: false,
+    attention: null,
+    enrolled: false,
+    parent_slot_id: null,
+    org_role: null,
+    team_group: 'docs-site',
+    org_rev: 0,
+    injected_rev: 0,
+    prompt_synced: false,
+    subordinate_count: 0,
+    peer_count: 0,
+    idle_for_secs: 310,
+    last_active_at_ms: DEMO_NOW_MS - 310_000,
+  },
+]
+
+let demoTeamLinks: TeamPeerLink[] = [
+  {
+    from_slot_id: '01JMT001GATEWAY',
+    to_slot_id: '01JMT004DIGEST',
+    kind: 'collaborates_with',
+    note: '同步网关指标与发布窗口',
+    created_at_ms: DEMO_NOW_MS - 3_600_000,
+  },
+  {
+    from_slot_id: '01JMT002RETRY',
+    to_slot_id: '01JMT003TESTS',
+    kind: 'peer',
+    note: '补丁与回归用例联动',
+    created_at_ms: DEMO_NOW_MS - 1_800_000,
+  },
+]
+
+const DEMO_SLACK_CHANNELS: TeamSlackChannel[] = [
+  {
+    channel_id: 'C001',
+    name: '#eng-release',
+    worker_active: true,
+    confidentiality: 'strict',
+    bound_colleague_ids: ['U001', 'U002', 'U003'],
+  },
+  {
+    channel_id: 'C002',
+    name: '#ops-alerts',
+    worker_active: false,
+    confidentiality: 'strict',
+    bound_colleague_ids: ['U001', 'U004'],
+  },
+]
+
+const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
+  {
+    uid: 'U001',
+    name: 'Alex Chen',
+    initials: 'AC',
+    member_kind: 'human',
+    is_owner: true,
+    is_whitelisted: true,
+    dm_locked: false,
+    avatar_url: null,
+    has_avatar: false,
+    channels: ['#eng-release', '#ops-alerts'],
+  },
+  {
+    uid: 'U002',
+    name: 'Maya Lin',
+    initials: 'ML',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: true,
+    dm_locked: true,
+    avatar_url: null,
+    has_avatar: false,
+    channels: ['#eng-release'],
+  },
+  {
+    uid: 'U003',
+    name: 'Release-Bot',
+    initials: 'RB',
+    member_kind: 'agent',
+    is_owner: false,
+    is_whitelisted: true,
+    dm_locked: true,
+    avatar_url: null,
+    has_avatar: false,
+    channels: ['#eng-release'],
+  },
+  {
+    uid: 'U004',
+    name: 'Sam Wu',
+    initials: 'SW',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: false,
+    dm_locked: true,
+    avatar_url: null,
+    has_avatar: false,
+    channels: ['#ops-alerts'],
+  },
+]
+
+function recomputeDemoTeamTopology(): TeamTopologyResponse {
+  const nodes = demoTeamNodes.map((n) => {
+    const subordinate_count = demoTeamNodes.filter(
+      (c) => c.enrolled && c.parent_slot_id === n.slot_id,
+    ).length
+    const peer_count = demoTeamLinks.filter(
+      (l) => l.from_slot_id === n.slot_id || l.to_slot_id === n.slot_id,
+    ).length
+    return {
+      ...n,
+      subordinate_count,
+      peer_count,
+      prompt_synced: n.enrolled && n.org_rev > 0 && n.injected_rev >= n.org_rev,
+    }
+  })
+
+  const managed = nodes.filter((n) => n.enrolled).length
+  const unmanaged = nodes.length - managed
+  const running = nodes.filter((n) => n.status === 'running').length
+  const busy = nodes.filter((n) => n.status === 'running' && n.busy).length
+  const waiting = nodes.filter(
+    (n) => n.status === 'running' && (!n.busy || Boolean(n.attention)),
+  ).length
+  const interrupted = nodes.filter((n) => n.status === 'interrupted').length
+  const slack_humans = DEMO_SLACK_COLLEAGUES.filter((c) => c.member_kind === 'human').length
+  const slack_agents = DEMO_SLACK_COLLEAGUES.filter((c) => c.member_kind === 'agent').length
+
+  return {
+    host_mode: true,
+    auto_enroll: false,
+    dm_policy: 'owner_only_deflect',
+    owner: {
+      uid: 'U001',
+      name: 'Alex Chen',
+      initials: 'AC',
+      avatar_url: null,
+      has_avatar: false,
+    },
+    moss_kube: {
+      name: 'Moss',
+      avatar_url: '/api/v1/identity/avatar',
+      has_avatar: false,
+      backend: 'claude',
+      mode: 'host',
+      running: true,
+      slack_team: 'demo-workspace',
+      active_workers: busy,
+    },
+    nodes,
+    links: demoTeamLinks.map((l) => ({ ...l })),
+    slack_channels: DEMO_SLACK_CHANNELS.map((c) => ({
+      ...c,
+      bound_colleague_ids: [...c.bound_colleague_ids],
+    })),
+    slack_colleagues: DEMO_SLACK_COLLEAGUES.map((c) => ({ ...c, channels: [...c.channels] })),
+    stats: {
+      total: nodes.length,
+      managed,
+      unmanaged,
+      running,
+      busy,
+      waiting,
+      interrupted,
+      slack_humans,
+      slack_agents,
+      channels: DEMO_SLACK_CHANNELS.length,
+    },
+  }
+}
+
+function wouldCreateDemoCycle(slotId: string, nextParent: string | null): boolean {
+  if (!nextParent) return false
+  if (nextParent === slotId) return true
+  let cursor: string | null = nextParent
+  const seen = new Set<string>([slotId])
+  while (cursor) {
+    if (seen.has(cursor)) return true
+    seen.add(cursor)
+    const found = demoTeamNodes.find((n) => n.slot_id === cursor)
+    cursor = found?.parent_slot_id ?? null
+  }
+  return false
 }
 
 function computeCounts(items: TodoItem[]) {
@@ -598,14 +906,17 @@ export const demoApi = {
   getContacts(): ContactsResponse {
     return {
       slack_team: 'demo-workspace',
+      dm_policy: 'owner_only_deflect',
       colleagues: [
         {
           uid: 'U001',
           name: 'Alex Chen',
           username: 'alex.chen',
           slack_team: 'demo-workspace',
+          member_kind: 'human',
           is_owner: true,
           is_whitelisted: true,
+          dm_locked: false,
           has_avatar: false,
           avatar_url: null,
           initials: 'AC',
@@ -621,17 +932,57 @@ export const demoApi = {
           name: 'Maya Lin',
           username: 'maya.lin',
           slack_team: 'demo-workspace',
+          member_kind: 'human',
           is_owner: false,
           is_whitelisted: true,
+          dm_locked: true,
           has_avatar: false,
           avatar_url: null,
           initials: 'ML',
           role: '设计负责人',
-          primary_channel: '#design-review',
+          primary_channel: '#eng-release',
           last_seen: '1 小时前',
           activity_7d: [1, 3, 5, 4, 3, 6, 5],
           has_private_notes: true,
           public_summary: '关注原型还原度与视觉一致性',
+        },
+        {
+          uid: 'U003',
+          name: 'Release-Bot',
+          username: 'release.bot',
+          slack_team: 'demo-workspace',
+          member_kind: 'agent',
+          is_owner: false,
+          is_whitelisted: true,
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'RB',
+          role: '发布协作 Agent',
+          primary_channel: '#eng-release',
+          last_seen: '28 分钟前',
+          activity_7d: [3, 2, 4, 4, 5, 3, 6],
+          has_private_notes: false,
+          public_summary: '在 #eng-release 协助同步构建产物与回归检查状态',
+        },
+        {
+          uid: 'U004',
+          name: 'Sam Wu',
+          username: 'sam.wu',
+          slack_team: 'demo-workspace',
+          member_kind: 'human',
+          is_owner: false,
+          is_whitelisted: false,
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'SW',
+          role: '值班 SRE',
+          primary_channel: '#ops-alerts',
+          last_seen: '3 小时前',
+          activity_7d: [0, 1, 2, 1, 3, 2, 2],
+          has_private_notes: false,
+          public_summary: '负责夜间告警分诊与故障升级协调',
         },
       ],
       channels: [
@@ -655,6 +1006,125 @@ export const demoApi = {
         },
       ],
     }
+  },
+
+  teamTopology(): TeamTopologyResponse {
+    return recomputeDemoTeamTopology()
+  },
+
+  teamEnroll(payload: TeamEnrollInput): TeamTopologyResponse {
+    const now = Date.now()
+    if (payload.all_unmanaged) {
+      demoTeamNodes = demoTeamNodes.map((n) =>
+        n.enrolled
+          ? n
+          : {
+              ...n,
+              enrolled: true,
+              parent_slot_id: payload.parent_slot_id ?? null,
+              org_role: n.org_role ?? payload.org_role ?? 'worker',
+              org_rev: Math.max(1, n.org_rev + 1),
+              last_active_at_ms: now,
+            },
+      )
+      return recomputeDemoTeamTopology()
+    }
+    if (!payload.slot_id) throw new Error('slot_id is required')
+    const parent =
+      payload.parent_slot_id && payload.parent_slot_id !== 'moss' ? payload.parent_slot_id : null
+    if (wouldCreateDemoCycle(payload.slot_id, parent)) {
+      throw new Error('上级关系不能形成循环引用')
+    }
+    demoTeamNodes = demoTeamNodes.map((n) =>
+      n.slot_id === payload.slot_id
+        ? {
+            ...n,
+            enrolled: true,
+            parent_slot_id: parent,
+            org_role: payload.org_role !== undefined ? payload.org_role : n.org_role ?? 'worker',
+            team_group: payload.team_group !== undefined ? payload.team_group : n.team_group,
+            org_rev: Math.max(1, n.org_rev + 1),
+            last_active_at_ms: now,
+          }
+        : n,
+    )
+    return recomputeDemoTeamTopology()
+  },
+
+  teamUnenroll(slotId: string): TeamTopologyResponse {
+    demoTeamNodes = demoTeamNodes.map((n) => {
+      if (n.slot_id === slotId) {
+        return {
+          ...n,
+          enrolled: false,
+          parent_slot_id: null,
+          org_rev: n.org_rev + 1,
+        }
+      }
+      if (n.parent_slot_id === slotId) {
+        return { ...n, parent_slot_id: null, org_rev: n.org_rev + 1 }
+      }
+      return n
+    })
+    demoTeamLinks = demoTeamLinks.filter(
+      (l) => l.from_slot_id !== slotId && l.to_slot_id !== slotId,
+    )
+    return recomputeDemoTeamTopology()
+  },
+
+  teamUpdateMember(payload: TeamUpdateMemberInput): TeamTopologyResponse {
+    const parent =
+      payload.parent_slot_id && payload.parent_slot_id !== 'moss' ? payload.parent_slot_id : null
+    if (payload.parent_slot_id !== undefined && wouldCreateDemoCycle(payload.slot_id, parent)) {
+      throw new Error('上级关系不能形成循环引用')
+    }
+    demoTeamNodes = demoTeamNodes.map((n) =>
+      n.slot_id === payload.slot_id
+        ? {
+            ...n,
+            parent_slot_id: payload.parent_slot_id !== undefined ? parent : n.parent_slot_id,
+            org_role: payload.org_role !== undefined ? payload.org_role : n.org_role,
+            team_group: payload.team_group !== undefined ? payload.team_group : n.team_group,
+            org_rev: n.org_rev + 1,
+          }
+        : n,
+    )
+    return recomputeDemoTeamTopology()
+  },
+
+  teamAddLink(payload: TeamAddLinkInput): TeamTopologyResponse {
+    if (payload.from_slot_id === payload.to_slot_id) {
+      throw new Error('不能与自身建立平级协作')
+    }
+    const exists = demoTeamLinks.some(
+      (l) =>
+        (l.from_slot_id === payload.from_slot_id && l.to_slot_id === payload.to_slot_id) ||
+        (l.from_slot_id === payload.to_slot_id && l.to_slot_id === payload.from_slot_id),
+    )
+    if (!exists) {
+      demoTeamLinks = [
+        ...demoTeamLinks,
+        {
+          from_slot_id: payload.from_slot_id,
+          to_slot_id: payload.to_slot_id,
+          kind: payload.kind ?? 'peer',
+          note: payload.note?.trim() || null,
+          created_at_ms: Date.now(),
+        },
+      ]
+    }
+    return recomputeDemoTeamTopology()
+  },
+
+  teamRemoveLink(fromSlotId: string, toSlotId: string): TeamTopologyResponse {
+    demoTeamLinks = demoTeamLinks.filter(
+      (l) =>
+        !(
+          (l.from_slot_id === fromSlotId && l.to_slot_id === toSlotId) ||
+          (l.from_slot_id === toSlotId && l.to_slot_id === fromSlotId)
+        ),
+    )
+    return recomputeDemoTeamTopology()
   },
 
   getAudit(): AuditResponse {

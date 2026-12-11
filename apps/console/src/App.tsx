@@ -1,12 +1,12 @@
 import {
   RiBookOpenLine,
-  RiContactsBook2Line,
   RiDashboardLine,
   RiEqualizerLine,
   RiFolderOpenLine,
   RiKanbanView2,
   RiShieldCheckLine,
   RiSparkling2Line,
+  RiTeamLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
@@ -38,14 +38,14 @@ import type {
   OverviewResponse,
 } from './lib/types'
 import { AuditPage } from './pages/Audit/AuditPage'
-import { ContactsPage } from './pages/Contacts/ContactsPage'
 import { KnowledgePage } from './pages/Knowledge/KnowledgePage'
 import { OverviewPage } from './pages/Overview/OverviewPage'
 import { SkillsPage } from './pages/Skills/SkillsPage'
+import { TeamPage, type TeamTab } from './pages/Team/TeamPage'
 import { TodosPage, type TodosSubView } from './pages/Todos/TodosPage'
 
 interface ParsedRoute {
-  path: '/' | '/todos' | '/knowledge' | '/contacts' | '/audit' | '/skills'
+  path: '/' | '/todos' | '/knowledge' | '/team' | '/audit' | '/skills'
   search: string
 }
 
@@ -53,7 +53,7 @@ const VALID_PATHS = new Set<ParsedRoute['path']>([
   '/',
   '/todos',
   '/knowledge',
-  '/contacts',
+  '/team',
   '/audit',
   '/skills',
 ])
@@ -63,6 +63,15 @@ function parseLocationHref(raw: string): ParsedRoute {
   const [rawPath = '/', rawSearch = ''] = cleaned.split('?')
   const normalizedPath =
     (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).replace(/\/+$/, '') || '/'
+
+  // Seamless legacy alias: /contacts -> /team?tab=colleagues
+  if (normalizedPath === '/contacts') {
+    const sp = new URLSearchParams(rawSearch)
+    if (!sp.has('tab')) sp.set('tab', 'colleagues')
+    const qs = sp.toString()
+    return { path: '/team', search: qs ? `?${qs}` : '' }
+  }
+
   const path = VALID_PATHS.has(normalizedPath as ParsedRoute['path'])
     ? (normalizedPath as ParsedRoute['path'])
     : '/'
@@ -81,7 +90,7 @@ const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
   '/': '概览',
   '/todos': '任务',
   '/knowledge': '知识',
-  '/contacts': '通讯',
+  '/team': '团队',
   '/audit': '审计',
   '/skills': '技能',
 }
@@ -90,7 +99,7 @@ const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
   '/': '概览',
   '/todos': '任务看板',
   '/knowledge': '知识与记忆',
-  '/contacts': '通讯录',
+  '/team': '团队与协作',
   '/audit': '安全审计',
   '/skills': '技能库',
 }
@@ -99,7 +108,7 @@ const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
   '/': 0,
   '/todos': 1,
   '/knowledge': 2,
-  '/contacts': 3,
+  '/team': 3,
   '/audit': 4,
   '/skills': 5,
 }
@@ -220,6 +229,15 @@ function ConsoleAppInner() {
   )
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const normalizedPathname = window.location.pathname.replace(/\/+$/, '') || '/'
+      if (normalizedPathname === '/contacts') {
+        const sp = new URLSearchParams(window.location.search)
+        if (!sp.has('tab')) sp.set('tab', 'colleagues')
+        const qs = sp.toString()
+        window.history.replaceState({}, '', `/team${qs ? `?${qs}` : ''}`)
+      }
+    }
     const sync = () => applyRouteTransition(readCurrentRoute())
     window.addEventListener('hashchange', sync)
     window.addEventListener('popstate', sync)
@@ -448,7 +466,7 @@ function ConsoleAppInner() {
             badgeTone: 'primary',
           },
           { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
-          { id: 'contacts', title: '通讯', href: '/contacts', icon: RiContactsBook2Line },
+          { id: 'team', title: '团队', href: '/team', icon: RiTeamLine },
           {
             id: 'audit',
             title: '审计',
@@ -487,6 +505,28 @@ function ConsoleAppInner() {
     if (v === 'gallery' || v === 'inbox') return v
     return 'kanban'
   })()
+  const teamInitialTab = ((): TeamTab => {
+    const t = routeParams.get('tab')
+    if (t === 'colleagues' || t === 'channels' || t === 'org') return t
+    return 'org'
+  })()
+
+  const handleTeamTabChange = useCallback((nextTab: TeamTab) => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    if (nextTab === 'org') {
+      sp.delete('tab')
+    } else {
+      sp.set('tab', nextTab)
+    }
+    const qs = sp.toString()
+    const nextUrl = `/team${qs ? `?${qs}` : ''}`
+    window.history.replaceState({}, '', nextUrl)
+    setRoute((prev) =>
+      prev.path === '/team' ? { path: '/team', search: qs ? `?${qs}` : '' } : prev,
+    )
+  }, [])
+
   const auditInitialView = ((): AuditViewFilter => {
     const v = routeParams.get('view')
     if (
@@ -748,7 +788,14 @@ function ConsoleAppInner() {
             />
           )}
           {route.path === '/knowledge' && <KnowledgePage botName={botName} />}
-          {route.path === '/contacts' && <ContactsPage botName={botName} />}
+          {route.path === '/team' && (
+            <TeamPage
+              botName={botName}
+              initialTab={teamInitialTab}
+              refreshSeq={recoverySeq}
+              onTabChange={handleTeamTabChange}
+            />
+          )}
           {route.path === '/audit' && (
             <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
           )}

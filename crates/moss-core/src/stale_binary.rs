@@ -123,8 +123,7 @@ pub fn parse_wrapper_exec_target(script: &str) -> Option<PathBuf> {
             if bytes[idx..].starts_with(b"exec") {
                 let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
                 let after_idx = idx + 4;
-                let after_ok =
-                    after_idx < bytes.len() && bytes[after_idx].is_ascii_whitespace();
+                let after_ok = after_idx < bytes.len() && bytes[after_idx].is_ascii_whitespace();
                 if before_ok && after_ok {
                     let rest = trimmed[after_idx..].trim_start();
                     // Skip optional `--` separator if present.
@@ -344,7 +343,10 @@ mod tests {
         let wrapper = dir.path().join("agy-wrapper");
         fs::write(
             &wrapper,
-            format!("#!/bin/bash\nFOO=1 exec \"{}\" \"$@\"\n", real_bin.display()),
+            format!(
+                "#!/bin/bash\nFOO=1 exec \"{}\" \"$@\"\n",
+                real_bin.display()
+            ),
         )
         .unwrap();
         let link = dir.path().join("agy");

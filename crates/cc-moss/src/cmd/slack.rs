@@ -21,6 +21,7 @@ use moss_core::config::{
     MossMode,
 };
 use moss_core::daemon::{self as core_daemon, Paths};
+use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive;
 use moss_core::skills_user::{self, ProposalStatus};
@@ -42,7 +43,9 @@ use moss_core::slack::files::{
 use moss_core::slack::format::{self, RenderedSlackMessage};
 use moss_core::slack::keychain::{self, SecretError, SecretStore, SlackTokens};
 use moss_core::slack::manifest;
-use moss_core::slack::policy::{self, AuthDecision, ChannelKind, EventDedup, InboundMessage};
+use moss_core::slack::policy::{
+    self, AuthDecision, ChannelKind, DenyReason, EventDedup, InboundMessage,
+};
 use moss_core::slack::response_sla::{
     self, ObservedTurnContext, PersistedPendingReply, SlaAction, SlaConfig, SlaLevel, SlaTracker,
 };
@@ -82,8 +85,20 @@ const TEST_SLA_L3_MS_ENV: &str = "CC_MOSS_SLACK_SLA_L3_MS";
 const TEST_SLA_STALL_MS_ENV: &str = "CC_MOSS_SLACK_SLA_STALL_MS";
 /// Debug-only cap on outbox HTTP 429 retry backoff in milliseconds (for fast rate-limit tests).
 const TEST_OUTBOX_BACKOFF_CAP_MS_ENV: &str = "CC_MOSS_OUTBOX_BACKOFF_CAP_MS";
-/// Maximum number of authorized peer DM channel IDs tracked in memory for Plane B worker outbox.
-const MAX_KNOWN_PEER_DMS: usize = 256;
+/// Cooldown between polite non-owner DM deflection replies per `(sender_id, channel_id)`.
+const NON_OWNER_DM_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// Sliding window for detecting repeated non-owner DM bombing attempts per `sender_id`.
+const NON_OWNER_DM_BOMB_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Number of DM attempts within [`NON_OWNER_DM_BOMB_WINDOW`] that activates the 24h silent shield.
+const NON_OWNER_DM_BOMB_THRESHOLD: usize = 3;
+/// Sliding window for counting polite deflections sent to a single `sender_id`.
+const NON_OWNER_DM_DAILY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Number of polite deflections within 24h that activates the 24h silent shield.
+const NON_OWNER_DM_DAILY_DEFLECTION_THRESHOLD: usize = 2;
+/// Duration of the silent shield once activated (zero replies, at most 1 Owner alert per 24h).
+const NON_OWNER_DM_SHIELD_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+/// Upper bound on tracked non-owner senders / pairs in memory.
+const NON_OWNER_DM_MAX_TRACKED: usize = 1024;
 /// Maximum number of in-flight 2-step outbox progress entries retained across 429 retries.
 const MAX_OUTBOX_PARTIAL_PROGRESS: usize = 256;
 /// Maximum number of recently delivered/dropped proactive notice IDs remembered in memory
@@ -221,17 +236,272 @@ struct OutboxPartialProgress {
     uploaded_preview_id: Option<String>,
 }
 
-fn record_known_peer_dm(known_peer_dms: &mut HashSet<String>, channel_id: &str) {
-    if channel_id.starts_with('D')
-        && routing::validate_channel_id(channel_id).is_ok()
-        && !known_peer_dms.contains(channel_id)
-    {
-        if known_peer_dms.len() >= MAX_KNOWN_PEER_DMS {
-            if let Some(evict) = known_peer_dms.iter().next().cloned() {
-                known_peer_dms.remove(&evict);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonOwnerDmAction {
+    /// Post one polite deflection reply to sender, notify Owner DM, and audit `slack.non_owner_dm_deflected`.
+    /// When `shield_activated` is true (2nd deflection in 24h), also activate 24h silent shield.
+    Deflect {
+        shield_activated: bool,
+        notify_shield: bool,
+    },
+    /// Bombing circuit breaker activated 24h silent shield: drop DM silently (zero reply to sender),
+    /// audit `slack.non_owner_dm_shielded`, and optionally notify Owner DM once per 24h.
+    ShieldTriggered { notify_owner: bool },
+    /// Suppressed silently (30m cooldown or active 24h shield): zero reply, zero Owner alert.
+    SilentDrop,
+}
+
+#[derive(Debug, Default)]
+struct SenderDmHistory {
+    attempts_10m: VecDeque<Instant>,
+    deflections_24h: VecDeque<Instant>,
+    shield_until: Option<Instant>,
+    last_shield_alert: Option<Instant>,
+}
+
+/// Anti-bombing / anti-loop guard for non-owner Slack DMs.
+///
+/// - Normal polite deflection cooldown: at most 1 reply per 30m per `(sender_id, channel_id)`.
+/// - Bombing circuit breaker: `>= 3` attempts within 10m OR `>= 2` polite deflections within 24h
+///   activates a 24h silent shield for `sender_id` (zero further replies, at most 1 Owner alert/24h).
+#[derive(Debug, Default)]
+struct NonOwnerDmGuard {
+    senders: HashMap<String, SenderDmHistory>,
+    last_deflected_pair: HashMap<(String, String), Instant>,
+}
+
+impl NonOwnerDmGuard {
+    fn evaluate(&mut self, sender_id: &str, channel_id: &str, now: Instant) -> NonOwnerDmAction {
+        if !self.senders.contains_key(sender_id) && self.senders.len() >= NON_OWNER_DM_MAX_TRACKED {
+            if let Some(evict) = self.senders.keys().next().cloned() {
+                self.senders.remove(&evict);
             }
         }
-        known_peer_dms.insert(channel_id.to_string());
+        let history = self.senders.entry(sender_id.to_string()).or_default();
+
+        if history.shield_until.is_some_and(|until| now < until) {
+            return NonOwnerDmAction::SilentDrop;
+        }
+        if history.shield_until.is_some_and(|until| now >= until) {
+            history.shield_until = None;
+        }
+
+        while history
+            .attempts_10m
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= NON_OWNER_DM_BOMB_WINDOW)
+        {
+            history.attempts_10m.pop_front();
+        }
+        while history
+            .deflections_24h
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= NON_OWNER_DM_DAILY_WINDOW)
+        {
+            history.deflections_24h.pop_front();
+        }
+        history.attempts_10m.push_back(now);
+
+        if history.attempts_10m.len() >= NON_OWNER_DM_BOMB_THRESHOLD
+            || history.deflections_24h.len() >= NON_OWNER_DM_DAILY_DEFLECTION_THRESHOLD
+        {
+            history.shield_until = Some(now + NON_OWNER_DM_SHIELD_DURATION);
+            let notify_owner = history
+                .last_shield_alert
+                .is_none_or(|t| now.saturating_duration_since(t) >= NON_OWNER_DM_SHIELD_DURATION);
+            if notify_owner {
+                history.last_shield_alert = Some(now);
+            }
+            return NonOwnerDmAction::ShieldTriggered { notify_owner };
+        }
+
+        let pair_key = (sender_id.to_string(), channel_id.to_string());
+        if self
+            .last_deflected_pair
+            .get(&pair_key)
+            .is_some_and(|&t| now.saturating_duration_since(t) < NON_OWNER_DM_COOLDOWN)
+        {
+            return NonOwnerDmAction::SilentDrop;
+        }
+        if !self.last_deflected_pair.contains_key(&pair_key)
+            && self.last_deflected_pair.len() >= NON_OWNER_DM_MAX_TRACKED
+        {
+            if let Some(evict) = self.last_deflected_pair.keys().next().cloned() {
+                self.last_deflected_pair.remove(&evict);
+            }
+        }
+        self.last_deflected_pair.insert(pair_key, now);
+        history.deflections_24h.push_back(now);
+
+        let shield_activated =
+            history.deflections_24h.len() >= NON_OWNER_DM_DAILY_DEFLECTION_THRESHOLD;
+        let mut notify_shield = false;
+        if shield_activated {
+            history.shield_until = Some(now + NON_OWNER_DM_SHIELD_DURATION);
+            notify_shield = history
+                .last_shield_alert
+                .is_none_or(|t| now.saturating_duration_since(t) >= NON_OWNER_DM_SHIELD_DURATION);
+            if notify_shield {
+                history.last_shield_alert = Some(now);
+            }
+        }
+
+        NonOwnerDmAction::Deflect {
+            shield_activated,
+            notify_shield,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_non_owner_dm_blocked(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    inbound: &InboundMessage,
+    now: Instant,
+    dedup: &mut EventDedup,
+    owner_dm_cache: &mut Option<(String, String)>,
+    non_owner_dm_guard: &mut NonOwnerDmGuard,
+) {
+    if !dedup.check_and_insert(&inbound.channel_id, &inbound.ts, now) {
+        return;
+    }
+    let Some(sender_id) = inbound
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_slack_user_id(s))
+    else {
+        return;
+    };
+
+    let action = non_owner_dm_guard.evaluate(sender_id, &inbound.channel_id, now);
+    match action {
+        NonOwnerDmAction::SilentDrop => {}
+        NonOwnerDmAction::Deflect {
+            shield_activated,
+            notify_shield,
+        } => {
+            let reply_text = tr!(
+                "Hi! For security reasons, my DM is reserved for my Owner. Please @mention me in a shared Slack channel and I'll be glad to help there.",
+                "你好！出于安全规范，我目前仅在 Slack 群组中协助同事沟通，私信通道仅面向我的 Owner 开放。方便的话请在对应群组里 @我，我马上配合。"
+            );
+            let req = PostMessageRequest {
+                channel: inbound.channel_id.clone(),
+                text: reply_text.to_string(),
+                thread_ts: inbound.thread_ts.clone(),
+                blocks: None,
+            };
+            if let Err(e) = api.chat_post_message(bot_token, &req) {
+                log_daemon(
+                    paths,
+                    &format!("failed to post non-owner DM deflection reply: {e}"),
+                );
+            }
+            let audit_line = json!({
+                "schema": 1,
+                "at": rfc3339(now_ms()),
+                "by": "slack-bridge",
+                "action": "slack.non_owner_dm_deflected",
+                "args": [sender_id, &inbound.channel_id],
+                "outcome": "done",
+                "message": format!("Non-owner DM from {sender_id} deflected to shared channels"),
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+            if let Some(owner_dm) = resolve_owner_dm_channel(
+                paths,
+                api,
+                bot_token,
+                cfg,
+                owner_dm_cache,
+                "non-owner DM deflection notice",
+            ) {
+                let notice = tr!(
+                    format!(
+                        "Security notice: non-owner <@{sender_id}> sent a DM. Politely deflected them to a shared Slack channel (zero context shared)."
+                    ),
+                    format!(
+                        "安全提醒：非 Owner 用户 <@{sender_id}> 刚才私信了我，已按规范礼貌婉拒并引导至群组沟通（未进入对话上下文，未泄露任何内部信息）。"
+                    )
+                );
+                if let Err(e) =
+                    post_to_owner_dm(paths, api, bot_token, &owner_dm, notice, None, None)
+                {
+                    log_daemon(
+                        paths,
+                        &format!("failed to notify Owner about non-owner DM deflection: {e}"),
+                    );
+                }
+            }
+
+            if shield_activated {
+                let shield_audit = json!({
+                    "schema": 1,
+                    "at": rfc3339(now_ms()),
+                    "by": "slack-bridge",
+                    "action": "slack.non_owner_dm_shielded",
+                    "args": [sender_id, &inbound.channel_id],
+                    "outcome": "done",
+                    "message": format!("24h silent DM shield activated for non-owner {sender_id}"),
+                });
+                let _ = append_audit(&audit_path(state), &shield_audit.to_string());
+                if notify_shield {
+                    notify_owner_dm_shield(paths, api, bot_token, cfg, owner_dm_cache, sender_id);
+                }
+            }
+        }
+        NonOwnerDmAction::ShieldTriggered { notify_owner } => {
+            let shield_audit = json!({
+                "schema": 1,
+                "at": rfc3339(now_ms()),
+                "by": "slack-bridge",
+                "action": "slack.non_owner_dm_shielded",
+                "args": [sender_id, &inbound.channel_id],
+                "outcome": "done",
+                "message": format!("24h silent DM shield activated for non-owner {sender_id}"),
+            });
+            let _ = append_audit(&audit_path(state), &shield_audit.to_string());
+            if notify_owner {
+                notify_owner_dm_shield(paths, api, bot_token, cfg, owner_dm_cache, sender_id);
+            }
+        }
+    }
+}
+
+fn notify_owner_dm_shield(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    owner_dm_cache: &mut Option<(String, String)>,
+    sender_id: &str,
+) {
+    if let Some(owner_dm) = resolve_owner_dm_channel(
+        paths,
+        api,
+        bot_token,
+        cfg,
+        owner_dm_cache,
+        "non-owner DM shield alert",
+    ) {
+        let alert = tr!(
+            format!(
+                "Security shield: non-owner <@{sender_id}> triggered repeated DM attempts; silently shielded for 24h."
+            ),
+            format!(
+                "安全屏蔽提醒：非 Owner 用户 <@{sender_id}> 短时间内多次私信，已触发 24 小时静默屏蔽（期间不再回复）。"
+            )
+        );
+        if let Err(e) = post_to_owner_dm(paths, api, bot_token, &owner_dm, alert, None, None) {
+            log_daemon(
+                paths,
+                &format!("failed to notify Owner about non-owner DM shield: {e}"),
+            );
+        }
     }
 }
 
@@ -249,12 +519,23 @@ fn ensure_outbox_progress_slot<'a>(
     outbox_progress.entry(item_id.to_string()).or_default()
 }
 
+pub struct HistoryArgs {
+    pub channel: Option<String>,
+    pub thread: Option<String>,
+    pub since: Option<String>,
+    pub before: Option<String>,
+    pub limit: Option<usize>,
+    pub query: Option<String>,
+    pub json: bool,
+}
+
 pub enum Action {
     Status { json: bool },
     Manifest,
     Connect { stdin_json: bool },
     Disconnect,
     Test { json: bool },
+    History(HistoryArgs),
 }
 
 /// Entry point for `cc-moss slack ...`.
@@ -265,6 +546,7 @@ pub fn run(action: Action) -> ExitCode {
         Action::Connect { stdin_json } => wrap(cmd_connect(stdin_json)),
         Action::Disconnect => wrap(cmd_disconnect()),
         Action::Test { json } => cmd_test(json),
+        Action::History(args) => wrap(cmd_history(args)),
     }
 }
 
@@ -296,6 +578,511 @@ fn effective_config_path() -> PathBuf {
 
 fn cmd_manifest() -> Result<()> {
     println!("{}", manifest::manifest_json());
+    Ok(())
+}
+
+const HISTORY_DEFAULT_SINCE: &str = "24h";
+const HISTORY_MAX_SINCE_SECS: i64 = 30 * 24 * 60 * 60;
+const HISTORY_DEFAULT_LIMIT: usize = 20;
+const HISTORY_MAX_LIMIT: usize = 30;
+const HISTORY_API_PAGE_LIMIT: usize = 50;
+const HISTORY_MAX_API_PAGES: usize = 3;
+const HISTORY_MAX_RAW_SCAN: usize = 150;
+const HISTORY_MAX_OUTPUT_CHARS: usize = 8_000;
+
+/// Parse a `--since` duration (`<N>m`, `<N>h`, `<N>d`), bounded to `1s..=30d`.
+fn parse_history_since_secs(raw: &str) -> Result<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.len() < 2 {
+        bail!("invalid --since `{raw}`: expected duration like 2h, 24h, or 7d");
+    }
+    let (num_str, unit) = s.split_at(s.len() - 1);
+    let n: i64 = num_str.parse().map_err(|_| {
+        anyhow::anyhow!("invalid --since `{raw}`: expected positive integer + m|h|d")
+    })?;
+    if n <= 0 {
+        bail!("invalid --since `{raw}`: duration must be positive");
+    }
+    let mult: i64 = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => bail!("invalid --since `{raw}`: unit must be m, h, or d (e.g. 2h, 24h, 7d)"),
+    };
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("--since `{raw}` overflows"))?;
+    if secs > HISTORY_MAX_SINCE_SECS {
+        bail!("--since `{raw}` exceeds maximum lookback window of 30d");
+    }
+    Ok(secs)
+}
+
+fn detect_worker_bound_channel(state: &Path, cwd: &Path) -> Result<(bool, Option<String>)> {
+    let cwd_cid = super::brain::detect_worker_scope_from_cwd(state, cwd).and_then(|s| match s {
+        moss_core::brain::CallerScope::Channel(cid) => Some(cid),
+        _ => None,
+    });
+    let env_worker_ch = std::env::var(super::moss_worker::WORKER_CHANNEL_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_scope_ch = std::env::var(super::moss_worker::BRAIN_SCOPE_ENV)
+        .ok()
+        .and_then(
+            |raw| match moss_core::brain::CallerScope::parse(raw.trim()) {
+                Ok(moss_core::brain::CallerScope::Channel(cid)) => Some(cid),
+                _ => None,
+            },
+        );
+    let is_worker = super::moss_worker::is_worker_context()
+        || moss_core::moss::guard::is_worker_context()
+        || cwd_cid.is_some()
+        || env_worker_ch.is_some();
+    if !is_worker {
+        return Ok((false, None));
+    }
+
+    let mut canonical: Option<String> = None;
+    for candidate in [cwd_cid, env_scope_ch, env_worker_ch].into_iter().flatten() {
+        if let Some(ref existing) = canonical {
+            if existing != &candidate {
+                bail!("conflicting Plane B worker channel scopes (`{existing}` vs `{candidate}`); refusing fail-closed");
+            }
+        } else {
+            canonical = Some(candidate);
+        }
+    }
+    Ok((true, canonical))
+}
+
+fn resolve_history_channel(
+    requested: Option<&str>,
+    cfg: &Config,
+    is_worker: bool,
+    worker_bound_channel: Option<&str>,
+) -> Result<String> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty());
+    if is_worker {
+        let Some(bound) = worker_bound_channel
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            bail!("Plane B worker has no verifiable bound Slack channel; refusing fail-closed");
+        };
+        if !is_valid_slack_home_channel_id(bound) {
+            bail!(
+                "Plane B worker bound channel `{bound}` is not a valid shared channel (C.../G...)"
+            );
+        }
+        if let Some(r) = req {
+            if r != bound {
+                bail!("Plane B worker is locked to channel `{bound}`; refusing access to `{r}`");
+            }
+        }
+        if !cfg.slack.allowed_channel_ids.iter().any(|c| c == bound) {
+            bail!("channel `{bound}` is not in slack.allowed_channel_ids");
+        }
+        return Ok(bound.to_string());
+    }
+
+    let Some(cid) = req else {
+        bail!("--channel <C...|G...> is required outside a Plane B channel worker");
+    };
+    if cid.starts_with('D') {
+        bail!("DM channels (`{cid}`) are blocked in `cc-moss slack history`; specify an authorized shared channel (C.../G...)");
+    }
+    if !is_valid_slack_home_channel_id(cid) {
+        bail!("invalid Slack channel ID `{cid}` (expected C... or G...)");
+    }
+    if !cfg.slack.allowed_channel_ids.iter().any(|c| c == cid) {
+        bail!("channel `{cid}` is not in slack.allowed_channel_ids");
+    }
+    Ok(cid.to_string())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct HistoryMessageOut {
+    ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_ts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_id: Option<String>,
+    text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<moss_core::slack::api::SlackFileSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments_summary: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HistoryOutput {
+    channel_id: String,
+    thread_ts: Option<String>,
+    since: String,
+    query: Option<String>,
+    messages: Vec<HistoryMessageOut>,
+    rendered_text: String,
+    truncated: bool,
+    has_more: bool,
+    next_before_ts: Option<String>,
+}
+
+fn ts_sort_tuple(ts: &str) -> (u64, u64) {
+    let mut parts = ts.trim().split('.');
+    let secs = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let micros = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (secs, micros)
+}
+
+fn format_history_line(m: &HistoryMessageOut) -> String {
+    let speaker = m
+        .user_id
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| m.bot_id.as_deref().map(|b| format!("bot:{b}")))
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut parts: Vec<String> = Vec::new();
+    let body = m.text.trim();
+    if !body.is_empty() {
+        parts.push(body.to_string());
+    }
+    for f in &m.files {
+        let mime = f.mimetype.as_deref().unwrap_or("unknown");
+        let size = f
+            .size
+            .map(|sz| format!("{sz}B"))
+            .unwrap_or_else(|| "?".to_string());
+        parts.push(format!("[file: {}, {}, {}]", f.name, mime, size));
+    }
+    for att in &m.attachments_summary {
+        if !att.is_empty() {
+            parts.push(format!("[attachment: {att}]"));
+        }
+    }
+    let content = parts.join(" ");
+    let thread_tag = m
+        .thread_ts
+        .as_deref()
+        .filter(|t| *t != m.ts.as_str())
+        .map(|t| format!(" thread:{t}"))
+        .unwrap_or_default();
+    format!("[{}{thread_tag}] {speaker}: {content}", m.ts)
+}
+
+fn execute_history_query(
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    args: &HistoryArgs,
+    is_worker: bool,
+    worker_bound_channel: Option<&str>,
+    now_secs: i64,
+) -> Result<HistoryOutput> {
+    let channel_id = resolve_history_channel(
+        args.channel.as_deref(),
+        cfg,
+        is_worker,
+        worker_bound_channel,
+    )?;
+    let since_label = args
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(HISTORY_DEFAULT_SINCE)
+        .to_string();
+    let since_secs = parse_history_since_secs(&since_label)?;
+    let oldest = format!("{}.000000", now_secs.saturating_sub(since_secs));
+
+    let thread_ts = match args
+        .thread
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ts) => {
+            routing::validate_thread_ts(ts)?;
+            Some(ts.to_string())
+        }
+        None => None,
+    };
+    let before_ts = match args
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ts) => {
+            routing::validate_thread_ts(ts)?;
+            Some(ts.to_string())
+        }
+        None => None,
+    };
+    let limit = args
+        .limit
+        .unwrap_or(HISTORY_DEFAULT_LIMIT)
+        .clamp(1, HISTORY_MAX_LIMIT);
+    let query_norm = args
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut seen_ts: HashSet<String> = HashSet::new();
+    let mut matched: Vec<HistoryMessageOut> = Vec::new();
+    let mut raw_scanned = 0usize;
+    let mut cursor: Option<String> = None;
+    let mut api_has_more = false;
+    let mut oldest_scanned_ts: Option<String> = None;
+
+    for _ in 0..HISTORY_MAX_API_PAGES {
+        if raw_scanned >= HISTORY_MAX_RAW_SCAN {
+            api_has_more = true;
+            break;
+        }
+        let remaining_scan = HISTORY_MAX_RAW_SCAN - raw_scanned;
+        let page_size = HISTORY_API_PAGE_LIMIT.min(remaining_scan);
+        let page = if let Some(ref root) = thread_ts {
+            api.conversations_replies_page(
+                bot_token,
+                &channel_id,
+                root,
+                page_size,
+                Some(&oldest),
+                before_ts.as_deref(),
+                cursor.as_deref(),
+            )
+        } else {
+            api.conversations_history(
+                bot_token,
+                &channel_id,
+                page_size,
+                Some(&oldest),
+                before_ts.as_deref(),
+                cursor.as_deref(),
+            )
+        }
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Slack history query failed: {}",
+                redact_text(&e.to_string())
+            )
+        })?;
+
+        let mut hit_raw_cap = false;
+        for msg in page.messages {
+            if raw_scanned >= HISTORY_MAX_RAW_SCAN {
+                hit_raw_cap = true;
+                break;
+            }
+            raw_scanned += 1;
+            if !seen_ts.insert(msg.ts.clone()) {
+                continue;
+            }
+            if oldest_scanned_ts
+                .as_deref()
+                .is_none_or(|prev| ts_sort_tuple(&msg.ts) < ts_sort_tuple(prev))
+            {
+                oldest_scanned_ts = Some(msg.ts.clone());
+            }
+            if let Some(ref sub) = msg.subtype {
+                if !matches!(
+                    sub.as_str(),
+                    "file_share" | "thread_broadcast" | "bot_message"
+                ) {
+                    continue;
+                }
+            }
+            let safe_text = redact_text(&msg.text).replace('\r', "").trim().to_string();
+            let safe_files: Vec<moss_core::slack::api::SlackFileSummary> = msg
+                .files
+                .into_iter()
+                .map(|f| moss_core::slack::api::SlackFileSummary {
+                    name: redact_text(&f.name),
+                    mimetype: f.mimetype.map(|m| redact_text(&m)),
+                    size: f.size,
+                })
+                .collect();
+            let safe_atts: Vec<String> = msg
+                .attachments_summary
+                .into_iter()
+                .map(|a| redact_text(&a))
+                .filter(|a| !a.trim().is_empty())
+                .collect();
+            if safe_text.is_empty() && safe_files.is_empty() && safe_atts.is_empty() {
+                continue;
+            }
+            if let Some(ref q) = query_norm {
+                let text_hit = safe_text.to_ascii_lowercase().contains(q);
+                let file_hit = safe_files
+                    .iter()
+                    .any(|f| f.name.to_ascii_lowercase().contains(q));
+                let att_hit = safe_atts.iter().any(|a| a.to_ascii_lowercase().contains(q));
+                if !text_hit && !file_hit && !att_hit {
+                    continue;
+                }
+            }
+            matched.push(HistoryMessageOut {
+                ts: msg.ts,
+                thread_ts: msg.thread_ts,
+                user_id: msg.user_id,
+                bot_id: msg.bot_id,
+                text: safe_text,
+                files: safe_files,
+                attachments_summary: safe_atts,
+            });
+        }
+
+        api_has_more = page.has_more || hit_raw_cap;
+        if matched.len() >= limit && thread_ts.is_none() {
+            break;
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+
+    matched.sort_by_key(|m| ts_sort_tuple(&m.ts));
+    let mut has_more = api_has_more;
+    if matched.len() > limit {
+        matched = matched.split_off(matched.len() - limit);
+        has_more = true;
+    }
+
+    // Enforce hard 8_000-char output budget, preserving the most recent chronological messages.
+    let mut kept_rev: Vec<(HistoryMessageOut, String)> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    for msg in matched.into_iter().rev() {
+        let mut line = format_history_line(&msg);
+        let max_single = HISTORY_MAX_OUTPUT_CHARS.saturating_sub(64);
+        if line.chars().count() > max_single {
+            line = format!("{}…", line.chars().take(max_single).collect::<String>());
+            truncated = true;
+        }
+        let line_len = line.chars().count() + 1;
+        if used_chars + line_len > HISTORY_MAX_OUTPUT_CHARS {
+            truncated = true;
+            has_more = true;
+            if kept_rev.is_empty() {
+                let clipped: String = line.chars().take(HISTORY_MAX_OUTPUT_CHARS).collect();
+                kept_rev.push((msg, clipped));
+            }
+            break;
+        }
+        used_chars += line_len;
+        kept_rev.push((msg, line));
+    }
+    kept_rev.reverse();
+
+    let (messages, lines): (Vec<HistoryMessageOut>, Vec<String>) = kept_rev.into_iter().unzip();
+    let next_before_ts = if has_more {
+        messages.first().map(|m| m.ts.clone()).or(oldest_scanned_ts)
+    } else {
+        None
+    };
+
+    let raw_body = if lines.is_empty() {
+        "(no matching messages in window)".to_string()
+    } else {
+        lines.join("\n")
+    };
+    let rendered_text = moss_core::slack::untrusted::wrap_untrusted_content(
+        &moss_core::slack::untrusted::UntrustedSource::SlackChannelHistory {
+            channel_id: channel_id.clone(),
+        },
+        &raw_body,
+    )
+    .wrapped;
+
+    Ok(HistoryOutput {
+        channel_id,
+        thread_ts,
+        since: since_label,
+        query: args
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        messages,
+        rendered_text,
+        truncated,
+        has_more,
+        next_before_ts,
+    })
+}
+
+fn load_history_bot_token() -> Result<String> {
+    if let Some(tok) = std::env::var("CC_MOSS_SLACK_BOT_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(tok);
+    }
+    let store = keychain::default_store();
+    let tokens = keychain::load_tokens(&*store).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot load Slack bot token: {}",
+            redact_text(&e.to_string())
+        )
+    })?;
+    Ok(tokens.bot_token)
+}
+
+fn cmd_history(args: HistoryArgs) -> Result<()> {
+    let state = effective_state_dir();
+    let cfg_path = effective_config_path();
+    let cfg = Config::load_from(&cfg_path).unwrap_or_default();
+    let cwd = std::env::current_dir()?;
+    let (is_worker, worker_bound_channel) = detect_worker_bound_channel(&state, &cwd)?;
+    let bot_token = load_history_bot_token()?;
+    let api = HttpSlackApi::from_env();
+    let out = execute_history_query(
+        &api,
+        &bot_token,
+        &cfg,
+        &args,
+        is_worker,
+        worker_bound_channel.as_deref(),
+        now_ms() / 1000,
+    )?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": 1,
+                "untrusted": true,
+                "channel_id": out.channel_id,
+                "thread_ts": out.thread_ts,
+                "since": out.since,
+                "query": out.query,
+                "count": out.messages.len(),
+                "truncated": out.truncated,
+                "has_more": out.has_more,
+                "next_before_ts": out.next_before_ts,
+                "messages": out.messages,
+            }))?
+        );
+    } else {
+        println!("{}", out.rendered_text);
+        if let Some(ref next_ts) = out.next_before_ts {
+            eprintln!("(more messages available; pass --before {next_ts} to paginate earlier)");
+        }
+    }
     Ok(())
 }
 
@@ -1081,6 +1868,7 @@ struct BufferedInbound {
     from_owner: bool,
     reply_thread: String,
     is_first_thread_entry: bool,
+    is_top_level_channel_mention: bool,
     cached_speaker: Option<CachedUser>,
 }
 
@@ -1205,7 +1993,7 @@ fn run_bridge(
         );
     }
     let mut owner_dm_cache: Option<(String, String)> = None;
-    let mut known_peer_dms: HashSet<String> = HashSet::new();
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
     let mut progress_say_retries: HashMap<String, ProgressSayRetry> = HashMap::new();
     let mut outbox_backoff = RetryBackoff::default();
     let mut asks_backoff = RetryBackoff::default();
@@ -1374,7 +2162,7 @@ fn run_bridge(
         let exit =
             socket::run_socket_session(&conn.url, stop, WATCHDOG_TIMEOUT, |event| match event {
                 SocketEvent::Frame(frame) => {
-                    handle_socket_frame_with_skills(
+                    handle_socket_frame_with_dm_guard(
                         state,
                         paths,
                         api,
@@ -1390,7 +2178,9 @@ fn run_bridge(
                         &mut pushed_asks,
                         &mut pushed_skills,
                         &mut pending_replies,
-                        &mut known_peer_dms,
+                        &mut owner_dm_cache,
+                        &mut non_owner_dm_guard,
+                        Instant::now(),
                     );
                     IdleAction::Continue
                 }
@@ -1445,7 +2235,6 @@ fn run_bridge(
                         &tokens.bot_token,
                         &active_cfg,
                         &mut owner_dm_cache,
-                        &known_peer_dms,
                         &mut progress_say_retries,
                     );
                     if outbox_backoff.is_due(now) {
@@ -1456,7 +2245,6 @@ fn run_bridge(
                             &tokens.bot_token,
                             &active_cfg,
                             &mut owner_dm_cache,
-                            &known_peer_dms,
                             &mut outbox_progress,
                         ) {
                             OutboxFlow::Continue => outbox_backoff.reset(),
@@ -1652,6 +2440,7 @@ fn handle_socket_frame(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_socket_frame_with_skills(
     state: &Path,
@@ -1669,7 +2458,52 @@ fn handle_socket_frame_with_skills(
     pushed_asks: &mut HashMap<String, PushedAsk>,
     pushed_skills: &mut HashMap<String, PushedSkillCard>,
     pending_replies: &mut HashMap<String, PendingReply>,
-    known_peer_dms: &mut HashSet<String>,
+    _known_peer_dms: &mut HashSet<String>,
+) {
+    let mut owner_dm_cache = None;
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    handle_socket_frame_with_dm_guard(
+        state,
+        paths,
+        api,
+        bot_token,
+        cfg,
+        bot_user_id,
+        team_id,
+        frame,
+        dedup,
+        active_threads,
+        context_cache,
+        burst_state,
+        pushed_asks,
+        pushed_skills,
+        pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        Instant::now(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_socket_frame_with_dm_guard(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    bot_user_id: &str,
+    team_id: &str,
+    frame: SocketFrame,
+    dedup: &mut EventDedup,
+    active_threads: &mut ActiveThreadTracker,
+    context_cache: &mut WorkspaceContextCache,
+    burst_state: &mut BurstState,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    owner_dm_cache: &mut Option<(String, String)>,
+    non_owner_dm_guard: &mut NonOwnerDmGuard,
+    now: Instant,
 ) {
     match frame {
         SocketFrame::EventsApi { payload, .. } => {
@@ -1684,7 +2518,6 @@ fn handle_socket_frame_with_skills(
                 .get("is_ext_shared_channel")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let now = Instant::now();
 
             if ev_type == "member_joined_channel" {
                 handle_bot_joined_channel(
@@ -1837,18 +2670,31 @@ fn handle_socket_frame_with_skills(
 
             // Check authorization & mention/active-thread gating BEFORE deduplicating so an
             // ignored non-mention `message.channels` event never poisons the paired `app_mention`.
-            let AuthDecision::Allow { from_owner } = policy::authorize_message_in_context(
+            let from_owner = match policy::authorize_message_in_context(
                 &cfg.slack,
                 bot_user_id,
                 cfg.moss.mode,
                 &inbound,
                 in_active_thread,
-            ) else {
-                return;
+            ) {
+                AuthDecision::Allow { from_owner } => from_owner,
+                AuthDecision::Deny(DenyReason::NonOwnerDmBlocked) => {
+                    handle_non_owner_dm_blocked(
+                        state,
+                        paths,
+                        api,
+                        bot_token,
+                        cfg,
+                        &inbound,
+                        now,
+                        dedup,
+                        owner_dm_cache,
+                        non_owner_dm_guard,
+                    );
+                    return;
+                }
+                AuthDecision::Deny(_) => return,
             };
-            if inbound.channel_kind == ChannelKind::Dm && !from_owner {
-                record_known_peer_dm(known_peer_dms, &inbound.channel_id);
-            }
             if !dedup.check_and_insert(&channel_id, &ts, now) {
                 return;
             }
@@ -1945,6 +2791,15 @@ fn handle_socket_frame_with_skills(
                 .is_some_and(|root| {
                     !in_active_thread && !context_cache.has_backfilled_thread(&channel_id, root)
                 });
+            let is_top_level_channel_mention = matches!(
+                inbound.channel_kind,
+                ChannelKind::Channel | ChannelKind::Group
+            ) && inbound.is_app_mention
+                && inbound
+                    .thread_ts
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|t| t.is_empty() || t == inbound.ts.as_str());
 
             // Record active channel/group threads so follow-up messages in the same thread
             // work without repeating `@Moss`.
@@ -2018,6 +2873,7 @@ fn handle_socket_frame_with_skills(
                 from_owner,
                 reply_thread: reply_thread.clone(),
                 is_first_thread_entry,
+                is_top_level_channel_mention,
                 cached_speaker,
             };
             let outcome = burst_state.buffer.push(
@@ -2104,7 +2960,6 @@ fn handle_socket_frame_with_skills(
                     cfg,
                     &turn_ctl,
                     pending_replies,
-                    known_peer_dms,
                 );
                 return;
             }
@@ -2122,7 +2977,6 @@ fn handle_socket_frame_with_skills(
                         active_threads,
                         context_cache,
                         pending_replies,
-                        known_peer_dms,
                     );
                     return;
                 }
@@ -2986,12 +3840,26 @@ fn flush_due_bursts(
             Vec::new()
         };
 
+        let channel_history = if meta.is_top_level_channel_mention && !meta.is_first_thread_entry {
+            context_cache.fetch_channel_shallow_history(
+                api,
+                bot_token,
+                &channel_id,
+                &flushed.item_timestamps,
+                bot_uid_opt,
+                now,
+            )
+        } else {
+            Vec::new()
+        };
+
         let display_text = format_slack_chat_display(&prompt_body, &burst_files);
         let prompt_ctx = PromptContext {
             speaker: meta.cached_speaker,
             channel: channel_meta,
             channel_role,
             thread_history,
+            channel_history,
             attachments,
         };
         let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
@@ -3071,7 +3939,6 @@ fn handle_reply_button_interaction(
     active_threads: &mut ActiveThreadTracker,
     context_cache: &mut WorkspaceContextCache,
     pending_replies: &mut HashMap<String, PendingReply>,
-    known_peer_dms: &mut HashSet<String>,
 ) {
     // 1. Fail-Closed identity, Slack Connect, & authorization checks.
     if btn.is_ext_shared_channel {
@@ -3139,12 +4006,9 @@ fn handle_reply_button_interaction(
     let channel_kind = ChannelKind::from_event(None, &channel_id);
     match channel_kind {
         ChannelKind::Dm => {
-            if !cfg.slack.allow_dm {
-                log_daemon(paths, "denied DM reply button action: allow_dm=false");
+            if !cfg.slack.allow_dm || !from_owner {
+                log_daemon(paths, "denied DM reply button action: DMs are Owner-only");
                 return;
-            }
-            if !from_owner {
-                record_known_peer_dm(known_peer_dms, &channel_id);
             }
         }
         ChannelKind::Channel | ChannelKind::Group => {
@@ -3273,6 +4137,7 @@ fn handle_reply_button_interaction(
         channel: channel_meta,
         channel_role,
         thread_history: Vec::new(),
+        channel_history: Vec::new(),
         attachments: Vec::new(),
     };
     let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
@@ -3617,8 +4482,15 @@ fn flush_moss_replies(
                             target.chat_key.to_string(),
                         ),
                     };
+                    let is_plane_b_channel =
+                        target.worker_home != main_home || !post_channel.starts_with('D');
+                    let outbound_text = if is_plane_b_channel {
+                        policy::scrub_channel_leakage(&policy::sanitize_outbound(&text))
+                    } else {
+                        text
+                    };
                     let mut rendered = format::render_reply_messages(
-                        &text,
+                        &outbound_text,
                         format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
                     );
                     if let Some(last) = rendered.last_mut() {
@@ -3946,7 +4818,6 @@ fn authorize_progress_say_target(
     api: &dyn SlackApi,
     bot_token: &str,
     owner_dm_cache: &mut Option<(String, String)>,
-    known_peer_dms: &HashSet<String>,
     paths: &Paths,
 ) -> (OutboxAuthVerdict, bool) {
     if !is_owner_main {
@@ -3958,7 +4829,6 @@ fn authorize_progress_say_target(
             api,
             bot_token,
             owner_dm_cache,
-            known_peer_dms,
             paths,
         );
         return (verdict, false);
@@ -3979,12 +4849,6 @@ fn authorize_progress_say_target(
     if is_home_channel {
         return (OutboxAuthVerdict::Allowed, false);
     }
-    if cfg.slack.allow_dm
-        && target_channel.starts_with('D')
-        && known_peer_dms.contains(target_channel)
-    {
-        return (OutboxAuthVerdict::Allowed, false);
-    }
     let verdict = authorize_outbox_target(
         true,
         None,
@@ -3993,7 +4857,6 @@ fn authorize_progress_say_target(
         api,
         bot_token,
         owner_dm_cache,
-        known_peer_dms,
         paths,
     );
     let is_owner_dm = matches!(verdict, OutboxAuthVerdict::Allowed)
@@ -4075,7 +4938,6 @@ fn flush_progress_says(
     bot_token: &str,
     cfg: &Config,
     owner_dm_cache: &mut Option<(String, String)>,
-    known_peer_dms: &HashSet<String>,
     retries: &mut HashMap<String, ProgressSayRetry>,
 ) {
     let main_home = moss::home_dir(state);
@@ -4148,7 +5010,6 @@ fn flush_progress_says(
                 api,
                 bot_token,
                 owner_dm_cache,
-                known_peer_dms,
                 paths,
             );
             match verdict {
@@ -4206,6 +5067,11 @@ fn flush_progress_says(
             }
 
             let sanitized = policy::sanitize_outbound(&item.text);
+            let sanitized = if !is_owner_main || !item.channel_id.starts_with('D') {
+                policy::scrub_channel_leakage(&sanitized)
+            } else {
+                sanitized
+            };
             let clean: String = sanitized
                 .chars()
                 .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -4328,15 +5194,12 @@ fn is_channel_authorized_for_turn_control(
     cfg: &Config,
     channel_id: &str,
     from_owner: bool,
-    known_peer_dms: &HashSet<String>,
 ) -> bool {
     if routing::validate_channel_id(channel_id).is_err() {
         return false;
     }
     match ChannelKind::from_event(None, channel_id) {
-        ChannelKind::Dm => {
-            cfg.slack.allow_dm && (from_owner || known_peer_dms.contains(channel_id))
-        }
+        ChannelKind::Dm => cfg.slack.allow_dm && from_owner,
         ChannelKind::Channel | ChannelKind::Group => cfg
             .slack
             .allowed_channel_ids
@@ -4357,7 +5220,6 @@ fn handle_turn_control_interaction(
     cfg: &Config,
     action: &blockkit::TurnControlInteraction,
     pending_replies: &mut HashMap<String, PendingReply>,
-    known_peer_dms: &HashSet<String>,
 ) {
     if action.is_ext_shared_channel {
         log_daemon(
@@ -4407,7 +5269,7 @@ fn handle_turn_control_interaction(
         // Already finished before the button click: resolve the card cleanly only if
         // the target channel is authorized and coordinates are valid.
         if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
-            if !is_channel_authorized_for_turn_control(cfg, ch, from_owner, known_peer_dms)
+            if !is_channel_authorized_for_turn_control(cfg, ch, from_owner)
                 || routing::validate_thread_ts(ts).is_err()
             {
                 log_daemon(
@@ -4682,7 +5544,6 @@ fn flush_outbox(
     bot_token: &str,
     cfg: &Config,
     owner_dm_cache: &mut Option<(String, String)>,
-    known_peer_dms: &HashSet<String>,
     outbox_progress: &mut HashMap<String, OutboxPartialProgress>,
 ) -> OutboxFlow {
     let main_home = moss::home_dir(state);
@@ -4696,7 +5557,6 @@ fn flush_outbox(
         bot_token,
         cfg,
         owner_dm_cache,
-        known_peer_dms,
         outbox_progress,
     ) {
         return defer;
@@ -4740,7 +5600,6 @@ fn flush_outbox(
             bot_token,
             cfg,
             owner_dm_cache,
-            known_peer_dms,
             outbox_progress,
         ) {
             return defer;
@@ -4758,7 +5617,6 @@ fn authorize_outbox_target(
     api: &dyn SlackApi,
     bot_token: &str,
     owner_dm_cache: &mut Option<(String, String)>,
-    known_peer_dms: &HashSet<String>,
     paths: &Paths,
 ) -> OutboxAuthVerdict {
     if routing::validate_channel_id(target_channel).is_err() {
@@ -4773,10 +5631,11 @@ fn authorize_outbox_target(
                 "worker outbox for {cid} cannot target cross-channel {target_channel}"
             ));
         }
-        let allowed_channel = cfg.slack.allowed_channel_ids.iter().any(|c| c == cid);
-        let allowed_peer_dm =
-            cfg.slack.allow_dm && cid.starts_with('D') && known_peer_dms.contains(cid);
-        if !allowed_channel && !allowed_peer_dm {
+        // Plane B workers may ONLY deliver to their own whitelisted shared channel —
+        // NEVER to any DM (DMs are strictly Owner-only on Plane A).
+        let allowed_channel =
+            !cid.starts_with('D') && cfg.slack.allowed_channel_ids.iter().any(|c| c == cid);
+        if !allowed_channel {
             return OutboxAuthVerdict::Rejected(format!(
                 "channel {cid} is not in allowed_channel_ids"
             ));
@@ -4857,7 +5716,6 @@ fn process_outbox_home(
     bot_token: &str,
     cfg: &Config,
     owner_dm_cache: &mut Option<(String, String)>,
-    known_peer_dms: &HashSet<String>,
     outbox_progress: &mut HashMap<String, OutboxPartialProgress>,
 ) -> OutboxFlow {
     let pending = files::read_pending_outbox(home);
@@ -4873,7 +5731,6 @@ fn process_outbox_home(
             api,
             bot_token,
             owner_dm_cache,
-            known_peer_dms,
             paths,
         ) {
             OutboxAuthVerdict::Allowed => {}
@@ -5230,6 +6087,9 @@ fn execute_outbox_canvas_or_md(
     if teaser.is_empty() {
         teaser = policy::sanitize_outbound(&title);
     }
+    if !item.channel_id.starts_with('D') {
+        teaser = policy::scrub_channel_leakage(&teaser);
+    }
 
     let created = if let Some(existing) = outbox_progress
         .get(&item.id)
@@ -5387,6 +6247,11 @@ fn fallback_canvas_to_md_upload(
     teaser: &str,
 ) -> OutboxFlow {
     let safe_md = policy::sanitize_outbound(raw_md);
+    let safe_md = if !item.channel_id.starts_with('D') {
+        policy::scrub_channel_leakage(&safe_md)
+    } else {
+        safe_md
+    };
     let safe_filename = files::sanitize_filename(&item.filename);
     let snippet_type = item.snippet_type.as_deref().or(Some("markdown"));
     let comment = if teaser.trim().is_empty() {
@@ -5529,6 +6394,11 @@ fn execute_outbox_html_with_preview(
         .filter(|s| !s.is_empty())
         .map(policy::sanitize_outbound)
         .unwrap_or_else(|| policy::sanitize_outbound(&format!("Interactive HTML report: {title}")));
+    let teaser = if !item.channel_id.starts_with('D') {
+        policy::scrub_channel_leakage(&teaser)
+    } else {
+        teaser
+    };
     let browser_hint = tr!(
         "Download the .html file and open it in a browser for the interactive view.",
         "下载 .html 附件并用浏览器打开，可查看完整交互页面。"
@@ -9643,12 +10513,13 @@ mod tests {
         let mut context_cache = WorkspaceContextCache::new();
         let mut burst_state = BurstState::immediate();
         let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
         let mut pending_replies = HashMap::new();
-        let mut known_peer_dms = HashSet::new();
         let mut owner_dm_cache = None;
+        let mut non_owner_dm_guard = NonOwnerDmGuard::default();
 
-        // 1. Authorized peer DM message from allowed peer U0222222222 in D0PEER12345
-        //    records D0PEER12345 in `known_peer_dms`.
+        // 1. Non-owner DM (even from allowed_user_ids U0222222222 in D0PEER12345) is blocked
+        //    and politely deflected — NEVER forwarded to OwnerMain or a DM worker.
         let peer_dm = SocketFrame::EventsApi {
             envelope_id: "env-peer-dm".into(),
             accepts_response_payload: false,
@@ -9663,7 +10534,7 @@ mod tests {
                 }
             }),
         };
-        handle_socket_frame(
+        handle_socket_frame_with_dm_guard(
             state,
             &paths,
             &api,
@@ -9677,12 +10548,15 @@ mod tests {
             &mut context_cache,
             &mut burst_state,
             &mut pushed_asks,
+            &mut pushed_skills,
             &mut pending_replies,
-            &mut known_peer_dms,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            Instant::now(),
         );
-        assert!(known_peer_dms.contains("D0PEER12345"));
+        assert!(pending_replies.is_empty());
 
-        // 2. Plane B worker for D0PEER12345 targeting its OWN DM succeeds when allow_dm = true.
+        // 2. Plane B worker targeting ANY DM (even D0PEER12345) is rejected fail-closed.
         assert!(matches!(
             authorize_outbox_target(
                 false,
@@ -9692,10 +10566,9 @@ mod tests {
                 &api,
                 concat!("xox", "b-test-token-12345"),
                 &mut owner_dm_cache,
-                &known_peer_dms,
                 &paths,
             ),
-            OutboxAuthVerdict::Allowed
+            OutboxAuthVerdict::Rejected(_)
         ));
 
         // 3. Unknown DM worker is rejected fail-closed.
@@ -9708,44 +10581,39 @@ mod tests {
                 &api,
                 concat!("xox", "b-test-token-12345"),
                 &mut owner_dm_cache,
-                &known_peer_dms,
                 &paths,
             ),
             OutboxAuthVerdict::Rejected(_)
         ));
 
-        // 4. Cross-channel target from peer DM worker (e.g. Owner DM or channel) is rejected.
+        // 4. Cross-channel target from worker is rejected.
         assert!(matches!(
             authorize_outbox_target(
                 false,
-                Some("D0PEER12345"),
+                Some("C0123456789"),
                 "D0123456789",
                 &cfg,
                 &api,
                 concat!("xox", "b-test-token-12345"),
                 &mut owner_dm_cache,
-                &known_peer_dms,
                 &paths,
             ),
             OutboxAuthVerdict::Rejected(_)
         ));
 
-        // 5. Disabling allow_dm blocks even a known peer DM worker.
-        let mut cfg_no_dm = base_slack_cfg(MossMode::Steward, false);
-        cfg_no_dm.slack.allow_dm = false;
+        // 5. Plane B worker targeting its own whitelisted channel succeeds.
         assert!(matches!(
             authorize_outbox_target(
                 false,
-                Some("D0PEER12345"),
-                "D0PEER12345",
-                &cfg_no_dm,
+                Some("C0123456789"),
+                "C0123456789",
+                &cfg,
                 &api,
                 concat!("xox", "b-test-token-12345"),
                 &mut owner_dm_cache,
-                &known_peer_dms,
                 &paths,
             ),
-            OutboxAuthVerdict::Rejected(_)
+            OutboxAuthVerdict::Allowed
         ));
     }
 
@@ -9783,7 +10651,6 @@ mod tests {
         .unwrap();
 
         let mut owner_dm_cache = None;
-        let known_peer_dms = HashSet::new();
         let mut outbox_progress = HashMap::new();
         let flow = process_outbox_home(
             state,
@@ -9795,7 +10662,6 @@ mod tests {
             concat!("xox", "b-test-token-12345"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut outbox_progress,
         );
         assert!(matches!(flow, OutboxFlow::Continue));
@@ -12072,7 +12938,6 @@ mod tests {
                 sla: stall_sla,
             },
         );
-        let known_peer_dms = HashSet::new();
         handle_turn_control_interaction(
             state,
             &paths,
@@ -12088,7 +12953,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(pending.contains_key("m-stall"));
         assert!(pending["m-stall"].sla.stall_card_sent_at_ms.is_none());
@@ -12109,7 +12973,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(!pending.contains_key("m-stall"));
         let abort_sig = progress::take_abort(&main_home).expect("turn-abort.json must be written");
@@ -12152,7 +13015,6 @@ mod tests {
             concat!("xox", "b-test"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut progress_say_retries,
         );
         let posted = api.posted.lock().unwrap();
@@ -12395,7 +13257,6 @@ mod tests {
         let mut cfg = base_slack_cfg(MossMode::Host, true);
         cfg.slack.allowed_channel_ids = vec!["C0123456789".into()];
         let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0123456789".to_string()));
-        let known_peer_dms = HashSet::new();
         let mut retries = HashMap::new();
 
         // 1. Unauthorized channel & unauthorized DM on Plane A + revoked channel on Plane B -> dropped!
@@ -12445,7 +13306,6 @@ mod tests {
             concat!("xox", "b-test"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut retries,
         );
         assert!(api.posted.lock().unwrap().is_empty());
@@ -12510,7 +13370,6 @@ mod tests {
             concat!("xox", "b-test"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut retries,
         );
         {
@@ -12555,7 +13414,6 @@ mod tests {
             concat!("xox", "b-test"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut retries,
         );
         assert!(api.posted.lock().unwrap().is_empty());
@@ -12573,7 +13431,6 @@ mod tests {
             concat!("xox", "b-test"),
             &cfg,
             &mut owner_dm_cache,
-            &known_peer_dms,
             &mut retries,
         );
         assert!(progress::list_progress_says(&main_home).is_empty());
@@ -12603,7 +13460,6 @@ mod tests {
         let api = MockSlackApi::default();
         let mut cfg = base_slack_cfg(MossMode::Host, true);
         cfg.slack.allowed_user_ids = vec!["U0222222222".into()];
-        let known_peer_dms = HashSet::new();
 
         let mut stall_sla = SlaTracker::new(now_ms() - 200_000);
         stall_sla.level = SlaLevel::L3Progress;
@@ -12650,7 +13506,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(pending.contains_key("m-ctl"));
 
@@ -12670,7 +13525,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(pending.contains_key("m-ctl"));
 
@@ -12691,7 +13545,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(pending.contains_key("m-ctl"));
 
@@ -12711,7 +13564,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert!(api.updated.lock().unwrap().is_empty());
 
@@ -12732,7 +13584,6 @@ mod tests {
                 is_ext_shared_channel: false,
             },
             &mut pending,
-            &known_peer_dms,
         );
         assert_eq!(pending["m-ctl"].sla.level, SlaLevel::L1Status);
         assert!(pending["m-ctl"].sla.progress_msg_ts.is_none());
@@ -13299,6 +14150,534 @@ mod tests {
         assert!(
             cache.has_backfilled_thread("D0OWNERDM01", "1733000001.000100"),
             "OwnerMain DM thread backfill key must remain intact"
+        );
+    }
+
+    #[test]
+    fn non_owner_dm_deflects_notifies_owner_enforces_cooldown_and_triggers_24h_shield() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let mut dedup = EventDedup::default();
+        let mut active_threads = ActiveThreadTracker::default();
+        let mut context_cache = WorkspaceContextCache::new();
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0OWNERDM01".to_string()));
+        let mut guard = NonOwnerDmGuard::default();
+
+        let make_dm = |user: &str, ts: &str, text: &str, bot_id: Option<&str>| {
+            let mut ev = json!({
+                "type": "message",
+                "channel": "D0PEER99999",
+                "channel_type": "im",
+                "user": user,
+                "ts": ts,
+                "text": text,
+            });
+            if let Some(b) = bot_id {
+                ev["bot_id"] = json!(b);
+            }
+            SocketFrame::EventsApi {
+                envelope_id: format!("env-{ts}"),
+                accepts_response_payload: false,
+                payload: json!({ "event": ev }),
+            }
+        };
+
+        let t0 = Instant::now();
+
+        // 0. Bot messages are hard-dropped BEFORE deflection (zero bot-to-bot ping-pong).
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_dm(
+                "U0222222222",
+                "1733002000.000001",
+                "bot ping",
+                Some("B0999"),
+            ),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert!(api.posted.lock().unwrap().is_empty());
+
+        // 1. First non-owner DM: polite deflection to peer + Owner DM notification (never echoing raw text).
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_dm(
+                "U0222222222",
+                "1733002000.000100",
+                "SECRET_PROBE_TEXT",
+                None,
+            ),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert!(pending_replies.is_empty());
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(posted.len(), 2, "expected 1 deflection + 1 Owner DM notice");
+            assert_eq!(posted[0].channel, "D0PEER99999");
+            assert_eq!(posted[1].channel, "D0OWNERDM01");
+            assert!(posted[1].text.contains("<@U0222222222>"));
+            assert!(
+                !posted[1].text.contains("SECRET_PROBE_TEXT"),
+                "Owner notification must NEVER echo raw untrusted DM text"
+            );
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 2. Second DM at +2 minutes (within 30m cooldown): suppressed silently (0 replies, 0 Owner spam).
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_dm("U0222222222", "1733002120.000100", "second ping", None),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0 + Duration::from_secs(120),
+        );
+        assert!(api.posted.lock().unwrap().is_empty());
+
+        // 3. Third DM at +4 minutes (>=3 attempts in 10m): triggers 24h silent shield!
+        //    ZERO reply to sender, ONE shield alert to Owner DM.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_dm("U0222222222", "1733002240.000100", "third ping", None),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0 + Duration::from_secs(240),
+        );
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(
+                posted.len(),
+                1,
+                "shield must send 0 peer replies and 1 Owner alert"
+            );
+            assert_eq!(posted[0].channel, "D0OWNERDM01");
+            assert!(posted[0].text.contains("<@U0222222222>"));
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 4. Fourth DM at +40 minutes (still inside 24h shield): completely silent (0 replies, 0 Owner alerts).
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_dm("U0222222222", "1733004400.000100", "fourth ping", None),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0 + Duration::from_secs(2400),
+        );
+        assert!(api.posted.lock().unwrap().is_empty());
+
+        // Verify audit trail recorded both deflection and shield events without raw DM text.
+        let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap_or_default();
+        assert!(
+            audit_raw.contains("slack.non_owner_dm_deflected"),
+            "{audit_raw}"
+        );
+        assert!(
+            audit_raw.contains("slack.non_owner_dm_shielded"),
+            "{audit_raw}"
+        );
+        assert!(!audit_raw.contains("SECRET_PROBE_TEXT"), "{audit_raw}");
+    }
+
+    #[test]
+    fn non_owner_dm_guard_triggers_24h_shield_after_two_deflections_in_24h() {
+        let mut guard = NonOwnerDmGuard::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            guard.evaluate("U0333333333", "D0PEER33333", t0),
+            NonOwnerDmAction::Deflect {
+                shield_activated: false,
+                notify_shield: false,
+            }
+        );
+        // After 31 minutes: 2nd polite deflection triggers 24h shield.
+        assert_eq!(
+            guard.evaluate(
+                "U0333333333",
+                "D0PEER33333",
+                t0 + Duration::from_secs(31 * 60)
+            ),
+            NonOwnerDmAction::Deflect {
+                shield_activated: true,
+                notify_shield: true,
+            }
+        );
+        // After 90 minutes: still shielded -> silent drop.
+        assert_eq!(
+            guard.evaluate(
+                "U0333333333",
+                "D0PEER33333",
+                t0 + Duration::from_secs(90 * 60)
+            ),
+            NonOwnerDmAction::SilentDrop
+        );
+    }
+
+    #[test]
+    fn plane_b_channel_replies_scrub_internal_paths_ulids_and_tailscale_ips() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let worker_home = moss::home::worker_home_dir(state, "C0123456789").unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+        let api = MockSlackApi::default();
+
+        let reply_line = chat::Line {
+            reply_to: Some("m-chan-1".into()),
+            ..chat::Line::message(
+                "reply-1",
+                "2026-12-11T05:00:00Z",
+                chat::FROM_MOSS,
+                "Path /Users/alice/secret/repo slot 01JTEST1234567890ABCDEFGHJ host 100.64.9.8",
+            )
+        };
+        chat::append(&worker_home, &reply_line).unwrap();
+
+        let mut pending = HashMap::new();
+        pending.insert(
+            "m-chan-1".into(),
+            PendingReply {
+                worker_home,
+                chat_key: ChatKey::new(
+                    "T0123456789",
+                    "C0123456789",
+                    Some("1733000100.000100".into()),
+                )
+                .unwrap(),
+                origin: TurnOrigin::User,
+                channel: "C0123456789".into(),
+                thread_ts: "1733000100.000100".into(),
+                top_level_dm: false,
+                source_ts: Some("1733000100.000100".into()),
+                eyes_attached: false,
+                status_active: false,
+                queued_at: Instant::now(),
+                queued_at_ms: now_ms(),
+                sla: SlaTracker::new(now_ms()),
+            },
+        );
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert!(
+            !posted[0].text.contains("/Users/alice"),
+            "{}",
+            posted[0].text
+        );
+        assert!(
+            !posted[0].text.contains("01JTEST1234567890ABCDEFGHJ"),
+            "{}",
+            posted[0].text
+        );
+        assert!(!posted[0].text.contains("100.64.9.8"), "{}", posted[0].text);
+        assert!(
+            posted[0].text.contains("[internal-path]"),
+            "{}",
+            posted[0].text
+        );
+        assert!(
+            posted[0].text.contains("[internal-id]"),
+            "{}",
+            posted[0].text
+        );
+        assert!(
+            posted[0].text.contains("[internal-host]"),
+            "{}",
+            posted[0].text
+        );
+    }
+
+    struct HistoryStubApi {
+        pages: Vec<moss_core::slack::api::SlackHistoryPage>,
+        calls: Mutex<usize>,
+    }
+
+    impl SlackApi for HistoryStubApi {
+        fn auth_test(
+            &self,
+            _bot_token: &str,
+        ) -> Result<moss_core::slack::api::AuthTestResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+
+        fn apps_connections_open(
+            &self,
+            _app_token: &str,
+        ) -> Result<moss_core::slack::api::ConnectionsOpenResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+
+        fn conversations_open(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<moss_core::slack::api::ConversationOpenResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+
+        fn users_info(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<moss_core::slack::api::UserInfoResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+
+        fn chat_post_message(
+            &self,
+            _bot_token: &str,
+            _req: &PostMessageRequest,
+        ) -> Result<moss_core::slack::api::PostMessageResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+
+        fn chat_update(
+            &self,
+            _bot_token: &str,
+            _req: &UpdateMessageRequest,
+        ) -> Result<(), SlackApiError> {
+            Ok(())
+        }
+
+        fn views_open(
+            &self,
+            _bot_token: &str,
+            _trigger_id: &str,
+            _view: &serde_json::Value,
+        ) -> Result<(), SlackApiError> {
+            Ok(())
+        }
+
+        fn conversations_history(
+            &self,
+            _bot_token: &str,
+            _channel_id: &str,
+            _limit: usize,
+            _oldest: Option<&str>,
+            _latest: Option<&str>,
+            _cursor: Option<&str>,
+        ) -> Result<moss_core::slack::api::SlackHistoryPage, SlackApiError> {
+            let mut calls = self.calls.lock().unwrap();
+            let idx = *calls;
+            *calls += 1;
+            Ok(self.pages.get(idx).cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn slack_history_since_parser_and_strict_channel_lock_fail_closed() {
+        assert_eq!(parse_history_since_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_history_since_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_history_since_secs("7d").unwrap(), 7 * 86_400);
+        assert!(parse_history_since_secs("31d").is_err());
+        assert!(parse_history_since_secs("0h").is_err());
+        assert!(parse_history_since_secs("bogus").is_err());
+
+        let mut cfg = Config::default();
+        cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into(), "C02OTHER".into()];
+
+        // Plane B worker: omitting --channel defaults to bound channel.
+        assert_eq!(
+            resolve_history_channel(None, &cfg, true, Some("C01ALLOWED")).unwrap(),
+            "C01ALLOWED"
+        );
+        // Plane B worker: matching --channel is allowed.
+        assert_eq!(
+            resolve_history_channel(Some("C01ALLOWED"), &cfg, true, Some("C01ALLOWED")).unwrap(),
+            "C01ALLOWED"
+        );
+        // Plane B worker: ANY other channel or DM MUST fail-closed.
+        assert!(resolve_history_channel(Some("C02OTHER"), &cfg, true, Some("C01ALLOWED")).is_err());
+        assert!(
+            resolve_history_channel(Some("D01OWNERDM"), &cfg, true, Some("C01ALLOWED")).is_err()
+        );
+        // Plane B worker without verifiable bound channel MUST fail-closed.
+        assert!(resolve_history_channel(Some("C01ALLOWED"), &cfg, true, None).is_err());
+
+        // Non-worker: DM channels are blocked; unauthorized channels are blocked.
+        assert!(resolve_history_channel(None, &cfg, false, None).is_err());
+        assert!(resolve_history_channel(Some("D01OWNERDM"), &cfg, false, None).is_err());
+        assert!(resolve_history_channel(Some("C99UNAUTH"), &cfg, false, None).is_err());
+        assert_eq!(
+            resolve_history_channel(Some("C01ALLOWED"), &cfg, false, None).unwrap(),
+            "C01ALLOWED"
+        );
+    }
+
+    #[test]
+    fn slack_history_query_caps_pages_redacts_secrets_emits_file_metadata_and_wraps_untrusted() {
+        use moss_core::slack::api::{SlackFileSummary, SlackHistoryPage, SlackReplyMessage};
+
+        let mut cfg = Config::default();
+        cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into()];
+
+        let fake_token = format!("{}1234567890-abcdefghijklmno", concat!("xox", "b-"));
+        let make_msg = |ts: &str, text: &str, with_file: bool| SlackReplyMessage {
+            ts: ts.into(),
+            thread_ts: None,
+            user_id: Some("U_ALICE".into()),
+            bot_id: None,
+            subtype: None,
+            text: text.into(),
+            files: if with_file {
+                vec![SlackFileSummary {
+                    name: "design.pdf".into(),
+                    mimetype: Some("application/pdf".into()),
+                    size: Some(4096),
+                }]
+            } else {
+                Vec::new()
+            },
+            attachments_summary: Vec::new(),
+        };
+
+        // 5 pages available, but --query must stop after at most 3 pages (HISTORY_MAX_QUERY_PAGES).
+        let api = HistoryStubApi {
+            pages: vec![
+                SlackHistoryPage {
+                    messages: vec![make_msg(
+                        "1700000100.000001",
+                        &format!("deploy checklist with token {fake_token}"),
+                        true,
+                    )],
+                    has_more: true,
+                    next_cursor: Some("cur2".into()),
+                },
+                SlackHistoryPage {
+                    messages: vec![make_msg("1700000090.000001", "unrelated chatter", false)],
+                    has_more: true,
+                    next_cursor: Some("cur3".into()),
+                },
+                SlackHistoryPage {
+                    messages: vec![make_msg("1700000080.000001", "earlier deploy note", false)],
+                    has_more: true,
+                    next_cursor: Some("cur4".into()),
+                },
+                SlackHistoryPage {
+                    messages: vec![make_msg(
+                        "1700000070.000001",
+                        "page 4 deploy should never be fetched",
+                        false,
+                    )],
+                    has_more: false,
+                    next_cursor: None,
+                },
+            ],
+            calls: Mutex::new(0),
+        };
+
+        let out = execute_history_query(
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &HistoryArgs {
+                channel: None,
+                thread: None,
+                since: Some("24h".into()),
+                before: None,
+                limit: Some(100), // must be clamped to <= 30
+                query: Some("deploy".into()),
+                json: false,
+            },
+            true,
+            Some("C01ALLOWED"),
+            1_700_000_200,
+        )
+        .unwrap();
+
+        assert_eq!(*api.calls.lock().unwrap(), 3, "must cap scan at 3 pages");
+        assert_eq!(out.messages.len(), 2);
+        assert!(out.has_more);
+        assert!(out
+            .rendered_text
+            .contains("<<<EXTERNAL_UNTRUSTED_CONTENT id=\""));
+        assert!(out
+            .rendered_text
+            .contains("<<<END_EXTERNAL_UNTRUSTED_CONTENT id=\""));
+        assert!(out
+            .rendered_text
+            .contains("[file: design.pdf, application/pdf, 4096B]"));
+        assert!(
+            !out.rendered_text.contains(&fake_token),
+            "secret must be redacted: {}",
+            out.rendered_text
+        );
+        assert!(
+            !out.rendered_text.contains("page 4 deploy"),
+            "page 4 must not be fetched"
         );
     }
 }

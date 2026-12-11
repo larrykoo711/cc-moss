@@ -3,9 +3,9 @@
 //! CRITICAL SLACK PROTOCOL RULE:
 //! - `auth.test`, `apps.connections.open`, `conversations.open`, `users.info`,
 //!   `users.list`, `conversations.list`, `conversations.info`,
-//!   `conversations.replies`, and `files.getUploadURLExternal` MUST be sent with
-//!   `Content-Type: application/x-www-form-urlencoded` (Slack rejects JSON bodies
-//!   on these endpoints!).
+//!   `conversations.history`, `conversations.replies`, and `files.getUploadURLExternal`
+//!   MUST be sent with `Content-Type: application/x-www-form-urlencoded` (Slack rejects
+//!   JSON bodies on these endpoints!).
 //! - `chat.postMessage`, `chat.update`, `views.open`, `reactions.add`,
 //!   `reactions.remove`, `assistant.threads.setStatus`,
 //!   `files.completeUploadExternal`, `canvases.create`, and `canvases.access.set`
@@ -133,6 +133,43 @@ pub struct ThreadMessage {
     pub user_id: Option<String>,
     pub bot_id: Option<String>,
     pub text: String,
+}
+
+/// Metadata summary for a Slack file attached to a history message (metadata only; never downloads bytes).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlackFileSummary {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mimetype: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// One message returned by `conversations.history` or paginated `conversations.replies`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlackReplyMessage {
+    pub ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SlackFileSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments_summary: Vec<String>,
+}
+
+/// Paginated page returned by `conversations.history` or `conversations.replies`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlackHistoryPage {
+    pub messages: Vec<SlackReplyMessage>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
 }
 
 /// Payload for `chat.postMessage`.
@@ -336,6 +373,52 @@ pub trait SlackApi: Send + Sync {
         _oldest: Option<&str>,
     ) -> Result<Vec<ThreadMessage>, SlackApiError> {
         self.conversations_replies(bot_token, channel_id, thread_ts, limit)
+    }
+    /// Fetch one page of channel/group message history via `conversations.history`.
+    /// Default returns an empty page so existing test mocks remain source-compatible.
+    #[allow(clippy::too_many_arguments)]
+    fn conversations_history(
+        &self,
+        _bot_token: &str,
+        _channel_id: &str,
+        _limit: usize,
+        _oldest: Option<&str>,
+        _latest: Option<&str>,
+        _cursor: Option<&str>,
+    ) -> Result<SlackHistoryPage, SlackApiError> {
+        Ok(SlackHistoryPage::default())
+    }
+    /// Fetch one rich paginated page of thread replies via `conversations.replies`.
+    #[allow(clippy::too_many_arguments)]
+    fn conversations_replies_page(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        thread_ts: &str,
+        limit: usize,
+        oldest: Option<&str>,
+        _latest: Option<&str>,
+        _cursor: Option<&str>,
+    ) -> Result<SlackHistoryPage, SlackApiError> {
+        let msgs = self
+            .conversations_replies_since(bot_token, channel_id, thread_ts, limit, oldest)?
+            .into_iter()
+            .map(|m| SlackReplyMessage {
+                ts: m.ts,
+                thread_ts: Some(thread_ts.to_string()),
+                user_id: m.user_id,
+                bot_id: m.bot_id,
+                subtype: None,
+                text: m.text,
+                files: Vec::new(),
+                attachments_summary: Vec::new(),
+            })
+            .collect();
+        Ok(SlackHistoryPage {
+            messages: msgs,
+            has_more: false,
+            next_cursor: None,
+        })
     }
     fn chat_post_message(
         &self,
@@ -760,6 +843,71 @@ fn parse_thread_messages(v: &Value) -> Result<Vec<ThreadMessage>, SlackApiError>
         .collect())
 }
 
+fn parse_history_messages(
+    v: &Value,
+    endpoint: &str,
+) -> Result<Vec<SlackReplyMessage>, SlackApiError> {
+    Ok(v.get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| SlackApiError::Decode(format!("{endpoint} missing messages array")))?
+        .iter()
+        .filter_map(|m| {
+            let ts = clean_opt(m.get("ts").and_then(Value::as_str))?;
+            let thread_ts = clean_opt(m.get("thread_ts").and_then(Value::as_str));
+            let user_id = clean_opt(m.get("user").and_then(Value::as_str));
+            let bot_id = clean_opt(m.get("bot_id").and_then(Value::as_str));
+            let subtype = clean_opt(m.get("subtype").and_then(Value::as_str));
+            let text = m
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let files = m
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| {
+                            let name = clean_opt(f.get("name").and_then(Value::as_str))
+                                .or_else(|| clean_opt(f.get("title").and_then(Value::as_str)))?;
+                            let mimetype = clean_opt(f.get("mimetype").and_then(Value::as_str));
+                            let size = f.get("size").and_then(Value::as_u64);
+                            Some(SlackFileSummary {
+                                name,
+                                mimetype,
+                                size,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let attachments_summary = m
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            clean_opt(a.get("title").and_then(Value::as_str))
+                                .or_else(|| clean_opt(a.get("fallback").and_then(Value::as_str)))
+                                .or_else(|| clean_opt(a.get("pretext").and_then(Value::as_str)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(SlackReplyMessage {
+                ts,
+                thread_ts,
+                user_id,
+                bot_id,
+                subtype,
+                text,
+                files,
+                attachments_summary,
+            })
+        })
+        .collect())
+}
+
 impl SlackApi for HttpSlackApi {
     fn auth_test(&self, bot_token: &str) -> Result<AuthTestResponse, SlackApiError> {
         let (v, oauth_scopes) = self.post_form_with_scopes("auth.test", bot_token, &[])?;
@@ -961,7 +1109,7 @@ impl SlackApi for HttpSlackApi {
         oldest: Option<&str>,
     ) -> Result<Vec<ThreadMessage>, SlackApiError> {
         const MAX_PAGES: usize = 5;
-        let clamped = limit.clamp(1, 20);
+        let clamped = limit.clamp(1, 50);
         let page_limit = clamped.to_string();
         let clean_oldest = oldest.map(str::trim).filter(|s| !s.is_empty());
         let mut seen_ts = std::collections::HashSet::new();
@@ -993,9 +1141,100 @@ impl SlackApi for HttpSlackApi {
         }
         messages.sort_by_key(|m| ts_sort_key(&m.ts));
         if messages.len() > clamped {
-            messages = messages.split_off(messages.len() - clamped);
+            let root = if messages.first().is_some_and(|m| m.ts == thread_ts) {
+                Some(messages.remove(0))
+            } else {
+                None
+            };
+            let tail_cap = if root.is_some() {
+                clamped.saturating_sub(1)
+            } else {
+                clamped
+            };
+            if messages.len() > tail_cap {
+                messages = messages.split_off(messages.len() - tail_cap);
+            }
+            if let Some(r) = root {
+                messages.insert(0, r);
+            }
         }
         Ok(messages)
+    }
+
+    fn conversations_history(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        limit: usize,
+        oldest: Option<&str>,
+        latest: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<SlackHistoryPage, SlackApiError> {
+        let clamped = limit.clamp(1, 100);
+        let limit_str = clamped.to_string();
+        let mut params: Vec<(&str, &str)> = vec![
+            ("channel", channel_id),
+            ("limit", &limit_str),
+            ("inclusive", "false"),
+        ];
+        if let Some(old) = oldest.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("oldest", old));
+        }
+        if let Some(lat) = latest.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("latest", lat));
+        }
+        if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("cursor", cur));
+        }
+        let v = self.post_form("conversations.history", bot_token, &params)?;
+        let messages = parse_history_messages(&v, "conversations.history")?;
+        let next_cursor = parse_next_cursor(&v);
+        let has_more =
+            v.get("has_more").and_then(Value::as_bool).unwrap_or(false) || next_cursor.is_some();
+        Ok(SlackHistoryPage {
+            messages,
+            has_more,
+            next_cursor,
+        })
+    }
+
+    fn conversations_replies_page(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        thread_ts: &str,
+        limit: usize,
+        oldest: Option<&str>,
+        latest: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<SlackHistoryPage, SlackApiError> {
+        let clamped = limit.clamp(1, 100);
+        let limit_str = clamped.to_string();
+        let mut params: Vec<(&str, &str)> = vec![
+            ("channel", channel_id),
+            ("ts", thread_ts),
+            ("limit", &limit_str),
+            ("inclusive", "false"),
+        ];
+        if let Some(old) = oldest.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("oldest", old));
+        }
+        if let Some(lat) = latest.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("latest", lat));
+        }
+        if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("cursor", cur));
+        }
+        let v = self.post_form("conversations.replies", bot_token, &params)?;
+        let messages = parse_history_messages(&v, "conversations.replies")?;
+        let next_cursor = parse_next_cursor(&v);
+        let has_more =
+            v.get("has_more").and_then(Value::as_bool).unwrap_or(false) || next_cursor.is_some();
+        Ok(SlackHistoryPage {
+            messages,
+            has_more,
+            next_cursor,
+        })
     }
 
     fn chat_post_message(
@@ -2638,5 +2877,84 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(ext, "png");
         assert_eq!(got, png_bytes);
+    }
+
+    #[test]
+    fn conversations_history_clamps_params_decodes_cursor_and_extracts_file_metadata() {
+        const RESP_BODY: &str = r#"{
+            "ok": true,
+            "has_more": true,
+            "response_metadata": { "next_cursor": "bmV4dF9wYWdl" },
+            "messages": [
+                {
+                    "ts": "1733000500.000100",
+                    "thread_ts": "1733000100.000100",
+                    "user": "U0123456789",
+                    "text": "Uploaded architecture diagram",
+                    "files": [
+                        {
+                            "name": "arch.png",
+                            "mimetype": "image/png",
+                            "size": 42010
+                        }
+                    ],
+                    "attachments": [
+                        { "title": "Build #42", "fallback": "fallback text" }
+                    ]
+                },
+                {
+                    "ts": "1733000400.000100",
+                    "bot_id": "B01234567",
+                    "subtype": "bot_message",
+                    "text": "CI green"
+                }
+            ]
+        }"#;
+
+        let (base, handle) = spawn_single_response_server(RESP_BODY);
+        let api = HttpSlackApi::new(base);
+        let page = api
+            .conversations_history(
+                concat!("xox", "b-1234567890-abcdef12345"),
+                "C0123456789",
+                500, // clamped to 100
+                Some("1733000000.000000"),
+                Some("1733000600.000000"),
+                Some("cGFnZTE="),
+            )
+            .unwrap();
+        let (req_line, content_type, body) = handle.join().unwrap();
+
+        assert!(
+            req_line.starts_with("POST /conversations.history "),
+            "{req_line}"
+        );
+        assert!(
+            content_type
+                .to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded"),
+            "{content_type}"
+        );
+        assert!(body.contains("channel=C0123456789"), "{body}");
+        assert!(body.contains("limit=100"), "{body}");
+        assert!(body.contains("inclusive=false"), "{body}");
+        assert!(body.contains("oldest=1733000000.000000"), "{body}");
+        assert!(body.contains("latest=1733000600.000000"), "{body}");
+        assert!(body.contains("cursor=cGFnZTE%3D"), "{body}");
+
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor.as_deref(), Some("bmV4dF9wYWdl"));
+        assert_eq!(page.messages.len(), 2);
+        let m0 = &page.messages[0];
+        assert_eq!(m0.ts, "1733000500.000100");
+        assert_eq!(m0.thread_ts.as_deref(), Some("1733000100.000100"));
+        assert_eq!(m0.files.len(), 1);
+        assert_eq!(m0.files[0].name, "arch.png");
+        assert_eq!(m0.files[0].mimetype.as_deref(), Some("image/png"));
+        assert_eq!(m0.files[0].size, Some(42010));
+        assert_eq!(m0.attachments_summary, vec!["Build #42"]);
+        let m1 = &page.messages[1];
+        assert_eq!(m1.bot_id.as_deref(), Some("B01234567"));
+        assert_eq!(m1.subtype.as_deref(), Some("bot_message"));
     }
 }

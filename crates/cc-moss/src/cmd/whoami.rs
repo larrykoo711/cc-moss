@@ -313,14 +313,8 @@ fn print_result(matched: Option<(&Slot, MatchSource)>, json_out: bool) -> Result
     Ok(())
 }
 
-pub fn run(json_out: bool) -> Result<()> {
-    let db_path = store_dir::registry_path();
-    if !db_path.exists() {
-        return print_result(None, json_out);
-    }
-    let registry = Registry::open_read_only(&db_path)?;
-    let slots = registry.slots()?;
-
+/// Capture the current process's `SelfProbe` (env slot id, tmux pane, rex block, ancestor PIDs).
+pub fn probe_current_process() -> SelfProbe {
     let host_env = HostEnv::from_process();
     let tmux = host_env.tmux_socket().and_then(|socket| {
         TmuxBackend::with_socket(socket)
@@ -345,12 +339,22 @@ pub fn run(json_out: bool) -> Result<()> {
     } else {
         None
     };
-    let probe = SelfProbe {
+    SelfProbe {
         env_slot_id: env(SLOT_ID_ENV),
         tmux,
         rex,
         ancestor_pids: ancestor_chain(std::process::id(), &proc::parents(), MAX_ANCESTOR_HOPS),
-    };
+    }
+}
+
+pub fn run(json_out: bool) -> Result<()> {
+    let db_path = store_dir::registry_path();
+    if !db_path.exists() {
+        return print_result(None, json_out);
+    }
+    let registry = Registry::open_read_only(&db_path)?;
+    let slots = registry.slots()?;
+    let probe = probe_current_process();
     let matched = resolve_self(&slots, &probe, proc::is_alive);
     print_result(matched, json_out)
 }

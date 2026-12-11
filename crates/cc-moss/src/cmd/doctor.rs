@@ -842,10 +842,7 @@ fn runtime_binaries_check(report: &super::runtime_binaries::RuntimeBinaryReport)
             for s in &outdated_sessions {
                 *by_agent.entry(s.agent.as_str()).or_default() += 1;
             }
-            let breakdown: Vec<String> = by_agent
-                .iter()
-                .map(|(a, n)| format!("{a}×{n}"))
-                .collect();
+            let breakdown: Vec<String> = by_agent.iter().map(|(a, n)| format!("{a}×{n}")).collect();
             parts.push(tr!(
                 format!(
                     "{} session(s) on older binary ({}); next auto-update may unlink it",
@@ -863,10 +860,7 @@ fn runtime_binaries_check(report: &super::runtime_binaries::RuntimeBinaryReport)
             let labels: Vec<&str> = stale_tmux.iter().map(|t| t.label.as_str()).collect();
             let tcc_note = stale_tmux.iter().any(|t| t.macos_tcc_regrant_needed);
             let mut msg = tr!(
-                format!(
-                    "tmux server running older binary ({})",
-                    labels.join(", ")
-                ),
+                format!("tmux server running older binary ({})", labels.join(", ")),
                 format!("tmux 服务仍在跑旧版二进制（{}）", labels.join("、"))
             );
             if tcc_note {

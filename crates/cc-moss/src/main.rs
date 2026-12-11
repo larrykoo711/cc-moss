@@ -104,6 +104,18 @@ enum Command {
         /// Which multiplexer backend to host this session in (default: [multiplexer] backend, or tmux).
         #[arg(long = "backend", value_enum)]
         backend: Option<BackendArg>,
+        /// Superior session (slot/name) or `moss` under moss-team org hierarchy (Host mode).
+        #[arg(long = "parent", value_name = "SLOT|MOSS")]
+        parent: Option<String>,
+        /// Organization role label for moss-team (e.g. leader, worker, reviewer).
+        #[arg(long = "role", value_name = "ROLE")]
+        role: Option<String>,
+        /// Squad/project group label for moss-team (defaults to directory name).
+        #[arg(long = "group", value_name = "GROUP")]
+        group: Option<String>,
+        /// Establish a lateral peer collaboration link with an existing session (repeatable).
+        #[arg(long = "peer", value_name = "SESSION")]
+        peer: Vec<String>,
         /// Do not attach to the new session.
         #[arg(long)]
         detach: bool,
@@ -421,6 +433,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the Host-mode organization chart, session hierarchy, and lateral peer links (`moss-team`).
+    Team {
+        #[command(subcommand)]
+        action: TeamCommand,
+    },
     /// Manage the bundled global agent toolkit skill (`cc-moss-toolkit` in ~/.claude & ~/.gemini); for Moss's own self-evolving skills, use `cc-moss moss skill`.
     Skill {
         #[command(subcommand)]
@@ -538,6 +555,30 @@ enum SlackCommand {
     /// Verify stored Slack tokens against auth.test, apps.connections.open, and Owner users.info.
     Test {
         /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read bounded, channel-locked Slack channel or thread history on demand.
+    History {
+        /// Slack channel/group ID (C.../G...); Plane B workers default to and are locked to their bound channel.
+        #[arg(long, value_name = "CHANNEL_ID")]
+        channel: Option<String>,
+        /// Optional thread root timestamp (`thread_ts`) to inspect replies inside one thread.
+        #[arg(long, value_name = "TS")]
+        thread: Option<String>,
+        /// Lookback window (e.g. 2h, 24h, 7d; default 24h, max 30d).
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
+        /// Paginate earlier messages strictly before this Slack timestamp.
+        #[arg(long, value_name = "TS")]
+        before: Option<String>,
+        /// Maximum number of messages to return (1..=30, default 20).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Optional case-insensitive keyword filter (scans up to 3 pages / 150 raw messages).
+        #[arg(long, value_name = "KEYWORD")]
+        query: Option<String>,
+        /// Machine-readable JSON output (includes `untrusted: true`, `has_more`, `next_before_ts`).
         #[arg(long)]
         json: bool,
     },
@@ -1384,6 +1425,75 @@ enum BrainKbCommand {
 }
 
 #[derive(Subcommand)]
+enum TeamCommand {
+    /// Display the organization chart (Owner -> moss-kube -> sessions, orphans, and Slack summary).
+    Tree {
+        /// Machine-readable TeamTopologyResponse JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the calling session's organization placement, superior, peers, subordinates, and Slack channels.
+    Whoami {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enroll a session into the moss-team organization chart.
+    Enroll {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+        /// Direct superior session or `moss` (default: moss).
+        #[arg(long, value_name = "SLOT|MOSS")]
+        parent: Option<String>,
+        /// Organization role label (e.g. leader, worker, watchdog, reviewer).
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+        /// Squad/project group label (default: directory name).
+        #[arg(long, value_name = "GROUP")]
+        group: Option<String>,
+        /// Send a brief non-intrusive notice if the session is running and idle.
+        #[arg(long)]
+        notify: bool,
+    },
+    /// Remove a session from active org enrollment (moves it to the unmanaged/orphan pool).
+    Unenroll {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+    },
+    /// Reparent an enrolled session under another session or `moss`.
+    Parent {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+        /// New superior session or `moss`.
+        parent: String,
+    },
+    /// Set or update an enrolled session's organization role label.
+    Role {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+        /// New role label (pass empty string to clear).
+        role: String,
+    },
+    /// Create a symmetric lateral peer collaboration link between two sessions.
+    Link {
+        /// First session (name, slot_id, or session_id).
+        session_a: String,
+        /// Second session (name, slot_id, or session_id).
+        session_b: String,
+        /// Optional short collaboration note.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Remove any lateral collaboration link between two sessions.
+    Unlink {
+        /// First session (name, slot_id, or session_id).
+        session_a: String,
+        /// Second session (name, slot_id, or session_id).
+        session_b: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigCommand {
     /// Print a setting's value (the default when it is not set).
     Get {
@@ -1507,6 +1617,10 @@ fn main() -> std::process::ExitCode {
             dir,
             agent,
             backend,
+            parent,
+            role,
+            group,
+            peer,
             detach,
             json,
             yes,
@@ -1518,6 +1632,10 @@ fn main() -> std::process::ExitCode {
                 dir,
                 agent: agent.map(Into::into),
                 backend: backend.map(Into::into),
+                parent,
+                role,
+                group,
+                peers: peer,
                 detach,
                 yes,
                 safe,
@@ -2125,8 +2243,63 @@ fn main() -> std::process::ExitCode {
             SlackCommand::Connect { stdin_json } => cmd::slack::Action::Connect { stdin_json },
             SlackCommand::Disconnect => cmd::slack::Action::Disconnect,
             SlackCommand::Test { json } => cmd::slack::Action::Test { json },
+            SlackCommand::History {
+                channel,
+                thread,
+                since,
+                before,
+                limit,
+                query,
+                json,
+            } => cmd::slack::Action::History(cmd::slack::HistoryArgs {
+                channel,
+                thread,
+                since,
+                before,
+                limit,
+                query,
+                json,
+            }),
         }),
         Command::Whoami { json } => report(cmd::whoami::run(json)),
+        Command::Team { action } => report(cmd::team::run(match action {
+            TeamCommand::Tree { json } => cmd::team::Action::Tree { json },
+            TeamCommand::Whoami { json } => cmd::team::Action::Whoami { json },
+            TeamCommand::Enroll {
+                session,
+                parent,
+                role,
+                group,
+                notify,
+            } => cmd::team::Action::Enroll {
+                session,
+                parent,
+                role,
+                group,
+                notify,
+            },
+            TeamCommand::Unenroll { session } => cmd::team::Action::Unenroll { session },
+            TeamCommand::Parent { session, parent } => {
+                cmd::team::Action::Parent { session, parent }
+            }
+            TeamCommand::Role { session, role } => cmd::team::Action::Role { session, role },
+            TeamCommand::Link {
+                session_a,
+                session_b,
+                note,
+            } => cmd::team::Action::Link {
+                session_a,
+                session_b,
+                note,
+            },
+            TeamCommand::Unlink {
+                session_a,
+                session_b,
+            } => cmd::team::Action::Unlink {
+                session_a,
+                session_b,
+            },
+        })),
         Command::Skill { action } => report(cmd::skills::run_cli(match action {
             ToolkitSkillCommand::Setup {
                 agent,

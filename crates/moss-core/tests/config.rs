@@ -141,6 +141,7 @@ mod setting {
                 "slack.forward_ask",
                 "slack.allow_host_commands",
                 "slack.join_intro",
+                "team.auto_enroll",
                 "web.enabled",
                 "web.port",
                 "web.auto_open",

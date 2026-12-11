@@ -36,6 +36,7 @@ pub mod slot;
 pub mod stale_binary;
 pub mod status;
 pub mod store_dir;
+pub mod team;
 pub mod tmux;
 pub mod todos;
 pub mod transcript;

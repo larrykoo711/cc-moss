@@ -845,6 +845,7 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 .map(|s| scrub_secrets(s.trim(), &tok))
                 .unwrap_or_default();
             let is_owner = owner_uid.as_deref() == Some(c.user_id.as_str());
+            let member_kind = detect_member_kind(&c, is_owner);
             let is_whitelisted = is_owner
                 || cfg
                     .slack
@@ -867,8 +868,10 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 "name": clean_name,
                 "username": username,
                 "slack_team": slack_team,
+                "member_kind": member_kind,
                 "is_owner": is_owner,
                 "is_whitelisted": is_whitelisted,
+                "dm_locked": !is_owner,
                 "has_avatar": has_avatar,
                 "avatar_url": avatar_url,
                 "initials": initials,
@@ -938,6 +941,7 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
         "slack_enabled": slack_enabled,
         "slack_connected": slack_connected,
         "slack_team": slack_team,
+        "dm_policy": "owner_only_deflect",
         "colleagues": colleagues,
         "channels": channels,
     }))
@@ -1041,7 +1045,53 @@ pub fn handle_contacts_reveal_notes(ctx: &WebContext, uid: &str) -> WebResponse 
     }))
 }
 
-fn list_channel_metas(home: &Path) -> Vec<moss_core::brain::ChannelMeta> {
+pub(crate) fn detect_member_kind(
+    card: &moss_core::brain::ContactCard,
+    is_owner: bool,
+) -> &'static str {
+    if is_owner {
+        return "human";
+    }
+    let fields = [
+        card.role.as_deref().unwrap_or(""),
+        card.username.as_deref().unwrap_or(""),
+        card.display_name.as_deref().unwrap_or(""),
+        card.notes.as_deref().unwrap_or(""),
+    ];
+    for raw in fields {
+        if raw.contains("数字员工")
+            || raw.contains("机器人")
+            || raw.contains("智能体")
+            || raw.contains("AI助手")
+            || raw.contains("AI 助手")
+        {
+            return "agent";
+        }
+        let low = raw.to_ascii_lowercase();
+        for token in low.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if matches!(
+                token,
+                "agent"
+                    | "bot"
+                    | "ai"
+                    | "assistant"
+                    | "automation"
+                    | "moss"
+                    | "claw"
+                    | "copilot"
+                    | "robot"
+            ) || (token.ends_with("bot")
+                && token.len() > 3
+                && !matches!(token, "abbot" | "cabot" | "turbot"))
+            {
+                return "agent";
+            }
+        }
+    }
+    "human"
+}
+
+pub(crate) fn list_channel_metas(home: &Path) -> Vec<moss_core::brain::ChannelMeta> {
     let dir = home.join("channels");
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
         return Vec::new();
@@ -1064,7 +1114,7 @@ fn list_channel_metas(home: &Path) -> Vec<moss_core::brain::ChannelMeta> {
     out
 }
 
-fn compute_initials(name: &str) -> String {
+pub(crate) fn compute_initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     if words.len() >= 2 {
         let a = words[0].chars().next().unwrap_or('M');

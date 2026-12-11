@@ -280,8 +280,10 @@ export interface ContactColleague {
   name: string
   username?: string | null
   slack_team?: string | null
+  member_kind?: 'human' | 'agent'
   is_owner?: boolean
   is_whitelisted?: boolean
+  dm_locked?: boolean
   has_avatar?: boolean
   avatar_url?: string | null
   initials: string
@@ -307,8 +309,123 @@ export interface ContactsResponse {
   slack_enabled?: boolean
   slack_connected?: boolean
   slack_team?: string | null
+  dm_policy?: string
   colleagues: ContactColleague[]
   channels: ContactChannel[]
+}
+
+/* ── 04b Team Topology (moss-team) ────────────────────────────────────── */
+
+export interface TeamTopologyResponse {
+  host_mode: boolean
+  auto_enroll: boolean
+  dm_policy: 'owner_only_deflect'
+  owner: {
+    uid: string | null
+    name: string
+    initials: string
+    avatar_url: string | null
+    has_avatar: boolean
+  }
+  moss_kube: {
+    name: string
+    avatar_url: string | null
+    has_avatar: boolean
+    backend: 'claude' | 'agy'
+    mode: 'steward' | 'host'
+    running: boolean
+    slack_team: string
+    active_workers: number
+  }
+  nodes: TeamSessionNode[]
+  links: TeamPeerLink[]
+  slack_channels: TeamSlackChannel[]
+  slack_colleagues: TeamSlackColleague[]
+  stats: {
+    total: number
+    managed: number
+    unmanaged: number
+    running: number
+    busy: number
+    waiting: number
+    interrupted: number
+    slack_humans: number
+    slack_agents: number
+    channels: number
+  }
+}
+
+export interface TeamSessionNode {
+  slot_id: string
+  session_id: string
+  name: string
+  agent: 'claude' | 'agy'
+  cwd: string
+  status: 'running' | 'interrupted' | 'closed'
+  busy: boolean
+  attention: string | null
+  enrolled: boolean
+  parent_slot_id: string | null
+  org_role: string | null
+  team_group: string | null
+  org_rev: number
+  injected_rev: number
+  prompt_synced: boolean
+  subordinate_count: number
+  peer_count: number
+  idle_for_secs: number | null
+  last_active_at_ms: number
+}
+
+export interface TeamPeerLink {
+  from_slot_id: string
+  to_slot_id: string
+  kind: 'peer' | 'collaborates_with'
+  note: string | null
+  created_at_ms: number
+}
+
+export interface TeamSlackChannel {
+  channel_id: string
+  name: string
+  worker_active: boolean
+  confidentiality: 'strict'
+  bound_colleague_ids: string[]
+}
+
+export interface TeamSlackColleague {
+  uid: string
+  name: string
+  initials: string
+  member_kind: 'human' | 'agent'
+  is_owner: boolean
+  is_whitelisted: boolean
+  dm_locked: boolean
+  avatar_url: string | null
+  has_avatar: boolean
+  channels: string[]
+}
+
+export interface TeamEnrollInput {
+  slot_id?: string
+  all_unmanaged?: boolean
+  parent_slot_id?: string | null
+  org_role?: string | null
+  team_group?: string | null
+}
+
+export interface TeamUpdateMemberInput {
+  slot_id: string
+  parent_slot_id?: string | null
+  org_role?: string | null
+  team_group?: string | null
+}
+
+export interface TeamAddLinkInput {
+  from_slot_id: string
+  to_slot_id: string
+  kind?: 'peer' | 'collaborates_with'
+  note?: string | null
 }
 
 /* ── 05 Audit (Strictly Read-Only) ────────────────────────────────────── */
@@ -475,6 +592,7 @@ export type MossEventKind =
   | 'overview'
   | 'todos'
   | 'audit'
+  | 'team'
   | 'step_up'
   | 'switches'
   | 'pulse'

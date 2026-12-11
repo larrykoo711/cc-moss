@@ -1629,7 +1629,10 @@ fn uninstall_removes_the_app_in_the_system_folder() {
 #[test]
 fn install_skip_daemon_defers_launchd_and_moss_home() {
     let h = Home::with_all();
-    let out = install_mac(&h, &["install", "--yes", "--skip", "app", "--skip", "daemon"]);
+    let out = install_mac(
+        &h,
+        &["install", "--yes", "--skip", "app", "--skip", "daemon"],
+    );
     assert!(
         !h.path("agents/launchctl.log").exists(),
         "daemon must not be bootstrapped when --skip daemon is set: {out}"

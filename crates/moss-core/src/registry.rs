@@ -17,6 +17,10 @@ use crate::event::{Context, EndReason, Event, SlotHint, StartSource, TmuxLoc};
 use crate::host::{BackendKind, HostHandle};
 use crate::slot::{Notes, Slot, Status};
 use crate::status::ActivityState;
+use crate::team::{
+    canonical_peer_pair, sanitize_label, LinkKind, TeamLink, TeamMember, MAX_LABEL_CHARS,
+    MAX_NOTE_CHARS, MOSS_ROOT_ID,
+};
 
 /// Generate a canonical 26-character uppercase ULID for a new slot.
 pub fn generate_slot_id() -> String {
@@ -2451,8 +2455,429 @@ fn enable_wal(conn: &Connection) -> Result<()> {
         .context("enable WAL"))
 }
 
-/// Earlier builds created schema v1 without later columns; v1 was never
-/// released, so missing columns are added in place.
+// ---------------------------------------------------------------- moss-team org graph
+
+impl Registry {
+    /// Read all persisted `moss-team` member records (empty when the table has
+    /// not yet been created on an older read-only database).
+    pub fn team_members(&self) -> Result<Vec<TeamMember>> {
+        if !has_table(&self.conn, "team_members")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms
+               FROM team_members
+              ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TeamMember {
+                    slot_id: r.get(0)?,
+                    parent_slot_id: r.get(1)?,
+                    org_role: r.get(2)?,
+                    team_group: r.get(3)?,
+                    enrolled: r.get::<_, i64>(4)? != 0,
+                    org_rev: r.get(5)?,
+                    injected_rev: r.get(6)?,
+                    updated_at_ms: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Read one `moss-team` member record by `slot_id`.
+    pub fn team_member(&self, slot_id: &str) -> Result<Option<TeamMember>> {
+        if !has_table(&self.conn, "team_members")? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms
+                   FROM team_members WHERE slot_id = ?1",
+                [slot_id],
+                |r| {
+                    Ok(TeamMember {
+                        slot_id: r.get(0)?,
+                        parent_slot_id: r.get(1)?,
+                        org_role: r.get(2)?,
+                        team_group: r.get(3)?,
+                        enrolled: r.get::<_, i64>(4)? != 0,
+                        org_rev: r.get(5)?,
+                        injected_rev: r.get(6)?,
+                        updated_at_ms: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Read all lateral `moss-team` collaboration links.
+    pub fn team_links(&self) -> Result<Vec<TeamLink>> {
+        if !has_table(&self.conn, "team_links")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT from_slot_id, to_slot_id, kind, note, created_at_ms
+               FROM team_links
+              ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let kind_raw: String = r.get(2)?;
+                Ok(TeamLink {
+                    from_slot_id: r.get(0)?,
+                    to_slot_id: r.get(1)?,
+                    kind: LinkKind::parse(&kind_raw),
+                    note: r.get(3)?,
+                    created_at_ms: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Enroll (or update) a session in `moss-team` and bump its `org_rev` so the
+    /// next Claude/AGY hook injects its updated org charter cleanly.
+    ///
+    /// Rejects self-parenting and ancestor cycles (`A -> B -> A`).
+    pub fn team_enroll(
+        &self,
+        slot_id: &str,
+        parent_slot_id: Option<&str>,
+        org_role: Option<&str>,
+        team_group: Option<&str>,
+        now_ms: i64,
+    ) -> Result<TeamMember> {
+        let conn = self.write()?;
+        let normalized_parent = parent_slot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(MOSS_ROOT_ID);
+        if normalized_parent == slot_id {
+            anyhow::bail!("a session cannot report to itself");
+        }
+        let role = org_role.and_then(|r| sanitize_label(r, MAX_LABEL_CHARS));
+        let group = team_group.and_then(|g| sanitize_label(g, MAX_LABEL_CHARS));
+
+        let tx = conn.unchecked_transaction()?;
+        if normalized_parent != MOSS_ROOT_ID {
+            validate_no_team_cycle(&tx, slot_id, normalized_parent)?;
+        }
+        type ExistingTeamEnrollRow = (Option<String>, Option<String>, Option<String>, i64, i64);
+        let existing: Option<ExistingTeamEnrollRow> = tx
+            .query_row(
+                "SELECT parent_slot_id, org_role, team_group, org_rev, injected_rev
+                   FROM team_members WHERE slot_id = ?1",
+                [slot_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (final_role, final_group, next_rev, injected_rev) = match existing {
+            Some((_, prev_role, prev_group, prev_rev, prev_inj)) => (
+                role.or(prev_role),
+                group.or(prev_group),
+                prev_rev.saturating_add(1),
+                prev_inj,
+            ),
+            None => (role, group, 1, 0),
+        };
+        let parent_db = Some(normalized_parent.to_string());
+        tx.execute(
+            "INSERT INTO team_members
+               (slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+             ON CONFLICT(slot_id) DO UPDATE SET
+               parent_slot_id = excluded.parent_slot_id,
+               org_role = excluded.org_role,
+               team_group = excluded.team_group,
+               enrolled = 1,
+               org_rev = excluded.org_rev,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                slot_id,
+                parent_db,
+                final_role,
+                final_group,
+                next_rev,
+                injected_rev,
+                now_ms
+            ],
+        )?;
+        // Also bump parent's org_rev if it is another local session so it learns
+        // about its new subordinate on its next turn.
+        if normalized_parent != MOSS_ROOT_ID {
+            let _ = tx.execute(
+                "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                  WHERE slot_id = ?1 AND enrolled = 1",
+                params![normalized_parent, now_ms],
+            );
+        }
+        tx.commit()?;
+        Ok(TeamMember {
+            slot_id: slot_id.to_string(),
+            parent_slot_id: parent_db,
+            org_role: final_role,
+            team_group: final_group,
+            enrolled: true,
+            org_rev: next_rev,
+            injected_rev,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    /// Update an enrolled member's parent, role, and/or group (patch semantics:
+    /// `None` leaves the field unchanged; `Some("")` clears role/group or resets
+    /// parent to `moss`).
+    pub fn team_update_member(
+        &self,
+        slot_id: &str,
+        parent_slot_id: Option<&str>,
+        org_role: Option<&str>,
+        team_group: Option<&str>,
+        now_ms: i64,
+    ) -> Result<TeamMember> {
+        let conn = self.write()?;
+        let tx = conn.unchecked_transaction()?;
+        type ExistingTeamUpdateRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+        );
+        let existing: Option<ExistingTeamUpdateRow> = tx
+            .query_row(
+                "SELECT parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev
+                   FROM team_members WHERE slot_id = ?1",
+                [slot_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (prev_parent, prev_role, prev_group, prev_enrolled, prev_rev, injected_rev) =
+            existing.unwrap_or((Some(MOSS_ROOT_ID.to_string()), None, None, 1, 0, 0));
+
+        let next_parent = match parent_slot_id {
+            Some(raw) => {
+                let p = raw.trim();
+                let target = if p.is_empty() { MOSS_ROOT_ID } else { p };
+                if target == slot_id {
+                    anyhow::bail!("a session cannot report to itself");
+                }
+                if target != MOSS_ROOT_ID {
+                    validate_no_team_cycle(&tx, slot_id, target)?;
+                }
+                Some(target.to_string())
+            }
+            None => prev_parent
+                .clone()
+                .or_else(|| Some(MOSS_ROOT_ID.to_string())),
+        };
+        let next_role = match org_role {
+            Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
+            None => prev_role,
+        };
+        let next_group = match team_group {
+            Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
+            None => prev_group,
+        };
+        let next_rev = prev_rev.saturating_add(1);
+        let enrolled_int = if prev_enrolled != 0 { 1 } else { 0 };
+        tx.execute(
+            "INSERT INTO team_members
+               (slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(slot_id) DO UPDATE SET
+               parent_slot_id = excluded.parent_slot_id,
+               org_role = excluded.org_role,
+               team_group = excluded.team_group,
+               enrolled = excluded.enrolled,
+               org_rev = excluded.org_rev,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                slot_id,
+                next_parent,
+                next_role,
+                next_group,
+                enrolled_int,
+                next_rev,
+                injected_rev,
+                now_ms
+            ],
+        )?;
+        if prev_parent != next_parent {
+            for p in [prev_parent.as_deref(), next_parent.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if p != MOSS_ROOT_ID {
+                    let _ = tx.execute(
+                        "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                          WHERE slot_id = ?1 AND enrolled = 1",
+                        params![p, now_ms],
+                    );
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(TeamMember {
+            slot_id: slot_id.to_string(),
+            parent_slot_id: next_parent,
+            org_role: next_role,
+            team_group: next_group,
+            enrolled: enrolled_int != 0,
+            org_rev: next_rev,
+            injected_rev,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    /// Remove a session from active org enrollment (moves it back to unmanaged/orphan).
+    /// Any direct subordinates are re-parented to `moss` so no dangling subtrees occur.
+    pub fn team_unenroll(&self, slot_id: &str, now_ms: i64) -> Result<()> {
+        let conn = self.write()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE team_members SET parent_slot_id = ?2, org_rev = org_rev + 1, updated_at_ms = ?3
+              WHERE parent_slot_id = ?1",
+            params![slot_id, MOSS_ROOT_ID, now_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM team_links WHERE from_slot_id = ?1 OR to_slot_id = ?1",
+            [slot_id],
+        )?;
+        tx.execute(
+            "UPDATE team_members SET enrolled = 0, parent_slot_id = NULL, updated_at_ms = ?2
+              WHERE slot_id = ?1",
+            params![slot_id, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Add a symmetric lateral collaboration link between two sessions and bump
+    /// both sessions' `org_rev` so they receive the updated peer roster.
+    pub fn team_add_link(
+        &self,
+        slot_a: &str,
+        slot_b: &str,
+        kind: LinkKind,
+        note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<TeamLink> {
+        if slot_a.trim().is_empty() || slot_b.trim().is_empty() {
+            anyhow::bail!("both session ids are required");
+        }
+        if slot_a == slot_b {
+            anyhow::bail!("cannot link a session to itself");
+        }
+        let conn = self.write()?;
+        let (from, to) = canonical_peer_pair(slot_a, slot_b);
+        let clean_note = note.and_then(|n| sanitize_label(n, MAX_NOTE_CHARS));
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO team_links (from_slot_id, to_slot_id, kind, note, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(from_slot_id, to_slot_id, kind) DO UPDATE SET
+               note = excluded.note,
+               created_at_ms = excluded.created_at_ms",
+            params![from, to, kind.as_str(), clean_note, now_ms],
+        )?;
+        for sid in [from, to] {
+            let _ = tx.execute(
+                "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                  WHERE slot_id = ?1 AND enrolled = 1",
+                params![sid, now_ms],
+            );
+        }
+        tx.commit()?;
+        Ok(TeamLink {
+            from_slot_id: from.to_string(),
+            to_slot_id: to.to_string(),
+            kind,
+            note: clean_note,
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Remove any lateral link between `slot_a` and `slot_b`.
+    pub fn team_remove_link(&self, slot_a: &str, slot_b: &str, now_ms: i64) -> Result<usize> {
+        let conn = self.write()?;
+        let (from, to) = canonical_peer_pair(slot_a, slot_b);
+        let tx = conn.unchecked_transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM team_links
+              WHERE (from_slot_id = ?1 AND to_slot_id = ?2)
+                 OR (from_slot_id = ?2 AND to_slot_id = ?1)",
+            params![from, to],
+        )?;
+        if removed > 0 {
+            for sid in [from, to] {
+                let _ = tx.execute(
+                    "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                      WHERE slot_id = ?1 AND enrolled = 1",
+                    params![sid, now_ms],
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Record that `slot_id`'s hook has injected org charter revision `rev`.
+    pub fn team_mark_injected(&self, slot_id: &str, rev: i64) -> Result<()> {
+        let conn = self.write()?;
+        conn.execute(
+            "UPDATE team_members SET injected_rev = MAX(injected_rev, ?2) WHERE slot_id = ?1",
+            params![slot_id, rev],
+        )?;
+        Ok(())
+    }
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .exists([table])?)
+}
+
+fn validate_no_team_cycle(conn: &Connection, slot_id: &str, new_parent: &str) -> Result<()> {
+    let mut cursor = new_parent.to_string();
+    let mut hops = 0usize;
+    while cursor != MOSS_ROOT_ID && hops < 64 {
+        if cursor == slot_id {
+            anyhow::bail!("org hierarchy cycle detected: `{new_parent}` is already a descendant of `{slot_id}`");
+        }
+        let next: Option<Option<String>> = conn
+            .query_row(
+                "SELECT parent_slot_id FROM team_members WHERE slot_id = ?1",
+                [&cursor],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match next.flatten() {
+            Some(p) if !p.is_empty() => cursor = p,
+            _ => break,
+        }
+        hops += 1;
+    }
+    Ok(())
+}
+
+/// Fields that arrived after schema 1 was first released. The database stays
+/// readable by older binaries because they ignore columns they do not ask for,
+/// so missing columns are added in place.
 fn ensure_columns(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS api_results (
@@ -2537,6 +2962,30 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS events_at ON events(at);",
         )?;
     }
+    // 008-moss-team: Host-mode org hierarchy & peer collaboration graph.
+    // Added idempotently without bumping SCHEMA_VERSION so older binaries keep reading slots cleanly.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS team_members (
+           slot_id        TEXT PRIMARY KEY,
+           parent_slot_id TEXT,
+           org_role       TEXT,
+           team_group     TEXT,
+           enrolled       INTEGER NOT NULL DEFAULT 1,
+           org_rev        INTEGER NOT NULL DEFAULT 1,
+           injected_rev   INTEGER NOT NULL DEFAULT 0,
+           updated_at_ms  INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS team_members_parent ON team_members(parent_slot_id);
+         CREATE TABLE IF NOT EXISTS team_links (
+           from_slot_id  TEXT NOT NULL,
+           to_slot_id    TEXT NOT NULL,
+           kind          TEXT NOT NULL DEFAULT 'peer',
+           note          TEXT,
+           created_at_ms INTEGER NOT NULL,
+           PRIMARY KEY (from_slot_id, to_slot_id, kind)
+         );
+         CREATE INDEX IF NOT EXISTS team_links_to ON team_links(to_slot_id);",
+    )?;
     Ok(())
 }
 

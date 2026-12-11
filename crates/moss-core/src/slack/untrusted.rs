@@ -54,6 +54,9 @@ pub enum UntrustedSource {
     SlackThreadHistory {
         channel_id: String,
     },
+    SlackChannelHistory {
+        channel_id: String,
+    },
     SlackAttachment {
         filename: String,
         mime: Option<String>,
@@ -100,6 +103,10 @@ impl UntrustedSource {
             UntrustedSource::SlackThreadHistory { channel_id } => {
                 let cid = sanitize_metadata_field(channel_id);
                 format!("slack:thread_history:{cid}")
+            }
+            UntrustedSource::SlackChannelHistory { channel_id } => {
+                let cid = sanitize_metadata_field(channel_id);
+                format!("slack:channel_history:{cid}")
             }
             UntrustedSource::SlackAttachment { filename, mime } => {
                 let name = sanitize_metadata_field(filename);

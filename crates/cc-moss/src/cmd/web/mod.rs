@@ -13,6 +13,7 @@ pub mod api_audit_skills;
 pub mod api_knowledge_contacts;
 pub mod api_overview_todos;
 pub mod api_switches_sse;
+pub mod api_team;
 pub mod assets;
 pub mod auth;
 
@@ -803,8 +804,14 @@ fn route_api(
             api_knowledge_contacts::handle_knowledge_doc_put(ctx, body)
         }
 
-        // 04 Contacts
+        // 04 Contacts & Team (`moss-team`)
         (Method::Get, "/api/v1/contacts") => api_knowledge_contacts::handle_contacts(ctx),
+        (Method::Get, "/api/v1/team/topology") => api_team::handle_team_topology(ctx),
+        (Method::Post, "/api/v1/team/enroll") => api_team::handle_team_enroll(ctx, body),
+        (Method::Post, "/api/v1/team/unenroll") => api_team::handle_team_unenroll(ctx, body),
+        (Method::Patch, "/api/v1/team/member") => api_team::handle_team_member_patch(ctx, body),
+        (Method::Post, "/api/v1/team/links") => api_team::handle_team_links_create(ctx, body),
+        (Method::Delete, "/api/v1/team/links") => api_team::handle_team_links_delete(ctx, body),
 
         // 05 Audit (Strictly Read-Only)
         (Method::Get, "/api/v1/audit") => api_audit_skills::handle_audit(ctx, query),

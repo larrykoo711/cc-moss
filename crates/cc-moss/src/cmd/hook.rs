@@ -22,7 +22,11 @@ use moss_core::event::{
 use moss_core::host::{BackendKind, HostBackend, HostEnv, HostHandle, TmuxBackend};
 use moss_core::host_rex::RexBackend;
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, rfc3339};
+use moss_core::slot::{now_ms, rfc3339, Slot};
+use moss_core::team::{
+    LinkKind, ENV_TEAM_ENROLLED, ENV_TEAM_GROUP, ENV_TEAM_PARENT, ENV_TEAM_PEERS, ENV_TEAM_ROLE,
+    MOSS_ROOT_ID,
+};
 use moss_core::tmux::Socket;
 use moss_core::{launch_args, moss, naming, proc, store_dir};
 
@@ -60,16 +64,30 @@ fn handle_agy(event: &str) -> Result<()> {
     let kind = HookKind::from_cli_name(event).ok_or_else(|| anyhow!("unknown hook event"))?;
     let res = handle_agy_inner(kind);
     // Security & protocol invariant (P1/P5 probe): PreToolUse MUST output 0 bytes
-    // (`""`) on passthrough; all other AGY observation hooks output `"{}\n"`.
-    let out = AgyAgent::hook_stdout(kind);
-    if !out.is_empty() {
-        let _ = std::io::stdout().write_all(out.as_bytes());
-        let _ = std::io::stdout().flush();
+    // (`""`) on passthrough; all other AGY observation hooks output `"{}\n"` unless
+    // returning an explicit `injectSteps` payload on SessionStart / PreInvocation(0).
+    if kind == HookKind::PreToolUse {
+        return res.map(|_| ());
     }
-    res
+    match &res {
+        Ok(Some(custom_json)) => {
+            let mut line = custom_json.clone();
+            line.push('\n');
+            let _ = std::io::stdout().write_all(line.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
+        _ => {
+            let out = AgyAgent::hook_stdout(kind);
+            if !out.is_empty() {
+                let _ = std::io::stdout().write_all(out.as_bytes());
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    res.map(|_| ())
 }
 
-fn handle_agy_inner(kind: HookKind) -> Result<()> {
+fn handle_agy_inner(kind: HookKind) -> Result<Option<String>> {
     let mut payload = String::new();
     std::io::stdin().read_to_string(&mut payload)?;
 
@@ -81,13 +99,13 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
                 if !matches!(kind, HookKind::PreToolUse | HookKind::PostInvocation) {
                     log(kind.cli_name(), "skipped: non-interactive agy session");
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
     }
 
     let Some(parsed) = AgyAgent.parse_hook(kind, &payload)? else {
-        return Ok(());
+        return Ok(None);
     };
 
     let needs_session_meta = matches!(kind, HookKind::SessionStart | HookKind::PreInvocation);
@@ -128,7 +146,7 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
                 "skipped: the registry was written by a newer cc-moss (schema {found}); upgrade cc-moss"
             ),
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let agy_summary = agy::data_dir()
@@ -136,10 +154,11 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
         .and_then(|db| agy::read_summary_by_id(&db, parsed.session_id()));
     if is_agy_subagent(&registry, parsed.session_id(), &ctx, agy_summary.as_ref()) {
         log(kind.cli_name(), "skipped: agy subagent");
-        return Ok(());
+        return Ok(None);
     }
 
     if kind == HookKind::PreInvocation {
+        let mut injected = None;
         if let Event::Prompt {
             session_id, prompt, ..
         } = &parsed
@@ -175,8 +194,14 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
             if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
                 log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
             }
+            if let Some(fresh_slot) = registry.slot_for_event(session_id, &ctx)? {
+                let cfg = Config::load().unwrap_or_default();
+                if let Some(charter) = maybe_inject_team_charter(&registry, &fresh_slot, &cfg) {
+                    injected = Some(format_agy_inject_output(&charter));
+                }
+            }
         }
-        return Ok(());
+        return Ok(injected);
     }
 
     let hint = if kind == HookKind::SessionStart {
@@ -191,6 +216,7 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
         &proc::is_alive,
         hint.as_ref(),
     )?;
+    let mut injected = None;
     if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
         let session_id = parsed.session_id();
         if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
@@ -208,8 +234,16 @@ fn handle_agy_inner(kind: HookKind) -> Result<()> {
         if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
             log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
         }
+        if kind == HookKind::SessionStart {
+            if let Some(fresh_slot) = registry.slot_for_event(session_id, &ctx)? {
+                let cfg = Config::load().unwrap_or_default();
+                if let Some(charter) = maybe_inject_team_charter(&registry, &fresh_slot, &cfg) {
+                    injected = Some(format_agy_inject_output(&charter));
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(injected)
 }
 
 /// Detect AGY in-process subagents (e.g. `invoke_subagent`) which share the
@@ -549,8 +583,24 @@ fn handle(event: &str) -> Result<()> {
                 log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
             }
             let fresh = matches!(source, StartSource::Startup | StartSource::Resume);
-            if fresh && !background && ctx.tmux.is_none() && rex_handle.is_none() {
-                warn_outside_tmux();
+            let outside_msg = (fresh && !background && ctx.tmux.is_none() && rex_handle.is_none())
+                .then(outside_tmux_message);
+            let charter = if !background {
+                let cfg = Config::load().unwrap_or_default();
+                registry
+                    .slot_for_event(session_id, &ctx)
+                    .ok()
+                    .flatten()
+                    .and_then(|slot| maybe_inject_team_charter(&registry, &slot, &cfg))
+            } else {
+                None
+            };
+            if let Some(line) = format_claude_hook_output(
+                "SessionStart",
+                outside_msg.as_deref(),
+                charter.as_deref(),
+            ) {
+                println!("{line}");
             }
         }
         Event::Prompt {
@@ -559,8 +609,27 @@ fn handle(event: &str) -> Result<()> {
             if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
                 log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
             }
-            if let Some(name) = title.as_deref().filter(|t| !t.is_empty()) {
-                warn_if_name_taken(&registry, session_id, &ctx, name)?;
+            let name_msg = if let Some(name) = title.as_deref().filter(|t| !t.is_empty()) {
+                name_taken_warning(&registry, session_id, &ctx, name)?
+            } else {
+                None
+            };
+            let charter = if !background {
+                let cfg = Config::load().unwrap_or_default();
+                registry
+                    .slot_for_event(session_id, &ctx)
+                    .ok()
+                    .flatten()
+                    .and_then(|slot| maybe_inject_team_charter(&registry, &slot, &cfg))
+            } else {
+                None
+            };
+            if let Some(line) = format_claude_hook_output(
+                "UserPromptSubmit",
+                name_msg.as_deref(),
+                charter.as_deref(),
+            ) {
+                println!("{line}");
             }
         }
         Event::End { session_id, .. } => {
@@ -720,15 +789,15 @@ pub(crate) fn sync_tmux_name_of(registry: &Registry, slot: &moss_core::slot::Slo
     registry.set_tmux_session_name(&slot.slot_id, &target)
 }
 
-/// Names are unique (T1.5), but `/rename` cannot be stopped: say so instead.
-fn warn_if_name_taken(
+/// Names are unique (T1.5), but `/rename` cannot be stopped: return a warning text instead.
+fn name_taken_warning(
     registry: &Registry,
     session_id: &str,
     ctx: &Context,
     name: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let Some(slot) = registry.slot_for_event(session_id, ctx)? else {
-        return Ok(());
+        return Ok(None);
     };
     // A fork that reports its parent's name keeps its numbered one: only a
     // name the slot really took can clash.
@@ -736,28 +805,142 @@ fn warn_if_name_taken(
     if slot.name.as_deref() == Some(name.as_str())
         && registry.name_taken_by_other(&slot.slot_id, name)?
     {
-        let msg = serde_json::json!({
-            "systemMessage": tr!(
-                format!("cc-moss: another session is already named `{name}`. Names are one of a kind: /rename this one."),
-                format!("cc-moss：已经有另一个会话叫 `{name}` 了。名字不能重复，给这个会话 /rename 一下吧。")
-            )
-        });
-        println!("{msg}");
+        return Ok(Some(tr!(
+            format!("cc-moss: another session is already named `{name}`. Names are one of a kind: /rename this one."),
+            format!("cc-moss：已经有另一个会话叫 `{name}` 了。名字不能重复，给这个会话 /rename 一下吧。")
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
-/// A JSON `systemMessage` is the only thing a hook prints; Claude Code shows it to the user.
-fn warn_outside_tmux() {
-    let msg = serde_json::json!({
-        "systemMessage": tr!(
-            "cc-moss: this session is not in tmux, so closing the terminal ends it. It is still recorded, \
-             and `cc-moss restore` can bring it back. Start sessions with `cc-moss new` to keep them alive.",
-            "cc-moss：这个会话不在 tmux 里，关掉终端它就结束了。不过它已经登记在案，`cc-moss restore` 能把它找回来。\
-             用 `cc-moss new` 开会话，就不怕终端被关。"
-        )
-    });
-    println!("{msg}");
+fn outside_tmux_message() -> String {
+    tr!(
+        "cc-moss: this session is not in tmux, so closing the terminal ends it. It is still recorded, \
+         and `cc-moss restore` can bring it back. Start sessions with `cc-moss new` to keep them alive.",
+        "cc-moss：这个会话不在 tmux 里，关掉终端它就结束了。不过它已经登记在案，`cc-moss restore` 能把它找回来。\
+         用 `cc-moss new` 开会话，就不怕终端被关。"
+    )
+    .to_string()
+}
+
+/// Format Claude Code `SessionStart` / `UserPromptSubmit` stdout JSON, combining
+/// `systemMessage` and `hookSpecificOutput.additionalContext` into a single JSON object.
+fn format_claude_hook_output(
+    event_name: &str,
+    system_message: Option<&str>,
+    additional_context: Option<&str>,
+) -> Option<String> {
+    if system_message.is_none() && additional_context.is_none() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(msg) = system_message {
+        obj.insert(
+            "systemMessage".to_string(),
+            serde_json::Value::String(msg.to_string()),
+        );
+    }
+    if let Some(ctx) = additional_context {
+        obj.insert(
+            "hookSpecificOutput".to_string(),
+            serde_json::json!({
+                "hookEventName": event_name,
+                "additionalContext": ctx,
+            }),
+        );
+    }
+    Some(serde_json::Value::Object(obj).to_string())
+}
+
+/// Format Antigravity (`agy`) `SessionStart` / `PreInvocation(invocationNum == 0)` stdout JSON
+/// using the official `injectSteps[].systemMessage.systemMessage` schema.
+fn format_agy_inject_output(charter: &str) -> String {
+    serde_json::json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": charter
+            }
+        }]
+    })
+    .to_string()
+}
+
+/// Auto-enroll (when `CC_MOSS_TEAM_ENROLLED=1` or `config.team.auto_enroll` is set) and
+/// render the compact `moss-team` org charter ONCE whenever `enrolled && org_rev > injected_rev`,
+/// advancing `injected_rev` atomically.
+fn maybe_inject_team_charter(registry: &Registry, slot: &Slot, config: &Config) -> Option<String> {
+    maybe_inject_team_charter_with_env(
+        registry,
+        slot,
+        config,
+        &store_dir::state_dir(),
+        env(ENV_TEAM_ENROLLED).as_deref(),
+        env(ENV_TEAM_PARENT).as_deref(),
+        env(ENV_TEAM_ROLE).as_deref(),
+        env(ENV_TEAM_GROUP).as_deref(),
+        env(ENV_TEAM_PEERS).as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_inject_team_charter_with_env(
+    registry: &Registry,
+    slot: &Slot,
+    config: &Config,
+    state_dir: &std::path::Path,
+    env_enrolled: Option<&str>,
+    env_parent: Option<&str>,
+    env_role: Option<&str>,
+    env_group: Option<&str>,
+    env_peers: Option<&str>,
+) -> Option<String> {
+    if slot.is_moss() || !config.is_moss_kube_enabled() {
+        return None;
+    }
+
+    let existing = registry.team_member(&slot.slot_id).ok().flatten();
+    if existing.is_none() && (env_enrolled == Some("1") || config.team.auto_enroll) {
+        let raw_parent = env_parent
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != slot.slot_id)
+            .unwrap_or(MOSS_ROOT_ID);
+        let fallback_group = std::path::Path::new(&slot.cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let eff_group = env_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(fallback_group);
+        let now = now_ms();
+        let _ = registry.team_enroll(
+            &slot.slot_id,
+            Some(raw_parent),
+            env_role,
+            eff_group.as_deref(),
+            now,
+        );
+        if let Some(peers_csv) = env_peers {
+            for peer_id in peers_csv
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != slot.slot_id)
+            {
+                let _ = registry.team_add_link(&slot.slot_id, peer_id, LinkKind::Peer, None, now);
+            }
+        }
+    }
+
+    let member = registry.team_member(&slot.slot_id).ok().flatten()?;
+    if !member.needs_injection() {
+        return None;
+    }
+    let ctx = super::team::build_org_charter_context(registry, slot, &member, state_dir, config);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let charter = moss_core::team::render_org_charter(&ctx, zh);
+    let _ = registry.team_mark_injected(&slot.slot_id, member.org_rev);
+    Some(charter)
 }
 
 /// Who fired a hook.
@@ -888,4 +1071,116 @@ fn log(event: &str, message: &str) {
             .open(&path)?
             .write_all(line.as_bytes())
     })();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moss_core::config::MossMode;
+
+    #[test]
+    fn claude_and_agy_hook_output_schemas_match_protocol_contracts() {
+        // Claude: combined systemMessage + hookSpecificOutput in ONE JSON object.
+        let both = format_claude_hook_output("SessionStart", Some("outside tmux"), Some("charter"))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&both).unwrap();
+        assert_eq!(v["systemMessage"], "outside tmux");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "charter");
+
+        // Claude: charter only on UserPromptSubmit.
+        let only = format_claude_hook_output("UserPromptSubmit", None, Some("charter")).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&only).unwrap();
+        assert!(v2.get("systemMessage").is_none());
+        assert_eq!(
+            v2["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+        assert_eq!(v2["hookSpecificOutput"]["additionalContext"], "charter");
+
+        // Claude: neither -> None.
+        assert!(format_claude_hook_output("SessionStart", None, None).is_none());
+
+        // AGY: exact official `injectSteps[].systemMessage.systemMessage` schema.
+        let agy_out = format_agy_inject_output("org charter");
+        let av: serde_json::Value = serde_json::from_str(&agy_out).unwrap();
+        assert_eq!(
+            av["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "org charter"
+        );
+    }
+
+    #[test]
+    fn maybe_inject_team_charter_enrolls_once_and_reinjects_on_org_rev_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+        let ev = Event::Start {
+            source: StartSource::Startup,
+            session_id: "sess-team-1".into(),
+            cwd: "/tmp/work/demo".into(),
+            title: Some("worker-1".into()),
+            transcript_path: None,
+        };
+        let ctx = Context {
+            pid: Some(std::process::id()),
+            pid_start: proc::start_time(std::process::id()),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: now_ms(),
+        };
+        reg.apply_for(AgentKind::Agy, &ev, &ctx).unwrap();
+        let slot = reg.slots().unwrap().into_iter().next().unwrap();
+
+        // Steward mode: never injects.
+        let mut cfg = Config::default();
+        cfg.moss.enabled = true;
+        cfg.moss.mode = MossMode::Steward;
+        assert!(maybe_inject_team_charter_with_env(
+            &reg,
+            &slot,
+            &cfg,
+            state,
+            Some("1"),
+            Some("moss"),
+            Some("worker"),
+            Some("core"),
+            None,
+        )
+        .is_none());
+
+        // Host mode (`moss-kube`): auto-enrolls from env and injects once (rev 1).
+        cfg.moss.mode = MossMode::Host;
+        let first = maybe_inject_team_charter_with_env(
+            &reg,
+            &slot,
+            &cfg,
+            state,
+            Some("1"),
+            Some("moss"),
+            Some("worker"),
+            Some("core"),
+            None,
+        );
+        assert!(first.is_some());
+        assert!(first.unwrap().contains("rev 1"));
+
+        // Second call with unchanged org_rev -> None (zero redundant injection!).
+        assert!(maybe_inject_team_charter_with_env(
+            &reg, &slot, &cfg, state, None, None, None, None, None,
+        )
+        .is_none());
+
+        // Updating role bumps org_rev to 2 -> injects rev 2 once.
+        reg.team_update_member(&slot.slot_id, None, Some("leader"), None, now_ms())
+            .unwrap();
+        let second = maybe_inject_team_charter_with_env(
+            &reg, &slot, &cfg, state, None, None, None, None, None,
+        );
+        assert!(second.is_some());
+        let text = second.unwrap();
+        assert!(text.contains("rev 2"), "{text}");
+        assert!(text.contains("leader"), "{text}");
+    }
 }

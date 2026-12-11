@@ -18,6 +18,10 @@ import type {
   SkillsResponse,
   SkillViewFilter,
   SwitchesResponse,
+  TeamAddLinkInput,
+  TeamEnrollInput,
+  TeamTopologyResponse,
+  TeamUpdateMemberInput,
   TodoColumn,
   TodoItem,
   TodosResponse,
@@ -309,6 +313,56 @@ export const api = {
       `/api/v1/contacts/${encodeURIComponent(uid)}/reveal-notes`,
       { method: 'POST' },
     )
+  },
+
+  async teamTopology(signal?: AbortSignal): Promise<TeamTopologyResponse> {
+    if (isDemoMode()) return demoApi.teamTopology()
+    return requestJson<TeamTopologyResponse>('/api/v1/team/topology', { signal })
+  },
+
+  async teamEnroll(payload: TeamEnrollInput): Promise<TeamTopologyResponse | { ok?: boolean }> {
+    if (isDemoMode()) return demoApi.teamEnroll(payload)
+    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/enroll', {
+      method: 'POST',
+      body: payload,
+    })
+  },
+
+  async teamUnenroll(slot_id: string): Promise<TeamTopologyResponse | { ok?: boolean }> {
+    if (isDemoMode()) return demoApi.teamUnenroll(slot_id)
+    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/unenroll', {
+      method: 'POST',
+      body: { slot_id },
+    })
+  },
+
+  async teamUpdateMember(
+    payload: TeamUpdateMemberInput,
+  ): Promise<TeamTopologyResponse | { ok?: boolean }> {
+    if (isDemoMode()) return demoApi.teamUpdateMember(payload)
+    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/member', {
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+
+  async teamAddLink(payload: TeamAddLinkInput): Promise<TeamTopologyResponse | { ok?: boolean }> {
+    if (isDemoMode()) return demoApi.teamAddLink(payload)
+    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/links', {
+      method: 'POST',
+      body: payload,
+    })
+  },
+
+  async teamRemoveLink(
+    from_slot_id: string,
+    to_slot_id: string,
+  ): Promise<TeamTopologyResponse | { ok?: boolean }> {
+    if (isDemoMode()) return demoApi.teamRemoveLink(from_slot_id, to_slot_id)
+    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/links', {
+      method: 'DELETE',
+      body: { from_slot_id, to_slot_id },
+    })
   },
 
   async getAudit(

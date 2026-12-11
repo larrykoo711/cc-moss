@@ -58,6 +58,7 @@ pub enum DenyReason {
     NoValidOwner,
     InvalidSenderId,
     DmDisabled,
+    NonOwnerDmBlocked,
     MentionRequired,
     UserNotAllowed,
     ChannelNotAllowed,
@@ -99,8 +100,9 @@ pub fn authorize_message(
 ///    `"thread_broadcast"`).
 /// 4. Denies ALL events if `cfg.owner_user_id` is empty or invalid.
 /// 5. Requires sender `user_id` to be a valid Slack User ID (`U...`/`W...`).
-/// 6. DM (`im`): requires `cfg.allow_dm == true` AND (`user == owner` OR
-///    `cfg.allowed_user_ids.contains(user)`).
+/// 6. DM (`im`): requires `cfg.allow_dm == true` AND strictly `user == owner`
+///    (non-owner DMs — even for `allowed_user_ids` — are always denied with
+///    [`DenyReason::NonOwnerDmBlocked`]).
 /// 7. Channel (`channel`/`group`): requires explicit `@Moss` mention (`is_app_mention`),
 ///    OR (`in_active_thread == true` AND `msg.thread_ts` is non-empty); AND ALWAYS requires
 ///    `cfg.allowed_channel_ids.contains(channel)` AND (`user == owner` OR
@@ -161,10 +163,10 @@ pub fn authorize_message_in_context(
             if !cfg.allow_dm {
                 return AuthDecision::Deny(DenyReason::DmDisabled);
             }
-            if !user_allowed {
-                return AuthDecision::Deny(DenyReason::UserNotAllowed);
+            if !from_owner {
+                return AuthDecision::Deny(DenyReason::NonOwnerDmBlocked);
             }
-            AuthDecision::Allow { from_owner }
+            AuthDecision::Allow { from_owner: true }
         }
         ChannelKind::Channel | ChannelKind::Group => {
             let active_thread_followup = in_active_thread
@@ -341,6 +343,204 @@ pub fn strip_bot_mention(text: &str, bot_user_id: &str) -> String {
     text.replace(&tag, "").trim().to_string()
 }
 
+/// Redact internal host topology leakage before posting outbound text to shared
+/// Slack group channels (Plane B confidentiality defense-in-depth):
+/// - Local absolute user paths (`/Users/<segment>...`, `/home/<segment>...`) -> `[internal-path]`
+/// - 26-char Crockford Base32 ULID slot IDs (`01[0-9A-HJKMNP-TV-Z]{24}`, standalone or prefixed by `slot`) -> `[internal-id]`
+/// - Tailscale CGNAT IPs (`100.64.0.0/10`, i.e. `100.64..=127.x.y`) -> `[internal-host]`
+pub fn scrub_channel_leakage(text: &str) -> String {
+    let step1 = scrub_local_user_paths(text);
+    let step2 = scrub_ulid_slot_ids(&step1);
+    scrub_tailscale_ips(&step2)
+}
+
+fn is_path_boundary_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | '，'
+                | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+        )
+}
+
+fn scrub_local_user_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let matched_prefix = if rest.starts_with("/Users/") {
+            Some("/Users/".len())
+        } else if rest.starts_with("/home/") {
+            Some("/home/".len())
+        } else {
+            None
+        };
+        if let Some(prefix_len) = matched_prefix {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                input[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            };
+            let after_prefix = &rest[prefix_len..];
+            let has_segment = after_prefix
+                .chars()
+                .next()
+                .is_some_and(|c| !is_path_boundary_char(c) && c != '/');
+            if prev_ok && has_segment {
+                let mut end = prefix_len;
+                for (offset, ch) in after_prefix.char_indices() {
+                    if is_path_boundary_char(ch) {
+                        break;
+                    }
+                    end = prefix_len + offset + ch.len_utf8();
+                }
+                // Trim trailing sentence punctuation (e.g. `.` or `:` at end of a sentence).
+                while end > prefix_len {
+                    let tail = &rest[..end];
+                    if let Some(last) = tail.chars().next_back() {
+                        if matches!(last, '.' | ':' | '!' | '?') {
+                            end -= last.len_utf8();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                out.push_str("[internal-path]");
+                i += end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_crockford_upper(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
+    )
+}
+
+fn scrub_ulid_slot_ids(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 26 <= bytes.len() && bytes[i] == b'0' && bytes[i + 1] == b'1' {
+            let all_crockford = bytes[i + 2..i + 26].iter().all(|&b| is_crockford_upper(b));
+            if all_crockford {
+                let left_ok = i == 0
+                    || !bytes[i - 1].is_ascii_alphanumeric()
+                    || (i >= 4 && input[i - 4..i].eq_ignore_ascii_case("slot"));
+                let right_ok = i + 26 == bytes.len() || !bytes[i + 26].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    out.push_str("[internal-id]");
+                    i += 26;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_tailscale_ip_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start..].starts_with(b"100.") {
+        return None;
+    }
+    if start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        return None;
+    }
+    let mut pos = start + 4;
+    let mut octets = [0u16; 3];
+    for (idx, slot) in octets.iter_mut().enumerate() {
+        let mut digits = 0usize;
+        let mut val = 0u16;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && digits < 3 {
+            val = val * 10 + u16::from(bytes[pos] - b'0');
+            pos += 1;
+            digits += 1;
+        }
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        // Reject extra digits in an octet (e.g. `100.64.1.2345`).
+        if pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            return None;
+        }
+        *slot = val;
+        if idx < 2 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    // Tailscale CGNAT range: 100.64.0.0/10 -> second octet in 64..=127.
+    if !(64..=127).contains(&octets[0]) {
+        return None;
+    }
+    if pos < bytes.len()
+        && (bytes[pos].is_ascii_digit()
+            || (bytes[pos] == b'.' && pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(pos - start)
+}
+
+fn scrub_tailscale_ips(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'1' {
+            if let Some(len) = parse_tailscale_ip_at(bytes, i) {
+                out.push_str("[internal-host]");
+                i += len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,18 +629,19 @@ mod tests {
             AuthDecision::Deny(DenyReason::ExternalSharedChannel)
         );
 
-        // Owner and allowed user DMs are allowed; stranger is denied.
+        // Strictly Owner-Only DM: Owner DM is allowed; whitelisted peers and strangers are both
+        // denied with `NonOwnerDmBlocked`.
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(owner)),
             AuthDecision::Allow { from_owner: true }
         );
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(peer)),
-            AuthDecision::Allow { from_owner: false }
+            AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
         );
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(stranger)),
-            AuthDecision::Deny(DenyReason::UserNotAllowed)
+            AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
         );
 
         // Disabling allow_dm blocks even Owner DM.
@@ -637,5 +838,31 @@ mod tests {
             authorize_message_in_context(&cfg, bot_id, MossMode::Steward, &mpim_msg, true),
             AuthDecision::Deny(DenyReason::ChannelNotAllowed)
         );
+    }
+
+    #[test]
+    fn scrub_channel_leakage_redacts_paths_ulids_and_tailscale_ips() {
+        let sample = "Checked /Users/alice/work/cc-moss/src/main.rs and /home/bob/.config/app. \
+                      Slot 01JTEST1234567890ABCDEFGHJ (slot01JTEST1234567890ABCDEFGHK) on 100.64.12.34 and 100.127.0.9.";
+        let scrubbed = scrub_channel_leakage(sample);
+        assert!(!scrubbed.contains("/Users/alice"), "{scrubbed}");
+        assert!(!scrubbed.contains("/home/bob"), "{scrubbed}");
+        assert!(
+            !scrubbed.contains("01JTEST1234567890ABCDEFGHJ"),
+            "{scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("01JTEST1234567890ABCDEFGHK"),
+            "{scrubbed}"
+        );
+        assert!(!scrubbed.contains("100.64.12.34"), "{scrubbed}");
+        assert!(!scrubbed.contains("100.127.0.9"), "{scrubbed}");
+        assert!(scrubbed.contains("[internal-path]"), "{scrubbed}");
+        assert!(scrubbed.contains("[internal-id]"), "{scrubbed}");
+        assert!(scrubbed.contains("[internal-host]"), "{scrubbed}");
+
+        // Non-internal URLs, non-CGNAT IPs, and normal prose remain intact.
+        let benign = "Docs at https://example.com/home/guide, public 100.63.1.1 and 100.128.0.1, ver 1.100.64.1.2.";
+        assert_eq!(scrub_channel_leakage(benign), benign);
     }
 }

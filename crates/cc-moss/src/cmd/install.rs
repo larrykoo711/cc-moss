@@ -541,7 +541,11 @@ fn has_local_claude_api_auth(claude_dir: &Path, home: &Path) -> bool {
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
     ] {
-        if std::env::var(flag).ok().as_deref().is_some_and(is_truthy_flag) {
+        if std::env::var(flag)
+            .ok()
+            .as_deref()
+            .is_some_and(is_truthy_flag)
+        {
             return true;
         }
     }
@@ -1315,7 +1319,10 @@ mod tests {
             .join(".gemini/antigravity-cli/antigravity-oauth-token");
         std::fs::create_dir_all(token_file.parent().unwrap()).unwrap();
         std::fs::write(&token_file, "").unwrap();
-        assert!(!has_local_agy_token(dir.path()), "empty token file is not signed in");
+        assert!(
+            !has_local_agy_token(dir.path()),
+            "empty token file is not signed in"
+        );
 
         std::fs::write(&token_file, "opaque-token-placeholder").unwrap();
         assert!(has_local_agy_token(dir.path()));
@@ -1326,7 +1333,11 @@ mod tests {
 
         // 1. `apiKeyHelper` in settings.json
         let claude_settings = claude_dir.join("settings.json");
-        std::fs::write(&claude_settings, r#"{"apiKeyHelper":"/usr/local/bin/helper"}"#).unwrap();
+        std::fs::write(
+            &claude_settings,
+            r#"{"apiKeyHelper":"/usr/local/bin/helper"}"#,
+        )
+        .unwrap();
         assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
         std::fs::remove_file(&claude_settings).unwrap();
 

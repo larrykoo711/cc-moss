@@ -37,6 +37,11 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             {
+              name: 'vendor-xyflow',
+              test: /node_modules\/(@xyflow|@dagrejs|zustand)\//,
+              priority: 22,
+            },
+            {
               name: 'vendor-recharts',
               test: /node_modules\/(recharts|d3-|victory-vendor)/,
               priority: 20,

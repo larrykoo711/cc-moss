@@ -1,0 +1,106 @@
+/* ---------------------------------------------------------------------------
+ * Moss-Team Organization Topology Canvas — React Flow Theme Layer
+ * Harmonizes @xyflow/react Controls, MiniMap, Background, Handles & Edges
+ * with Warm Moss / larry-ui light & dark CSS variables.
+ * Zero transition-all · Zero hardcoded hover colors.
+ * --------------------------------------------------------------------------- */
+
+.moss-team-flow {
+  --xy-background-color: var(--surface-stage);
+  --xy-background-pattern-dots-color: var(--border-control);
+  --xy-edge-stroke: var(--border-control);
+  --xy-edge-stroke-selected: var(--primary);
+  --xy-connectionline-stroke: var(--primary);
+  --xy-controls-button-background-color: var(--card);
+  --xy-controls-button-background-color-hover: var(--primary-soft);
+  --xy-controls-button-color: var(--foreground);
+  --xy-controls-button-color-hover: var(--primary-ink);
+  --xy-controls-button-border-color: var(--border);
+  --xy-controls-box-shadow: var(--shadow-md);
+  --xy-minimap-background-color: var(--card);
+  --xy-minimap-mask-background-color: rgb(31 31 31 / 0.08);
+  --xy-minimap-mask-stroke-color: var(--border-control);
+  --xy-node-boxshadow-selected: 0 0 0 2px var(--primary);
+}
+
+.dark .moss-team-flow,
+[data-theme="dark"] .moss-team-flow {
+  --xy-minimap-mask-background-color: rgb(0 0 0 / 0.35);
+}
+
+.moss-team-flow .react-flow__pane {
+  cursor: grab;
+}
+
+.moss-team-flow .react-flow__pane:active {
+  cursor: grabbing;
+}
+
+.moss-team-flow .react-flow__controls {
+  overflow: hidden;
+  border-radius: var(--r-control);
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: var(--shadow-md);
+}
+
+.moss-team-flow .react-flow__controls-button {
+  width: 30px;
+  height: 30px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-foreground);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.moss-team-flow .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.moss-team-flow .react-flow__controls-button:hover {
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+}
+
+.moss-team-flow .react-flow__controls-button svg {
+  fill: currentColor;
+  max-width: 13px;
+  max-height: 13px;
+}
+
+.moss-team-flow .react-flow__minimap {
+  overflow: hidden;
+  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: var(--shadow-md);
+}
+
+.moss-team-flow .react-flow__handle {
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--card);
+  background: var(--border-control);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.moss-team-flow .react-flow__edge-path {
+  transition: stroke 160ms ease, stroke-width 160ms ease, opacity 160ms ease;
+}
+
+.moss-team-flow .react-flow__edge-textbg {
+  fill: var(--card);
+}
+
+.moss-team-flow .react-flow__edge-text {
+  font-family: var(--dl-font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .moss-team-flow .react-flow__edge.animated path {
+    animation: none !important;
+  }
+}

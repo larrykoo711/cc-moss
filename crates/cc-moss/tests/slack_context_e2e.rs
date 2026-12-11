@@ -295,6 +295,17 @@ impl MockSlackHttp {
                                     })
                                 }
                             }
+                            "/conversations.history" => {
+                                if !is_form {
+                                    json!({"ok": false, "error": "expected_form"})
+                                } else {
+                                    json!({
+                                        "ok": true,
+                                        "messages": [],
+                                        "has_more": false
+                                    })
+                                }
+                            }
                             "/chat.postMessage" => {
                                 let ts = format!("1733009000.{post_seq:06}");
                                 post_seq += 1;
@@ -947,7 +958,7 @@ fn channel_context_injects_topic_role_and_thread_history_without_cross_channel_l
         );
     }
 
-    // Verify `conversations.replies` used form encoding and limit=20.
+    // Verify `conversations.replies` used form encoding and T8.5 head-tail fetch limit=40.
     let replies_reqs: Vec<RecordedRequest> = mock_http
         .snapshot()
         .into_iter()
@@ -958,7 +969,7 @@ fn channel_context_injects_topic_role_and_thread_history_without_cross_channel_l
         .content_type
         .to_ascii_lowercase()
         .contains("application/x-www-form-urlencoded"));
-    assert!(replies_reqs[0].body.contains("limit=20"));
+    assert!(replies_reqs[0].body.contains("limit=40"));
 
     // 2. Follow-up in the SAME active thread (no @mention) -> must NOT re-fetch replies!
     tx_ws

@@ -67,6 +67,7 @@ const PROTECTED_ENV_VARS: &[&str] = &[
     "CC_MOSS_STATE_DIR",
     "CC_MOSS_SUBTASK_MAX_STEPS",
     "CC_MOSS_SUBTASK_PARENT_SCOPE",
+    "CC_MOSS_WORKER_CHANNEL",
 ];
 
 /// Daemon-owned security state entries under `<state>/daemon/` that no agent,
@@ -1273,6 +1274,22 @@ fn is_worker_home_path(home: Option<&Path>) -> bool {
         .any(|w| w[0] == "moss" && w[1] == "workers")
 }
 
+/// Check whether the current process is executing inside a Plane B channel worker
+/// (via `CC_MOSS_ROLE=moss-worker`, `CC_MOSS_WORKER_CHANNEL`, non-owner `CC_MOSS_BRAIN_SCOPE`,
+/// or a working directory under `<state>/moss/workers/`).
+pub fn is_worker_context() -> bool {
+    let role = std::env::var(super::ROLE_ENV).ok();
+    let brain_scope = std::env::var("CC_MOSS_BRAIN_SCOPE").ok();
+    if std::env::var("CC_MOSS_WORKER_CHANNEL")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    let cwd = std::env::current_dir().ok();
+    is_worker_context_with(cwd.as_deref(), role.as_deref(), brain_scope.as_deref())
+}
+
 fn is_worker_context_with(
     home: Option<&Path>,
     role_env: Option<&str>,
@@ -1721,6 +1738,66 @@ fn segments_have_moss_skill_subcmd(segments: &[ShellSegment], sub: &str) -> bool
                 .is_some_and(|first| first.text.eq_ignore_ascii_case(sub))
         })
     })
+}
+
+fn segments_have_disallowed_worker_slack(segments: &[ShellSegment]) -> bool {
+    segments.iter().any(|seg| {
+        seg.args.iter().enumerate().any(|(idx, arg)| {
+            let is_bin = arg
+                .text
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case("cc-moss"));
+            if !is_bin {
+                return false;
+            }
+            let rest = &seg.args[idx + 1..];
+            let mut i = 0;
+            while i < rest.len() {
+                let s = rest[i].text.as_str();
+                if matches!(s, "--state" | "--config" | "-s") {
+                    i += 2;
+                    continue;
+                }
+                if s.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if !s.eq_ignore_ascii_case("slack") {
+                    return false;
+                }
+                let slack_tail = &rest[i + 1..];
+                let slack_sub = slack_tail
+                    .iter()
+                    .find(|a| !a.text.starts_with('-'))
+                    .map(|a| a.text.as_str());
+                return !slack_sub.is_some_and(|sub| sub.eq_ignore_ascii_case("history"));
+            }
+            false
+        })
+    })
+}
+
+fn has_raw_disallowed_worker_slack(slice: &[String]) -> bool {
+    for idx in 0..slice.len() {
+        let is_bin = slice[idx]
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case("cc-moss"));
+        if !is_bin {
+            continue;
+        }
+        if slice
+            .get(idx + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("slack"))
+        {
+            let next = slice.get(idx + 2).map(String::as_str);
+            if !next.is_some_and(|sub| sub.eq_ignore_ascii_case("history")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn segments_have_cc_moss_subcmd(segments: &[ShellSegment], sub: &str) -> bool {
@@ -2418,6 +2495,10 @@ fn is_readonly_cc_moss_args(args: &[ShellArg], for_subtask: bool) -> bool {
                 "--fix" | "--install" | "--repair"
             )
         }),
+        "slack" => tail
+            .iter()
+            .find(|a| !a.text.starts_with('-'))
+            .is_some_and(|a| a.text.eq_ignore_ascii_case("history")),
         "moss" => {
             let Some(moss_sub_idx) = tail.iter().position(|a| !a.text.starts_with('-')) else {
                 return false;
@@ -2743,6 +2824,16 @@ fn shell_in(
             || names_update_raw(&tokens)
         {
             return Decision::deny("channel workers cannot run cc-moss update");
+        }
+        // Plane B channel workers may ONLY run read-only `cc-moss slack history ...`
+        // (channel-locked inside the CLI); all other `cc-moss slack` subcommands are denied.
+        let has_disallowed_slack_subcmd = segments_have_disallowed_worker_slack(&all_segments)
+            || has_raw_disallowed_worker_slack(&words)
+            || has_raw_disallowed_worker_slack(&tokens);
+        if has_disallowed_slack_subcmd {
+            return Decision::deny(
+                "channel workers may only run read-only `cc-moss slack history` locked to their own channel",
+            );
         }
         let touches_owner_patrol_file = words
             .iter()
@@ -8502,5 +8593,66 @@ mod tests {
         assert!(glob_matches(&pattern, &format!("{}b", "a".repeat(80))));
         assert!(glob_matches("*[a-z]?", "123x9"));
         assert!(!glob_matches("*[!0-9]", "12345"));
+    }
+
+    #[test]
+    fn worker_allows_readonly_slack_history_and_blocks_other_slack_subcommands() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker_home = dir.path().join("moss/workers/C0123456789");
+        std::fs::create_dir_all(&worker_home).unwrap();
+
+        // Allowed for Plane B workers (both Claude & AGY Steward): read-only `cc-moss slack history`.
+        for (agent, tool, key) in [
+            (AgentKind::Claude, "Bash", "command"),
+            (AgentKind::Agy, "run_command", "CommandLine"),
+        ] {
+            for cmd in [
+                "cc-moss slack history --since 24h --limit 20",
+                "cc-moss slack history --thread 1733000001.000100 --query deploy --json",
+            ] {
+                assert_eq!(
+                    decide_for_role_in(
+                        agent,
+                        MossMode::Steward,
+                        Some("moss-worker"),
+                        Some(&worker_home),
+                        tool,
+                        &json!({ key: cmd }),
+                    ),
+                    Decision::Allow,
+                    "expected Plane B worker to allow `{cmd}` on {agent:?}"
+                );
+            }
+
+            // Denied for Plane B workers: all other `cc-moss slack` subcommands and env spoofing.
+            for denied_cmd in [
+                "cc-moss slack send --channel C0123456789 hi",
+                "cc-moss slack setup",
+                "cc-moss slack connect --stdin-json",
+                "cc-moss slack disconnect",
+                "cc-moss slack status",
+                "cc-moss slack test",
+                "cc-moss slack",
+                "CC_MOSS_WORKER_CHANNEL=C0OTHER9999 cc-moss slack history",
+            ] {
+                assert!(
+                    matches!(
+                        decide_for_role_in(
+                            agent,
+                            MossMode::Steward,
+                            Some("moss-worker"),
+                            Some(&worker_home),
+                            tool,
+                            &json!({ key: denied_cmd }),
+                        ),
+                        Decision::Deny(_)
+                    ),
+                    "expected Plane B worker to deny `{denied_cmd}` on {agent:?}"
+                );
+            }
+        }
     }
 }

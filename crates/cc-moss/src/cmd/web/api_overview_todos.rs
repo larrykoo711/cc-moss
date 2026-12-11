@@ -125,7 +125,7 @@ pub fn handle_identity_avatar(ctx: &WebContext) -> WebResponse {
     resp
 }
 
-fn resolve_avatar_path(
+pub(crate) fn resolve_avatar_path(
     state_dir: &Path,
     status: Option<&moss_core::slack::SlackStatus>,
 ) -> Option<PathBuf> {

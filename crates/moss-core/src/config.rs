@@ -25,6 +25,7 @@ pub struct Config {
     pub restore: RestoreConfig,
     pub sessions: SessionsConfig,
     pub slack: SlackConfig,
+    pub team: TeamConfig,
     pub web: WebConfig,
     /// Native aliases: `name = "subcommand args…"` (see [`crate::aliases`]).
     /// An entry that is not a string is skipped (doctor names it) instead of
@@ -253,7 +254,10 @@ impl MossConfig {
     }
 }
 
-fn resolve_agy_effort_value<'a>(raw: Option<&'a str>, auto_default: &'static str) -> Option<&'a str> {
+fn resolve_agy_effort_value<'a>(
+    raw: Option<&'a str>,
+    auto_default: &'static str,
+) -> Option<&'a str> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Some(auto_default),
         Some(v) if v.eq_ignore_ascii_case("auto") => Some(auto_default),
@@ -440,6 +444,16 @@ impl Default for SlackConfig {
             join_intro: false,
         }
     }
+}
+
+/// `[team]`: `moss-team` organization hierarchy and enrollment policy (Host mode).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TeamConfig {
+    /// When true in Host mode, externally started / legacy sessions are
+    /// automatically enrolled under `moss-kube` on their next hook event
+    /// instead of waiting in the unmanaged/orphan pool (default `false`).
+    pub auto_enroll: bool,
 }
 
 /// `[web]`: embedded localhost HTTP/SSE Web Console server bound exclusively to `127.0.0.1`.
@@ -765,6 +779,7 @@ pub const KEYS: &[&str] = &[
     "slack.forward_ask",
     "slack.allow_host_commands",
     "slack.join_intro",
+    "team.auto_enroll",
     "web.enabled",
     "web.port",
     "web.auto_open",
@@ -909,6 +924,7 @@ const BOOL_KEYS: &[&str] = &[
     "slack.forward_ask",
     "slack.allow_host_commands",
     "slack.join_intro",
+    "team.auto_enroll",
     "web.enabled",
     "web.auto_open",
 ];
@@ -1080,6 +1096,7 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         | "slack.forward_ask"
         | "slack.allow_host_commands"
         | "slack.join_intro"
+        | "team.auto_enroll"
         | "web.enabled"
         | "web.auto_open" => BOOLS,
         _ => return Err(SettingError::UnknownKey),
@@ -1139,6 +1156,7 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "slack.forward_ask" => Ok(config.slack.forward_ask.to_string()),
         "slack.allow_host_commands" => Ok(config.slack.allow_host_commands.to_string()),
         "slack.join_intro" => Ok(config.slack.join_intro.to_string()),
+        "team.auto_enroll" => Ok(config.team.auto_enroll.to_string()),
         "web.enabled" => Ok(config.web.enabled.to_string()),
         "web.port" => Ok(config.web.port.to_string()),
         "web.auto_open" => Ok(config.web.auto_open.to_string()),
@@ -1518,7 +1536,10 @@ mod tests {
         assert_eq!(def.moss.resolved_model(), None);
 
         assert_eq!(check_setting("moss.effort", "LOW"), Ok("low".into()));
-        assert_eq!(check_setting("moss.effort", "inherit"), Ok("inherit".into()));
+        assert_eq!(
+            check_setting("moss.effort", "inherit"),
+            Ok("inherit".into())
+        );
         assert!(check_setting("moss.effort", "turbo").is_err());
 
         assert_eq!(

@@ -611,7 +611,17 @@ pub fn without_permissions(args: &[String]) -> Vec<String> {
 
 /// `cc-moss new`'s own flags; everything else that looks like a flag is
 /// forwarded to the selected agent.
-const NEW_OWN_WITH_VALUE: [&str; 5] = ["-C", "--dir", "-a", "--agent", "--backend"];
+const NEW_OWN_WITH_VALUE: [&str; 9] = [
+    "-C",
+    "--dir",
+    "-a",
+    "--agent",
+    "--backend",
+    "--parent",
+    "--role",
+    "--group",
+    "--peer",
+];
 const NEW_OWN_BOOLEAN: [&str; 6] = ["--detach", "--yes", "--safe", "--json", "-h", "--help"];
 
 /// Let `cc-moss new` take Claude Code's flags directly, anywhere on the line:

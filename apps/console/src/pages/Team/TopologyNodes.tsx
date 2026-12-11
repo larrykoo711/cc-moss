@@ -1,0 +1,466 @@
+import {
+  RiArrowDownLine,
+  RiArrowLeftRightLine,
+  RiArrowUpLine,
+  RiFireFill,
+  RiHashtag,
+  RiLock2Line,
+  RiMoonClearLine,
+  RiRobot2Line,
+  RiShieldCheckLine,
+  RiUserAddLine,
+  RiUserLine,
+  RiVipCrownFill,
+} from '@remixicon/react'
+import { Handle, Position, type NodeProps, type NodeTypes } from '@xyflow/react'
+import { memo, useState } from 'react'
+import { AgentIcon } from '../../components/AgentIcon'
+import { CcMossIcon } from '../../components/CcMossIcon'
+import { StatusPill, type StatusPillTone } from '../../components/larry-ui'
+import type { TeamSessionNode } from '../../lib/types'
+import type {
+  MossKubeNodeData,
+  OwnerNodeData,
+  SessionAgentNodeData,
+  SlackChannelNodeData,
+  SlackColleagueNodeData,
+} from './topologyLayout'
+
+function sessionStatusMeta(session: TeamSessionNode): {
+  label: string
+  tone: StatusPillTone
+  pulse: boolean
+} {
+  if (session.attention) {
+    return { label: '等你确认', tone: 'amber', pulse: true }
+  }
+  if (session.status === 'running') {
+    if (session.busy) {
+      return { label: '忙碌', tone: 'primary', pulse: true }
+    }
+    return { label: '待命', tone: 'moss', pulse: false }
+  }
+  if (session.status === 'interrupted') {
+    return { label: '已中断', tone: 'crimson', pulse: false }
+  }
+  return { label: '已关闭', tone: 'neutral', pulse: false }
+}
+
+function roleLabel(role: string | null): string | null {
+  const trimmed = (role ?? '').trim()
+  if (!trimmed) return null
+  switch (trimmed.toLowerCase()) {
+    case 'leader':
+      return 'Leader'
+    case 'worker':
+      return 'Worker'
+    case 'reviewer':
+      return 'Reviewer'
+    case 'watchdog':
+      return 'Watchdog'
+    default:
+      return trimmed
+  }
+}
+
+export const OwnerNode = memo(function OwnerNode({
+  data,
+  selected,
+}: NodeProps & { data: OwnerNodeData }) {
+  const [imgBroken, setImgBroken] = useState(false)
+  const { owner, highlighted, dimmed } = data
+  const showAvatar = Boolean(owner.has_avatar && owner.avatar_url && !imgBroken)
+
+  return (
+    <div
+      data-slot="topology-owner-node"
+      className={[
+        'w-[240px] cursor-pointer rounded-[var(--r-card)] border bg-card px-3.5 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        selected || highlighted
+          ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-hover)]'
+          : 'border-primary-border/80 hover:border-primary',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <div className="flex items-center gap-3">
+        <div className="relative shrink-0">
+          {showAvatar ? (
+            <img
+              src={owner.avatar_url!}
+              alt={owner.name}
+              onError={() => setImgBroken(true)}
+              className="size-10 rounded-full border border-primary-border object-cover"
+            />
+          ) : (
+            <span className="inline-flex size-10 items-center justify-center rounded-full border border-primary-border bg-primary-soft font-mono text-xs font-bold text-primary-ink">
+              {owner.initials || 'OW'}
+            </span>
+          )}
+          <span
+            aria-label="Owner"
+            className="absolute -right-0.5 -bottom-0.5 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card bg-primary text-primary-foreground"
+          >
+            <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+          </span>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[13.5px] font-semibold text-foreground">
+              {owner.name || 'Owner'}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center gap-1.5">
+            <StatusPill tone="primary" size="xs">
+              <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+              <span>Owner · 决策者</span>
+            </StatusPill>
+          </div>
+        </div>
+      </div>
+
+      <Handle type="source" position={Position.Bottom} id="bottom" />
+    </div>
+  )
+})
+
+export const MossKubeNode = memo(function MossKubeNode({
+  data,
+  selected,
+}: NodeProps & { data: MossKubeNodeData }) {
+  const [imgBroken, setImgBroken] = useState(false)
+  const { moss, hostMode, stats, highlighted, dimmed } = data
+  const showAvatar = Boolean(moss.has_avatar && moss.avatar_url && !imgBroken)
+
+  return (
+    <div
+      data-slot="topology-moss-node"
+      className={[
+        'w-[280px] cursor-pointer rounded-[var(--r-panel)] border bg-card px-3.5 py-3 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        selected || highlighted
+          ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-hover)]'
+          : 'border-border-control hover:border-primary-border',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle type="target" position={Position.Top} id="top" />
+
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="relative shrink-0">
+            {showAvatar ? (
+              <img
+                src={moss.avatar_url!}
+                alt={moss.name}
+                onError={() => setImgBroken(true)}
+                className="size-9 rounded-[9px] border border-border object-cover"
+              />
+            ) : (
+              <CcMossIcon className="block size-9 shrink-0" />
+            )}
+            <span
+              aria-label={moss.running ? '在线' : '离线'}
+              className={[
+                'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-[1.5px] border-card',
+                moss.running ? 'bg-moss' : 'bg-subtle',
+              ].join(' ')}
+            />
+          </div>
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate font-brand text-[14px] font-bold tracking-[-0.02em] text-foreground">
+                {moss.name || 'Moss'}
+              </span>
+              <AgentIcon agent={moss.backend} size="xs" showTooltip={false} />
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1">
+              <StatusPill tone={hostMode ? 'moss' : 'neutral'} size="xs" dot pulse={moss.running}>
+                <span>{moss.mode === 'host' ? 'moss-kube · 主人模式' : 'moss-kube · 管家'}</span>
+              </StatusPill>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] text-muted-foreground">
+        <span className="font-mono tabular-nums">
+          已入编 <strong className="font-semibold text-foreground">{stats.managed}</strong>
+          {stats.unmanaged > 0 && (
+            <span className="ml-1.5 text-amber-ink">· 游离 {stats.unmanaged}</span>
+          )}
+        </span>
+        <span className="font-mono tabular-nums">
+          活跃 <strong className="font-semibold text-foreground">{moss.active_workers}</strong>
+        </span>
+      </div>
+
+      <Handle type="source" position={Position.Bottom} id="bottom" />
+    </div>
+  )
+})
+
+export const SessionAgentNode = memo(function SessionAgentNode({
+  data,
+  selected,
+}: NodeProps & { data: SessionAgentNodeData }) {
+  const { session, parentLabel, enrolling, onQuickEnroll, highlighted, dimmed } = data
+  const statusInfo = sessionStatusMeta(session)
+  const roleText = roleLabel(session.org_role)
+  const isOrphan = !session.enrolled
+
+  return (
+    <div
+      data-slot="topology-session-node"
+      data-enrolled={session.enrolled ? 'true' : 'false'}
+      className={[
+        'w-[274px] cursor-pointer rounded-[var(--r-card)] border px-3.5 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        isOrphan
+          ? 'border-dashed border-amber-border bg-amber-soft/35'
+          : 'border-border bg-card',
+        selected || highlighted
+          ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-hover)]'
+          : isOrphan
+            ? 'hover:border-amber'
+            : 'hover:border-primary-border',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle type="target" position={Position.Top} id="top" />
+      <Handle type="target" position={Position.Left} id="peer-left" />
+      <Handle type="source" position={Position.Right} id="peer-right" />
+
+      {/* Top Row: Agent Icon + Session Name + Live StatusPill */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <AgentIcon agent={session.agent} size="sm" showTooltip={false} />
+          <span className="truncate text-[13.5px] font-semibold text-foreground">
+            {session.name}
+          </span>
+        </div>
+        <StatusPill tone={statusInfo.tone} size="xs" dot pulse={statusInfo.pulse}>
+          {statusInfo.label}
+        </StatusPill>
+      </div>
+
+      {/* Middle Row: Role + Group + Prompt Sync / Quick Enroll */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {roleText && (
+            <span className="inline-flex items-center rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 text-[10px] font-semibold text-indigo-ink">
+              {roleText}
+            </span>
+          )}
+          {session.team_group && (
+            <span className="max-w-[108px] truncate rounded-[var(--r-chip)] bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              {session.team_group}
+            </span>
+          )}
+        </div>
+
+        {isOrphan ? (
+          <button
+            type="button"
+            disabled={enrolling}
+            aria-label={`收编 ${session.name}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onQuickEnroll(session.slot_id)
+            }}
+            className="nodrag nopan inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border border-amber-border bg-card px-2 text-[10px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            <RiUserAddLine className="size-2.5" aria-hidden="true" />
+            <span>{enrolling ? '收编中…' : '收编'}</span>
+          </button>
+        ) : session.prompt_synced ? (
+          <StatusPill tone="moss" size="xs">
+            已入编
+          </StatusPill>
+        ) : (
+          <StatusPill tone="amber" size="xs">
+            待注入
+          </StatusPill>
+        )}
+      </div>
+
+      {/* Attention banner (if waiting for user) */}
+      {session.attention && (
+        <div className="mt-1.5 truncate rounded-[var(--r-micro)] border border-amber-border/70 bg-amber-soft/75 px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
+          {session.attention}
+        </div>
+      )}
+
+      {/* Compact Relation Footer: ↑ Parent · ↔ N Peer · ↓ M Sub */}
+      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/80 pt-2 text-[10.5px] text-muted-foreground">
+        <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
+          <RiArrowUpLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
+          <span className="truncate">{parentLabel}</span>
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-2 font-mono tabular-nums">
+          <span className="inline-flex items-center gap-0.5">
+            <RiArrowLeftRightLine className="size-2.5 text-indigo" aria-hidden="true" />
+            <span>{session.peer_count} 平级</span>
+          </span>
+          <span className="inline-flex items-center gap-0.5">
+            <RiArrowDownLine className="size-2.5 text-moss" aria-hidden="true" />
+            <span>{session.subordinate_count} 下级</span>
+          </span>
+        </span>
+      </div>
+
+      <Handle type="source" position={Position.Bottom} id="bottom" />
+    </div>
+  )
+})
+
+export const SlackChannelNode = memo(function SlackChannelNode({
+  data,
+  selected,
+}: NodeProps & { data: SlackChannelNodeData }) {
+  const { channel, colleagueCount, highlighted, dimmed } = data
+
+  return (
+    <div
+      data-slot="topology-slack-channel-node"
+      className={[
+        'w-[236px] cursor-pointer rounded-[var(--r-card)] border bg-card px-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        selected || highlighted
+          ? 'border-indigo ring-2 ring-indigo/25 shadow-[var(--shadow-hover)]'
+          : 'border-indigo-border/75 hover:border-indigo',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle type="target" position={Position.Top} id="top" />
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="inline-flex size-5.5 shrink-0 items-center justify-center rounded-[6px] border border-indigo-border bg-indigo-soft text-indigo-ink">
+            <RiHashtag className="size-3.5" aria-hidden="true" />
+          </span>
+          <span className="truncate text-[13px] font-semibold text-foreground">
+            {channel.name.replace(/^#/, '')}
+          </span>
+        </div>
+
+        {channel.worker_active ? (
+          <StatusPill tone="moss" size="xs" dot pulse>
+            <RiFireFill className="size-2.5" aria-hidden="true" />
+            <span>温池中</span>
+          </StatusPill>
+        ) : (
+          <StatusPill tone="neutral" size="xs">
+            <RiMoonClearLine className="size-2.5" aria-hidden="true" />
+            <span>待命</span>
+          </StatusPill>
+        )}
+      </div>
+
+      <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-border/80 pt-2">
+        <StatusPill tone="indigo" size="xs">
+          <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
+          <span>守口如瓶</span>
+        </StatusPill>
+        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          {colleagueCount} 位成员
+        </span>
+      </div>
+
+      <Handle type="source" position={Position.Bottom} id="bottom" />
+    </div>
+  )
+})
+
+export const SlackColleagueNode = memo(function SlackColleagueNode({
+  data,
+  selected,
+}: NodeProps & { data: SlackColleagueNodeData }) {
+  const [imgBroken, setImgBroken] = useState(false)
+  const { colleague, highlighted, dimmed } = data
+  const showAvatar = Boolean(colleague.has_avatar && colleague.avatar_url && !imgBroken)
+  const isAgent = colleague.member_kind === 'agent'
+
+  return (
+    <div
+      data-slot="topology-slack-colleague-node"
+      className={[
+        'w-[216px] cursor-pointer rounded-[var(--r-card)] border bg-card px-3 py-2 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        selected || highlighted
+          ? 'border-indigo ring-2 ring-indigo/25 shadow-[var(--shadow-hover)]'
+          : 'border-border hover:border-indigo-border',
+        dimmed && 'opacity-35',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle type="target" position={Position.Top} id="top" />
+
+      <div className="flex items-center gap-2.5">
+        {showAvatar ? (
+          <img
+            src={colleague.avatar_url!}
+            alt={colleague.name}
+            onError={() => setImgBroken(true)}
+            className="size-8 shrink-0 rounded-full border border-border object-cover"
+          />
+        ) : (
+          <span
+            className={[
+              'inline-flex size-8 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] font-bold',
+              isAgent
+                ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
+                : 'border-moss-border bg-moss-soft text-moss-ink',
+            ].join(' ')}
+          >
+            {colleague.initials}
+          </span>
+        )}
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[12.5px] font-semibold text-foreground">
+              {colleague.name}
+            </span>
+            <span
+              className={[
+                'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-chip)] border px-1 py-0.2 text-[9.5px] font-semibold',
+                isAgent
+                  ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
+                  : 'border-moss-border bg-moss-soft text-moss-ink',
+              ].join(' ')}
+            >
+              {isAgent ? (
+                <RiRobot2Line className="size-2.5" aria-hidden="true" />
+              ) : (
+                <RiUserLine className="size-2.5" aria-hidden="true" />
+              )}
+              <span>{isAgent ? 'Agent' : '真人'}</span>
+            </span>
+          </div>
+
+          {colleague.dm_locked && (
+            <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-muted-foreground">
+              <RiLock2Line className="size-2.5 text-amber" aria-hidden="true" />
+              <span>仅群组协作</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+})
+
+export const TOPOLOGY_NODE_TYPES: NodeTypes = {
+  owner: OwnerNode as NodeTypes['owner'],
+  moss: MossKubeNode as NodeTypes['moss'],
+  session: SessionAgentNode as NodeTypes['session'],
+  slackChannel: SlackChannelNode as NodeTypes['slackChannel'],
+  slackColleague: SlackColleagueNode as NodeTypes['slackColleague'],
+}

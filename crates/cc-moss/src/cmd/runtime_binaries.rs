@@ -124,13 +124,19 @@ impl RuntimeBinaryReport {
     }
 
     pub fn has_stale_moss(&self) -> bool {
-        self.sessions.iter().any(|s| s.is_moss && s.state.is_stale())
+        self.sessions
+            .iter()
+            .any(|s| s.is_moss && s.state.is_stale())
     }
 }
 
 /// Inspect a single running slot's live process executable against `expected`.
 /// Returns `None` when the slot is not running or has no recorded PID.
-pub fn inspect_slot(slot: &Slot, status: Status, expected: &ExpectedBinaries) -> Option<BinaryObservation> {
+pub fn inspect_slot(
+    slot: &Slot,
+    status: Status,
+    expected: &ExpectedBinaries,
+) -> Option<BinaryObservation> {
     if status != Status::Running {
         return None;
     }
@@ -138,7 +144,11 @@ pub fn inspect_slot(slot: &Slot, status: Status, expected: &ExpectedBinaries) ->
     if !proc::is_alive(pid, slot.pid_start.as_deref()) {
         return None;
     }
-    Some(inspect_pid(pid, &slot.agent, expected.for_agent(&slot.agent)))
+    Some(inspect_pid(
+        pid,
+        &slot.agent,
+        expected.for_agent(&slot.agent),
+    ))
 }
 
 /// Scan all currently running slots in `registry.db` plus active `tmux` servers.

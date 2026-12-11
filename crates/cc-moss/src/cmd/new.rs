@@ -11,7 +11,11 @@ use moss_core::host::{BackendKind, HostBackend, SpawnSpec, TmuxBackend};
 use moss_core::host_rex::RexBackend;
 use moss_core::launch_args::{sets_permissions, without_permissions};
 use moss_core::registry::Registry;
-use moss_core::slot::Status;
+use moss_core::slot::{now_ms, Status};
+use moss_core::team::{
+    sanitize_label, LinkKind, ENV_TEAM_ENROLLED, ENV_TEAM_GROUP, ENV_TEAM_PARENT, ENV_TEAM_PEERS,
+    ENV_TEAM_ROLE, MAX_LABEL_CHARS, MOSS_ROOT_ID,
+};
 use moss_core::tmux::{NewSessionFailure, Pane, Socket};
 use moss_core::{naming, proc, store_dir};
 use serde_json::json;
@@ -21,11 +25,141 @@ pub struct NewArgs {
     pub dir: Option<PathBuf>,
     pub agent: Option<AgentKind>,
     pub backend: Option<BackendKind>,
+    pub parent: Option<String>,
+    pub role: Option<String>,
+    pub group: Option<String>,
+    pub peers: Vec<String>,
     pub detach: bool,
     /// 兼容旧命令；新建不再把此参数解释为恢复已有会话。
     pub yes: bool,
     pub safe: bool,
     pub claude_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TeamLaunchPlan {
+    parent_id: String,
+    role: Option<String>,
+    group: Option<String>,
+    peers: Vec<String>,
+}
+
+fn resolve_team_launch_plan(
+    config: &Config,
+    args: &NewArgs,
+    cwd: &std::path::Path,
+) -> Result<Option<TeamLaunchPlan>> {
+    if !config.is_moss_kube_enabled() {
+        return Ok(None);
+    }
+    let db_path = store_dir::registry_path();
+    let slots = if db_path.exists() {
+        Registry::open_read_only(&db_path)
+            .and_then(|r| r.slots())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let parent_id = match args.parent.as_deref() {
+        Some(raw) => super::team::resolve_parent_id(&slots, raw)?,
+        None => detect_caller_parent_slot_id(&slots).unwrap_or_else(|| MOSS_ROOT_ID.to_string()),
+    };
+
+    let role = args
+        .role
+        .as_deref()
+        .and_then(|r| sanitize_label(r, MAX_LABEL_CHARS));
+    let group = args
+        .group
+        .as_deref()
+        .and_then(|g| sanitize_label(g, MAX_LABEL_CHARS))
+        .or_else(|| {
+            cwd.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|g| sanitize_label(g, MAX_LABEL_CHARS))
+        });
+
+    let mut peers = Vec::new();
+    for raw_peer in &args.peers {
+        let peer_slot = super::team::resolve_slot_by_ref(&slots, raw_peer)?;
+        if !peer_slot.is_moss() && !peers.contains(&peer_slot.slot_id) {
+            peers.push(peer_slot.slot_id.clone());
+        }
+    }
+
+    Ok(Some(TeamLaunchPlan {
+        parent_id,
+        role,
+        group,
+        peers,
+    }))
+}
+
+fn detect_caller_parent_slot_id(slots: &[moss_core::slot::Slot]) -> Option<String> {
+    let probe = super::whoami::probe_current_process();
+    if let Some((slot, _)) = super::whoami::resolve_self(slots, &probe, proc::is_alive) {
+        return (!slot.is_moss()).then(|| slot.slot_id.clone());
+    }
+    if let Ok(env_id) = std::env::var(moss_core::event::SLOT_ID_ENV) {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            if let Some(slot) = slots
+                .iter()
+                .find(|s| s.slot_id == trimmed && !s.is_archived() && !s.is_moss())
+            {
+                return Some(slot.slot_id.clone());
+            }
+        }
+    }
+    if let Some(ref tmux) = probe.tmux {
+        if let Some(slot) = slots.iter().find(|s| {
+            !s.is_archived()
+                && !s.is_moss()
+                && s.tmux
+                    .as_ref()
+                    .is_some_and(|t| t.socket == tmux.socket && t.pane_id == tmux.pane_id)
+        }) {
+            return Some(slot.slot_id.clone());
+        }
+    }
+    None
+}
+
+fn push_team_env(argv: &mut Vec<String>, plan: &TeamLaunchPlan) {
+    argv.push(format!("{ENV_TEAM_ENROLLED}=1"));
+    argv.push(format!("{ENV_TEAM_PARENT}={}", plan.parent_id));
+    if let Some(ref role) = plan.role {
+        argv.push(format!("{ENV_TEAM_ROLE}={role}"));
+    }
+    if let Some(ref group) = plan.group {
+        argv.push(format!("{ENV_TEAM_GROUP}={group}"));
+    }
+    if !plan.peers.is_empty() {
+        argv.push(format!("{ENV_TEAM_PEERS}={}", plan.peers.join(",")));
+    }
+}
+
+fn enroll_spawned_slot(slot_id: &str, plan: &TeamLaunchPlan) {
+    let Ok(registry) = Registry::open(&store_dir::registry_path()) else {
+        return;
+    };
+    if registry.read_only() {
+        return;
+    }
+    let now = now_ms();
+    let _ = registry.team_enroll(
+        slot_id,
+        Some(&plan.parent_id),
+        plan.role.as_deref(),
+        plan.group.as_deref(),
+        now,
+    );
+    for peer_id in &plan.peers {
+        if peer_id != slot_id {
+            let _ = registry.team_add_link(slot_id, peer_id, LinkKind::Peer, None, now);
+        }
+    }
 }
 
 pub fn run(args: NewArgs) -> Result<()> {
@@ -87,6 +221,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
     };
     let validated = moss_core::working_directory::check(&requested, &wd_context)?;
     let cwd = validated.canonical().to_path_buf();
+    let team_plan = resolve_team_launch_plan(&config, &args, &cwd)?;
     let launch_env = match agent {
         AgentKind::Claude => {
             let launch_source =
@@ -173,6 +308,9 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             };
             let mut argv = launch_env.clone();
             super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
+            if let Some(ref plan) = team_plan {
+                push_team_env(&mut argv, plan);
+            }
             argv.push(format!(
                 "{}={}",
                 moss_core::host::HOST_BACKEND_ENV,
@@ -231,6 +369,9 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
                 }
                 Err(error) => return Err(error).context("start rex session"),
             };
+            if let Some(ref plan) = team_plan {
+                enroll_spawned_slot(&slot_id, plan);
+            }
             if json_out {
                 println!(
                     "{}",
@@ -284,6 +425,9 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         };
         let mut argv = launch_env.clone();
         super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
+        if let Some(ref plan) = team_plan {
+            push_team_env(&mut argv, plan);
+        }
         append_agent_args(
             &mut argv,
             agent,
@@ -349,6 +493,9 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         }
         let _ = backend.tmux().set_display_name(&pane.session_id, &name);
         let _ = backend.tmux().mark_managed(&pane.session_id);
+        if let Some(ref plan) = team_plan {
+            enroll_spawned_slot(&slot_id, plan);
+        }
         if json_out {
             println!(
                 "{}",
