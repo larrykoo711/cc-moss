@@ -1,6 +1,7 @@
 import {
   RiAddLine,
   RiAttachment2,
+  RiFilter3Line,
   RiFlagLine,
   RiFolderReceivedLine,
   RiGalleryView2,
@@ -9,6 +10,7 @@ import {
   RiLayoutRowLine,
   RiRefreshLine,
 } from '@remixicon/react'
+import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
@@ -423,67 +425,172 @@ export function TodosPage({
     [tabs, subView],
   )
 
+  const activeKanbanFilters =
+    (priorityFilter !== 'ALL' ? 1 : 0) + (onlyWithArtifacts ? 1 : 0) + (compact ? 1 : 0)
+
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
         {subView === 'kanban' && (
           <>
-            <FacetedFilter
-              compact="lit"
-              align="end"
-              label="优先级"
-              value={priorityFilter}
-              allValue="ALL"
-              onChange={setPriorityFilter}
-              options={PRIORITY_FILTER_OPTIONS}
-              icon={<RiFlagLine className="size-3.5 shrink-0" aria-hidden="true" />}
-            />
+            {/* Desktop expanded view controls */}
+            <div className="hidden items-center gap-1.5 md:flex">
+              <FacetedFilter
+                compact="lit"
+                align="end"
+                label="优先级"
+                value={priorityFilter}
+                allValue="ALL"
+                onChange={setPriorityFilter}
+                options={PRIORITY_FILTER_OPTIONS}
+                icon={<RiFlagLine className="size-3.5 shrink-0" aria-hidden="true" />}
+              />
 
-            <MossTooltip side="bottom" content={onlyWithArtifacts ? '取消仅看有成品' : '仅看有成品'}>
-              <button
-                type="button"
-                aria-label="仅看有成品"
-                aria-pressed={onlyWithArtifacts}
-                onClick={() => setOnlyWithArtifacts((v) => !v)}
-                className={[
-                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
-                  onlyWithArtifacts
-                    ? 'border-primary-border bg-primary-soft text-primary-ink'
-                    : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-                ].join(' ')}
-              >
-                <RiAttachment2 className="size-3.5" aria-hidden="true" />
-              </button>
-            </MossTooltip>
+              <MossTooltip side="bottom" content={onlyWithArtifacts ? '取消仅看有成品' : '仅看有成品'}>
+                <button
+                  type="button"
+                  aria-label="仅看有成品"
+                  aria-pressed={onlyWithArtifacts}
+                  onClick={() => setOnlyWithArtifacts((v) => !v)}
+                  className={[
+                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                    onlyWithArtifacts
+                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                  ].join(' ')}
+                >
+                  <RiAttachment2 className="size-3.5" aria-hidden="true" />
+                </button>
+              </MossTooltip>
 
-            <MossTooltip side="bottom" content={compact ? '切换舒适视图' : '切换紧凑视图'}>
-              <button
-                type="button"
-                aria-label={compact ? '切换舒适视图' : '切换紧凑视图'}
-                aria-pressed={compact}
-                onClick={() => setCompact((v) => !v)}
-                className={[
-                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
-                  compact
-                    ? 'border-primary-border bg-primary-soft text-primary-ink'
-                    : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-                ].join(' ')}
-              >
-                {compact ? (
-                  <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
-                )}
-              </button>
-            </MossTooltip>
+              <MossTooltip side="bottom" content={compact ? '切换舒适视图' : '切换紧凑视图'}>
+                <button
+                  type="button"
+                  aria-label={compact ? '切换舒适视图' : '切换紧凑视图'}
+                  aria-pressed={compact}
+                  onClick={() => setCompact((v) => !v)}
+                  className={[
+                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                    compact
+                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                  ].join(' ')}
+                >
+                  {compact ? (
+                    <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </MossTooltip>
+            </div>
+
+            {/* Mobile grouped filter & view options popover (keeps header spacious) */}
+            <PopoverPrimitive.Root>
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  type="button"
+                  aria-label="看板筛选与视图选项"
+                  className={[
+                    'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors md:hidden',
+                    activeKanbanFilters > 0
+                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
+                  ].join(' ')}
+                >
+                  <RiFilter3Line className="size-3.5" aria-hidden="true" />
+                  {activeKanbanFilters > 0 && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+                    />
+                  )}
+                </button>
+              </PopoverPrimitive.Trigger>
+              <PopoverPrimitive.Portal>
+                <PopoverPrimitive.Content
+                  tabIndex={-1}
+                  align="end"
+                  sideOffset={6}
+                  onOpenAutoFocus={(e) => e.preventDefault()}
+                  onCloseAutoFocus={(e) => e.preventDefault()}
+                  className="console-popover-surface z-50 w-56 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+                >
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground">优先级筛选</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {PRIORITY_FILTER_OPTIONS.map((opt) => {
+                        const active = priorityFilter === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setPriorityFilter(opt.value)}
+                            className={[
+                              'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] font-medium transition-colors',
+                              active
+                                ? 'border-primary-border bg-primary-soft text-primary-ink'
+                                : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                            ].join(' ')}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 border-t border-border pt-2.5">
+                    <button
+                      type="button"
+                      aria-pressed={onlyWithArtifacts}
+                      onClick={() => setOnlyWithArtifacts((v) => !v)}
+                      className={[
+                        'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
+                        onlyWithArtifacts
+                          ? 'border-primary-border bg-primary-soft text-primary-ink'
+                          : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                      ].join(' ')}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <RiAttachment2 className="size-3.5" aria-hidden="true" />
+                        <span>仅看有成品</span>
+                      </span>
+                      <span className="text-[11px]">{onlyWithArtifacts ? '已开' : '关'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={compact}
+                      onClick={() => setCompact((v) => !v)}
+                      className={[
+                        'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
+                        compact
+                          ? 'border-primary-border bg-primary-soft text-primary-ink'
+                          : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                      ].join(' ')}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {compact ? (
+                          <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>紧凑卡片视图</span>
+                      </span>
+                      <span className="text-[11px]">{compact ? '已开' : '关'}</span>
+                    </button>
+                  </div>
+                </PopoverPrimitive.Content>
+              </PopoverPrimitive.Portal>
+            </PopoverPrimitive.Root>
           </>
         )}
 
         {subView === 'kanban' && (
           <button
             type="button"
+            aria-label="新建任务"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
           >
             <RiAddLine className="size-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">新建任务</span>
@@ -491,7 +598,7 @@ export function TodosPage({
         )}
       </div>
     ),
-    [subView, priorityFilter, onlyWithArtifacts, compact],
+    [subView, priorityFilter, onlyWithArtifacts, compact, activeKanbanFilters],
   )
 
   usePageChrome({

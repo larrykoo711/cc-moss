@@ -294,6 +294,7 @@ export function HeaderSearch({
   onScopeChange,
   placeholder = '搜索资源、订单或请求 ID…',
   shortcutHint = '/',
+  mobileIconOnly = false,
   className,
 }: Readonly<{
   value: string
@@ -304,6 +305,8 @@ export function HeaderSearch({
   onScopeChange?: (scope: string) => void
   placeholder?: string
   shortcutHint?: string
+  /** Render a compact 32px icon trigger on `< md` viewports so header tabs never clip. */
+  mobileIconOnly?: boolean
   className?: string
 }>) {
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -400,14 +403,35 @@ export function HeaderSearch({
       {/* Mobile Top-Slide Search Sheet */}
       <Dialog.Root open={mobileOpen} onOpenChange={setMobileOpen}>
         <Dialog.Trigger asChild>
-          <button
-            type="button"
-            aria-label={placeholder}
-            className="inline-flex h-8.5 w-full cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-xs text-muted-foreground md:hidden"
-          >
-            <RiSearchLine className="size-4 shrink-0" aria-hidden="true" />
-            <span className="truncate">{value || placeholder}</span>
-          </button>
+          {mobileIconOnly ? (
+            <button
+              type="button"
+              aria-label={placeholder}
+              className={joinClass(
+                'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border text-muted-foreground transition-colors md:hidden',
+                value
+                  ? 'border-primary-border bg-primary-soft text-primary-ink'
+                  : 'border-border bg-card hover:border-primary-border hover:text-foreground',
+              )}
+            >
+              <RiSearchLine className="size-3.5 shrink-0" aria-hidden="true" />
+              {value && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+                />
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-label={placeholder}
+              className="inline-flex h-8.5 w-full cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-xs text-muted-foreground md:hidden"
+            >
+              <RiSearchLine className="size-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{value || placeholder}</span>
+            </button>
+          )}
         </Dialog.Trigger>
         <Dialog.Portal>
           <Dialog.Overlay className="larry-overlay-backdrop fixed inset-0 z-50 bg-black/45 md:hidden" />

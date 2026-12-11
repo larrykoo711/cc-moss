@@ -666,7 +666,7 @@ export function ConsoleShell({
             <div
               className={joinClass(
                 CONTENT_WIDTH_CLASS[contentMaxWidth],
-                layoutMode === 'fixed' && 'flex min-h-0 flex-1 flex-col',
+                layoutMode === 'fixed' && 'flex min-h-0 min-w-0 flex-1 flex-col',
               )}
             >
               {children}

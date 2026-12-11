@@ -1,7 +1,7 @@
-import { RiAttachment2, RiCheckLine, RiFlag2Fill } from '@remixicon/react'
-import { useState, type DragEvent } from 'react'
+import { RiArrowDownSLine, RiAttachment2, RiCheckLine, RiFlag2Fill } from '@remixicon/react'
+import { useCallback, useEffect, useState, type DragEvent } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
-import { isComposingKey, MossTooltip, StatusPill } from '../../components/larry-ui'
+import { isComposingKey, MossTooltip, StatusPill, useMediaQuery } from '../../components/larry-ui'
 import type { TodoColumn, TodoItem } from '../../lib/types'
 
 export interface KanbanBoardProps {
@@ -19,10 +19,47 @@ interface ColumnDef {
 
 const COLUMNS: readonly ColumnDef[] = [
   { id: 'backlog', label: '待安排', barColor: 'var(--subtle)' },
-  { id: 'doing', label: '正在做', barColor: 'var(--primary)' },
+  { id: 'doing', label: '正在追', barColor: 'var(--primary)' },
   { id: 'review', label: '待过目', barColor: 'var(--amber)' },
   { id: 'done', label: '已交差', barColor: 'var(--moss)' },
 ]
+
+type CollapsedMap = Record<TodoColumn, boolean>
+
+const STORAGE_KEY_DESKTOP = 'cc-moss.todos.collapsed_lanes.desktop.v1'
+const STORAGE_KEY_MOBILE = 'cc-moss.todos.collapsed_lanes.mobile.v1'
+
+const DEFAULT_DESKTOP_COLLAPSED: CollapsedMap = {
+  backlog: false,
+  doing: false,
+  review: false,
+  done: false,
+}
+
+const DEFAULT_MOBILE_COLLAPSED: CollapsedMap = {
+  backlog: true,
+  doing: false,
+  review: true,
+  done: true,
+}
+
+function loadCollapsedState(isMobile: boolean): CollapsedMap {
+  const fallback = isMobile ? DEFAULT_MOBILE_COLLAPSED : DEFAULT_DESKTOP_COLLAPSED
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(isMobile ? STORAGE_KEY_MOBILE : STORAGE_KEY_DESKTOP)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw) as Partial<CollapsedMap>
+    return {
+      backlog: typeof parsed.backlog === 'boolean' ? parsed.backlog : fallback.backlog,
+      doing: typeof parsed.doing === 'boolean' ? parsed.doing : fallback.doing,
+      review: typeof parsed.review === 'boolean' ? parsed.review : fallback.review,
+      done: typeof parsed.done === 'boolean' ? parsed.done : fallback.done,
+    }
+  } catch {
+    return fallback
+  }
+}
 
 function ColumnIcon({ column }: Readonly<{ column: TodoColumn }>) {
   if (column === 'backlog') {
@@ -108,8 +145,32 @@ export function KanbanBoard({
   onSelectTodo,
   onMoveTodo,
 }: Readonly<KanbanBoardProps>) {
+  const isSmallScreen = useMediaQuery('(max-width: 767px)')
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [dragOverCol, setDragOverCol] = useState<TodoColumn | null>(null)
+  const [collapsed, setCollapsed] = useState<CollapsedMap>(() => loadCollapsedState(isSmallScreen))
+
+  useEffect(() => {
+    setCollapsed(loadCollapsedState(isSmallScreen))
+  }, [isSmallScreen])
+
+  const toggleLane = useCallback(
+    (colId: TodoColumn) => {
+      setCollapsed((prev) => {
+        const next: CollapsedMap = { ...prev, [colId]: !prev[colId] }
+        try {
+          window.localStorage.setItem(
+            isSmallScreen ? STORAGE_KEY_MOBILE : STORAGE_KEY_DESKTOP,
+            JSON.stringify(next),
+          )
+        } catch {
+          // Ignore storage quota errors in restricted browsing contexts.
+        }
+        return next
+      })
+    },
+    [isSmallScreen],
+  )
 
   const handleDragStart = (e: DragEvent<HTMLElement>, id: string) => {
     setDraggingId(id)
@@ -158,12 +219,14 @@ export function KanbanBoard({
         const colItems = items.filter((t) => t.column === col.id)
         const ratio = items.length > 0 ? Math.round((colItems.length / items.length) * 100) : 0
         const isOver = dragOverCol === col.id
+        const isCollapsed = collapsed[col.id]
 
         return (
           <div
             key={col.id}
             data-slot="kanban-column"
             data-column={col.id}
+            data-collapsed={isCollapsed ? 'true' : 'false'}
             onDragOver={(e) => handleDragOver(e, col.id)}
             onDragLeave={(e) => {
               if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -172,20 +235,38 @@ export function KanbanBoard({
             }}
             onDrop={(e) => handleDrop(e, col.id)}
             className={[
-              'flex min-h-[260px] flex-col overflow-hidden rounded-[14px] border transition-[border-color,background-color] duration-150 md:h-full md:min-h-0',
+              'flex flex-col overflow-hidden rounded-[14px] border transition-[border-color,background-color] duration-150',
+              isCollapsed
+                ? 'h-fit min-h-0'
+                : 'min-h-[180px] md:h-full md:min-h-0',
               isOver
                 ? 'border-primary bg-primary-soft'
                 : 'border-border bg-surface-stage/85',
             ].join(' ')}
           >
-            {/* Pinned Column Header */}
-            <div className="shrink-0 space-y-2 px-3 pt-2.5 pb-2">
+            {/* Pinned Collapsible Column Header */}
+            <button
+              type="button"
+              aria-expanded={!isCollapsed}
+              aria-label={`${isCollapsed ? '展开' : '收起'}「${col.label}」泳道`}
+              onClick={() => toggleLane(col.id)}
+              className="w-full shrink-0 cursor-pointer space-y-2 px-3 pt-2.5 pb-2 text-left transition-colors hover:bg-card/60"
+            >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-[13px] font-semibold text-foreground">
+                  <RiArrowDownSLine
+                    aria-hidden="true"
+                    className={[
+                      'size-4 shrink-0 text-muted-foreground transition-transform duration-150',
+                      isCollapsed && '-rotate-90',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  />
                   <ColumnIcon column={col.id} />
                   <span>{col.label}</span>
                 </div>
-                <StatusPill tone="neutral" size="xs" mono>
+                <StatusPill tone={col.id === 'doing' && colItems.length > 0 ? 'primary' : 'neutral'} size="xs" mono>
                   {colItems.length}
                 </StatusPill>
               </div>
@@ -200,12 +281,13 @@ export function KanbanBoard({
                   }}
                 />
               </div>
-            </div>
+            </button>
 
             {/* Independently Scrollable Card Viewport */}
+            {!isCollapsed && (
             <div className="scrollbar-slim flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain px-2.5 pb-2.5">
               {colItems.length === 0 ? (
-                <div className="flex min-h-[160px] flex-1 items-center justify-center rounded-[var(--r-card)] border border-dashed border-border-control/70 p-6 text-center text-xs text-subtle">
+                <div className="flex min-h-[120px] flex-1 items-center justify-center rounded-[var(--r-card)] border border-dashed border-border-control/70 p-4 text-center text-xs text-subtle">
                   拖入任务至此列
                 </div>
               ) : (
@@ -353,6 +435,7 @@ export function KanbanBoard({
                 })
               )}
             </div>
+            )}
           </div>
         )
       })}

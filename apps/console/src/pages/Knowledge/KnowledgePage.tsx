@@ -312,6 +312,7 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
             />
 
             <HeaderSearch
+              mobileIconOnly
               value={searchInput.draft}
               onChange={searchInput.setValue}
               onSubmit={searchInput.commitNow}

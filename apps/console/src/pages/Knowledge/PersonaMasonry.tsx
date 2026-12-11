@@ -217,7 +217,7 @@ export function PersonaMasonry({
       {/* 3-Column CSS Masonry Waterfall with Formatted Markdown Excerpts */}
       <div
         data-slot="persona-masonry"
-        className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4"
+        className="columns-1 gap-3 space-y-3 sm:gap-4 sm:space-y-4 md:columns-2 xl:columns-3 2xl:columns-4"
       >
         {orderedCards.map((card) => {
           const security = isSecurityCard(card)
@@ -236,7 +236,7 @@ export function PersonaMasonry({
               onClick={() => openCard(card)}
               onKeyDown={(e) => handleCardKeyDown(e, card)}
               className={[
-                'larry-craft-card flex break-inside-avoid cursor-pointer flex-col gap-2.5 p-4',
+                'larry-craft-card flex break-inside-avoid cursor-pointer flex-col gap-2 p-3 sm:gap-2.5 sm:p-4',
                 cardAccentBorder(card),
               ]
                 .filter(Boolean)

@@ -341,7 +341,7 @@ export function MemoryMasonry({
         <div
           data-slot="memory-masonry"
           className={[
-            'columns-1 gap-4 space-y-4 transition-opacity duration-150 md:columns-2 xl:columns-3 2xl:columns-4',
+            'columns-1 gap-3 space-y-3 transition-opacity duration-150 sm:gap-4 sm:space-y-4 md:columns-2 xl:columns-3 2xl:columns-4',
             loading ? 'opacity-70' : 'opacity-100',
           ].join(' ')}
         >
@@ -397,7 +397,7 @@ export function MemoryMasonry({
                 data-slot="memory-card"
                 onClick={() => openCard(card)}
                 onKeyDown={(e) => handleCardKeyDown(e, card)}
-                className="larry-craft-card flex break-inside-avoid cursor-pointer flex-col gap-2.5 p-4"
+                className="larry-craft-card flex break-inside-avoid cursor-pointer flex-col gap-2 p-3 sm:gap-2.5 sm:p-4"
               >
                 {/* Header: Scope Icon + Category + Edit Glyph + Age */}
                 <div className="flex items-center justify-between gap-2">
@@ -426,21 +426,21 @@ export function MemoryMasonry({
                   </div>
                 </div>
 
-                {/* Formatted Markdown Preview Excerpt (clamped cleanly; fade only when overflowing) */}
+                {/* Formatted Markdown Preview Excerpt (compact on small screens, zero overlap with footer) */}
                 {card.body && (() => {
-                  const isLong = card.body.length > 220 || card.body.split('\n').length > 6
+                  const isLong = card.body.length > 140 || card.body.split('\n').length > 4
                   return (
-                    <div className={isLong ? 'relative max-h-[144px] overflow-hidden' : undefined}>
+                    <div className="relative max-h-[76px] overflow-hidden sm:max-h-[124px]">
                       <MarkdownView
                         content={card.body}
                         compact
-                        maxBlocks={5}
+                        maxBlocks={4}
                         stripLeadingTitle={card.title}
                       />
                       {isLong && (
                         <div
                           aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-card via-card/80 to-transparent"
+                          className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-card via-card/85 to-transparent"
                         />
                       )}
                     </div>

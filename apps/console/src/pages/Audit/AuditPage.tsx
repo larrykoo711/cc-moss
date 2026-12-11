@@ -8,6 +8,7 @@ import {
   RiDownloadLine,
   RiErrorWarningFill,
   RiFilter3Line,
+  RiFolder3Line,
   RiLock2Fill,
   RiPulseLine,
   RiRefreshLine,
@@ -21,6 +22,7 @@ import {
   RiTerminalBoxLine,
   RiTimeFill,
 } from '@remixicon/react'
+import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
@@ -703,6 +705,7 @@ export function AuditPage({
         ) : (
           <>
             <HeaderSearch
+              mobileIconOnly
               value={searchInput.draft}
               onChange={searchInput.setValue}
               onSubmit={searchInput.commitNow}
@@ -718,50 +721,178 @@ export function AuditPage({
               className="w-auto md:w-64 xl:w-72"
             />
 
-            <FacetedFilter
-              compact="lit"
-              align="end"
-              label="分类"
-              ariaLabel="审计分类筛选"
-              value={view}
-              allValue="all"
-              onChange={(next) => {
-                setView(next)
-                setPage(0)
-              }}
-              options={categoryFilterOptions}
-              icon={<RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
-            />
+            <MossTooltip
+              side="bottom"
+              content={
+                <div className="space-y-1 text-left">
+                  <div className="font-semibold">审计日志来源（只读）</div>
+                  <div className="space-y-0.5 font-mono text-[11px] opacity-90">
+                    <div>~/.local/state/cc-moss/moss/audit.jsonl</div>
+                    <div>按日自动轮转 · 控制台仅只读检索</div>
+                  </div>
+                </div>
+              }
+            >
+              <span
+                tabIndex={0}
+                aria-label="审计日志路径说明"
+                className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
+              >
+                <RiFolder3Line className="size-3.5" aria-hidden="true" />
+              </span>
+            </MossTooltip>
 
-            <FacetedFilter
-              compact="lit"
-              align="end"
-              label="来源"
-              ariaLabel="执行来源筛选"
-              value={plane}
-              allValue="ALL"
-              onChange={(next) => {
-                setPlane(next)
-                setPage(0)
-              }}
-              options={PLANE_FILTER_OPTIONS}
-              icon={<RiStackLine className="size-3.5 shrink-0" aria-hidden="true" />}
-            />
+            {/* Desktop inline faceted filters */}
+            <div className="hidden items-center gap-1.5 md:flex">
+              <FacetedFilter
+                compact="lit"
+                align="end"
+                label="分类"
+                ariaLabel="审计分类筛选"
+                value={view}
+                allValue="all"
+                onChange={(next) => {
+                  setView(next)
+                  setPage(0)
+                }}
+                options={categoryFilterOptions}
+                icon={<RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
+              />
 
-            <FacetedFilter
-              compact="lit"
-              align="end"
-              label="结果"
-              ariaLabel="审计结果筛选"
-              value={resultFilter}
-              allValue="ALL"
-              onChange={(next) => {
-                setResultFilter(next)
-                setPage(0)
-              }}
-              options={RESULT_FILTER_OPTIONS}
-              icon={<RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />}
-            />
+              <FacetedFilter
+                compact="lit"
+                align="end"
+                label="来源"
+                ariaLabel="执行来源筛选"
+                value={plane}
+                allValue="ALL"
+                onChange={(next) => {
+                  setPlane(next)
+                  setPage(0)
+                }}
+                options={PLANE_FILTER_OPTIONS}
+                icon={<RiStackLine className="size-3.5 shrink-0" aria-hidden="true" />}
+              />
+
+              <FacetedFilter
+                compact="lit"
+                align="end"
+                label="结果"
+                ariaLabel="审计结果筛选"
+                value={resultFilter}
+                allValue="ALL"
+                onChange={(next) => {
+                  setResultFilter(next)
+                  setPage(0)
+                }}
+                options={RESULT_FILTER_OPTIONS}
+                icon={<RiShieldCheckLine className="size-3.5 shrink-0" aria-hidden="true" />}
+              />
+            </div>
+
+            {/* Mobile grouped filter popover */}
+            <PopoverPrimitive.Root>
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  type="button"
+                  aria-label="审计筛选条件"
+                  className={[
+                    'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors md:hidden',
+                    view !== 'all' || plane !== 'ALL' || resultFilter !== 'ALL'
+                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
+                  ].join(' ')}
+                >
+                  <RiFilter3Line className="size-3.5" aria-hidden="true" />
+                  {(view !== 'all' || plane !== 'ALL' || resultFilter !== 'ALL') && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+                    />
+                  )}
+                </button>
+              </PopoverPrimitive.Trigger>
+              <PopoverPrimitive.Portal>
+                <PopoverPrimitive.Content
+                  tabIndex={-1}
+                  align="end"
+                  sideOffset={6}
+                  onOpenAutoFocus={(e) => e.preventDefault()}
+                  onCloseAutoFocus={(e) => e.preventDefault()}
+                  className="console-popover-surface z-50 w-64 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+                >
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground">执行来源</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PLANE_FILTER_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            setPlane(opt.value)
+                            setPage(0)
+                          }}
+                          className={[
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            plane === opt.value
+                              ? 'border-primary-border bg-primary-soft text-primary-ink'
+                              : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 border-t border-border pt-2.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground">审计结果</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {RESULT_FILTER_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            setResultFilter(opt.value)
+                            setPage(0)
+                          }}
+                          className={[
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            resultFilter === opt.value
+                              ? 'border-primary-border bg-primary-soft text-primary-ink'
+                              : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 border-t border-border pt-2.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground">审计分类</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {categoryFilterOptions.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            setView(opt.value)
+                            setPage(0)
+                          }}
+                          className={[
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2 text-[11px] font-medium transition-colors',
+                            view === opt.value
+                              ? 'border-primary-border bg-primary-soft text-primary-ink'
+                              : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </PopoverPrimitive.Content>
+              </PopoverPrimitive.Portal>
+            </PopoverPrimitive.Root>
 
             {hasHeaderFilters && (
               <MossTooltip side="bottom" content="重置筛选">
@@ -818,14 +949,14 @@ export function AuditPage({
   return (
     <div
       className={
-        subView === 'records' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
+        subView === 'records' ? 'flex min-h-0 min-w-0 flex-1 flex-col gap-3' : 'space-y-4'
       }
     >
       <SwapStage
         activeKey={subView}
         slot="audit-tab-stage"
         className={
-          subView === 'records' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
+          subView === 'records' ? 'flex min-h-0 min-w-0 flex-1 flex-col gap-3' : 'space-y-4'
         }
       >
         {subView === 'board' ? (

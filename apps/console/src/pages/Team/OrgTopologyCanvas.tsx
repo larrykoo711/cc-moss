@@ -199,87 +199,88 @@ function OrgTopologyCanvasInner({
       data-slot="team-topology-stage"
       className="flex min-h-[560px] h-[calc(100vh-146px)] flex-1 flex-col gap-2.5"
     >
-      {/* Top Canvas Toolbar — single-row desktop strip: Segmented Tabs + Running-Only + larry-ui HeaderSearch + Actions */}
+      {/* Top Canvas Toolbar — single-row on xl+, clean zero-overlap two-row on narrow/mobile */}
       <div
         data-slot="team-topology-toolbar"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] lg:flex-nowrap"
+        className="flex flex-col gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] xl:flex-row xl:items-center xl:justify-between"
       >
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
-          <div className="flex shrink-0 items-center gap-2">
-            <AdaptiveTabSwitch
-              size="sm"
-              variant="segmented"
-              collapseStrategy="never"
-              label="拓扑范围切换"
-              items={SCOPE_ITEMS}
-              value={scope}
-              onChange={setScope}
-              className="w-fit shrink-0"
-            />
+        <div className="flex min-w-0 items-center justify-between gap-2 xl:shrink-0 xl:justify-start">
+          <AdaptiveTabSwitch
+            size="sm"
+            variant="segmented"
+            collapseStrategy="auto"
+            label="拓扑范围切换"
+            items={SCOPE_ITEMS}
+            value={scope}
+            onChange={setScope}
+            className="w-fit min-w-0 max-w-full"
+          />
 
-            <button
-              type="button"
-              aria-pressed={runningOnly}
-              onClick={() => setRunningOnly((v) => !v)}
-              className={[
-                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
-                runningOnly
-                  ? 'border-moss-border bg-moss-soft text-moss-ink'
-                  : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
-              ].join(' ')}
-            >
-              <RiPlayCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>仅运行中</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            aria-pressed={runningOnly}
+            onClick={() => setRunningOnly((v) => !v)}
+            className={[
+              'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
+              runningOnly
+                ? 'border-moss-border bg-moss-soft text-moss-ink'
+                : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
+            ].join(' ')}
+          >
+            <RiPlayCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>仅运行中</span>
+          </button>
+        </div>
 
+        <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
           <HeaderSearch
             value={searchInput.draft}
             onChange={searchInput.setValue}
             onSubmit={searchInput.commitNow}
             placeholder="定位会话、角色、群组…"
-            className="min-w-0 flex-1 md:max-w-[260px]"
+            className="min-w-0 flex-1 xl:max-w-[260px]"
           />
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {data.stats.unmanaged > 0 && (
-            <MossTooltip content={`一键将全部 ${data.stats.unmanaged} 个游离会话收编至 moss-kube`}>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {data.stats.unmanaged > 0 && (
+              <MossTooltip content={`一键将全部 ${data.stats.unmanaged} 个游离会话收编至 moss-kube`}>
+                <button
+                  type="button"
+                  disabled={mutating}
+                  onClick={() => void onEnrollAllUnmanaged()}
+                  className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RiUserAddLine className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">一键收编 ({data.stats.unmanaged})</span>
+                  <span className="sm:hidden">收编 {data.stats.unmanaged}</span>
+                </button>
+              </MossTooltip>
+            )}
+
+            <MossTooltip content="按 Dagre 层级树重新自动排版">
               <button
                 type="button"
-                disabled={mutating}
-                onClick={() => void onEnrollAllUnmanaged()}
-                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+                aria-label="整理布局"
+                onClick={handleRelayout}
+                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
               >
-                <RiUserAddLine className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>一键收编 ({data.stats.unmanaged})</span>
+                <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="hidden xl:inline">整理布局</span>
               </button>
             </MossTooltip>
-          )}
 
-          <MossTooltip content="按 Dagre 层级树重新自动排版">
-            <button
-              type="button"
-              aria-label="整理布局"
-              onClick={handleRelayout}
-              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-            >
-              <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="hidden xl:inline">整理布局</span>
-            </button>
-          </MossTooltip>
-
-          <MossTooltip content="缩放并居中以完整显示所有节点">
-            <button
-              type="button"
-              aria-label="适应画布"
-              onClick={handleFitView}
-              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-            >
-              <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="hidden xl:inline">适应画布</span>
-            </button>
-          </MossTooltip>
+            <MossTooltip content="缩放并居中以完整显示所有节点">
+              <button
+                type="button"
+                aria-label="适应画布"
+                onClick={handleFitView}
+                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="hidden xl:inline">适应画布</span>
+              </button>
+            </MossTooltip>
+          </div>
         </div>
       </div>
 

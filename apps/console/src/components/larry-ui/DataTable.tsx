@@ -213,7 +213,7 @@ export function DataTable<TData extends RowData>({
       data-slot="moss-data-table"
       data-fill-height={fillHeight ? 'true' : undefined}
       className={[
-        'overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]',
+        'w-full min-w-0 overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]',
         fillHeight && 'flex min-h-0 flex-1 flex-col',
         className,
       ]
@@ -229,7 +229,7 @@ export function DataTable<TData extends RowData>({
 
       <div
         className={[
-          'scrollbar-slim overscroll-contain',
+          'scrollbar-slim min-w-0 overscroll-contain',
           fillHeight ? 'min-h-0 flex-1 overflow-auto' : 'overflow-x-auto',
         ].join(' ')}
       >
@@ -380,32 +380,34 @@ export function DataTable<TData extends RowData>({
         </table>
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-card-soft px-3.5 py-2 text-xs text-muted-foreground">
-        <div className="tabular-nums">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-card-soft px-3 py-2 text-xs text-muted-foreground sm:px-3.5">
+        <div className="min-w-0 truncate tabular-nums">
           {footerHint ?? `共 ${totalCount} 条记录`}
         </div>
-        <div className="flex items-center gap-2">
-          <span className="font-mono tabular-nums">
-            第 {Math.min(currentPage + 1, totalPages)} / {totalPages} 页
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <span className="font-mono text-[11.5px] whitespace-nowrap tabular-nums">
+            <span className="hidden sm:inline">第 </span>
+            {Math.min(currentPage + 1, totalPages)} / {totalPages}
+            <span className="hidden sm:inline"> 页</span>
           </span>
           <button
             type="button"
             disabled={currentPage <= 0}
             onClick={handlePrevPage}
             aria-label="上一页"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
           >
             <RiArrowLeftSLine className="size-3.5" aria-hidden="true" />
-            <span>上一页</span>
+            <span className="hidden sm:inline">上一页</span>
           </button>
           <button
             type="button"
             disabled={currentPage + 1 >= totalPages}
             onClick={handleNextPage}
             aria-label="下一页"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-45 sm:px-2.5"
           >
-            <span>下一页</span>
+            <span className="hidden sm:inline">下一页</span>
             <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
           </button>
         </div>

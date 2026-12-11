@@ -449,6 +449,7 @@ export function TeamPage({
         )}
 
         <HeaderSearch
+          mobileIconOnly
           value={searchInput.draft}
           onChange={searchInput.setValue}
           onSubmit={searchInput.commitNow}
@@ -467,7 +468,7 @@ export function TeamPage({
           <span
             tabIndex={0}
             aria-label="团队说明"
-            className="inline-flex size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground"
+            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
           >
             <RiInformationLine className="size-3.5" aria-hidden="true" />
           </span>

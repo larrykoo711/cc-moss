@@ -57,8 +57,8 @@ function getGlassShellStyle(isDark: boolean): CSSProperties {
       ? 'blur(12px) saturate(185%) brightness(1.06)'
       : 'blur(12px) saturate(185%) brightness(1.03)',
     background: isDark
-      ? 'linear-gradient(180deg, rgba(40, 35, 31, 0.78) 0%, rgba(28, 25, 23, 0.72) 100%)'
-      : 'linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(249, 247, 244, 0.78) 100%)',
+      ? 'linear-gradient(180deg, rgba(40, 35, 31, 0.90) 0%, rgba(28, 25, 23, 0.86) 100%)'
+      : 'linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(249, 247, 244, 0.90) 100%)',
     boxShadow: isDark
       ? 'inset 0 1px 1px rgba(255, 255, 255, 0.14), 0 0 0 1px rgba(255, 255, 255, 0.10), 0 12px 30px -6px rgba(0, 0, 0, 0.52)'
       : 'inset 0 1px 1px rgba(255, 255, 255, 0.94), 0 0 0 1px rgba(68, 52, 36, 0.10), 0 12px 28px -8px rgba(68, 52, 36, 0.18)',
@@ -150,6 +150,7 @@ export function MobileBottomNav({
   }
 
   function handleTrackPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    e.stopPropagation()
     if (e.button !== 0) return
     dragOriginRef.current = { x: e.clientX, pointerId: e.pointerId }
     didScrubRef.current = false
@@ -222,9 +223,13 @@ export function MobileBottomNav({
           aria-label={activeMoreLabel}
           aria-expanded={moreOpen}
           aria-current={isSecondaryRoute && !moreOpen ? 'page' : undefined}
-          onClick={() => onMoreOpenChange(!moreOpen)}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            onMoreOpenChange(!moreOpen)
+          }}
           style={glassShellStyle}
-          className="pointer-events-auto relative flex size-[56px] shrink-0 cursor-pointer flex-col items-center justify-center gap-[3px] overflow-hidden rounded-full border border-transparent text-muted-foreground transition-transform duration-200 ease-out hover:text-foreground enabled:active:scale-[0.96]"
+          className="pointer-events-auto relative flex size-[56px] shrink-0 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[3px] overflow-hidden rounded-full border border-transparent text-muted-foreground transition-colors duration-150 hover:text-foreground"
         >
           {highlighted && (
             <span
@@ -290,14 +295,16 @@ export function MobileBottomNav({
       data-slot="mobile-bottom-nav"
       data-variant={variant}
       className={joinClass(
-        'pointer-events-none inset-x-0 bottom-0 z-30 flex justify-center px-3 pt-4 pb-[calc(0.625rem+env(safe-area-inset-bottom))]',
+        'pointer-events-none inset-x-0 bottom-0 z-40 flex justify-center px-3 pt-4 pb-[calc(0.625rem+env(safe-area-inset-bottom))]',
         contained ? 'absolute' : 'fixed md:hidden',
         className,
       )}
     >
       <div
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
         className={joinClass(
-          'relative z-10 flex w-full max-w-[396px] items-center',
+          'pointer-events-auto relative z-10 flex w-full max-w-[396px] items-center',
           variant === 'split' ? 'gap-2.5' : 'justify-center',
         )}
       >
@@ -306,8 +313,14 @@ export function MobileBottomNav({
           data-slot="liquid-glass-pill"
           onPointerDown={handleTrackPointerDown}
           onPointerMove={handleTrackPointerMove}
-          onPointerUp={() => finishScrub(true)}
-          onPointerCancel={() => finishScrub(false)}
+          onPointerUp={(e) => {
+            e.stopPropagation()
+            finishScrub(true)
+          }}
+          onPointerCancel={(e) => {
+            e.stopPropagation()
+            finishScrub(false)
+          }}
           style={glassShellStyle}
           className="pointer-events-auto relative flex h-[56px] min-w-0 flex-1 cursor-pointer touch-pan-y select-none items-center overflow-hidden rounded-full border border-transparent p-[4px] active:cursor-grabbing"
         >
@@ -342,14 +355,15 @@ export function MobileBottomNav({
                 key={tab.id}
                 type="button"
                 aria-current={!moreOpen && isTabActive(pathname, tab.href) ? 'page' : undefined}
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation()
                   if (didScrubRef.current) return
                   onMoreOpenChange(false)
                   onNavigate(tab.href)
                 }}
                 style={active ? { color: activeColor } : undefined}
                 className={joinClass(
-                  'relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer flex-col items-center justify-center gap-[3px] rounded-full px-1 text-[10px] leading-none transition-transform duration-200 enabled:active:scale-[0.96]',
+                  'relative z-10 flex h-[48px] min-w-0 flex-1 cursor-pointer touch-manipulation flex-col items-center justify-center gap-[3px] rounded-full px-1 text-[10px] leading-none transition-colors duration-150',
                   active ? 'font-semibold' : 'font-medium text-muted-foreground hover:text-foreground',
                 )}
               >

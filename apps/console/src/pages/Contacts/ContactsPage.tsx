@@ -941,6 +941,7 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
         )}
 
         <HeaderSearch
+          mobileIconOnly
           value={searchInput.draft}
           onChange={searchInput.setValue}
           onSubmit={searchInput.commitNow}
@@ -959,7 +960,7 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           <span
             tabIndex={0}
             aria-label="通讯说明"
-            className="inline-flex size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground"
+            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
           >
             <RiInformationLine className="size-3.5" aria-hidden="true" />
           </span>

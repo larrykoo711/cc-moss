@@ -115,6 +115,26 @@
   }
 }
 
+/* Taobao Commerce Elevated White Card on #F2F3F5 Canvas (zero hardcoded hex) */
+.larry-craft-card {
+  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  box-shadow: var(--dl-card-shadow);
+  transition:
+    transform var(--dl-dur-base) var(--dl-ease-standard),
+    box-shadow var(--dl-dur-base) var(--dl-ease-standard),
+    border-color var(--dl-dur-fast) var(--dl-ease-standard),
+    background-color var(--dl-dur-fast) var(--dl-ease-standard);
+}
+@media (hover: hover) {
+  .larry-craft-card:hover {
+    transform: translateY(var(--dl-card-hover-y, -1px));
+    box-shadow: var(--dl-card-hover-shadow);
+    border-color: var(--primary-border);
+  }
+}
+
 /* Live status pulse dot */
 @keyframes mossPulseDot {
   0%, 100% { opacity: 1; }
@@ -163,6 +183,20 @@
 /* Global Route View Transitions & In-Place Sub-View Swap */
 html[data-vt-active="true"] [data-slot="page-content"] {
   view-transition-name: larry-main;
+}
+html[data-vt-active="true"] [data-slot="mobile-bottom-nav"] {
+  view-transition-name: larry-mobile-nav;
+}
+::view-transition-old(larry-mobile-nav) {
+  animation: none;
+  opacity: 0;
+}
+::view-transition-new(larry-mobile-nav) {
+  animation: none;
+}
+::view-transition-group(larry-mobile-nav) {
+  animation: none;
+  z-index: 40;
 }
 ::view-transition-old(root) {
   animation: none;

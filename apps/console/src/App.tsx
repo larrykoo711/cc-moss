@@ -727,7 +727,7 @@ function ConsoleAppInner() {
           <>
             {chrome.right}
             {chrome.right && hasGlobalRefresh && (
-              <span className="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
             <HeaderRefresh
               intervals={[10, 30, 60, 300]}
@@ -736,7 +736,7 @@ function ConsoleAppInner() {
               storageKey="cc-moss:auto-refresh"
             />
             {(chrome.right || hasGlobalRefresh) && (
-              <span className="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
             <StatusCapsule
               botName={botName}
@@ -756,7 +756,7 @@ function ConsoleAppInner() {
         <div
           key={navMotion.fallback ? `${route.path}-${navMotion.seq}` : 'active-route-canvas'}
           className={[
-            chrome.layoutMode === 'fixed' ? 'flex min-h-0 flex-1 flex-col' : '',
+            chrome.layoutMode === 'fixed' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : '',
             navMotion.fallback && navMotion.seq > 0
               ? navMotion.dir === 'backward'
                 ? 'larry-page-enter-backward'

@@ -6,6 +6,7 @@ import {
   RiCloseLine,
   RiDownloadCloud2Line,
   RiErrorWarningFill,
+  RiFolder3Line,
   RiForbid2Fill,
   RiHistoryLine,
   RiLoader4Line,
@@ -404,6 +405,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     () => (
       <div className="flex items-center gap-1.5">
         <HeaderSearch
+          mobileIconOnly
           value={searchInput.draft}
           onChange={searchInput.setValue}
           onSubmit={searchInput.commitNow}
@@ -413,6 +415,29 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           placeholder="搜索技能…"
           className="w-auto md:w-68 xl:w-80"
         />
+
+        <MossTooltip
+          side="bottom"
+          content={
+            <div className="space-y-1 text-left">
+              <div className="font-semibold">技能扫描目录</div>
+              <div className="space-y-0.5 font-mono text-[11px] opacity-90">
+                <div>~/.claude/skills</div>
+                <div>~/.gemini/skills</div>
+                <div>skills-user/</div>
+                <div>builtin (托管内置)</div>
+              </div>
+            </div>
+          }
+        >
+          <span
+            tabIndex={0}
+            aria-label="技能扫描目录"
+            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
+          >
+            <RiFolder3Line className="size-3.5" aria-hidden="true" />
+          </span>
+        </MossTooltip>
 
         <FacetedFilter
           compact="lit"
@@ -559,7 +584,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   }, [])
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
       {error && data && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink">
           <span>刷新技能列表失败：{error}</span>
@@ -601,7 +626,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           ariaLabel="全局与内置技能列表"
           emptyTitle="未找到匹配的技能"
           emptyDescription="尝试清空搜索词或切换来源标签"
-          footerHint={`共 ${visibleItems.length} 项 · ~/.claude · ~/.gemini · skills-user/`}
+          footerHint={`共 ${visibleItems.length} 项`}
         />
       )}
 
