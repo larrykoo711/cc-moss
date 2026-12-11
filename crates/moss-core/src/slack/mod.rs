@@ -2,6 +2,7 @@
 //! authorization policy, Web API client, and native Block Kit interactive UI.
 
 pub mod api;
+pub mod app_home;
 pub mod blockkit;
 pub mod burst;
 pub mod canvas;

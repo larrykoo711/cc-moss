@@ -348,6 +348,7 @@ private actor StdinRecordingRunner: CommandRunner {
 
         let expectedBotEvents = [
             "agent_session_stopped",
+            "app_home_opened",
             "app_mention",
             "assistant_thread_context_changed",
             "assistant_thread_started",
@@ -356,7 +357,7 @@ private actor StdinRecordingRunner: CommandRunner {
             "message.im",
             "message.mpim",
         ]
-        #expect(expectedBotEvents.count == 8)
+        #expect(expectedBotEvents.count == 9)
         for event in expectedBotEvents {
             #expect(yaml.contains("      - \(event)"))
         }

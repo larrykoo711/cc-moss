@@ -1059,9 +1059,10 @@ cc-moss slack test</pre>
       },
       features: {
         app_home: {
-          home_tab_enabled: false,
+          home_tab_enabled: true,
           messages_tab_enabled: true,
-          messages_tab_read_only_enabled: false
+          messages_tab_read_only_enabled: false,
+          agent_tasks_enabled: false
         },
         agent_view: {
           agent_description: 'Local Moss assistant for cc-moss.',
@@ -1091,6 +1092,7 @@ cc-moss slack test</pre>
         event_subscriptions: {
           bot_events: [
             'agent_session_stopped',
+            'app_home_opened',
             'app_mention',
             'assistant_thread_context_changed',
             'assistant_thread_started',

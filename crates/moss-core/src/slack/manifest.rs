@@ -21,9 +21,10 @@ pub fn manifest_value() -> Value {
         },
         "features": {
             "app_home": {
-                "home_tab_enabled": false,
+                "home_tab_enabled": true,
                 "messages_tab_enabled": true,
-                "messages_tab_read_only_enabled": false
+                "messages_tab_read_only_enabled": false,
+                "agent_tasks_enabled": false
             },
             "agent_view": {
                 "agent_description": "Local Moss assistant for cc-moss.",
@@ -63,6 +64,7 @@ pub fn manifest_value() -> Value {
             "event_subscriptions": {
                 "bot_events": [
                     "agent_session_stopped",
+                    "app_home_opened",
                     "app_mention",
                     "assistant_thread_context_changed",
                     "assistant_thread_started",
@@ -102,11 +104,13 @@ mod tests {
         assert_eq!(display_name, "Moss");
         assert!(display_name.is_ascii());
 
+        assert_eq!(v["features"]["app_home"]["home_tab_enabled"], true);
         assert_eq!(v["features"]["app_home"]["messages_tab_enabled"], true);
         assert_eq!(
             v["features"]["app_home"]["messages_tab_read_only_enabled"],
             false
         );
+        assert_eq!(v["features"]["app_home"]["agent_tasks_enabled"], false);
         assert!(
             v["features"].get("assistant_view").is_none(),
             "legacy assistant_view must be replaced by agent_view"
@@ -131,6 +135,7 @@ mod tests {
             .collect();
         for required in [
             "agent_session_stopped",
+            "app_home_opened",
             "app_mention",
             "message.im",
             "message.channels",

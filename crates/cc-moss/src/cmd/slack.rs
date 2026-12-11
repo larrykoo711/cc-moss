@@ -31,6 +31,10 @@ use moss_core::slack::api::{
     CompleteUploadRequest, HttpSlackApi, PostMessageRequest, SlackApi, SlackApiError,
     StartStreamRequest, StopStreamRequest, SuggestedPrompt, UpdateMessageRequest, UploadComment,
 };
+use moss_core::slack::app_home::{
+    self, HomeInteraction, HomeSessionRow, HomeTodoRow, OwnerHomeSnapshot, MAX_HOME_SESSIONS,
+    MAX_HOME_TODOS,
+};
 use moss_core::slack::blockkit::{
     self, PlanTask, PlanTaskStatus, ResolvedStatus, SlackAskAction, SlackFeedbackInteraction,
     SlackReplyButtonAction, SlackSkillAction, StepUpInteraction,
@@ -2539,6 +2543,21 @@ fn handle_socket_frame_with_dm_guard(
                 return;
             }
 
+            if ev_type == "app_home_opened" {
+                let tab = event.get("tab").and_then(Value::as_str);
+                if tab.is_none() || tab == Some("home") {
+                    if let Some(uid) = event
+                        .get("user")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        publish_app_home_for_user(state, paths, api, bot_token, cfg, uid);
+                    }
+                }
+                return;
+            }
+
             if ev_type == "assistant_thread_started" {
                 if let Some(at) = event.get("assistant_thread") {
                     let user_id = at
@@ -3037,6 +3056,21 @@ fn handle_socket_frame_with_dm_guard(
 
             if let Some(fb) = blockkit::parse_feedback_interaction(&payload) {
                 handle_feedback_interaction(state, paths, cfg, &fb);
+                return;
+            }
+
+            if let Some(home_action) = app_home::parse_home_interaction(&payload) {
+                handle_home_interaction(
+                    state,
+                    paths,
+                    api,
+                    bot_token,
+                    cfg,
+                    team_id,
+                    home_action,
+                    pending_replies,
+                    owner_dm_cache,
+                );
                 return;
             }
 
@@ -3985,6 +4019,450 @@ fn handle_feedback_interaction(
                     let _ = writeln!(f, "{line}");
                 }
             }
+        }
+    }
+}
+
+fn format_relative_age_short(last_active_ms: i64, now_ms_val: i64, zh: bool) -> String {
+    if last_active_ms <= 0 {
+        return String::new();
+    }
+    let secs = now_ms_val.saturating_sub(last_active_ms).max(0) / 1000;
+    if secs < 60 {
+        return if zh {
+            "刚刚".into()
+        } else {
+            "just now".into()
+        };
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return if zh {
+            format!("{mins} 分钟前")
+        } else {
+            format!("{mins}m ago")
+        };
+    }
+    let hrs = mins / 60;
+    if hrs < 24 {
+        return if zh {
+            format!("{hrs} 小时前")
+        } else {
+            format!("{hrs}h ago")
+        };
+    }
+    let days = hrs / 24;
+    if zh {
+        format!("{days} 天前")
+    } else {
+        format!("{days}d ago")
+    }
+}
+
+fn build_owner_home_snapshot(state: &Path, cfg: &Config) -> OwnerHomeSnapshot {
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let now = now_ms();
+    let cfg_path = moss_core::config::config_path();
+    let home = moss::home_dir(state);
+    let topo = super::team::build_topology(state, &cfg_path).ok();
+
+    let bot_name = topo
+        .as_ref()
+        .map(|t| t.moss_kube.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Moss".into());
+    let moss_running = topo.as_ref().is_some_and(|t| t.moss_kube.running);
+    let mode_label = match (cfg.moss.mode, zh) {
+        (MossMode::Host, true) => "主人模式 (Host)".into(),
+        (MossMode::Steward, true) => "管家模式 (Steward)".into(),
+        (MossMode::Host, false) => "Host Mode".into(),
+        (MossMode::Steward, false) => "Steward Mode".into(),
+    };
+    let updated_at = rfc3339(now)
+        .split('T')
+        .nth(1)
+        .map(|t| t.trim_end_matches('Z').chars().take(8).collect())
+        .unwrap_or_else(|| rfc3339(now));
+
+    let (
+        active_count,
+        running_count,
+        busy_count,
+        needs_you_count,
+        managed_count,
+        unmanaged_count,
+        cron_total,
+        background_total,
+        focused_sessions,
+    ) = if let Some(ref t) = topo {
+        let mut cron_sum = 0u32;
+        let mut bg_sum = 0u32;
+        let mut candidates: Vec<(u8, i64, HomeSessionRow)> = Vec::new();
+        for n in &t.nodes {
+            cron_sum = cron_sum.saturating_add(n.active_tasks.cron);
+            bg_sum = bg_sum.saturating_add(n.active_tasks.background);
+            let has_tasks = n.active_tasks.cron > 0
+                || n.active_tasks.background > 0
+                || n.active_tasks.subagent > 0;
+            let recent = n.last_active_at_ms > 0
+                && now.saturating_sub(n.last_active_at_ms)
+                    <= super::team::TOPOLOGY_ACTIVE_WINDOW_MS;
+            if !recent && !n.busy && n.attention.is_none() && !has_tasks {
+                continue;
+            }
+            let tier: u8 = if n.attention.is_some() {
+                0
+            } else if n.busy {
+                1
+            } else if has_tasks {
+                2
+            } else if n.status == "running" {
+                3
+            } else {
+                4
+            };
+            candidates.push((
+                tier,
+                n.last_active_at_ms,
+                HomeSessionRow {
+                    slot_id: n.slot_id.clone(),
+                    name: n.name.clone(),
+                    team_group: n.team_group.clone(),
+                    status: n.status.clone(),
+                    busy: n.busy,
+                    attention: n.attention.clone(),
+                    enrolled: n.enrolled,
+                    cron_count: n.active_tasks.cron,
+                    background_count: n.active_tasks.background,
+                    subagent_count: n.active_tasks.subagent,
+                    last_active_label: format_relative_age_short(n.last_active_at_ms, now, zh),
+                },
+            ));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let focused: Vec<HomeSessionRow> = candidates
+            .into_iter()
+            .take(MAX_HOME_SESSIONS)
+            .map(|(_, _, row)| row)
+            .collect();
+        (
+            t.stats.active,
+            t.stats.running,
+            t.stats.busy,
+            t.stats.waiting,
+            t.stats.managed,
+            t.stats.unmanaged,
+            cron_sum,
+            bg_sum,
+            focused,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, 0, 0, Vec::new())
+    };
+
+    let store = TodoStore::new(home);
+    let all_todos = store.list(None).unwrap_or_default();
+    let doing_count = all_todos
+        .iter()
+        .filter(|t| t.column == TodoColumn::Doing)
+        .count();
+    let review_count = all_todos
+        .iter()
+        .filter(|t| t.column == TodoColumn::Review)
+        .count();
+    let backlog_count = all_todos
+        .iter()
+        .filter(|t| t.column == TodoColumn::Backlog)
+        .count();
+
+    let mut open_todos: Vec<_> = all_todos
+        .into_iter()
+        .filter(|t| t.column != TodoColumn::Done)
+        .collect();
+    open_todos.sort_by_key(|t| {
+        let col_rank = match t.column {
+            TodoColumn::Doing => 0u8,
+            TodoColumn::Review => 1,
+            TodoColumn::Backlog => 2,
+            TodoColumn::Done => 3,
+        };
+        let prio_rank = match t.priority.as_str() {
+            "P0" => 0u8,
+            "P1" => 1,
+            _ => 2,
+        };
+        (col_rank, prio_rank, t.order)
+    });
+    let todos: Vec<HomeTodoRow> = open_todos
+        .into_iter()
+        .take(MAX_HOME_TODOS)
+        .map(|t| HomeTodoRow {
+            id: t.id,
+            title: t.title,
+            priority: t.priority.as_str().to_string(),
+            column: t.column.as_str().to_string(),
+        })
+        .collect();
+
+    OwnerHomeSnapshot {
+        bot_name,
+        mode_label,
+        moss_running,
+        updated_at,
+        active_count,
+        running_count,
+        busy_count,
+        needs_you_count,
+        managed_count,
+        unmanaged_count,
+        cron_total,
+        background_total,
+        focused_sessions,
+        doing_count,
+        review_count,
+        backlog_count,
+        todos,
+        zh,
+    }
+}
+
+fn publish_app_home_for_user(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    user_id: &str,
+) {
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o == user_id);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let view = if is_owner {
+        let snap = build_owner_home_snapshot(state, cfg);
+        app_home::render_owner_home_view(&snap)
+    } else {
+        let bot_name = slack::read_status(state)
+            .and_then(|s| s.bot_display_name.or(s.bot_name))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Moss".into());
+        app_home::render_non_owner_home_view(&bot_name, zh)
+    };
+    if let Err(e) = api.views_publish(bot_token, user_id, &view) {
+        log_daemon(paths, &format!("views.publish(app_home) ignored: {e}"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_home_to_moss(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    team_id: &str,
+    structured_prompt: &str,
+    display_summary: &str,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    owner_dm_cache: &mut Option<(String, String)>,
+) {
+    let Some(owner_dm) = resolve_owner_dm_channel(
+        paths,
+        api,
+        bot_token,
+        cfg,
+        owner_dm_cache,
+        "app home moss dispatch",
+    ) else {
+        log_daemon(paths, "app home dispatch skipped: Owner DM unavailable");
+        return;
+    };
+    let dm_thread = read_owner_dm_thread(paths, &owner_dm).unwrap_or_default();
+    let target_thread_opt = (!dm_thread.is_empty()).then_some(dm_thread.as_str());
+    let now_epoch = now_ms();
+    let msg_id = inbox::new_id(now_epoch);
+    let main_home = moss::home_dir(state);
+    let chat_key = ChatKey {
+        team_id: team_id.to_string(),
+        channel_id: owner_dm.clone(),
+        thread_ts: target_thread_opt.map(str::to_string),
+    };
+    let top_level_dm = target_thread_opt.is_none();
+
+    if let Err(e) = enqueue_to_home_with_id(
+        &main_home,
+        &msg_id,
+        now_epoch,
+        chat::FROM_SLACK_OWNER,
+        structured_prompt,
+        display_summary,
+        Vec::new(),
+        Some(&owner_dm),
+        target_thread_opt,
+    ) {
+        log_daemon(
+            paths,
+            &format!("failed to enqueue App Home dispatch: {e:#}"),
+        );
+        return;
+    }
+
+    pending_replies.insert(
+        msg_id,
+        PendingReply {
+            worker_home: main_home,
+            chat_key,
+            origin: TurnOrigin::User,
+            channel: owner_dm,
+            thread_ts: dm_thread,
+            top_level_dm,
+            source_ts: None,
+            eyes_attached: false,
+            status_active: false,
+            queued_at: Instant::now(),
+            queued_at_ms: now_epoch,
+            sla: SlaTracker::new(now_epoch),
+        },
+    );
+    persist_pending_replies(state, pending_replies);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_home_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    team_id: &str,
+    action: HomeInteraction,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    owner_dm_cache: &mut Option<(String, String)>,
+) {
+    let actor = match &action {
+        HomeInteraction::Refresh { user_id }
+        | HomeInteraction::OpenNewTodoModal { user_id, .. }
+        | HomeInteraction::RequestBrief { user_id }
+        | HomeInteraction::InspectSession { user_id, .. }
+        | HomeInteraction::TodoMove { user_id, .. }
+        | HomeInteraction::SubmitNewTodo { user_id, .. } => user_id.clone(),
+    };
+
+    // Fail-closed: App Home mutations & dispatches are strictly Owner-only.
+    if !policy::authorize_ask_interaction(&cfg.slack, &actor) {
+        log_daemon(paths, "denied App Home interaction from non-owner user");
+        publish_app_home_for_user(state, paths, api, bot_token, cfg, &actor);
+        return;
+    }
+
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    match action {
+        HomeInteraction::Refresh { user_id } => {
+            publish_app_home_for_user(state, paths, api, bot_token, cfg, &user_id);
+        }
+        HomeInteraction::OpenNewTodoModal { trigger_id, .. } => {
+            let modal = app_home::render_new_todo_modal(zh);
+            if let Err(e) = api.views_open(bot_token, &trigger_id, &modal) {
+                log_daemon(paths, &format!("views.open(home new todo) failed: {e}"));
+            }
+        }
+        HomeInteraction::RequestBrief { user_id } => {
+            dispatch_home_to_moss(
+                state,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                team_id,
+                "[Slack %brief 即时简报]\nOwner 从 Slack App Home 请求了一份跨会话工作简报：请汇总活跃/忙碌会话进展、看板重点任务及待拍板卡点，结论先行、简明扼要。",
+                "[App Home] %brief",
+                pending_replies,
+                owner_dm_cache,
+            );
+            publish_app_home_for_user(state, paths, api, bot_token, cfg, &user_id);
+        }
+        HomeInteraction::InspectSession { user_id, slot_id } => {
+            let session_label = Registry::open_read_only(&state.join("registry.db"))
+                .ok()
+                .and_then(|r| r.slots().ok())
+                .and_then(|slots| {
+                    slots
+                        .into_iter()
+                        .find(|s| s.slot_id == slot_id)
+                        .map(|s| s.name.filter(|n| !n.trim().is_empty()).unwrap_or(s.slot_id))
+                })
+                .unwrap_or_else(|| slot_id.clone());
+            dispatch_home_to_moss(
+                state,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                team_id,
+                &format!(
+                    "[Slack %check 专项核查]\nOwner 从 Slack App Home 请求速查以下会话的最新进展与卡点，请给出 2–4 行精炼结论：\n{session_label}"
+                ),
+                &format!("[App Home] %check {session_label}"),
+                pending_replies,
+                owner_dm_cache,
+            );
+            publish_app_home_for_user(state, paths, api, bot_token, cfg, &user_id);
+        }
+        HomeInteraction::TodoMove {
+            user_id,
+            todo_id,
+            target_column,
+        } => {
+            let col = match target_column.as_str() {
+                "done" => TodoColumn::Done,
+                "doing" => TodoColumn::Doing,
+                "review" => TodoColumn::Review,
+                _ => TodoColumn::Backlog,
+            };
+            let store = TodoStore::new(moss::home_dir(state));
+            match store.move_column(&todo_id, col, None) {
+                Ok(_) => {
+                    let line = json!({
+                        "at": rfc3339(now_ms()),
+                        "action": "slack.home_todo_move",
+                        "todo_id": todo_id,
+                        "column": col.as_str(),
+                        "user_id": user_id,
+                    });
+                    let _ = append_audit(&audit_path(state), &line.to_string());
+                }
+                Err(e) => {
+                    log_daemon(
+                        paths,
+                        &format!("App Home todo move failed for {todo_id}: {e:#}"),
+                    );
+                }
+            }
+            publish_app_home_for_user(state, paths, api, bot_token, cfg, &user_id);
+        }
+        HomeInteraction::SubmitNewTodo { user_id, prompt } => {
+            let clean = sanitize_slack_inbound_text(&prompt);
+            if clean.is_empty() {
+                return;
+            }
+            dispatch_home_to_moss(
+                state,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                team_id,
+                &format!(
+                    "[Slack %todo 任务派单]\nOwner 从 Slack App Home 下发了一条新任务需求，请自动拆解标题、优先级（P0/P1/P2）、子步骤与标签，调用 `cc-moss todo add` 写入任务看板，并在私信简短回复确认。\n\n需求：{clean}"
+                ),
+                &format!("[App Home] %todo {clean}"),
+                pending_replies,
+                owner_dm_cache,
+            );
+            publish_app_home_for_user(state, paths, api, bot_token, cfg, &user_id);
         }
     }
 }
@@ -9974,6 +10452,8 @@ mod tests {
         download_results: Mutex<VecDeque<Result<Vec<u8>, SlackApiError>>>,
         updated: Mutex<Vec<UpdateMessageRequest>>,
         deleted: Mutex<Vec<(String, String)>>,
+        published_views: Mutex<Vec<(String, Value)>>,
+        opened_views: Mutex<Vec<(String, Value)>>,
     }
 
     impl SlackApi for MockSlackApi {
@@ -10081,9 +10561,26 @@ mod tests {
         fn views_open(
             &self,
             _bot_token: &str,
-            _trigger_id: &str,
-            _view: &Value,
+            trigger_id: &str,
+            view: &Value,
         ) -> Result<(), SlackApiError> {
+            self.opened_views
+                .lock()
+                .unwrap()
+                .push((trigger_id.to_string(), view.clone()));
+            Ok(())
+        }
+
+        fn views_publish(
+            &self,
+            _bot_token: &str,
+            user_id: &str,
+            view: &Value,
+        ) -> Result<(), SlackApiError> {
+            self.published_views
+                .lock()
+                .unwrap()
+                .push((user_id.to_string(), view.clone()));
             Ok(())
         }
 
@@ -16047,5 +16544,244 @@ mod tests {
             blocks.iter().any(|b| b["type"] == "context_actions"),
             "substantive reply must carry feedback_buttons context_actions block: {blocks:?}"
         );
+    }
+
+    #[test]
+    fn app_home_isolates_owner_vs_non_owner_and_handles_todo_move_and_modal_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+
+        let store = TodoStore::new(main_home.clone());
+        let created = store
+            .create(moss_core::todos::NewTodo {
+                title: "验收 Slack App Home 看板".into(),
+                priority: moss_core::todos::TodoPriority::P0,
+                column: TodoColumn::Doing,
+                ..moss_core::todos::NewTodo::default()
+            })
+            .unwrap();
+
+        let mut dedup = EventDedup::default();
+        let mut active_threads = ActiveThreadTracker::default();
+        let mut context_cache = WorkspaceContextCache::new();
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0OWNERDM01".to_string()));
+        let mut guard = NonOwnerDmGuard::default();
+        let t0 = Instant::now();
+
+        // 1. Non-owner opens App Home -> gets sanitized public view with ZERO local todos or buttons.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            SocketFrame::EventsApi {
+                envelope_id: "env-home-peer".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "app_home_opened",
+                        "user": "U0222222222",
+                        "tab": "home"
+                    }
+                }),
+            },
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        {
+            let views = api.published_views.lock().unwrap();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].0, "U0222222222");
+            let raw = views[0].1.to_string();
+            assert!(!raw.contains("验收 Slack App Home 看板"));
+            assert!(!raw.contains("moss_home:"));
+        }
+        api.published_views.lock().unwrap().clear();
+
+        // 2. Owner opens App Home -> gets full Pocket Console with Kanban item.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            SocketFrame::EventsApi {
+                envelope_id: "env-home-owner".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "app_home_opened",
+                        "user": "U0123456789",
+                        "tab": "home"
+                    }
+                }),
+            },
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        {
+            let views = api.published_views.lock().unwrap();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].0, "U0123456789");
+            let raw = views[0].1.to_string();
+            assert!(raw.contains("验收 Slack App Home 看板"));
+            assert!(raw.contains(&format!("moss_home:todo_done:{}", created.id)));
+        }
+        api.published_views.lock().unwrap().clear();
+
+        // 3. Non-owner attempting to mark Owner's todo done -> denied fail-closed.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            SocketFrame::Interactive {
+                envelope_id: "env-home-peer-act".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "type": "block_actions",
+                    "user": { "id": "U0222222222" },
+                    "actions": [{
+                        "action_id": format!("moss_home:todo_done:{}", created.id),
+                        "value": created.id
+                    }]
+                }),
+            },
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert_eq!(
+            store.get(&created.id).unwrap().unwrap().column,
+            TodoColumn::Doing,
+            "non-owner must never mutate Owner Kanban board"
+        );
+        api.published_views.lock().unwrap().clear();
+
+        // 4. Owner marks todo done -> moves to Done and re-publishes Home view.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            SocketFrame::Interactive {
+                envelope_id: "env-home-owner-done".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "type": "block_actions",
+                    "user": { "id": "U0123456789" },
+                    "actions": [{
+                        "action_id": format!("moss_home:todo_done:{}", created.id),
+                        "value": created.id
+                    }]
+                }),
+            },
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert_eq!(
+            store.get(&created.id).unwrap().unwrap().column,
+            TodoColumn::Done
+        );
+        assert_eq!(api.published_views.lock().unwrap().len(), 1);
+        api.published_views.lock().unwrap().clear();
+
+        // 5. Owner submits New Task modal -> dispatches `[Slack %todo ...]` into moss-kube inbox.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            SocketFrame::Interactive {
+                envelope_id: "env-home-modal-submit".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "type": "view_submission",
+                    "user": { "id": "U0123456789" },
+                    "view": {
+                        "callback_id": app_home::HOME_MODAL_NEW_TODO_CALLBACK,
+                        "state": {
+                            "values": {
+                                app_home::HOME_MODAL_PROMPT_BLOCK_ID: {
+                                    app_home::HOME_MODAL_PROMPT_ACTION_ID: {
+                                        "value": "排查今天上午偶发超时"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            },
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert_eq!(pending_replies.len(), 1);
+        let queued = inbox::waiting(&main_home);
+        assert_eq!(queued.len(), 1);
+        let msg = queued[0].1.as_ref().unwrap();
+        assert_eq!(msg.from, chat::FROM_SLACK_OWNER);
+        assert!(msg.text.contains("排查今天上午偶发超时"));
     }
 }

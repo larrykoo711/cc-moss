@@ -491,6 +491,16 @@ pub trait SlackApi: Send + Sync {
         trigger_id: &str,
         view: &Value,
     ) -> Result<(), SlackApiError>;
+    /// Publish a per-user Slack App Home view (`views.publish`, JSON Bearer).
+    /// Default returns `Ok(())` so existing test mocks remain source-compatible.
+    fn views_publish(
+        &self,
+        _bot_token: &str,
+        _user_id: &str,
+        _view: &Value,
+    ) -> Result<(), SlackApiError> {
+        Ok(())
+    }
     /// Attach an emoji reaction (`reactions.add`, JSON Bearer; `already_reacted` -> `Ok(())`).
     fn reactions_add(
         &self,
@@ -1404,6 +1414,20 @@ impl SlackApi for HttpSlackApi {
             "view": view,
         });
         self.post_json("views.open", bot_token, &body)?;
+        Ok(())
+    }
+
+    fn views_publish(
+        &self,
+        bot_token: &str,
+        user_id: &str,
+        view: &Value,
+    ) -> Result<(), SlackApiError> {
+        let body = json!({
+            "user_id": user_id,
+            "view": view,
+        });
+        self.post_json("views.publish", bot_token, &body)?;
         Ok(())
     }
 
