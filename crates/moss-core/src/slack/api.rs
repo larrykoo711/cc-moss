@@ -319,6 +319,54 @@ impl fmt::Display for SlackApiError {
 impl std::error::Error for SlackApiError {}
 
 /// Synchronous Slack Web API trait (mockable in tests).
+/// One suggested prompt chip displayed at the top of an `agent_view` DM (`assistant.threads.setSuggestedPrompts`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SuggestedPrompt {
+    pub title: String,
+    pub message: String,
+}
+
+/// Request payload for Slack's native streaming reply API (`chat.startStream`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StartStreamRequest {
+    pub channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_team_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown_text: Option<String>,
+}
+
+/// Response returned by `chat.startStream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartStreamResponse {
+    pub channel: String,
+    pub ts: String,
+}
+
+/// Request payload for `chat.appendStream`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AppendStreamRequest {
+    pub channel: String,
+    pub ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown_text: Option<String>,
+}
+
+/// Request payload for `chat.stopStream`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StopStreamRequest {
+    pub channel: String,
+    pub ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Value>>,
+}
+
 pub trait SlackApi: Send + Sync {
     fn auth_test(&self, bot_token: &str) -> Result<AuthTestResponse, SlackApiError>;
     fn apps_connections_open(
@@ -496,6 +544,42 @@ pub trait SlackApi: Send + Sync {
         _status: &str,
     ) -> Result<(), SlackApiError> {
         Ok(())
+    }
+    /// Set up to 4 quick-action prompt chips via `assistant.threads.setSuggestedPrompts`.
+    /// Note: in modern `agent_view`, `thread_ts` MUST be `None` (passing it silently drops the call).
+    fn assistant_threads_set_suggested_prompts(
+        &self,
+        _bot_token: &str,
+        _channel_id: &str,
+        _thread_ts: Option<&str>,
+        _title: Option<&str>,
+        _prompts: &[SuggestedPrompt],
+    ) -> Result<(), SlackApiError> {
+        Ok(())
+    }
+    /// Start a native Slack streaming reply (`chat.startStream`).
+    fn chat_start_stream(
+        &self,
+        _bot_token: &str,
+        _req: &StartStreamRequest,
+    ) -> Result<StartStreamResponse, SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
+    /// Append markdown text to an open Slack streaming reply (`chat.appendStream`).
+    fn chat_append_stream(
+        &self,
+        _bot_token: &str,
+        _req: &AppendStreamRequest,
+    ) -> Result<(), SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
+    /// Finalize an open Slack streaming reply (`chat.stopStream`), optionally attaching final Block Kit blocks.
+    fn chat_stop_stream(
+        &self,
+        _bot_token: &str,
+        _req: &StopStreamRequest,
+    ) -> Result<(), SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
     }
     /// Step 1 of modern Slack file upload (`files.getUploadURLExternal`, form-urlencoded + Bearer).
     fn files_get_upload_url_external(
@@ -1431,6 +1515,66 @@ impl SlackApi for HttpSlackApi {
             body["thread_ts"] = json!(ts);
         }
         self.post_json("agents.sessions.setStatus", bot_token, &body)?;
+        Ok(())
+    }
+
+    fn assistant_threads_set_suggested_prompts(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        thread_ts: Option<&str>,
+        title: Option<&str>,
+        prompts: &[SuggestedPrompt],
+    ) -> Result<(), SlackApiError> {
+        let capped: Vec<&SuggestedPrompt> = prompts.iter().take(4).collect();
+        let mut body = json!({
+            "channel_id": channel_id,
+            "prompts": capped,
+        });
+        if let Some(ts) = thread_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            body["thread_ts"] = json!(ts);
+        }
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            body["title"] = json!(t);
+        }
+        self.post_json("assistant.threads.setSuggestedPrompts", bot_token, &body)?;
+        Ok(())
+    }
+
+    fn chat_start_stream(
+        &self,
+        bot_token: &str,
+        req: &StartStreamRequest,
+    ) -> Result<StartStreamResponse, SlackApiError> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| SlackApiError::Decode(format!("encode chat.startStream: {e}")))?;
+        let v = self.post_json("chat.startStream", bot_token, &body)?;
+        let ts = clean_opt(v.get("ts").and_then(Value::as_str))
+            .ok_or_else(|| SlackApiError::Decode("chat.startStream missing ts".into()))?;
+        let channel = clean_opt(v.get("channel").and_then(Value::as_str))
+            .unwrap_or_else(|| req.channel.clone());
+        Ok(StartStreamResponse { channel, ts })
+    }
+
+    fn chat_append_stream(
+        &self,
+        bot_token: &str,
+        req: &AppendStreamRequest,
+    ) -> Result<(), SlackApiError> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| SlackApiError::Decode(format!("encode chat.appendStream: {e}")))?;
+        self.post_json("chat.appendStream", bot_token, &body)?;
+        Ok(())
+    }
+
+    fn chat_stop_stream(
+        &self,
+        bot_token: &str,
+        req: &StopStreamRequest,
+    ) -> Result<(), SlackApiError> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| SlackApiError::Decode(format!("encode chat.stopStream: {e}")))?;
+        self.post_json("chat.stopStream", bot_token, &body)?;
         Ok(())
     }
 

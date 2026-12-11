@@ -62,6 +62,7 @@ pub fn manifest_value() -> Value {
             "app_level_token_rotation_enabled": false,
             "event_subscriptions": {
                 "bot_events": [
+                    "agent_session_stopped",
                     "app_mention",
                     "assistant_thread_context_changed",
                     "assistant_thread_started",
@@ -129,6 +130,7 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         for required in [
+            "agent_session_stopped",
             "app_mention",
             "message.im",
             "message.channels",

@@ -15,8 +15,10 @@ use moss_core::brain::CallerScope;
 use moss_core::moss;
 use moss_core::moss::inbox;
 use moss_core::moss::progress::{
-    self, AgentStatus, ProgressSay, MAX_PROGRESS_SAY_CHARS, PROGRESS_SCHEMA,
+    self, AgentStatus, PlanTaskRecord, ProgressSay, TurnPlan, MAX_PLAN_TASKS,
+    MAX_PROGRESS_SAY_CHARS, PROGRESS_SCHEMA,
 };
+use moss_core::slack::blockkit::PlanTaskStatus;
 use moss_core::slack::{policy, routing};
 use moss_core::slot::now_ms;
 use serde_json::json;
@@ -25,6 +27,8 @@ use serde_json::json;
 pub struct ProgressArgs {
     pub status: Option<String>,
     pub say: Option<String>,
+    pub plan: Option<String>,
+    pub tasks: Vec<String>,
     pub channel: Option<String>,
     pub thread: Option<String>,
     pub json: bool,
@@ -34,6 +38,7 @@ pub struct ProgressArgs {
 struct ProgressOutcome {
     status: Option<String>,
     said: bool,
+    plan_tasks: usize,
     channel: Option<String>,
     thread: Option<String>,
 }
@@ -53,10 +58,13 @@ pub fn run(args: ProgressArgs) -> Result<()> {
                 "ok": true,
                 "status": outcome.status,
                 "said": outcome.said,
+                "plan_tasks": outcome.plan_tasks,
                 "channel": outcome.channel,
                 "thread": outcome.thread,
             }))?
         );
+    } else if outcome.plan_tasks > 0 {
+        println!("Updated live task plan ({} step(s)).", outcome.plan_tasks);
     } else if let Some(ref st) = outcome.status {
         println!("Updated loading status: {st}");
     } else {
@@ -74,6 +82,56 @@ fn sanitize_say_text(raw: &str) -> Option<String> {
     let bounded: String = clean.trim().chars().take(MAX_PROGRESS_SAY_CHARS).collect();
     let trimmed = bounded.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_task_spec(raw: &str) -> Result<PlanTaskRecord> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.splitn(3, ':');
+    let id_raw = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid --task `{raw}`: expected <id>:<status>:<title>"))?;
+    let status_raw = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid --task `{raw}`: expected <id>:<status>:<title>"))?;
+    let title_raw = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("invalid --task `{raw}`: expected <id>:<status>:<title>"))?;
+
+    let status = PlanTaskStatus::parse(status_raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid task status `{status_raw}`: expected pending|in_progress|complete|error"
+        )
+    })?;
+    let safe_id: String = id_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if safe_id.is_empty() {
+        bail!("invalid task id `{id_raw}`: use ASCII letters, digits, '-' or '_'");
+    }
+    let clean_title: String = policy::sanitize_outbound(title_raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(140)
+        .collect();
+    let clean_title = clean_title.trim().to_string();
+    if clean_title.is_empty() {
+        bail!("task title cannot be empty after sanitization");
+    }
+    Ok(PlanTaskRecord {
+        task_id: safe_id,
+        title: clean_title,
+        status: status.as_slack_str().to_string(),
+        details: None,
+        output: None,
+    })
 }
 
 fn run_in(
@@ -100,8 +158,27 @@ fn run_in(
         .filter(|s| !s.is_empty())
         .and_then(sanitize_say_text);
 
-    if status_clean.is_none() && say_clean.is_none() {
-        bail!("provide at least one of --status \"<short status>\" or --say \"<update>\"");
+    let plan_title_clean: Option<String> = args
+        .plan
+        .as_deref()
+        .map(policy::sanitize_outbound)
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(140)
+                .collect::<String>()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut parsed_tasks = Vec::with_capacity(args.tasks.len());
+    for raw_task in &args.tasks {
+        parsed_tasks.push(parse_task_spec(raw_task)?);
+    }
+    let has_plan_update = plan_title_clean.is_some() || !parsed_tasks.is_empty();
+
+    if status_clean.is_none() && say_clean.is_none() && !has_plan_update {
+        bail!("provide at least one of --status, --say, --plan, or --task");
     }
 
     let now = now_ms();
@@ -179,10 +256,39 @@ fn run_in(
         resolved_thread = (!th.is_empty()).then_some(th);
     }
 
-    // Persist agent-authored status into `<target_home>/agent-status.json` (never racing
-    // daemon-owned `turn-progress.json`), preserving earlier `--status` / `--say` timestamps
-    // for the same active turn.
+    // Persist agent-authored status and/or structured plan into sidecar files
+    // (never racing daemon-owned `turn-progress.json`).
+    let mut plan_task_count = 0usize;
     if let Some(msg_id) = active_msg_id {
+        if has_plan_update {
+            let prev_plan = progress::read_turn_plan(target_home).filter(|p| p.msg_id == msg_id);
+            let mut tasks = prev_plan
+                .as_ref()
+                .map(|p| p.tasks.clone())
+                .unwrap_or_default();
+            for incoming in parsed_tasks {
+                if let Some(existing) = tasks.iter_mut().find(|t| t.task_id == incoming.task_id) {
+                    existing.title = incoming.title;
+                    existing.status = incoming.status;
+                } else if tasks.len() < MAX_PLAN_TASKS {
+                    tasks.push(incoming);
+                }
+            }
+            let title = plan_title_clean
+                .or_else(|| prev_plan.map(|p| p.title))
+                .unwrap_or_else(|| "执行进度".to_string());
+            plan_task_count = tasks.len();
+            let turn_plan = TurnPlan {
+                schema: PROGRESS_SCHEMA,
+                msg_id: msg_id.clone(),
+                updated_at_ms: now,
+                title,
+                tasks,
+            };
+            progress::write_turn_plan(target_home, &turn_plan)
+                .context("failed to persist live turn plan")?;
+        }
+
         let prev = progress::read_agent_status(target_home).filter(|s| s.msg_id == msg_id);
         let agent_status = AgentStatus {
             schema: PROGRESS_SCHEMA,
@@ -191,7 +297,7 @@ fn run_in(
             custom_status: status_clean
                 .clone()
                 .or_else(|| prev.as_ref().and_then(|s| s.custom_status.clone())),
-            agent_status_at_ms: if status_clean.is_some() {
+            agent_status_at_ms: if status_clean.is_some() || has_plan_update {
                 Some(now)
             } else {
                 prev.as_ref().and_then(|s| s.agent_status_at_ms)
@@ -209,6 +315,7 @@ fn run_in(
     Ok(ProgressOutcome {
         status: status_clean,
         said: say_clean.is_some(),
+        plan_tasks: plan_task_count,
         channel: resolved_channel,
         thread: resolved_thread,
     })
@@ -251,6 +358,8 @@ mod tests {
         ProgressArgs {
             status: None,
             say: None,
+            plan: None,
+            tasks: Vec::new(),
             channel: None,
             thread: None,
             json: false,
@@ -442,5 +551,75 @@ mod tests {
         assert_eq!(ast2.custom_status.as_deref(), Some("核对服务日志 中…"));
         assert!(ast2.agent_status_at_ms.is_some());
         assert!(ast2.agent_say_at_ms.is_some());
+    }
+
+    #[test]
+    fn plan_and_task_upsert_sanitizes_and_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        progress::write(
+            dir.path(),
+            &TurnProgress {
+                schema: PROGRESS_SCHEMA,
+                updated_at_ms: now,
+                active_msg_id: "m-plan-1".into(),
+                phase: TurnPhase::Tool,
+                tool_name: Some("Bash".into()),
+                dispatched_at_ms: now - 1_000,
+                last_progress_at_ms: now,
+                error_hint: None,
+                custom_status: None,
+                agent_progress_at_ms: None,
+                agent_say_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        let out1 = run_in(
+            ProgressArgs {
+                plan: Some("排查服务延迟".into()),
+                tasks: vec![
+                    "t1:in_progress:检查最近报错日志".into(),
+                    "t2:pending:核对上游配置".into(),
+                ],
+                ..mk_args()
+            },
+            false,
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out1.plan_tasks, 2);
+
+        // Update t1 to complete and add t3, redacting secrets in task title.
+        let out2 = run_in(
+            ProgressArgs {
+                tasks: vec![
+                    "t1:complete:日志检查完成".into(),
+                    format!(
+                        "t3:in_progress:验证 {} token",
+                        concat!("xox", "b-1234567890-secret123")
+                    ),
+                ],
+                ..mk_args()
+            },
+            false,
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out2.plan_tasks, 3);
+
+        let plan = progress::read_turn_plan(dir.path()).unwrap();
+        assert_eq!(plan.msg_id, "m-plan-1");
+        assert_eq!(plan.title, "排查服务延迟");
+        assert_eq!(plan.tasks.len(), 3);
+        assert_eq!(plan.tasks[0].task_id, "t1");
+        assert_eq!(plan.tasks[0].status, "complete");
+        assert_eq!(plan.tasks[1].task_id, "t2");
+        assert_eq!(plan.tasks[1].status, "pending");
+        assert_eq!(plan.tasks[2].task_id, "t3");
+        assert!(plan.tasks[2].title.contains("[REDACTED]"));
+        assert!(!plan.tasks[2].title.contains(concat!("xox", "b-1234567890")));
     }
 }

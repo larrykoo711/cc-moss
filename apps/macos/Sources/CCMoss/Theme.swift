@@ -144,7 +144,7 @@ enum Icons {
 
     /// Corner badges overlaid on a running session's status icon (macOS 14+ SF Symbols 1.0).
     static let activeSubtask = "square.grid.2x2.fill"
-    static let activeCron = "repeat"
+    static let activeCron = "timer"
     static let activeBackground = "bolt.fill"
 
     static func activeTask(_ kind: ActiveTasks.BadgeKind) -> String {

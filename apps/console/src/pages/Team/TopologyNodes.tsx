@@ -1,13 +1,17 @@
 import {
   RiArrowDownLine,
   RiArrowLeftRightLine,
+  RiArrowRightSLine,
   RiArrowUpLine,
   RiFireFill,
+  RiFlashlightLine,
   RiHashtag,
+  RiLayoutGrid2Line,
   RiLock2Line,
   RiMoonClearLine,
   RiRobot2Line,
   RiShieldCheckLine,
+  RiTimerLine,
   RiUserAddLine,
   RiUserLine,
   RiVipCrownFill,
@@ -176,7 +180,7 @@ export const MossKubeNode = memo(function MossKubeNode({
           )}
         </span>
         <span className="font-mono tabular-nums">
-          活跃 <strong className="font-semibold text-foreground">{moss.active_workers}</strong>
+          活跃 <strong className="font-semibold text-foreground">{stats.active ?? stats.running}</strong>
         </span>
       </div>
 
@@ -271,6 +275,45 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           </StatusPill>
         )}
       </div>
+
+      {/* Active Background / Cron / Subagent Task Indicators */}
+      {session.active_tasks &&
+        (session.active_tasks.cron > 0 ||
+          session.active_tasks.background > 0 ||
+          session.active_tasks.subagent > 0) && (
+          <div
+            data-slot="topology-session-active-tasks"
+            className="mt-1.5 flex flex-wrap items-center gap-1"
+          >
+            {session.active_tasks.cron > 0 && (
+              <span
+                title={`${session.active_tasks.cron} 个定时任务运行中`}
+                className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-moss-border bg-moss-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-moss-ink"
+              >
+                <RiTimerLine className="size-2.5 shrink-0" aria-hidden="true" />
+                <span>定时 {session.active_tasks.cron}</span>
+              </span>
+            )}
+            {session.active_tasks.background > 0 && (
+              <span
+                title={`${session.active_tasks.background} 个后台任务运行中`}
+                className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-primary-border bg-primary-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-primary-ink"
+              >
+                <RiFlashlightLine className="size-2.5 shrink-0" aria-hidden="true" />
+                <span>后台 {session.active_tasks.background}</span>
+              </span>
+            )}
+            {session.active_tasks.subagent > 0 && (
+              <span
+                title={`${session.active_tasks.subagent} 个子任务运行中`}
+                className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-indigo-ink"
+              >
+                <RiLayoutGrid2Line className="size-2.5 shrink-0" aria-hidden="true" />
+                <span>子任务 {session.active_tasks.subagent}</span>
+              </span>
+            )}
+          </div>
+        )}
 
       {/* Attention banner (if waiting for user) */}
       {session.attention && (
@@ -443,31 +486,44 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
 
 export const OrphanPoolNode = memo(function OrphanPoolNode({
   data,
+  selected,
 }: NodeProps & { data: OrphanPoolNodeData }) {
-  const { count, runningCount, dimmed } = data
+  const { count, totalUnmanaged, dimmed } = data
   return (
     <div
       data-slot="topology-orphan-pool-node"
       className={[
-        'flex w-[320px] items-center justify-between gap-2.5 rounded-[var(--r-card)] border border-dashed border-amber-border bg-amber-soft/70 px-3.5 py-2.5 shadow-[var(--shadow-card)]',
+        'h-full w-full cursor-pointer rounded-[var(--r-panel)] border-[1.5px] border-dashed bg-amber-soft/20 transition-[border-color,box-shadow,opacity] duration-150',
+        selected
+          ? 'border-amber ring-2 ring-amber/20 shadow-[var(--shadow-hover)]'
+          : 'border-amber-border hover:border-amber',
         dimmed && 'opacity-35',
       ]
         .filter(Boolean)
         .join(' ')}
     >
-      <Handle type="target" position={Position.Top} id="top" />
-      <div className="min-w-0">
-        <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-amber-ink">
-          <RiUserAddLine className="size-3.5 shrink-0" aria-hidden="true" />
-          <span>游离待收编编队</span>
+      <div className="flex h-[54px] items-center justify-between gap-3 border-b border-dashed border-amber-border/80 bg-amber-soft/45 px-4 rounded-t-[var(--r-panel)]">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-amber-border bg-card text-amber-ink">
+            <RiUserAddLine className="size-3.5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-amber-ink">
+              <span>游离待收编编队</span>
+              <span className="inline-flex items-center rounded-full border border-amber-border bg-card px-2 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-amber-ink">
+                {count < totalUnmanaged ? `${count} / ${totalUnmanaged}` : `${count}`}
+              </span>
+            </div>
+            <div className="truncate text-[10.5px] text-muted-foreground">
+              当前脱离 moss-kube 组织架构 · 点击虚线框可勾选批量收编
+            </div>
+          </div>
         </div>
-        <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
-          点击卡片一键入编，纳入 moss-kube 组织协同
-        </div>
+        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-amber-border bg-card px-2.5 py-1 text-[11px] font-semibold text-amber-ink shadow-xs">
+          <span>选择收编</span>
+          <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
+        </span>
       </div>
-      <span className="inline-flex shrink-0 items-center rounded-full border border-amber-border bg-card px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-amber-ink">
-        {runningCount < count ? `${runningCount}/${count}` : `${count}`}
-      </span>
     </div>
   )
 })

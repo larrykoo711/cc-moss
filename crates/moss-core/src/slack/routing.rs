@@ -556,6 +556,98 @@ impl ThreadCommand {
     }
 }
 
+/// `%`-prefixed Moss command parsed from cleaned inbound Slack text.
+///
+/// Supports both ASCII `%` and full-width Chinese `％` (U+FF05) at the start of the
+/// message so it never collides with Slack's native `/`, `#`, `@`, `:`, or `>` triggers
+/// and never falsely triggers on mid-sentence percentages like `50%`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PercentCommand {
+    /// `%help` / `%h` / `%?`: show command quick-reference card.
+    Help,
+    /// `%status` / `%s` / `%ls`: live `moss-kube` + session snapshot (Daemon fast-path).
+    Status,
+    /// `%stop` / `%abort` / `%cancel`: abort active turn immediately (Daemon fast-path).
+    Stop,
+    /// `%todos` / `%t`: list active Kanban todos (Daemon fast-path).
+    Todos,
+    /// `%web` / `%console`: show local Web Console status & access hint (Daemon fast-path).
+    Web,
+    /// `%todo <request>` / `%task <request>`: hand task orchestration to `moss-kube`.
+    Todo(String),
+    /// `%brief` / `%daily`: ask `moss-kube` for an on-demand cross-session briefing.
+    Brief,
+    /// `%check <target>` / `%inspect <target>`: ask `moss-kube` to check a session/topic.
+    Check(String),
+    /// `%learn <preference/rule>` / `%mem <preference/rule>`: teach `moss-kube` a durable rule.
+    Learn(String),
+    /// `%new <dir> [task]` / `%spawn <dir> [task]`: ask `moss-kube` to launch a team session.
+    New(String),
+}
+
+impl PercentCommand {
+    /// Parse a leading `%<verb> [args]` (or full-width `％<verb> [args]`) command.
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        let after_prefix = trimmed
+            .strip_prefix('%')
+            .or_else(|| trimmed.strip_prefix('％'))?;
+        let after_prefix = after_prefix.trim_start();
+        if after_prefix.is_empty() {
+            return None;
+        }
+        // Split first token (whitespace-delimited) from the remainder preserving inner whitespace.
+        let (raw_cmd, raw_rest) = match after_prefix.find(char::is_whitespace) {
+            Some(idx) => (&after_prefix[..idx], after_prefix[idx..].trim()),
+            None => (after_prefix, ""),
+        };
+        let cmd = raw_cmd.to_ascii_lowercase();
+        match cmd.as_str() {
+            "help" | "h" | "?" | "？" if raw_rest.is_empty() => Some(PercentCommand::Help),
+            "status" | "s" | "ls" if raw_rest.is_empty() => Some(PercentCommand::Status),
+            "stop" | "abort" | "cancel" if raw_rest.is_empty() => Some(PercentCommand::Stop),
+            "todos" | "t" if raw_rest.is_empty() => Some(PercentCommand::Todos),
+            "web" | "console" if raw_rest.is_empty() => Some(PercentCommand::Web),
+            "brief" | "daily" if raw_rest.is_empty() => Some(PercentCommand::Brief),
+            "todo" | "task" => Some(PercentCommand::Todo(raw_rest.to_string())),
+            "check" | "inspect" => Some(PercentCommand::Check(raw_rest.to_string())),
+            "learn" | "mem" => Some(PercentCommand::Learn(raw_rest.to_string())),
+            "new" | "spawn" => Some(PercentCommand::New(raw_rest.to_string())),
+            _ => None,
+        }
+    }
+
+    /// True for commands restricted strictly to the verified Owner (`from_owner == true`).
+    pub fn is_owner_only(&self) -> bool {
+        !matches!(self, PercentCommand::Help)
+    }
+
+    /// True for commands served directly by the Rust daemon in <200ms (zero LLM tokens).
+    pub fn is_fast_path(&self) -> bool {
+        matches!(
+            self,
+            PercentCommand::Help
+                | PercentCommand::Status
+                | PercentCommand::Stop
+                | PercentCommand::Todos
+                | PercentCommand::Web
+        )
+    }
+
+    /// True when the command's output contains private device/session/workspace details
+    /// that must be redirected to Owner DM when invoked by Owner inside a group channel.
+    pub fn has_sensitive_output(&self) -> bool {
+        matches!(
+            self,
+            PercentCommand::Status
+                | PercentCommand::Todos
+                | PercentCommand::Web
+                | PercentCommand::Brief
+                | PercentCommand::Check(_)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,5 +1027,55 @@ mod tests {
         assert_eq!(ThreadCommand::parse("approve ask123"), None);
         assert_eq!(ThreadCommand::parse("!unknown"), None);
         assert_eq!(ThreadCommand::parse("!approve a b"), None);
+    }
+
+    #[test]
+    fn percent_command_parses_ascii_and_fullwidth_and_enforces_boundaries() {
+        assert_eq!(PercentCommand::parse("%help"), Some(PercentCommand::Help));
+        assert_eq!(PercentCommand::parse("％Help"), Some(PercentCommand::Help));
+        assert_eq!(PercentCommand::parse("％？"), Some(PercentCommand::Help));
+        assert_eq!(
+            PercentCommand::parse("%status"),
+            Some(PercentCommand::Status)
+        );
+        assert_eq!(PercentCommand::parse("%s"), Some(PercentCommand::Status));
+        assert_eq!(PercentCommand::parse("%stop"), Some(PercentCommand::Stop));
+        assert_eq!(PercentCommand::parse("%todos"), Some(PercentCommand::Todos));
+        assert_eq!(PercentCommand::parse("%web"), Some(PercentCommand::Web));
+        assert_eq!(PercentCommand::parse("%brief"), Some(PercentCommand::Brief));
+        assert_eq!(
+            PercentCommand::parse("%todo 补齐网关单测"),
+            Some(PercentCommand::Todo("补齐网关单测".into()))
+        );
+        assert_eq!(
+            PercentCommand::parse("％learn 回复一律结论先行"),
+            Some(PercentCommand::Learn("回复一律结论先行".into()))
+        );
+        assert_eq!(
+            PercentCommand::parse("%check api-gateway"),
+            Some(PercentCommand::Check("api-gateway".into()))
+        );
+        assert_eq!(
+            PercentCommand::parse("%new ~/work/app fix retry"),
+            Some(PercentCommand::New("~/work/app fix retry".into()))
+        );
+
+        // Mid-sentence percentages and bare prefix must never trigger.
+        assert_eq!(PercentCommand::parse("完成了 50%"), None);
+        assert_eq!(PercentCommand::parse("%"), None);
+        assert_eq!(PercentCommand::parse("%unknown"), None);
+        assert_eq!(PercentCommand::parse("%status extra"), None);
+
+        // Policy flags
+        assert!(!PercentCommand::Help.is_owner_only());
+        assert!(PercentCommand::Status.is_owner_only());
+        assert!(PercentCommand::Status.is_fast_path());
+        assert!(PercentCommand::Status.has_sensitive_output());
+        assert!(PercentCommand::Todo("x".into()).is_owner_only());
+        assert!(!PercentCommand::Todo("x".into()).is_fast_path());
+        assert!(!PercentCommand::Todo("x".into()).has_sensitive_output());
+        assert!(PercentCommand::Learn("x".into()).is_owner_only());
+        assert!(!PercentCommand::Learn("x".into()).has_sensitive_output());
+        assert!(PercentCommand::Brief.has_sensitive_output());
     }
 }

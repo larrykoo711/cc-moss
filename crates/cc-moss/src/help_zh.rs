@@ -399,10 +399,12 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "moss progress",
         "",
-        "更新 Slack 原生加载状态栏（--status）或在当前线程发送真人中途进展（--say）",
+        "更新 Slack 原生加载状态栏（--status）、结构化进度卡（--plan/--task）或当前线程真人中途进展（--say）",
     ),
     ("moss progress", "status", "展示在 Slack 原生加载状态栏里的简短进度文字（不发聊天气泡）"),
     ("moss progress", "say", "以自然口吻发到当前 Slack 线程的阶段性发现"),
+    ("moss progress", "plan", "结构化任务进度卡的总标题（可搭配多个 --task，Slack 实时折叠展示）"),
+    ("moss progress", "task", "进度卡中的单个步骤，格式 <id>:<pending|in_progress|complete|error>:<标题>，可重复传参"),
     ("moss progress", "channel", "显式指定目标 Slack 频道或 DM ID（默认自动匹配当前回合）"),
     ("moss progress", "thread", "显式指定目标 Slack 父线程时间戳 thread_ts（默认自动匹配当前回合）"),
     ("moss progress", "json", "机器可读的输出（schema 1）"),

@@ -38,6 +38,13 @@ pub const ACTIVE_TARGET_FILE: &str = "active-slack-target.json";
 /// kept separate from daemon-owned `turn-progress.json` to eliminate RMW races.
 pub const AGENT_STATUS_FILE: &str = "agent-status.json";
 
+/// Structured multi-step plan sidecar (`<worker_home>/turn-plan.json`) rendered as
+/// Slack's collapsible Block Kit `plan` + `task_card` widget during active turns.
+pub const TURN_PLAN_FILE: &str = "turn-plan.json";
+
+/// Maximum tasks kept inside one live `turn-plan.json` (matches Slack's UI cap).
+pub const MAX_PLAN_TASKS: usize = 10;
+
 /// Real directory inside `<worker_home>/` holding agent-authored mid-turn Slack messages.
 pub const PROGRESS_SAY_DIR: &str = "progress-say";
 
@@ -181,6 +188,55 @@ pub fn abort_path(home: &Path) -> PathBuf {
 
 pub fn active_target_path(home: &Path) -> PathBuf {
     home.join(ACTIVE_TARGET_FILE)
+}
+
+/// One task row persisted in `<home>/turn-plan.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTaskRecord {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// Structured live execution plan persisted to `<home>/turn-plan.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnPlan {
+    pub schema: u32,
+    pub msg_id: String,
+    pub updated_at_ms: i64,
+    pub title: String,
+    #[serde(default)]
+    pub tasks: Vec<PlanTaskRecord>,
+}
+
+pub fn turn_plan_path(home: &Path) -> PathBuf {
+    home.join(TURN_PLAN_FILE)
+}
+
+/// Atomically persist `<home>/turn-plan.json` (`0o600`, symlink-safe).
+pub fn write_turn_plan(home: &Path, plan: &TurnPlan) -> io::Result<()> {
+    write_json_atomic(home, TURN_PLAN_FILE, plan)
+}
+
+/// Read `<home>/turn-plan.json` (rejecting symlinks and non-regular files).
+pub fn read_turn_plan(home: &Path) -> Option<TurnPlan> {
+    read_json_regular(&turn_plan_path(home))
+}
+
+/// Remove `<home>/turn-plan.json` only if it matches `msg_id` (or unconditionally when `None`).
+pub fn clear_turn_plan(home: &Path, msg_id: Option<&str>) {
+    if let Some(expected) = msg_id {
+        if let Some(cur) = read_turn_plan(home) {
+            if cur.msg_id != expected {
+                return;
+            }
+        }
+    }
+    let _ = super::remove(&turn_plan_path(home));
 }
 
 pub fn agent_status_path(home: &Path) -> PathBuf {
@@ -731,5 +787,29 @@ mod tests {
         );
         assert_eq!(msgs[0], "核对发布配置中…");
         assert!(msgs.len() >= 2 && msgs.len() <= 10);
+    }
+
+    #[test]
+    fn turn_plan_roundtrips_and_clears_only_matching_msg_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = TurnPlan {
+            schema: PROGRESS_SCHEMA,
+            msg_id: "m1".into(),
+            updated_at_ms: 1_796_695_000_000,
+            title: "排查延迟".into(),
+            tasks: vec![PlanTaskRecord {
+                task_id: "s1".into(),
+                title: "核查状态".into(),
+                status: "in_progress".into(),
+                details: Some("正在读日志".into()),
+                output: None,
+            }],
+        };
+        write_turn_plan(dir.path(), &plan).unwrap();
+        assert_eq!(read_turn_plan(dir.path()), Some(plan));
+        clear_turn_plan(dir.path(), Some("other"));
+        assert!(read_turn_plan(dir.path()).is_some());
+        clear_turn_plan(dir.path(), Some("m1"));
+        assert_eq!(read_turn_plan(dir.path()), None);
     }
 }

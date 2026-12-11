@@ -38,9 +38,27 @@ export interface SessionAgentNodeData extends Record<string, unknown> {
   dimmed: boolean
 }
 
+export const ACTIVE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000
+
+export function hasSessionActiveTasks(session: TeamSessionNode): boolean {
+  const t = session.active_tasks
+  return Boolean(t && (t.background > 0 || t.cron > 0 || t.subagent > 0))
+}
+
+export function isSessionRecentlyActive(session: TeamSessionNode, nowMs: number = Date.now()): boolean {
+  if (session.last_active_at_ms > 0 && nowMs - session.last_active_at_ms <= ACTIVE_WINDOW_MS) {
+    return true
+  }
+  return (
+    session.status === 'running' &&
+    (session.busy || Boolean(session.attention) || hasSessionActiveTasks(session))
+  )
+}
+
 export interface OrphanPoolNodeData extends Record<string, unknown> {
   kind: 'orphanPool'
   count: number
+  totalUnmanaged: number
   runningCount: number
   highlighted: boolean
   dimmed: boolean
@@ -74,7 +92,7 @@ export type TopologyNode = Node<TopologyNodeData>
 export const NODE_DIMENSIONS = {
   owner: { width: 240, height: 78 },
   moss: { width: 280, height: 112 },
-  session: { width: 274, height: 142 },
+  session: { width: 274, height: 152 },
   orphanPool: { width: 320, height: 54 },
   slackChannel: { width: 236, height: 96 },
   slackColleague: { width: 216, height: 78 },
@@ -88,10 +106,11 @@ function freshDim(kind: TopologyNodeData['kind']): { width: number; height: numb
 export interface BuildTopologyGraphOptions {
   data: TeamTopologyResponse
   scope: TopologyScope
-  runningOnly: boolean
+  activeOnly: boolean
   searchQuery: string
   enrollingSlotIds: ReadonlySet<string>
   onQuickEnroll: (slotId: string) => void
+  nowMs?: number
 }
 
 export interface BuiltTopologyGraph {
@@ -135,10 +154,11 @@ const SLACK_COLLEAGUE_GAP_Y = 18
 export function buildTopologyGraph({
   data,
   scope,
-  runningOnly,
+  activeOnly,
   searchQuery,
   enrollingSlotIds,
   onQuickEnroll,
+  nowMs = Date.now(),
 }: BuildTopologyGraphOptions): BuiltTopologyGraph {
   const q = searchQuery.trim().toLowerCase()
   const hasQuery = q.length > 0
@@ -229,7 +249,7 @@ export function buildTopologyGraph({
 
   // Partition local sessions: managed (enrolled) vs unmanaged (orphan pool)
   const visibleSessions = includeLocal
-    ? data.nodes.filter((n) => (runningOnly ? n.status === 'running' : true))
+    ? data.nodes.filter((n) => (activeOnly ? isSessionRecentlyActive(n, nowMs) : true))
     : []
 
   const sessionBySlot = new Map<string, TeamSessionNode>()
@@ -429,10 +449,25 @@ export function buildTopologyGraph({
     }
   }
 
-  // Unmanaged / Orphan Pool Zone: ONE header hub linked directly from moss-kube + 4-column grid
+  // Unmanaged / Orphan Pool Zone: ONE large dashed container box wrapping all stray sessions
+  // with ZERO edge from moss-kube (stray sessions are outside the managed org tree!).
   if (includeLocal && unmanagedSessions.length > 0) {
+    const ORPHAN_HEADER_H = 54
+    const ORPHAN_PAD_X = 22
+    const ORPHAN_PAD_BOTTOM = 22
+    const ORPHAN_HEADER_GAP = 14
+
+    const cols = Math.min(GRID_COLUMNS, unmanagedSessions.length)
+    const rows = Math.ceil(unmanagedSessions.length / cols)
+    const cardW = NODE_DIMENSIONS.session.width
+    const cardH = NODE_DIMENSIONS.session.height
+    const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
+    const gridH = rows * cardH + (rows - 1) * GRID_GAP_Y
+    const boxW = Math.max(420, gridW + ORPHAN_PAD_X * 2)
+    const boxH = ORPHAN_HEADER_H + ORPHAN_HEADER_GAP + gridH + ORPHAN_PAD_BOTTOM
+
     const poolY = cursorY + SECTION_GAP_Y
-    const poolX = Math.round(anchorCenterX - NODE_DIMENSIONS.orphanPool.width / 2)
+    const poolX = Math.round(anchorCenterX - boxW / 2)
     const poolRunning = unmanagedSessions.filter((s) => s.status === 'running').length
     const poolId = 'orphan-pool'
     nodePosById.set(poolId, { x: poolX, y: poolY })
@@ -440,51 +475,42 @@ export function buildTopologyGraph({
       id: poolId,
       type: 'orphanPool',
       position: { x: poolX, y: poolY },
+      width: boxW,
+      height: boxH,
+      style: { width: boxW, height: boxH },
+      zIndex: 0,
       draggable: false,
-      selectable: false,
+      selectable: true,
       data: {
         kind: 'orphanPool',
         count: unmanagedSessions.length,
+        totalUnmanaged: data.stats.unmanaged,
         runningCount: poolRunning,
         highlighted: false,
         dimmed: hasQuery && matchedNodeIds.length > 0,
       },
     })
-    structuralEdges.push({
-      id: 'edge:moss->orphan-pool',
-      source: 'moss-kube',
-      target: poolId,
-      sourceHandle: 'bottom',
-      targetHandle: 'top',
-      type: 'smoothstep',
-      label: '游离 · 待收编',
-      labelStyle: {
-        fill: 'var(--amber-ink)',
-        fontSize: 10.5,
-        fontWeight: 600,
-      },
-      labelBgStyle: {
-        fill: 'var(--amber-soft)',
-        stroke: 'var(--amber-border)',
-        strokeWidth: 1,
-      },
-      labelBgPadding: [8, 3],
-      labelBgBorderRadius: 8,
-      style: {
-        stroke: 'var(--amber)',
-        strokeWidth: 1.6,
-        strokeDasharray: '4 4',
-      },
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        color: 'var(--amber)',
-        width: 13,
-        height: 13,
-      },
-    })
 
-    const gridY = poolY + NODE_DIMENSIONS.orphanPool.height + 22
-    placeSessionGrid(unmanagedSessions, gridY)
+    const innerStartX = Math.round((boxW - gridW) / 2)
+    const innerStartY = ORPHAN_HEADER_H + ORPHAN_HEADER_GAP
+    unmanagedSessions.forEach((session, idx) => {
+      const col = idx % cols
+      const row = Math.floor(idx / cols)
+      const relX = innerStartX + col * (cardW + GRID_GAP_X)
+      const relY = innerStartY + row * (cardH + GRID_GAP_Y)
+      const id = sessionNodeId(session.slot_id)
+      nodePosById.set(id, { x: poolX + relX, y: poolY + relY })
+      nodes.push({
+        id,
+        type: 'session',
+        parentId: poolId,
+        extent: 'parent',
+        zIndex: 10,
+        position: { x: relX, y: relY },
+        data: makeSessionNodeData(session, id),
+      })
+    })
+    cursorY = poolY + boxH
   }
 
   // Slack Collaboration Wing: placed cleanly to the RIGHT of moss-kube when local sessions

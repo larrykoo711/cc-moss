@@ -23,6 +23,8 @@ use super::web::api_knowledge_contacts::{
 use super::web::api_overview_todos::{resolve_avatar_path, resolve_bot_display_name};
 
 pub const DM_POLICY_OWNER_ONLY_DEFLECT: &str = "owner_only_deflect";
+/// Sessions with activity within the last 3 days (72h) count as "active" in topology views.
+pub const TOPOLOGY_ACTIVE_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------- Topology Schema
 
@@ -68,6 +70,7 @@ pub struct TopologyNode {
     pub peer_count: usize,
     pub idle_for_secs: u64,
     pub last_active_at_ms: i64,
+    pub active_tasks: moss_core::active_tasks::ActiveTasks,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +110,7 @@ pub struct TopologyStats {
     pub total: usize,
     pub managed: usize,
     pub unmanaged: usize,
+    pub active: usize,
     pub running: usize,
     pub busy: usize,
     pub waiting: usize,
@@ -399,6 +403,12 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
         .map(|(s, _)| s.slot_id.as_str())
         .collect();
 
+    let probe_rows: Vec<(Status, Slot)> = active_slots
+        .iter()
+        .map(|(s, st)| (*st, (*s).clone()))
+        .collect();
+    let active_tasks_map = crate::reconcile::probe_active_tasks(&probe_rows, now);
+
     // Keep lateral links whose endpoints are both present in the active topology.
     let links: Vec<TopologyLink> = raw_links
         .into_iter()
@@ -472,7 +482,21 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
             0
         };
 
+        let active_tasks = active_tasks_map
+            .get(&slot.slot_id)
+            .copied()
+            .unwrap_or_default();
+        let has_live_tasks =
+            active_tasks.background > 0 || active_tasks.cron > 0 || active_tasks.subagent > 0;
+        let recently_active = (slot.last_active_at_ms > 0
+            && now.saturating_sub(slot.last_active_at_ms) <= TOPOLOGY_ACTIVE_WINDOW_MS)
+            || (eff_status == Status::Running
+                && (slot.busy || slot.attention.is_some() || has_live_tasks));
+
         stats.total += 1;
+        if recently_active {
+            stats.active += 1;
+        }
         if enrolled {
             stats.managed += 1;
         } else {
@@ -518,6 +542,7 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
             peer_count,
             idle_for_secs,
             last_active_at_ms: slot.last_active_at_ms,
+            active_tasks,
         });
     }
     nodes.sort_by(|a, b| {

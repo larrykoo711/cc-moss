@@ -818,7 +818,7 @@ enum MossCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Publish an agent-authored native Slack loading status (`--status`) or natural mid-turn update (`--say`).
+    /// Publish an agent-authored native Slack loading status (`--status`), mid-turn update (`--say`), or structured plan card (`--plan` / `--task`).
     Progress {
         /// Short natural status text rendered in Slack's native loading bar (no chat message).
         #[arg(long)]
@@ -826,6 +826,12 @@ enum MossCommand {
         /// Genuine mid-turn update posted in your own voice to the active Slack thread.
         #[arg(long)]
         say: Option<String>,
+        /// Optional title for a live collapsible Slack Block Kit `plan` card.
+        #[arg(long)]
+        plan: Option<String>,
+        /// Repeatable task step upsert formatted as `<id>:<pending|in_progress|complete|error>:<title>`.
+        #[arg(long = "task")]
+        tasks: Vec<String>,
         /// Optional explicit Slack channel/DM ID (`C...`/`G...`/`D...`); defaults to the active turn.
         #[arg(long)]
         channel: Option<String>,
@@ -2040,12 +2046,16 @@ fn main() -> std::process::ExitCode {
             MossCommand::Progress {
                 status,
                 say,
+                plan,
+                tasks,
                 channel,
                 thread,
                 json,
             } => cmd::progress::run(cmd::progress::ProgressArgs {
                 status,
                 say,
+                plan,
+                tasks,
                 channel,
                 thread,
                 json,

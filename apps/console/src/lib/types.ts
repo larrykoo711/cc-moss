@@ -345,6 +345,7 @@ export interface TeamTopologyResponse {
     total: number
     managed: number
     unmanaged: number
+    active?: number
     running: number
     busy: number
     waiting: number
@@ -375,6 +376,11 @@ export interface TeamSessionNode {
   peer_count: number
   idle_for_secs: number | null
   last_active_at_ms: number
+  active_tasks?: {
+    background: number
+    subagent: number
+    cron: number
+  }
 }
 
 export interface TeamPeerLink {
@@ -407,8 +413,7 @@ export interface TeamSlackColleague {
 }
 
 export interface TeamEnrollInput {
-  slot_id?: string
-  all_unmanaged?: boolean
+  slot_id: string
   parent_slot_id?: string | null
   org_role?: string | null
   team_group?: string | null

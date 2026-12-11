@@ -33,6 +33,8 @@ pub const ACTION_STEP_UP_DENY_PREFIX: &str = "moss_stepup_deny:";
 /// Action ID prefixes for in-flight stalled turn control cards (`[Keep waiting]` / `[Stop task]`).
 pub const ACTION_TURN_KEEP_PREFIX: &str = "moss_turn_keep:";
 pub const ACTION_TURN_ABORT_PREFIX: &str = "moss_turn_abort:";
+/// Action ID prefix for native Slack Agentic `feedback_buttons` (thumbs up / down).
+pub const ACTION_FEEDBACK_PREFIX: &str = "moss_feedback:";
 
 /// Modal callback & input IDs.
 pub const MODAL_CUSTOM_CALLBACK_ID: &str = "moss_ask_custom_modal";
@@ -2133,6 +2135,270 @@ pub fn parse_turn_control_interaction(payload: &Value) -> Option<TurnControlInte
     })
 }
 
+/// Parsed thumbs-up / thumbs-down callback from Slack's native `feedback_buttons` element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackFeedbackInteraction {
+    pub msg_id: String,
+    pub positive: bool,
+    pub user_id: String,
+    pub channel_id: Option<String>,
+    pub message_ts: Option<String>,
+    pub is_ext_shared_channel: bool,
+}
+
+/// Append a native Slack `context_actions` block containing `feedback_buttons` to `blocks`
+/// if within Slack's 50-block per-message cap.
+pub fn append_feedback_buttons_block(blocks: &mut Vec<Value>, msg_id: &str, zh: bool) {
+    if blocks.len() >= SLACK_MAX_BLOCKS_PER_MSG {
+        return;
+    }
+    let safe_id: String = msg_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if safe_id.is_empty() {
+        return;
+    }
+    let pos_text = if zh { "有帮助" } else { "Helpful" };
+    let neg_text = if zh { "需改进" } else { "Needs work" };
+    blocks.push(json!({
+        "type": "context_actions",
+        "elements": [
+            {
+                "type": "feedback_buttons",
+                "action_id": format!("{ACTION_FEEDBACK_PREFIX}{safe_id}"),
+                "positive_button": {
+                    "text": { "type": "plain_text", "text": pos_text },
+                    "value": format!("positive:{safe_id}"),
+                    "accessibility_label": pos_text
+                },
+                "negative_button": {
+                    "text": { "type": "plain_text", "text": neg_text },
+                    "value": format!("negative:{safe_id}"),
+                    "accessibility_label": neg_text
+                }
+            }
+        ]
+    }));
+}
+
+/// Standalone fail-closed parser for Slack `feedback_buttons` clicks (`moss_feedback:<msg_id>`).
+pub fn parse_feedback_interaction(payload: &Value) -> Option<SlackFeedbackInteraction> {
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return None;
+    }
+    let action = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let action_id = action.get("action_id").and_then(Value::as_str)?;
+    let suffix = action_id.strip_prefix(ACTION_FEEDBACK_PREFIX)?.trim();
+    if suffix.is_empty()
+        || suffix.len() > 64
+        || !suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+
+    let raw_val = action.get("value").and_then(Value::as_str)?.trim();
+    let (positive, val_id) = if let Some(id) = raw_val.strip_prefix("positive:") {
+        (true, id.trim())
+    } else if let Some(id) = raw_val.strip_prefix("negative:") {
+        (false, id.trim())
+    } else if raw_val == "positive" {
+        (true, suffix)
+    } else if raw_val == "negative" {
+        (false, suffix)
+    } else {
+        return None;
+    };
+    if val_id != suffix {
+        return None;
+    }
+
+    let user_id = payload
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let channel_id = payload
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let message_ts = payload
+        .get("message")
+        .and_then(|m| m.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let is_ext_shared_channel = payload
+        .get("is_ext_shared_channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("channel")
+            .and_then(|c| c.get("is_ext_shared"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    Some(SlackFeedbackInteraction {
+        msg_id: suffix.to_string(),
+        positive,
+        user_id,
+        channel_id,
+        message_ts,
+        is_ext_shared_channel,
+    })
+}
+
+/// Execution state for one task step inside a Slack Agentic `plan` / `task_card` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanTaskStatus {
+    Pending,
+    InProgress,
+    Complete,
+    Error,
+}
+
+impl PlanTaskStatus {
+    pub fn as_slack_str(self) -> &'static str {
+        match self {
+            PlanTaskStatus::Pending => "pending",
+            PlanTaskStatus::InProgress => "in_progress",
+            PlanTaskStatus::Complete => "complete",
+            PlanTaskStatus::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" | "queued" => Some(PlanTaskStatus::Pending),
+            "in_progress" | "running" | "working" | "doing" => Some(PlanTaskStatus::InProgress),
+            "complete" | "completed" | "done" | "ok" => Some(PlanTaskStatus::Complete),
+            "error" | "failed" | "fail" => Some(PlanTaskStatus::Error),
+            _ => None,
+        }
+    }
+}
+
+/// One step rendered inside a Slack Block Kit `plan` or standalone `task_card`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTask {
+    pub task_id: String,
+    pub title: String,
+    pub status: PlanTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// Render a Slack native Block Kit `task_card` block (sanitized and clipped).
+pub fn render_task_card_block(task: &PlanTask) -> Value {
+    let safe_id: String = task
+        .task_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let task_id = if safe_id.is_empty() {
+        "step-1".to_string()
+    } else {
+        safe_id
+    };
+    let clean_title = clip(&sanitize_outbound(&task.title), 140);
+    let mut card = json!({
+        "type": "task_card",
+        "task_id": task_id,
+        "title": clean_title,
+        "status": task.status.as_slack_str(),
+    });
+    if let Some(details) = task
+        .details
+        .as_deref()
+        .map(sanitize_outbound)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        card["details"] = json!({
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [{ "type": "text", "text": clip(&details, 400) }]
+            }]
+        });
+    }
+    if let Some(output) = task
+        .output
+        .as_deref()
+        .map(sanitize_outbound)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        card["output"] = json!({
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [{ "type": "text", "text": clip(&output, 400) }]
+            }]
+        });
+    }
+    card
+}
+
+/// Render a Slack native Block Kit collapsible `plan` block containing up to 10 `task_card` steps.
+pub fn render_plan_block(title: &str, tasks: &[PlanTask]) -> Value {
+    let clean_title = clip(&sanitize_outbound(title), 140);
+    let rendered_tasks: Vec<Value> = tasks.iter().take(10).map(render_task_card_block).collect();
+    json!({
+        "type": "plan",
+        "title": clean_title,
+        "tasks": rendered_tasks,
+    })
+}
+
+/// Plain mrkdwn fallback when a Slack workspace rejects native `plan` blocks (`invalid_blocks`).
+pub fn render_plan_fallback_mrkdwn(title: &str, tasks: &[PlanTask]) -> String {
+    let clean_title = clip(&sanitize_outbound(title), 140);
+    let mut lines = vec![format!("*{clean_title}*")];
+    for t in tasks.iter().take(10) {
+        let marker = match t.status {
+            PlanTaskStatus::Pending => "○",
+            PlanTaskStatus::InProgress => "◐",
+            PlanTaskStatus::Complete => "●",
+            PlanTaskStatus::Error => "✕",
+        };
+        let label = clip(&sanitize_outbound(&t.title), 140);
+        if let Some(detail) = t
+            .details
+            .as_deref()
+            .map(sanitize_outbound)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("{marker} {label} — {}", clip(&detail, 120)));
+        } else {
+            lines.push(format!("{marker} {label}"));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3221,5 +3487,73 @@ mod tests {
             }]
         });
         assert_eq!(parse_turn_control_interaction(&empty_suffix), None);
+    }
+
+    #[test]
+    fn feedback_buttons_render_and_parse_fail_closed() {
+        let mut blocks = Vec::new();
+        append_feedback_buttons_block(&mut blocks, "1796695000000-fb1", true);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "context_actions");
+        assert_eq!(blocks[0]["elements"][0]["type"], "feedback_buttons");
+        assert_eq!(
+            blocks[0]["elements"][0]["action_id"],
+            format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb1")
+        );
+
+        let pos_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": "1733000002.000100" },
+            "actions": [{
+                "action_id": format!("{ACTION_FEEDBACK_PREFIX}1796695000000-fb1"),
+                "value": "positive:1796695000000-fb1"
+            }]
+        });
+        let parsed = parse_feedback_interaction(&pos_payload).unwrap();
+        assert_eq!(parsed.msg_id, "1796695000000-fb1");
+        assert!(parsed.positive);
+
+        let mismatched = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "actions": [{
+                "action_id": format!("{ACTION_FEEDBACK_PREFIX}id-a"),
+                "value": "negative:id-b"
+            }]
+        });
+        assert_eq!(parse_feedback_interaction(&mismatched), None);
+    }
+
+    #[test]
+    fn plan_and_task_card_blocks_render_and_fallback_cleanly() {
+        let tasks = vec![
+            PlanTask {
+                task_id: "s1".into(),
+                title: "核查日志".into(),
+                status: PlanTaskStatus::Complete,
+                details: Some("确认连接正常".into()),
+                output: None,
+            },
+            PlanTask {
+                task_id: "s2".into(),
+                title: "跑回归测试".into(),
+                status: PlanTaskStatus::InProgress,
+                details: None,
+                output: None,
+            },
+        ];
+        let plan = render_plan_block("排查同步延迟", &tasks);
+        assert_eq!(plan["type"], "plan");
+        assert_eq!(plan["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["tasks"][0]["type"], "task_card");
+        assert_eq!(plan["tasks"][0]["status"], "complete");
+        assert_eq!(plan["tasks"][1]["status"], "in_progress");
+
+        let fallback = render_plan_fallback_mrkdwn("排查同步延迟", &tasks);
+        assert!(fallback.contains("*排查同步延迟*"));
+        assert!(fallback.contains("● 核查日志"));
+        assert!(fallback.contains("◐ 跑回归测试"));
     }
 }

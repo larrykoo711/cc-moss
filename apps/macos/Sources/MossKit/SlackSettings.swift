@@ -477,6 +477,7 @@ public enum SlackManifestFallback {
       app_level_token_rotation_enabled: false
       event_subscriptions:
         bot_events:
+          - agent_session_stopped
           - app_mention
           - assistant_thread_context_changed
           - assistant_thread_started

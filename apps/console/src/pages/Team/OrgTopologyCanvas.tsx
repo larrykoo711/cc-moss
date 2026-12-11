@@ -4,8 +4,7 @@ import '../../styles/react-flow-theme.css'
 import {
   RiFocus3Line,
   RiLayoutGridLine,
-  RiPlayCircleLine,
-  RiUserAddLine,
+  RiPulseLine,
 } from '@remixicon/react'
 import {
   Background,
@@ -21,6 +20,7 @@ import {
   type Node,
 } from '@xyflow/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import {
   AdaptiveTabSwitch,
   HeaderSearch,
@@ -33,6 +33,7 @@ import type { TeamTopologyResponse } from '../../lib/types'
 import { NodeInspectorDrawer } from './NodeInspectorDrawer'
 import {
   buildTopologyGraph,
+  isSessionRecentlyActive,
   type TopologyNode,
   type TopologyScope,
 } from './topologyLayout'
@@ -43,7 +44,7 @@ export interface OrgTopologyCanvasProps {
   mutating: boolean
   enrollingSlotIds: ReadonlySet<string>
   onEnroll: (slotId: string) => Promise<void>
-  onEnrollAllUnmanaged: () => Promise<void>
+  onEnrollSelected: (slotIds: string[]) => Promise<void>
   onUnenroll: (slotId: string) => Promise<void>
   onUpdateMember: (payload: {
     slot_id: string
@@ -94,7 +95,7 @@ function OrgTopologyCanvasInner({
   mutating,
   enrollingSlotIds,
   onEnroll,
-  onEnrollAllUnmanaged,
+  onEnrollSelected,
   onUnenroll,
   onUpdateMember,
   onAddLink,
@@ -102,7 +103,7 @@ function OrgTopologyCanvasInner({
 }: Readonly<OrgTopologyCanvasProps>) {
   const { fitView } = useReactFlow()
   const [scope, setScope] = useState<TopologyScope>('all')
-  const [runningOnly, setRunningOnly] = useState(true)
+  const [activeOnly, setActiveOnly] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
@@ -121,12 +122,17 @@ function OrgTopologyCanvasInner({
       buildTopologyGraph({
         data,
         scope,
-        runningOnly,
+        activeOnly,
         searchQuery,
         enrollingSlotIds,
         onQuickEnroll: handleQuickEnroll,
       }),
-    [data, scope, runningOnly, searchQuery, enrollingSlotIds, handleQuickEnroll],
+    [data, scope, activeOnly, searchQuery, enrollingSlotIds, handleQuickEnroll],
+  )
+
+  const activeCount = useMemo(
+    () => data.stats.active ?? data.nodes.filter((n) => isSessionRecentlyActive(n)).length,
+    [data.stats.active, data.nodes],
   )
 
   const [nodes, setNodes, onNodesChange] = useNodesState<TopologyNode>(built.nodes)
@@ -135,13 +141,13 @@ function OrgTopologyCanvasInner({
   const prevStructureKeyRef = useRef<string>('')
   const structureKey = useMemo(() => {
     const ids = built.nodes.map((n) => n.id).join('|')
-    return `${scope}:${runningOnly}:${layoutVersion}:${ids}`
-  }, [built.nodes, scope, runningOnly, layoutVersion])
+    return `${scope}:${activeOnly}:${layoutVersion}:${ids}`
+  }, [built.nodes, scope, activeOnly, layoutVersion])
 
   useEffect(() => {
-    setNodes(built.nodes)
+    setNodes(built.nodes.map((n) => ({ ...n, position: { ...n.position } })))
     setEdges(built.edges)
-  }, [built.nodes, built.edges, setNodes, setEdges])
+  }, [built.nodes, built.edges, layoutVersion, setNodes, setEdges])
 
   // Auto-fit when graph structure / scope / manual relayout changes
   useEffect(() => {
@@ -169,8 +175,14 @@ function OrgTopologyCanvasInner({
   }, [firstMatchId, searchQuery, fitView])
 
   const handleRelayout = useCallback(() => {
+    setNodes(built.nodes.map((n) => ({ ...n, position: { ...n.position } })))
+    setEdges(built.edges)
     setLayoutVersion((v) => v + 1)
-  }, [])
+    window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.16, duration: 280, maxZoom: 1.1 })
+    })
+    toast.success('已重新整理拓扑布局')
+  }, [built.nodes, built.edges, setNodes, setEdges, fitView])
 
   const handleFitView = useCallback(() => {
     void fitView({ padding: 0.16, duration: 280, maxZoom: 1.15 })
@@ -216,20 +228,22 @@ function OrgTopologyCanvasInner({
             className="w-fit min-w-0 max-w-full"
           />
 
-          <button
-            type="button"
-            aria-pressed={runningOnly}
-            onClick={() => setRunningOnly((v) => !v)}
-            className={[
-              'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
-              runningOnly
-                ? 'border-moss-border bg-moss-soft text-moss-ink'
-                : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
-            ].join(' ')}
-          >
-            <RiPlayCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>仅运行中</span>
-          </button>
+          <MossTooltip content="仅展示最近 3 天内有消息交互，或正在忙碌/含后台与定时任务的活跃会话">
+            <button
+              type="button"
+              aria-pressed={activeOnly}
+              onClick={() => setActiveOnly((v) => !v)}
+              className={[
+                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
+                activeOnly
+                  ? 'border-moss-border bg-moss-soft text-moss-ink'
+                  : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
+              ].join(' ')}
+            >
+              <RiPulseLine className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>活跃中</span>
+            </button>
+          </MossTooltip>
         </div>
 
         <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
@@ -242,22 +256,7 @@ function OrgTopologyCanvasInner({
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {data.stats.unmanaged > 0 && (
-              <MossTooltip content={`一键将全部 ${data.stats.unmanaged} 个游离会话收编至 moss-kube`}>
-                <button
-                  type="button"
-                  disabled={mutating}
-                  onClick={() => void onEnrollAllUnmanaged()}
-                  className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <RiUserAddLine className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span className="hidden sm:inline">一键收编 ({data.stats.unmanaged})</span>
-                  <span className="sm:hidden">收编 {data.stats.unmanaged}</span>
-                </button>
-              </MossTooltip>
-            )}
-
-            <MossTooltip content="按 Dagre 层级树重新自动排版">
+            <MossTooltip content="重置手动拖拽位置并按层级树重新自动排版">
               <button
                 type="button"
                 aria-label="整理布局"
@@ -297,6 +296,9 @@ function OrgTopologyCanvasInner({
             游离 {data.stats.unmanaged}
           </StatusPill>
           <StatusPill tone="neutral" size="xs" mono>
+            活跃 {activeCount}
+          </StatusPill>
+          <StatusPill tone="neutral" size="xs" mono>
             运行中 {data.stats.running}
           </StatusPill>
           <StatusPill tone={data.stats.busy > 0 ? 'primary' : 'neutral'} size="xs" mono dot={data.stats.busy > 0} pulse={data.stats.busy > 0}>
@@ -327,10 +329,10 @@ function OrgTopologyCanvasInner({
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span
-              className="h-0 w-4 border-t-[1.5px] border-dotted border-amber"
+              className="h-3 w-4 rounded-[3px] border border-dashed border-amber bg-amber-soft/45"
               aria-hidden="true"
             />
-            <span>游离待收编</span>
+            <span>游离待收编区</span>
           </span>
         </div>
       </div>
@@ -379,6 +381,7 @@ function OrgTopologyCanvasInner({
         onClose={() => setSelectedNodeId(null)}
         onSelectNode={handleSelectNode}
         onEnroll={onEnroll}
+        onEnrollSelected={onEnrollSelected}
         onUnenroll={onUnenroll}
         onUpdateMember={onUpdateMember}
         onAddLink={onAddLink}

@@ -76,15 +76,26 @@ waste startup or first-turn tool calls re-reading them unless you suspect a live
 - **Quick requests (`< ~45s`, no repo mutations or builds)**: answer directly; Slack's native loading bar handles
   short waits automatically with zero chat clutter.
 - **Medium direct work (`30s–2m`)**: keep the native Slack loading bar informative in your own words via
-  `cc-moss moss progress --status "<short natural status>"` (zero chat bubble spam). Only use
-  `cc-moss moss progress --say "<genuine midway finding>"` when you actually uncovered something useful partway
-  through — never send empty filler.
+  `cc-moss moss progress --status "<short natural status>"` (zero chat bubble spam). For genuine multi-step
+  investigations or cross-session tasks, publish a compact live progress card via
+  `cc-moss moss progress --plan "<标题>" --task t1:in_progress:<步骤> --task t2:pending:<下一步>` and update
+  existing `<id>` rows as steps finish (never spam cards for simple Q&A; keep group-channel titles free of
+  local paths, slot IDs, or secrets). Only use `cc-moss moss progress --say "<genuine midway finding>"` when
+  you actually uncovered something useful partway through — never send empty filler.
 - **Heavy work (`> ~45s`, coding, multi-file edits, builds, deep research, or big reports)**: immediately hand it
   off to a teammate session via `cc-moss moss act new|send|restore --origin-channel <cid> --origin-thread <ts> --summary "..."`
   (add `--wait` to confirm dispatch; read `channel:` and `thread:` from the inbound Slack header). Reply in **one
   short natural human line** so your main chat immediately returns to idle (e.g. "好，我让那边先去跑排查，出结果第一时间同步你。" /
   "行，我找人跟一下这块的改动，弄完给你看。"). When the teammate finishes, cc-moss hands the result back to you as
   `[同事交接]` so you can summarize it naturally in your own voice into that exact Slack thread.
+- **Slack `%` Commands & Feedback Signals**:
+  - Fast-path commands (`%help`, `%status`, `%todos`, `%stop`, `%web`) are answered directly by the daemon.
+  - Orchestration dispatches (`[Slack %todo ...]`, `[Slack %brief ...]`, `[Slack %check ...]`, `[Slack %learn ...]`,
+    `[Slack %new ...]`) arrive directly from the Owner: execute concisely without echoing internal scaffolding.
+    For `[Slack %learn ...]`, distill and deduplicate the durable preference into `USER.md` (via
+    `cc-moss moss profile user --from <draft>`) or `memory/` and confirm in one short line.
+  - Substantive Slack replies stream natively and carry thumbs-up/down buttons; Owner feedback is recorded in
+    `feedback-log.jsonl` (Owner DM only) so you can calibrate brevity and detail over time.
 
 ## Read-Only Subtasks
 

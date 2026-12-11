@@ -142,6 +142,12 @@ pub struct SlaTracker {
     /// (cleared automatically when forward progress resumes or the user clicks Keep Waiting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_card_sent_at_ms: Option<i64>,
+    /// Slack `ts` of the live Block Kit `plan` card posted for this turn (updated in place).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_msg_ts: Option<String>,
+    /// Last `TurnPlan.updated_at_ms` rendered to Slack (prevents redundant `chat.update`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_updated_at_ms: Option<i64>,
 }
 
 impl SlaTracker {
@@ -157,6 +163,8 @@ impl SlaTracker {
             last_progress_seen_ms: queued_at_ms,
             observed_dispatched: false,
             stall_card_sent_at_ms: None,
+            plan_msg_ts: None,
+            plan_updated_at_ms: None,
         }
     }
 }

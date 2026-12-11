@@ -238,34 +238,35 @@ export function TeamPage({
     [syncAfterMutation],
   )
 
-  const handleEnrollAllUnmanaged = useCallback(async () => {
-    if (!topology) return
-    const unmanaged = topology.nodes.filter((n) => !n.enrolled)
-    if (unmanaged.length === 0) return
+  const handleEnrollSelected = useCallback(
+    async (slotIds: string[]) => {
+      if (slotIds.length === 0) return
 
-    setMutating(true)
-    setEnrollingSlotIds(new Set(unmanaged.map((n) => n.slot_id)))
-    try {
-      const results = await Promise.allSettled(
-        unmanaged.map((n) => api.teamEnroll({ slot_id: n.slot_id })),
-      )
-      const succeeded = results.filter((r) => r.status === 'fulfilled').length
-      const failed = results.length - succeeded
-      await loadTopology({ silent: true })
-      if (failed === 0) {
-        toast.success(`已一键收编全部 ${succeeded} 个游离会话`)
-      } else {
-        toast.warning(`已收编 ${succeeded} 个会话，${failed} 个失败`)
+      setMutating(true)
+      setEnrollingSlotIds(new Set(slotIds))
+      try {
+        const results = await Promise.allSettled(
+          slotIds.map((slot_id) => api.teamEnroll({ slot_id })),
+        )
+        const succeeded = results.filter((r) => r.status === 'fulfilled').length
+        const failed = results.length - succeeded
+        await loadTopology({ silent: true })
+        if (failed === 0) {
+          toast.success(`已收编所选的 ${succeeded} 个游离会话`)
+        } else {
+          toast.warning(`已收编 ${succeeded} 个会话，${failed} 个失败`)
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '批量收编失败')
+      } finally {
+        if (mountedRef.current) {
+          setMutating(false)
+          setEnrollingSlotIds(new Set())
+        }
       }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '批量收编失败')
-    } finally {
-      if (mountedRef.current) {
-        setMutating(false)
-        setEnrollingSlotIds(new Set())
-      }
-    }
-  }, [topology, loadTopology])
+    },
+    [loadTopology],
+  )
 
   const handleUnenroll = useCallback(
     async (slotId: string) => {
@@ -538,7 +539,7 @@ export function TeamPage({
         mutating={mutating}
         enrollingSlotIds={enrollingSlotIds}
         onEnroll={handleEnroll}
-        onEnrollAllUnmanaged={handleEnrollAllUnmanaged}
+        onEnrollSelected={handleEnrollSelected}
         onUnenroll={handleUnenroll}
         onUpdateMember={handleUpdateMember}
         onAddLink={handleAddLink}

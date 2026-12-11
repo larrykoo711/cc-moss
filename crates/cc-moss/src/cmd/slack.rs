@@ -24,14 +24,16 @@ use moss_core::daemon::{self as core_daemon, Paths};
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive;
+use moss_core::registry::Registry;
 use moss_core::skills_user::{self, ProposalStatus};
 use moss_core::slack::api::{
-    AuthTestResponse, CanvasCreateResponse, CompleteUploadFile, CompleteUploadRequest,
-    HttpSlackApi, PostMessageRequest, SlackApi, SlackApiError, UpdateMessageRequest, UploadComment,
+    AppendStreamRequest, AuthTestResponse, CanvasCreateResponse, CompleteUploadFile,
+    CompleteUploadRequest, HttpSlackApi, PostMessageRequest, SlackApi, SlackApiError,
+    StartStreamRequest, StopStreamRequest, SuggestedPrompt, UpdateMessageRequest, UploadComment,
 };
 use moss_core::slack::blockkit::{
-    self, ResolvedStatus, SlackAskAction, SlackReplyButtonAction, SlackSkillAction,
-    StepUpInteraction,
+    self, PlanTask, PlanTaskStatus, ResolvedStatus, SlackAskAction, SlackFeedbackInteraction,
+    SlackReplyButtonAction, SlackSkillAction, StepUpInteraction,
 };
 use moss_core::slack::burst::{self, BurstBuffer, BurstItem, BurstKey};
 use moss_core::slack::canvas;
@@ -50,7 +52,8 @@ use moss_core::slack::response_sla::{
     self, ObservedTurnContext, PersistedPendingReply, SlaAction, SlaConfig, SlaLevel, SlaTracker,
 };
 use moss_core::slack::routing::{
-    self, ActiveThreadTracker, ChatKey, ExecutionPlane, OutboundVerdict, ThreadCommand, TurnOrigin,
+    self, ActiveThreadTracker, ChatKey, ExecutionPlane, OutboundVerdict, PercentCommand,
+    ThreadCommand, TurnOrigin,
 };
 use moss_core::slack::socket::{
     self, IdleAction, SessionExit, SocketEvent, SocketFrame, BACKOFF_MIN, WATCHDOG_TIMEOUT,
@@ -61,8 +64,9 @@ use moss_core::slack::step_up::{
 use moss_core::slack::{
     self, is_valid_app_token, is_valid_bot_token, redact_text, SlackStatus, STATUS_SCHEMA,
 };
-use moss_core::slot::{now_ms, rfc3339};
+use moss_core::slot::{now_ms, rfc3339, Status as SlotStatus};
 use moss_core::store_dir;
+use moss_core::todos::{TodoColumn, TodoStore};
 
 /// Maximum stdin JSON payload accepted by `cc-moss slack connect --stdin-json`.
 const MAX_CONNECT_STDIN_BYTES: usize = 64 * 1024;
@@ -2557,6 +2561,23 @@ fn handle_socket_frame_with_dm_guard(
                         .is_some_and(|owner| !owner.is_empty() && owner == user_id);
                     if is_owner && ch.starts_with('D') {
                         record_owner_dm_thread(paths, ch, ts);
+                        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                        let title = if zh { "快捷指令" } else { "Quick commands" };
+                        let prompts = owner_suggested_prompts(zh);
+                        // Per Slack `agent_view` spec: omit `thread_ts` (`None`) so prompts pin
+                        // cleanly at the top of the Messages tab instead of silently failing.
+                        if let Err(e) = api.assistant_threads_set_suggested_prompts(
+                            bot_token,
+                            ch,
+                            None,
+                            Some(title),
+                            &prompts,
+                        ) {
+                            log_daemon(
+                                paths,
+                                &format!("assistant.threads.setSuggestedPrompts ignored: {e}"),
+                            );
+                        }
                     }
                 }
                 return;
@@ -2751,6 +2772,40 @@ fn handle_socket_frame_with_dm_guard(
                     burst_state,
                     pushed_asks,
                     pending_replies,
+                );
+                return;
+            }
+
+            // Handle `%`-prefixed (and full-width `％`) Moss commands before Host kill-switch
+            // or burst buffering: fast-path Daemon commands reply in <200ms, orchestration
+            // commands dispatch immediately with Plane B DM-redirect privacy guard.
+            if let Some(pcmd) = PercentCommand::parse(&clean_text) {
+                if inbound.channel_kind == ChannelKind::Dm
+                    && from_owner
+                    && !matches!(pcmd, PercentCommand::Stop)
+                    && inbound
+                        .thread_ts
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    record_owner_dm_thread(paths, &inbound.channel_id, &reply_thread);
+                }
+                handle_percent_command(
+                    state,
+                    paths,
+                    api,
+                    bot_token,
+                    cfg,
+                    team_id,
+                    &inbound,
+                    &reply_thread,
+                    from_owner,
+                    pcmd,
+                    active_threads,
+                    burst_state,
+                    pushed_asks,
+                    pending_replies,
+                    owner_dm_cache,
                 );
                 return;
             }
@@ -2977,6 +3032,11 @@ fn handle_socket_frame_with_dm_guard(
                     &turn_ctl,
                     pending_replies,
                 );
+                return;
+            }
+
+            if let Some(fb) = blockkit::parse_feedback_interaction(&payload) {
+                handle_feedback_interaction(state, paths, cfg, &fb);
                 return;
             }
 
@@ -3295,6 +3355,7 @@ fn handle_agent_session_stopped(
             .or_else(|| ids.pop());
         if let Some(id) = abort_id {
             progress::clear_active_target(&worker_home, Some(&id));
+            progress::clear_turn_plan(&worker_home, Some(&id));
             let _ = progress::write_abort(
                 &worker_home,
                 &progress::TurnAbort {
@@ -3729,6 +3790,681 @@ fn handle_thread_command(
     }
 }
 
+/// Top-of-DM suggested prompt chips pushed on `assistant_thread_started` (max 4, `agent_view`).
+fn owner_suggested_prompts(zh: bool) -> Vec<SuggestedPrompt> {
+    if zh {
+        vec![
+            SuggestedPrompt {
+                title: "运行状态".into(),
+                message: "%status".into(),
+            },
+            SuggestedPrompt {
+                title: "查看任务".into(),
+                message: "%todos".into(),
+            },
+            SuggestedPrompt {
+                title: "即时简报".into(),
+                message: "%brief".into(),
+            },
+            SuggestedPrompt {
+                title: "指令说明".into(),
+                message: "%help".into(),
+            },
+        ]
+    } else {
+        vec![
+            SuggestedPrompt {
+                title: "Status".into(),
+                message: "%status".into(),
+            },
+            SuggestedPrompt {
+                title: "Todos".into(),
+                message: "%todos".into(),
+            },
+            SuggestedPrompt {
+                title: "Briefing".into(),
+                message: "%brief".into(),
+            },
+            SuggestedPrompt {
+                title: "Commands".into(),
+                message: "%help".into(),
+            },
+        ]
+    }
+}
+
+/// Split `text` into UTF-8-safe chunks of ~`chunk_chars` characters, preferring newline/space boundaries.
+fn split_stream_chunks(text: &str, chunk_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = rest.len();
+        let mut last_soft = None;
+        for (count, (idx, ch)) in rest.char_indices().enumerate() {
+            if count >= chunk_chars {
+                cut = last_soft.unwrap_or(idx);
+                break;
+            }
+            if ch == '\n' || ch == ' ' {
+                last_soft = Some(idx + ch.len_utf8());
+            }
+        }
+        if cut == 0 {
+            cut = rest.len();
+        }
+        chunks.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    chunks
+}
+
+/// Attempt to stream a substantive reply via Slack's native `chat.startStream` /
+/// `chat.appendStream` / `chat.stopStream` APIs. Returns `false` if the workspace
+/// does not support streaming so the caller falls back cleanly to `chat.postMessage`.
+fn try_stream_reply(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    channel: &str,
+    thread_ts: Option<&str>,
+    markdown_text: &str,
+    rendered_blocks: &[Value],
+) -> bool {
+    let chunks = split_stream_chunks(markdown_text, 260);
+    if chunks.len() < 2 {
+        return false;
+    }
+    let start_req = StartStreamRequest {
+        channel: channel.to_string(),
+        thread_ts: thread_ts.map(str::to_string),
+        recipient_user_id: None,
+        recipient_team_id: None,
+        markdown_text: Some(chunks[0].clone()),
+    };
+    let started = match api.chat_start_stream(bot_token, &start_req) {
+        Ok(resp) if !resp.ts.trim().is_empty() => resp,
+        Ok(_) => return false,
+        Err(e) => {
+            log_daemon(paths, &format!("chat.startStream fallback: {e}"));
+            return false;
+        }
+    };
+    let last_idx = chunks.len() - 1;
+    for chunk in &chunks[1..last_idx] {
+        let _ = api.chat_append_stream(
+            bot_token,
+            &AppendStreamRequest {
+                channel: started.channel.clone(),
+                ts: started.ts.clone(),
+                markdown_text: Some(chunk.clone()),
+            },
+        );
+    }
+    // Preserve trailing interactive/feedback blocks (`actions` / `context_actions`) on stopStream.
+    let trailing_blocks: Vec<Value> = rendered_blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("actions" | "context_actions")
+            )
+        })
+        .cloned()
+        .collect();
+    let stop_req = StopStreamRequest {
+        channel: started.channel,
+        ts: started.ts,
+        markdown_text: Some(chunks[last_idx].clone()),
+        blocks: (!trailing_blocks.is_empty()).then_some(trailing_blocks),
+    };
+    if let Err(e) = api.chat_stop_stream(bot_token, &stop_req) {
+        log_daemon(paths, &format!("chat.stopStream warning: {e}"));
+    }
+    true
+}
+
+/// Handle Slack `feedback_buttons` thumbs-up / thumbs-down callbacks: always record
+/// to `audit.jsonl`, and for Owner DM replies record a lightweight style-calibration
+/// signal under `<moss_home>/feedback-log.jsonl` (never silently mutating `USER.md`).
+fn handle_feedback_interaction(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    fb: &SlackFeedbackInteraction,
+) {
+    if fb.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "ignored feedback button from external shared channel",
+        );
+        return;
+    }
+    let rating = if fb.positive { "positive" } else { "negative" };
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o == fb.user_id);
+    let now = now_ms();
+    let audit_line = json!({
+        "at": rfc3339(now),
+        "action": "slack_feedback",
+        "msg_id": fb.msg_id,
+        "rating": rating,
+        "user_id": fb.user_id,
+        "owner": is_owner,
+        "channel_id": fb.channel_id,
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+    // Only Owner DM (Plane A) feedback writes to Moss's private preference signal log.
+    let is_owner_dm = is_owner
+        && fb
+            .channel_id
+            .as_deref()
+            .is_some_and(|ch| ch.starts_with('D'));
+    if is_owner_dm {
+        let home = moss::home_dir(state);
+        if store_dir::ensure_private_dir(&home).is_ok() {
+            let log_path = home.join("feedback-log.jsonl");
+            if !std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                let line = json!({
+                    "at": rfc3339(now),
+                    "msg_id": fb.msg_id,
+                    "rating": rating,
+                });
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&log_path)
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+    }
+}
+
+fn format_percent_help(for_owner_dm: bool) -> String {
+    if for_owner_dm {
+        tr!(
+            "*Moss `%` Commands* (also accepts full-width `％`)\n\
+             • `%status` (`%s`) — live moss-kube & sessions snapshot (instant)\n\
+             • `%todos` (`%t`) — active Kanban tasks (instant)\n\
+             • `%stop` — abort the current turn immediately (instant)\n\
+             • `%web` — local Web Console status & access hint (instant)\n\
+             • `%todo <request>` — hand task planning & creation to Moss\n\
+             • `%brief` — on-demand cross-session briefing\n\
+             • `%check <session/topic>` — inspect latest progress\n\
+             • `%learn <rule>` — save a durable Owner preference/rule\n\
+             • `%new <dir> [task]` — launch a managed team session\n\
+             • `%help` (`%h`) — show this guide",
+            "*Moss `%` 指令速查*（同时兼容中文全角 `％`）\n\
+             • `%status`（`%s`）— 本机 moss-kube 与会话状态快照（秒回）\n\
+             • `%todos`（`%t`）— 查看看板进行中与待安排任务（秒回）\n\
+             • `%stop` — 立即中断当前回合（秒回）\n\
+             • `%web` — 查看本地 Web 控制台状态与入口提示（秒回）\n\
+             • `%todo <需求>` — 交给 Moss 自动拆解并创建看板任务\n\
+             • `%brief` — 立即汇总一份跨会话进展简报\n\
+             • `%check <会话/主题>` — 速查指定会话或项目现状\n\
+             • `%learn <规矩/偏好>` — 沉淀长期工作偏好与约束\n\
+             • `%new <目录> [任务]` — 按组织规范派发新子会话\n\
+             • `%help`（`%h`）— 显示本说明"
+        )
+        .to_string()
+    } else {
+        tr!(
+            "Mention me naturally in this channel to collaborate. Workspace Owner commands (`%status`, `%todos`, `%todo`, `%brief`, `%learn`, etc.) are Owner-only and keep private details in DM.",
+            "在群里直接 @我 正常沟通即可；`%` 管理指令仅限 Owner 使用，且含隐私的输出会自动发往私信。"
+        )
+        .to_string()
+    }
+}
+
+fn format_fast_status(state: &Path, pending_count: usize) -> String {
+    let mut running = 0usize;
+    let mut working = 0usize;
+    let mut needs_you = 0usize;
+    let mut interrupted = 0usize;
+    let mut active_names: Vec<String> = Vec::new();
+    if let Ok(reg) = Registry::open(&state.join("registry.db")) {
+        if let Ok(slots) = reg.slots() {
+            for s in slots
+                .into_iter()
+                .filter(|s| !s.is_moss() && !s.is_archived())
+            {
+                let st = s.effective_status(moss_core::proc::is_alive);
+                match st {
+                    SlotStatus::Running => {
+                        running += 1;
+                        if s.attention.is_some() {
+                            needs_you += 1;
+                        }
+                        if s.busy || s.attention.is_some() {
+                            working += 1;
+                            if active_names.len() < 6 {
+                                let label = s
+                                    .name
+                                    .clone()
+                                    .filter(|n| !n.trim().is_empty())
+                                    .unwrap_or_else(|| s.session_id.chars().take(8).collect());
+                                active_names.push(label);
+                            }
+                        }
+                    }
+                    SlotStatus::Interrupted => interrupted += 1,
+                    SlotStatus::Closed => {}
+                }
+            }
+        }
+    }
+    let workers = proactive::read_workers_status(state)
+        .map(|w| w.workers.len())
+        .unwrap_or(0);
+    let mut lines = vec![tr!(
+        format!(
+            "*Moss Status* · running `{running}` (busy `{working}`, needs-you `{needs_you}`) · interrupted `{interrupted}` · workers `{workers}` · in-flight `{pending_count}`"
+        ),
+        format!(
+            "*本机运行快照* · 运行中 `{running}`（在忙 `{working}` · 待确认 `{needs_you}`）· 已中断 `{interrupted}` · 群聊分身 `{workers}` · 处理中回复 `{pending_count}`"
+        )
+    )];
+    if !active_names.is_empty() {
+        lines.push(tr!(
+            format!("Active now: {}", active_names.join(", ")),
+            format!("当前活跃：{}", active_names.join("、"))
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_fast_todos(state: &Path) -> String {
+    let store = TodoStore::new(moss::home_dir(state));
+    let items = store.list(None).unwrap_or_default();
+    let doing: Vec<_> = items
+        .iter()
+        .filter(|t| t.column == TodoColumn::Doing)
+        .collect();
+    let review: Vec<_> = items
+        .iter()
+        .filter(|t| t.column == TodoColumn::Review)
+        .collect();
+    let backlog: Vec<_> = items
+        .iter()
+        .filter(|t| t.column == TodoColumn::Backlog)
+        .collect();
+    if doing.is_empty() && review.is_empty() && backlog.is_empty() {
+        return tr!(
+            "No open tasks on the Kanban board. Send `%todo <request>` to create one.",
+            "当前看板暂无未完成任务。发送 `%todo <一句话需求>` 即可交给 Moss 编排创建。"
+        )
+        .to_string();
+    }
+    let mut lines = vec![tr!(
+        format!(
+            "*Kanban Todos* · Doing `{}` · Review `{}` · Backlog `{}`",
+            doing.len(),
+            review.len(),
+            backlog.len()
+        ),
+        format!(
+            "*任务看板* · 正在追 `{}` · 待过目 `{}` · 待安排 `{}`",
+            doing.len(),
+            review.len(),
+            backlog.len()
+        )
+    )];
+    for (heading, group) in [
+        (tr!("Doing", "正在追"), doing),
+        (tr!("Review", "待过目"), review),
+        (tr!("Backlog", "待安排"), backlog),
+    ] {
+        if !group.is_empty() {
+            lines.push(format!("\n*{heading}*"));
+            for item in group.into_iter().take(5) {
+                lines.push(format!(
+                    "• `[{}]` {} — {}",
+                    item.priority.as_str(),
+                    item.id,
+                    item.title
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_fast_web(state: &Path, cfg: &Config) -> String {
+    if !cfg.web.enabled {
+        return tr!(
+            "Web Console is disabled (`web.enabled = false`).",
+            "本地 Web 控制台当前未启用（`web.enabled = false`）。"
+        )
+        .to_string();
+    }
+    let port = super::web::auth::read_bound_port(state).unwrap_or(cfg.web.port);
+    // Security: NEVER print raw web auth tokens into Slack messages.
+    tr!(
+        format!(
+            "*Web Console* is listening locally on `http://127.0.0.1:{port}`.\nOpen it from the cc-moss menu bar app or run `cc-moss moss web` on your Mac."
+        ),
+        format!(
+            "*本地 Web 控制台* 正在监听 `http://127.0.0.1:{port}`。\n请在 Mac 菜单栏 cc-moss 点击「打开控制台」或运行 `cc-moss moss web` 打开（出于安全原因不在 Slack 发送登录令牌）。"
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_percent_command(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    team_id: &str,
+    inbound: &InboundMessage,
+    reply_thread: &str,
+    from_owner: bool,
+    cmd: PercentCommand,
+    active_threads: &mut ActiveThreadTracker,
+    burst_state: &mut BurstState,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    owner_dm_cache: &mut Option<(String, String)>,
+) {
+    let is_dm = inbound.channel_kind == ChannelKind::Dm;
+    let post_here = |text: &str| {
+        let req = PostMessageRequest {
+            channel: inbound.channel_id.clone(),
+            text: text.to_string(),
+            thread_ts: Some(reply_thread.to_string()),
+            blocks: None,
+        };
+        if let Err(e) = api.chat_post_message(bot_token, &req) {
+            log_daemon(paths, &format!("failed to post percent command reply: {e}"));
+        }
+    };
+
+    // Fail-closed Owner-only enforcement.
+    if cmd.is_owner_only() && !from_owner {
+        log_daemon(paths, "denied owner-only % command from non-owner user");
+        if !is_dm {
+            post_here(tr!(
+                "That `%` command is restricted to the workspace Owner.",
+                "该 `%` 指令仅限绑定的 Owner 使用。"
+            ));
+        }
+        return;
+    }
+
+    // Helper: deliver sensitive fast-path output to Owner DM when triggered in a group channel.
+    let deliver_sensitive_fast = |text: String, dm_cache: &mut Option<(String, String)>| {
+        if is_dm {
+            post_here(&text);
+            return;
+        }
+        if let Some(owner_dm) = resolve_owner_dm_channel(
+            paths,
+            api,
+            bot_token,
+            cfg,
+            dm_cache,
+            "percent command private reply",
+        ) {
+            if post_to_owner_dm(paths, api, bot_token, &owner_dm, text, None, None).is_ok() {
+                post_here(tr!(
+                    "Sent the details to your DM.",
+                    "已把详细结果私信发给你了。"
+                ));
+                return;
+            }
+        }
+        post_here(tr!(
+            "Please run that command in DM so private details stay out of group channels.",
+            "为保护本机隐私，请在私信中使用该指令。"
+        ));
+    };
+
+    match cmd {
+        PercentCommand::Help => {
+            post_here(&format_percent_help(is_dm && from_owner));
+            return;
+        }
+        PercentCommand::Stop => {
+            handle_thread_command(
+                state,
+                paths,
+                api,
+                bot_token,
+                cfg,
+                inbound,
+                reply_thread,
+                ThreadCommand::Stop,
+                active_threads,
+                burst_state,
+                pushed_asks,
+                pending_replies,
+            );
+            let _ = api.agents_sessions_set_status(
+                bot_token,
+                &inbound.channel_id,
+                Some(reply_thread),
+                "active",
+            );
+            return;
+        }
+        PercentCommand::Status => {
+            deliver_sensitive_fast(
+                format_fast_status(state, pending_replies.len()),
+                owner_dm_cache,
+            );
+            return;
+        }
+        PercentCommand::Todos => {
+            deliver_sensitive_fast(format_fast_todos(state), owner_dm_cache);
+            return;
+        }
+        PercentCommand::Web => {
+            deliver_sensitive_fast(format_fast_web(state, cfg), owner_dm_cache);
+            return;
+        }
+        _ => {}
+    }
+
+    // Orchestration commands (`%todo`, `%brief`, `%check`, `%learn`, `%new`) go straight
+    // into Plane A (`moss-kube`) with zero burst delay.
+    if cfg.moss.mode == MossMode::Host {
+        let sender_id = inbound.user_id.as_deref().unwrap_or_default();
+        if !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, sender_id) {
+            post_here(tr!(
+                "Remote Host-mode commands from Slack are currently disabled.",
+                "当前已禁用通过 Slack 远程执行 Host 模式指令。"
+            ));
+            return;
+        }
+    }
+
+    let sensitive = cmd.has_sensitive_output();
+    let (display_summary, structured_prompt) = match cmd {
+        PercentCommand::Todo(ref body) => {
+            if body.trim().is_empty() {
+                post_here(tr!(
+                    "Usage: `%todo <task description>`",
+                    "用法：`%todo <一句话任务需求>`"
+                ));
+                return;
+            }
+            (
+                format!("%todo {body}"),
+                format!(
+                    "[Slack %todo 任务派单]\nOwner 下发了一条任务需求，请自动拆解标题、优先级（P0/P1/P2）、子步骤与标签，调用 `cc-moss todo add` 写入任务看板；若适合立即推进或派发子会话，按组织规范处理并简短回复结论（群聊严禁暴露本地路径或槽位 ID）。\n\n需求：{body}"
+                ),
+            )
+        }
+        PercentCommand::Brief => (
+            "%brief".to_string(),
+            "[Slack %brief 即时简报]\nOwner 请求一份当前时段的跨会话工作简报：请汇总正在运行/在忙会话的核心进展、看板重点任务以及需要 Owner 拍板的卡点，结论先行、简明扼要。".to_string(),
+        ),
+        PercentCommand::Check(ref target) => {
+            if target.trim().is_empty() {
+                post_here(tr!(
+                    "Usage: `%check <session or topic>`",
+                    "用法：`%check <会话名或主题>`"
+                ));
+                return;
+            }
+            (
+                format!("%check {target}"),
+                format!(
+                    "[Slack %check 专项核查]\nOwner 请你快速核查以下会话或主题的最新进展与是否存在卡点，给出精炼结论：\n{target}"
+                ),
+            )
+        }
+        PercentCommand::Learn(ref rule) => {
+            if rule.trim().is_empty() {
+                post_here(tr!(
+                    "Usage: `%learn <preference or durable rule>`",
+                    "用法：`%learn <要沉淀的长期偏好或工作规矩>`"
+                ));
+                return;
+            }
+            (
+                format!("%learn {rule}"),
+                format!(
+                    "[Slack %learn 长期偏好沉淀]\nOwner 明确要求记住以下长期偏好/规矩：请将其精炼写入 `USER.md`（或合适记忆条目），去重并保持简洁，完成后简短确认已记住。\n\n内容：{rule}"
+                ),
+            )
+        }
+        PercentCommand::New(ref spec) => {
+            if spec.trim().is_empty() {
+                post_here(tr!(
+                    "Usage: `%new <directory> [task]`",
+                    "用法：`%new <目录> [初始任务]`"
+                ));
+                return;
+            }
+            (
+                format!("%new {spec}"),
+                format!(
+                    "[Slack %new 派发新会话]\nOwner 希望按 `moss-team` 组织架构启动一个新工作会话并纳入管理，请校验目录与参数后执行派发并回报结果（群聊不暴露绝对路径）。\n\n指令参数：{spec}"
+                ),
+            )
+        }
+        _ => return,
+    };
+
+    // Determine reply destination: if Owner triggered a sensitive orchestration command
+    // (`%brief` / `%check`) from a group channel, route Moss's answer to Owner DM!
+    let (reply_channel, reply_thread_ts, redirected_to_dm) = if !is_dm && sensitive {
+        match resolve_owner_dm_channel(
+            paths,
+            api,
+            bot_token,
+            cfg,
+            owner_dm_cache,
+            "percent command orchestration dm",
+        ) {
+            Some(owner_dm) => {
+                let dm_thread = read_owner_dm_thread(paths, &owner_dm).unwrap_or_default();
+                post_here(tr!(
+                    "On it — I'll send the full update to your DM shortly.",
+                    "收到，整理好马上发你私信。"
+                ));
+                (owner_dm, dm_thread, true)
+            }
+            None => {
+                post_here(tr!(
+                    "Please run that command in DM so private details stay out of group channels.",
+                    "为保护本机隐私，请在私信中使用该指令。"
+                ));
+                return;
+            }
+        }
+    } else {
+        (inbound.channel_id.clone(), reply_thread.to_string(), false)
+    };
+
+    let (eyes_attached, status_active) = if !redirected_to_dm {
+        acknowledge_inbound(
+            paths,
+            api,
+            bot_token,
+            &inbound.channel_id,
+            inbound.channel_kind,
+            &inbound.ts,
+            reply_thread,
+        )
+    } else {
+        (false, false)
+    };
+
+    let now_epoch = now_ms();
+    let msg_id = inbox::new_id(now_epoch);
+    let main_home = moss::home_dir(state);
+    let target_thread_opt = (!reply_thread_ts.is_empty()).then_some(reply_thread_ts.as_str());
+    let chat_key = ChatKey {
+        team_id: team_id.to_string(),
+        channel_id: reply_channel.clone(),
+        thread_ts: target_thread_opt.map(str::to_string),
+    };
+    let top_level_dm = reply_channel.starts_with('D') && target_thread_opt.is_none();
+
+    if let Err(e) = enqueue_to_home_with_id(
+        &main_home,
+        &msg_id,
+        now_epoch,
+        chat::FROM_SLACK_OWNER,
+        &structured_prompt,
+        &display_summary,
+        Vec::new(),
+        Some(&reply_channel),
+        target_thread_opt,
+    ) {
+        log_daemon(
+            paths,
+            &format!("failed to enqueue percent command into Moss inbox: {e:#}"),
+        );
+        clear_reply_indicators(
+            paths,
+            api,
+            bot_token,
+            &inbound.channel_id,
+            reply_thread,
+            Some(&inbound.ts),
+            eyes_attached,
+            status_active,
+        );
+        post_here(tr!(
+            "Couldn't hand that command to Moss right now. Please try again in a moment.",
+            "暂时没能把这条指令交给 Moss，请稍后再试。"
+        ));
+        return;
+    }
+
+    pending_replies.insert(
+        msg_id,
+        PendingReply {
+            worker_home: main_home,
+            chat_key,
+            origin: TurnOrigin::User,
+            channel: reply_channel,
+            thread_ts: reply_thread_ts,
+            top_level_dm,
+            source_ts: (!redirected_to_dm).then(|| inbound.ts.clone()),
+            eyes_attached,
+            status_active,
+            queued_at: Instant::now(),
+            queued_at_ms: now_epoch,
+            sla: SlaTracker::new(now_epoch),
+        },
+    );
+    persist_pending_replies(state, pending_replies);
+}
+
 fn acknowledge_inbound(
     paths: &Paths,
     api: &dyn SlackApi,
@@ -3749,6 +4485,8 @@ fn acknowledge_inbound(
         let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         let status = tr!("Thinking…", "思考中…");
         let loading = progress::initial_loading_messages(zh);
+        let _ =
+            api.agents_sessions_set_status(bot_token, channel_id, Some(reply_thread), "processing");
         match api.assistant_threads_set_status_with_loading(
             bot_token,
             channel_id,
@@ -3787,14 +4525,22 @@ fn clear_reply_indicators(
             }
         }
     }
-    // 2. SECOND clear assistant thread status (`""`).
-    if status_active {
-        if let Err(e) = api.assistant_threads_set_status(bot_token, channel, thread_ts, "") {
-            log_daemon(
-                paths,
-                &format!("assistant.threads.setStatus(clear) ignored: {e}"),
-            );
+    // 2. SECOND clear assistant thread status (`""`) and reset Agentic session status (`active`).
+    if status_active || channel.starts_with('D') {
+        if status_active {
+            if let Err(e) = api.assistant_threads_set_status(bot_token, channel, thread_ts, "") {
+                log_daemon(
+                    paths,
+                    &format!("assistant.threads.setStatus(clear) ignored: {e}"),
+                );
+            }
         }
+        let _ = api.agents_sessions_set_status(
+            bot_token,
+            channel,
+            (!thread_ts.is_empty()).then_some(thread_ts),
+            "active",
+        );
     }
 }
 
@@ -4322,14 +5068,22 @@ fn handle_reply_button_interaction(
     let status_active = if channel_kind == ChannelKind::Dm {
         let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
         let loading = progress::initial_loading_messages(zh);
-        api.assistant_threads_set_status_with_loading(
+        let ok = api
+            .assistant_threads_set_status_with_loading(
+                bot_token,
+                &channel_id,
+                &reply_thread,
+                tr!("Thinking…", "思考中…"),
+                &loading,
+            )
+            .is_ok();
+        let _ = api.agents_sessions_set_status(
             bot_token,
             &channel_id,
-            &reply_thread,
-            tr!("Thinking…", "思考中…"),
-            &loading,
-        )
-        .is_ok()
+            Some(&reply_thread),
+            "processing",
+        );
+        ok
     } else {
         false
     };
@@ -4375,6 +5129,12 @@ fn handle_reply_button_interaction(
         );
         if status_active {
             let _ = api.assistant_threads_set_status(bot_token, &channel_id, &reply_thread, "");
+            let _ = api.agents_sessions_set_status(
+                bot_token,
+                &channel_id,
+                Some(&reply_thread),
+                "active",
+            );
         }
     }
 }
@@ -4599,6 +5359,7 @@ fn flush_moss_replies(
                 }
             }
             progress::clear_active_target(&target.worker_home, Some(msg_id));
+            progress::clear_turn_plan(&target.worker_home, Some(msg_id));
 
             // 3. Evaluate the outbound gate BEFORE applying `[[react:]]` or posting so a
             //    `Muted` `TurnOrigin::Internal` turn can never emit stray reactions either.
@@ -4672,16 +5433,38 @@ fn flush_moss_replies(
                             reply,
                             &target_chat_key_str,
                         );
+                        let is_substantive = target.origin == TurnOrigin::User
+                            && (outbound_text.chars().count() >= 120
+                                || outbound_text.contains('\n'));
+                        if is_substantive {
+                            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                            blockkit::append_feedback_buttons_block(&mut last.blocks, msg_id, zh);
+                        }
                     }
-                    for msg in rendered {
-                        post_rendered_reply_chunk(
+                    let streamed = target.origin == TurnOrigin::User
+                        && rendered.len() == 1
+                        && outbound_text.chars().count() >= 180
+                        && post_thread.is_some()
+                        && try_stream_reply(
                             paths,
                             api,
                             bot_token,
                             &post_channel,
                             post_thread.as_deref(),
-                            msg,
+                            &outbound_text,
+                            &rendered[0].blocks,
                         );
+                    if !streamed {
+                        for msg in rendered {
+                            post_rendered_reply_chunk(
+                                paths,
+                                api,
+                                bot_token,
+                                &post_channel,
+                                post_thread.as_deref(),
+                                msg,
+                            );
+                        }
                     }
                 }
                 OutboundVerdict::Muted => {
@@ -4727,6 +5510,7 @@ fn flush_moss_replies(
                 let _ = api.chat_delete(bot_token, &target.channel, ts);
             }
             progress::clear_active_target(&target.worker_home, Some(msg_id));
+            progress::clear_turn_plan(&target.worker_home, Some(msg_id));
             let user_aborted = failed
                 .error
                 .as_deref()
@@ -4816,6 +5600,93 @@ fn flush_moss_replies(
                 zh,
                 &mut target.sla,
             );
+            // Sync live structured Block Kit `plan` / `task_card` widget when the agent
+            // published an updated `turn-plan.json` for this turn.
+            if let Some(turn_plan) =
+                progress::read_turn_plan(&target.worker_home).filter(|p| p.msg_id == *msg_id)
+            {
+                if !turn_plan.tasks.is_empty()
+                    && turn_plan.updated_at_ms > target.sla.plan_updated_at_ms.unwrap_or(0)
+                {
+                    let plan_tasks: Vec<PlanTask> = turn_plan
+                        .tasks
+                        .iter()
+                        .map(|t| {
+                            let clean_title = if !is_plane_a {
+                                policy::scrub_channel_leakage(&policy::sanitize_outbound(&t.title))
+                            } else {
+                                policy::sanitize_outbound(&t.title)
+                            };
+                            PlanTask {
+                                task_id: t.task_id.clone(),
+                                title: clean_title,
+                                status: PlanTaskStatus::parse(&t.status)
+                                    .unwrap_or(PlanTaskStatus::Pending),
+                                details: t.details.clone(),
+                                output: t.output.clone(),
+                            }
+                        })
+                        .collect();
+                    let plan_title = if !is_plane_a {
+                        policy::scrub_channel_leakage(&policy::sanitize_outbound(&turn_plan.title))
+                    } else {
+                        policy::sanitize_outbound(&turn_plan.title)
+                    };
+                    let plan_block = blockkit::render_plan_block(&plan_title, &plan_tasks);
+                    let fallback = blockkit::render_plan_fallback_mrkdwn(&plan_title, &plan_tasks);
+                    if let Some(ref existing_ts) = target.sla.plan_msg_ts {
+                        let req = UpdateMessageRequest {
+                            channel: target.channel.clone(),
+                            ts: existing_ts.clone(),
+                            text: fallback.clone(),
+                            blocks: Some(vec![plan_block]),
+                        };
+                        if let Err(SlackApiError::SlackErrorCode(ref code)) =
+                            api.chat_update(bot_token, &req)
+                        {
+                            if code == "invalid_blocks" || code == "invalid_arguments" {
+                                let fb_req = UpdateMessageRequest {
+                                    channel: target.channel.clone(),
+                                    ts: existing_ts.clone(),
+                                    text: fallback,
+                                    blocks: Some(vec![]),
+                                };
+                                let _ = api.chat_update(bot_token, &fb_req);
+                            }
+                        }
+                    } else {
+                        let req = PostMessageRequest {
+                            channel: target.channel.clone(),
+                            text: fallback.clone(),
+                            thread_ts: Some(target.thread_ts.clone()),
+                            blocks: Some(vec![plan_block]),
+                        };
+                        match api.chat_post_message(bot_token, &req) {
+                            Ok(resp) if !resp.ts.trim().is_empty() => {
+                                target.sla.plan_msg_ts = Some(resp.ts);
+                            }
+                            Err(SlackApiError::SlackErrorCode(ref code))
+                                if code == "invalid_blocks" || code == "invalid_arguments" =>
+                            {
+                                let fb_req = PostMessageRequest {
+                                    channel: target.channel.clone(),
+                                    text: fallback,
+                                    thread_ts: Some(target.thread_ts.clone()),
+                                    blocks: None,
+                                };
+                                if let Ok(resp) = api.chat_post_message(bot_token, &fb_req) {
+                                    if !resp.ts.trim().is_empty() {
+                                        target.sla.plan_msg_ts = Some(resp.ts);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    target.sla.plan_updated_at_ms = Some(turn_plan.updated_at_ms);
+                    dirty = true;
+                }
+            }
             for action in actions {
                 dirty = true;
                 match action {
@@ -4914,6 +5785,7 @@ fn flush_moss_replies(
                             target.status_active,
                         );
                         progress::clear_active_target(&target.worker_home, Some(msg_id));
+                        progress::clear_turn_plan(&target.worker_home, Some(msg_id));
                         // Remove still-queued inbox file first so a timed-out queued turn
                         // never overwrites an active turn's abort signal.
                         let mut removed_from_inbox = false;
@@ -14851,6 +15723,329 @@ mod tests {
         assert!(
             !out.rendered_text.contains("page 4 deploy"),
             "page 4 must not be fetched"
+        );
+    }
+
+    #[test]
+    fn percent_command_owner_only_group_dm_redirect_and_orchestration_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into()];
+        let mut dedup = EventDedup::default();
+        let mut active_threads = ActiveThreadTracker::default();
+        let mut context_cache = WorkspaceContextCache::new();
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0OWNERDM01".to_string()));
+        let mut guard = NonOwnerDmGuard::default();
+        let t0 = Instant::now();
+
+        let make_group_mention = |user: &str, ts: &str, text: &str| SocketFrame::EventsApi {
+            envelope_id: format!("env-{ts}"),
+            accepts_response_payload: false,
+            payload: json!({
+                "event": {
+                    "type": "app_mention",
+                    "channel": "C01ALLOWED",
+                    "channel_type": "channel",
+                    "user": user,
+                    "ts": ts,
+                    "text": format!("<@U0BOT12345> {text}"),
+                }
+            }),
+        };
+
+        // 1. Non-owner calling `%status` in group -> denied, zero private data leaked.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_group_mention("U0222222222", "1733010001.000100", "%status"),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0].channel, "C01ALLOWED");
+            assert!(
+                posted[0].text.contains("Owner"),
+                "non-owner denial should mention Owner: {}",
+                posted[0].text
+            );
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 2. Owner calling `%status` in group -> private status redirected to Owner DM + short confirmation in group.
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_group_mention("U0123456789", "1733010002.000100", "%status"),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(posted.len(), 2);
+            assert_eq!(posted[0].channel, "D0OWNERDM01");
+            assert_eq!(posted[1].channel, "C01ALLOWED");
+            assert!(
+                pending_replies.is_empty(),
+                "fast-path must not enqueue Moss turn"
+            );
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 3. Owner calling full-width `％todos` in DM -> instant fast-path reply in DM.
+        let dm_todos = SocketFrame::EventsApi {
+            envelope_id: "env-dm-todos".into(),
+            accepts_response_payload: false,
+            payload: json!({
+                "event": {
+                    "type": "message",
+                    "channel": "D0OWNERDM01",
+                    "channel_type": "im",
+                    "user": "U0123456789",
+                    "ts": "1733010003.000100",
+                    "text": "％todos",
+                }
+            }),
+        };
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            dm_todos,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0].channel, "D0OWNERDM01");
+            assert!(pending_replies.is_empty());
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 4. Owner calling `%learn 以后先给结论` in DM -> immediate Plane A orchestration enqueue.
+        let dm_learn = SocketFrame::EventsApi {
+            envelope_id: "env-dm-learn".into(),
+            accepts_response_payload: false,
+            payload: json!({
+                "event": {
+                    "type": "message",
+                    "channel": "D0OWNERDM01",
+                    "channel_type": "im",
+                    "user": "U0123456789",
+                    "ts": "1733010004.000100",
+                    "text": "%learn 以后先给结论",
+                }
+            }),
+        };
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            dm_learn,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+            t0,
+        );
+        assert_eq!(pending_replies.len(), 1);
+        let main_home = moss::home_dir(state);
+        let queued = inbox::waiting(&main_home);
+        assert_eq!(queued.len(), 1);
+        let msg = queued[0].1.as_ref().unwrap();
+        assert_eq!(msg.from, chat::FROM_SLACK_OWNER);
+        assert!(msg.text.contains("[Slack %learn"));
+        assert!(msg.text.contains("以后先给结论"));
+    }
+
+    #[test]
+    fn feedback_interaction_records_audit_and_restricts_preference_log_to_owner_dm() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+
+        // Non-owner click in group -> audit only, zero feedback-log.jsonl entry.
+        let peer_fb = blockkit::SlackFeedbackInteraction {
+            user_id: "U0222222222".into(),
+            channel_id: Some("C01ALLOWED".into()),
+            message_ts: Some("1733010100.000100".into()),
+            msg_id: "m-peer-1".into(),
+            positive: false,
+            is_ext_shared_channel: false,
+        };
+        handle_feedback_interaction(state, &paths, &cfg, &peer_fb);
+        assert!(
+            !main_home.join("feedback-log.jsonl").exists(),
+            "non-owner channel feedback must never write Owner feedback-log.jsonl"
+        );
+        let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap();
+        assert!(audit_raw.contains("slack_feedback"));
+        assert!(audit_raw.contains("m-peer-1"));
+
+        // Owner click in Owner DM -> writes both audit.jsonl and feedback-log.jsonl.
+        let owner_fb = blockkit::SlackFeedbackInteraction {
+            user_id: "U0123456789".into(),
+            channel_id: Some("D0OWNERDM01".into()),
+            message_ts: Some("1733010101.000100".into()),
+            msg_id: "m-owner-1".into(),
+            positive: true,
+            is_ext_shared_channel: false,
+        };
+        handle_feedback_interaction(state, &paths, &cfg, &owner_fb);
+        let pref_log = std::fs::read_to_string(main_home.join("feedback-log.jsonl")).unwrap();
+        assert!(pref_log.contains("m-owner-1"));
+        assert!(pref_log.contains("\"rating\":\"positive\""));
+    }
+
+    #[test]
+    fn flush_moss_replies_renders_live_plan_card_attaches_feedback_and_clears_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+
+        let msg_id = "m-plan-live";
+        let now = now_ms();
+        let mut pending = HashMap::new();
+        pending.insert(
+            msg_id.to_string(),
+            PendingReply {
+                worker_home: main_home.clone(),
+                chat_key: ChatKey {
+                    team_id: "T01".into(),
+                    channel_id: "D0OWNERDM01".into(),
+                    thread_ts: Some("1733010200.000100".into()),
+                },
+                origin: TurnOrigin::User,
+                channel: "D0OWNERDM01".into(),
+                thread_ts: "1733010200.000100".into(),
+                top_level_dm: false,
+                source_ts: Some("1733010200.000100".into()),
+                eyes_attached: false,
+                status_active: true,
+                queued_at: Instant::now(),
+                queued_at_ms: now,
+                sla: SlaTracker::new(now),
+            },
+        );
+
+        // 1. Agent writes `turn-plan.json` mid-turn -> daemon posts live Block Kit `plan` card.
+        progress::write_turn_plan(
+            &main_home,
+            &progress::TurnPlan {
+                schema: progress::PROGRESS_SCHEMA,
+                msg_id: msg_id.into(),
+                title: "执行回归排查".into(),
+                updated_at_ms: now + 50,
+                tasks: vec![progress::PlanTaskRecord {
+                    task_id: "t1".into(),
+                    title: "检查错误日志".into(),
+                    status: "in_progress".into(),
+                    details: None,
+                    output: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
+        assert!(pending.get(msg_id).unwrap().sla.plan_msg_ts.is_some());
+        {
+            let posted = api.posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            let blocks = posted[0].blocks.as_ref().unwrap();
+            assert_eq!(blocks[0]["type"], "plan");
+        }
+        api.posted.lock().unwrap().clear();
+
+        // 2. Moss finishes with a substantive reply (>=180 chars) -> streaming falls back cleanly
+        //    on MockSlackApi to chat.postMessage with feedback_buttons attached, and turn-plan.json is cleared.
+        let long_reply = format!(
+            "排查完成，根因已确认。\n{}",
+            "这是一段详细的结论说明，用于验证流式回退与反馈按钮挂载。".repeat(8)
+        );
+        let mut reply_line = chat::Line::message(
+            "r-plan-1",
+            "2026-12-11T09:00:00Z",
+            chat::FROM_MOSS,
+            &long_reply,
+        );
+        reply_line.reply_to = Some(msg_id.to_string());
+        chat::append(&main_home, &reply_line).unwrap();
+
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
+        assert!(pending.is_empty());
+        assert!(
+            progress::read_turn_plan(&main_home).is_none(),
+            "turn-plan.json must be cleared once turn completes"
+        );
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        let blocks = posted[0].blocks.as_ref().unwrap();
+        assert!(
+            blocks.iter().any(|b| b["type"] == "context_actions"),
+            "substantive reply must carry feedback_buttons context_actions block: {blocks:?}"
         );
     }
 }

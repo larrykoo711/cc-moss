@@ -429,6 +429,12 @@ function recomputeDemoTeamTopology(): TeamTopologyResponse {
 
   const managed = nodes.filter((n) => n.enrolled).length
   const unmanaged = nodes.length - managed
+  const activeCutoff = Date.now() - 3 * 24 * 60 * 60 * 1000
+  const active = nodes.filter(
+    (n) =>
+      (n.last_active_at_ms > 0 && n.last_active_at_ms >= activeCutoff) ||
+      (n.status === 'running' && (n.busy || Boolean(n.attention))),
+  ).length
   const running = nodes.filter((n) => n.status === 'running').length
   const busy = nodes.filter((n) => n.status === 'running' && n.busy).length
   const waiting = nodes.filter(
@@ -470,6 +476,7 @@ function recomputeDemoTeamTopology(): TeamTopologyResponse {
       total: nodes.length,
       managed,
       unmanaged,
+      active,
       running,
       busy,
       waiting,
@@ -1014,21 +1021,6 @@ export const demoApi = {
 
   teamEnroll(payload: TeamEnrollInput): TeamTopologyResponse {
     const now = Date.now()
-    if (payload.all_unmanaged) {
-      demoTeamNodes = demoTeamNodes.map((n) =>
-        n.enrolled
-          ? n
-          : {
-              ...n,
-              enrolled: true,
-              parent_slot_id: payload.parent_slot_id ?? null,
-              org_role: n.org_role ?? payload.org_role ?? 'worker',
-              org_rev: Math.max(1, n.org_rev + 1),
-              last_active_at_ms: now,
-            },
-      )
-      return recomputeDemoTeamTopology()
-    }
     if (!payload.slot_id) throw new Error('slot_id is required')
     const parent =
       payload.parent_slot_id && payload.parent_slot_id !== 'moss' ? payload.parent_slot_id : null

@@ -7,8 +7,10 @@ import {
   RiCheckLine,
   RiDeleteBin6Line,
   RiFileCopyLine,
+  RiFlashlightLine,
   RiFolder3Line,
   RiHashtag,
+  RiLayoutGrid2Line,
   RiLock2Line,
   RiLogoutBoxRLine,
   RiRobot2Line,
@@ -16,6 +18,7 @@ import {
   RiShieldCheckLine,
   RiTerminalLine,
   RiTimeLine,
+  RiTimerLine,
   RiUserAddLine,
   RiUserLine,
   RiVipCrownFill,
@@ -42,6 +45,7 @@ import {
   colleagueNodeId,
   collectDescendantSlots,
   getPeerLinksForSlot,
+  isSessionRecentlyActive,
   sessionNodeId,
 } from './topologyLayout'
 
@@ -53,6 +57,7 @@ export interface NodeInspectorDrawerProps {
   onClose: () => void
   onSelectNode: (nodeId: string) => void
   onEnroll: (slotId: string) => Promise<void>
+  onEnrollSelected: (slotIds: string[]) => Promise<void>
   onUnenroll: (slotId: string) => Promise<void>
   onUpdateMember: (payload: {
     slot_id: string
@@ -100,6 +105,7 @@ export function NodeInspectorDrawer({
   onClose,
   onSelectNode,
   onEnroll,
+  onEnrollSelected,
   onUnenroll,
   onUpdateMember,
   onAddLink,
@@ -144,6 +150,14 @@ export function NodeInspectorDrawer({
   const [newPeerSlot, setNewPeerSlot] = useState<string>('')
   const [newPeerNote, setNewPeerNote] = useState('')
   const [mossShowDisconnected, setMossShowDisconnected] = useState(false)
+  const [orphanCheckedIds, setOrphanCheckedIds] = useState<Set<string>>(() => new Set())
+  const [orphanShowInactive, setOrphanShowInactive] = useState(false)
+
+  useEffect(() => {
+    if (nodeId === 'orphan-pool') {
+      setOrphanCheckedIds(new Set())
+    }
+  }, [nodeId])
 
   useEffect(() => {
     if (!selectedSession) return
@@ -271,6 +285,24 @@ export function NodeInspectorDrawer({
             {selectedSession.org_role && (
               <StatusPill tone="indigo" size="xs">
                 {selectedSession.org_role}
+              </StatusPill>
+            )}
+            {selectedSession.active_tasks && selectedSession.active_tasks.cron > 0 && (
+              <StatusPill tone="moss" size="xs" mono>
+                <RiTimerLine className="size-2.5" aria-hidden="true" />
+                <span>定时 {selectedSession.active_tasks.cron}</span>
+              </StatusPill>
+            )}
+            {selectedSession.active_tasks && selectedSession.active_tasks.background > 0 && (
+              <StatusPill tone="primary" size="xs" mono>
+                <RiFlashlightLine className="size-2.5" aria-hidden="true" />
+                <span>后台 {selectedSession.active_tasks.background}</span>
+              </StatusPill>
+            )}
+            {selectedSession.active_tasks && selectedSession.active_tasks.subagent > 0 && (
+              <StatusPill tone="indigo" size="xs" mono>
+                <RiLayoutGrid2Line className="size-2.5" aria-hidden="true" />
+                <span>子任务 {selectedSession.active_tasks.subagent}</span>
               </StatusPill>
             )}
           </>
@@ -634,8 +666,197 @@ export function NodeInspectorDrawer({
     )
   }
 
-  // 2. Moss-Kube Node Inspector (also opened when clicking the orphan pool node)
-  if (nodeId === 'moss-kube' || nodeId === 'orphan-pool') {
+  // 1b. Orphan Pool Selective Batch Adoption Drawer (safe, explicit checkbox selection)
+  if (nodeId === 'orphan-pool') {
+    const allOrphans = sortSessionsByStatus(data.nodes.filter((n) => !n.enrolled))
+    const activeOrphans = allOrphans.filter((s) => isSessionRecentlyActive(s))
+    const shownOrphans = orphanShowInactive ? allOrphans : activeOrphans
+    const hiddenInactiveCount = allOrphans.length - activeOrphans.length
+    const shownIds = new Set(shownOrphans.map((s) => s.slot_id))
+    const selectedIds = Array.from(orphanCheckedIds).filter((id) => shownIds.has(id))
+
+    const toggleOrphan = (slotId: string) => {
+      setOrphanCheckedIds((prev) => {
+        const next = new Set(prev)
+        if (next.has(slotId)) next.delete(slotId)
+        else next.add(slotId)
+        return next
+      })
+    }
+
+    const handleConfirmSelected = async () => {
+      if (selectedIds.length === 0) return
+      await onEnrollSelected(selectedIds)
+      setOrphanCheckedIds(new Set())
+    }
+
+    return (
+      <DetailSheet
+        open={open}
+        onOpenChange={(v) => !v && onClose()}
+        size="detail"
+        leadingIcon={
+          <span className="inline-flex size-8 items-center justify-center rounded-lg border border-amber-border bg-amber-soft text-amber-ink">
+            <RiUserAddLine className="size-4" aria-hidden="true" />
+          </span>
+        }
+        eyebrow={<span>游离态 · 脱离组织管控</span>}
+        title="游离待收编编队"
+        badges={
+          <>
+            <StatusPill tone="amber" size="xs" mono>
+              共 {allOrphans.length} 个游离
+            </StatusPill>
+            <StatusPill tone="moss" size="xs" mono>
+              近 3 天活跃 {activeOrphans.length}
+            </StatusPill>
+          </>
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={mutating || selectedIds.length === 0}
+              onClick={() => void handleConfirmSelected()}
+              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RiUserAddLine className="size-3.5" aria-hidden="true" />
+              <span>
+                {selectedIds.length > 0 ? `收编已选 (${selectedIds.length})` : '请先勾选会话'}
+              </span>
+            </button>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                disabled={mutating}
+                onClick={() => setOrphanCheckedIds(new Set())}
+                className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                清空勾选
+              </button>
+            )}
+          </>
+        }
+      >
+        <div className="rounded-[var(--r-card)] border border-dashed border-amber-border bg-amber-soft/35 p-3 text-xs text-muted-foreground">
+          勾选需要纳入 <strong className="text-foreground">{data.moss_kube.name || 'Moss'}</strong>{' '}
+          组织架构的会话后再执行收编；未勾选的会话将继续保持游离隔离，不会注入组织上下文。
+        </div>
+
+        {hiddenInactiveCount > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-surface-stage px-3 py-2 text-xs">
+            <span className="text-muted-foreground">
+              {orphanShowInactive ? (
+                <>
+                  已显示全部游离会话（含 <strong className="font-mono text-foreground">{hiddenInactiveCount}</strong> 个超 3 天不活跃）
+                </>
+              ) : (
+                <>
+                  仅显示近 3 天活跃游离会话（已折叠 <strong className="font-mono text-foreground">{hiddenInactiveCount}</strong> 个不活跃）
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOrphanShowInactive((v) => !v)}
+              className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              {orphanShowInactive ? '仅看近 3 天' : `显示全部 (${allOrphans.length})`}
+            </button>
+          </div>
+        )}
+
+        <section className="space-y-1.5">
+          {shownOrphans.length === 0 ? (
+            <div className="rounded-[var(--r-card)] border border-border bg-card p-6 text-center text-xs text-muted-foreground">
+              当前筛选范围内没有游离待收编会话。
+            </div>
+          ) : (
+            shownOrphans.map((s) => {
+              const checked = orphanCheckedIds.has(s.slot_id)
+              const st = sessionStatusMeta(s)
+              return (
+                <div
+                  key={s.slot_id}
+                  onClick={() => toggleOrphan(s.slot_id)}
+                  className={[
+                    'flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-card)] border px-3 py-2.5 transition-colors',
+                    checked
+                      ? 'border-primary bg-primary-soft/55'
+                      : 'border-border bg-card hover:border-primary-border',
+                  ].join(' ')}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      role="checkbox"
+                      aria-checked={checked}
+                      aria-label={`选择 ${s.name}`}
+                      className={[
+                        'inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors',
+                        checked
+                          ? 'border-primary bg-primary text-primary-foreground'
+                          : 'border-border-control bg-input-surface',
+                      ].join(' ')}
+                    >
+                      {checked && <RiCheckLine className="size-3" aria-hidden="true" />}
+                    </span>
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
+                        <span className="truncate text-xs font-semibold text-foreground">
+                          {s.name}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                        {s.team_group && (
+                          <span className="rounded-[var(--r-chip)] bg-muted px-1.5 py-0.2 font-mono">
+                            {s.team_group}
+                          </span>
+                        )}
+                        {s.active_tasks && s.active_tasks.cron > 0 && (
+                          <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] bg-moss-soft px-1.5 py-0.2 font-mono text-moss-ink">
+                            <RiTimerLine className="size-2.5" aria-hidden="true" />
+                            定时 {s.active_tasks.cron}
+                          </span>
+                        )}
+                        {s.active_tasks && s.active_tasks.background > 0 && (
+                          <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] bg-primary-soft px-1.5 py-0.2 font-mono text-primary-ink">
+                            <RiFlashlightLine className="size-2.5" aria-hidden="true" />
+                            后台 {s.active_tasks.background}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <StatusPill tone={st.tone} size="xs" dot pulse={st.pulse}>
+                      {st.label}
+                    </StatusPill>
+                    <button
+                      type="button"
+                      title="查看单个会话详情"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onSelectNode(sessionNodeId(s.slot_id))
+                      }}
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground"
+                    >
+                      <RiArrowRightUpLine className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </section>
+      </DetailSheet>
+    )
+  }
+
+  // 2. Moss-Kube Node Inspector
+  if (nodeId === 'moss-kube') {
     const allDirectReports = sortSessionsByStatus(
       data.nodes.filter((n) => n.enrolled && !n.parent_slot_id),
     )
@@ -684,9 +905,9 @@ export function NodeInspectorDrawer({
             </div>
           </div>
           <div className="rounded-[var(--r-card)] border border-border bg-card p-3">
-            <div className="text-[11px] text-muted-foreground">活跃 Worker</div>
+            <div className="text-[11px] text-muted-foreground">近 3 天活跃</div>
             <div className="mt-1 font-mono text-lg font-bold text-moss-ink tabular-nums">
-              {data.moss_kube.active_workers}
+              {data.stats.active ?? data.stats.running}
             </div>
           </div>
         </section>
