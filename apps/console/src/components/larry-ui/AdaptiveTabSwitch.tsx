@@ -458,7 +458,11 @@ export function AdaptiveTabSwitch<T extends string = string>({
       data-variant={variant}
       data-size={size}
       data-collapsed={collapsed ? 'true' : 'false'}
-      className={joinClass('relative flex w-full min-w-0 items-center', className)}
+      className={joinClass(
+        'relative flex min-w-0 items-center',
+        !className?.match(/\bw-/) && 'w-full',
+        className,
+      )}
     >
       {/* Clipped invisible clone matching expanded geometry 1:1 for exact ResizeObserver measurement */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
