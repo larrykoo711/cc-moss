@@ -106,7 +106,17 @@ extension AppModel {
             fetchMossSuggestion()
         }
         if mossOnScreen, !isMossHostMode { mossDesk.markRead() }
-        if !replies.isEmpty { onMossReplies?(replies) }
+        if !replies.isEmpty {
+            if isMossHostMode, let latest = replies.last {
+                hostReplyBusy = false
+                hostPendingReply = latest
+                if latest.buttons.isEmpty {
+                    // Completion reply (e.g. after confirming an archive purge): refresh list right away.
+                    refresh()
+                }
+            }
+            onMossReplies?(replies)
+        }
     }
 
     /// What the top of the conversation offers.
@@ -138,27 +148,43 @@ extension AppModel {
 
     /// Hand a prompt from a panel action (`askMossToFind`, `askMossToFix`,
     /// `cleanUp`, `cleanUpAll`) to Moss. In Steward mode this switches to
-    /// the Moss chat; in Host mode it avoids silently dropping into the
-    /// chatless status dashboard, surfaces a clear notice, and opens Moss
-    /// in Terminal when interactive confirmation is needed.
+    /// the Moss chat; in Host mode it delegates silently to Moss in the
+    /// background (never popping open Terminal) and surfaces Moss's reply /
+    /// confirmation buttons in a native panel card as soon as Moss answers.
     func handOffToMoss(_ text: String, needsConfirmation: Bool = false) {
-        sayToMoss(text)
         if isMossHostMode {
+            // Host mode skips startup `mossChat`, so prime the reply watch before sending
+            // so even a fast reply on the first fetch surfaces to the confirmation card.
+            mossDesk.watch.primeIfUnprimed()
+            hostPendingReply = nil
+            hostReplyBusy = true
+            sayToMoss(text)
             if needsConfirmation {
-                say(L.t("Sent to Moss — confirm in Terminal or Slack.",
-                        "已发给 Moss，请在终端或 Slack 中确认。"))
-                if canOpenMoss {
-                    openMoss()
-                } else {
-                    openMossWindow()
-                }
+                say(L.t("Sent to Moss — a confirmation card will appear shortly…",
+                        "已交给 Moss 分析，稍后会弹出确认卡片…"))
             } else {
-                say(L.t("Sent to Moss — view the full reply in Terminal or Slack.",
-                        "已发给 Moss，完整回复可在终端或 Slack 查看。"))
+                say(L.t("Sent to Moss — reply will appear shortly…",
+                        "已交给 Moss 处理，稍后会返回结果…"))
             }
         } else {
+            sayToMoss(text)
             showMoss()
         }
+    }
+
+    /// Answer a Host-mode Moss confirmation card button (`[[confirm:]]` / `[[buttons:]]`),
+    /// sending the exact button label via `cc-moss moss say` so `act.rs` consent checks pass.
+    func chooseHostReply(_ reply: String, on messageID: String) {
+        hostPendingReply = nil
+        hostReplyBusy = true
+        say(L.t("Confirmed — Moss is handling it…", "已确认，Moss 正在处理…"))
+        chooseForMoss(reply, on: messageID)
+    }
+
+    /// Dismiss the current Host-mode Moss confirmation / reply card without replying.
+    func dismissHostReply() {
+        hostPendingReply = nil
+        hostReplyBusy = false
     }
 
     /// Send something to Moss; the conversation is read again once cc-moss

@@ -214,6 +214,16 @@ export const api = {
     return requestJson<TodoItem>('/api/v1/todos', { method: 'POST', body: input })
   },
 
+  async dispatchTodoToMoss(prompt: string): Promise<{ ok: boolean; queued: boolean; id: string }> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-${Date.now()}` }
+    }
+    return requestJson<{ ok: boolean; queued: boolean; id: string }>('/api/v1/todos/dispatch', {
+      method: 'POST',
+      body: { prompt },
+    })
+  },
+
   async patchTodo(id: string, input: PatchTodoInput): Promise<TodoItem> {
     if (isDemoMode()) return demoApi.patchTodo(id, input)
     return requestJson<TodoItem>(`/api/v1/todos/${encodeURIComponent(id)}`, {

@@ -7,7 +7,7 @@ import Foundation
 public enum SessionListItem: Identifiable, Equatable, Sendable {
     case pinnedHeader
     case needsYouHeader(Int)
-    case projectHeader(Project)
+    case projectHeader(Project, expanded: Bool = true, summary: FolderSummary = FolderSummary())
     case olderHeader
     /// A session, and whether it sits in Pinned (and so is pinned).
     case row(Session, pinned: Bool)
@@ -31,7 +31,7 @@ public enum SessionListItem: Identifiable, Equatable, Sendable {
         switch self {
         case .pinnedHeader: "header:pinned"
         case .needsYouHeader: "header:needs-you"
-        case let .projectHeader(p): "header:project:\(p.path)"
+        case let .projectHeader(p, _, _): "header:project:\(p.path)"
         case .olderHeader: "header:older"
         // The session's own id: also what scrolling to a session uses.
         case let .row(s, _): s.id
@@ -84,8 +84,12 @@ public enum SessionList {
 
     /// `needsYou`: unpinned running sessions asking for attention, lifted above `projects`.
     /// `archived`: shown last, folded under "Archived (N)" unless expanded.
+    /// `folderCollapse`: when provided, folders without active sessions collapse by default
+    /// unless manually expanded by the user (or a state filter is active).
     public static func items(pinned: [Session], needsYou: [Session] = [], projects: [Project], older: [Session],
-                             olderExpanded: Bool, archived: [Session] = [], archivedExpanded: Bool = false) -> [SessionListItem] {
+                             olderExpanded: Bool, archived: [Session] = [], archivedExpanded: Bool = false,
+                             folderCollapse: FolderCollapse? = nil,
+                             stateFilterActive: Bool = false) -> [SessionListItem] {
         var out: [SessionListItem] = []
         var seen = Set<String>()
         func add(_ s: Session, pinned: Bool) {
@@ -106,8 +110,12 @@ public enum SessionList {
         for p in projects {
             let rows = p.sessions.filter { !seen.contains($0.id) }
             guard !rows.isEmpty else { continue }
-            out.append(.projectHeader(p))
-            rows.forEach { add($0, pinned: false) }
+            let summary = FolderSummary.make(rows)
+            let expanded = folderCollapse?.isExpanded(path: p.path, summary: summary, stateFilterActive: stateFilterActive) ?? true
+            out.append(.projectHeader(p, expanded: expanded, summary: summary))
+            if expanded {
+                rows.forEach { add($0, pinned: false) }
+            }
         }
         if !older.isEmpty {
             out.append(.olderHeader)

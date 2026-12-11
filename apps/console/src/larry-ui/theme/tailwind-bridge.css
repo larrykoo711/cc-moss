@@ -54,6 +54,7 @@
   --color-border: var(--border);
   --color-border-control: var(--border-control);
   --color-input: var(--input);
+  --color-input-surface: var(--input-surface);
   --color-ring: var(--ring);
   --color-form-hover: var(--form-hover);
   --color-focus-ring: var(--focus-ring);

@@ -33,6 +33,29 @@ struct MossHostWorkspace: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 12) {
+                    if let reply = model.hostPendingReply {
+                        HostMossReplyCard(model: model, reply: reply, inline: true)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    } else if model.hostReplyBusy {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).scaleEffect(0.75)
+                            Text(L.t("Moss is checking…", "Moss 正在分析处理…"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(scheme == .dark ? Color.white.opacity(0.045) : Theme.raised(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Theme.hairline(scheme), lineWidth: 1)
+                        )
+                        .transition(.opacity)
+                    }
                     MossKubeHeroCard(card: modelCard, stateDir: model.stateDir)
                     if let rhythm = modelCard.rhythm {
                         MossRhythmChartCard(rhythm: rhythm)

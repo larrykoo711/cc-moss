@@ -40,6 +40,12 @@ public struct MossReplyWatch: Sendable {
     /// How many ids are remembered (tests: it stays small).
     var remembered: (seen: Int, sent: Int) { (seen.count, sentHere.count) }
 
+    /// Mark the watch primed before sending from Host mode (where startup skips `mossChat`).
+    /// Only replies whose `replyTo` matches a message sent after priming will surface.
+    public mutating func primeIfUnprimed() {
+        primed = true
+    }
+
     /// The conversation as just read: Moss's new answers to what you sent
     /// from the panel, each one only once.
     public mutating func arrived(_ messages: [MossMessage], limit: Int? = nil, at now: Date = Date()) -> [MossMessage] {
@@ -128,7 +134,12 @@ public enum MossReplyRouter {
 
     /// The notification for an answer: clicking it opens the panel on the Moss page.
     public static func note(for reply: MossMessage, lang: Lang = L.lang) -> AlertNote {
-        AlertNote(id: "cc-moss.moss.\(reply.id)", title: lang == .zh ? "Moss 回你了" : "Moss replied",
-                  body: excerpt(reply, lang: lang), action: .open, slotId: slot, thread: slot)
+        let title: String = if !reply.buttons.isEmpty {
+            lang == .zh ? "Moss 等你确认" : "Moss needs your OK"
+        } else {
+            lang == .zh ? "Moss 回你了" : "Moss replied"
+        }
+        return AlertNote(id: "cc-moss.moss.\(reply.id)", title: title,
+                         body: excerpt(reply, lang: lang), action: .open, slotId: slot, thread: slot)
     }
 }

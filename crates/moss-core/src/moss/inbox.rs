@@ -578,10 +578,21 @@ pub fn suggestion(screen: &str) -> Option<String> {
         joined.push_str(&part);
     }
     let joined = joined.trim().to_string();
-    if joined.is_empty() || joined.starts_with("Try \"") {
+    if joined.is_empty() || is_builtin_placeholder(&joined) {
         return None;
     }
     Some(joined)
+}
+
+/// Built-in CLI empty-input placeholders (Claude Code & Antigravity CLI) that
+/// should never be mistaken for a suggested next reply or user-typed input.
+fn is_builtin_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("Try \"")
+        || trimmed.eq_ignore_ascii_case("Ask anything...")
+        || trimmed.eq_ignore_ascii_case("Ask anything…")
+        || trimmed.starts_with("Auto mode:")
+        || trimmed.starts_with("Plan mode:")
 }
 
 /// Whether `styled` shows a character in plain (not dim, not inverse) style.
@@ -637,9 +648,14 @@ fn apply_sgr(params: &str, dim: &mut bool, inverse: &mut bool) {
                 let rgb: Vec<u8> = (2..5)
                     .filter_map(|k| codes.get(i + k).and_then(|n| n.parse().ok()))
                     .collect();
-                *dim = rgb.len() == 3
-                    && rgb.iter().max().unwrap() - rgb.iter().min().unwrap() < 16
-                    && (90..=170).contains(&rgb[0]);
+                *dim = rgb.len() == 3 && {
+                    let max = *rgb.iter().max().unwrap();
+                    let min = *rgb.iter().min().unwrap();
+                    let avg = (rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3;
+                    // Pure greys and theme-tinted muted greys (e.g. Solarized base0
+                    // `(131,148,150)` / base01 `(88,110,117)` / Catppuccin Overlay0 `(108,112,134)`).
+                    max - min <= 36 && (80..=175).contains(&avg)
+                };
                 i += 4;
             }
             c if c.starts_with('3') && c.len() == 2 => *dim = false,
@@ -1938,6 +1954,24 @@ mod tests {
         assert!(!input_empty(&typed_cmd));
         assert!(input_has_text(&typed_cmd));
         assert!(shows(&typed_cmd, &tail("/usage")));
+
+        // TrueColor tinted-grey placeholder emitted by Antigravity CLI (Solarized base0
+        // `(131,148,150)` has channel spread 19) must read as empty, not user typing,
+        // and must not be surfaced as a suggested reply.
+        let truecolor_rule = "\x1b[38;2;7;54;66m".to_string() + &"─".repeat(80);
+        let agy_solarized_idle = format!(
+            "{truecolor_rule}\n\x1b[38;2;38;139;210m>\x1b[39m \x1b[38;2;131;148;150mAsk anything...\x1b[39m\n{truecolor_rule}\n"
+        );
+        assert!(input_empty(&agy_solarized_idle));
+        assert!(!input_has_text(&agy_solarized_idle));
+        assert_eq!(suggestion(&agy_solarized_idle), None);
+
+        // Actual user typing in Solarized light foreground `(238,232,213)` still counts as typed.
+        let agy_solarized_typed = format!(
+            "{truecolor_rule}\n\x1b[38;2;38;139;210m>\x1b[39m \x1b[38;2;238;232;213mship it\x1b[39m\n{truecolor_rule}\n"
+        );
+        assert!(!input_empty(&agy_solarized_typed));
+        assert!(input_has_text(&agy_solarized_typed));
 
         // Pasted multiline text with a Markdown `> quote` line still resolves
         // to the real input box start and reports `input_has_text == true`.

@@ -184,7 +184,7 @@ export function TodoDetailSheet({
     >
       {/* Description */}
       {todo.description ? (
-        <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/65 p-3.5 text-[13px] leading-relaxed text-foreground">
+        <div className="rounded-[var(--r-control)] border border-border bg-card p-3.5 text-[13px] leading-relaxed text-foreground shadow-[var(--shadow-sm)]">
           {todo.description}
         </div>
       ) : (
@@ -309,7 +309,7 @@ export function TodoDetailSheet({
 
       {/* Linked Session */}
       {(todo.agent || todo.session_slot) && (
-        <section className="rounded-[var(--r-control)] border border-border bg-surface-stage/65 p-3.5">
+        <section className="rounded-[var(--r-control)] border border-border bg-card p-3.5 shadow-[var(--shadow-sm)]">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="inline-flex items-center gap-2 font-semibold text-foreground">
               <AgentIcon agent={todo.agent} size="sm" />

@@ -336,7 +336,7 @@ export function AuditDetailSheet({
       {/* Human-Readable Explanation Card */}
       <section
         aria-label="事件解读"
-        className="rounded-[var(--r-control)] border border-border bg-surface-stage/75 p-3.5"
+        className="rounded-[var(--r-control)] border border-border bg-card p-3.5 shadow-[var(--shadow-sm)]"
       >
         <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-foreground">
           <RiInformationLine className="size-3.5 text-primary" aria-hidden="true" />

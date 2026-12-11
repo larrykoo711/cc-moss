@@ -41,7 +41,7 @@ export function SelectMenu<T extends string = string>({
     variant === 'embedded'
       ? 'inline-flex h-full shrink-0 cursor-pointer items-center gap-1 border-r border-border bg-surface-stage/75 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-primary-soft/75 hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50'
       : [
-          'inline-flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-background text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft/40 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 disabled:cursor-not-allowed disabled:opacity-50',
+          'inline-flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border-control bg-input-surface text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft/35 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50',
           size === 'sm' ? 'h-8 px-2.5 text-xs font-medium' : 'h-9 px-3 text-[13px]',
         ].join(' ')
 

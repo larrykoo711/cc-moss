@@ -414,6 +414,7 @@ enum Render {
             }
             // `--pinned 01D,01A`: those sessions pinned (newest first); never saved.
             model.pinsPersist = false
+            model.folderCollapsePersist = false
             model.pins = Pins(value("--pinned")?.split(separator: ",").map(String.init) ?? [])
             // `--moss-card-rename <message id>/<session id>`: that card's name field open.
             model.mossCardRenaming = value("--moss-card-rename")

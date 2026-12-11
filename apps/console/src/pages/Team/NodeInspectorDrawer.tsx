@@ -390,7 +390,7 @@ export function NodeInspectorDrawer({
               disabled={!selectedSession.enrolled || mutating}
               onChange={(e) => setRoleDraft(e.target.value)}
               placeholder="如 leader / worker / reviewer / watchdog"
-              className="h-8 w-full rounded-[var(--r-control)] border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-55"
+              className="h-8 w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
             />
             <div className="flex flex-wrap gap-1.5">
               {QUICK_ROLES.map((r) => {
@@ -430,7 +430,7 @@ export function NodeInspectorDrawer({
               disabled={!selectedSession.enrolled || mutating}
               onChange={(e) => setGroupDraft(e.target.value)}
               placeholder="默认工作区目录名"
-              className="h-8 w-full rounded-[var(--r-control)] border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-55"
+              className="h-8 w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
             />
           </div>
 
@@ -535,7 +535,7 @@ export function NodeInspectorDrawer({
                   disabled={mutating}
                   onChange={(e) => setNewPeerNote(e.target.value)}
                   placeholder="协作备注（可选）"
-                  className="h-8 rounded-[var(--r-control)] border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-55"
+                  className="h-8 rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                 />
               </div>
               <button

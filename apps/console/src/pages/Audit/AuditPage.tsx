@@ -695,7 +695,8 @@ export function AuditPage({
             <AdaptiveTabSwitch
               size="sm"
               variant="segmented"
-              collapseStrategy="auto"
+              collapseStrategy="lg"
+              align="end"
               label="统计时间窗口"
               items={BOARD_RANGE_TABS}
               value={boardRange}

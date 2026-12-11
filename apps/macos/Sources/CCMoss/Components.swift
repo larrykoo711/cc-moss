@@ -140,29 +140,85 @@ struct StateFilterBar: View {
 
 struct SectionHeader: View {
     let project: Project
+    let expanded: Bool
+    let summary: FolderSummary
+    let toggle: () -> Void
+    @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: Icons.project)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
-            Text(project.label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            if project.worktree != nil {
-                Image(systemName: Icons.worktree)
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: Icons.expand)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                Image(systemName: Icons.project)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .tip(L.t("A git worktree of \((project.worktree!.repo as NSString).lastPathComponent)",
-                              "\((project.worktree!.repo as NSString).lastPathComponent) 的 git worktree"))
-                    .accessibilityLabel("git worktree")
+                    .foregroundStyle(.tertiary)
+                Text(project.label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(hovering ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if project.worktree != nil {
+                    Image(systemName: Icons.worktree)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .tip(L.t("A git worktree of \((project.worktree!.repo as NSString).lastPathComponent)",
+                                  "\((project.worktree!.repo as NSString).lastPathComponent) 的 git worktree"))
+                        .accessibilityLabel("git worktree")
+                }
+                Spacer(minLength: 8)
+                if !expanded {
+                    FolderSummaryStrip(summary: summary)
+                }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(PressStyle())
+        .focusable(false)
+        .delayedHover { hovering = $0 }
         .padding(.horizontal, 10)
         .padding(.top, 12)
         .padding(.bottom, 4)
-        .tip(project.path)
+        .tip(expanded ? project.path : "\(project.path) · \(summary.accessibilityText())")
+        .accessibilityLabel("\(project.label), \(summary.accessibilityText())")
+    }
+}
+
+/// Compact right-aligned session breakdown shown on a collapsed working-directory bar.
+private struct FolderSummaryStrip: View {
+    let summary: FolderSummary
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if summary.needsYou > 0 {
+                statusBadge(count: summary.needsYou, color: Theme.brand)
+            }
+            if summary.working > 0 {
+                statusBadge(count: summary.working, color: Theme.brand)
+            }
+            if summary.waiting > 0 {
+                statusBadge(count: summary.waiting, color: Theme.amber)
+            }
+            if summary.interrupted > 0 {
+                statusBadge(count: summary.interrupted, color: Theme.red)
+            }
+            CountChip(count: summary.total)
+        }
+        .fixedSize()
+    }
+
+    private func statusBadge(count: Int, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle()
+                .fill(color)
+                .frame(width: 5.5, height: 5.5)
+            Text("\(count)")
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

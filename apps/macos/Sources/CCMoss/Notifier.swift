@@ -209,10 +209,13 @@ final class AlertCenter {
     func handleMossReplies(_ replies: [MossMessage]) {
         guard let reply = replies.last else { return }
         let now = Date()
-        // Host mode's Moss page shows the status dashboard rather than inline chat bubbles,
-        // so still surface a reply alert even if the user is looking at `.moss`.
-        let viewingChat = model.page == .moss && !model.isMossHostMode
-        switch MossReplyRouter.destination(in: context(), onMossPage: viewingChat) {
+        // In Steward mode, suppress alerts while viewing Moss chat.
+        // In Host mode, suppress redundant off-panel alerts when the panel is already
+        // visible on Sessions or Moss (where `HostMossReplyCard` pops up directly in view).
+        let viewingReply = model.isMossHostMode
+            ? (model.panelShown && (model.page == .sessions || model.page == .moss))
+            : (model.page == .moss)
+        switch MossReplyRouter.destination(in: context(), onMossPage: viewingReply) {
         case .pet:
             mossSerial += 1
             // Ids below every event's sequence number, the questions' and the startup reminder's.
@@ -316,7 +319,10 @@ final class AlertCenter {
         }
         model.query = ""
         model.stateFilter = nil
-        if session != nil { model.selectedID = slot }
+        if let session {
+            model.expandFolderIfNeeded(for: session)
+            model.selectedID = slot
+        }
         showPanel()
     }
 

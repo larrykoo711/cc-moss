@@ -246,7 +246,8 @@ struct PanelView: View {
         .tooltipLayer()
         .background(Theme.surface(scheme))
         .overlay {
-            if model.form != nil || model.closeGate.asking || model.endArchiveGate.asking {
+            let showHostReplyOverlay = model.isMossHostMode && model.page == .sessions && model.hostPendingReply != nil
+            if model.form != nil || model.closeGate.asking || model.endArchiveGate.asking || showHostReplyOverlay {
                 ZStack(alignment: .bottom) {
                     FormScrim { dismissForm() }
                     Group {
@@ -260,6 +261,9 @@ struct PanelView: View {
                         case nil:
                             if let list = model.closeGate.pending { CloseConfirmCard(model: model, sessions: list) }
                             else if let s = model.endArchiveGate.pending { EndArchiveConfirmCard(model: model, session: s) }
+                            else if let reply = model.hostPendingReply, model.isMossHostMode, model.page == .sessions {
+                                HostMossReplyCard(model: model, reply: reply)
+                            }
                         }
                     }
                     .padding(.bottom, 54)
@@ -291,6 +295,7 @@ struct PanelView: View {
         .animation(.easeOut(duration: 0.15), value: model.form)
         .animation(.easeOut(duration: 0.15), value: model.closeGate.asking)
         .animation(.easeOut(duration: 0.15), value: model.endArchiveGate.asking)
+        .animation(.easeOut(duration: 0.15), value: model.hostPendingReply?.id)
         // A form takes the keyboard from the search field, and gives it back when it closes.
         .onChange(of: model.form) { _, _ in searchFocused = shouldFocusSearch }
         .animation(.easeOut(duration: 0.15), value: model.openProblem)
@@ -467,7 +472,12 @@ struct PanelView: View {
                         switch item {
                         case .pinnedHeader: PinnedHeader()
                         case let .needsYouHeader(count): NeedsYouHeader(count: count)
-                        case let .projectHeader(project): SectionHeader(project: project)
+                        case let .projectHeader(project, expanded, summary):
+                            SectionHeader(project: project, expanded: expanded, summary: summary) {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    model.toggleFolder(project.path, currentlyExpanded: expanded)
+                                }
+                            }
                         case .olderHeader: OlderGroupHeader(model: model)
                         case let .row(s, pinned): row(s, pinned: pinned)
                         case let .hit(h, closed): row(h.session, pinned: model.pins.contains(h.session.id), hit: h, closed: closed)
@@ -1196,6 +1206,9 @@ struct PanelView: View {
         model.form = nil
         model.closeGate.cancel()
         model.endArchiveGate.cancel()
+        if model.hostPendingReply != nil {
+            model.dismissHostReply()
+        }
     }
 
     private func perform(_ action: PanelAction?) {

@@ -201,11 +201,12 @@ export function AdaptiveTabSwitch<T extends string = string>({
       window.innerWidth < resolvedForcePx
 
     const prev = collapsedRef.current
+    const COLLAPSE_TOLERANCE_PX = 2
     const next = forcedByViewport
       ? true
       : prev
         ? available < needed + hysteresisPx
-        : available < needed
+        : available + COLLAPSE_TOLERANCE_PX < needed
 
     if (next !== prev) {
       collapsedRef.current = next
@@ -423,7 +424,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
       aria-haspopup={useMobileSheet ? 'dialog' : 'listbox'}
       disabled={disabled}
       className={joinClass(
-        'inline-flex max-w-full cursor-pointer items-center justify-between rounded-[var(--r-control)] border border-border bg-card font-medium text-foreground shadow-[var(--shadow-sm)] transition-colors outline-none enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50',
+        'inline-flex max-w-full cursor-pointer items-center justify-between rounded-[var(--r-control)] border border-border-control/85 bg-card font-medium text-foreground shadow-[var(--shadow-sm)] transition-colors outline-none enabled:hover:border-primary-border enabled:hover:bg-primary-soft enabled:hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50',
         sz.trigger,
       )}
     >
@@ -615,7 +616,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
                         : 'text-foreground'
                       : variant === 'pill-tabs'
                         ? 'text-muted-foreground hover:bg-primary-soft/85 hover:text-primary-ink'
-                        : 'text-muted-foreground hover:bg-card/85 hover:text-primary-ink',
+                        : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
                   )}
                 >
                   {Icon && <Icon aria-hidden="true" className={joinClass(sz.icon, 'shrink-0')} />}

@@ -197,6 +197,95 @@ struct EndArchiveConfirmCard: View {
     }
 }
 
+/// Native confirmation / reply card surfaced in Host mode when Moss replies to a
+/// panel hand-off (e.g. `[[confirm: purge ...]]` + `[[buttons: 先留着]]`),
+/// eliminating Terminal popups and dead jumps to the chatless Host dashboard.
+struct HostMossReplyCard: View {
+    @Bindable var model: AppModel
+    let reply: MossMessage
+    let inline: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    init(model: AppModel, reply: MossMessage, inline: Bool = false) {
+        self.model = model
+        self.reply = reply
+        self.inline = inline
+    }
+
+    private var needsDecision: Bool { !reply.buttons.isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: needsDecision ? "questionmark.bubble.fill" : "checkmark.bubble.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.brand)
+                Text(needsDecision
+                     ? L.t("Moss needs your OK", "Moss 等你确认")
+                     : L.t("Moss replied", "Moss 回复"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button {
+                    model.dismissHostReply()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressStyle())
+                .focusable(false)
+                .accessibilityLabel(L.t("Dismiss", "关闭"))
+            }
+
+            Text(reply.shownText())
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                if needsDecision {
+                    // Secondary options first (e.g. "先留着"), primary confirm action last (prominent).
+                    let buttons = reply.buttons
+                    ForEach(Array(buttons.enumerated().reversed()), id: \.offset) { idx, label in
+                        let isPrimary = idx == 0
+                        SoftButton(
+                            title: label,
+                            icon: isPrimary ? "checkmark" : "xmark",
+                            prominent: isPrimary
+                        ) {
+                            model.chooseHostReply(label, on: reply.id)
+                        }
+                    }
+                } else {
+                    SoftButton(title: L.t("Got it", "知道了"), icon: "checkmark", prominent: true, shortcut: "esc") {
+                        model.dismissHostReply()
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(inline ? (scheme == .dark ? Color.white.opacity(0.055) : Theme.raised(scheme)) : Theme.surface(scheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    needsDecision ? Theme.brand.opacity(scheme == .dark ? 0.35 : 0.28) : Theme.hairline(scheme),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: .black.opacity(inline ? 0.04 : 0.16), radius: inline ? 6 : 16, y: inline ? 2 : 6)
+        .padding(.horizontal, inline ? 0 : 12)
+    }
+}
+
 // MARK: - Archived group
 
 /// "Archived · 12" at the bottom of the list, folded by default. Open, each

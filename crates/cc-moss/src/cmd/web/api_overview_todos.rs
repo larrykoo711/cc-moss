@@ -11,6 +11,7 @@ use moss_core::ask::Store as AskStore;
 use moss_core::brain::{Brain, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS};
 use moss_core::config::Config;
 use moss_core::moss::act::read_audit_entries;
+use moss_core::moss::{chat, inbox};
 use moss_core::proactive::{read_patrol_status, read_workers_status};
 use moss_core::registry::Registry;
 use moss_core::skills_user;
@@ -22,6 +23,7 @@ use moss_core::slack::files::{
 };
 use moss_core::slack::step_up::StepUpStore;
 use moss_core::slot::{now_ms, rfc3339, Status as SlotStatus};
+use moss_core::store_dir;
 use moss_core::todos::{NewTodo, TodoColumn, TodoPatch, TodoPriority, TodoStep, TodoStore};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -793,6 +795,92 @@ pub fn handle_todos_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Ok(item) => ctx.json_status(201, serde_json::to_value(item).unwrap_or(Value::Null)),
         Err(e) => ctx.json_error(400, "invalid_todo", &format!("{e:#}")),
     }
+}
+
+#[derive(Deserialize)]
+struct DispatchTodoBody {
+    prompt: String,
+}
+
+const MAX_DISPATCH_PROMPT_CHARS: usize = 4_000;
+
+/// `POST /api/v1/todos/dispatch`: hand a natural-language task request to `moss-kube`
+/// via its inbox so Moss decomposes, prioritizes, and writes the Kanban todo itself.
+///
+/// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt` so Web Console dispatch
+/// can never forge `--because` destructive consent.
+pub fn handle_todos_dispatch(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchTodoBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    let prompt = input.prompt.trim();
+    if prompt.is_empty() {
+        return ctx.json_error(400, "empty_prompt", "任务描述不能为空");
+    }
+    if prompt.chars().count() > MAX_DISPATCH_PROMPT_CHARS {
+        return ctx.json_error(400, "prompt_too_long", "任务描述超过 4000 字上限");
+    }
+    if prompt
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return ctx.json_error(400, "invalid_chars", "任务描述包含不支持的控制字符");
+    }
+
+    let home = ctx.moss_home();
+    if let Err(e) = store_dir::ensure_private_dir(&home) {
+        return ctx.json_error(
+            500,
+            "home_unavailable",
+            &format!("无法访问 Moss 工作区：{e:#}"),
+        );
+    }
+
+    let now = now_ms();
+    let dispatch_text = format!(
+        "[控制台任务派单]\nOwner 从 Web 控制台提交了一条任务需求，请自动拆解编排（提炼标题、判断优先级 P0/P1/P2、拆分子步骤与标签），调用 `cc-moss todo add` 写入看板；若适合立即推进或派发子会话，按组织规范执行并在 Slack 私信简短汇报。\n\n原始需求：\n{prompt}"
+    );
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "web-console".to_string(),
+        text: dispatch_text.clone(),
+        ..inbox::Message::default()
+    };
+
+    if let Err(e) = chat::append(
+        &home,
+        &chat::Line::message(&message.id, &message.at, "web-console", &dispatch_text),
+    ) {
+        return ctx.json_error(
+            500,
+            "chat_write_failed",
+            &format!("记录任务派单失败：{e:#}"),
+        );
+    }
+    if let Err(e) = inbox::put(&home, &message) {
+        let err_str = format!("{e}");
+        let _ = chat::append(
+            &home,
+            &chat::Line::state(&message.id, &message.at, "failed", Some(&err_str)),
+        );
+        return ctx.json_error(
+            500,
+            "inbox_write_failed",
+            &format!("投递给 Moss 失败：{e:#}"),
+        );
+    }
+
+    ctx.json_status(
+        202,
+        json!({
+            "ok": true,
+            "queued": true,
+            "id": message.id,
+        }),
+    )
 }
 
 /// `PATCH /api/v1/todos/:id`

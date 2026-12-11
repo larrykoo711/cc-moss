@@ -208,7 +208,7 @@ function OrgTopologyCanvasInner({
           <AdaptiveTabSwitch
             size="sm"
             variant="segmented"
-            collapseStrategy="auto"
+            collapseStrategy="md"
             label="拓扑范围切换"
             items={SCOPE_ITEMS}
             value={scope}

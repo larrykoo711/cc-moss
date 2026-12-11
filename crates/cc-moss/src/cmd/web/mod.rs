@@ -786,6 +786,9 @@ fn route_api(
         // 02 Todos / Deliverables / Inbox / Media
         (Method::Get, "/api/v1/todos") => api_overview_todos::handle_todos_list(ctx),
         (Method::Post, "/api/v1/todos") => api_overview_todos::handle_todos_create(ctx, body),
+        (Method::Post, "/api/v1/todos/dispatch") => {
+            api_overview_todos::handle_todos_dispatch(ctx, body)
+        }
         (Method::Get, "/api/v1/deliverables") => api_overview_todos::handle_deliverables(ctx),
         (Method::Get, "/api/v1/inbox") => api_overview_todos::handle_inbox(ctx),
         (Method::Get, "/api/v1/files/media") => api_overview_todos::handle_files_media(ctx, query),

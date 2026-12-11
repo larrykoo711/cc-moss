@@ -154,7 +154,8 @@ final class AppModel {
                                            said: saidHits)
         }
         return SessionList.items(pinned: pinnedShown, needsYou: needsYouShown, projects: projects, older: olderShown,
-                                 olderExpanded: olderExpanded, archived: archivedShown, archivedExpanded: archivedExpanded)
+                                 olderExpanded: olderExpanded, archived: archivedShown, archivedExpanded: archivedExpanded,
+                                 folderCollapse: folderCollapse, stateFilterActive: stateFilter != nil)
     }
     /// You typed in the line: a suggestion arriving later leaves it alone.
     /// Claude Code's suggestion in that line: quiet until you touch it.
@@ -302,6 +303,14 @@ final class AppModel {
     var pins = Pins.load()
     /// Off for screenshots: their pins are never saved.
     @ObservationIgnored var pinsPersist = true
+    /// Working-directory folder expand/collapse overrides (this Mac only).
+    var folderCollapse = FolderCollapse.load()
+    /// Off for screenshots: their folder collapse toggles are never saved.
+    @ObservationIgnored var folderCollapsePersist = true
+    /// Latest Moss reply to a panel hand-off in Host mode (e.g. archive purge confirmation).
+    var hostPendingReply: MossMessage?
+    /// True while a Host-mode panel hand-off is waiting on Moss to reply.
+    var hostReplyBusy = false
     /// The session card in Moss's reply whose name field is open
     /// ("<message id>/<session id>").
     var mossCardRenaming: String?
@@ -524,6 +533,22 @@ final class AppModel {
     func togglePin(_ s: Session) {
         pins.toggle(s.id)
         if pinsPersist { pins.save() }
+    }
+
+    /// Manually expand or collapse a working-directory group and persist the choice.
+    func toggleFolder(_ path: String, currentlyExpanded: Bool) {
+        folderCollapse.toggle(path: path, currentlyExpanded: currentlyExpanded)
+        if folderCollapsePersist { folderCollapse.save() }
+    }
+
+    /// Ensure the folder containing `session` is expanded before jumping to it (e.g. from a notification).
+    func expandFolderIfNeeded(for session: Session) {
+        guard let project = projects.first(where: { $0.sessions.contains(where: { $0.id == session.id }) }) else { return }
+        let summary = FolderSummary.make(project.sessions)
+        if !folderCollapse.isExpanded(path: project.path, summary: summary, stateFilterActive: stateFilter != nil) {
+            folderCollapse.setExpanded(true, for: project.path)
+            if folderCollapsePersist { folderCollapse.save() }
+        }
     }
 
     /// Sessions in the exact order the arrow keys walk them: follows `listItems`

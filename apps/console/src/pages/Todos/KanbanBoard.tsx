@@ -213,7 +213,7 @@ export function KanbanBoard({
   return (
     <div
       data-slot="kanban-board"
-      className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain md:grid md:grid-cols-2 md:gap-3 md:overflow-hidden xl:grid-cols-4"
+      className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain md:grid md:auto-rows-min md:grid-cols-2 md:gap-3 xl:grid-cols-4 xl:grid-rows-1 xl:overflow-hidden"
     >
       {COLUMNS.map((col) => {
         const colItems = items.filter((t) => t.column === col.id)
@@ -238,10 +238,12 @@ export function KanbanBoard({
               'flex flex-col overflow-hidden rounded-[14px] border transition-[border-color,background-color] duration-150',
               isCollapsed
                 ? 'h-fit min-h-0'
-                : 'min-h-[180px] md:h-full md:min-h-0',
+                : 'min-h-[180px] xl:h-full xl:min-h-0',
               isOver
                 ? 'border-primary bg-primary-soft'
-                : 'border-border bg-surface-stage/85',
+                : isCollapsed
+                  ? 'border-border bg-card shadow-[var(--shadow-card)]'
+                  : 'border-border bg-surface-stage shadow-[var(--shadow-sm)]',
             ].join(' ')}
           >
             {/* Pinned Collapsible Column Header */}

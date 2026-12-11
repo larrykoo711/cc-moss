@@ -1,6 +1,8 @@
 import {
   RiAddLine,
   RiAttachment2,
+  RiCloseLine,
+  RiEditLine,
   RiFilter3Line,
   RiFlagLine,
   RiFolderReceivedLine,
@@ -9,23 +11,22 @@ import {
   RiLayoutGridLine,
   RiLayoutRowLine,
   RiRefreshLine,
+  RiSendPlane2Line,
+  RiSparkling2Line,
 } from '@remixicon/react'
-import { Popover as PopoverPrimitive } from 'radix-ui'
+import { Dialog as DialogPrimitive, Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import {
   AdaptiveTabSwitch,
-  DetailSheet,
   FacetedFilter,
   MossTooltip,
-  SelectMenu,
   SwapStage,
   useComposingKeyGuard,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
-  type SelectMenuOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
@@ -65,18 +66,13 @@ const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority
   { value: 'P2', label: 'P2 常规', dotColor: 'var(--subtle)' },
 ]
 
-const PRIORITY_SELECT_OPTIONS: readonly SelectMenuOption<TodoPriority>[] = [
-  { value: 'P0', label: 'P0 · 紧急' },
-  { value: 'P1', label: 'P1 · 重要' },
-  { value: 'P2', label: 'P2 · 常规' },
+const PRIORITY_QUICK_OPTIONS: readonly { value: TodoPriority; label: string }[] = [
+  { value: 'P0', label: 'P0 紧急' },
+  { value: 'P1', label: 'P1 重要' },
+  { value: 'P2', label: 'P2 常规' },
 ]
 
-const COLUMN_SELECT_OPTIONS: readonly SelectMenuOption<TodoColumn>[] = [
-  { value: 'backlog', label: '待安排' },
-  { value: 'doing', label: '正在做' },
-  { value: 'review', label: '待过目' },
-  { value: 'done', label: '已交差' },
-]
+type CreateModalMode = 'moss' | 'manual'
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -104,18 +100,18 @@ export function TodosPage({
   const [onlyWithArtifacts, setOnlyWithArtifacts] = useState(false)
   const [compact, setCompact] = useState(false)
 
-  // Drawers
+  // Drawers & Create Modal
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
+  const [createMode, setCreateMode] = useState<CreateModalMode>('moss')
 
-  // Create form state
+  // Minimal modal state (Moss natural-language dispatch + lightweight manual fallback)
+  const [dispatchPrompt, setDispatchPrompt] = useState('')
   const [title, setTitle] = useState('')
-  const [description, setDescription] = useState('')
   const [priority, setPriority] = useState<TodoPriority>('P1')
-  const [column, setColumn] = useState<TodoColumn>('backlog')
-  const [tagsText, setTagsText] = useState('')
-  const [stepsText, setStepsText] = useState('')
   const [creating, setCreating] = useState(false)
+  const modalInputRef = useRef<HTMLTextAreaElement | null>(null)
+  const manualTitleRef = useRef<HTMLInputElement | null>(null)
   const ime = useComposingKeyGuard()
 
   useEffect(() => {
@@ -338,22 +334,35 @@ export function TodosPage({
     [flushDeferredRefresh],
   )
 
-  const handleCreateSubmit = async (e: FormEvent) => {
-    e.preventDefault()
+  const handleCreateSubmit = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (creating) return
+
+    if (createMode === 'moss') {
+      const trimmedPrompt = dispatchPrompt.trim()
+      if (!trimmedPrompt) {
+        toast.error(`请先告诉 ${botName} 要办什么`)
+        return
+      }
+      setCreating(true)
+      try {
+        await api.dispatchTodoToMoss(trimmedPrompt)
+        setDispatchPrompt('')
+        setCreateOpen(false)
+        toast.success(`已交给 ${botName} 编排，拆解后会实时出现在看板`)
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `派单给 ${botName} 失败`)
+      } finally {
+        setCreating(false)
+      }
+      return
+    }
+
     const trimmed = title.trim()
     if (!trimmed) {
       toast.error('请先填写任务标题')
       return
     }
-    const parsedTags = tagsText
-      .split(/[,，\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const parsedSteps = stepsText
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((text) => ({ text, done: false }))
 
     setCreating(true)
     pendingMutationsRef.current += 1
@@ -361,23 +370,16 @@ export function TodosPage({
     try {
       const created = await api.createTodo({
         title: trimmed,
-        description: description.trim() || undefined,
         priority,
-        column,
+        column: 'backlog',
         source: '控制台',
-        tags: parsedTags,
-        steps: parsedSteps,
       })
       hasLoadedTodosRef.current = true
       setTodos((curr) => (curr.some((t) => t.id === created.id) ? curr : [created, ...curr]))
       setTitle('')
-      setDescription('')
       setPriority('P1')
-      setColumn('backlog')
-      setTagsText('')
-      setStepsText('')
       setCreateOpen(false)
-      toast.success(`已新建任务 ${created.id}`)
+      toast.success(`已记入待安排：${created.id}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '新建任务失败')
     } finally {
@@ -386,6 +388,14 @@ export function TodosPage({
       flushDeferredRefresh()
     }
   }
+
+  const createModeTabs = useMemo<readonly AdaptiveTabItem<CreateModalMode>[]>(
+    () => [
+      { value: 'moss', label: `交给 ${botName} 编排`, icon: RiSparkling2Line },
+      { value: 'manual', label: '手动记一条', icon: RiEditLine },
+    ],
+    [botName],
+  )
 
   const tabs: readonly AdaptiveTabItem<TodosSubView>[] = useMemo(
     () => [
@@ -730,138 +740,182 @@ export function TodosPage({
         onDelete={handleDeleteTodo}
       />
 
-      {/* Create New Todo Sheet (Radix SelectMenu, zero native <select>) */}
-      <DetailSheet
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        size="form"
-        title="新建任务"
-        description="写入本地任务看板，可跨列拖拽排期或关联工作会话。"
-        footer={
-          <>
-            <button
-              type="submit"
-              form="new-todo-form"
-              disabled={creating || !title.trim()}
-              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <RiAddLine className="size-3.5" aria-hidden="true" />
-              <span>{creating ? '保存中…' : '创建任务'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={creating}
-              onClick={() => setCreateOpen(false)}
-              className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              取消
-            </button>
-          </>
-        }
-      >
-        <form id="new-todo-form" onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-4">
-          <div className="space-y-1.5">
-            <label htmlFor="todo-title" className="block text-xs font-semibold text-foreground">
-              任务标题 <span className="text-crimson">*</span>
-            </label>
-            <input
-              id="todo-title"
-              type="text"
-              required
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && ime.isGuardedKey(e)) {
-                  e.preventDefault()
-                }
-              }}
-              placeholder="例如：补齐网关重试回归单测"
-              className="w-full rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-[13px] text-foreground placeholder:text-subtle focus-visible:border-primary"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="todo-desc" className="block text-xs font-semibold text-foreground">
-              说明
-            </label>
-            <textarea
-              id="todo-desc"
-              rows={3}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="背景、验收标准或交付形态…"
-              className="w-full resize-y rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-[13px] text-foreground placeholder:text-subtle focus-visible:border-primary"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label htmlFor="todo-prio" className="block text-xs font-semibold text-foreground">
-                优先级
-              </label>
-              <SelectMenu
-                id="todo-prio"
-                ariaLabel="任务优先级"
-                size="md"
-                value={priority}
-                onValueChange={setPriority}
-                options={PRIORITY_SELECT_OPTIONS}
-              />
+      {/* Minimal Centered Task Dispatch Modal (Agent-first + lightweight manual toggle) */}
+      <DialogPrimitive.Root open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay
+            data-slot="todo-create-overlay"
+            className="larry-overlay-backdrop fixed inset-0 z-50 bg-[var(--mask-bg)] backdrop-blur-[4px]"
+          />
+          <DialogPrimitive.Content
+            tabIndex={-1}
+            data-slot="todo-create-modal"
+            onOpenAutoFocus={(e) => {
+              e.preventDefault()
+              if (createMode === 'moss') {
+                modalInputRef.current?.focus({ preventScroll: true })
+              } else {
+                manualTitleRef.current?.focus({ preventScroll: true })
+              }
+            }}
+            className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[var(--r-panel)] border border-border bg-card text-foreground shadow-[var(--shadow-md)] outline-none"
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <AdaptiveTabSwitch
+                  size="sm"
+                  variant="segmented"
+                  collapseStrategy="never"
+                  label="任务创建模式"
+                  items={createModeTabs}
+                  value={createMode}
+                  onChange={(next) => {
+                    setCreateMode(next)
+                    window.setTimeout(() => {
+                      if (next === 'moss') {
+                        modalInputRef.current?.focus({ preventScroll: true })
+                      } else {
+                        manualTitleRef.current?.focus({ preventScroll: true })
+                      }
+                    }, 0)
+                  }}
+                  className="w-fit"
+                />
+                <DialogPrimitive.Title className="sr-only">
+                  {createMode === 'moss' ? `交给 ${botName} 编排任务` : '手动记一条任务'}
+                </DialogPrimitive.Title>
+                <DialogPrimitive.Description className="sr-only">
+                  输入一句话需求交给 {botName} 自动拆解编排，或切换手动记录标题。
+                </DialogPrimitive.Description>
+              </div>
+              <DialogPrimitive.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭弹窗"
+                  className="inline-flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+                >
+                  <RiCloseLine className="size-4" aria-hidden="true" />
+                </button>
+              </DialogPrimitive.Close>
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor="todo-col" className="block text-xs font-semibold text-foreground">
-                初始列
-              </label>
-              <SelectMenu
-                id="todo-col"
-                ariaLabel="任务初始列"
-                size="md"
-                value={column}
-                onValueChange={setColumn}
-                options={COLUMN_SELECT_OPTIONS}
-              />
-            </div>
-          </div>
+            {/* Body */}
+            <form
+              id="new-todo-form"
+              onSubmit={(e) => void handleCreateSubmit(e)}
+              className="space-y-3 bg-background/60 p-4"
+            >
+              {createMode === 'moss' ? (
+                <>
+                  <textarea
+                    ref={modalInputRef}
+                    id="todo-dispatch-prompt"
+                    rows={4}
+                    value={dispatchPrompt}
+                    onChange={(e) => setDispatchPrompt(e.target.value)}
+                    onCompositionStart={ime.onCompositionStart}
+                    onCompositionEnd={ime.onCompositionEnd}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === 'Enter' &&
+                        (e.metaKey || e.ctrlKey) &&
+                        !ime.isGuardedKey(e)
+                      ) {
+                        e.preventDefault()
+                        void handleCreateSubmit()
+                      }
+                    }}
+                    placeholder={`直接说要办什么，${botName} 会自动拆解标题、优先级、子步骤并排入看板…\n例如：排查测试节点的 Slack 同步延迟，补回归单测并给结论`}
+                    className="w-full resize-none rounded-[var(--r-control)] border border-border-control bg-input-surface px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none"
+                  />
+                  <p className="m-0 text-[11.5px] text-muted-foreground">
+                    也可以直接在 Slack 私信发消息给 {botName} 创建任务；看板会通过实时推送自动刷新。
+                  </p>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <input
+                    ref={manualTitleRef}
+                    id="todo-title"
+                    type="text"
+                    required
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    onCompositionStart={ime.onCompositionStart}
+                    onCompositionEnd={ime.onCompositionEnd}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && ime.isGuardedKey(e)) {
+                        e.preventDefault()
+                      }
+                    }}
+                    placeholder="一句话任务标题，例如：补齐网关重试回归单测"
+                    className="w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-3.5 py-2.5 text-[13.5px] text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-xs font-medium text-muted-foreground">优先级</span>
+                    {PRIORITY_QUICK_OPTIONS.map((opt) => {
+                      const active = priority === opt.value
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setPriority(opt.value)}
+                          className={[
+                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
+                            active
+                              ? 'border-primary-border bg-primary-soft text-primary-ink'
+                              : 'border-border-control bg-card text-muted-foreground hover:text-foreground',
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
 
-          <div className="space-y-1.5">
-            <label htmlFor="todo-tags" className="block text-xs font-semibold text-foreground">
-              标签（逗号分隔）
-            </label>
-            <input
-              id="todo-tags"
-              type="text"
-              value={tagsText}
-              onChange={(e) => setTagsText(e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && ime.isGuardedKey(e)) {
-                  e.preventDefault()
-                }
-              }}
-              placeholder="rust, release, security"
-              className="w-full rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-subtle"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="todo-steps" className="block text-xs font-semibold text-foreground">
-              初始子步骤（每行一条）
-            </label>
-            <textarea
-              id="todo-steps"
-              rows={3}
-              value={stepsText}
-              onChange={(e) => setStepsText(e.target.value)}
-              placeholder={'定位根因\n补充回归单测\n产出 3 行结论'}
-              className="w-full resize-y rounded-[var(--r-control)] border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-subtle"
-            />
-          </div>
-        </form>
-      </DetailSheet>
+              {/* Footer */}
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="hidden font-mono text-[11px] text-subtle sm:inline">
+                  {createMode === 'moss' ? '⌘↵ 发送给 Moss' : '↵ 回车保存 · 点卡片可补充详情'}
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={creating}
+                    onClick={() => setCreateOpen(false)}
+                    className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={
+                      creating ||
+                      (createMode === 'moss' ? !dispatchPrompt.trim() : !title.trim())
+                    }
+                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {createMode === 'moss' ? (
+                      <>
+                        <RiSendPlane2Line className="size-3.5" aria-hidden="true" />
+                        <span>{creating ? '发送中…' : `交给 ${botName} 编排`}</span>
+                      </>
+                    ) : (
+                      <>
+                        <RiAddLine className="size-3.5" aria-hidden="true" />
+                        <span>{creating ? '保存中…' : '记入待安排'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
     </div>
   )
 }
