@@ -1,0 +1,17 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Single-Entry Theme & Tailwind v4 Stylesheet
+ *
+ * Canonical Copy-In entry point for downstream Vite + React + Tailwind v4 apps:
+ *   @import "tailwindcss";
+ *   @import "tw-animate-css";
+ *   @import "./larry-ui/theme/larry-ui-entry.css";
+ * --------------------------------------------------------------------------- */
+@import "./tokens-base.css";
+@import "./tokens-brands.css";
+@import "./tokens-surface.css";
+@import "./design-skins.css";
+@import "./tokens-chart-palettes.css";
+@import "./design-languages.css";
+@import "./tokens-typography.css";
+@import "../motions/motion-surfaces.css";
+@import "./tailwind-bridge.css";

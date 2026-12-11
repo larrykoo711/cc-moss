@@ -1,0 +1,295 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Base Semantic Tokens (Layer 1–4)
+ *
+ * Orthogonal two-axis theme contract:
+ *   - Color mode axis:  html[data-theme="light" | "dark"] (also mirrors .dark)
+ *   - Brand axis:       html[data-brand="teal" | "ember" | "indigo" | ...]
+ *
+ * Light-first by default: OS prefers-color-scheme never leaks uninvited into
+ * light-only apps. Add data-theme="dark" or class="dark" to opt in to Dark.
+ * --------------------------------------------------------------------------- */
+
+:root {
+  /* Layer 1: Single-source neutral ink alpha ramp (rgb(17 19 24 / n%)) */
+  --ink-a05: rgb(17 19 24 / 0.015);
+  --ink-a1: rgb(17 19 24 / 0.04);
+  --ink-a15: rgb(17 19 24 / 0.06);
+  --ink-a2: rgb(17 19 24 / 0.09);
+  --ink-a3: rgb(17 19 24 / 0.14);
+  --ink-a35: rgb(17 19 24 / 0.18);
+  --ink-a4: rgb(17 19 24 / 0.26);
+  --ink-a6: rgb(17 19 24 / 0.48);
+  --ink-a9: rgb(17 19 24 / 0.72);
+
+  /* Layer 2: Semantic surface, text, control & status tokens (Light) */
+  --background: #f8f9fb;
+  --surface-stage: #f2f4f7;
+  --foreground: #111318;
+  --card: #ffffff;
+  --card-foreground: #111318;
+  --popover: #ffffff;
+  --popover-foreground: #111318;
+
+  /* Neutral ink control fill (controls are never painted with bright brand hue) */
+  --primary: #111318;
+  --primary-hover: #000000;
+  --primary-active: #1c1f26;
+  --primary-foreground: #ffffff;
+
+  --secondary: #e8e9ec;
+  --secondary-foreground: #111318;
+  --muted: #f0f2f5;
+  --muted-foreground: #62666e;
+  --accent: var(--ink-a15);
+  --accent-foreground: #111318;
+
+  --destructive: #be3c42;
+  --destructive-foreground: #ffffff;
+  --success: #276621;
+  --success-foreground: #ffffff;
+  --warning: #a16207;
+  --warning-bg: #fffdf0;
+  --warning-border: #e3d46a;
+  --warning-foreground: #766403;
+
+  /* Extended skin-independent semantic status tones (decoupled from brand --pal-*) */
+  --status-teal: #0f766e;
+  --status-teal-bg: rgb(13 148 136 / 0.11);
+  --status-teal-border: rgb(13 148 136 / 0.30);
+  --status-orange: #c2410c;
+  --status-orange-bg: rgb(234 88 12 / 0.11);
+  --status-orange-border: rgb(234 88 12 / 0.30);
+  --status-indigo: #4338ca;
+  --status-indigo-bg: rgb(79 70 229 / 0.11);
+  --status-indigo-border: rgb(79 70 229 / 0.28);
+  --status-rose: #be123c;
+  --status-rose-bg: rgb(225 29 72 / 0.11);
+  --status-rose-border: rgb(225 29 72 / 0.30);
+
+  --border: #e5e7eb;
+  --border-control: #cfd3da;
+  --input: #cfd3da;
+  --form-hover: var(--brand-accent);
+  --focus-ring: var(--brand-focus);
+  --focus-ring-ink: rgb(17 19 24 / 0.5);
+  --focus-halo: rgb(17 19 24 / 0.06);
+  --ring: var(--brand-accent);
+  --mask-bg: rgb(0 0 0 / 0.8);
+
+  --switch-thumb-on: #f6f7f9;
+  --switch-thumb-off: #62666e;
+
+  /* Sidebar surface tokens */
+  --sidebar: #ffffff;
+  --sidebar-foreground: #111318;
+  --sidebar-primary: #111318;
+  --sidebar-primary-foreground: var(--brand-mark);
+  --sidebar-accent: var(--brand-accent-bg);
+  --sidebar-accent-foreground: #111318;
+  --sidebar-accent-border: color-mix(in oklab, var(--brand-accent) 26%, transparent);
+  --sidebar-border: #e5e7eb;
+  --sidebar-ring: var(--brand-focus);
+  --shell-inset-outer: var(--surface-stage);
+  --shell-inset-surface: var(--card);
+
+  /* Gold override / highlight semantic scale */
+  --gold-100: #fff6b3;
+  --gold-700: #c3ad06;
+  --gold-800: #9d8904;
+  --gold-900: #766403;
+  --gold-tint: #fffdf0;
+  --gold-edge: #e3d46a;
+
+  /* Rank podium medals */
+  --rank-gold: #c99700;
+  --rank-silver: #7c8594;
+  --rank-bronze: #a86432;
+
+  /* Layer 3: Deuteranopia-safe 6-color primary chart ramp (consumption order: 2, 3, 4, 5, 1, 6) */
+  --chart-1: #0da09d;
+  --chart-2: #4c8fd8;
+  --chart-3: #d98324;
+  --chart-4: #a773c5;
+  --chart-5: #bc7d19;
+  --chart-6: #7a6a5c;
+
+  /* Multi-series low-saturation expansion ramp (Top-30 breakdown) */
+  --chart-7: #3b82a6;
+  --chart-8: #5aa67d;
+  --chart-9: #c26a7a;
+  --chart-10: #7f88c4;
+  --chart-11: #9a944a;
+  --chart-12: #58a6a6;
+  --chart-13: #c47d5a;
+  --chart-14: #8d76b3;
+  --chart-15: #669b6c;
+  --chart-16: #b56c96;
+  --chart-17: #5d8bb8;
+  --chart-18: #b58d4e;
+  --chart-19: #6b9ea8;
+  --chart-20: #a87568;
+  --chart-21: #7e8d68;
+  --chart-22: #987ca6;
+  --chart-23: #4f9482;
+  --chart-24: #c48e66;
+  --chart-25: #6d7ea8;
+  --chart-26: #a68b5b;
+  --chart-27: #779894;
+  --chart-28: #b07a88;
+  --chart-29: #848e7a;
+  --chart-30: #8c8782;
+
+  /* Layer 4: Radius, elevation & motion scale */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-full: 9999px;
+  --radius: 0.5rem;
+
+  --shadow-sm: 0 1px 2px 0 rgb(17 19 24 / 0.04);
+  --shadow-md: 0 4px 16px -2px rgb(17 19 24 / 0.08), 0 1px 3px 0 rgb(17 19 24 / 0.04);
+  --shadow-lg: 0 14px 36px -6px rgb(17 19 24 / 0.14), 0 2px 8px 0 rgb(17 19 24 / 0.06);
+
+  /* Motion tokens: 3 canonical curves + soft spring x 9 durations */
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring-lens: cubic-bezier(0.32, 1.22, 0.48, 1);
+
+  --dur-press: 100ms;
+  --dur-exit: 140ms;
+  --dur-fast: 150ms;
+  --dur-base: 200ms;
+  --dur-view: 240ms;
+  --dur-slow: 300ms;
+  --dur-enter: 480ms;
+  --dur-sweep: 900ms;
+  --dur-shimmer: 1650ms;
+}
+
+/* ---------------------------------------------------------------------------
+ * Dark Color Mode (WCAG-calibrated obsidian-slate surfaces)
+ * Supports both [data-theme="dark"] and .dark class selectors.
+ * --------------------------------------------------------------------------- */
+:root[data-theme="dark"],
+:root.dark {
+  color-scheme: dark;
+
+  --ink-a05: rgb(238 242 248 / 0.025);
+  --ink-a1: rgb(238 242 248 / 0.05);
+  --ink-a15: rgb(238 242 248 / 0.08);
+  --ink-a2: rgb(238 242 248 / 0.11);
+  --ink-a3: rgb(238 242 248 / 0.16);
+  --ink-a35: rgb(238 242 248 / 0.24);
+  --ink-a4: rgb(238 242 248 / 0.34);
+  --ink-a6: rgb(238 242 248 / 0.56);
+  --ink-a9: rgb(238 242 248 / 0.84);
+
+  --background: #0d1016;
+  --surface-stage: #090c11;
+  --foreground: #edf0f5;
+  --card: #141922;
+  --card-foreground: #edf0f5;
+  --popover: #181e29;
+  --popover-foreground: #edf0f5;
+
+  --primary: #edf0f5;
+  --primary-hover: #ffffff;
+  --primary-active: #d5dce6;
+  --primary-foreground: #111318;
+
+  --secondary: rgb(238 242 248 / 0.09);
+  --secondary-foreground: #edf0f5;
+  --muted: #1a202c;
+  --muted-foreground: #96a0b0;
+  --accent: rgb(238 242 248 / 0.08);
+  --accent-foreground: #edf0f5;
+
+  --destructive: #e56b70;
+  --destructive-foreground: #111318;
+  --success: #4ade80;
+  --success-foreground: #0b1a10;
+  --warning: #facc15;
+  --warning-bg: rgb(250 204 21 / 0.12);
+  --warning-border: rgb(250 204 21 / 0.34);
+  --warning-foreground: #fde047;
+
+  /* Extended skin-independent semantic status tones (Dark, >= 4.5:1 AA on dark surfaces) */
+  --status-teal: #2dd4bf;
+  --status-teal-bg: rgb(45 212 191 / 0.14);
+  --status-teal-border: rgb(45 212 191 / 0.34);
+  --status-orange: #fb923c;
+  --status-orange-bg: rgb(251 146 60 / 0.14);
+  --status-orange-border: rgb(251 146 60 / 0.34);
+  --status-indigo: #a5b4fc;
+  --status-indigo-bg: rgb(129 140 248 / 0.16);
+  --status-indigo-border: rgb(129 140 248 / 0.36);
+  --status-rose: #fda4af;
+  --status-rose-bg: rgb(251 113 133 / 0.16);
+  --status-rose-border: rgb(251 113 133 / 0.36);
+
+  --border: rgb(238 242 248 / 0.10);
+  --border-control: rgb(238 242 248 / 0.24);
+  --input: rgb(238 242 248 / 0.22);
+  --focus-ring-ink: rgb(238 242 248 / 0.55);
+  --focus-halo: rgb(238 242 248 / 0.10);
+
+  --switch-thumb-on: #111318;
+  --switch-thumb-off: #96a0b0;
+
+  --sidebar: #121720;
+  --sidebar-foreground: #edf0f5;
+  --sidebar-primary: #edf0f5;
+  --sidebar-primary-foreground: #111318;
+  --sidebar-accent: var(--brand-accent-bg);
+  --sidebar-accent-foreground: #edf0f5;
+  --sidebar-accent-border: color-mix(in oklab, var(--brand-accent) 38%, transparent);
+  --sidebar-border: rgb(238 242 248 / 0.10);
+  --shell-inset-outer: var(--surface-stage);
+  --shell-inset-surface: var(--background);
+
+  --gold-100: rgb(250 204 21 / 0.14);
+  --gold-700: #facc15;
+  --gold-800: #fde047;
+  --gold-900: #fef08a;
+  --gold-tint: rgb(250 204 21 / 0.10);
+  --gold-edge: rgb(250 204 21 / 0.35);
+
+  --chart-1: #2dd4bf;
+  --chart-2: #60a5fa;
+  --chart-3: #f59e0b;
+  --chart-4: #c084fc;
+  --chart-5: #eab308;
+  --chart-6: #a8998c;
+
+  --shadow-sm: none;
+  --shadow-md: 0 6px 20px -2px rgb(0 0 0 / 0.45), 0 1px 3px 0 rgb(0 0 0 / 0.30);
+  --shadow-lg: 0 16px 40px -4px rgb(0 0 0 / 0.62), 0 4px 12px 0 rgb(0 0 0 / 0.40);
+}
+
+/* Invisible 44x44px minimum touch target expander without inflating visual size */
+.touch-target-44 {
+  position: relative;
+}
+.touch-target-44::after {
+  content: "";
+  position: absolute;
+  inset: min(0px, calc(50% - 22px));
+}
+
+/* Nuanced reduced-motion guard: strip transforms & loops, retain crisp 150ms state feedback */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-property: color, background-color, border-color, text-decoration-color, opacity !important;
+    transition-duration: var(--dur-fast) !important;
+  }
+}

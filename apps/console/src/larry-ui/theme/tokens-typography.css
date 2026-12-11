@@ -1,0 +1,111 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Opt-In Editorial Typography Scale (8 Fluid Steps + Multi-Locale CJK)
+ *
+ * Linear fluid clamp() across 390px–1280px viewports. Import on marketing,
+ * documentation, and long-form reading surfaces alongside tokens-base.css.
+ * --------------------------------------------------------------------------- */
+
+:root {
+  --fs-display: clamp(2.125rem, 1.55rem + 2.35vw, 3.5rem);
+  --fs-h1: clamp(1.75rem, 1.38rem + 1.52vw, 2.625rem);
+  --fs-h2: clamp(1.375rem, 1.16rem + 0.88vw, 1.875rem);
+  --fs-h3: clamp(1.125rem, 1.02rem + 0.44vw, 1.375rem);
+  --fs-h4: clamp(1rem, 0.96rem + 0.18vw, 1.125rem);
+  --fs-lead: clamp(1.0625rem, 1rem + 0.26vw, 1.25rem);
+  --fs-body: 0.9375rem;
+  --fs-caption: 0.75rem;
+
+  --font-editorial-latin: "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-editorial-zh-hans: "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-editorial-zh-hant: "Inter", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  --font-editorial-ja: "Inter", "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+}
+
+/* Root-only locale font token overrides (outranks :root[data-skin] so ja / zh-Hant
+ * reliably switch away from Simplified Chinese skin stacks while preserving mono/display). */
+:root:lang(zh-Hant),
+:root:lang(zh-TW),
+:root:lang(zh-HK),
+html[data-skin]:lang(zh-Hant),
+html[data-skin]:lang(zh-TW),
+html[data-skin]:lang(zh-HK) {
+  --dl-font-sans: var(--font-editorial-zh-hant);
+  --dl-font-display: var(--font-editorial-zh-hant);
+}
+
+:root:lang(ja),
+html[data-skin]:lang(ja) {
+  --dl-font-sans: var(--font-editorial-ja);
+  --dl-font-display: var(--font-editorial-ja);
+}
+
+@layer base {
+  html:lang(zh),
+  html:lang(zh-CN),
+  html:lang(zh-Hans) {
+    font-family: var(--dl-font-sans, var(--font-editorial-zh-hans));
+  }
+  html:lang(zh-Hant),
+  html:lang(zh-TW),
+  html:lang(zh-HK) {
+    --dl-font-sans: var(--font-editorial-zh-hant);
+    font-family: var(--dl-font-sans);
+  }
+  html:lang(ja) {
+    --dl-font-sans: var(--font-editorial-ja);
+    font-family: var(--dl-font-sans);
+  }
+}
+
+.t-display {
+  font-size: var(--fs-display);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+.t-h1 {
+  font-size: var(--fs-h1);
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+.t-h2 {
+  font-size: var(--fs-h2);
+  line-height: 1.24;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+.t-h3 {
+  font-size: var(--fs-h3);
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+.t-h4 {
+  font-size: var(--fs-h4);
+  line-height: 1.4;
+  font-weight: 500;
+}
+.t-lead {
+  font-size: var(--fs-lead);
+  line-height: 1.6;
+  font-weight: 400;
+  text-wrap: pretty;
+  max-width: 36em;
+}
+.t-body {
+  font-size: var(--fs-body);
+  line-height: 1.65;
+  font-weight: 400;
+  text-wrap: pretty;
+  max-width: 36em;
+}
+.t-caption {
+  font-size: var(--fs-caption);
+  line-height: 1.45;
+  font-weight: 400;
+}

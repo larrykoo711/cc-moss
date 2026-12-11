@@ -1,0 +1,321 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Tailwind v4 Bridge & Shared Component/Mobile Infrastructure
+ *
+ * Maps semantic CSS custom properties onto Tailwind v4 `@theme inline` tokens,
+ * configures light-first dark variants (`.dark` and `[data-theme="dark"]`),
+ * and provides shared console component helpers + mobile/touch baselines.
+ * Imported last by `components/theme/larry-ui-entry.css`.
+ * --------------------------------------------------------------------------- */
+
+/* Light-first dark variant: supports both .dark class and [data-theme="dark"] */
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --font-sans: var(--dl-font-sans, "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif);
+  --font-mono: var(--dl-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  --color-surface-stage: var(--surface-stage, #f2f4f7);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-active: var(--primary-active);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-bg: var(--warning-bg);
+  --color-warning-border: var(--warning-border);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-status-teal: var(--status-teal);
+  --color-status-teal-bg: var(--status-teal-bg);
+  --color-status-teal-border: var(--status-teal-border);
+  --color-status-orange: var(--status-orange);
+  --color-status-orange-bg: var(--status-orange-bg);
+  --color-status-orange-border: var(--status-orange-border);
+  --color-status-indigo: var(--status-indigo);
+  --color-status-indigo-bg: var(--status-indigo-bg);
+  --color-status-indigo-border: var(--status-indigo-border);
+  --color-status-rose: var(--status-rose);
+  --color-status-rose-bg: var(--status-rose-bg);
+  --color-status-rose-border: var(--status-rose-border);
+  --color-border: var(--border);
+  --color-border-control: var(--border-control);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-form-hover: var(--form-hover);
+  --color-focus-ring: var(--focus-ring);
+  --color-focus-ring-ink: var(--focus-ring-ink);
+  --color-focus-halo: var(--focus-halo);
+  --color-mask-bg: var(--mask-bg);
+  --color-switch-thumb-on: var(--switch-thumb-on);
+  --color-switch-thumb-off: var(--switch-thumb-off);
+  --color-brand-accent: var(--brand-accent);
+  --color-brand-accent-text: var(--brand-accent-text);
+  --color-brand-accent-bg: var(--brand-accent-bg);
+  --color-brand-focus: var(--brand-focus);
+  --color-brand-mark: var(--brand-mark);
+  --color-brand-highlight: var(--brand-highlight);
+  --color-brand-highlight-fg: var(--brand-highlight-fg);
+  --color-pal-1: var(--pal-1);
+  --color-pal-2: var(--pal-2);
+  --color-pal-3: var(--pal-3);
+  --color-pal-4: var(--pal-4);
+  --color-pal-5: var(--pal-5);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-chart-7: var(--chart-7);
+  --color-chart-8: var(--chart-8);
+  --color-chart-9: var(--chart-9);
+  --color-chart-10: var(--chart-10);
+  --color-chart-11: var(--chart-11);
+  --color-chart-12: var(--chart-12);
+  --color-chart-13: var(--chart-13);
+  --color-chart-14: var(--chart-14);
+  --color-chart-15: var(--chart-15);
+  --color-chart-16: var(--chart-16);
+  --color-chart-17: var(--chart-17);
+  --color-chart-18: var(--chart-18);
+  --color-chart-19: var(--chart-19);
+  --color-chart-20: var(--chart-20);
+  --color-chart-21: var(--chart-21);
+  --color-chart-22: var(--chart-22);
+  --color-chart-23: var(--chart-23);
+  --color-chart-24: var(--chart-24);
+  --color-chart-25: var(--chart-25);
+  --color-chart-26: var(--chart-26);
+  --color-chart-27: var(--chart-27);
+  --color-chart-28: var(--chart-28);
+  --color-chart-29: var(--chart-29);
+  --color-chart-30: var(--chart-30);
+  --color-chart-track: var(--chart-track);
+  --color-chart-cursor: var(--chart-cursor);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent-border: var(--sidebar-accent-border);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-shell-inset-outer: var(--shell-inset-outer);
+  --color-shell-inset-surface: var(--shell-inset-surface);
+  --color-gold-100: var(--gold-100);
+  --color-gold-700: var(--gold-700);
+  --color-gold-800: var(--gold-800);
+  --color-gold-900: var(--gold-900);
+  --color-gold-tint: var(--gold-tint);
+  --color-gold-edge: var(--gold-edge);
+  --color-rank-gold: var(--rank-gold);
+  --color-rank-silver: var(--rank-silver);
+  --color-rank-bronze: var(--rank-bronze);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  /* Independent-scroll shell: NEVER put overflow-x: hidden on html/body */
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--dl-font-sans, var(--font-sans));
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    transition: background-color 200ms ease, color 200ms ease;
+  }
+
+  /* Interactive cursor contract lives canonically in components/theme/design-languages.css */
+
+  /* Kill raw browser double focus outlines; design-languages.css provides unified focus-visible */
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible),
+  input:focus:not(:focus-visible) {
+    outline-style: none;
+  }
+}
+
+/* BoardUI-inspired elevated floating sidebar panel (uses --r-panel concentric outer radius) */
+.console-sidebar-panel {
+  border-radius: var(--r-panel, 20px);
+  background-color: var(--sidebar);
+  border: 1px solid var(--sidebar-border);
+  box-shadow: var(--dl-sidebar-shadow, var(--shadow-sm));
+  backdrop-filter: var(--dl-sidebar-backdrop, none);
+  -webkit-backdrop-filter: var(--dl-sidebar-backdrop, none);
+  transition:
+    width 200ms var(--dl-ease-standard, ease-out),
+    border-radius 200ms ease,
+    background-color 200ms ease,
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+/* Selected sidebar item is defined canonically in components/theme/design-languages.css (.console-nav-selected) */
+
+/* `.console-btn-primary` & `.console-btn-outline` live in `@layer components` of `components/theme/design-languages.css`. */
+
+/* Unified split action button — per-child outer corners prevent focus-ring / forced-colors clipping */
+.larry-split-btn {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--r-control, 10px);
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: 0 1px 2px color-mix(in oklab, var(--primary) 26%, transparent);
+  transition: box-shadow var(--dl-dur-fast, 150ms) var(--dl-ease-standard, ease);
+}
+.larry-split-btn:hover {
+  box-shadow: 0 4px 12px -4px color-mix(in oklab, var(--primary) 42%, transparent);
+}
+.larry-split-btn:has(> button:focus-visible) {
+  box-shadow: var(--dl-focus-ring);
+}
+.larry-split-btn > button:focus-visible {
+  box-shadow: none;
+  outline-style: none;
+}
+.larry-split-btn > button {
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: inherit;
+  transition: background-color var(--dl-dur-fast, 150ms) ease;
+}
+.larry-split-btn > button:first-child {
+  border-start-start-radius: inherit;
+  border-end-start-radius: inherit;
+}
+.larry-split-btn > button:last-child {
+  border-start-end-radius: inherit;
+  border-end-end-radius: inherit;
+}
+.larry-split-btn > button:hover:not(:disabled) {
+  background-color: var(--primary-hover);
+}
+.larry-split-btn > button:active:not(:disabled) {
+  background-color: var(--primary-active);
+  transform: none;
+}
+.larry-split-btn-divider {
+  width: 1px;
+  flex-shrink: 0;
+  background-color: color-mix(in oklab, var(--primary-foreground) 22%, transparent);
+}
+
+/* Unified catalog card on ground (uses --r-card) */
+.console-showcase-card {
+  position: relative;
+  border-radius: var(--r-card, 16px);
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: var(--dl-card-shadow);
+  transition:
+    transform var(--dl-dur-base) var(--dl-ease-standard),
+    border-color var(--dl-dur-fast) var(--dl-ease-standard),
+    box-shadow var(--dl-dur-base) var(--dl-ease-standard);
+  transition-delay: 0ms;
+}
+@media (min-width: 640px) and (hover: hover) {
+  .console-showcase-card:hover {
+    transform: translateY(var(--dl-card-hover-y));
+    border-color: var(--dl-card-hover-border, var(--border-control));
+    box-shadow: var(--dl-card-hover-shadow, var(--shadow-sm));
+    transition-delay: 110ms;
+  }
+}
+.console-showcase-card:active {
+  transition-delay: 0ms;
+}
+.console-showcase-card:focus-visible {
+  outline-style: none;
+  box-shadow: var(--dl-focus-ring);
+}
+
+/* `.console-popover-surface` base defaults now live in `@layer components` of `components/theme/design-languages.css`
+   so standalone copy-in apps share identical popover surfaces while Tailwind utilities still override cleanly. */
+
+/* Subtle scrollbars */
+.scrollbar-none {
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+.scrollbar-slim {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.scrollbar-slim::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-slim::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-full);
+  background-color: var(--ink-a3);
+}
+.scrollbar-slim::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Mobile (< 640px) sheet height exemption: preserve auto-height bottom sheets */
+@media (max-width: 639px) {
+  [data-slot='sheet-content']:not([data-sheet-side='bottom']) {
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+}
+
+/* Touch devices (iPad / iPhone): enforce >=36px tap targets & >=16px inputs to block iOS zoom.
+ * Scoped inside @layer base and away from compact corner actions & calendar cells so
+ * AttachmentTile badges and iPad DateRangePicker grids never collide or overflow. */
+@layer base {
+  @media (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+    input[type="range"] {
+      font-size: 16px !important;
+      min-height: 2.25rem;
+    }
+    :where(button:not([data-compact-target]):not([role="gridcell"]):not([data-date-utc])) {
+      min-height: 2.25rem;
+      min-width: 2.25rem;
+    }
+    [data-slot="attachment-tile"] button {
+      min-height: 1.5rem;
+      min-width: 1.5rem;
+    }
+    .larry-split-btn {
+      min-height: 2.25rem;
+      height: auto;
+    }
+  }
+}

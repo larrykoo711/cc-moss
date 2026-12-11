@@ -1,0 +1,422 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Rich 12-Color Chart Palette System (Decoupled from UI Theme)
+ *
+ * Attribute: html[data-chart-palette="boardui-apple" | "traditional-mineral" |
+ *            "editorial-anthropic" | "material-vivid" | "okabe-ito"]
+ * Default: "boardui-apple" (exact BoardUI / Apple HIG vibrant 12-hue ramp)
+ *
+ * Every chart series pairs a crisp fill (--chart-N) with a darker/brighter
+ * hover emphasis shade (--chart-N-active), plus shared --chart-track,
+ * --chart-cursor, and --chart-neutral tokens across Light & Dark modes.
+ * --------------------------------------------------------------------------- */
+
+/* ========================================================================= */
+/* 1. boardui-apple (Default) — BoardUI / Apple HIG Vibrant 12-Hue Spectrum  */
+/* ========================================================================= */
+:root,
+:root[data-chart-palette="boardui-apple"] {
+  --chart-track: #ebebeb;
+  --chart-cursor: #d4d4d4;
+  --chart-neutral: #d4d4d8;
+
+  --chart-1: #2dd4bf;
+  --chart-1-active: #14b8a6;
+  --chart-2: #a3e635;
+  --chart-2-active: #84cc16;
+  --chart-3: #f472b6;
+  --chart-3-active: #ec4899;
+  --chart-4: #38bdf8;
+  --chart-4-active: #0ea5e9;
+  --chart-5: #c084fc;
+  --chart-5-active: #a855f7;
+  --chart-6: #3392ff;
+  --chart-6-active: #2563eb;
+  --chart-7: #34d399;
+  --chart-7-active: #10b981;
+  --chart-8: #facc15;
+  --chart-8-active: #eab308;
+  --chart-9: #818cf8;
+  --chart-9-active: #6366f1;
+  --chart-10: #fb923c;
+  --chart-10-active: #f97316;
+  --chart-11: #fb7185;
+  --chart-11-active: #f43f5e;
+  --chart-12: #22d3ee;
+  --chart-12-active: #06b6d4;
+}
+
+:root[data-theme="dark"],
+:root.dark,
+:root[data-chart-palette="boardui-apple"][data-theme="dark"],
+:root[data-chart-palette="boardui-apple"].dark {
+  --chart-track: #262932;
+  --chart-cursor: #404554;
+  --chart-neutral: #343946;
+
+  --chart-1: #2dd4bf;
+  --chart-1-active: #5eead4;
+  --chart-2: #a3e635;
+  --chart-2-active: #bef264;
+  --chart-3: #f472b6;
+  --chart-3-active: #f9a8d4;
+  --chart-4: #38bdf8;
+  --chart-4-active: #7dd3fc;
+  --chart-5: #c084fc;
+  --chart-5-active: #d8b4fe;
+  --chart-6: #60a5fa;
+  --chart-6-active: #93c5fd;
+  --chart-7: #34d399;
+  --chart-7-active: #6ee7b7;
+  --chart-8: #fde047;
+  --chart-8-active: #fef08a;
+  --chart-9: #818cf8;
+  --chart-9-active: #a5b4fc;
+  --chart-10: #fb923c;
+  --chart-10-active: #fdba74;
+  --chart-11: #fb7185;
+  --chart-11-active: #fda4af;
+  --chart-12: #22d3ee;
+  --chart-12-active: #67e8f9;
+}
+
+/* ========================================================================= */
+/* 2. traditional-mineral — 12 Distinct Chinese Mineral Pigments             */
+/* ========================================================================= */
+:root[data-chart-palette="traditional-mineral"] {
+  --chart-track: #e9e5dc;
+  --chart-cursor: #cbc4b6;
+  --chart-neutral: #c8c2b7;
+
+  --chart-1: #1ba784;
+  --chart-1-active: #148468;
+  --chart-2: #8fa31e;
+  --chart-2-active: #728316;
+  --chart-3: #ea517f;
+  --chart-3-active: #d13866;
+  --chart-4: #22a2c3;
+  --chart-4-active: #1783a0;
+  --chart-5: #9b5486;
+  --chart-5-active: #7e3f6c;
+  --chart-6: #1661ab;
+  --chart-6-active: #114d89;
+  --chart-7: #2c9678;
+  --chart-7-active: #21785f;
+  --chart-8: #e0861a;
+  --chart-8-active: #bc6c10;
+  --chart-9: #5e4b8b;
+  --chart-9-active: #49396e;
+  --chart-10: #ed5126;
+  --chart-10-active: #cf3d16;
+  --chart-11: #ce5777;
+  --chart-11-active: #b14160;
+  --chart-12: #2775b6;
+  --chart-12-active: #1d5d92;
+}
+
+:root[data-chart-palette="traditional-mineral"][data-theme="dark"],
+:root[data-chart-palette="traditional-mineral"].dark {
+  --chart-track: #272623;
+  --chart-cursor: #45423b;
+  --chart-neutral: #383630;
+
+  --chart-1: #3ec4a3;
+  --chart-1-active: #65d7ba;
+  --chart-2: #b5ca46;
+  --chart-2-active: #cde06d;
+  --chart-3: #f27a9d;
+  --chart-3-active: #f79fb8;
+  --chart-4: #4bc0dc;
+  --chart-4-active: #7ad3e8;
+  --chart-5: #be79a8;
+  --chart-5-active: #d49cc2;
+  --chart-6: #4c95db;
+  --chart-6-active: #79b3e8;
+  --chart-7: #4bb696;
+  --chart-7-active: #74ccb1;
+  --chart-8: #f2a444;
+  --chart-8-active: #f7be74;
+  --chart-9: #8f7cc0;
+  --chart-9-active: #b1a1d8;
+  --chart-10: #f47754;
+  --chart-10-active: #f89b80;
+  --chart-11: #e47c97;
+  --chart-11-active: #efa0b4;
+  --chart-12: #57a1dc;
+  --chart-12-active: #82bce9;
+}
+
+/* ========================================================================= */
+/* 3. editorial-anthropic — Warm Literary Terracotta, Sage & Slate 12-Hue    */
+/* ========================================================================= */
+:root[data-chart-palette="editorial-anthropic"] {
+  --chart-track: #ece9e0;
+  --chart-cursor: #d2cec2;
+  --chart-neutral: #cbc6b9;
+
+  --chart-1: #4d9a8c;
+  --chart-1-active: #3b7d71;
+  --chart-2: #789858;
+  --chart-2-active: #607c44;
+  --chart-3: #d97757;
+  --chart-3-active: #c15e3e;
+  --chart-4: #6a9bcc;
+  --chart-4-active: #4e80b4;
+  --chart-5: #9873a8;
+  --chart-5-active: #7d598d;
+  --chart-6: #4e78a8;
+  --chart-6-active: #3b608b;
+  --chart-7: #5d9472;
+  --chart-7-active: #47785a;
+  --chart-8: #d69c3e;
+  --chart-8-active: #b88128;
+  --chart-9: #6e73a8;
+  --chart-9-active: #575c8e;
+  --chart-10: #cc6d4a;
+  --chart-10-active: #b05534;
+  --chart-11: #c46376;
+  --chart-11-active: #a64a5d;
+  --chart-12: #4c95a6;
+  --chart-12-active: #397988;
+}
+
+:root[data-chart-palette="editorial-anthropic"][data-theme="dark"],
+:root[data-chart-palette="editorial-anthropic"].dark {
+  --chart-track: #2b2926;
+  --chart-cursor: #46433e;
+  --chart-neutral: #3a3732;
+
+  --chart-1: #6bb5a7;
+  --chart-1-active: #8ec9be;
+  --chart-2: #95b574;
+  --chart-2-active: #b1cc95;
+  --chart-3: #e59377;
+  --chart-3-active: #efb19b;
+  --chart-4: #87b3df;
+  --chart-4-active: #a8caea;
+  --chart-5: #b492c4;
+  --chart-5-active: #caaeda;
+  --chart-6: #749bc7;
+  --chart-6-active: #97b6d8;
+  --chart-7: #7bb08f;
+  --chart-7-active: #9cc6ac;
+  --chart-8: #e6b462;
+  --chart-8-active: #efc988;
+  --chart-9: #9196c7;
+  --chart-9-active: #afb3d8;
+  --chart-10: #df8b6b;
+  --chart-10-active: #eba990;
+  --chart-11: #d88394;
+  --chart-11-active: #e6a4b1;
+  --chart-12: #6eb3c3;
+  --chart-12-active: #92c8d5;
+}
+
+/* ========================================================================= */
+/* 4. material-vivid — Google Material 3 Expressive Vivid 12-Hue             */
+/* ========================================================================= */
+:root[data-chart-palette="material-vivid"] {
+  --chart-track: #e8edf5;
+  --chart-cursor: #c7d2e4;
+  --chart-neutral: #cbd5e1;
+
+  --chart-1: #00acc1;
+  --chart-1-active: #00838f;
+  --chart-2: #7cb342;
+  --chart-2-active: #558b2f;
+  --chart-3: #ec407a;
+  --chart-3-active: #d81b60;
+  --chart-4: #29b6f6;
+  --chart-4-active: #0288d1;
+  --chart-5: #ab47bc;
+  --chart-5-active: #8e24aa;
+  --chart-6: #1a73e8;
+  --chart-6-active: #1557b0;
+  --chart-7: #1e8e3e;
+  --chart-7-active: #137333;
+  --chart-8: #f9ab00;
+  --chart-8-active: #e37400;
+  --chart-9: #5c6bc0;
+  --chart-9-active: #3949ab;
+  --chart-10: #fa7b17;
+  --chart-10-active: #e8710a;
+  --chart-11: #ea4335;
+  --chart-11-active: #c5221f;
+  --chart-12: #12b5cb;
+  --chart-12-active: #007b83;
+}
+
+:root[data-chart-palette="material-vivid"][data-theme="dark"],
+:root[data-chart-palette="material-vivid"].dark {
+  --chart-track: #232834;
+  --chart-cursor: #3c4558;
+  --chart-neutral: #313847;
+
+  --chart-1: #4dd0e1;
+  --chart-1-active: #80deea;
+  --chart-2: #aed581;
+  --chart-2-active: #c5e1a5;
+  --chart-3: #f48fb1;
+  --chart-3-active: #f8bbd0;
+  --chart-4: #4fc3f7;
+  --chart-4-active: #81d4fa;
+  --chart-5: #ce93d8;
+  --chart-5-active: #e1bee7;
+  --chart-6: #669df6;
+  --chart-6-active: #8ab4f8;
+  --chart-7: #5bb974;
+  --chart-7-active: #81c995;
+  --chart-8: #fdd663;
+  --chart-8-active: #fde293;
+  --chart-9: #7986cb;
+  --chart-9-active: #9fa8da;
+  --chart-10: #fcad70;
+  --chart-10-active: #fdc69c;
+  --chart-11: #f28b82;
+  --chart-11-active: #f6aea9;
+  --chart-12: #4ecde6;
+  --chart-12-active: #78d9ec;
+}
+
+/* ========================================================================= */
+/* 5. okabe-ito — Colorblind-Safe Scientific 12-Hue Spectrum                 */
+/* ========================================================================= */
+:root[data-chart-palette="okabe-ito"] {
+  --chart-track: #e6e9ef;
+  --chart-cursor: #c5ccd8;
+  --chart-neutral: #cbd2dd;
+
+  --chart-1: #009e73;
+  --chart-1-active: #007a59;
+  --chart-2: #99cc33;
+  --chart-2-active: #7ca824;
+  --chart-3: #cc79a7;
+  --chart-3-active: #b05c8a;
+  --chart-4: #56b4e9;
+  --chart-4-active: #3498d4;
+  --chart-5: #882255;
+  --chart-5-active: #6d1943;
+  --chart-6: #0072b2;
+  --chart-6-active: #00588b;
+  --chart-7: #44aa99;
+  --chart-7-active: #328a7b;
+  --chart-8: #e69f00;
+  --chart-8-active: #c28400;
+  --chart-9: #332288;
+  --chart-9-active: #251869;
+  --chart-10: #d55e00;
+  --chart-10-active: #b04c00;
+  --chart-11: #aa4499;
+  --chart-11-active: #8a337b;
+  --chart-12: #117733;
+  --chart-12-active: #0c5c26;
+}
+
+:root[data-chart-palette="okabe-ito"][data-theme="dark"],
+:root[data-chart-palette="okabe-ito"].dark {
+  --chart-track: #232732;
+  --chart-cursor: #3d4454;
+  --chart-neutral: #323847;
+
+  --chart-1: #2ec49b;
+  --chart-1-active: #57d6b3;
+  --chart-2: #b5e05c;
+  --chart-2-active: #cceb88;
+  --chart-3: #e098c0;
+  --chart-3-active: #ecb6d4;
+  --chart-4: #79c7f2;
+  --chart-4-active: #a2d8f6;
+  --chart-5: #c45c8e;
+  --chart-5-active: #d982ac;
+  --chart-6: #4ca3d9;
+  --chart-6-active: #79bce6;
+  --chart-7: #66c4b5;
+  --chart-7-active: #8ed6ca;
+  --chart-8: #f5b93d;
+  --chart-8-active: #f8ce72;
+  --chart-9: #7a6cc9;
+  --chart-9-active: #9e93da;
+  --chart-10: #eb8238;
+  --chart-10-active: #f2a268;
+  --chart-11: #cc74bd;
+  --chart-11-active: #dd9bd2;
+  --chart-12: #46ad68;
+  --chart-12-active: #72c48d;
+}
+
+/* ========================================================================= */
+/* Shared BoardUI Chart Interaction Motion & Hover Spotlight Primitives      */
+/* ========================================================================= */
+:root {
+  --chart-hover-dim: 0.28;
+}
+
+@keyframes larry-chart-tooltip-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes larry-chart-halo-pulse {
+  0%,
+  100% {
+    opacity: 0.24;
+  }
+  50% {
+    opacity: 0.12;
+  }
+}
+
+/* Smooth GPU-composited glide across bars/points; pairs with Recharts Tooltip
+ * `isAnimationActive="auto" animationDuration={180} useTranslate3d` */
+.recharts-tooltip-wrapper {
+  will-change: transform;
+  transition-timing-function: var(--ease-spring-soft, cubic-bezier(0.22, 1, 0.36, 1)) !important;
+}
+
+.larry-chart-tooltip {
+  animation: larry-chart-tooltip-in 90ms ease-out both;
+}
+
+.larry-chart-halo-pulse {
+  animation: larry-chart-halo-pulse 1.8s ease-in-out infinite;
+}
+
+@layer base {
+  .recharts-wrapper:focus:not(:focus-visible),
+  .recharts-surface:focus:not(:focus-visible),
+  .recharts-sector:focus:not(:focus-visible),
+  .recharts-rectangle:focus:not(:focus-visible),
+  .recharts-layer:focus:not(:focus-visible) {
+    outline-style: none;
+    outline-color: transparent;
+    box-shadow: none;
+  }
+  .recharts-wrapper:focus-visible,
+  .recharts-surface:focus-visible {
+    outline-style: none;
+    outline-color: transparent;
+    box-shadow: var(--dl-focus-ring);
+    border-radius: var(--r-control-sm, 6px);
+  }
+}
+
+@media (forced-colors: active) {
+  .recharts-wrapper:focus-visible,
+  .recharts-surface:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recharts-tooltip-wrapper {
+    transition: none !important;
+  }
+  .larry-chart-tooltip,
+  .larry-chart-halo-pulse {
+    animation: none;
+  }
+}

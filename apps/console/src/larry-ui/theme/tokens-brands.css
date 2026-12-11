@@ -1,0 +1,134 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Brand Accent Axis (Layer 4)
+ *
+ * Brand presets override ONLY the 5 semantic brand slots:
+ *   --brand-accent      (active indicator, icon highlight, primary chart axis)
+ *   --brand-accent-text (text on subtle light/dark surface, >= 4.5:1 WCAG AA)
+ *   --brand-accent-bg   (selected sidebar row tint, badge fill)
+ *   --brand-focus       (focus-visible ring tint)
+ *   --brand-mark        (high-contrast glyph on dark ink primary buttons)
+ *
+ * Select a preset via <html data-brand="teal|ember|indigo|cobalt|emerald|rose|amber">.
+ * --------------------------------------------------------------------------- */
+
+/* Default preset: Teal */
+:root,
+:root[data-brand="teal"] {
+  --brand-accent: #0e7490;
+  --brand-accent-text: #0b5e75;
+  --brand-accent-bg: rgb(14 116 144 / 0.11);
+  --brand-focus: #0e7490;
+  --brand-mark: #22d3ee;
+}
+:root[data-theme="dark"],
+:root.dark,
+:root[data-theme="dark"][data-brand="teal"],
+:root.dark[data-brand="teal"] {
+  --brand-accent: #22d3ee;
+  --brand-accent-text: #67e8f9;
+  --brand-accent-bg: rgb(34 211 238 / 0.14);
+  --brand-focus: #22d3ee;
+  --brand-mark: #0b5e75;
+}
+
+/* Ember */
+:root[data-brand="ember"] {
+  --brand-accent: #ea5506;
+  --brand-accent-text: #c2410c;
+  --brand-accent-bg: rgb(234 85 6 / 0.11);
+  --brand-focus: #ea5506;
+  --brand-mark: #fb923c;
+}
+:root[data-theme="dark"][data-brand="ember"],
+:root.dark[data-brand="ember"] {
+  --brand-accent: #fb923c;
+  --brand-accent-text: #fdba74;
+  --brand-accent-bg: rgb(251 146 60 / 0.15);
+  --brand-focus: #fb923c;
+  --brand-mark: #c2410c;
+}
+
+/* Indigo */
+:root[data-brand="indigo"] {
+  --brand-accent: #5b5ea6;
+  --brand-accent-text: #45488a;
+  --brand-accent-bg: rgb(91 94 166 / 0.12);
+  --brand-focus: #5b5ea6;
+  --brand-mark: #a5b4fc;
+}
+:root[data-theme="dark"][data-brand="indigo"],
+:root.dark[data-brand="indigo"] {
+  --brand-accent: #818cf8;
+  --brand-accent-text: #a5b4fc;
+  --brand-accent-bg: rgb(129 140 248 / 0.16);
+  --brand-focus: #818cf8;
+  --brand-mark: #3730a3;
+}
+
+/* Cobalt */
+:root[data-brand="cobalt"] {
+  --brand-accent: #1e72d2;
+  --brand-accent-text: #1759a8;
+  --brand-accent-bg: rgb(30 114 210 / 0.11);
+  --brand-focus: #1e72d2;
+  --brand-mark: #60a5fa;
+}
+:root[data-theme="dark"][data-brand="cobalt"],
+:root.dark[data-brand="cobalt"] {
+  --brand-accent: #60a5fa;
+  --brand-accent-text: #93c5fd;
+  --brand-accent-bg: rgb(96 165 250 / 0.16);
+  --brand-focus: #60a5fa;
+  --brand-mark: #1e40af;
+}
+
+/* Emerald */
+:root[data-brand="emerald"] {
+  --brand-accent: #047857;
+  --brand-accent-text: #065f46;
+  --brand-accent-bg: rgb(4 120 87 / 0.11);
+  --brand-focus: #047857;
+  --brand-mark: #34d399;
+}
+:root[data-theme="dark"][data-brand="emerald"],
+:root.dark[data-brand="emerald"] {
+  --brand-accent: #34d399;
+  --brand-accent-text: #6ee7b7;
+  --brand-accent-bg: rgb(52 211 153 / 0.15);
+  --brand-focus: #34d399;
+  --brand-mark: #065f46;
+}
+
+/* Rose */
+:root[data-brand="rose"] {
+  --brand-accent: #b23592;
+  --brand-accent-text: #8f2674;
+  --brand-accent-bg: rgb(178 53 146 / 0.11);
+  --brand-focus: #b23592;
+  --brand-mark: #f472b6;
+}
+:root[data-theme="dark"][data-brand="rose"],
+:root.dark[data-brand="rose"] {
+  --brand-accent: #e879c9;
+  --brand-accent-text: #f5a8e0;
+  --brand-accent-bg: rgb(232 121 201 / 0.16);
+  --brand-focus: #e879c9;
+  --brand-mark: #831843;
+}
+
+/* Amber */
+:root[data-brand="amber"] {
+  --brand-accent: #b45309;
+  --brand-accent-text: #92400e;
+  --brand-accent-bg: rgb(180 83 9 / 0.12);
+  --brand-focus: #b45309;
+  --brand-mark: #fbbf24;
+}
+:root[data-theme="dark"][data-brand="amber"],
+:root.dark[data-brand="amber"] {
+  --brand-accent: #fbbf24;
+  --brand-accent-text: #fde68a;
+  --brand-accent-bg: rgb(251 191 36 / 0.15);
+  --brand-focus: #fbbf24;
+  --brand-mark: #78350f;
+}

@@ -11,7 +11,6 @@ import {
   RiLock2Fill,
   RiPulseLine,
   RiRefreshLine,
-  RiSearchLine,
   RiSendPlane2Line,
   RiShieldCheckLine,
   RiShieldFlashFill,
@@ -30,15 +29,15 @@ import {
   createMossTableColumns,
   DataTable,
   FacetedFilter,
+  HeaderSearch,
   MossTooltip,
-  SelectMenu,
   SwapStage,
   useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
-  type SelectMenuOption,
+  type SearchScopeOption,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
@@ -58,7 +57,7 @@ type AuditResultFilter = 'ALL' | 'allowed' | 'denied' | 'slack_pending'
 
 const PAGE_SIZE = 20
 
-/** Swapped order: 审计总览 first, 审计记录 second. */
+/** Sub-view tab order: overview board first, dense audit records second. */
 const SUB_VIEW_TABS: readonly AdaptiveTabItem<AuditSubView>[] = [
   {
     value: 'board',
@@ -78,10 +77,10 @@ const BOARD_RANGE_TABS: readonly AdaptiveTabItem<AuditBoardRange>[] = [
   { value: '30d', label: '30天' },
 ]
 
-const SCOPE_OPTIONS: readonly SelectMenuOption<AuditSearchScope>[] = [
-  { value: 'actor', label: '操作者' },
-  { value: 'action', label: '动作' },
-  { value: 'target', label: '对象' },
+const SCOPE_OPTIONS: readonly SearchScopeOption[] = [
+  { key: 'actor', label: '操作者' },
+  { key: 'action', label: '动作' },
+  { key: 'target', label: '对象' },
 ]
 
 /** C-end friendly labels for execution sources (values remain API-compatible). */
@@ -563,20 +562,18 @@ export function AuditPage({
       columnHelper.accessor('action', {
         header: '动作 · 对象',
         cell: (info) => (
-          <div className="max-w-[420px] truncate">
-            <strong className="font-semibold text-foreground">{info.getValue()}</strong>
-            {info.row.original.target && (
-              <span className="ml-1.5 font-mono text-[11.5px] text-muted-foreground">
-                · {info.row.original.target}
-              </span>
-            )}
+          <div className="inline-flex max-w-[440px] items-center gap-2">
+            <ResultGlyph row={info.row.original} elapsedSec={elapsedSec} />
+            <div className="min-w-0 truncate">
+              <strong className="font-semibold text-foreground">{info.getValue()}</strong>
+              {info.row.original.target && (
+                <span className="ml-1.5 font-mono text-[11.5px] text-muted-foreground">
+                  · {info.row.original.target}
+                </span>
+              )}
+            </div>
           </div>
         ),
-      }),
-      columnHelper.accessor('result', {
-        header: '结果',
-        meta: { align: 'center' },
-        cell: (info) => <ResultGlyph row={info.row.original} elapsedSec={elapsedSec} />,
       }),
       columnHelper.accessor('channel', {
         header: '来源',
@@ -705,41 +702,21 @@ export function AuditPage({
           </div>
         ) : (
           <>
-            <div className="hidden h-8 items-center overflow-hidden rounded-[var(--r-control-sm)] border border-border-control bg-card transition-colors focus-within:border-primary lg:inline-flex">
-              <SelectMenu
-                variant="embedded"
-                ariaLabel="检索范围"
-                value={scope}
-                onValueChange={(next) => {
-                  setScope(next)
-                  setPage(0)
-                }}
-                options={SCOPE_OPTIONS}
-              />
-              <RiSearchLine
-                className="ml-2 size-3.5 shrink-0 text-subtle"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                aria-label="搜索审计记录"
-                placeholder={
-                  scope === 'actor' ? '操作者…' : scope === 'action' ? '动作…' : '对象…'
-                }
-                {...searchInput.inputProps}
-                className="h-full w-28 bg-transparent px-2 text-xs text-foreground placeholder:text-subtle focus-visible:outline-none xl:w-36 [&::-webkit-search-cancel-button]:hidden"
-              />
-              {searchInput.draft && (
-                <button
-                  type="button"
-                  aria-label="清空搜索词"
-                  onClick={() => searchInput.clear()}
-                  className="mr-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <RiCloseLine className="size-3.5" aria-hidden="true" />
-                </button>
-              )}
-            </div>
+            <HeaderSearch
+              value={searchInput.draft}
+              onChange={searchInput.setValue}
+              onSubmit={searchInput.commitNow}
+              scopes={SCOPE_OPTIONS}
+              activeScope={scope}
+              onScopeChange={(next) => {
+                setScope(next as AuditSearchScope)
+                setPage(0)
+              }}
+              placeholder={
+                scope === 'actor' ? '搜索操作者…' : scope === 'action' ? '搜索动作…' : '搜索对象…'
+              }
+              className="w-auto md:w-64 xl:w-72"
+            />
 
             <FacetedFilter
               compact="lit"

@@ -1,0 +1,1475 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui 10 Big-Tech Product Design Skins
+ *
+ * Attribute:
+ *   html[data-skin="feishu" | "wechat" | "xiaohongshu" | "douyin" | "meituan" |
+ *                   "bilibili" | "taobao" | "zhihu" | "netease-music" | "alipay"]
+ * Default: "feishu" (light)
+ *
+ * Optional Light / Dark Color Modes:
+ *   - Dual-mode (Light + Dark): feishu, wechat, bilibili, zhihu
+ *   - Dark-only:                douyin
+ *   - Light-only:               xiaohongshu, meituan, taobao, netease-music, alipay
+ *
+ * Each skin holistically defines its authentic palette, typography stack,
+ * 8-role corner radius scale, surface & chrome depth, focus ring, and motion feel.
+ * --------------------------------------------------------------------------- */
+
+/* Skin-independent light status text calibration so OriginBadge & status pills
+ * keep >= 4.5:1 AA contrast even on tinted gray grounds (e.g. WeChat #ededed).
+ * Specificity (0,1,0) yields cleanly to dark mode selectors (0,2,0+). */
+:root {
+  --status-teal: #0d665f;
+  --status-orange: #a63408;
+  --status-indigo: #4338ca;
+}
+
+/* Lock light-only skins against accidental host .dark / [data-theme="dark"] bleed */
+:root[data-skin="xiaohongshu"],
+:root[data-skin="meituan"],
+:root[data-skin="taobao"],
+:root[data-skin="netease-music"],
+:root[data-skin="alipay"],
+:root[data-skin="xiaohongshu"][data-theme="dark"],
+:root[data-skin="xiaohongshu"].dark,
+:root[data-skin="meituan"][data-theme="dark"],
+:root[data-skin="meituan"].dark,
+:root[data-skin="taobao"][data-theme="dark"],
+:root[data-skin="taobao"].dark,
+:root[data-skin="netease-music"][data-theme="dark"],
+:root[data-skin="netease-music"].dark,
+:root[data-skin="alipay"][data-theme="dark"],
+:root[data-skin="alipay"].dark {
+  --status-teal: #0d665f;
+  --status-teal-bg: rgb(13 148 136 / 0.11);
+  --status-teal-border: rgb(13 148 136 / 0.30);
+  --status-orange: #a63408;
+  --status-orange-bg: rgb(234 88 12 / 0.11);
+  --status-orange-border: rgb(234 88 12 / 0.30);
+  --status-indigo: #4338ca;
+  --status-indigo-bg: rgb(79 70 229 / 0.11);
+  --status-indigo-border: rgb(79 70 229 / 0.28);
+  --status-rose: #be123c;
+  --status-rose-bg: rgb(225 29 72 / 0.11);
+  --status-rose-border: rgb(225 29 72 / 0.30);
+  --warning: #a16207;
+  --warning-bg: #fffdf0;
+  --warning-border: #e3d46a;
+  --warning-foreground: #766403;
+  --ink-a05: rgb(17 19 24 / 0.015);
+  --ink-a1: rgb(17 19 24 / 0.04);
+  --ink-a15: rgb(17 19 24 / 0.06);
+  --ink-a2: rgb(17 19 24 / 0.09);
+  --ink-a3: rgb(17 19 24 / 0.14);
+  --ink-a35: rgb(17 19 24 / 0.18);
+  --ink-a4: rgb(17 19 24 / 0.26);
+  --ink-a6: rgb(17 19 24 / 0.48);
+  --ink-a9: rgb(17 19 24 / 0.72);
+}
+
+/* ========================================================================= */
+/* 04. Feishu / Lark (Default) — Crisp Hairlines, 3-Tier Ink, Efficiency Blue*/
+/* Supported modes: Light + Dark                                             */
+/* ========================================================================= */
+:root,
+:root[data-skin="feishu"] {
+  --dl-name: "Feishu / Lark";
+  --dl-font-sans: "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", ui-sans-serif, system-ui, sans-serif;
+  --dl-font-display: "Inter", "PingFang SC", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.02em;
+
+  --background: #ffffff;
+  --surface-stage: #f5f6f7;
+  --card: #ffffff;
+  --card-foreground: #1f2329;
+  --popover: #ffffff;
+  --popover-foreground: #1f2329;
+  --foreground: #1f2329;
+  --muted: #f5f6f7;
+  --muted-foreground: #646a73;
+  --secondary: #eff0f1;
+  --secondary-foreground: #1f2329;
+  --accent: rgb(51 112 255 / 0.08);
+  --accent-foreground: #1f2329;
+
+  --sidebar: #f5f6f7;
+  --sidebar-foreground: #1f2329;
+  --sidebar-border: #dee0e3;
+  --shell-inset-outer: #f5f6f7;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: rgb(51 112 255 / 0.11);
+  --sidebar-accent-border: rgb(51 112 255 / 0.28);
+  --sidebar-accent-foreground: #245bdb;
+  --sidebar-primary: #3370ff;
+  --sidebar-primary-foreground: #ffffff;
+
+  --primary: #3370ff;
+  --primary-hover: #245bdb;
+  --primary-active: #1c4cc2;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #3370ff;
+  --brand-accent-text: #245bdb;
+  --brand-accent-bg: rgb(51 112 255 / 0.1);
+  --brand-focus: rgb(51 112 255 / 0.36);
+  --brand-mark: #ffffff;
+  --brand-highlight: #3370ff;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #dee0e3;
+  --border-control: #c9cdd4;
+  --input: #c9cdd4;
+  --ring: #3370ff;
+  --focus-ring: rgb(51 112 255 / 0.38);
+  --focus-ring-ink: #3370ff;
+  --focus-halo: rgb(51 112 255 / 0.16);
+
+  --destructive: #cf322b;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+  --warning: #de7802;
+  --warning-bg: #fff7e6;
+  --warning-border: #ffd591;
+  --warning-foreground: #ad5900;
+
+  --pal-1: #3370ff;
+  --pal-2: #646a73;
+  --pal-3: #8f959e;
+
+  --r-micro: 4px;
+  --r-chip: 4px;
+  --r-control-sm: 6px;
+  --r-control: 6px;
+  --r-input: 6px;
+  --r-popover: 8px;
+  --r-card: 8px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 3px rgb(31 35 41 / 0.05);
+  --dl-card-hover-shadow: 0 6px 18px -6px rgb(31 35 41 / 0.11);
+  --dl-card-hover-border: #bbbfc4;
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 130ms;
+  --dl-dur-base: 185ms;
+  --dl-dur-enter: 220ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.98;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #3370ff;
+  --dl-input-focus-border: #3370ff;
+  --dl-input-focus-ring: 0 0 0 3px rgb(51 112 255 / 0.16);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 3px 0 0 #3370ff, 0 1px 2px rgb(31 35 41 / 0.04);
+}
+
+:root[data-skin="feishu"][data-theme="dark"],
+:root[data-skin="feishu"].dark {
+  color-scheme: dark;
+  --background: #141519;
+  --surface-stage: #1a1c22;
+  --card: #21232a;
+  --card-foreground: #ebecef;
+  --popover: #282a30;
+  --popover-foreground: #ebecef;
+  --foreground: #ebecef;
+  --muted: #292b31;
+  --muted-foreground: #a6aab3;
+  --secondary: #2c2f36;
+  --secondary-foreground: #ebecef;
+  --accent: rgb(78 131 253 / 0.16);
+  --accent-foreground: #ebecef;
+
+  --sidebar: #1d1f23;
+  --sidebar-foreground: #ebecef;
+  --sidebar-border: #353840;
+  --shell-inset-outer: #141519;
+  --shell-inset-surface: #1a1c22;
+  --sidebar-accent: rgb(78 131 253 / 0.2);
+  --sidebar-accent-border: rgb(78 131 253 / 0.42);
+  --sidebar-accent-foreground: #a6c4ff;
+
+  --primary: #4e83fd;
+  --primary-hover: #6996ff;
+  --primary-active: #3a70eb;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #4e83fd;
+  --brand-accent-text: #96b7ff;
+  --brand-accent-bg: rgb(78 131 253 / 0.18);
+  --brand-focus: rgb(78 131 253 / 0.45);
+  --brand-mark: #ffffff;
+  --ring: #4e83fd;
+  --focus-ring-ink: #6996ff;
+  --focus-halo: rgb(78 131 253 / 0.22);
+
+  --border: #353840;
+  --border-control: #4a4e59;
+  --input: #444854;
+  --destructive: #f76964;
+  --destructive-foreground: #141519;
+  --success: #4ade80;
+  --success-foreground: #0b1a10;
+  --warning: #facc15;
+  --warning-bg: rgb(250 204 21 / 0.14);
+  --warning-border: rgb(250 204 21 / 0.36);
+  --warning-foreground: #fde047;
+  --pal-1: #6996ff;
+  --pal-2: #a6aab3;
+  --pal-3: #c2c6cf;
+  --dl-card-shadow: none;
+  --dl-card-hover-shadow: 0 10px 24px -8px rgb(0 0 0 / 0.48);
+  --dl-card-hover-border: #4e5361;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #6996ff;
+  --dl-input-focus-border: #6996ff;
+  --dl-input-focus-ring: 0 0 0 3px rgb(78 131 253 / 0.24);
+  --dl-nav-active-shadow: inset 3px 0 0 #6996ff;
+}
+
+/* ========================================================================= */
+/* 01. WeChat · WeUI — Flat Gray Groups, Crisp White Cards, Restrained Green */
+/* Supported modes: Light + Dark                                             */
+/* ========================================================================= */
+:root[data-skin="wechat"] {
+  --dl-name: "WeChat · WeUI";
+  --dl-font-sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.015em;
+
+  --background: #ededed;
+  --surface-stage: #f8f8f8;
+  --card: #ffffff;
+  --card-foreground: rgb(0 0 0 / 0.9);
+  --popover: #ffffff;
+  --popover-foreground: rgb(0 0 0 / 0.9);
+  --foreground: rgb(0 0 0 / 0.9);
+  --muted: #f3f3f3;
+  --muted-foreground: rgb(0 0 0 / 0.55);
+  --secondary: #e5e5e5;
+  --secondary-foreground: rgb(0 0 0 / 0.9);
+  --accent: rgb(0 0 0 / 0.05);
+  --accent-foreground: rgb(0 0 0 / 0.9);
+
+  --sidebar: #f7f7f7;
+  --sidebar-foreground: rgb(0 0 0 / 0.9);
+  --sidebar-border: rgb(0 0 0 / 0.09);
+  --shell-inset-outer: #ededed;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: rgb(7 193 96 / 0.12);
+  --sidebar-accent-border: rgb(7 193 96 / 0.3);
+  --sidebar-accent-foreground: #036e35;
+
+  --primary: #07c160;
+  --primary-hover: #06ae56;
+  --primary-active: #059a4c;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #07c160;
+  --brand-accent-text: #576b95;
+  --brand-accent-bg: rgb(7 193 96 / 0.11);
+  --brand-focus: rgb(4 138 68 / 0.36);
+  --brand-mark: #ffffff;
+  --brand-highlight: #576b95;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #dcdcdc;
+  --border-control: #c7c7c7;
+  --input: #cccccc;
+  --ring: #048a44;
+  --focus-ring-ink: #048a44;
+  --focus-halo: rgb(7 193 96 / 0.16);
+  --destructive: #c92626;
+  --destructive-foreground: #ffffff;
+  --success: #047036;
+  --success-foreground: #ffffff;
+
+  --pal-1: #07c160;
+  --pal-2: #576b95;
+  --pal-3: #fa9d3b;
+
+  /* WeUI signature 8px buttons & cards, zero shadows & zero gradients */
+  --r-micro: 4px;
+  --r-chip: 6px;
+  --r-control-sm: 6px;
+  --r-control: 8px;
+  --r-input: 8px;
+  --r-popover: 8px;
+  --r-card: 8px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  --dl-card-hover-shadow: 0 3px 10px -4px rgb(0 0 0 / 0.09);
+  --dl-card-hover-border: #c5c5c5;
+  --dl-card-hover-y: 0px;
+
+  --dl-dur-fast: 120ms;
+  --dl-dur-base: 170ms;
+  --dl-dur-enter: 200ms;
+  --dl-dur-exit: 135ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.985;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #048a44;
+  --dl-input-focus-border: #048a44;
+  --dl-input-focus-ring: 0 0 0 3px rgb(7 193 96 / 0.16);
+  --dl-nav-ind-opacity: 1;
+  --dl-nav-ind-left: 0px;
+  --dl-nav-ind-inset: 8px;
+  --dl-nav-ind-width: 3px;
+  --dl-nav-ind-radius: 0 999px 999px 0;
+  --dl-nav-ind-color: #07c160;
+  --dl-nav-active-shadow: 0 1px 2px rgb(0 0 0 / 0.03);
+}
+
+:root[data-skin="wechat"][data-theme="dark"],
+:root[data-skin="wechat"].dark {
+  color-scheme: dark;
+  --background: #111111;
+  --surface-stage: #171717;
+  --card: #1f1f1f;
+  --card-foreground: rgb(255 255 255 / 0.88);
+  --popover: #242424;
+  --popover-foreground: rgb(255 255 255 / 0.88);
+  --foreground: rgb(255 255 255 / 0.88);
+  --muted: #222222;
+  --muted-foreground: rgb(255 255 255 / 0.52);
+  --secondary: #262626;
+  --secondary-foreground: rgb(255 255 255 / 0.88);
+  --accent: rgb(255 255 255 / 0.06);
+  --accent-foreground: rgb(255 255 255 / 0.9);
+
+  --sidebar: #161616;
+  --sidebar-foreground: rgb(255 255 255 / 0.88);
+  --sidebar-border: rgb(255 255 255 / 0.09);
+  --shell-inset-outer: #111111;
+  --shell-inset-surface: #171717;
+  --sidebar-accent: rgb(7 193 96 / 0.18);
+  --sidebar-accent-border: rgb(7 193 96 / 0.38);
+  --sidebar-accent-foreground: #4be28d;
+
+  --primary: #07c160;
+  --primary-hover: #09d168;
+  --primary-active: #06ae56;
+  --primary-foreground: #ffffff;
+  --brand-accent: #07c160;
+  --brand-accent-text: #9bb4d4;
+  --brand-accent-bg: rgb(7 193 96 / 0.18);
+  --brand-focus: rgb(34 211 117 / 0.45);
+  --brand-mark: #ffffff;
+
+  --border: rgb(255 255 255 / 0.1);
+  --border-control: rgb(255 255 255 / 0.22);
+  --input: rgb(255 255 255 / 0.2);
+  --ring: #22d375;
+  --focus-ring-ink: #22d375;
+  --focus-halo: rgb(7 193 96 / 0.24);
+  --destructive: #ff6b6b;
+  --destructive-foreground: #111111;
+  --success: #3ddc84;
+  --success-foreground: #091a10;
+  --warning: #facc15;
+  --warning-bg: rgb(250 204 21 / 0.14);
+  --warning-border: rgb(250 204 21 / 0.36);
+  --warning-foreground: #fde047;
+  --pal-1: #22d375;
+  --pal-2: #9bb4d4;
+  --pal-3: #fabb59;
+  --dl-card-shadow: none;
+  --dl-card-hover-border: rgb(255 255 255 / 0.22);
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #22d375;
+  --dl-input-focus-border: #22d375;
+  --dl-input-focus-ring: 0 0 0 3px rgb(7 193 96 / 0.24);
+  --dl-nav-ind-color: #22d375;
+}
+
+:root[data-skin="wechat"] .console-btn-primary,
+:root[data-skin="wechat"] .larry-split-btn {
+  box-shadow: none;
+}
+
+/* ========================================================================= */
+/* 02. Xiaohongshu · REDnote — Pure White, Borderless Cards, 999px Red Pill  */
+/* Supported modes: Light only                                               */
+/* ========================================================================= */
+:root[data-skin="xiaohongshu"] {
+  color-scheme: light;
+  --dl-name: "Xiaohongshu · REDnote";
+  --dl-font-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.018em;
+
+  --background: #fafafa;
+  --surface-stage: #f4f4f5;
+  --card: #ffffff;
+  --card-foreground: #333333;
+  --popover: #ffffff;
+  --popover-foreground: #333333;
+  --foreground: #333333;
+  --muted: #f3f3f4;
+  --muted-foreground: #666666;
+  --secondary: #f2f2f3;
+  --secondary-foreground: #333333;
+  --accent: #ffedf0;
+  --accent-foreground: #bf122c;
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #333333;
+  --sidebar-border: #ebebec;
+  --shell-inset-outer: #f4f4f5;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: #ffedf0;
+  --sidebar-accent-border: rgb(255 36 66 / 0.24);
+  --sidebar-accent-foreground: #bf122c;
+
+  --primary: #ff2442;
+  --primary-hover: #e61c38;
+  --primary-active: #cc1630;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #ff2442;
+  --brand-accent-text: #d91b36;
+  --brand-accent-bg: #ffedf0;
+  --brand-focus: rgb(255 36 66 / 0.34);
+  --brand-mark: #ffffff;
+  --brand-highlight: #ff2442;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #e8e8ea;
+  --border-control: #d6d6d8;
+  --input: #dcdcdf;
+  --ring: #ff2442;
+  --focus-ring-ink: #ff2442;
+  --focus-halo: rgb(255 36 66 / 0.14);
+  --destructive: #d91b36;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #ff2442;
+  --pal-2: #ff6b81;
+  --pal-3: #333333;
+
+  --r-micro: 6px;
+  --r-chip: 9999px;
+  --r-control-sm: 9999px;
+  --r-control: 9999px;
+  --r-input: 12px;
+  --r-popover: 14px;
+  --r-card: 12px;
+  --r-panel: 16px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-input);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 4px rgb(0 0 0 / 0.045);
+  --dl-card-hover-shadow: 0 8px 20px -10px rgb(0 0 0 / 0.1);
+  --dl-card-hover-border: #dcdce0;
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 140ms;
+  --dl-dur-base: 210ms;
+  --dl-dur-enter: 240ms;
+  --dl-dur-exit: 155ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.97;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #ff2442;
+  --dl-input-focus-border: #ff2442;
+  --dl-input-focus-ring: 0 0 0 3px rgb(255 36 66 / 0.14);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 0 0 0 1px rgb(255 36 66 / 0.16), 0 2px 8px -4px rgb(255 36 66 / 0.24);
+}
+
+:root[data-skin="xiaohongshu"] .console-btn-primary,
+:root[data-skin="xiaohongshu"] .console-btn-outline,
+:root[data-skin="xiaohongshu"] .larry-split-btn,
+:root[data-skin="xiaohongshu"] [data-slot="sidebar-nav-row"],
+:root[data-skin="xiaohongshu"] [data-slot="shell-nav-item"],
+:root[data-skin="xiaohongshu"] [data-slot="settings-nav-item"] {
+  border-radius: 9999px;
+}
+:root[data-skin="xiaohongshu"] [data-slot="sidebar-nav-row"]:not([data-collapsed="true"]),
+:root[data-skin="xiaohongshu"] [data-slot="shell-nav-item"]:not([data-collapsed="true"]),
+:root[data-skin="xiaohongshu"] [data-slot="settings-nav-item"] {
+  padding-inline: 12px;
+}
+
+/* ========================================================================= */
+/* 03. Douyin — Deep Cinema Dark (#161823), Translucent Layers, Red + Gold   */
+/* Supported modes: Dark only (enforced natively on data-skin="douyin")      */
+/* ========================================================================= */
+:root[data-skin="douyin"],
+:root[data-skin="douyin"][data-theme="dark"],
+:root[data-skin="douyin"].dark {
+  color-scheme: dark;
+  --dl-name: "Douyin";
+  --dl-font-sans: "Inter", "DFPKingGothicGB-Regular", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "DFPKingGothicGB-Regular", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.02em;
+
+  --ink-a05: rgb(255 255 255 / 0.03);
+  --ink-a1: rgb(255 255 255 / 0.06);
+  --ink-a15: rgb(255 255 255 / 0.09);
+  --ink-a2: rgb(255 255 255 / 0.13);
+  --ink-a3: rgb(255 255 255 / 0.18);
+  --ink-a35: rgb(255 255 255 / 0.26);
+  --ink-a4: rgb(255 255 255 / 0.36);
+  --ink-a6: rgb(255 255 255 / 0.6);
+  --ink-a9: rgb(255 255 255 / 0.9);
+
+  --background: #141621;
+  --surface-stage: #1a1d2a;
+  --card: #232533;
+  --card-foreground: #ffffff;
+  --popover: #2a2b38;
+  --popover-foreground: #ffffff;
+  --foreground: #ffffff;
+  --muted: #20222f;
+  --muted-foreground: rgb(255 255 255 / 0.6);
+  --secondary: rgb(255 255 255 / 0.1);
+  --secondary-foreground: #ffffff;
+  --accent: rgb(255 255 255 / 0.09);
+  --accent-foreground: #ffffff;
+
+  --sidebar: #1b1d29;
+  --sidebar-foreground: #ffffff;
+  --sidebar-border: rgb(255 255 255 / 0.09);
+  --shell-inset-outer: #141621;
+  --shell-inset-surface: #1a1d2a;
+  --sidebar-accent: rgb(254 44 85 / 0.18);
+  --sidebar-accent-border: rgb(254 44 85 / 0.44);
+  --sidebar-accent-foreground: #ffffff;
+
+  --primary: #fe2c55;
+  --primary-hover: #ff4468;
+  --primary-active: #e02046;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #fe2c55;
+  --brand-accent-text: #ff8aa2;
+  --brand-accent-bg: rgb(254 44 85 / 0.18);
+  --brand-focus: rgb(254 44 85 / 0.45);
+  --brand-mark: #ffffff;
+  --brand-highlight: #face15;
+  --brand-highlight-fg: #161823;
+
+  --border: rgb(255 255 255 / 0.1);
+  --border-control: rgb(255 255 255 / 0.22);
+  --input: rgb(255 255 255 / 0.18);
+  --ring: #fe2c55;
+  --focus-ring-ink: #ff5c7c;
+  --focus-halo: rgb(254 44 85 / 0.24);
+  --destructive: #ff5c7c;
+  --destructive-foreground: #141621;
+  --success: #25f4ee;
+  --success-foreground: #161823;
+  --warning: #face15;
+  --warning-bg: rgb(250 206 21 / 0.15);
+  --warning-border: rgb(250 206 21 / 0.4);
+  --warning-foreground: #face15;
+
+  --pal-1: #fe2c55;
+  --pal-2: #face15;
+  --pal-3: #25f4ee;
+
+  --r-micro: 4px;
+  --r-chip: 4px;
+  --r-control-sm: 6px;
+  --r-control: 8px;
+  --r-input: 8px;
+  --r-popover: 12px;
+  --r-card: 12px;
+  --r-panel: 16px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: 0 12px 32px -12px rgb(0 0 0 / 0.65);
+  --dl-sidebar-backdrop: blur(12px);
+  --dl-card-shadow: 0 2px 12px -4px rgb(0 0 0 / 0.42);
+  --dl-card-hover-shadow: 0 14px 30px -10px rgb(0 0 0 / 0.62);
+  --dl-card-hover-border: rgb(255 255 255 / 0.22);
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 135ms;
+  --dl-dur-base: 200ms;
+  --dl-dur-enter: 240ms;
+  --dl-dur-exit: 150ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.97;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #fe2c55;
+  --dl-nav-ind-opacity: 1;
+  --dl-nav-ind-left: 0px;
+  --dl-nav-ind-inset: 8px;
+  --dl-nav-ind-width: 3px;
+  --dl-nav-ind-radius: 0 999px 999px 0;
+  --dl-nav-ind-color: #fe2c55;
+  --dl-nav-active-shadow: 0 2px 10px -4px rgb(254 44 85 / 0.32);
+  --status-teal: #2dd4bf;
+  --status-teal-bg: rgb(45 212 191 / 0.14);
+  --status-teal-border: rgb(45 212 191 / 0.34);
+  --status-orange: #fb923c;
+  --status-orange-bg: rgb(251 146 60 / 0.14);
+  --status-orange-border: rgb(251 146 60 / 0.34);
+  --status-indigo: #a5b4fc;
+  --status-indigo-bg: rgb(129 140 248 / 0.16);
+  --status-indigo-border: rgb(129 140 248 / 0.36);
+  --status-rose: #fda4af;
+  --status-rose-bg: rgb(251 113 133 / 0.16);
+  --status-rose-border: rgb(251 113 133 / 0.36);
+  --dl-input-focus-border: #fe2c55;
+  --dl-input-focus-ring: 0 0 0 3px rgb(254 44 85 / 0.24);
+}
+
+/* ========================================================================= */
+/* 05. Meituan — Delivery Yellow (#FFD100) + Ink Black (#111925) CTA         */
+/* Supported modes: Light only                                               */
+/* ========================================================================= */
+:root[data-skin="meituan"] {
+  color-scheme: light;
+  --dl-name: "Meituan";
+  --dl-font-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 700;
+  --dl-heading-tracking: -0.02em;
+
+  --background: #f3f4f6;
+  --surface-stage: #fafbfc;
+  --card: #ffffff;
+  --card-foreground: #111925;
+  --popover: #ffffff;
+  --popover-foreground: #111925;
+  --foreground: #111925;
+  --muted: #f1f3f5;
+  --muted-foreground: #575e6b;
+  --secondary: #eceff2;
+  --secondary-foreground: #111925;
+  --accent: #fff7cc;
+  --accent-foreground: #111925;
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #111925;
+  --sidebar-border: #e5e7eb;
+  --shell-inset-outer: #f3f4f6;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: #fff4b8;
+  --sidebar-accent-border: #f0c400;
+  --sidebar-accent-foreground: #111925;
+
+  /* CRITICAL RULE: Meituan yellow button MUST pair with #111925 dark ink (never white) */
+  --primary: #ffd100;
+  --primary-hover: #f2c400;
+  --primary-active: #e0b400;
+  --primary-foreground: #111925;
+
+  --brand-accent: #e0b000;
+  --brand-accent-text: #8c6200;
+  --brand-accent-bg: #fff7cc;
+  --brand-focus: rgb(255 209 0 / 0.52);
+  --brand-mark: #111925;
+  --brand-highlight: #111925;
+  --brand-highlight-fg: #ffd100;
+
+  --border: #e5e7eb;
+  --border-control: #cfd5dd;
+  --input: #d2d7df;
+  --ring: #111925;
+  --focus-ring-ink: #111925;
+  --focus-halo: rgb(255 209 0 / 0.35);
+  --destructive: #c62828;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #ffd100;
+  --pal-2: #111925;
+  --pal-3: #ff6b00;
+
+  --r-micro: 4px;
+  --r-chip: 6px;
+  --r-control-sm: 6px;
+  --r-control: 6px;
+  --r-input: 8px;
+  --r-popover: 12px;
+  --r-card: 12px;
+  --r-panel: 16px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: 0 1px 4px rgb(17 25 37 / 0.04);
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 2px 10px -4px rgb(17 25 37 / 0.07);
+  --dl-card-hover-shadow: 0 10px 22px -8px rgb(17 25 37 / 0.12);
+  --dl-card-hover-border: #d0d5dd;
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 130ms;
+  --dl-dur-base: 190ms;
+  --dl-dur-enter: 220ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.975;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #111925;
+  --dl-input-focus-border: #111925;
+  --dl-input-focus-ring: 0 0 0 3px rgb(255 209 0 / 0.36);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 3px 0 0 #111925, 0 1px 2px rgb(17 25 37 / 0.05);
+}
+
+/* ========================================================================= */
+/* 06. bilibili — Dual-Tone Cyan Actions (#00AEEC) × Brand Pink (#FF6699)    */
+/* Supported modes: Light + Dark                                             */
+/* ========================================================================= */
+:root[data-skin="bilibili"] {
+  --dl-name: "bilibili";
+  --dl-font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "HarmonyOS Sans SC", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.018em;
+
+  --background: #ffffff;
+  --surface-stage: #f4f5f7;
+  --card: #ffffff;
+  --card-foreground: #18191c;
+  --popover: #ffffff;
+  --popover-foreground: #18191c;
+  --foreground: #18191c;
+  --muted: #f1f2f3;
+  --muted-foreground: #61666d;
+  --secondary: #f1f2f3;
+  --secondary-foreground: #18191c;
+  --accent: rgb(0 174 236 / 0.1);
+  --accent-foreground: #18191c;
+
+  --sidebar: #f6f7f8;
+  --sidebar-foreground: #18191c;
+  --sidebar-border: #e3e5e7;
+  --shell-inset-outer: #f6f7f8;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: rgb(0 174 236 / 0.12);
+  --sidebar-accent-border: rgb(0 174 236 / 0.3);
+  --sidebar-accent-foreground: #006691;
+
+  --primary: #00aeec;
+  --primary-hover: #009bd4;
+  --primary-active: #0088ba;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #00aeec;
+  --brand-accent-text: #0077a8;
+  --brand-accent-bg: rgb(0 174 236 / 0.11);
+  --brand-focus: rgb(0 136 189 / 0.38);
+  --brand-mark: #ffffff;
+  /* Pink strictly reserved for brand/membership moments */
+  --brand-highlight: #ff6699;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #e3e5e7;
+  --border-control: #c9ccd0;
+  --input: #cfd2d6;
+  --ring: #0088bd;
+  --focus-ring-ink: #0088bd;
+  --focus-halo: rgb(0 174 236 / 0.18);
+  --destructive: #cf2e28;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #00aeec;
+  --pal-2: #ff6699;
+  --pal-3: #9499a0;
+
+  --r-micro: 4px;
+  --r-chip: 6px;
+  --r-control-sm: 6px;
+  --r-control: 6px;
+  --r-input: 6px;
+  --r-popover: 8px;
+  --r-card: 8px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 2px rgb(24 25 28 / 0.04);
+  --dl-card-hover-shadow: 0 8px 20px -8px rgb(0 174 236 / 0.16);
+  --dl-card-hover-border: #c9ccd0;
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 135ms;
+  --dl-dur-base: 195ms;
+  --dl-dur-enter: 225ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.975;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #0088bd;
+  --dl-input-focus-border: #0088bd;
+  --dl-input-focus-ring: 0 0 0 3px rgb(0 174 236 / 0.18);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 3px 0 0 #00aeec, 0 1px 2px rgb(0 0 0 / 0.03);
+}
+
+:root[data-skin="bilibili"][data-theme="dark"],
+:root[data-skin="bilibili"].dark {
+  color-scheme: dark;
+  --background: #141518;
+  --surface-stage: #1a1c21;
+  --card: #22252b;
+  --card-foreground: #e3e5e7;
+  --popover: #2a2c31;
+  --popover-foreground: #e3e5e7;
+  --foreground: #e3e5e7;
+  --muted: #282b30;
+  --muted-foreground: #a2a7ae;
+  --secondary: #2d3036;
+  --secondary-foreground: #e3e5e7;
+  --accent: rgb(0 174 236 / 0.16);
+  --accent-foreground: #e3e5e7;
+
+  --sidebar: #1c1e21;
+  --sidebar-foreground: #e3e5e7;
+  --sidebar-border: #32353b;
+  --shell-inset-outer: #141518;
+  --shell-inset-surface: #1a1c21;
+  --sidebar-accent: rgb(0 174 236 / 0.2);
+  --sidebar-accent-border: rgb(0 174 236 / 0.44);
+  --sidebar-accent-foreground: #66d4fa;
+
+  --primary: #00aeec;
+  --primary-hover: #24bef5;
+  --primary-active: #009bd4;
+  --primary-foreground: #0c1318;
+
+  --brand-accent: #38c4f7;
+  --brand-accent-text: #66d4fa;
+  --brand-accent-bg: rgb(0 174 236 / 0.18);
+  --brand-focus: rgb(69 202 247 / 0.45);
+  --brand-mark: #ffffff;
+
+  --border: #32353b;
+  --border-control: #464a52;
+  --input: #40444c;
+  --ring: #45caf7;
+  --focus-ring-ink: #45caf7;
+  --focus-halo: rgb(0 174 236 / 0.24);
+  --destructive: #ff706b;
+  --destructive-foreground: #141518;
+  --success: #4ade80;
+  --success-foreground: #0b1a10;
+  --warning: #facc15;
+  --warning-bg: rgb(250 204 21 / 0.14);
+  --warning-border: rgb(250 204 21 / 0.36);
+  --warning-foreground: #fde047;
+  --pal-1: #45caf7;
+  --pal-2: #ff85ae;
+  --pal-3: #b0b6be;
+  --dl-card-shadow: none;
+  --dl-card-hover-shadow: 0 12px 26px -10px rgb(0 0 0 / 0.55);
+  --dl-card-hover-border: #4b5059;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #45caf7;
+  --dl-input-focus-border: #45caf7;
+  --dl-input-focus-ring: 0 0 0 3px rgb(0 174 236 / 0.24);
+  --dl-nav-active-shadow: inset 3px 0 0 #45caf7;
+}
+
+/* ========================================================================= */
+/* 07. Taobao — Promo Orange (#FF5000), Soft Peach (#FFF1EB), Borderless     */
+/* Supported modes: Light only                                               */
+/* ========================================================================= */
+:root[data-skin="taobao"] {
+  color-scheme: light;
+  --dl-name: "Taobao";
+  --dl-font-sans: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --dl-heading-weight: 700;
+  --dl-heading-tracking: -0.02em;
+
+  --background: #f2f3f5;
+  --surface-stage: #fafafa;
+  --card: #ffffff;
+  --card-foreground: #1f1f1f;
+  --popover: #ffffff;
+  --popover-foreground: #1f1f1f;
+  --foreground: #1f1f1f;
+  --muted: #f3f3f3;
+  --muted-foreground: #6e6e6e;
+  --secondary: #eeeeee;
+  --secondary-foreground: #1f1f1f;
+  --accent: #ffe8dc;
+  --accent-foreground: #b83800;
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #1f1f1f;
+  --sidebar-border: #ececec;
+  --shell-inset-outer: #f2f3f5;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: #fff1eb;
+  --sidebar-accent-border: rgb(255 80 0 / 0.28);
+  --sidebar-accent-foreground: #b83800;
+
+  --primary: #ff5000;
+  --primary-hover: #e64800;
+  --primary-active: #cc4000;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #ff5000;
+  --brand-accent-text: #bd3b00;
+  --brand-accent-bg: #fff1eb;
+  --brand-focus: rgb(224 70 0 / 0.38);
+  --brand-mark: #ffffff;
+  --brand-highlight: #ff5000;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #ebebeb;
+  --border-control: #d6d6d6;
+  --input: #d9d9d9;
+  --ring: #e04600;
+  --focus-ring-ink: #e04600;
+  --focus-halo: rgb(255 80 0 / 0.16);
+  --destructive: #cf2920;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #ff5000;
+  --pal-2: #ff8c00;
+  --pal-3: #1f1f1f;
+
+  --r-micro: 4px;
+  --r-chip: 4px;
+  --r-control-sm: 6px;
+  --r-control: 8px;
+  --r-input: 8px;
+  --r-popover: 10px;
+  --r-card: 10px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: none;
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 3px rgb(0 0 0 / 0.05);
+  --dl-card-hover-shadow: 0 8px 22px -10px rgb(255 80 0 / 0.18), 0 2px 6px -2px rgb(0 0 0 / 0.06);
+  --dl-card-hover-border: #ff9e73;
+  --dl-card-hover-y: -1px;
+  --dl-control-hover-bg: #ffe8dc;
+  --dl-control-hover-border: #ff9e73;
+  --dl-control-hover-fg: #b83800;
+  --dl-input-hover-border: #ff9e73;
+
+  --dl-dur-fast: 130ms;
+  --dl-dur-base: 190ms;
+  --dl-dur-enter: 220ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.975;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #e04600;
+  --dl-input-focus-border: #e04600;
+  --dl-input-focus-ring: 0 0 0 3px rgb(255 80 0 / 0.16);
+  --dl-nav-ind-opacity: 1;
+  --dl-nav-ind-left: 0px;
+  --dl-nav-ind-inset: 8px;
+  --dl-nav-ind-width: 3px;
+  --dl-nav-ind-radius: 0 999px 999px 0;
+  --dl-nav-ind-color: #ff5000;
+  --dl-nav-active-shadow: 0 1px 2px rgb(255 80 0 / 0.06);
+}
+
+/* ========================================================================= */
+/* 08. Zhihu — Long-Form Editorial Reading, 3–4px Sharp Corners, Meta Gray   */
+/* Supported modes: Light + Dark                                             */
+/* ========================================================================= */
+:root[data-skin="zhihu"] {
+  --dl-name: "Zhihu";
+  --dl-font-sans: "Inter", "MiSans", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: "Inter", "MiSans", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.015em;
+
+  --background: #f3f4f6;
+  --surface-stage: #fafbfc;
+  --card: #ffffff;
+  --card-foreground: #191b1f;
+  --popover: #ffffff;
+  --popover-foreground: #191b1f;
+  --foreground: #191b1f;
+  --muted: #f2f3f5;
+  --muted-foreground: #5e6878;
+  --secondary: rgb(23 114 246 / 0.1);
+  --secondary-foreground: #125cc7;
+  --accent: rgb(23 114 246 / 0.1);
+  --accent-foreground: #125cc7;
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #191b1f;
+  --sidebar-border: #ebeced;
+  --shell-inset-outer: #f3f4f6;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: rgb(23 114 246 / 0.1);
+  --sidebar-accent-border: rgb(23 114 246 / 0.25);
+  --sidebar-accent-foreground: #125cc7;
+
+  --primary: #1772f6;
+  --primary-hover: #0e62db;
+  --primary-active: #0a52bd;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #1772f6;
+  --brand-accent-text: #125cc7;
+  --brand-accent-bg: rgb(23 114 246 / 0.1);
+  --brand-focus: rgb(23 114 246 / 0.34);
+  --brand-mark: #ffffff;
+  --brand-highlight: #1772f6;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #ebeced;
+  --border-control: #cfd5df;
+  --input: #d2d8e1;
+  --ring: #1772f6;
+  --focus-ring-ink: #1772f6;
+  --focus-halo: rgb(23 114 246 / 0.16);
+  --destructive: #c92a20;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #1772f6;
+  --pal-2: #8491a5;
+  --pal-3: #191b1f;
+
+  /* Zhihu restrained 3–4px editorial corners */
+  --r-micro: 2px;
+  --r-chip: 3px;
+  --r-control-sm: 3px;
+  --r-control: 4px;
+  --r-input: 4px;
+  --r-popover: 6px;
+  --r-card: 6px;
+  --r-panel: 8px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: 0 1px 2px rgb(25 27 31 / 0.03);
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 2px rgb(25 27 31 / 0.04);
+  --dl-card-hover-shadow: 0 4px 14px -4px rgb(25 27 31 / 0.09);
+  --dl-card-hover-border: #d5dae2;
+  --dl-card-hover-y: 0px;
+
+  --dl-dur-fast: 120ms;
+  --dl-dur-base: 175ms;
+  --dl-dur-enter: 200ms;
+  --dl-dur-exit: 135ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.985;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #1772f6;
+  --dl-input-focus-border: #1772f6;
+  --dl-input-focus-ring: 0 0 0 3px rgb(23 114 246 / 0.16);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 3px 0 0 #1772f6, 0 1px 2px rgb(0 0 0 / 0.03);
+}
+
+:root[data-skin="zhihu"][data-theme="dark"],
+:root[data-skin="zhihu"].dark {
+  color-scheme: dark;
+  --background: #111214;
+  --surface-stage: #16181c;
+  --card: #1d1f24;
+  --card-foreground: #e6e8eb;
+  --popover: #222428;
+  --popover-foreground: #e6e8eb;
+  --foreground: #e6e8eb;
+  --muted: #222428;
+  --muted-foreground: #96a0b0;
+  --secondary: rgb(59 139 255 / 0.16);
+  --secondary-foreground: #7ab3ff;
+  --accent: rgb(59 139 255 / 0.16);
+  --accent-foreground: #7ab3ff;
+
+  --sidebar: #16171a;
+  --sidebar-foreground: #e6e8eb;
+  --sidebar-border: #2c2e33;
+  --shell-inset-outer: #111214;
+  --shell-inset-surface: #16181c;
+  --sidebar-accent: rgb(59 139 255 / 0.2);
+  --sidebar-accent-border: rgb(59 139 255 / 0.42);
+  --sidebar-accent-foreground: #85baff;
+
+  --primary: #3b8bff;
+  --primary-hover: #579dff;
+  --primary-active: #2577f0;
+  --primary-foreground: #ffffff;
+  --brand-accent: #3b8bff;
+  --brand-accent-text: #8abfff;
+  --brand-accent-bg: rgb(59 139 255 / 0.18);
+  --brand-focus: rgb(87 157 255 / 0.45);
+  --brand-mark: #ffffff;
+
+  --border: #2c2e33;
+  --border-control: #3f434b;
+  --input: #3a3e46;
+  --ring: #579dff;
+  --focus-ring-ink: #579dff;
+  --focus-halo: rgb(59 139 255 / 0.24);
+  --destructive: #f2645a;
+  --destructive-foreground: #111214;
+  --success: #4ade80;
+  --success-foreground: #0b1a10;
+  --warning: #facc15;
+  --warning-bg: rgb(250 204 21 / 0.14);
+  --warning-border: rgb(250 204 21 / 0.36);
+  --warning-foreground: #fde047;
+  --pal-1: #579dff;
+  --pal-2: #9ba8bd;
+  --pal-3: #c5ccd6;
+  --dl-card-shadow: none;
+  --dl-card-hover-border: #444852;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #579dff;
+  --dl-input-focus-border: #579dff;
+  --dl-input-focus-ring: 0 0 0 3px rgb(59 139 255 / 0.24);
+  --dl-nav-active-shadow: inset 3px 0 0 #579dff;
+}
+
+/* ========================================================================= */
+/* 09. NetEase Cloud Music — #242424 Dark Chrome + #F7F7F7 Paper + #C20C0C   */
+/* Supported modes: Light only (signature dark-nav / light-content contrast) */
+/* ========================================================================= */
+:root[data-skin="netease-music"] {
+  color-scheme: light;
+  --dl-name: "NetEase Cloud Music";
+  --dl-font-sans: "Helvetica Neue", "Inter", Arial, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --dl-font-display: "Helvetica Neue", "Inter", Arial, "PingFang SC", "Noto Sans SC", sans-serif;
+  --dl-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.012em;
+
+  --background: #f2f2f2;
+  --surface-stage: #fafafa;
+  --card: #ffffff;
+  --card-foreground: #333333;
+  --popover: #ffffff;
+  --popover-foreground: #333333;
+  --foreground: #333333;
+  --muted: #f2f2f2;
+  --muted-foreground: #666666;
+  --secondary: #ebebeb;
+  --secondary-foreground: #333333;
+  --accent: rgb(194 12 12 / 0.08);
+  --accent-foreground: #a80909;
+
+  /* Signature NetEase #242424 Charcoal Navigation Chrome */
+  --sidebar: #242424;
+  --sidebar-foreground: #e6e6e6;
+  --sidebar-border: #383838;
+  --shell-inset-outer: #242424;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: #c20c0c;
+  --sidebar-accent-border: #c20c0c;
+  --sidebar-accent-foreground: #ffffff;
+  --sidebar-primary: #c20c0c;
+  --sidebar-primary-foreground: #ffffff;
+
+  --primary: #c20c0c;
+  --primary-hover: #a80909;
+  --primary-active: #8f0707;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #c20c0c;
+  --brand-accent-text: #a80909;
+  --brand-accent-bg: rgb(194 12 12 / 0.1);
+  --brand-focus: rgb(194 12 12 / 0.36);
+  --brand-mark: #ffffff;
+  --brand-highlight: #242424;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #dcdcdc;
+  --border-control: #c4c4c4;
+  --input: #cccccc;
+  --ring: #c20c0c;
+  --focus-ring-ink: #c20c0c;
+  --focus-halo: rgb(194 12 12 / 0.16);
+  --destructive: #c20c0c;
+  --destructive-foreground: #ffffff;
+  --success: #1b7713;
+  --success-foreground: #ffffff;
+
+  --pal-1: #c20c0c;
+  --pal-2: #242424;
+  --pal-3: #666666;
+
+  /* Razor-sharp 2–4px compact web classic corners */
+  --r-micro: 2px;
+  --r-chip: 2px;
+  --r-control-sm: 3px;
+  --r-control: 3px;
+  --r-input: 3px;
+  --r-popover: 4px;
+  --r-card: 4px;
+  --r-panel: 6px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: 0 4px 18px -6px rgb(0 0 0 / 0.35);
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  --dl-card-hover-shadow: 0 4px 12px -4px rgb(0 0 0 / 0.09);
+  --dl-card-hover-border: #bdbdbd;
+  --dl-card-hover-y: 0px;
+
+  --dl-dur-fast: 115ms;
+  --dl-dur-base: 165ms;
+  --dl-dur-enter: 190ms;
+  --dl-dur-exit: 130ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.985;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #c20c0c;
+  --dl-input-focus-border: #c20c0c;
+  --dl-input-focus-ring: 0 0 0 3px rgb(194 12 12 / 0.16);
+  --dl-nav-ind-opacity: 0;
+  --dl-nav-active-shadow: inset 3px 0 0 rgb(255 255 255 / 0.82);
+}
+
+/* Keep NetEase dark sidebar icons, counts & muted text crisp inside #242424 rail */
+:root[data-skin="netease-music"] [data-slot="uikit-sidebar"],
+:root[data-skin="netease-music"] [data-slot="settings-sidebar"],
+:root[data-skin="netease-music"] [data-slot="app-sidebar"] {
+  --foreground: #f4f4f4;
+  --sidebar-foreground: #efefef;
+  --muted-foreground: #b8b8b8;
+  --card: #303030;
+  --muted: #343434;
+  --accent: rgb(255 255 255 / 0.1);
+  --border: #3d3d3d;
+  --brand-accent: #ffffff;
+  --brand-accent-text: #ff9c9c;
+  --brand-accent-bg: rgb(194 12 12 / 0.36);
+  --status-teal: #5eead4;
+  --status-orange: #fdba74;
+  --status-indigo: #c7d2fe;
+  --dl-focus-ring: 0 0 0 2px #242424, 0 0 0 3.5px #ff6666;
+}
+:root[data-skin="netease-music"] [data-slot="uikit-sidebar"] [data-slot="sidebar-origin-icon"] {
+  background-color: rgb(255 255 255 / 0.1);
+}
+
+/* ========================================================================= */
+/* 10. Alipay · Ant Design Mobile — Trust Blue (#1677FF), 4/8/12px Radii     */
+/* Supported modes: Light only                                               */
+/* ========================================================================= */
+:root[data-skin="alipay"] {
+  color-scheme: light;
+  --dl-name: "Alipay · Ant Design Mobile";
+  --dl-font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-display: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --dl-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --dl-heading-weight: 600;
+  --dl-heading-tracking: -0.018em;
+
+  --background: #f2f4f7;
+  --surface-stage: #f9fafc;
+  --card: #ffffff;
+  --card-foreground: #333333;
+  --popover: #ffffff;
+  --popover-foreground: #333333;
+  --foreground: #333333;
+  --muted: #f2f3f5;
+  --muted-foreground: #666666;
+  --secondary: #eef3fe;
+  --secondary-foreground: #0958d9;
+  --accent: rgb(22 119 255 / 0.09);
+  --accent-foreground: #0958d9;
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #333333;
+  --sidebar-border: #e5e6eb;
+  --shell-inset-outer: #f2f4f7;
+  --shell-inset-surface: #ffffff;
+  --sidebar-accent: rgb(22 119 255 / 0.1);
+  --sidebar-accent-border: rgb(22 119 255 / 0.28);
+  --sidebar-accent-foreground: #0958d9;
+
+  --primary: #1677ff;
+  --primary-hover: #0958d9;
+  --primary-active: #003eb3;
+  --primary-foreground: #ffffff;
+
+  --brand-accent: #1677ff;
+  --brand-accent-text: #0958d9;
+  --brand-accent-bg: rgb(22 119 255 / 0.1);
+  --brand-focus: rgb(22 119 255 / 0.36);
+  --brand-mark: #ffffff;
+  --brand-highlight: #1677ff;
+  --brand-highlight-fg: #ffffff;
+
+  --border: #e5e6eb;
+  --border-control: #c9cdd4;
+  --input: #d0d5dd;
+  --ring: #1677ff;
+  --focus-ring-ink: #1677ff;
+  --focus-halo: rgb(22 119 255 / 0.16);
+  /* Strict Alipay rule: danger red ONLY for risk, overdue, and errors (WCAG AA calibrated) */
+  --destructive: #d11d2c;
+  --destructive-foreground: #ffffff;
+  --success: #00754d;
+  --success-foreground: #ffffff;
+
+  --pal-1: #1677ff;
+  --pal-2: #00b578;
+  --pal-3: #ff8f1f;
+
+  /* Strict 4 / 8 / 12px 3-tier Ant Design Mobile geometry */
+  --r-micro: 4px;
+  --r-chip: 4px;
+  --r-control-sm: 8px;
+  --r-control: 8px;
+  --r-input: 8px;
+  --r-popover: 12px;
+  --r-card: 12px;
+  --r-panel: 12px;
+  --r-pill: 9999px;
+
+  --radius-sm: var(--r-chip);
+  --radius-md: var(--r-control);
+  --radius-lg: var(--r-popover);
+  --radius-xl: var(--r-card);
+  --radius-2xl: var(--r-panel);
+  --radius-control: var(--r-control);
+  --radius-card: var(--r-card);
+  --radius-pill: var(--r-pill);
+
+  --dl-sidebar-shadow: 0 1px 3px rgb(0 0 0 / 0.04);
+  --dl-sidebar-backdrop: none;
+  --dl-card-shadow: 0 1px 3px rgb(0 0 0 / 0.04);
+  --dl-card-hover-shadow: 0 8px 20px -8px rgb(22 119 255 / 0.14);
+  --dl-card-hover-border: #bfd8ff;
+  --dl-card-hover-y: -1px;
+
+  --dl-dur-fast: 130ms;
+  --dl-dur-base: 190ms;
+  --dl-dur-enter: 220ms;
+  --dl-dur-exit: 145ms;
+  --dl-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dl-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --dl-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dl-press-scale: 0.98;
+  --dl-focus-ring: 0 0 0 2px var(--background), 0 0 0 3.5px #1677ff;
+  --dl-input-focus-border: #1677ff;
+  --dl-input-focus-ring: 0 0 0 3px rgb(22 119 255 / 0.16);
+  --dl-nav-ind-opacity: 1;
+  --dl-nav-ind-left: 0px;
+  --dl-nav-ind-inset: 8px;
+  --dl-nav-ind-width: 3px;
+  --dl-nav-ind-radius: 0 999px 999px 0;
+  --dl-nav-ind-color: #1677ff;
+  --dl-nav-active-shadow: 0 1px 2px rgb(22 119 255 / 0.06);
+}

@@ -1,0 +1,274 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Surface Profile Axis (Axis 3: Console vs Editorial)
+ *
+ * Three orthogonal theme axes:
+ *   1. Color mode:   html[data-theme="light" | "dark"] (mirrors .dark)
+ *   2. Brand accent: html[data-brand="teal" | "ember" | "indigo" | ...]
+ *   3. Surface:      html[data-surface="console" | "editorial"]
+ *
+ * Default surface is "console" (cool slate, compact hairline radii 4-12px,
+ * flat 1px borders, dense operator layout).
+ *
+ * Opt in to "editorial" for warm-paper creative/AI/marketing surfaces:
+ *   - Warm paper ground (#f9f9f8 light / #141414 dark)
+ *   - Mochi generous radii (10 / 14 / 20 / 24 / 28px + 38% squircle)
+ *   - Soft ambient lift shadows in light mode, crisp hairlines in dark mode
+ *   - Expressive --font-display brand-moment slot
+ *   - Fill-only --brand-highlight accent (<= 5% viewport area; NEVER on body
+ *     copy, pricing, billing, legal, error, or permission surfaces)
+ *   - 5 content-category palette hues (--pal-1..5)
+ *   - Frosted-glass tokens with prefers-reduced-transparency solid fallback
+ * --------------------------------------------------------------------------- */
+
+:root {
+  /* Default console-surface geometry & elevation aliases */
+  --radius-control: var(--radius-sm);
+  --radius-menu: var(--radius-md);
+  --radius-card: var(--radius-md);
+  --radius-modal: var(--radius-lg);
+  --radius-composer: var(--radius-xl);
+  --radius-squircle: 28%;
+
+  --shadow-soft: var(--shadow-sm);
+  --shadow-pop: var(--shadow-md);
+  --shadow-composer: var(--shadow-md);
+
+  /* Expressive display font slot (defaults to sans in console surface) */
+  --font-display: var(--font-sans);
+
+  /* Fill-only brand highlight (<= 5% screen area; never body text / billing / legal) */
+  --brand-highlight: var(--brand-mark);
+  --brand-highlight-fg: #111318;
+
+  /* 5 balanced content hues for editorial badges, tags, and artwork frames */
+  --pal-1: #0ea5a4;
+  --pal-2: #3b82f6;
+  --pal-3: #e07a24;
+  --pal-4: #8b5cf6;
+  --pal-5: #d94680;
+
+  /* Frosted glass surface tokens (console default) */
+  --glass-bg: rgb(255 255 255 / 0.78);
+  --glass-border: rgb(17 19 24 / 0.08);
+  --glass-highlight: rgb(255 255 255 / 0.72);
+  --glass-blur: 12px;
+
+  /* Runtime layout coordination variables */
+  --scroll-progress: 0;
+  --composer-h: 0px;
+}
+
+:root[data-theme="dark"],
+:root.dark {
+  --glass-bg: rgb(20 25 34 / 0.76);
+  --glass-border: rgb(241 245 249 / 0.1);
+  --glass-highlight: rgb(255 255 255 / 0.08);
+  --pal-1: #2dd4bf;
+  --pal-2: #60a5fa;
+  --pal-3: #fb923c;
+  --pal-4: #a78bfa;
+  --pal-5: #f472b6;
+}
+
+/* ---------------------------------------------------------------------------
+ * Editorial Surface — Light (Warm Paper & Mochi Geometry)
+ * --------------------------------------------------------------------------- */
+:root[data-surface="editorial"] {
+  --background: #f9f9f8;
+  --foreground: #171716;
+  --card: #ffffff;
+  --card-foreground: #171716;
+  --popover: #ffffff;
+  --popover-foreground: #171716;
+
+  --primary: #171716;
+  --primary-hover: #000000;
+  --primary-active: #272725;
+  --primary-foreground: #ffffff;
+
+  --secondary: #f3f3f1;
+  --secondary-foreground: #171716;
+  --muted: #f2f1ed;
+  --muted-foreground: #666560;
+  --accent: rgb(23 23 22 / 0.055);
+  --accent-foreground: #171716;
+
+  --border: #e8e7e3;
+  --border-control: #d5d3cd;
+  --input: #d5d3cd;
+
+  --sidebar: #f4f2ec;
+  --sidebar-foreground: #171716;
+  --sidebar-border: #e6e4de;
+
+  /* Mochi generous radius scale */
+  --radius-control: 10px;
+  --radius-menu: 14px;
+  --radius-card: 20px;
+  --radius-modal: 24px;
+  --radius-composer: 28px;
+  --radius-squircle: 38%;
+
+  /* Layered warm ambient lift */
+  --shadow-soft: 0 2px 10px -2px rgb(23 23 22 / 0.05), 0 1px 2px 0 rgb(23 23 22 / 0.03);
+  --shadow-pop: 0 10px 30px -6px rgb(23 23 22 / 0.1), 0 2px 6px 0 rgb(23 23 22 / 0.04);
+  --shadow-composer: 0 12px 32px -8px rgb(23 23 22 / 0.09), 0 1px 3px 0 rgb(23 23 22 / 0.04);
+
+  /* Expressive display font slot (falls back cleanly if display font is not loaded) */
+  --font-display: "Bricolage Grotesque", "Plus Jakarta Sans", "Inter", "PingFang SC", ui-sans-serif, system-ui, sans-serif;
+
+  /* Warm editorial shimmer & frosted surface */
+  --glass-bg: rgb(249 249 248 / 0.8);
+  --glass-border: rgb(23 23 22 / 0.08);
+  --glass-highlight: rgb(255 255 255 / 0.85);
+}
+
+/* ---------------------------------------------------------------------------
+ * Editorial Surface — Dark (Warm Neutral Obsidian)
+ * --------------------------------------------------------------------------- */
+:root[data-surface="editorial"][data-theme="dark"],
+:root[data-surface="editorial"].dark {
+  --background: #141414;
+  --foreground: #f2f2f0;
+  --card: #1c1c1b;
+  --card-foreground: #f2f2f0;
+  --popover: #222220;
+  --popover-foreground: #f2f2f0;
+
+  --primary: #f2f2f0;
+  --primary-hover: #ffffff;
+  --primary-active: #e2e2de;
+  --primary-foreground: #141414;
+
+  --secondary: #242422;
+  --secondary-foreground: #f2f2f0;
+  --muted: #1e1e1c;
+  --muted-foreground: #a1a19c;
+  --accent: rgb(242 242 240 / 0.075);
+  --accent-foreground: #f2f2f0;
+
+  --border: #2a2a28;
+  --border-control: #3a3a37;
+  --input: #3a3a37;
+
+  --sidebar: #0f0f0f;
+  --sidebar-foreground: #f2f2f0;
+  --sidebar-border: #262624;
+
+  --shadow-soft: 0 2px 10px -2px rgb(0 0 0 / 0.32);
+  --shadow-pop: 0 12px 32px -6px rgb(0 0 0 / 0.55);
+  --shadow-composer: 0 14px 36px -8px rgb(0 0 0 / 0.6);
+
+  --glass-bg: rgb(28 28 27 / 0.78);
+  --glass-border: rgb(242 242 240 / 0.1);
+  --glass-highlight: rgb(255 255 255 / 0.08);
+}
+
+/* ---------------------------------------------------------------------------
+ * Frosted Glass Utility + Reduced-Transparency Accessibility Fallback
+ * --------------------------------------------------------------------------- */
+.larry-glass {
+  background-color: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-soft);
+  backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .larry-glass {
+    background-color: var(--card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Theme Customizer Geometry, Density & Typography Axes
+ *   - data-radius:  none | sm | md (default) | lg | xl
+ *   - data-density: compact | default | spacious
+ *   - data-font:    sans (default) | editorial | mono
+ * --------------------------------------------------------------------------- */
+:root[data-radius="none"] {
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+  --radius-2xl: 0px;
+  --radius-control: 0px;
+  --radius-menu: 0px;
+  --radius-card: 0px;
+  --radius-modal: 0px;
+}
+
+:root[data-radius="sm"] {
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+  --radius-2xl: 10px;
+  --radius-control: 4px;
+  --radius-menu: 6px;
+  --radius-card: 8px;
+  --radius-modal: 10px;
+}
+
+:root[data-radius="md"] {
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-control: 6px;
+  --radius-menu: 8px;
+  --radius-card: 12px;
+  --radius-modal: 16px;
+}
+
+:root[data-radius="lg"] {
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-2xl: 22px;
+  --radius-control: 10px;
+  --radius-menu: 14px;
+  --radius-card: 18px;
+  --radius-modal: 22px;
+}
+
+:root[data-radius="xl"] {
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 24px;
+  --radius-2xl: 28px;
+  --radius-control: 12px;
+  --radius-menu: 16px;
+  --radius-card: 22px;
+  --radius-modal: 28px;
+}
+
+:root[data-density="compact"] {
+  font-size: 14.5px;
+}
+
+:root[data-density="default"] {
+  font-size: 16px;
+}
+
+:root[data-density="spacious"] {
+  font-size: 17px;
+}
+
+:root[data-font="editorial"] h1,
+:root[data-font="editorial"] h2,
+:root[data-font="editorial"] h3 {
+  font-family: Georgia, "Songti SC", "Noto Serif SC", ui-serif, serif;
+  letter-spacing: -0.015em;
+}
+
+:root[data-font="mono"],
+:root[data-font="mono"] body {
+  font-family: var(--font-mono);
+}

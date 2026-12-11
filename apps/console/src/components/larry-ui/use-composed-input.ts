@@ -131,6 +131,18 @@ export function useComposedInput(
     commitNow('')
   }, [commitNow])
 
+  const setValue = useCallback(
+    (next: string) => {
+      setDraft(next)
+      if (next === '') {
+        commitNow('')
+        return
+      }
+      scheduleCommit(next)
+    },
+    [commitNow, scheduleCommit],
+  )
+
   const inputProps = useMemo(
     () => ({
       value: draft,
@@ -145,10 +157,11 @@ export function useComposedInput(
     () => ({
       draft,
       setDraft,
+      setValue,
       commitNow,
       clear,
       inputProps,
     }),
-    [draft, commitNow, clear, inputProps],
+    [draft, setValue, commitNow, clear, inputProps],
   )
 }

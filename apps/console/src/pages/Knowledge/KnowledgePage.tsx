@@ -1,10 +1,8 @@
 import {
   RiBookOpenLine,
-  RiCloseLine,
   RiDatabase2Line,
   RiEyeLine,
   RiPriceTag3Line,
-  RiSearchLine,
   RiShieldKeyholeLine,
   RiUserHeartLine,
 } from '@remixicon/react'
@@ -14,6 +12,7 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
+  HeaderSearch,
   MossTooltip,
   StatusPill,
   SwapStage,
@@ -312,29 +311,13 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
               icon={<RiPriceTag3Line className="size-3.5 shrink-0" aria-hidden="true" />}
             />
 
-            <div className="relative hidden items-center sm:flex">
-              <RiSearchLine
-                className="pointer-events-none absolute left-2.5 size-3.5 text-subtle"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                aria-label="搜索记忆图谱"
-                placeholder="搜索记忆…"
-                {...searchInput.inputProps}
-                className="h-8 w-36 rounded-[var(--r-control-sm)] border border-border bg-card pr-6 pl-7.5 text-xs text-foreground placeholder:text-subtle transition-colors focus-visible:border-primary focus-visible:outline-none lg:w-44 [&::-webkit-search-cancel-button]:hidden"
-              />
-              {searchInput.draft && (
-                <button
-                  type="button"
-                  aria-label="清空搜索词"
-                  onClick={() => searchInput.clear()}
-                  className="absolute right-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <RiCloseLine className="size-3.5" aria-hidden="true" />
-                </button>
-              )}
-            </div>
+            <HeaderSearch
+              value={searchInput.draft}
+              onChange={searchInput.setValue}
+              onSubmit={searchInput.commitNow}
+              placeholder="搜索记忆…"
+              className="w-auto md:w-48 lg:w-56"
+            />
 
             {budgets && <KnowledgeIndexPopover budgets={budgets} />}
           </>

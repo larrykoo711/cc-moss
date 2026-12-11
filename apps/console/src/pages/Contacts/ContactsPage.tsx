@@ -1,6 +1,5 @@
 import {
   RiCheckboxCircleFill,
-  RiCloseLine,
   RiEyeLine,
   RiEyeOffLine,
   RiFileCopyLine,
@@ -12,7 +11,6 @@ import {
   RiMoonClearLine,
   RiRefreshLine,
   RiRobot2Line,
-  RiSearchLine,
   RiShieldCheckLine,
   RiShieldUserLine,
   RiSlackLine,
@@ -28,6 +26,7 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
+  HeaderSearch,
   MossTooltip,
   StatusPill,
   SwapStage,
@@ -941,29 +940,13 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           />
         )}
 
-        <div className="relative hidden items-center sm:flex">
-          <RiSearchLine
-            className="pointer-events-none absolute left-2.5 size-3.5 text-subtle"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            aria-label={tab === 'colleagues' ? '搜索同事名片' : '搜索群组频道'}
-            placeholder={tab === 'colleagues' ? '搜索姓名、@账号、ID…' : '搜索频道、Topic…'}
-            {...searchInput.inputProps}
-            className="h-8 w-36 rounded-[var(--r-control-sm)] border border-border bg-card pr-6 pl-7.5 text-xs text-foreground placeholder:text-subtle transition-colors focus-visible:border-primary focus-visible:outline-none lg:w-48 [&::-webkit-search-cancel-button]:hidden"
-          />
-          {searchInput.draft && (
-            <button
-              type="button"
-              aria-label="清空搜索词"
-              onClick={() => searchInput.clear()}
-              className="absolute right-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-primary-soft hover:text-primary-ink"
-            >
-              <RiCloseLine className="size-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
+        <HeaderSearch
+          value={searchInput.draft}
+          onChange={searchInput.setValue}
+          onSubmit={searchInput.commitNow}
+          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、ID…' : '搜索频道、Topic…'}
+          className="w-auto md:w-48 lg:w-56"
+        />
 
         <MossTooltip
           side="bottom"

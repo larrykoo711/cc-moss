@@ -621,7 +621,7 @@ export function AuditBoard({
                   tick={{ fill: 'var(--subtle)', fontSize: 11 }}
                 />
                 <Tooltip
-                  cursor={{ fill: 'var(--primary-soft)' }}
+                  cursor={false}
                   content={<AuditTrendTooltip />}
                 />
                 <Bar

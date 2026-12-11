@@ -11,7 +11,6 @@ import {
   RiLoader4Line,
   RiLock2Line,
   RiRefreshLine,
-  RiSearchLine,
   RiShieldCheckFill,
   RiShieldCheckLine,
   RiShieldFlashFill,
@@ -28,14 +27,14 @@ import {
   createMossTableColumns,
   DataTable,
   FacetedFilter,
+  HeaderSearch,
   MossTooltip,
-  SelectMenu,
   useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
-  type SelectMenuOption,
+  type SearchScopeOption,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import type { SkillItem, SkillsResponse, SkillViewFilter } from '../../lib/types'
@@ -57,10 +56,10 @@ const EMPTY_COUNTS: SkillsResponse['counts'] = {
   quarantine: 0,
 }
 
-const SCOPE_OPTIONS: readonly SelectMenuOption<SkillSearchScope>[] = [
-  { value: 'name', label: '技能名' },
-  { value: 'desc', label: '说明' },
-  { value: 'path', label: '路径' },
+const SCOPE_OPTIONS: readonly SearchScopeOption[] = [
+  { key: 'name', label: '技能名' },
+  { key: 'desc', label: '说明' },
+  { key: 'path', label: '路径' },
 ]
 
 const GUARD_FILTER_OPTIONS: readonly FacetedFilterOption<SkillGuardFilter>[] = [
@@ -404,39 +403,16 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        {/* Desktop Inline Scoped Search in Header (zero extra toolbar bar above table!) */}
-        <div className="hidden h-8 items-center overflow-hidden rounded-[var(--r-control-sm)] border border-border-control bg-card transition-colors focus-within:border-primary xl:inline-flex">
-          <SelectMenu
-            variant="embedded"
-            ariaLabel="技能检索范围"
-            value={scope}
-            onValueChange={setScope}
-            options={SCOPE_OPTIONS}
-          />
-          <div className="relative flex items-center">
-            <RiSearchLine
-              className="pointer-events-none ml-2 size-3.5 shrink-0 text-subtle"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              aria-label="搜索本机技能"
-              placeholder="搜索技能…"
-              {...searchInput.inputProps}
-              className="h-full w-36 bg-transparent px-2 text-xs text-foreground placeholder:text-subtle focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
-            />
-            {searchInput.draft && (
-              <button
-                type="button"
-                aria-label="清空搜索词"
-                onClick={searchInput.clear}
-                className="mr-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-muted hover:text-foreground"
-              >
-                <RiCloseLine className="size-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        </div>
+        <HeaderSearch
+          value={searchInput.draft}
+          onChange={searchInput.setValue}
+          onSubmit={searchInput.commitNow}
+          scopes={SCOPE_OPTIONS}
+          activeScope={scope}
+          onScopeChange={(next) => setScope(next as SkillSearchScope)}
+          placeholder="搜索技能…"
+          className="w-auto md:w-68 xl:w-80"
+        />
 
         <FacetedFilter
           compact="lit"
@@ -506,15 +482,18 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       columnHelper.accessor('name', {
         header: '技能',
         cell: (info) => (
-          <div className="inline-flex items-baseline gap-1.5">
-            <strong className="font-mono text-[12.5px] font-semibold text-foreground">
-              {info.getValue()}
-            </strong>
-            {info.row.original.version && (
-              <span className="font-mono text-[10.5px] text-subtle">
-                {info.row.original.version}
-              </span>
-            )}
+          <div className="inline-flex items-center gap-2">
+            <SkillStatusIcon item={info.row.original} />
+            <div className="inline-flex items-baseline gap-1.5">
+              <strong className="font-mono text-[12.5px] font-semibold text-foreground">
+                {info.getValue()}
+              </strong>
+              {info.row.original.version && (
+                <span className="font-mono text-[10.5px] text-subtle">
+                  {info.row.original.version}
+                </span>
+              )}
+            </div>
           </div>
         ),
       }),
@@ -522,11 +501,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         header: '来源',
         meta: { align: 'center' },
         cell: (info) => <SkillSourceIcons item={info.row.original} />,
-      }),
-      columnHelper.accessor('status', {
-        header: '状态',
-        meta: { align: 'center' },
-        cell: (info) => <SkillStatusIcon item={info.row.original} />,
       }),
       columnHelper.accessor('guard', {
         header: '安全 · 体检',

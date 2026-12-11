@@ -374,7 +374,7 @@ export function MemoryMasonry({
                     </div>
                   </div>
 
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[var(--frosted)] p-5 text-center backdrop-blur-[5px]">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/88 p-5 text-center backdrop-blur-[5px]">
                     <span className="inline-flex size-9 items-center justify-center rounded-full border border-moss-border bg-moss-soft text-moss-ink">
                       <RiLock2Line className="size-4.5" aria-hidden="true" />
                     </span>
@@ -484,7 +484,7 @@ export function MemoryMasonry({
         </div>
       )}
 
-      {/* Wide Markdown Reader & Editor DetailSheet (auto-expands to split width in 分栏 mode) */}
+      {/* Wide Markdown Reader & Editor DetailSheet (auto-expands to split width in split mode) */}
       <DetailSheet
         open={selectedCard !== null}
         onOpenChange={(open) => {

@@ -2,11 +2,9 @@ import '@xyflow/react/dist/style.css'
 import '../../styles/react-flow-theme.css'
 
 import {
-  RiCloseLine,
   RiFocus3Line,
   RiLayoutGridLine,
   RiPlayCircleLine,
-  RiSearchLine,
   RiUserAddLine,
 } from '@remixicon/react'
 import {
@@ -25,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AdaptiveTabSwitch,
+  HeaderSearch,
   MossTooltip,
   StatusPill,
   useComposedInput,
@@ -70,23 +69,23 @@ const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
 function miniMapNodeColor(node: Node): string {
   switch (node.type) {
     case 'owner':
-      return '#ff5000'
+      return 'var(--primary)'
     case 'moss':
-      return '#1b7713'
+      return 'var(--moss)'
     case 'orphanPool':
-      return '#d46b08'
+      return 'var(--amber)'
     case 'slackChannel':
     case 'slackColleague':
-      return '#3b5bdb'
+      return 'var(--indigo)'
     case 'session': {
       const data = node.data as { session?: { enrolled?: boolean; status?: string; busy?: boolean } }
-      if (!data.session?.enrolled) return '#d46b08'
-      if (data.session?.status === 'interrupted') return '#cf2920'
-      if (data.session?.busy) return '#ff5000'
-      return '#1b7713'
+      if (!data.session?.enrolled) return 'var(--amber)'
+      if (data.session?.status === 'interrupted') return 'var(--crimson)'
+      if (data.session?.busy) return 'var(--primary)'
+      return 'var(--moss)'
     }
     default:
-      return '#8c8c8c'
+      return 'var(--subtle)'
   }
 }
 
@@ -200,95 +199,85 @@ function OrgTopologyCanvasInner({
       data-slot="team-topology-stage"
       className="flex min-h-[560px] h-[calc(100vh-146px)] flex-1 flex-col gap-2.5"
     >
-      {/* Top Canvas Toolbar */}
+      {/* Top Canvas Toolbar — single-row desktop strip: Segmented Tabs + Running-Only + larry-ui HeaderSearch + Actions */}
       <div
         data-slot="team-topology-toolbar"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)]"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-card)] lg:flex-nowrap"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <AdaptiveTabSwitch
-            size="sm"
-            variant="segmented"
-            collapseStrategy="never"
-            label="拓扑范围切换"
-            items={SCOPE_ITEMS}
-            value={scope}
-            onChange={setScope}
-            className="w-fit"
-          />
-
-          <button
-            type="button"
-            aria-pressed={runningOnly}
-            onClick={() => setRunningOnly((v) => !v)}
-            className={[
-              'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
-              runningOnly
-                ? 'border-moss-border bg-moss-soft text-moss-ink'
-                : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
-            ].join(' ')}
-          >
-            <RiPlayCircleLine className="size-3.5" aria-hidden="true" />
-            <span>仅运行中</span>
-          </button>
-
-          <div className="relative flex items-center">
-            <RiSearchLine
-              className="pointer-events-none absolute left-2.5 size-3.5 text-subtle"
-              aria-hidden="true"
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
+          <div className="flex shrink-0 items-center gap-2">
+            <AdaptiveTabSwitch
+              size="sm"
+              variant="segmented"
+              collapseStrategy="never"
+              label="拓扑范围切换"
+              items={SCOPE_ITEMS}
+              value={scope}
+              onChange={setScope}
+              className="w-fit shrink-0"
             />
-            <input
-              type="search"
-              aria-label="搜索拓扑节点"
-              placeholder="定位会话、角色、群组…"
-              {...searchInput.inputProps}
-              className="h-8 w-44 rounded-[var(--r-control-sm)] border border-border bg-background pr-6 pl-7.5 text-xs text-foreground placeholder:text-subtle transition-colors focus-visible:border-primary focus-visible:outline-none lg:w-52 [&::-webkit-search-cancel-button]:hidden"
-            />
-            {searchInput.draft && (
-              <button
-                type="button"
-                aria-label="清空节点搜索"
-                onClick={() => searchInput.clear()}
-                className="absolute right-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <RiCloseLine className="size-3.5" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {data.stats.unmanaged > 0 && (
             <button
               type="button"
-              disabled={mutating}
-              onClick={() => void onEnrollAllUnmanaged()}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+              aria-pressed={runningOnly}
+              onClick={() => setRunningOnly((v) => !v)}
+              className={[
+                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
+                runningOnly
+                  ? 'border-moss-border bg-moss-soft text-moss-ink'
+                  : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
+              ].join(' ')}
             >
-              <RiUserAddLine className="size-3.5" aria-hidden="true" />
-              <span>一键收编全部游离 ({data.stats.unmanaged})</span>
+              <RiPlayCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>仅运行中</span>
             </button>
+          </div>
+
+          <HeaderSearch
+            value={searchInput.draft}
+            onChange={searchInput.setValue}
+            onSubmit={searchInput.commitNow}
+            placeholder="定位会话、角色、群组…"
+            className="min-w-0 flex-1 md:max-w-[260px]"
+          />
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {data.stats.unmanaged > 0 && (
+            <MossTooltip content={`一键将全部 ${data.stats.unmanaged} 个游离会话收编至 moss-kube`}>
+              <button
+                type="button"
+                disabled={mutating}
+                onClick={() => void onEnrollAllUnmanaged()}
+                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                <RiUserAddLine className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>一键收编 ({data.stats.unmanaged})</span>
+              </button>
+            </MossTooltip>
           )}
 
           <MossTooltip content="按 Dagre 层级树重新自动排版">
             <button
               type="button"
+              aria-label="整理布局"
               onClick={handleRelayout}
-              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
             >
-              <RiLayoutGridLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              <span>整理布局</span>
+              <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="hidden xl:inline">整理布局</span>
             </button>
           </MossTooltip>
 
           <MossTooltip content="缩放并居中以完整显示所有节点">
             <button
               type="button"
+              aria-label="适应画布"
               onClick={handleFitView}
-              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
             >
-              <RiFocus3Line className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              <span>适应画布</span>
+              <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="hidden xl:inline">适应画布</span>
             </button>
           </MossTooltip>
         </div>

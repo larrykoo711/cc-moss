@@ -68,7 +68,7 @@ export function SelectMenu<T extends string = string>({
           position="popper"
           sideOffset={4}
           align="start"
-          className="larry-popover-surface z-50 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
+          className="console-popover-surface larry-popover-surface z-50 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
         >
           <SelectPrimitive.Viewport className="max-h-64 overflow-y-auto overscroll-contain">
             {options.map((opt) => (

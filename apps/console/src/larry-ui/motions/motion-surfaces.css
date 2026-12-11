@@ -1,0 +1,555 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Motion Surfaces & Transition Primitives (CSS-First, Zero Framer Motion)
+ *
+ * Uses only canonical --ease-* and --dur-* tokens from components/theme/tokens-base.css.
+ * --------------------------------------------------------------------------- */
+
+/* Editorial diagonal skeleton shimmer (1.65s sweep) */
+@keyframes larry-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.larry-shimmer {
+  background: linear-gradient(
+    110deg,
+    var(--ink-a1) 25%,
+    var(--ink-a2) 37%,
+    var(--ink-a1) 63%
+  );
+  background-size: 200% 100%;
+  animation: larry-shimmer var(--dur-shimmer) var(--ease-standard) infinite;
+}
+
+/* Indeterminate top progress sheen */
+@keyframes larry-indeterminate {
+  0% {
+    transform: translateX(-100%) scaleX(0.35);
+  }
+  50% {
+    transform: translateX(40%) scaleX(0.6);
+  }
+  100% {
+    transform: translateX(220%) scaleX(0.35);
+  }
+}
+
+.larry-progress-indeterminate {
+  animation: larry-indeterminate var(--dur-sweep) var(--ease-standard) infinite;
+}
+
+/* Route-transition top bar sweep from 0 to 84% on mount */
+@keyframes larry-nav-sweep {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(0.84);
+  }
+}
+
+.larry-nav-sweep {
+  animation: larry-nav-sweep 700ms var(--ease-out) both;
+}
+
+/* Shared linear beam flow & comet sheen for NavProgress (pairs with BorderBeam tokens) */
+@keyframes larry-beam-flow {
+  from {
+    background-position: 200% 50%;
+  }
+  to {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes larry-nav-beam-sheen {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+.larry-nav-beam-track {
+  background: var(--larry-beam-track, color-mix(in oklab, var(--brand-accent) 14%, transparent));
+}
+
+.larry-nav-beam-fill {
+  position: relative;
+  overflow: hidden;
+  background: var(--larry-beam-fill, var(--brand-accent));
+  box-shadow: 0 0 8px var(--larry-beam-glow, transparent);
+}
+
+.larry-nav-beam-fill[data-flowing="true"] {
+  background-size: 200% 100%;
+  animation: larry-beam-flow var(--dur-shimmer) linear infinite;
+}
+
+.larry-nav-beam-fill[data-flowing="true"].larry-nav-sweep {
+  animation:
+    larry-nav-sweep 700ms var(--ease-out) both,
+    larry-beam-flow var(--dur-shimmer) linear infinite;
+}
+
+.larry-nav-beam-sheen {
+  position: absolute;
+  inset: 0;
+  width: 36%;
+  border-radius: var(--radius-full);
+  background: var(--larry-beam-gradient);
+  will-change: transform;
+  animation: larry-nav-beam-sheen var(--dur-sweep) linear infinite;
+}
+
+/* In-place content swap settle: starts from opacity 0.35 + 4px (NEVER opacity 0 flash) */
+@keyframes larry-swap-in {
+  from {
+    opacity: 0.35;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.larry-swap-in {
+  animation: larry-swap-in var(--dur-fast) var(--ease-out) both;
+}
+
+/* Refetch dimming while preserving previous data on screen */
+.larry-refreshable {
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+.larry-refreshable[data-refreshing="true"] {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Mobile top slide-down sheet keyframes (e.g. AppLauncher & HeaderSearch) */
+@keyframes larry-top-sheet-in {
+  from {
+    transform: translateY(-104%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+@keyframes larry-top-sheet-out {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-104%);
+  }
+}
+.larry-top-sheet-enter {
+  animation: larry-top-sheet-in var(--dur-view) var(--ease-out) both;
+}
+.larry-top-sheet-exit {
+  animation: larry-top-sheet-out var(--dur-exit) var(--ease-in) both;
+}
+
+/* Progressive-enhancement scroll reveal: stays visible when scripting is disabled */
+@media (scripting: enabled) {
+  .larry-reveal[data-reveal="hidden"] {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+.larry-reveal[data-reveal="visible"] {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-view) var(--ease-out) var(--larry-reveal-delay, 0ms),
+    transform var(--dur-view) var(--ease-out) var(--larry-reveal-delay, 0ms);
+}
+.larry-reveal[data-instant="true"] {
+  opacity: 1 !important;
+  transform: none !important;
+  transition: none !important;
+}
+
+/* Zero-flash cross-fade View Transitions (never dips through white/opacity 0) */
+::view-transition-old(larry-main) {
+  animation: var(--dur-exit) var(--ease-in) both larry-vt-out;
+}
+::view-transition-new(larry-main) {
+  animation: var(--dur-view) var(--ease-out) both larry-vt-in;
+}
+@keyframes larry-vt-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes larry-vt-in {
+  from {
+    opacity: 0.35;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Keep-Alive directional list <-> detail View Transitions (View Transitions Level 2).
+ * Mounts view-transition-name + opaque stage background ONLY while an active directional
+ * type is running so zero permanent stacking contexts linger at rest (preserves position: fixed
+ * & popovers) while preventing card-gap bleed-through between old and new snapshots. */
+html:active-view-transition-type(larry-forward) [data-slot='console-shell'][data-variant='inset'] [data-slot='page-content'],
+html:active-view-transition-type(larry-back) [data-slot='console-shell'][data-variant='inset'] [data-slot='page-content'],
+html:active-view-transition-type(larry-forward) [data-larry-vt-stage],
+html:active-view-transition-type(larry-back) [data-larry-vt-stage] {
+  view-transition-name: larry-stage;
+  background-color: var(--shell-inset-surface, var(--card));
+}
+
+html:active-view-transition-type(larry-forward) [data-slot='console-shell']:not([data-variant='inset']) [data-slot='page-content'],
+html:active-view-transition-type(larry-back) [data-slot='console-shell']:not([data-variant='inset']) [data-slot='page-content'] {
+  view-transition-name: larry-stage;
+  background-color: var(--background);
+}
+
+html:active-view-transition-type(larry-forward) [data-sonner-toaster],
+html:active-view-transition-type(larry-back) [data-sonner-toaster] {
+  view-transition-name: larry-toaster;
+}
+
+/* Lock outer shell chrome (root) during directional stage handoff so topbar countdowns,
+ * PillTabs, and sidebar badges never suffer default browser cross-fade ghosting. */
+html:active-view-transition-type(larry-forward)::view-transition-group(root),
+html:active-view-transition-type(larry-back)::view-transition-group(root) {
+  animation: none;
+}
+
+html:active-view-transition-type(larry-forward)::view-transition-old(root),
+html:active-view-transition-type(larry-back)::view-transition-old(root) {
+  animation: none;
+  opacity: 0;
+}
+
+html:active-view-transition-type(larry-forward)::view-transition-new(root),
+html:active-view-transition-type(larry-back)::view-transition-new(root) {
+  animation: none;
+  opacity: 1;
+}
+
+::view-transition-group(larry-toaster) {
+  animation: none;
+  z-index: 100;
+}
+
+::view-transition-old(larry-toaster),
+::view-transition-new(larry-toaster) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-group(larry-stage) {
+  overflow: clip;
+  animation: none;
+  pointer-events: none;
+}
+
+::view-transition-old(larry-stage),
+::view-transition-new(larry-stage) {
+  mix-blend-mode: normal;
+}
+
+/* Forward (list -> detail): 0ms-overlap strict sequential handoff (old clears 85ms ease-in; new enters after 90ms delay over 175ms ease-out) */
+html:active-view-transition-type(larry-forward)::view-transition-old(larry-stage) {
+  z-index: 1;
+  animation: 85ms var(--ease-in) both larry-vt-forward-out;
+}
+html:active-view-transition-type(larry-forward)::view-transition-new(larry-stage) {
+  z-index: 2;
+  animation: 175ms var(--ease-out) 90ms both larry-vt-forward-in;
+}
+
+/* Back (detail -> keep-alive list): 0ms-overlap strict sequential handoff (old detail clears right 85ms ease-in; list settles after 90ms delay over 175ms ease-out) */
+html:active-view-transition-type(larry-back)::view-transition-old(larry-stage) {
+  z-index: 2;
+  animation: 85ms var(--ease-in) both larry-vt-back-out;
+}
+html:active-view-transition-type(larry-back)::view-transition-new(larry-stage) {
+  z-index: 1;
+  animation: 175ms var(--ease-out) 90ms both larry-vt-back-in;
+}
+
+@keyframes larry-vt-forward-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+}
+
+@keyframes larry-vt-forward-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes larry-vt-back-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+@keyframes larry-vt-back-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes larry-vt-reduced-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* BorderBeam: arc-length SVG perimeter light orbit (zero corner clipping; optional cornerPause) */
+.larry-border-beam-root {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  z-index: 1;
+}
+
+.larry-border-beam {
+  display: block;
+  position: absolute;
+  inset: calc(var(--larry-beam-outset, 0px) * -1);
+  pointer-events: none;
+}
+
+@keyframes larry-border-beam-dash {
+  from {
+    stroke-dashoffset: var(--larry-beam-dash-from, 0);
+  }
+  to {
+    stroke-dashoffset: var(--larry-beam-dash-to, -1000);
+  }
+}
+
+.larry-border-beam-seg {
+  animation-name: larry-border-beam-dash;
+  animation-duration: var(--larry-beam-duration, 6s);
+  animation-timing-function: var(--larry-beam-timing, linear);
+  animation-delay: var(--larry-beam-delay, 0s);
+  animation-iteration-count: infinite;
+  animation-play-state: var(--larry-beam-play-state, running);
+}
+
+/* ErrorState optional ambient micro-animations (pure CSS, GPU-composited, opt-out via animated={false}) */
+@keyframes larry-err-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes larry-err-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes larry-err-float-subtle {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
+}
+
+@keyframes larry-err-shadow {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scaleX(0.92);
+  }
+}
+
+@keyframes larry-err-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes larry-err-twinkle {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes larry-err-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes larry-err-dash-flow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -17;
+  }
+}
+
+.larry-err-enter {
+  animation: 280ms var(--ease-out) both larry-err-enter;
+}
+
+.larry-err-float {
+  animation: 4.8s ease-in-out infinite larry-err-float;
+}
+
+.larry-err-back-card {
+  animation: 6.2s ease-in-out -1.4s infinite larry-err-float-subtle;
+}
+
+.larry-err-badge {
+  animation: 5.2s ease-in-out -0.9s infinite larry-err-float-subtle;
+}
+
+.larry-err-pill {
+  animation: 5.6s ease-in-out -1.8s infinite larry-err-float-subtle;
+}
+
+.larry-err-shadow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: 4.8s ease-in-out infinite larry-err-shadow;
+}
+
+.larry-err-orbit {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: 22s linear infinite larry-err-orbit;
+}
+
+.larry-err-twinkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: 3.8s ease-in-out infinite larry-err-twinkle;
+}
+
+.larry-err-twinkle-delay-1 {
+  animation-delay: 1.2s;
+}
+
+.larry-err-twinkle-delay-2 {
+  animation-delay: 2.3s;
+}
+
+.larry-err-dot {
+  animation: 2.6s ease-in-out infinite larry-err-dot-pulse;
+}
+
+.larry-err-dash-flow {
+  animation: 2.2s linear infinite larry-err-dash-flow;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .larry-border-beam,
+  .larry-nav-beam-sheen {
+    display: none !important;
+  }
+  .larry-shimmer,
+  .larry-progress-indeterminate,
+  .larry-nav-sweep,
+  .larry-nav-beam-fill,
+  .larry-nav-beam-sheen,
+  .larry-swap-in,
+  .larry-top-sheet-enter,
+  .larry-top-sheet-exit,
+  .larry-err-enter,
+  .larry-err-float,
+  .larry-err-back-card,
+  .larry-err-badge,
+  .larry-err-pill,
+  .larry-err-shadow,
+  .larry-err-orbit,
+  .larry-err-twinkle,
+  .larry-err-dot,
+  .larry-err-dash-flow,
+  ::view-transition-old(larry-main),
+  ::view-transition-new(larry-main) {
+    animation: none !important;
+  }
+  html:active-view-transition-type(larry-forward)::view-transition-old(larry-stage),
+  html:active-view-transition-type(larry-back)::view-transition-old(larry-stage) {
+    animation: 70ms var(--ease-in) both larry-vt-out !important;
+  }
+  html:active-view-transition-type(larry-forward)::view-transition-new(larry-stage),
+  html:active-view-transition-type(larry-back)::view-transition-new(larry-stage) {
+    animation: 130ms var(--ease-out) 75ms both larry-vt-reduced-in !important;
+  }
+  .larry-reveal[data-reveal="hidden"],
+  .larry-reveal[data-reveal="visible"] {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+}

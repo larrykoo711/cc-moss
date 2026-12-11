@@ -1,0 +1,520 @@
+/* ---------------------------------------------------------------------------
+ * larry-ui Global Typography, Surface Tactility, Focus & Overlay Craft Layer
+ *
+ * Skin-specific color, font, radius, and shadow tokens live in design-skins.css
+ * (`html[data-skin="<id>"]`). This stylesheet binds those tokens cleanly to
+ * headings, cards, tactile presses, focus rings, forced-colors safety,
+ * image inset outlines, and trigger-anchored Radix overlays.
+ * --------------------------------------------------------------------------- */
+
+/* ========================================================================= */
+/* Unified Typography Application (Driven 100% by Active Design Skin)        */
+/* ========================================================================= */
+@layer base {
+  html,
+  body,
+  #root {
+    font-family: var(--dl-font-sans);
+  }
+
+  h1,
+  h2 {
+    font-family: var(--dl-font-display);
+    font-weight: var(--dl-heading-weight);
+    letter-spacing: var(--dl-heading-tracking);
+  }
+
+  code,
+  kbd,
+  pre,
+  .font-mono {
+    font-family: var(--dl-font-mono);
+  }
+}
+
+/* ========================================================================= */
+/* Unified Global Card, Control, Hover, Press & Forced-Colors Craft          */
+/* ========================================================================= */
+.larry-craft-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--dl-card-shadow);
+  transition:
+    transform var(--dl-dur-base) var(--dl-ease-standard),
+    box-shadow var(--dl-dur-base) var(--dl-ease-standard),
+    border-color var(--dl-dur-fast) var(--dl-ease-standard),
+    background-color var(--dl-dur-fast) var(--dl-ease-standard);
+  transition-delay: 0ms;
+}
+
+/* Radius-adaptive, border-fused active navigation item (zero detached/clipped sticks) */
+.console-nav-selected {
+  position: relative;
+  background-color: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
+  font-weight: 600;
+  border: 1px solid var(--sidebar-accent-border, var(--border));
+  box-shadow: var(--dl-nav-active-shadow, 0 1px 2px rgb(0 0 0 / 0.04));
+}
+.console-nav-selected::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: var(--dl-nav-ind-left, 0px);
+  top: var(--dl-nav-ind-inset, 8px);
+  bottom: var(--dl-nav-ind-inset, 8px);
+  width: var(--dl-nav-ind-width, 3px);
+  border-radius: var(--dl-nav-ind-radius, 0 999px 999px 0);
+  background-color: var(--dl-nav-ind-color, var(--brand-accent));
+  opacity: var(--dl-nav-ind-opacity, 0);
+}
+[data-collapsed="true"].console-nav-selected::before {
+  opacity: 0;
+}
+
+@media (hover: hover) {
+  .larry-craft-card:hover {
+    transform: translateY(var(--dl-card-hover-y));
+    box-shadow: var(--dl-card-hover-shadow);
+    border-color: var(--dl-card-hover-border);
+    transition-delay: 110ms;
+  }
+}
+.larry-craft-card:active {
+  transition-delay: 0ms;
+}
+
+/* Pure black/white oklch 1px inset image outline (better-ui craft: never tinted fringe) */
+.larry-media-frame {
+  outline: 1px solid oklch(0 0 0 / 0.1);
+  outline-offset: -1px;
+}
+:root[data-theme="dark"] .larry-media-frame,
+:root.dark .larry-media-frame,
+:root[data-skin="douyin"] .larry-media-frame {
+  outline-color: oklch(1 0 0 / 0.1);
+}
+
+/* Unified tactile click/hover/focus feedback across ALL interactive buttons */
+.console-btn-primary,
+.console-btn-outline,
+[data-slot="demo-box-stage"] button:not([role="switch"]):not([data-no-press]),
+[data-slot="waterfall-gallery"] button:not([role="switch"]):not([data-no-press]) {
+  -webkit-tap-highlight-color: transparent;
+  transition-property: background-color, border-color, color, box-shadow, opacity, transform;
+  transition-duration: var(--dl-dur-fast);
+  transition-timing-function: var(--dl-ease-standard);
+}
+
+.console-btn-primary:active:not(:disabled),
+.console-btn-outline:active:not(:disabled),
+[data-slot="sidebar-nav-row"]:active:not(:disabled),
+[data-slot="demo-box-stage"] button:not([role="switch"]):not([data-no-press]):active:not(:disabled),
+[data-slot="waterfall-gallery"] button:not([role="switch"]):not([data-no-press]):active:not(:disabled) {
+  transform: scale(var(--dl-press-scale));
+}
+
+/* Interactive Cursor Contract (@layer base so specialized cursor-* utilities
+ * such as cursor-col-resize / cursor-grab / cursor-text / cursor-help /
+ * cursor-zoom-in / cursor-crosshair always take precedence). */
+@layer base {
+  a[href]:not([aria-disabled="true"]),
+  button:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  summary,
+  select:not(:disabled):not([aria-disabled="true"]),
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="range"]:not(:disabled),
+  input[type="file"]:not(:disabled),
+  input[type="button"]:not(:disabled),
+  input[type="submit"]:not(:disabled),
+  input[type="reset"]:not(:disabled),
+  label:has(
+    input[type="checkbox"]:not(:disabled),
+    input[type="radio"]:not(:disabled),
+    input[type="file"]:not(:disabled),
+    input[type="range"]:not(:disabled),
+    select:not(:disabled)
+  ),
+  [role="button"]:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="tab"]:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="menuitem"]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="menuitemcheckbox"]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="menuitemradio"]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="option"]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="switch"]:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="checkbox"]:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="radio"]:not(:disabled):not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="treeitem"]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]),
+  [role="link"]:not([aria-disabled="true"]),
+  [cmdk-item]:not([aria-disabled="true"]):not([data-disabled=""]):not([data-disabled="true"]) {
+    cursor: pointer;
+  }
+}
+
+/* Disabled Cursor Guardrail (intentionally unlayered so Tailwind v4 @layer utilities
+ * `.cursor-pointer` can never override disabled / aria-disabled / data-disabled controls;
+ * excludes `data-disabled="false"` emitted on enabled `cmdk` `<Command.Item>` options). */
+a[href][aria-disabled="true"],
+button:disabled,
+button[aria-disabled="true"],
+button[data-disabled]:not([data-disabled="false"]),
+select:disabled,
+select[aria-disabled="true"],
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled,
+input[type="range"]:disabled,
+input[type="file"]:disabled,
+input[type="button"]:disabled,
+input[type="submit"]:disabled,
+input[type="reset"]:disabled,
+[role="button"][aria-disabled="true"],
+[role="button"][data-disabled]:not([data-disabled="false"]),
+[role="tab"][aria-disabled="true"],
+[role="tab"][data-disabled]:not([data-disabled="false"]),
+[role="menuitem"][aria-disabled="true"],
+[role="menuitem"][data-disabled]:not([data-disabled="false"]),
+[role="menuitemcheckbox"][aria-disabled="true"],
+[role="menuitemcheckbox"][data-disabled]:not([data-disabled="false"]),
+[role="menuitemradio"][aria-disabled="true"],
+[role="menuitemradio"][data-disabled]:not([data-disabled="false"]),
+[role="option"][aria-disabled="true"],
+[role="option"][data-disabled]:not([data-disabled="false"]),
+[role="switch"][aria-disabled="true"],
+[role="switch"][data-disabled]:not([data-disabled="false"]),
+[role="checkbox"][aria-disabled="true"],
+[role="checkbox"][data-disabled]:not([data-disabled="false"]),
+[role="radio"][aria-disabled="true"],
+[role="radio"][data-disabled]:not([data-disabled="false"]),
+[role="treeitem"][aria-disabled="true"],
+[role="treeitem"][data-disabled]:not([data-disabled="false"]),
+[role="link"][aria-disabled="true"],
+[cmdk-item][aria-disabled="true"],
+[cmdk-item][data-disabled]:not([data-disabled="false"]) {
+  cursor: not-allowed;
+}
+
+/* Focus Reset Layer (@layer base): strip raw browser outlines on pointer focus,
+ * overlays, and embedded/plain inputs without fighting explicit Tailwind focus utilities. */
+@layer base {
+  a,
+  button,
+  summary,
+  select,
+  input,
+  textarea,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="menuitemcheckbox"],
+  [role="menuitemradio"],
+  [role="option"],
+  [role="switch"],
+  [role="checkbox"],
+  [role="radio"],
+  [role="treeitem"],
+  [role="separator"],
+  [cmdk-item],
+  .recharts-wrapper,
+  .recharts-surface {
+    outline-color: transparent;
+  }
+
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible),
+  [role="tab"]:focus:not(:focus-visible),
+  [role="switch"]:focus:not(:focus-visible),
+  [role="button"]:focus:not(:focus-visible),
+  [role="radio"]:focus:not(:focus-visible),
+  [role="checkbox"]:focus:not(:focus-visible),
+  [role="menuitem"]:focus:not(:focus-visible),
+  [role="option"]:focus:not(:focus-visible),
+  [role="dialog"]:focus,
+  [role="dialog"]:focus-visible,
+  [role="alertdialog"]:focus,
+  [role="alertdialog"]:focus-visible,
+  [role="menu"]:focus,
+  [role="menu"]:focus-visible,
+  [role="listbox"]:focus,
+  [role="listbox"]:focus-visible,
+  input:focus:not(:focus-visible),
+  select:focus:not(:focus-visible),
+  textarea:focus:not(:focus-visible),
+  [data-plain-input]:focus,
+  [data-plain-input]:focus-visible,
+  [cmdk-input]:focus,
+  [cmdk-input]:focus-visible,
+  input.bg-transparent:focus,
+  input.bg-transparent:focus-visible,
+  textarea.bg-transparent:focus,
+  textarea.bg-transparent:focus-visible,
+  input[type="range"]:focus:not(:focus-visible) {
+    outline-style: none;
+    outline-color: transparent;
+    box-shadow: none;
+  }
+}
+
+/* Unified Design-Skin Focus States (forced-colors below restores Highlight outline;
+ * outline: none + @layer base outline-color: transparent prevents Tailwind v4
+ * .transition-colors from flashing a 150ms currentColor outline on focus). */
+button:not([class*="focus-visible:ring"]):not([class*="focus:ring"]):focus-visible,
+a:not([class*="focus-visible:ring"]):not([class*="focus:ring"]):focus-visible,
+[role="tab"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="switch"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="button"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="radio"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="checkbox"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="menuitem"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="option"]:not([class*="focus-visible:ring"]):focus-visible,
+[role="separator"]:not([class*="focus-visible:ring"]):focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible,
+input[type="range"]:focus-visible {
+  outline-style: none;
+  outline-color: transparent;
+  box-shadow: var(--dl-focus-ring);
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([cmdk-input]):not([data-plain-input]):not(.bg-transparent):not([class*="focus:ring"]):not([class*="focus-visible:ring"]):focus-visible,
+select:not([data-plain-input]):not(.bg-transparent):not([class*="focus:ring"]):not([class*="focus-visible:ring"]):focus-visible,
+textarea:not([data-plain-input]):not(.bg-transparent):not([class*="focus:ring"]):not([class*="focus-visible:ring"]):focus-visible {
+  outline-style: none;
+  outline-color: transparent;
+  border-color: var(--dl-input-focus-border);
+  box-shadow: var(--dl-input-focus-ring);
+}
+
+/* Soft hover border feedback for standalone text/search inputs & focus-shell wrappers */
+@media (hover: hover) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([cmdk-input]):not([data-plain-input]):not(.bg-transparent):not(:disabled):not(:read-only):not(:focus-visible):not([aria-invalid="true"]):hover,
+  select:not([data-plain-input]):not(.bg-transparent):not(:disabled):not(:focus-visible):not([aria-invalid="true"]):hover,
+  textarea:not([data-plain-input]):not(.bg-transparent):not(:disabled):not(:read-only):not(:focus-visible):not([aria-invalid="true"]):hover,
+  [data-focus-shell]:not([data-invalid="true"]):not(:focus-within):hover {
+    border-color: var(
+      --dl-input-hover-border,
+      color-mix(in oklab, var(--dl-input-focus-border, var(--ring)) 48%, var(--input))
+    );
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+}
+
+/* Prevent iOS Safari auto-zoom on coarse-pointer inputs even in standalone copy-in apps */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
+}
+
+input[aria-invalid="true"]:not([data-plain-input]):not(.bg-transparent):focus-visible,
+select[aria-invalid="true"]:not([data-plain-input]):not(.bg-transparent):focus-visible,
+textarea[aria-invalid="true"]:not([data-plain-input]):not(.bg-transparent):focus-visible {
+  border-color: var(--destructive);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--destructive) 18%, transparent);
+}
+
+[data-focus-shell]:focus-within {
+  border-color: var(--dl-input-focus-border);
+  box-shadow: var(--dl-input-focus-ring);
+}
+
+[data-focus-shell][data-invalid="true"]:focus-within {
+  border-color: var(--destructive);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--destructive) 18%, transparent);
+}
+
+/* ========================================================================= */
+/* Unified Overlay / Drawer / Dialog / Popover Enter & Exit Keyframes        */
+/* Scales from Radix trigger origin; contains overscroll inside overlays.    */
+/* ========================================================================= */
+@keyframes larry-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes larry-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes larry-dialog-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes larry-dialog-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(5px) scale(0.99); }
+}
+@keyframes larry-drawer-right-in {
+  from { opacity: 0.4; transform: translateX(100%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes larry-drawer-right-out {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0.4; transform: translateX(100%); }
+}
+@keyframes larry-drawer-bottom-in {
+  from { opacity: 0.5; transform: translateY(100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes larry-drawer-bottom-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0.5; transform: translateY(100%); }
+}
+@keyframes larry-popover-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes larry-popover-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.97); }
+}
+
+.larry-overlay-backdrop[data-state="open"] {
+  animation: larry-fade-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-overlay-backdrop[data-state="closed"] {
+  animation: larry-fade-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+.larry-dialog-surface {
+  overscroll-behavior: contain;
+}
+.larry-dialog-surface[data-state="open"] {
+  animation: larry-dialog-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-dialog-surface[data-state="closed"] {
+  animation: larry-dialog-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+.larry-drawer-right {
+  overscroll-behavior: contain;
+}
+.larry-drawer-right[data-state="open"] {
+  animation: larry-drawer-right-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-drawer-right[data-state="closed"] {
+  animation: larry-drawer-right-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+.larry-drawer-bottom {
+  overscroll-behavior: contain;
+}
+.larry-drawer-bottom[data-state="open"] {
+  animation: larry-drawer-bottom-in var(--dl-dur-enter) var(--dl-ease-enter) both;
+}
+.larry-drawer-bottom[data-state="closed"] {
+  animation: larry-drawer-bottom-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+/* Stateful dual-icon cross-fade (better-motion: opacity + scale 0.25->1 + blur 4px->0) */
+.larry-icon-swap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.larry-icon-swap-item {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    opacity 300ms cubic-bezier(0.2, 0, 0, 1),
+    transform 300ms cubic-bezier(0.2, 0, 0, 1),
+    filter 300ms cubic-bezier(0.2, 0, 0, 1);
+}
+.larry-icon-swap-item[data-active="true"] {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+.larry-icon-swap-item[data-active="false"] {
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+}
+
+@layer components {
+  /* Unified primary & outline buttons (shared with standalone copy-in apps) */
+  .console-btn-primary {
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+    border-radius: var(--r-control, 10px);
+    box-shadow: 0 1px 2px color-mix(in oklab, var(--primary) 26%, transparent);
+  }
+  .console-btn-primary:hover:not(:disabled) {
+    background-color: var(--primary-hover);
+    box-shadow: 0 4px 12px -4px color-mix(in oklab, var(--primary) 42%, transparent);
+  }
+  .console-btn-primary:active:not(:disabled) {
+    background-color: var(--primary-active);
+  }
+
+  .console-btn-outline {
+    background-color: var(--card);
+    border: 1px solid var(--border);
+    color: var(--foreground);
+    border-radius: var(--r-control, 10px);
+  }
+  .console-btn-outline:hover:not(:disabled) {
+    background-color: var(--dl-control-hover-bg, var(--accent));
+    border-color: var(--dl-control-hover-border, var(--dl-card-hover-border, var(--border-control)));
+    color: var(--dl-control-hover-fg, var(--accent-foreground, var(--foreground)));
+  }
+
+  .console-popover-surface {
+    background-color: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--r-popover, 14px);
+    box-shadow: var(--shadow-md);
+  }
+}
+
+.console-popover-surface {
+  overscroll-behavior: contain;
+  transform-origin: var(
+    --radix-dropdown-menu-content-transform-origin,
+    var(--radix-popover-content-transform-origin, var(--radix-select-content-transform-origin, var(--radix-popper-transform-origin, center top)))
+  );
+}
+.console-popover-surface[data-state="open"] {
+  animation: larry-popover-in var(--dl-dur-fast) var(--dl-ease-enter) both;
+}
+.console-popover-surface[data-state="closed"] {
+  animation: larry-popover-out var(--dl-dur-exit) var(--dl-ease-exit) both;
+}
+
+/* High-frequency overlays (e.g. ⌘K CommandPalette, context menus): skip enter animation, keep crisp exit (better-motion) */
+[data-instant-open="true"][data-state="open"] {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .larry-craft-card,
+  .console-btn-primary,
+  .console-btn-outline,
+  .larry-overlay-backdrop,
+  .larry-dialog-surface,
+  .larry-drawer-right,
+  .larry-drawer-bottom,
+  .console-popover-surface {
+    animation: none !important;
+    transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease, opacity 120ms ease !important;
+    transform: none !important;
+  }
+  .larry-icon-swap-item {
+    transition: opacity 120ms ease !important;
+    transform: none !important;
+    filter: none !important;
+  }
+}
