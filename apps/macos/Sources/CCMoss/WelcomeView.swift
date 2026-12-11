@@ -37,6 +37,9 @@ struct WelcomeView: View {
         case slackSetup(initialOwnerId: String?)
     }
     @State private var subflow: Subflow
+    @State private var subflowForward = true
+    @State private var celebrationBurst = 0
+    @State private var celebratedDone = false
     @State private var hostRefreshTick = 0
     /// Drives the staggered entrance; reset on every step change.
     @State private var shown = false
@@ -114,12 +117,16 @@ struct WelcomeView: View {
         PermissionCenter.shared.syncFullDiskAccess(resolved.grant)
     }
 
-    private var activeSize: CGSize {
-        switch subflow {
-        case .none: Self.size
-        case .hostSetup: HostModeSetupWindow.size
-        case .slackSetup: SlackSetupWindow.size
+    private var subflowTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
         }
+        let insertionEdge: Edge = subflowForward ? .trailing : .leading
+        let removalEdge: Edge = subflowForward ? .leading : .trailing
+        return .asymmetric(
+            insertion: .move(edge: insertionEdge).combined(with: .opacity),
+            removal: .move(edge: removalEdge).combined(with: .opacity)
+        )
     }
 
     var body: some View {
@@ -133,7 +140,7 @@ struct WelcomeView: View {
                         .padding(14)
                 }
                 .frame(width: Self.size.width, height: Self.size.height)
-                .transition(.opacity)
+                .transition(subflowTransition)
 
             case .hostSetup:
                 HostModeSetupSheet(
@@ -146,7 +153,7 @@ struct WelcomeView: View {
                     refreshToken: hostRefreshTick,
                     hostWindowProvider: { WelcomeWindow.currentWindow },
                     onOpenSlack: { ownerId in
-                        enterSubflow(.slackSetup(initialOwnerId: ownerId))
+                        enterSubflow(.slackSetup(initialOwnerId: ownerId), forward: true)
                     },
                     onCancel: {
                         exitToWelcome()
@@ -162,7 +169,8 @@ struct WelcomeView: View {
                         exitToWelcome()
                     }
                 )
-                .transition(.opacity)
+                .frame(width: Self.size.width, height: Self.size.height)
+                .transition(subflowTransition)
 
             case let .slackSetup(initialOwnerId):
                 SlackSetupWizardView(
@@ -177,19 +185,23 @@ struct WelcomeView: View {
                         returnToHostFromSlack(refresh: true)
                     }
                 )
-                .transition(.opacity)
+                .frame(width: Self.size.width, height: Self.size.height)
+                .transition(subflowTransition)
             }
+        }
+        .clipped()
+        .overlay {
+            ConfettiCelebrationView(trigger: celebrationBurst)
         }
         // A language switch redraws every word in place: the step and what
         // you chose stay (the window doesn't rebuild the whole view).
         .id(LanguageState.shared.lang)
-        .frame(width: activeSize.width, height: activeSize.height)
+        .frame(width: Self.size.width, height: Self.size.height)
         .background(Theme.surface(scheme).opacity(1))
         .focusEffectDisabled()
         .scaleEffect(appeared ? 1 : 0.96)
         .opacity(appeared ? 1 : 0)
         .tooltipLayer()
-        .animation(.easeInOut(duration: 0.2), value: subflow)
         .task {
             guard live else { return }
             WelcomeWindow.currentStep = flow.step
@@ -206,8 +218,18 @@ struct WelcomeView: View {
             if flow.step == .shortcut {
                 // Lazily enable global shortcut detection only when testing it.
                 HotKeyCenter.shared.start()
-            } else if flow.step == .done, firstRunLocked {
-                await refreshLaunchReadiness()
+            } else if flow.step == .done {
+                if firstRunLocked {
+                    await refreshLaunchReadiness()
+                }
+                maybeTriggerDoneCelebration()
+            } else {
+                celebratedDone = false
+            }
+        }
+        .onChange(of: launchPrerequisites.isSatisfied) { _, satisfied in
+            if satisfied, flow.step == .done {
+                maybeTriggerDoneCelebration()
             }
         }
         .task(id: fdaPollKey) {
@@ -893,11 +915,19 @@ struct WelcomeView: View {
         }
     }
 
-    private func openHostSetupWindow() {
-        enterSubflow(.hostSetup)
+    private func maybeTriggerDoneCelebration() {
+        guard live, flow.step == .done, subflow == .none, !celebratedDone else { return }
+        if firstRunLocked, !launchPrerequisites.isSatisfied { return }
+        celebratedDone = true
+        WelcomeSound.finish()
+        celebrationBurst += 1
     }
 
-    private func enterSubflow(_ next: Subflow) {
+    private func openHostSetupWindow() {
+        enterSubflow(.hostSetup, forward: true)
+    }
+
+    private func enterSubflow(_ next: Subflow, forward: Bool) {
         if case .none = next {
             PermissionWindowArranger.resetDockState()
             WelcomeWindow.currentWindow?.level = .normal
@@ -907,19 +937,16 @@ struct WelcomeView: View {
             PermissionWindowArranger.resetDockState()
         }
         persistWelcomeCheckpoint(withHostSetup: next != .none)
-        let targetSize: CGSize = switch next {
-        case .none: Self.size
-        case .hostSetup: HostModeSetupWindow.size
-        case .slackSetup: SlackSetupWindow.size
-        }
-        WelcomeWindow.resize(to: targetSize)
-        withAnimation(.easeInOut(duration: 0.2)) {
+        subflowForward = forward
+        // Single fixed window size (Raycast standard): transition cleanly in-place
+        // without resizing the NSWindow, eliminating AppKit/SwiftUI coordinate jitter.
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
             subflow = next
         }
     }
 
     private func exitToWelcome() {
-        enterSubflow(.none)
+        enterSubflow(.none, forward: false)
         WelcomeWindow.bringForward()
     }
 
@@ -927,7 +954,7 @@ struct WelcomeView: View {
         if refresh {
             hostRefreshTick += 1
         }
-        enterSubflow(.hostSetup)
+        enterSubflow(.hostSetup, forward: false)
     }
 
     private func persistWelcomeCheckpoint(withHostSetup: Bool) {
@@ -1769,7 +1796,7 @@ enum WelcomeWindow {
         currentStep = start
         activeFirstRunLocked = firstRunLocked
         completedOnboarding = false
-        let initialSize = openHostSetupOnAppear ? HostModeSetupWindow.size : WelcomeView.size
+        let initialSize = WelcomeView.size
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true

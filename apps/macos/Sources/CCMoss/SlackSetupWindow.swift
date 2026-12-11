@@ -126,6 +126,8 @@ struct SlackSetupWizardView: View {
     @State private var verifyRunID = 0
     @State private var verifyNeedsSave = true
     @State private var recheckingScopes = false
+    @State private var celebrationBurst = 0
+    @State private var celebratedReady = false
 
     @Environment(\.colorScheme) private var scheme
 
@@ -210,6 +212,7 @@ struct SlackSetupWizardView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
         }
+        .frame(maxWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : 620, maxHeight: .infinity)
         .frame(
             minWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : nil,
             idealWidth: SlackSetupWindow.size.width,
@@ -219,11 +222,23 @@ struct SlackSetupWizardView: View {
             maxHeight: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.height : .infinity
         )
         .background(Theme.surface(scheme).opacity(1))
+        .overlay {
+            ConfettiCelebrationView(trigger: celebrationBurst)
+        }
         .focusEffectDisabled()
         .tooltipLayer()
         .task(id: verifyRunID) {
             guard !isDemo, step == .verify, verifyRunID > 0 else { return }
             await runVerification(saveCredentials: verifyNeedsSave)
+        }
+        .onChange(of: checklist.isReady) { _, ready in
+            if ready, !isDemo, !celebratedReady {
+                celebratedReady = true
+                WelcomeSound.success()
+                celebrationBurst += 1
+            } else if !ready {
+                celebratedReady = false
+            }
         }
         .onDisappear {
             copyTask?.cancel()

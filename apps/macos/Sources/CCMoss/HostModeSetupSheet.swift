@@ -2,14 +2,12 @@ import AppKit
 import MossKit
 import SwiftUI
 
-/// Dedicated standalone window for the Host-mode setup wizard (`500 × 630`).
-/// Used when opened from Settings › Moss; transitions in-place to the 3-step
-/// Slack setup view inside the same single window (never stacking a second
-/// modal window on top). When launched from Welcome onboarding, `HostModeSetupSheet`
-/// is embedded directly inside `WelcomeWindow` instead.
+/// Dedicated standalone window for the Host-mode setup wizard (`560 × 656`,
+/// unified with `SlackSetupWindow.size` so transitioning into Slack setup never
+/// resizes or shifts the window).
 @MainActor
 enum HostModeSetupWindow {
-    static let size = CGSize(width: 500, height: 630)
+    static let size = CGSize(width: 560, height: 656)
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
@@ -131,9 +129,16 @@ private struct HostModeSetupWindowContainer: View {
     @State private var showingSlack = false
     @State private var slackInitialOwnerId: String?
     @State private var hostRefreshTick = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var activeSize: CGSize {
-        showingSlack ? SlackSetupWindow.size : HostModeSetupWindow.size
+    private var pushTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        let insertionEdge: Edge = showingSlack ? .trailing : .leading
+        let removalEdge: Edge = showingSlack ? .leading : .trailing
+        return .asymmetric(
+            insertion: .move(edge: insertionEdge).combined(with: .opacity),
+            removal: .move(edge: removalEdge).combined(with: .opacity)
+        )
     }
 
     var body: some View {
@@ -150,7 +155,8 @@ private struct HostModeSetupWindowContainer: View {
                         returnToHostSetup()
                     }
                 )
-                .transition(.opacity)
+                .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
+                .transition(pushTransition)
             } else {
                 HostModeSetupSheet(
                     model: model,
@@ -162,25 +168,24 @@ private struct HostModeSetupWindowContainer: View {
                     hostWindowProvider: { HostModeSetupWindow.currentWindow },
                     onOpenSlack: { ownerId in
                         slackInitialOwnerId = ownerId
-                        HostModeSetupWindow.resize(to: SlackSetupWindow.size)
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                             showingSlack = true
                         }
                     },
                     onCancel: onCancel,
                     onEnabled: onEnabled
                 )
-                .transition(.opacity)
+                .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
+                .transition(pushTransition)
             }
         }
-        .frame(width: activeSize.width, height: activeSize.height)
-        .animation(.easeInOut(duration: 0.2), value: showingSlack)
+        .clipped()
+        .frame(width: HostModeSetupWindow.size.width, height: HostModeSetupWindow.size.height)
     }
 
     private func returnToHostSetup() {
         HostModeSetupWindow.currentWindow?.level = .normal
-        HostModeSetupWindow.resize(to: HostModeSetupWindow.size)
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
             showingSlack = false
         }
     }
@@ -384,9 +389,10 @@ struct HostModeSetupSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
         }
+        .frame(maxWidth: standalone ? 620 : HostModeSetupWindow.size.width, maxHeight: .infinity)
         .frame(
-            width: HostModeSetupWindow.size.width,
-            height: standalone ? HostModeSetupWindow.size.height : nil
+            maxWidth: standalone ? .infinity : HostModeSetupWindow.size.width,
+            maxHeight: standalone ? .infinity : nil
         )
         .background(standalone ? Theme.surface(scheme).opacity(1) : Color.clear)
         .focusEffectDisabled()
@@ -464,9 +470,9 @@ struct HostModeSetupSheet: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        // Explicit width equal to the window width guarantees ScrollView never
-        // widens contentStack past the viewport and clips trailing text.
-        .frame(width: HostModeSetupWindow.size.width, alignment: .leading)
+        // Explicit width equal to the active column width guarantees ScrollView
+        // never widens contentStack past the viewport and clips trailing text.
+        .frame(width: embeddedBreadcrumbTitle != nil ? 620 : HostModeSetupWindow.size.width, alignment: .leading)
         .animation(.easeOut(duration: 0.2), value: activeRequirement?.id)
     }
 
