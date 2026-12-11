@@ -474,9 +474,7 @@ struct PanelView: View {
                         case let .needsYouHeader(count): NeedsYouHeader(count: count)
                         case let .projectHeader(project, expanded, summary):
                             SectionHeader(project: project, expanded: expanded, summary: summary) {
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    model.toggleFolder(project.path, currentlyExpanded: expanded)
-                                }
+                                model.toggleFolder(project.path, currentlyExpanded: expanded)
                             }
                         case .olderHeader: OlderGroupHeader(model: model)
                         case let .row(s, pinned): row(s, pinned: pinned)

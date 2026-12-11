@@ -144,6 +144,7 @@ struct SectionHeader: View {
     let summary: FolderSummary
     let toggle: () -> Void
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Button(action: toggle) {
@@ -151,9 +152,11 @@ struct SectionHeader: View {
                 Image(systemName: Icons.expand)
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.tertiary)
+                    .frame(width: 10)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .animation(.easeOut(duration: 0.14), value: expanded)
                 Image(systemName: Icons.project)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.tertiary)
                 Text(project.label)
                     .font(.system(size: 12, weight: .medium))
@@ -168,57 +171,70 @@ struct SectionHeader: View {
                                   "\((project.worktree!.repo as NSString).lastPathComponent) 的 git worktree"))
                         .accessibilityLabel("git worktree")
                 }
-                Spacer(minLength: 8)
-                if !expanded {
-                    FolderSummaryStrip(summary: summary)
-                }
+                FolderSummaryStrip(summary: summary, expanded: expanded)
+                Spacer(minLength: 4)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovering ? Theme.hover(scheme) : .clear)
+            )
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressStyle())
+        .buttonStyle(.plain)
+        .handCursor()
         .focusable(false)
         .delayedHover { hovering = $0 }
-        .padding(.horizontal, 10)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
         .tip(expanded ? project.path : "\(project.path) · \(summary.accessibilityText())")
         .accessibilityLabel("\(project.label), \(summary.accessibilityText())")
     }
 }
 
-/// Compact right-aligned session breakdown shown on a collapsed working-directory bar.
+/// Unified inline session count & state breakdown shown right after a folder title
+/// (matching "Stopped earlier" and "Archived" group bars).
 private struct FolderSummaryStrip: View {
     let summary: FolderSummary
+    let expanded: Bool
 
-    var body: some View {
-        HStack(spacing: 5) {
-            if summary.needsYou > 0 {
-                statusBadge(count: summary.needsYou, color: Theme.brand)
-            }
-            if summary.working > 0 {
-                statusBadge(count: summary.working, color: Theme.brand)
-            }
-            if summary.waiting > 0 {
-                statusBadge(count: summary.waiting, color: Theme.amber)
-            }
-            if summary.interrupted > 0 {
-                statusBadge(count: summary.interrupted, color: Theme.red)
-            }
-            CountChip(count: summary.total)
-        }
-        .fixedSize()
+    private var breakdown: [(count: Int, color: Color)] {
+        var items: [(Int, Color)] = []
+        let active = summary.needsYou + summary.working
+        if active > 0 { items.append((active, Theme.brand)) }
+        if summary.waiting > 0 { items.append((summary.waiting, Theme.amber)) }
+        if summary.interrupted > 0 { items.append((summary.interrupted, Theme.red)) }
+        return items
     }
 
-    private func statusBadge(count: Int, color: Color) -> some View {
-        HStack(spacing: 3) {
-            Circle()
-                .fill(color)
-                .frame(width: 5.5, height: 5.5)
-            Text("\(count)")
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+    var body: some View {
+        HStack(spacing: 6) {
+            if expanded || breakdown.isEmpty {
+                CountChip(count: summary.total)
+            } else if breakdown.count == 1, breakdown[0].count == summary.total {
+                // Single state across all sessions: fold the color dot into the chip
+                // so we never repeat `● 6` next to `6`.
+                CountChip(count: summary.total, dot: breakdown[0].color)
+            } else {
+                CountChip(count: summary.total)
+                HStack(spacing: 5) {
+                    ForEach(Array(breakdown.enumerated()), id: \.offset) { _, item in
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(item.color)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(item.count)")
+                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
         }
+        .fixedSize()
     }
 }
 

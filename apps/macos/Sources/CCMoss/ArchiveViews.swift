@@ -294,42 +294,53 @@ struct ArchivedGroupHeader: View {
     @Bindable var model: AppModel
     let count: Int
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) { model.archivedExpanded.toggle() }
+                model.archivedExpanded.toggle()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: Icons.expand)
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.tertiary)
+                        .frame(width: 10)
                         .rotationEffect(.degrees(model.archivedExpanded ? 90 : 0))
+                        .animation(.easeOut(duration: 0.14), value: model.archivedExpanded)
                     Image(systemName: Icons.archive)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.tertiary)
                     Text(L.t("Archived", "已归档"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(hovering ? .primary : .secondary)
                     CountChip(count: count)
+                    Spacer(minLength: 4)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(hovering ? Theme.hover(scheme) : .clear)
+                )
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PressStyle())
+            .buttonStyle(.plain)
+            .handCursor()
             .focusable(false)
             .delayedHover { hovering = $0 }
             .tip(L.t("Sessions put away. Bring one back any time.", "收起来的会话，随时可以拿回来。"))
             .accessibilityLabel(L.t("Archived, \(count)", "已归档 \(count) 个"))
-            Spacer()
             if model.archivedExpanded {
                 QuietButton(title: L.t("Clean Up All", "全部清理"), icon: Icons.cleanUp) { model.cleanUpAll() }
                     .tip(L.t("Moss lists what goes and asks you first. Chats go to the Trash.",
                              "Moss 会列出要删的、先问你；对话记录进废纸篓。"))
+                    .padding(.trailing, 4)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 14)
-        .padding(.bottom, 4)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
     }
 }
 
@@ -350,18 +361,26 @@ struct ArchivedResultsHeader: View {
     }
 }
 
-/// The small rounded count after a group's name.
+/// The small rounded count after a group's name, with an optional state dot.
 struct CountChip: View {
     let count: Int
+    var dot: Color? = nil
 
     var body: some View {
-        Text("\(count)")
-            .font(.system(size: 11, weight: .semibold, design: .rounded))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .frame(height: 16)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
+        HStack(spacing: 4) {
+            if let dot {
+                Circle()
+                    .fill(dot)
+                    .frame(width: 5.5, height: 5.5)
+            }
+            Text("\(count)")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 6.5)
+        .frame(height: 17)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
     }
 }
 

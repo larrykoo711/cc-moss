@@ -557,40 +557,45 @@ struct OlderGroupHeader: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Button {
-                    withAnimation(.easeOut(duration: 0.15)) { model.olderExpanded.toggle() }
+                    model.olderExpanded.toggle()
                     confirming = false
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: Icons.expand)
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.tertiary)
+                            .frame(width: 10)
                             .rotationEffect(.degrees(model.olderExpanded ? 90 : 0))
+                            .animation(.easeOut(duration: 0.14), value: model.olderExpanded)
                         Image(systemName: Icons.older)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.tertiary)
                         Text(L.t("Stopped earlier", "更早断开的"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(hovering ? .primary : .secondary)
-                        Text("\(shown.count)")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .frame(height: 16)
-                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        CountChip(count: shown.count)
+                        Spacer(minLength: 4)
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(hovering ? Theme.hover(scheme) : .clear)
+                    )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(PressStyle())
+                .buttonStyle(.plain)
+                .handCursor()
                 .focusable(false)
                 .delayedHover { hovering = $0 }
                 .tip(L.t("Sessions that stopped more than a week ago", "一周多以前断开的会话"))
                 .accessibilityLabel(L.t("Stopped earlier, \(shown.count)", "更早断开的 \(shown.count) 个"))
-                Spacer()
                 if model.olderExpanded && !confirming {
                     QuietButton(title: L.t("Stop Reminding All", "都不再提醒"), icon: Icons.dismiss) {
                         withAnimation(.easeOut(duration: 0.12)) { confirming = true }
                     }
+                    .padding(.trailing, 4)
                 }
             }
             if confirming {
@@ -609,12 +614,12 @@ struct OlderGroupHeader: View {
                 }
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.035)))
+                .padding(.horizontal, 4)
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 14)
-        .padding(.bottom, 4)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
     }
 }
 
