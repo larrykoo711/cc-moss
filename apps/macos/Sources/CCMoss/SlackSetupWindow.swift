@@ -55,6 +55,7 @@ enum SlackSetupWindow {
             .followsLanguage()
         )
         host.safeAreaRegions = []
+        host.sizingOptions = []
         w.contentView = host
         w.center()
 
@@ -197,7 +198,7 @@ struct SlackSetupWizardView: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
-                .frame(width: SlackSetupWindow.size.width, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.never)
 
@@ -209,7 +210,14 @@ struct SlackSetupWizardView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
         }
-        .frame(width: SlackSetupWindow.size.width, height: SlackSetupWindow.size.height)
+        .frame(
+            minWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : nil,
+            idealWidth: SlackSetupWindow.size.width,
+            maxWidth: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.width : .infinity,
+            minHeight: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.height : nil,
+            idealHeight: SlackSetupWindow.size.height,
+            maxHeight: embeddedBreadcrumbTitle == nil ? SlackSetupWindow.size.height : .infinity
+        )
         .background(Theme.surface(scheme).opacity(1))
         .focusEffectDisabled()
         .tooltipLayer()

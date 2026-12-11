@@ -1799,6 +1799,7 @@ enum WelcomeWindow {
         })
         // No title-bar inset: the view fills the window to its edge.
         host.safeAreaRegions = []
+        host.sizingOptions = []
         w.contentView = host
         w.center()
         closeObserver = NotificationCenter.default.addObserver(

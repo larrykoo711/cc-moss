@@ -67,6 +67,7 @@ enum HostModeSetupWindow {
             .followsLanguage()
         )
         host.safeAreaRegions = []
+        host.sizingOptions = []
         w.contentView = host
         w.center()
 
@@ -131,6 +132,10 @@ private struct HostModeSetupWindowContainer: View {
     @State private var slackInitialOwnerId: String?
     @State private var hostRefreshTick = 0
 
+    private var activeSize: CGSize {
+        showingSlack ? SlackSetupWindow.size : HostModeSetupWindow.size
+    }
+
     var body: some View {
         ZStack {
             if showingSlack {
@@ -168,6 +173,7 @@ private struct HostModeSetupWindowContainer: View {
                 .transition(.opacity)
             }
         }
+        .frame(width: activeSize.width, height: activeSize.height)
         .animation(.easeInOut(duration: 0.2), value: showingSlack)
     }
 
