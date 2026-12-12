@@ -489,9 +489,9 @@ export function NodeInspectorDrawer({
                 onClick={() =>
                   void onUpdateMember({
                     slot_id: selectedSession.slot_id,
-                    parent_slot_id: parentDraft === MOSS_PARENT_VALUE ? null : parentDraft,
-                    org_role: roleDraft.trim() || null,
-                    team_group: groupDraft.trim() || null,
+                    parent_slot_id: parentDraft === MOSS_PARENT_VALUE ? MOSS_PARENT_VALUE : parentDraft,
+                    org_role: roleDraft.trim(),
+                    team_group: groupDraft.trim(),
                   })
                 }
                 className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"

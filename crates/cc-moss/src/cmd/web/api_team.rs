@@ -166,15 +166,26 @@ pub fn handle_team_unenroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
     ctx.json_ok(json!({ "ok": true }))
 }
 
+/// Distinguishes an omitted JSON field (`None`) from an explicit `null` (`Some(None)`)
+/// or string value (`Some(Some(s))`), so `PATCH /api/v1/team/member` can clear
+/// `org_role`/`team_group` or reset `parent_slot_id` back to `moss` via either
+/// explicit `null`, `""`, or `"moss"`.
+fn deserialize_nullable_patch<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchMemberInput {
     slot_id: String,
-    #[serde(default)]
-    parent_slot_id: Option<String>,
-    #[serde(default)]
-    org_role: Option<String>,
-    #[serde(default)]
-    team_group: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    parent_slot_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    org_role: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    team_group: Option<Option<String>>,
 }
 
 /// `PATCH /api/v1/team/member`
@@ -200,9 +211,10 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
     }
 
-    let validated_parent = match input.parent_slot_id.as_deref() {
+    let validated_parent = match input.parent_slot_id {
         None => None,
-        Some(raw) => {
+        Some(None) => Some(MOSS_ROOT_ID.to_string()),
+        Some(Some(raw)) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(MOSS_ROOT_ID) {
                 Some(MOSS_ROOT_ID.to_string())
@@ -218,12 +230,14 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
             }
         }
     };
+    let next_role = input.org_role.map(|opt| opt.unwrap_or_default());
+    let next_group = input.team_group.map(|opt| opt.unwrap_or_default());
 
     let member = match registry.team_update_member(
         slot_id,
         validated_parent.as_deref(),
-        input.org_role.as_deref(),
-        input.team_group.as_deref(),
+        next_role.as_deref(),
+        next_group.as_deref(),
         now_ms(),
     ) {
         Ok(m) => m,
@@ -475,6 +489,48 @@ mod tests {
             .as_slice(),
         );
         assert_eq!(r_cycle.status, 400);
+
+        // 2b. Reparent B back to moss-kube via explicit `null` AND clear role via `null`.
+        let r_reparent_null = handle_team_member_patch(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_b,
+                "parent_slot_id": null,
+                "org_role": null
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_reparent_null.status, 200);
+        let reparent_body: Value = serde_json::from_slice(&r_reparent_null.body).unwrap();
+        assert_eq!(reparent_body["member"]["parent_slot_id"], MOSS_ROOT_ID);
+        assert!(reparent_body["member"]["org_role"].is_null());
+
+        // 2c. Omitting parent_slot_id leaves an existing custom parent untouched.
+        let r_set_parent = handle_team_member_patch(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_b,
+                "parent_slot_id": slot_a,
+                "org_role": "worker"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_set_parent.status, 200);
+        let r_omit = handle_team_member_patch(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_b,
+                "org_role": "reviewer"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_omit.status, 200);
+        let omit_body: Value = serde_json::from_slice(&r_omit.body).unwrap();
+        assert_eq!(omit_body["member"]["parent_slot_id"], slot_a);
+        assert_eq!(omit_body["member"]["org_role"], "reviewer");
 
         // 3. Add peer link A <-> B.
         let r_link = handle_team_links_create(
