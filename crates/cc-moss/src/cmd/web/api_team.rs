@@ -216,7 +216,10 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Some(None) => Some(MOSS_ROOT_ID.to_string()),
         Some(Some(raw)) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(MOSS_ROOT_ID) {
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case(MOSS_ROOT_ID)
+                || trimmed.eq_ignore_ascii_case("__moss__")
+            {
                 Some(MOSS_ROOT_ID.to_string())
             } else {
                 if !slots.iter().any(|s| s.slot_id == trimmed && !s.is_moss()) {

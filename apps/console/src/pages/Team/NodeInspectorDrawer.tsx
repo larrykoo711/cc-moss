@@ -75,7 +75,7 @@ export interface NodeInspectorDrawerProps {
 }
 
 const QUICK_ROLES = ['leader', 'worker', 'reviewer', 'watchdog'] as const
-const MOSS_PARENT_VALUE = '__moss__'
+const MOSS_PARENT_VALUE = 'moss'
 
 function formatIdleSecs(secs: number | null): string {
   if (secs === null || secs === undefined) return '—'
@@ -163,7 +163,11 @@ export function NodeInspectorDrawer({
     if (!selectedSession) return
     setRoleDraft(selectedSession.org_role ?? '')
     setGroupDraft(selectedSession.team_group ?? '')
-    setParentDraft(selectedSession.parent_slot_id ?? MOSS_PARENT_VALUE)
+    setParentDraft(
+      !selectedSession.parent_slot_id || selectedSession.parent_slot_id === MOSS_PARENT_VALUE
+        ? MOSS_PARENT_VALUE
+        : selectedSession.parent_slot_id,
+    )
     setNewPeerSlot('')
     setNewPeerNote('')
   }, [
