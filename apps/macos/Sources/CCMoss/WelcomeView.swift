@@ -1675,13 +1675,9 @@ struct WelcomeView: View {
                     if flow.step == .assistant, !userPickedAgent {
                         chooseAgent(selectedAgent)
                     }
-                    if isRestartRepair, launchPrerequisites.isSatisfied, flow.step != .welcome {
-                        move(forward: true) { f in
-                            while f.step != .done { f.next() }
-                        }
-                    } else {
-                        move(forward: true) { $0.next() }
-                    }
+                    // Always advance strictly step-by-step so users can review every step's
+                    // live configured state instead of silently skipping ahead to Done.
+                    move(forward: true) { $0.next() }
                 }
             }
             .disabled(connecting || asking || launching || primaryStepBlocked)
@@ -2378,7 +2374,7 @@ private struct WelcomeSegmentedProgress: View {
 
     private func fill(_ s: WelcomeFlow.Step) -> Color {
         if s == flow.step { return Theme.brand }
-        if flow.state(of: s) == .done || s.rawValue < flow.step.rawValue {
+        if s.rawValue < flow.step.rawValue {
             return Theme.brand.opacity(scheme == .dark ? 0.45 : 0.38)
         }
         return Color.primary.opacity(scheme == .dark ? 0.12 : 0.10)

@@ -454,11 +454,11 @@ struct WelcomeFloatingDock<TrailingContent: View>: View {
                 HStack(spacing: 5) {
                     ForEach(WelcomeFlow.Step.allCases, id: \.self) { step in
                         let isActive = step == flow.step
-                        let isCompleted = flow.state(of: step) == .done || step.rawValue < flow.step.rawValue
-                        let canTap = onJumpToStep != nil && isCompleted && !isActive
+                        let isPassed = step.rawValue < flow.step.rawValue
+                        let canTap = onJumpToStep != nil && isPassed && !isActive
 
                         Capsule()
-                            .fill(segmentFill(active: isActive, completed: isCompleted, dark: dark))
+                            .fill(segmentFill(active: isActive, completed: isPassed, dark: dark))
                             .frame(width: isActive ? 32 : 16, height: 4)
                             .shadow(
                                 color: isActive ? Theme.brand.opacity(dark ? 0.85 : 0.55) : .clear,
