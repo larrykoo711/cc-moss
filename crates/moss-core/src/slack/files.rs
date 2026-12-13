@@ -658,41 +658,84 @@ pub struct InboundSlackFile {
 }
 
 /// Extract valid downloadable file entries from a Slack Events API `event` object.
+///
+/// Covers direct `event.files[]` (`file_share` / image uploads), nested
+/// `event.message.files[]` (`thread_broadcast` / wrapper payloads), and
+/// forwarded-message `event.attachments[].files[]`, deduplicated by file ID.
 pub fn extract_inbound_files(event: &Value) -> Vec<InboundSlackFile> {
-    let Some(files) = event.get("files").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for entry in files {
-        let Some(id) = clean_opt(entry.get("id").and_then(Value::as_str)) else {
-            continue;
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut collect = |arr: Option<&Vec<Value>>| {
+        let Some(files) = arr else {
+            return;
         };
-        let Some(download_url) = clean_opt(
-            entry
-                .get("url_private_download")
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("url_private").and_then(Value::as_str)),
-        ) else {
-            continue;
-        };
-        let name = clean_opt(
-            entry
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("title").and_then(Value::as_str)),
-        )
-        .unwrap_or_else(|| FALLBACK_FILENAME.to_string());
-        let mimetype = clean_opt(entry.get("mimetype").and_then(Value::as_str));
-        let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
-        out.push(InboundSlackFile {
-            id,
-            name,
-            mimetype,
-            size,
-            download_url,
-        });
+        for entry in files {
+            let Some(id) = clean_opt(entry.get("id").and_then(Value::as_str)) else {
+                continue;
+            };
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let Some(download_url) = clean_opt(
+                entry
+                    .get("url_private_download")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get("url_private").and_then(Value::as_str)),
+            ) else {
+                continue;
+            };
+            let name = clean_opt(
+                entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get("title").and_then(Value::as_str)),
+            )
+            .unwrap_or_else(|| FALLBACK_FILENAME.to_string());
+            let mimetype = clean_opt(entry.get("mimetype").and_then(Value::as_str));
+            let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+            out.push(InboundSlackFile {
+                id,
+                name,
+                mimetype,
+                size,
+                download_url,
+            });
+        }
+    };
+
+    collect(event.get("files").and_then(Value::as_array));
+    collect(
+        event
+            .get("message")
+            .and_then(|m| m.get("files"))
+            .and_then(Value::as_array),
+    );
+    if let Some(atts) = event.get("attachments").and_then(Value::as_array) {
+        for att in atts {
+            collect(att.get("files").and_then(Value::as_array));
+        }
     }
     out
+}
+
+/// Extract forwarded / shared message text snippets from `event.attachments[]`
+/// (e.g. Slack forwarded messages or link previews when top-level `text` is empty).
+pub fn extract_forwarded_attachment_text(event: &Value) -> Option<String> {
+    let atts = event.get("attachments").and_then(Value::as_array)?;
+    let mut snippets = Vec::new();
+    for att in atts.iter().take(4) {
+        let author = clean_opt(att.get("author_name").and_then(Value::as_str));
+        let body = clean_opt(att.get("text").and_then(Value::as_str))
+            .or_else(|| clean_opt(att.get("fallback").and_then(Value::as_str)))
+            .or_else(|| clean_opt(att.get("pretext").and_then(Value::as_str)));
+        if let Some(text) = body {
+            match author {
+                Some(a) => snippets.push(format!("[转发 · {a}] {text}")),
+                None => snippets.push(format!("[转发] {text}")),
+            }
+        }
+    }
+    (!snippets.is_empty()).then(|| snippets.join("\n"))
 }
 
 /// Save downloaded inbound attachment bytes into `<target_home>/media-inbox/<safe_id>-<safe_name>`

@@ -1753,42 +1753,205 @@ pub struct StepUpInteraction {
     pub is_ext_shared_channel: bool,
 }
 
+/// Translate a raw technical Step-Up `action_summary` into a concise,
+/// human-readable Chinese description (keeping secrets strictly redacted).
+fn humanize_step_up_summary(
+    kind: crate::slack::step_up::StepUpActionKind,
+    raw: &str,
+) -> (String, Option<String>) {
+    use crate::slack::step_up::StepUpActionKind;
+    let clean = sanitize_outbound(raw.trim()).replace("```", "'''");
+    if clean.is_empty() {
+        return (kind.label_zh().to_string(), None);
+    }
+
+    // `moss act <subcmd> ...` (either from daemon Hands or shell wrapper)
+    let act_rest = clean
+        .strip_prefix("moss act:")
+        .or_else(|| clean.strip_prefix("moss act"))
+        .map(str::trim)
+        .map(|s| s.strip_prefix("cc-moss moss act").unwrap_or(s).trim());
+    if let Some(rest) = act_rest {
+        let mut parts = rest.split_whitespace();
+        let sub = parts.next().unwrap_or("");
+        let a1 = parts.next();
+        let a2 = parts.next();
+        let headline = match sub {
+            "team-parent" => match (a1, a2) {
+                (Some(s), Some(p)) => format!("调整会话 `{s}` 的直属上级为 `{p}`"),
+                _ => "调整会话的组织直属上级".to_string(),
+            },
+            "team-handoff" => match (a1, a2) {
+                (Some(old), Some(new)) => format!("交接替换会话 `{old}` → `{new}`（同步继承下级）"),
+                _ => "执行会话交接替换".to_string(),
+            },
+            "team-enroll" => match a1 {
+                Some(s) => format!("收编游离会话 `{s}` 加入组织架构"),
+                None => "收编会话加入组织架构".to_string(),
+            },
+            "team-unenroll" => match a1 {
+                Some(s) => format!("将会话 `{s}` 移出组织架构"),
+                None => "将会话移出组织架构".to_string(),
+            },
+            "team-role" => match a1 {
+                Some(s) => format!("修改会话 `{s}` 的组织角色"),
+                None => "修改会话的组织角色".to_string(),
+            },
+            "team-group" => match a1 {
+                Some(s) => format!("修改会话 `{s}` 的项目编队"),
+                None => "修改会话的项目编队".to_string(),
+            },
+            "team-link" => match (a1, a2) {
+                (Some(a), Some(b)) => format!("建立 `{a}` 与 `{b}` 的平级协作连线"),
+                _ => "建立会话平级协作连线".to_string(),
+            },
+            "team-unlink" => match (a1, a2) {
+                (Some(a), Some(b)) => format!("取消 `{a}` 与 `{b}` 的协作连线"),
+                _ => "取消会话协作连线".to_string(),
+            },
+            "send" => match a1 {
+                Some(s) => format!("向会话 `{s}` 发送一条消息"),
+                None => "向其他会话发送消息".to_string(),
+            },
+            "new" => "新建一个工作会话".to_string(),
+            "end" => match a1 {
+                Some(s) => format!("结束运行中的会话 `{s}`"),
+                None => "结束会话".to_string(),
+            },
+            "archive" => match a1 {
+                Some(s) => format!("归档会话 `{s}`"),
+                None => "归档会话".to_string(),
+            },
+            "restore" => match a1 {
+                Some(s) => format!("恢复已中断的会话 `{s}`"),
+                None => "恢复会话".to_string(),
+            },
+            "restart" => match a1 {
+                Some(s) => format!("重启会话 `{s}`"),
+                None => "重启会话".to_string(),
+            },
+            _ => format!("执行会话管理操作（`{sub}`）"),
+        };
+        let detail = if rest.chars().count() > 140 {
+            Some(clip_raw(rest, 140))
+        } else {
+            None
+        };
+        return (headline, detail);
+    }
+
+    if let Some(rest) = clean.strip_prefix("moss deliver:") {
+        let rest = rest.trim();
+        return (
+            "向 Slack 发送文件或图片".to_string(),
+            Some(clip_raw(rest, 120)),
+        );
+    }
+
+    if kind == StepUpActionKind::SensitiveWrite {
+        let mut parts = clean.splitn(2, ' ');
+        let _tool = parts.next();
+        let target = parts.next().unwrap_or(&clean).trim();
+        let short_name = target
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target);
+        return (format!("修改本地文件 `{short_name}`"), None);
+    }
+
+    // Shell commands (`run_command: ...` / `Bash: ...`): strip tool prefix and show clean 1-line summary.
+    let shell_body = clean
+        .strip_prefix("run_command:")
+        .or_else(|| clean.strip_prefix("Bash:"))
+        .or_else(|| clean.strip_prefix("Monitor:"))
+        .map(str::trim);
+    if let Some(cmd) = shell_body {
+        let first_line = cmd.lines().next().unwrap_or(cmd).trim();
+        let first_pipe = first_line.split('|').next().unwrap_or(first_line).trim();
+        let headline = if first_pipe.starts_with("cc-moss ") {
+            format!("执行 `cc-moss` 命令：`{}`", clip_raw(first_pipe, 72))
+        } else {
+            format!("执行本机终端命令：`{}`", clip_raw(first_pipe, 72))
+        };
+        let detail =
+            (first_line != first_pipe || cmd.contains('\n')).then(|| clip_raw(first_line, 120));
+        return (headline, detail);
+    }
+
+    (clip_raw(&clean, 140), None)
+}
+
+/// Translate raw internal taint source tags into plain Chinese explanations.
+fn humanize_taint_source(raw: &str) -> String {
+    let clean = sanitize_outbound(raw.trim());
+    if clean == "slack:attachment" || clean.starts_with("slack:attachment:") {
+        return "消息包含图片或文件附件".to_string();
+    }
+    if clean.starts_with("team-transfer:") {
+        return "来自其他协作会话的组织调整申请".to_string();
+    }
+    if clean.starts_with("team-handoff-request:") {
+        return "来自其他协作会话的会话交接申请".to_string();
+    }
+    if clean.starts_with("slack:channel_meta:") {
+        return "包含群组话题或公告信息".to_string();
+    }
+    if clean.starts_with("slack:thread_history:") || clean.starts_with("slack:channel_history:") {
+        return "包含群聊历史消息上下文".to_string();
+    }
+    if clean.starts_with("slack:peer_dm:") {
+        return "来自非 Owner 用户的私信内容".to_string();
+    }
+    if clean.starts_with("slack:channel:") || clean.starts_with("slack:message:") {
+        return "包含外部群聊消息内容".to_string();
+    }
+    clip(&clean, 80)
+}
+
+/// Format a Slack user ID (`U...` / `W...`) as a native Slack mention `<@UID>`
+/// so Slack displays the person's real name instead of an opaque user ID.
+fn format_step_up_actor(actor_label: &str) -> String {
+    let trimmed = actor_label.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() >= 9
+        && trimmed.len() <= 16
+        && (trimmed.starts_with('U') || trimmed.starts_with('W'))
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return format!("<@{trimmed}>");
+    }
+    let safe = sanitize_outbound(trimmed);
+    if safe.is_empty() {
+        "Owner".to_string()
+    } else {
+        safe
+    }
+}
+
 /// Fallback plain text (for Slack push notifications) paired with
 /// [`build_step_up_approval_blocks`].
 pub fn step_up_fallback_text(req: &crate::slack::step_up::StepUpRequest) -> String {
-    let summary = req.action_summary.trim();
-    if summary.is_empty() {
-        clip(
-            &format!(
-                "敏感操作二次确认 · {}（等待 Owner 批准）",
-                req.action_kind.label_zh()
-            ),
-            200,
-        )
-    } else {
-        clip(
-            &format!(
-                "敏感操作二次确认 · {}：{summary}",
-                req.action_kind.label_zh()
-            ),
-            200,
-        )
-    }
+    let (headline, _) = humanize_step_up_summary(req.action_kind, &req.action_summary);
+    clip(
+        &format!("需要确认 · {}：{headline}", req.action_kind.label_zh()),
+        200,
+    )
 }
 
 /// Render a native Slack Block Kit Step-Up approval card for a pending
 /// [`crate::slack::step_up::StepUpRequest`].
 ///
-/// Redacts all outbound text via [`sanitize_outbound`], displays the action
-/// kind, summary, untrusted taint sources, 300-second fail-closed timeout, and
-/// Approve (`"批准本次操作"`, `primary`) / Deny (`"拒绝"`, `danger`) buttons
-/// bound to `value = "<id>:<sha16>"`.
+/// Redacts all outbound text via [`sanitize_outbound`], displays a concise
+/// human-readable action description, plain-language reason, 300-second
+/// fail-closed timeout, and Approve (`"批准本次操作"`, `primary`) / Deny
+/// (`"拒绝"`, `danger`) buttons bound to `value = "<id>:<sha16>"`.
 pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest) -> Vec<Value> {
     use crate::slack::step_up::STEP_UP_TIMEOUT_SECS;
 
     let mut blocks = Vec::new();
     let header_text = clip(
-        &format!("🛡️ 敏感操作二次确认 · {}", req.action_kind.label_zh()),
+        &format!("🛡️ 需要你确认 · {}", req.action_kind.label_zh()),
         HEADER_MAX,
     );
     blocks.push(json!({
@@ -1800,49 +1963,37 @@ pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest)
         }
     }));
 
-    let safe_id = clip(&req.id, 64);
-    let digest_prefix = req.digest_prefix();
-    let ctx_text = format!(
-        "*操作类型*: `{}`  ·  *请求*: `{safe_id}`  ·  *摘要*: `{digest_prefix}`\n*有效期*: {STEP_UP_TIMEOUT_SECS} 秒内有效，超时自动失效（仅 Owner 可批准）",
-        req.action_kind.as_str()
-    );
-    blocks.push(json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": clip(&ctx_text, SECTION_TEXT_MAX)
-        }]
-    }));
-
-    let safe_summary = sanitize_outbound(&req.action_summary).replace("```", "'''");
-    let summary_body = clip_raw(&safe_summary, SECTION_TEXT_MAX.saturating_sub(80));
+    let (headline, detail) = humanize_step_up_summary(req.action_kind, &req.action_summary);
+    let mut main_lines = vec![format!("*拟执行*：{headline}")];
+    if let Some(d) = detail {
+        main_lines.push(format!("`{d}`"));
+    }
+    if !req.taint_sources.is_empty() {
+        let mut reasons: Vec<String> = Vec::new();
+        for src in &req.taint_sources {
+            let h = humanize_taint_source(src);
+            if !reasons.contains(&h) {
+                reasons.push(h);
+            }
+            if reasons.len() >= 3 {
+                break;
+            }
+        }
+        main_lines.push(format!(
+            "*安全提示*：{}（需由你本人确认放行）",
+            reasons.join("、")
+        ));
+    }
     blocks.push(json!({
         "type": "section",
         "text": {
             "type": "mrkdwn",
-            "text": format!("*待确认操作*：\n```\n{summary_body}\n```")
+            "text": clip(&main_lines.join("\n"), SECTION_TEXT_MAX)
         }
     }));
 
-    if !req.taint_sources.is_empty() {
-        let lines: Vec<String> = req
-            .taint_sources
-            .iter()
-            .take(6)
-            .map(|src| format!("• `{}`", clip(src, 180)))
-            .collect();
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(
-                    &format!("*触发原因（本轮含外部不可信输入）*：\n{}", lines.join("\n")),
-                    SECTION_TEXT_MAX,
-                )
-            }
-        }));
-    }
-
+    let safe_id = clip(&req.id, 64);
+    let digest_prefix = req.digest_prefix();
     let button_value = format!("{safe_id}:{digest_prefix}");
     blocks.push(json!({
         "type": "actions",
@@ -1873,6 +2024,18 @@ pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest)
         ]
     }));
 
+    let short_id = safe_id.chars().take(10).collect::<String>();
+    let ctx_text = format!(
+        "仅 Owner 可批准 · {STEP_UP_TIMEOUT_SECS} 秒内有效（超时自动取消） · 编号 `{short_id}`"
+    );
+    blocks.push(json!({
+        "type": "context",
+        "elements": [{
+            "type": "mrkdwn",
+            "text": clip(&ctx_text, SECTION_TEXT_MAX)
+        }]
+    }));
+
     blocks
 }
 
@@ -1883,16 +2046,11 @@ pub fn build_step_up_receipt_blocks(
     approved: bool,
     actor_label: &str,
 ) -> Vec<Value> {
-    let safe_actor = sanitize_outbound(actor_label.trim());
-    let actor = if safe_actor.is_empty() {
-        "Owner".to_string()
-    } else {
-        safe_actor
-    };
-    let safe_id = clip(&req.id, 64);
-    let safe_summary = clip(&req.action_summary, 400);
+    let actor = format_step_up_actor(actor_label);
+    let short_id: String = req.id.chars().take(10).collect();
+    let (headline, _) = humanize_step_up_summary(req.action_kind, &req.action_summary);
     let header = clip(
-        &format!("🛡️ 敏感操作已处理 · {}", req.action_kind.label_zh()),
+        &format!("🛡️ 确认已处理 · {}", req.action_kind.label_zh()),
         HEADER_MAX,
     );
     let badge = if approved {
@@ -1900,11 +2058,7 @@ pub fn build_step_up_receipt_blocks(
     } else {
         "❌ 已拒绝本次操作"
     };
-    let body = if safe_summary.is_empty() {
-        format!("*{badge}*\n请求 `{safe_id}` 已处理（操作人：{actor}）。")
-    } else {
-        format!("*{badge}*\n{safe_summary}\n_请求 `{safe_id}` · 操作人：{actor}_")
-    };
+    let body = format!("*{badge}*\n{headline}");
     vec![
         json!({
             "type": "header",
@@ -1925,7 +2079,10 @@ pub fn build_step_up_receipt_blocks(
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": "此二次确认卡片已锁定，单次审批不可重放。"
+                "text": clip(
+                    &format!("处理人：{actor} · 编号 `{short_id}` · 单次确认不可重放"),
+                    SECTION_TEXT_MAX
+                )
             }]
         }),
     ]

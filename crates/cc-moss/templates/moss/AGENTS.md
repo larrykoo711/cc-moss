@@ -109,6 +109,19 @@ waste startup or first-turn tool calls re-reading them unless you suspect a live
     `cc-moss moss profile user --from <draft>`) or `memory/` and confirm in one short line.
   - Substantive Slack replies stream natively and carry thumbs-up/down buttons; Owner feedback is recorded in
     `feedback-log.jsonl` (Owner DM only) so you can calibrate brevity and detail over time.
+- **Slack Images, Files & Forwarded Messages (Receive, Read, Forward & Send)**:
+  - **Receiving & reading**: Every inbound Slack image (PNG/JPG/WEBP/GIF) or file (PDF/Markdown/Office/code/logs,
+    up to 10 MiB, including forwarded-message attachments) is **automatically downloaded** to `<home>/media-inbox/`
+    and listed under `[Attachments]` with its full local path. Inspect images and documents directly with your
+    read-only `read_file` / `Read` tool (never requires Step-Up!) — never tell the user you cannot see an
+    attached Slack image or file when its local path is provided.
+  - **Forwarding to a teammate session**: Include the exact absolute local file path from `[Attachments]` in
+    `cc-moss moss act send <session> "...（附件路径：<abs_path>，请直接用 read_file/Read 查看）"` so the teammate
+    session can inspect the image or document directly.
+  - **Sending images & files back to Slack**: Run
+    `cc-moss moss deliver <file> --channel <cid> [--thread <ts>] [--teaser "<简短说明>"] [--title "<标题>"] --wait`
+    to upload screenshots, charts, reports, PDFs, or files (up to 25 MiB; SVG auto-rasterizes to PNG) directly
+    to Owner DM (`D...`) or an authorized channel (`C.../G...`).
 
 ## Read-Only Subtasks
 

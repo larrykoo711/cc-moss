@@ -3453,7 +3453,18 @@ fn handle_socket_frame_with_dm_guard(
             }
 
             let stripped = policy::strip_bot_mention(&inbound.text, bot_user_id);
-            let clean_text = sanitize_slack_inbound_text(&stripped);
+            let mut clean_text = sanitize_slack_inbound_text(&stripped);
+            if let Some(forwarded) = files::extract_forwarded_attachment_text(event) {
+                let clean_fwd = sanitize_slack_inbound_text(&forwarded);
+                if !clean_fwd.is_empty() {
+                    if clean_text.is_empty() {
+                        clean_text = clean_fwd;
+                    } else {
+                        clean_text.push('\n');
+                        clean_text.push_str(&clean_fwd);
+                    }
+                }
+            }
             let inbound_files = files::extract_inbound_files(event);
             if clean_text.is_empty() && inbound_files.is_empty() {
                 return;

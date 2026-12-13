@@ -2488,17 +2488,32 @@ fn is_readonly_cc_moss_args(args: &[ShellArg], for_subtask: bool) -> bool {
         };
     }
     match sub.as_str() {
-        "ls" | "status" | "events" | "find" => true,
+        "ls" | "status" | "events" | "find" | "whoami" => true,
+        "team" => tail
+            .iter()
+            .find(|a| !a.text.starts_with('-'))
+            .is_some_and(|a| {
+                a.text.eq_ignore_ascii_case("tree") || a.text.eq_ignore_ascii_case("whoami")
+            }),
         "doctor" => !tail.iter().any(|a| {
             matches!(
                 a.text.to_ascii_lowercase().as_str(),
                 "--fix" | "--install" | "--repair"
             )
         }),
-        "slack" => tail
-            .iter()
-            .find(|a| !a.text.starts_with('-'))
-            .is_some_and(|a| a.text.eq_ignore_ascii_case("history")),
+        "slack" => {
+            let sub2 = tail
+                .iter()
+                .find(|a| !a.text.starts_with('-'))
+                .map(|a| a.text.to_ascii_lowercase());
+            match sub2.as_deref() {
+                Some("history") | Some("status") => true,
+                Some("directory") => !tail
+                    .iter()
+                    .any(|a| a.text.eq_ignore_ascii_case("--refresh")),
+                _ => false,
+            }
+        }
         "moss" => {
             let Some(moss_sub_idx) = tail.iter().position(|a| !a.text.starts_with('-')) else {
                 return false;
@@ -2506,7 +2521,7 @@ fn is_readonly_cc_moss_args(args: &[ShellArg], for_subtask: bool) -> bool {
             let moss_sub = tail[moss_sub_idx].text.to_ascii_lowercase();
             let moss_tail = &tail[moss_sub_idx + 1..];
             match moss_sub.as_str() {
-                "status" | "chat" => true,
+                "status" | "chat" | "inspect" => true,
                 "patrol" => moss_tail
                     .iter()
                     .find(|a| !a.text.starts_with('-'))
