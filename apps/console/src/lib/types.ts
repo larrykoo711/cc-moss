@@ -296,24 +296,55 @@ export interface ContactColleague {
   public_summary: string
 }
 
+export interface ChannelMemberInfo {
+  uid: string
+  name: string
+  username?: string | null
+  initials: string
+  member_kind: 'human' | 'agent'
+  is_owner: boolean
+  role: string
+  has_avatar: boolean
+  avatar_url?: string | null
+}
+
 export interface ContactChannel {
   id: string
   name: string
   topic: string
   purpose: string
+  is_private?: boolean
   member_count: number
   is_member?: boolean | null
+  owner_in_channel?: boolean
+  channel_active?: boolean
+  role_members?: string[]
+  role_reviewers?: string[]
+  channel_members?: ChannelMemberInfo[]
   warm_pool: { active: boolean; remaining_min: number }
   role_mask: string
 }
 
 export interface ContactsResponse {
+  owner_uid?: string | null
   slack_enabled?: boolean
   slack_connected?: boolean
   slack_team?: string | null
   dm_policy?: string
   colleagues: ContactColleague[]
   channels: ContactChannel[]
+}
+
+export interface ChannelRolesInput {
+  members: string[]
+  reviewers: string[]
+}
+
+export interface ChannelRolesResponse {
+  ok: boolean
+  channel_id: string
+  members: string[]
+  reviewers: string[]
 }
 
 /* ── 04b Team Topology (moss-team) ────────────────────────────────────── */

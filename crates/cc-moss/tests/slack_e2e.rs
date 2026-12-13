@@ -387,14 +387,15 @@ fn slack_policy_is_fail_closed_and_deduplicates_events() {
         AuthDecision::Deny(DenyReason::BotMessage)
     );
 
-    // Non-owner stranger & peer DMs are both denied with NonOwnerDmBlocked; Owner DM allowed.
+    // Non-owner stranger DM is denied with NonOwnerDmBlocked; explicitly allowlisted peer DM
+    // is allowed as non-owner (`from_owner: false`, routed to Plane B); Owner DM is allowed.
     assert_eq!(
         authorize_message(&cfg, BOT_USER_ID, MossMode::Steward, &dm(stranger)),
         AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
     );
     assert_eq!(
         authorize_message(&cfg, BOT_USER_ID, MossMode::Steward, &dm(peer)),
-        AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
+        AuthDecision::Allow { from_owner: false }
     );
     assert_eq!(
         authorize_message(&cfg, BOT_USER_ID, MossMode::Steward, &dm(OWNER_ID)),

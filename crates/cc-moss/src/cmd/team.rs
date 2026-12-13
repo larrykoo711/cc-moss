@@ -95,6 +95,9 @@ pub struct TopologySlackChannel {
     pub name: String,
     pub worker_active: bool,
     pub is_member: bool,
+    pub owner_in_channel: bool,
+    pub role_member_count: usize,
+    pub role_reviewer_count: usize,
     pub confidentiality: String,
     pub bound_colleague_ids: Vec<String>,
 }
@@ -801,13 +804,40 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
 
     let slack_channels: Vec<TopologySlackChannel> = channel_ids
         .iter()
-        .map(|cid| TopologySlackChannel {
-            channel_id: cid.clone(),
-            name: label_for_channel(cid),
-            worker_active: active_worker_cids.contains(cid),
-            is_member: true,
-            confidentiality: "strict".to_string(),
-            bound_colleague_ids: whitelisted_uids.clone(),
+        .map(|cid| {
+            let meta = meta_by_id.get(cid).copied();
+            let owner_in_channel = owner_uid
+                .as_deref()
+                .is_some_and(|o| meta.is_some_and(|m| m.member_ids.iter().any(|u| u == o)));
+            let role_member_count = meta.map_or(0, |m| m.role_members.len());
+            let role_reviewer_count = meta.map_or(0, |m| m.role_reviewers.len());
+            let mut bound: Vec<String> = Vec::new();
+            if owner_in_channel {
+                if let Some(ref o) = owner_uid {
+                    bound.push(o.clone());
+                }
+            }
+            if let Some(m) = meta {
+                for u in m.role_members.iter().chain(m.role_reviewers.iter()) {
+                    if !bound.contains(u) {
+                        bound.push(u.clone());
+                    }
+                }
+            }
+            if bound.is_empty() {
+                bound = whitelisted_uids.clone();
+            }
+            TopologySlackChannel {
+                channel_id: cid.clone(),
+                name: label_for_channel(cid),
+                worker_active: active_worker_cids.contains(cid),
+                is_member: true,
+                owner_in_channel,
+                role_member_count,
+                role_reviewer_count,
+                confidentiality: "strict".to_string(),
+                bound_colleague_ids: bound,
+            }
         })
         .collect();
     stats.channels = slack_channels.len();

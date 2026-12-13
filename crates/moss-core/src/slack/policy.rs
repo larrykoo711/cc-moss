@@ -49,6 +49,27 @@ pub struct InboundMessage {
     pub is_app_mention: bool,
 }
 
+/// Channel-level RBAC speaker role for Slack group/channel collaboration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelSpeakerRole {
+    /// Configured Owner present in the channel (full channel authority).
+    Owner,
+    /// Authorized work collaborator (can collaborate on work matters; strict confidentiality on internals).
+    Member,
+    /// Read-only participant (can communicate and query bounded non-sensitive work data; cannot collaborate on writes/actions).
+    Reviewer,
+}
+
+impl ChannelSpeakerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChannelSpeakerRole::Owner => "owner",
+            ChannelSpeakerRole::Member => "member",
+            ChannelSpeakerRole::Reviewer => "reviewer",
+        }
+    }
+}
+
 /// Why an inbound Slack event was denied (Fail-Closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenyReason {
@@ -62,6 +83,7 @@ pub enum DenyReason {
     MentionRequired,
     UserNotAllowed,
     ChannelNotAllowed,
+    ChannelOwnerAbsent,
 }
 
 /// Result of [`authorize_message`].
@@ -163,10 +185,10 @@ pub fn authorize_message_in_context(
             if !cfg.allow_dm {
                 return AuthDecision::Deny(DenyReason::DmDisabled);
             }
-            if !from_owner {
+            if !user_allowed {
                 return AuthDecision::Deny(DenyReason::NonOwnerDmBlocked);
             }
-            AuthDecision::Allow { from_owner: true }
+            AuthDecision::Allow { from_owner }
         }
         ChannelKind::Channel | ChannelKind::Group => {
             let active_thread_followup = in_active_thread
@@ -192,6 +214,89 @@ pub fn authorize_message_in_context(
             AuthDecision::Deny(DenyReason::ChannelNotAllowed)
         }
     }
+}
+
+/// Per-channel RBAC authorization for Slack `channel` / `group` messages:
+///
+/// 1. Same bot/ext-shared/subtype/owner/sender/mention-or-active-thread fail-closed checks.
+/// 2. Requires BOTH `bot_is_member == true` AND `owner_in_channel == true` — if Owner is
+///    absent from the channel, returns `Err(DenyReason::ChannelOwnerAbsent)` (absolute silence).
+/// 3. Resolves speaker into one of 3 roles:
+///    - `sender == owner` -> `Ok(ChannelSpeakerRole::Owner)`
+///    - `role_members.contains(sender)` -> `Ok(ChannelSpeakerRole::Member)`
+///    - `role_reviewers.contains(sender)` -> `Ok(ChannelSpeakerRole::Reviewer)`
+///    - anyone else -> `Err(DenyReason::UserNotAllowed)` (absolute silence).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_channel_message_with_rbac(
+    cfg: &SlackConfig,
+    bot_user_id: &str,
+    msg: &InboundMessage,
+    in_active_thread: bool,
+    bot_is_member: bool,
+    owner_in_channel: bool,
+    role_members: &[String],
+    role_reviewers: &[String],
+) -> Result<ChannelSpeakerRole, DenyReason> {
+    if msg.bot_id.is_some()
+        || msg.subtype.as_deref() == Some("bot_message")
+        || (!bot_user_id.is_empty() && msg.user_id.as_deref() == Some(bot_user_id))
+    {
+        return Err(DenyReason::BotMessage);
+    }
+    if msg.is_ext_shared_channel {
+        return Err(DenyReason::ExternalSharedChannel);
+    }
+    if let Some(sub) = msg.subtype.as_deref() {
+        if !matches!(sub, "file_share" | "thread_broadcast") {
+            return Err(DenyReason::DisallowedSubtype);
+        }
+    }
+    let Some(owner) = cfg
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return Err(DenyReason::NoValidOwner);
+    };
+    let Some(sender) = msg
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return Err(DenyReason::InvalidSenderId);
+    };
+    if !matches!(msg.channel_kind, ChannelKind::Channel | ChannelKind::Group)
+        || !is_valid_slack_channel_id(&msg.channel_id)
+    {
+        return Err(DenyReason::ChannelNotAllowed);
+    }
+    let active_thread_followup = in_active_thread
+        && msg
+            .thread_ts
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|ts| !ts.is_empty());
+    if !msg.is_app_mention && !active_thread_followup {
+        return Err(DenyReason::MentionRequired);
+    }
+    if !bot_is_member {
+        return Err(DenyReason::ChannelNotAllowed);
+    }
+    if !owner_in_channel {
+        return Err(DenyReason::ChannelOwnerAbsent);
+    }
+    if sender == owner {
+        return Ok(ChannelSpeakerRole::Owner);
+    }
+    if role_members.iter().any(|u| u == sender) {
+        return Ok(ChannelSpeakerRole::Member);
+    }
+    if role_reviewers.iter().any(|u| u == sender) {
+        return Ok(ChannelSpeakerRole::Reviewer);
+    }
+    Err(DenyReason::UserNotAllowed)
 }
 
 /// Independent second gate for remote Host-mode commands:
@@ -629,18 +734,26 @@ mod tests {
             AuthDecision::Deny(DenyReason::ExternalSharedChannel)
         );
 
-        // Strictly Owner-Only DM: Owner DM is allowed; whitelisted peers and strangers are both
-        // denied with `NonOwnerDmBlocked`.
+        // DM policy ("允许私信的成员"): Owner is always allowed (`from_owner: true`),
+        // explicitly allowlisted DM members are allowed (`from_owner: false`, routed to Plane B),
+        // and non-allowlisted strangers are denied with `NonOwnerDmBlocked`.
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(owner)),
             AuthDecision::Allow { from_owner: true }
         );
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(peer)),
-            AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
+            AuthDecision::Allow { from_owner: false }
         );
         assert_eq!(
             authorize_message(&cfg, bot_id, MossMode::Steward, &dm_msg(stranger)),
+            AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
+        );
+        // When `allowed_user_ids` is empty, ONLY Owner may DM.
+        let mut owner_only_dm_cfg = cfg.clone();
+        owner_only_dm_cfg.allowed_user_ids.clear();
+        assert_eq!(
+            authorize_message(&owner_only_dm_cfg, bot_id, MossMode::Steward, &dm_msg(peer)),
             AuthDecision::Deny(DenyReason::NonOwnerDmBlocked)
         );
 
@@ -864,5 +977,109 @@ mod tests {
         // Non-internal URLs, non-CGNAT IPs, and normal prose remain intact.
         let benign = "Docs at https://example.com/home/guide, public 100.63.1.1 and 100.128.0.1, ver 1.100.64.1.2.";
         assert_eq!(scrub_channel_leakage(benign), benign);
+    }
+
+    #[test]
+    fn channel_rbac_requires_bot_and_owner_and_enforces_three_roles_silently() {
+        let bot_id = "U0BOT12345";
+        let owner = "U0123456789";
+        let member = "U0222222222";
+        let reviewer = "U0333333333";
+        let stranger = "U0888888888";
+
+        let cfg = SlackConfig {
+            enabled: true,
+            owner_user_id: Some(owner.into()),
+            allow_dm: true,
+            ..SlackConfig::default()
+        };
+        let role_members = vec![member.to_string()];
+        let role_reviewers = vec![reviewer.to_string()];
+
+        // 1. Bot not in channel -> ChannelNotAllowed (absolute silence).
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", owner),
+                false,
+                false,
+                true,
+                &role_members,
+                &role_reviewers,
+            ),
+            Err(DenyReason::ChannelNotAllowed)
+        );
+
+        // 2. Owner absent from channel -> ChannelOwnerAbsent (absolute silence even for assigned member).
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", member),
+                false,
+                true,
+                false,
+                &role_members,
+                &role_reviewers,
+            ),
+            Err(DenyReason::ChannelOwnerAbsent)
+        );
+
+        // 3. Both bot and Owner present -> 3 roles resolved accurately.
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", owner),
+                false,
+                true,
+                true,
+                &role_members,
+                &role_reviewers,
+            ),
+            Ok(ChannelSpeakerRole::Owner)
+        );
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", member),
+                false,
+                true,
+                true,
+                &role_members,
+                &role_reviewers,
+            ),
+            Ok(ChannelSpeakerRole::Member)
+        );
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", reviewer),
+                false,
+                true,
+                true,
+                &role_members,
+                &role_reviewers,
+            ),
+            Ok(ChannelSpeakerRole::Reviewer)
+        );
+
+        // 4. Unassigned user -> UserNotAllowed (absolute silence).
+        assert_eq!(
+            authorize_channel_message_with_rbac(
+                &cfg,
+                bot_id,
+                &chan_msg("C0123456789", stranger),
+                false,
+                true,
+                true,
+                &role_members,
+                &role_reviewers,
+            ),
+            Err(DenyReason::UserNotAllowed)
+        );
     }
 }

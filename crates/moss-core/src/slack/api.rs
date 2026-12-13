@@ -127,6 +127,13 @@ pub struct ConversationsListResponse {
 /// Result of `conversations.info`.
 pub type ConversationInfoResponse = ChannelSummary;
 
+/// Paginated member user IDs returned by `conversations.members`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationsMembersResponse {
+    pub members: Vec<String>,
+    pub next_cursor: Option<String>,
+}
+
 /// One message returned by `conversations.replies`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
@@ -401,6 +408,14 @@ pub trait SlackApi: Send + Sync {
         _channel_id: &str,
     ) -> Result<ConversationInfoResponse, SlackApiError> {
         Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
+    fn conversations_members(
+        &self,
+        _bot_token: &str,
+        _channel_id: &str,
+        _cursor: Option<&str>,
+    ) -> Result<ConversationsMembersResponse, SlackApiError> {
+        Ok(ConversationsMembersResponse::default())
     }
     fn conversations_replies(
         &self,
@@ -1180,6 +1195,35 @@ impl SlackApi for HttpSlackApi {
         })?;
         parse_channel_summary(ch)
             .ok_or_else(|| SlackApiError::Decode("conversations.info channel missing id".into()))
+    }
+
+    fn conversations_members(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<ConversationsMembersResponse, SlackApiError> {
+        let mut params: Vec<(&str, &str)> = vec![("channel", channel_id), ("limit", "200")];
+        if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("cursor", c));
+        }
+        let v = self.post_form("conversations.members", bot_token, &params)?;
+        let members = v
+            .get("members")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                SlackApiError::Decode("conversations.members missing members array".into())
+            })?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok(ConversationsMembersResponse {
+            members,
+            next_cursor: parse_next_cursor(&v),
+        })
     }
 
     fn conversations_replies(

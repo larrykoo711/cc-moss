@@ -2,6 +2,9 @@ import type {
   AuditBoardResponse,
   AuditResponse,
   AuthSession,
+  ChannelMemberInfo,
+  ChannelRolesInput,
+  ChannelRolesResponse,
   ContactsResponse,
   CreateTodoInput,
   DeliverablesResponse,
@@ -416,6 +419,111 @@ let demoSlackColleagues: TeamSlackColleague[] = [
 ]
 
 const demoFollowedSet = new Set<string>(['U002', 'U003'])
+
+const DEMO_CHANNEL_ROLES: Record<string, { members: string[]; reviewers: string[] }> = {
+  C001: { members: ['U002', 'U003'], reviewers: ['U005'] },
+  C002: { members: ['U004'], reviewers: ['U006'] },
+  C003: { members: ['U002'], reviewers: [] },
+  C004: { members: [], reviewers: [] },
+}
+
+const DEMO_CHANNEL_MEMBER_POOL: Record<string, ChannelMemberInfo> = {
+  U001: {
+    uid: 'U001',
+    name: 'Alex Chen',
+    username: 'alex.chen',
+    initials: 'AC',
+    member_kind: 'human',
+    is_owner: true,
+    role: '后端架构',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U002: {
+    uid: 'U002',
+    name: 'Maya Lin',
+    username: 'maya.lin',
+    initials: 'ML',
+    member_kind: 'human',
+    is_owner: false,
+    role: '设计负责人',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U003: {
+    uid: 'U003',
+    name: 'Release-Bot',
+    username: 'release.bot',
+    initials: 'RB',
+    member_kind: 'agent',
+    is_owner: false,
+    role: '发布协作 Agent',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U004: {
+    uid: 'U004',
+    name: 'Sam Wu',
+    username: 'sam.wu',
+    initials: 'SW',
+    member_kind: 'human',
+    is_owner: false,
+    role: '值班 SRE',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U005: {
+    uid: 'U005',
+    name: 'Elena Ross',
+    username: 'elena.ross',
+    initials: 'ER',
+    member_kind: 'human',
+    is_owner: false,
+    role: '产品经理',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U006: {
+    uid: 'U006',
+    name: 'QA-Sentinel',
+    username: 'qa.sentinel',
+    initials: 'QS',
+    member_kind: 'agent',
+    is_owner: false,
+    role: '回归巡检 Agent',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U007: {
+    uid: 'U007',
+    name: 'Devon Park',
+    username: 'devon.park',
+    initials: 'DP',
+    member_kind: 'human',
+    is_owner: false,
+    role: '前端工程师',
+    has_avatar: false,
+    avatar_url: null,
+  },
+  U008: {
+    uid: 'U008',
+    name: 'Noah Kim',
+    username: 'noah.kim',
+    initials: 'NK',
+    member_kind: 'human',
+    is_owner: false,
+    role: '安全工程师',
+    has_avatar: false,
+    avatar_url: null,
+  },
+}
+
+function demoMembersByIds(ids: readonly string[]): ChannelMemberInfo[] {
+  return ids
+    .map((id) => DEMO_CHANNEL_MEMBER_POOL[id])
+    .filter((m): m is ChannelMemberInfo => Boolean(m))
+    .map((m) => ({ ...m }))
+}
 
 function recomputeDemoTeamTopology(): TeamTopologyResponse {
   const nodes = demoTeamNodes.map((n) => {
@@ -921,7 +1029,18 @@ export const demoApi = {
   },
 
   getContacts(): ContactsResponse {
+    const rolesFor = (cid: string) => {
+      const entry = DEMO_CHANNEL_ROLES[cid] ?? { members: [], reviewers: [] }
+      return {
+        role_members: [...entry.members],
+        role_reviewers: [...entry.reviewers],
+      }
+    }
+
     return {
+      owner_uid: 'U001',
+      slack_enabled: true,
+      slack_connected: true,
       slack_team: 'demo-workspace',
       dm_policy: 'owner_only_deflect',
       colleagues: [
@@ -1005,6 +1124,86 @@ export const demoApi = {
           has_private_notes: false,
           public_summary: '负责夜间告警分诊与故障升级协调',
         },
+        {
+          uid: 'U005',
+          name: 'Elena Ross',
+          username: 'elena.ross',
+          slack_team: 'demo-workspace',
+          member_kind: 'human',
+          is_owner: false,
+          is_whitelisted: true,
+          followed: demoFollowedSet.has('U005'),
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'ER',
+          role: '产品经理',
+          primary_channel: '#eng-release',
+          last_seen: '45 分钟前',
+          activity_7d: [2, 2, 4, 3, 4, 2, 5],
+          has_private_notes: false,
+          public_summary: '负责迭代优先级排期与发布验收同步',
+        },
+        {
+          uid: 'U006',
+          name: 'QA-Sentinel',
+          username: 'qa.sentinel',
+          slack_team: 'demo-workspace',
+          member_kind: 'agent',
+          is_owner: false,
+          is_whitelisted: false,
+          followed: demoFollowedSet.has('U006'),
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'QS',
+          role: '回归巡检 Agent',
+          primary_channel: '#ops-alerts',
+          last_seen: '2 小时前',
+          activity_7d: [1, 1, 2, 3, 2, 3, 4],
+          has_private_notes: false,
+          public_summary: '自动汇总端到端回归测试与接口稳定性基线',
+        },
+        {
+          uid: 'U007',
+          name: 'Devon Park',
+          username: 'devon.park',
+          slack_team: 'demo-workspace',
+          member_kind: 'human',
+          is_owner: false,
+          is_whitelisted: false,
+          followed: demoFollowedSet.has('U007'),
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'DP',
+          role: '前端工程师',
+          primary_channel: '#eng-release',
+          last_seen: '4 小时前',
+          activity_7d: [1, 2, 1, 2, 2, 1, 3],
+          has_private_notes: false,
+          public_summary: '负责控制台组件库、交互性能与无障碍适配',
+        },
+        {
+          uid: 'U008',
+          name: 'Noah Kim',
+          username: 'noah.kim',
+          slack_team: 'demo-workspace',
+          member_kind: 'human',
+          is_owner: false,
+          is_whitelisted: false,
+          followed: demoFollowedSet.has('U008'),
+          dm_locked: true,
+          has_avatar: false,
+          avatar_url: null,
+          initials: 'NK',
+          role: '安全工程师',
+          primary_channel: '#ops-alerts',
+          last_seen: '昨天',
+          activity_7d: [0, 1, 1, 0, 2, 1, 1],
+          has_private_notes: false,
+          public_summary: '负责依赖安全审计、权限最小化与出站脱敏复核',
+        },
       ],
       channels: [
         {
@@ -1012,8 +1211,13 @@ export const demoApi = {
           name: '#eng-release',
           topic: '每周版本发布窗口与回归门禁同步',
           purpose: '跨端发布协调与回滚记录',
-          member_count: 14,
+          is_private: false,
+          member_count: 7,
           is_member: true,
+          owner_in_channel: true,
+          channel_active: true,
+          ...rolesFor('C001'),
+          channel_members: demoMembersByIds(['U001', 'U002', 'U003', 'U004', 'U005', 'U006', 'U007']),
           warm_pool: { active: true, remaining_min: 7 },
           role_mask: '工程搭档 · 结论先行，附实测数字',
         },
@@ -1022,13 +1226,56 @@ export const demoApi = {
           name: '#ops-alerts',
           topic: '告警聚合与值班处置追踪',
           purpose: '值班排障协作',
-          member_count: 9,
+          is_private: true,
+          member_count: 5,
           is_member: true,
+          owner_in_channel: true,
+          channel_active: true,
+          ...rolesFor('C002'),
+          channel_members: demoMembersByIds(['U001', 'U004', 'U006', 'U008']),
           warm_pool: { active: false, remaining_min: 0 },
           role_mask: '巡检助手 · 仅同步实测证据',
         },
+        {
+          id: 'C003',
+          name: '#design-review',
+          topic: '每周视觉走查与组件规范评审',
+          purpose: '设计稿评审与走查反馈',
+          is_private: true,
+          member_count: 4,
+          is_member: true,
+          owner_in_channel: false,
+          channel_active: false,
+          ...rolesFor('C003'),
+          channel_members: demoMembersByIds(['U002', 'U005', 'U007']),
+          warm_pool: { active: false, remaining_min: 0 },
+          role_mask: '默认面具',
+        },
+        {
+          id: 'C004',
+          name: '#general-announcements',
+          topic: '全员公告与月度里程碑同步',
+          purpose: '工作区只读广播频道',
+          is_private: false,
+          member_count: 24,
+          is_member: false,
+          owner_in_channel: true,
+          channel_active: false,
+          ...rolesFor('C004'),
+          channel_members: demoMembersByIds(['U001', 'U002', 'U005', 'U007', 'U008']),
+          warm_pool: { active: false, remaining_min: 0 },
+          role_mask: '默认面具',
+        },
       ],
     }
+  },
+
+  setChannelRoles(cid: string, payload: ChannelRolesInput): ChannelRolesResponse {
+    const members = Array.from(new Set(payload.members.filter(Boolean)))
+    const memberSet = new Set(members)
+    const reviewers = Array.from(new Set(payload.reviewers.filter((uid) => Boolean(uid) && !memberSet.has(uid))))
+    DEMO_CHANNEL_ROLES[cid] = { members, reviewers }
+    return { ok: true, channel_id: cid, members, reviewers }
   },
 
   setContactFollow(

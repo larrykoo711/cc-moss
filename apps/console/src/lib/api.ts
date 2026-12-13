@@ -4,6 +4,8 @@ import type {
   AuditResponse,
   AuditViewFilter,
   AuthSession,
+  ChannelRolesInput,
+  ChannelRolesResponse,
   ContactsResponse,
   CreateTodoInput,
   DeliverablesResponse,
@@ -335,6 +337,19 @@ export const api = {
     return requestJson<{ ok: boolean; uid: string; followed: boolean }>(
       `/api/v1/contacts/${encodeURIComponent(uid)}/follow`,
       { method: 'POST', body: { followed } },
+    )
+  },
+
+  async setChannelRoles(
+    cid: string,
+    payload: ChannelRolesInput,
+  ): Promise<ChannelRolesResponse> {
+    if (isDemoMode()) {
+      return demoApi.setChannelRoles(cid, payload)
+    }
+    return requestJson<ChannelRolesResponse>(
+      `/api/v1/channels/${encodeURIComponent(cid)}/roles`,
+      { method: 'POST', body: payload },
     )
   },
 

@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use moss_core::brain::channels::get_channel_meta;
+use moss_core::brain::channels::{get_channel_meta, upsert_channel_roles};
 use moss_core::brain::contacts::{get_contact, list_contacts, upsert_contact, ContactUpdate};
 use moss_core::brain::scope::{
     effective_scope, infer_title, parse_frontmatter, CallerScope, DocScope,
 };
 use moss_core::brain::{
-    temporal_decay_factor, validate_user_id, Brain, DECAY_FLOOR, DECAY_HALF_LIFE_DAYS,
-    EVERGREEN_DECAY_FLOOR, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS,
+    temporal_decay_factor, validate_channel_id, validate_user_id, Brain, DECAY_FLOOR,
+    DECAY_HALF_LIFE_DAYS, EVERGREEN_DECAY_FLOOR, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS,
 };
 use moss_core::config::Config;
 use moss_core::moss::act::{append_audit, audit_path};
@@ -818,7 +818,15 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let bot_uid = slack_status
+        .as_ref()
+        .and_then(|s| s.bot_user_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let cards = list_contacts(&home, &CallerScope::OwnerPrivate).unwrap_or_default();
+    let mut contact_summaries: HashMap<String, (u8, String, Value)> = HashMap::new();
     let mut ranked: Vec<(u8, String, Value)> = cards
         .into_iter()
         .map(|c| {
@@ -855,6 +863,32 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
             let has_avatar =
                 moss_core::slack::find_cached_user_avatar(&ctx.state_dir, &c.user_id).is_some();
             let avatar_url = has_avatar.then(|| format!("/api/v1/contacts/{}/avatar", c.user_id));
+            let clean_role = scrub_secrets(c.role.as_deref().unwrap_or("团队成员"), &tok);
+            let member_rank = if is_owner {
+                0
+            } else if member_kind == "human" {
+                1
+            } else {
+                2
+            };
+            contact_summaries.insert(
+                c.user_id.clone(),
+                (
+                    member_rank,
+                    clean_name.to_lowercase(),
+                    json!({
+                        "uid": c.user_id,
+                        "name": clean_name,
+                        "username": username,
+                        "initials": initials,
+                        "member_kind": member_kind,
+                        "is_owner": is_owner,
+                        "role": clean_role,
+                        "has_avatar": has_avatar,
+                        "avatar_url": avatar_url,
+                    }),
+                ),
+            );
             let rank = if is_owner {
                 0
             } else if c.followed {
@@ -874,11 +908,11 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 "is_owner": is_owner,
                 "is_whitelisted": is_whitelisted,
                 "followed": c.followed,
-                "dm_locked": !is_owner,
+                "dm_locked": !is_whitelisted,
                 "has_avatar": has_avatar,
                 "avatar_url": avatar_url,
                 "initials": initials,
-                "role": scrub_secrets(c.role.as_deref().unwrap_or("团队成员"), &tok),
+                "role": clean_role,
                 "primary_channel": "-",
                 "last_seen": c.last_seen_at.unwrap_or_else(|| "未知".to_string()),
                 "activity_7d": [0, 0, 0, 0, 0, 0, 0],
@@ -922,13 +956,68 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 Some(&m) => (true, m),
                 None => (false, 0),
             };
+            let owner_in_channel = owner_uid
+                .as_deref()
+                .is_some_and(|o| ch.member_ids.iter().any(|u| u == o));
+            let channel_active = ch.is_member == Some(true) && owner_in_channel;
+
+            // Assemble channel member cards (excluding the bot itself) for drag-and-drop role assignment.
+            let mut ch_member_rows: Vec<(u8, String, Value)> = ch
+                .member_ids
+                .iter()
+                .filter(|uid| bot_uid.as_deref() != Some(uid.as_str()))
+                .map(|uid| {
+                    if let Some(entry) = contact_summaries.get(uid) {
+                        entry.clone()
+                    } else {
+                        let is_owner = owner_uid.as_deref() == Some(uid.as_str());
+                        let has_avatar =
+                            moss_core::slack::find_cached_user_avatar(&ctx.state_dir, uid)
+                                .is_some();
+                        let avatar_url =
+                            has_avatar.then(|| format!("/api/v1/contacts/{uid}/avatar"));
+                        let fallback_name = if is_owner {
+                            "Owner".to_string()
+                        } else {
+                            uid.clone()
+                        };
+                        let initials = compute_initials(&fallback_name);
+                        let rank = if is_owner { 0 } else { 3 };
+                        (
+                            rank,
+                            fallback_name.to_lowercase(),
+                            json!({
+                                "uid": uid,
+                                "name": fallback_name,
+                                "username": Value::Null,
+                                "initials": initials,
+                                "member_kind": "human",
+                                "is_owner": is_owner,
+                                "role": "频道成员",
+                                "has_avatar": has_avatar,
+                                "avatar_url": avatar_url,
+                            }),
+                        )
+                    }
+                })
+                .collect();
+            ch_member_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let channel_members: Vec<Value> =
+                ch_member_rows.into_iter().map(|(_, _, v)| v).collect();
+
             json!({
                 "id": ch.channel_id,
                 "name": format!("#{}", ch.name.trim_start_matches('#')),
                 "topic": scrub_secrets(ch.topic.as_deref().unwrap_or(""), &tok),
                 "purpose": scrub_secrets(ch.purpose.as_deref().unwrap_or(""), &tok),
-                "member_count": ch.num_members.unwrap_or(0),
+                "is_private": ch.is_private,
+                "member_count": ch.num_members.unwrap_or(channel_members.len() as u64),
                 "is_member": ch.is_member,
+                "owner_in_channel": owner_in_channel,
+                "channel_active": channel_active,
+                "role_members": ch.role_members,
+                "role_reviewers": ch.role_reviewers,
+                "channel_members": channel_members,
                 "warm_pool": {
                     "active": active,
                     "remaining_min": remaining_min,
@@ -945,6 +1034,7 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
         "slack_enabled": slack_enabled,
         "slack_connected": slack_connected,
         "slack_team": slack_team,
+        "owner_uid": owner_uid,
         "dm_policy": "owner_only_deflect",
         "colleagues": colleagues,
         "channels": channels,
@@ -995,6 +1085,78 @@ pub fn handle_contact_avatar(ctx: &WebContext, uid: &str) -> WebResponse {
     let mut resp = WebResponse::bytes(200, ct, bytes);
     resp.add_header("Cache-Control", "private, max-age=300");
     resp
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelRolesRequest {
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    reviewers: Vec<String>,
+}
+
+/// `POST /api/v1/channels/:cid/roles`
+///
+/// Assigns `member` (work collaborator) and `reviewer` (read-only) speaker roles for a Slack
+/// channel. Owner is implicit when present in the channel and is never duplicated into either
+/// list; unassigned users receive absolute silence.
+pub fn handle_channel_roles(ctx: &WebContext, cid: &str, body: &[u8]) -> WebResponse {
+    let valid_cid = match validate_channel_id(cid) {
+        Ok(c) => c,
+        Err(e) => return ctx.json_error(400, "invalid_channel_id", &format!("{e:#}")),
+    };
+    let req: ChannelRolesRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("invalid body: {e}")),
+    };
+    for uid in req.members.iter().chain(req.reviewers.iter()) {
+        if let Err(e) = validate_user_id(uid.trim()) {
+            return ctx.json_error(400, "invalid_uid", &format!("{e:#}"));
+        }
+    }
+
+    let home = ctx.moss_home();
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let owner_uid = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .or_else(|| {
+            slack_status
+                .as_ref()
+                .and_then(|s| s.owner_user_id.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated =
+        match upsert_channel_roles(&home, valid_cid, &req.members, &req.reviewers, owner_uid) {
+            Ok(m) => m,
+            Err(e) => return ctx.json_error(500, "channel_roles_write_failed", &format!("{e:#}")),
+        };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "channel_roles",
+        "args": [valid_cid],
+        "outcome": "done",
+        "message": format!(
+            "更新频道 {valid_cid} 角色权限（member={}，reviewer={}）",
+            updated.role_members.len(),
+            updated.role_reviewers.len()
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "channel_id": valid_cid,
+        "members": updated.role_members,
+        "reviewers": updated.role_reviewers,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

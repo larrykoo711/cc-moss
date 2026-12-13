@@ -517,6 +517,7 @@ fn channel_scope_lens_redacts_private_memory() {
             is_member: Some(true),
             num_members: Some(8),
             updated_at: "2026-12-07T09:00:00Z".into(),
+            ..Default::default()
         })
         .unwrap();
     brain
@@ -2065,6 +2066,7 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
             is_member: Some(true),
             num_members: Some(5),
             updated_at: "2026-12-13T00:00:00Z".into(),
+            ..Default::default()
         })
         .unwrap();
     brain
@@ -2077,6 +2079,7 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
             is_member: Some(false),
             num_members: Some(20),
             updated_at: "2026-12-13T00:00:00Z".into(),
+            ..Default::default()
         })
         .unwrap();
     brain
@@ -2089,6 +2092,7 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
             is_member: None,
             num_members: Some(10),
             updated_at: "2026-12-13T00:00:00Z".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -2175,4 +2179,110 @@ fn moss_web_cli_refuses_when_moss_kube_or_web_disabled() {
             );
         }
     }
+}
+
+#[test]
+fn channel_roles_api_assigns_persists_and_enforces_invariants() {
+    let mut tc = TestConsole::new_unstarted();
+    std::fs::write(
+        tc.dir.path().join("config/cc-moss/config.toml"),
+        "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = true\n[slack]\nenabled = true\nowner_user_id = \"U0OWNER0001\"\n",
+    )
+    .unwrap();
+    let brain = Brain::open(&tc.moss_home()).unwrap();
+    for (uid, name) in [
+        ("U0OWNER0001", "Alice Owner"),
+        ("U0MEMBR0002", "Bob Collaborator"),
+        ("U0REVWR0003", "Carol Reviewer"),
+    ] {
+        brain
+            .upsert_contact(&ContactUpdate {
+                user_id: uid.into(),
+                display_name: Some(name.into()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    brain
+        .upsert_channel_meta(&ChannelMeta {
+            channel_id: "C0RBAC00001".into(),
+            name: "proj-alpha".into(),
+            topic: Some("Alpha release".into()),
+            purpose: Some("Coordinate delivery".into()),
+            is_private: true,
+            is_member: Some(true),
+            num_members: Some(3),
+            member_ids: vec![
+                "U0OWNER0001".into(),
+                "U0MEMBR0002".into(),
+                "U0REVWR0003".into(),
+            ],
+            updated_at: "2026-12-13T00:00:00Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    brain
+        .upsert_channel_meta(&ChannelMeta {
+            channel_id: "C0NOOWN0002".into(),
+            name: "no-owner".into(),
+            is_private: false,
+            is_member: Some(true),
+            num_members: Some(1),
+            member_ids: vec!["U0MEMBR0002".into()],
+            updated_at: "2026-12-13T00:00:00Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // POST /api/v1/channels/:cid/roles: Owner is stripped, overlapping UID resolves cleanly,
+    // and invalid UID fails closed with 400.
+    let bad = tc.authed_mutate(
+        "POST",
+        "/api/v1/channels/C0RBAC00001/roles",
+        &cookie,
+        &csrf,
+        Some(json!({ "members": ["../evil"], "reviewers": [] })),
+    );
+    assert_eq!(bad.status, 400);
+
+    let save = tc.authed_mutate(
+        "POST",
+        "/api/v1/channels/C0RBAC00001/roles",
+        &cookie,
+        &csrf,
+        Some(json!({
+            "members": ["U0OWNER0001", "U0MEMBR0002"],
+            "reviewers": ["U0MEMBR0002", "U0REVWR0003"]
+        })),
+    );
+    assert_eq!(save.status, 200, "save roles failed: {}", save.text());
+    let saved = save.json();
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["members"], json!(["U0MEMBR0002"]));
+    assert_eq!(saved["reviewers"], json!(["U0REVWR0003"]));
+
+    // GET /api/v1/contacts returns owner_uid, owner_in_channel, channel_active, roles, and channel_members.
+    let contacts = tc.authed_get("/api/v1/contacts", &cookie).json();
+    assert_eq!(contacts["owner_uid"], "U0OWNER0001");
+    let chans = contacts["channels"].as_array().unwrap();
+    let alpha = chans
+        .iter()
+        .find(|c| c["id"] == "C0RBAC00001")
+        .expect("alpha channel present");
+    assert_eq!(alpha["is_private"], true);
+    assert_eq!(alpha["owner_in_channel"], true);
+    assert_eq!(alpha["channel_active"], true);
+    assert_eq!(alpha["role_members"], json!(["U0MEMBR0002"]));
+    assert_eq!(alpha["role_reviewers"], json!(["U0REVWR0003"]));
+    assert_eq!(alpha["channel_members"].as_array().unwrap().len(), 3);
+
+    let no_owner = chans
+        .iter()
+        .find(|c| c["id"] == "C0NOOWN0002")
+        .expect("no-owner channel present");
+    assert_eq!(no_owner["owner_in_channel"], false);
+    assert_eq!(no_owner["channel_active"], false);
 }

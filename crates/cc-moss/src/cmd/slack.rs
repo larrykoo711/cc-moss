@@ -1385,26 +1385,85 @@ fn upsert_contact_lossless_direct(
     Ok(true)
 }
 
+fn is_channel_active_for_bot_and_owner(state: &Path, cfg: &Config, channel_id: &str) -> bool {
+    let Some(owner) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return false;
+    };
+    let Ok(Some(meta)) = moss_core::brain::channels::get_channel_meta(
+        &moss::home_dir(state),
+        channel_id,
+        &moss_core::brain::CallerScope::OwnerPrivate,
+    ) else {
+        return false;
+    };
+    meta.is_member == Some(true) && meta.member_ids.iter().any(|u| u == owner)
+}
+
+fn is_channel_speaker_authorized(
+    state: &Path,
+    cfg: &Config,
+    channel_id: &str,
+    user_id: &str,
+) -> bool {
+    let Some(owner) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return false;
+    };
+    let Ok(Some(meta)) = moss_core::brain::channels::get_channel_meta(
+        &moss::home_dir(state),
+        channel_id,
+        &moss_core::brain::CallerScope::OwnerPrivate,
+    ) else {
+        return false;
+    };
+    if meta.is_member != Some(true) || !meta.member_ids.iter().any(|u| u == owner) {
+        return false;
+    }
+    user_id == owner
+        || meta.role_members.iter().any(|u| u == user_id)
+        || meta.role_reviewers.iter().any(|u| u == user_id)
+}
+
 fn upsert_channel_meta_if_changed_direct(
     moss_home: &Path,
     meta: &moss_core::brain::ChannelMeta,
 ) -> Result<bool> {
+    let mut merged = meta.clone();
     if let Ok(Some(existing)) = moss_core::brain::channels::get_channel_meta(
         moss_home,
         &meta.channel_id,
         &moss_core::brain::CallerScope::OwnerPrivate,
     ) {
-        if existing.name == meta.name
-            && existing.topic == meta.topic
-            && existing.purpose == meta.purpose
-            && existing.is_private == meta.is_private
-            && existing.is_member == meta.is_member
-            && existing.num_members == meta.num_members
+        // Always preserve Owner-configured channel RBAC roles across Slack directory syncs,
+        // and preserve previously synced `member_ids` if this sync didn't fetch them.
+        merged.role_members = existing.role_members.clone();
+        merged.role_reviewers = existing.role_reviewers.clone();
+        if merged.member_ids.is_empty() && !existing.member_ids.is_empty() {
+            merged.member_ids = existing.member_ids.clone();
+        }
+        if existing.name == merged.name
+            && existing.topic == merged.topic
+            && existing.purpose == merged.purpose
+            && existing.is_private == merged.is_private
+            && existing.is_member == merged.is_member
+            && existing.num_members == merged.num_members
+            && existing.member_ids == merged.member_ids
         {
             return Ok(false);
         }
     }
-    moss_core::brain::channels::upsert_channel_meta(moss_home, meta)?;
+    moss_core::brain::channels::upsert_channel_meta(moss_home, &merged)?;
     Ok(true)
 }
 
@@ -1484,6 +1543,11 @@ fn refresh_slack_directory_live(
             if !is_valid_slack_home_channel_id(&summary.id) {
                 continue;
             }
+            let member_ids = if summary.is_member == Some(true) {
+                context::fetch_channel_members_bounded(api, bot_token, &summary.id, 3)
+            } else {
+                Vec::new()
+            };
             let meta = moss_core::brain::ChannelMeta {
                 channel_id: summary.id.clone(),
                 name: summary.name.clone(),
@@ -1492,6 +1556,9 @@ fn refresh_slack_directory_live(
                 is_private: summary.is_private,
                 is_member: summary.is_member,
                 num_members: summary.num_members,
+                member_ids,
+                role_members: Vec::new(),
+                role_reviewers: Vec::new(),
                 updated_at: updated_at.clone(),
             };
             if upsert_channel_meta_if_changed_direct(moss_home, &meta).unwrap_or(false) {
@@ -1512,6 +1579,11 @@ fn refresh_slack_directory_live(
         if !seen_channels.contains(cid) && is_valid_slack_home_channel_id(cid) {
             if let Ok(info) = api.conversations_info(bot_token, cid) {
                 refreshed = true;
+                let member_ids = if info.is_member == Some(true) {
+                    context::fetch_channel_members_bounded(api, bot_token, &info.id, 3)
+                } else {
+                    Vec::new()
+                };
                 let meta = moss_core::brain::ChannelMeta {
                     channel_id: info.id,
                     name: info.name,
@@ -1520,6 +1592,9 @@ fn refresh_slack_directory_live(
                     is_private: info.is_private,
                     is_member: info.is_member,
                     num_members: info.num_members,
+                    member_ids,
+                    role_members: Vec::new(),
+                    role_reviewers: Vec::new(),
                     updated_at: updated_at.clone(),
                 };
                 if upsert_channel_meta_if_changed_direct(moss_home, &meta).unwrap_or(false) {
@@ -2566,6 +2641,7 @@ fn restore_pending_replies(state: &Path, pending: &mut HashMap<String, PendingRe
 struct BufferedInbound {
     inbound: InboundMessage,
     from_owner: bool,
+    speaker_role: Option<policy::ChannelSpeakerRole>,
     reply_thread: String,
     is_first_thread_entry: bool,
     is_top_level_channel_mention: bool,
@@ -3336,14 +3412,7 @@ fn handle_socket_frame_with_dm_guard(
                     Some("channel_topic" | "channel_purpose" | "group_topic" | "group_purpose")
                 )
             {
-                if !is_ext_shared
-                    && !channel_id.is_empty()
-                    && cfg
-                        .slack
-                        .allowed_channel_ids
-                        .iter()
-                        .any(|c| c == &channel_id)
-                {
+                if !is_ext_shared && is_valid_slack_home_channel_id(&channel_id) {
                     let brain = moss_core::brain::Brain::open(&moss::home_dir(state)).ok();
                     context_cache.handle_channel_metadata_change(
                         api,
@@ -3423,31 +3492,111 @@ fn handle_socket_frame_with_dm_guard(
 
             // Check authorization & mention/active-thread gating BEFORE deduplicating so an
             // ignored non-mention `message.channels` event never poisons the paired `app_mention`.
-            let from_owner = match policy::authorize_message_in_context(
-                &cfg.slack,
-                bot_user_id,
-                cfg.moss.mode,
-                &inbound,
-                in_active_thread,
-            ) {
-                AuthDecision::Allow { from_owner } => from_owner,
-                AuthDecision::Deny(DenyReason::NonOwnerDmBlocked) => {
-                    handle_non_owner_dm_blocked(
-                        state,
-                        paths,
-                        api,
-                        bot_token,
-                        cfg,
+            let (from_owner, speaker_role): (bool, Option<policy::ChannelSpeakerRole>) =
+                match inbound.channel_kind {
+                    ChannelKind::Dm => match policy::authorize_message_in_context(
+                        &cfg.slack,
+                        bot_user_id,
+                        cfg.moss.mode,
                         &inbound,
-                        now,
-                        dedup,
-                        owner_dm_cache,
-                        non_owner_dm_guard,
-                    );
-                    return;
-                }
-                AuthDecision::Deny(_) => return,
-            };
+                        in_active_thread,
+                    ) {
+                        AuthDecision::Allow { from_owner } => (from_owner, None),
+                        AuthDecision::Deny(DenyReason::NonOwnerDmBlocked) => {
+                            handle_non_owner_dm_blocked(
+                                state,
+                                paths,
+                                api,
+                                bot_token,
+                                cfg,
+                                &inbound,
+                                now,
+                                dedup,
+                                owner_dm_cache,
+                                non_owner_dm_guard,
+                            );
+                            return;
+                        }
+                        AuthDecision::Deny(_) => return,
+                    },
+                    ChannelKind::Channel | ChannelKind::Group => {
+                        let moss_home = moss::home_dir(state);
+                        let mut ch_meta = moss_core::brain::channels::get_channel_meta(
+                            &moss_home,
+                            &channel_id,
+                            &moss_core::brain::CallerScope::OwnerPrivate,
+                        )
+                        .ok()
+                        .flatten();
+                        // Lazily hydrate channel info / member roster if missing on disk so
+                        // freshly-joined channels enforce Owner presence without waiting for sync.
+                        if ch_meta
+                            .as_ref()
+                            .is_none_or(|m| m.is_member.is_none() || m.member_ids.is_empty())
+                        {
+                            let brain = moss_core::brain::Brain::open(&moss_home).ok();
+                            if ch_meta.is_none() {
+                                ch_meta = context_cache.get_or_refresh_channel(
+                                    api,
+                                    bot_token,
+                                    brain.as_ref(),
+                                    &channel_id,
+                                    now,
+                                );
+                            }
+                            if let Some(ref mut meta) = ch_meta {
+                                if meta.member_ids.is_empty() && meta.is_member != Some(false) {
+                                    let fetched = context::fetch_channel_members_bounded(
+                                        api,
+                                        bot_token,
+                                        &channel_id,
+                                        3,
+                                    );
+                                    if !fetched.is_empty() {
+                                        meta.member_ids = fetched;
+                                        let _ =
+                                            upsert_channel_meta_if_changed_direct(&moss_home, meta);
+                                    }
+                                }
+                            }
+                        }
+                        let owner_uid = cfg
+                            .slack
+                            .owner_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| is_valid_slack_user_id(id));
+                        let bot_is_member =
+                            ch_meta.as_ref().and_then(|m| m.is_member).unwrap_or(false);
+                        let owner_in_channel = owner_uid.is_some_and(|owner| {
+                            ch_meta
+                                .as_ref()
+                                .is_some_and(|m| m.member_ids.iter().any(|u| u == owner))
+                        });
+                        let role_members = ch_meta
+                            .as_ref()
+                            .map(|m| m.role_members.as_slice())
+                            .unwrap_or(&[]);
+                        let role_reviewers = ch_meta
+                            .as_ref()
+                            .map(|m| m.role_reviewers.as_slice())
+                            .unwrap_or(&[]);
+                        match policy::authorize_channel_message_with_rbac(
+                            &cfg.slack,
+                            bot_user_id,
+                            &inbound,
+                            in_active_thread,
+                            bot_is_member,
+                            owner_in_channel,
+                            role_members,
+                            role_reviewers,
+                        ) {
+                            Ok(role) => (role == policy::ChannelSpeakerRole::Owner, Some(role)),
+                            Err(_) => return,
+                        }
+                    }
+                    ChannelKind::Mpim | ChannelKind::Unknown => return,
+                };
             if !dedup.check_and_insert(&channel_id, &ts, now) {
                 return;
             }
@@ -3537,8 +3686,13 @@ fn handle_socket_frame_with_dm_guard(
                 return;
             }
 
-            // Enforce Host-mode remote command kill-switch before forwarding into Moss.
-            if cfg.moss.mode == MossMode::Host {
+            // Enforce Host-mode remote command kill-switch before forwarding into OwnerMain.
+            // Sandboxed Plane B `ChannelWorker` turns (channels & non-Owner allowed DMs) cannot
+            // execute `moss act` host commands and remain governed by per-channel 3-role RBAC.
+            let target_plane =
+                routing::classify_plane(inbound.channel_kind, from_owner, &channel_id);
+            if cfg.moss.mode == MossMode::Host && matches!(target_plane, ExecutionPlane::OwnerMain)
+            {
                 let sender_id = inbound.user_id.as_deref().unwrap_or_default();
                 if !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, sender_id) {
                     let refusal = if !cfg.slack.allow_host_commands {
@@ -3669,6 +3823,7 @@ fn handle_socket_frame_with_dm_guard(
             let buffered = BufferedInbound {
                 inbound,
                 from_owner,
+                speaker_role,
                 reply_thread: reply_thread.clone(),
                 is_first_thread_entry,
                 is_top_level_channel_mention,
@@ -3862,18 +4017,38 @@ fn handle_bot_joined_channel(
         .get("channel")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if channel_id.is_empty()
-        || !cfg
-            .slack
-            .allowed_channel_ids
-            .iter()
-            .any(|c| c == channel_id)
-    {
+    if !is_valid_slack_home_channel_id(channel_id) {
         return;
     }
 
-    let brain = moss_core::brain::Brain::open(&moss::home_dir(state)).ok();
-    context_cache.refresh_channel_info(api, bot_token, brain.as_ref(), channel_id, now);
+    let moss_home = moss::home_dir(state);
+    let brain = moss_core::brain::Brain::open(&moss_home).ok();
+    let mut refreshed = context_cache
+        .refresh_channel_info(api, bot_token, brain.as_ref(), channel_id, now)
+        .unwrap_or_else(|| moss_core::brain::ChannelMeta {
+            channel_id: channel_id.to_string(),
+            name: channel_id.to_string(),
+            is_private: channel_id.starts_with('G'),
+            is_member: Some(true),
+            ..Default::default()
+        });
+    refreshed.is_member = Some(true);
+    let members = context::fetch_channel_members_bounded(api, bot_token, channel_id, 3);
+    if !members.is_empty() {
+        refreshed.member_ids = members;
+    }
+    let _ = upsert_channel_meta_if_changed_direct(&moss_home, &refreshed);
+
+    let owner_in_channel = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+        .is_some_and(|o| refreshed.member_ids.iter().any(|u| u == o));
+    if !owner_in_channel {
+        return;
+    }
 
     if cfg.slack.join_intro && context_cache.should_send_join_intro(channel_id, now) {
         let intro = tr!(
@@ -4000,19 +4175,24 @@ fn handle_agent_session_stopped(
     let is_dm = channel_id.starts_with('D');
     let authorized = if is_dm {
         is_owner
-    } else {
-        let ch_ok = cfg
-            .slack
-            .allowed_channel_ids
-            .iter()
-            .any(|c| c.trim() == channel_id);
-        let user_ok = is_owner
             || cfg
                 .slack
                 .allowed_user_ids
                 .iter()
-                .any(|u| u.trim() == user_id);
-        ch_ok && user_ok
+                .any(|u| u.trim() == user_id)
+    } else {
+        let legacy_ok = cfg
+            .slack
+            .allowed_channel_ids
+            .iter()
+            .any(|c| c.trim() == channel_id)
+            && (is_owner
+                || cfg
+                    .slack
+                    .allowed_user_ids
+                    .iter()
+                    .any(|u| u.trim() == user_id));
+        is_channel_speaker_authorized(state, cfg, channel_id, user_id) || legacy_ok
     };
     if !authorized {
         log_daemon(
@@ -6030,6 +6210,7 @@ fn flush_due_bursts(
             speaker: meta.cached_speaker,
             channel: channel_meta,
             channel_role,
+            speaker_role: meta.speaker_role,
             thread_history,
             channel_history,
             attachments,
@@ -6146,25 +6327,6 @@ fn handle_reply_button_interaction(
         );
         return;
     }
-    let user_allowed = from_owner
-        || cfg
-            .slack
-            .allowed_user_ids
-            .iter()
-            .any(|id| id == &btn.user_id);
-    if !user_allowed {
-        log_daemon(paths, "denied reply button action from unauthorized user");
-        return;
-    }
-    if cfg.moss.mode == MossMode::Host
-        && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, &btn.user_id)
-    {
-        log_daemon(
-            paths,
-            "denied reply button action under Host-mode command gate",
-        );
-        return;
-    }
 
     let parsed_ck = ChatKey::parse(&btn.chat_key).ok();
     let channel_id = if !btn.channel_id.trim().is_empty() {
@@ -6177,23 +6339,57 @@ fn handle_reply_button_interaction(
     };
 
     let channel_kind = ChannelKind::from_event(None, &channel_id);
-    match channel_kind {
+    let speaker_role: Option<policy::ChannelSpeakerRole> = match channel_kind {
         ChannelKind::Dm => {
-            if !cfg.slack.allow_dm || !from_owner {
-                log_daemon(paths, "denied DM reply button action: DMs are Owner-only");
+            let dm_allowed = from_owner
+                || cfg
+                    .slack
+                    .allowed_user_ids
+                    .iter()
+                    .any(|id| id == &btn.user_id);
+            if !cfg.slack.allow_dm || !dm_allowed {
+                log_daemon(paths, "denied DM reply button action: unauthorized sender");
                 return;
             }
+            None
         }
         ChannelKind::Channel | ChannelKind::Group => {
-            if !cfg
-                .slack
-                .allowed_channel_ids
-                .iter()
-                .any(|c| c == &channel_id)
-            {
+            let ch_meta = moss_core::brain::channels::get_channel_meta(
+                &moss::home_dir(state),
+                &channel_id,
+                &moss_core::brain::CallerScope::OwnerPrivate,
+            )
+            .ok()
+            .flatten();
+            let bot_is_member = ch_meta.as_ref().and_then(|m| m.is_member).unwrap_or(false);
+            let owner_in_channel = ch_meta
+                .as_ref()
+                .is_some_and(|m| m.member_ids.iter().any(|u| u == owner));
+            if !bot_is_member || !owner_in_channel {
                 log_daemon(
                     paths,
-                    &format!("denied reply button action in unlisted channel {channel_id}"),
+                    &format!("denied reply button action in inactive channel {channel_id}"),
+                );
+                return;
+            }
+            if from_owner {
+                Some(policy::ChannelSpeakerRole::Owner)
+            } else if ch_meta
+                .as_ref()
+                .is_some_and(|m| m.role_members.iter().any(|u| u == &btn.user_id))
+            {
+                Some(policy::ChannelSpeakerRole::Member)
+            } else if ch_meta
+                .as_ref()
+                .is_some_and(|m| m.role_reviewers.iter().any(|u| u == &btn.user_id))
+            {
+                Some(policy::ChannelSpeakerRole::Reviewer)
+            } else {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "denied reply button action from unassigned channel user in {channel_id}"
+                    ),
                 );
                 return;
             }
@@ -6205,6 +6401,20 @@ fn handle_reply_button_interaction(
             );
             return;
         }
+    };
+
+    if cfg.moss.mode == MossMode::Host
+        && matches!(
+            routing::classify_plane(channel_kind, from_owner, &channel_id),
+            ExecutionPlane::OwnerMain
+        )
+        && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, &btn.user_id)
+    {
+        log_daemon(
+            paths,
+            "denied reply button action under Host-mode command gate",
+        );
+        return;
     }
 
     let clean_label = sanitize_slack_inbound_text(&btn.label);
@@ -6309,6 +6519,7 @@ fn handle_reply_button_interaction(
         speaker: cached_speaker,
         channel: channel_meta,
         channel_role,
+        speaker_role,
         thread_history: Vec::new(),
         channel_history: Vec::new(),
         attachments: Vec::new(),
@@ -7496,6 +7707,7 @@ fn flush_progress_says(
 }
 
 fn is_channel_authorized_for_turn_control(
+    state: &Path,
     cfg: &Config,
     channel_id: &str,
     from_owner: bool,
@@ -7505,11 +7717,14 @@ fn is_channel_authorized_for_turn_control(
     }
     match ChannelKind::from_event(None, channel_id) {
         ChannelKind::Dm => cfg.slack.allow_dm && from_owner,
-        ChannelKind::Channel | ChannelKind::Group => cfg
-            .slack
-            .allowed_channel_ids
-            .iter()
-            .any(|c| c == channel_id),
+        ChannelKind::Channel | ChannelKind::Group => {
+            is_channel_active_for_bot_and_owner(state, cfg, channel_id)
+                || cfg
+                    .slack
+                    .allowed_channel_ids
+                    .iter()
+                    .any(|c| c == channel_id)
+        }
         ChannelKind::Mpim | ChannelKind::Unknown => false,
     }
 }
@@ -7574,7 +7789,7 @@ fn handle_turn_control_interaction(
         // Already finished before the button click: resolve the card cleanly only if
         // the target channel is authorized and coordinates are valid.
         if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
-            if !is_channel_authorized_for_turn_control(cfg, ch, from_owner)
+            if !is_channel_authorized_for_turn_control(state, cfg, ch, from_owner)
                 || routing::validate_thread_ts(ts).is_err()
             {
                 log_daemon(
@@ -7936,23 +8151,30 @@ fn authorize_outbox_target(
                 "worker outbox for {cid} cannot target cross-channel {target_channel}"
             ));
         }
-        // Plane B workers may ONLY deliver to their own whitelisted shared channel —
+        // Plane B workers may ONLY deliver to their own active shared channel —
         // NEVER to any DM (DMs are strictly Owner-only on Plane A).
-        let allowed_channel =
-            !cid.starts_with('D') && cfg.slack.allowed_channel_ids.iter().any(|c| c == cid);
+        let state_root = paths.dir.parent();
+        let rbac_active =
+            state_root.is_some_and(|st| is_channel_active_for_bot_and_owner(st, cfg, cid));
+        let allowed_channel = !cid.starts_with('D')
+            && (rbac_active || cfg.slack.allowed_channel_ids.iter().any(|c| c == cid));
         if !allowed_channel {
             return OutboxAuthVerdict::Rejected(format!(
-                "channel {cid} is not in allowed_channel_ids"
+                "channel {cid} is not an active authorized channel"
             ));
         }
         return OutboxAuthVerdict::Allowed;
     }
 
-    if cfg
-        .slack
-        .allowed_channel_ids
-        .iter()
-        .any(|c| c == target_channel)
+    let state_root = paths.dir.parent();
+    if !target_channel.starts_with('D')
+        && (state_root
+            .is_some_and(|st| is_channel_active_for_bot_and_owner(st, cfg, target_channel))
+            || cfg
+                .slack
+                .allowed_channel_ids
+                .iter()
+                .any(|c| c == target_channel))
     {
         return OutboxAuthVerdict::Allowed;
     }
@@ -11736,6 +11958,37 @@ mod tests {
         }
     }
 
+    fn seed_active_rbac_channel(
+        state: &Path,
+        channel_id: &str,
+        owner_uid: &str,
+        role_members: &[&str],
+        role_reviewers: &[&str],
+    ) {
+        let mut member_ids = vec![owner_uid.to_string()];
+        for u in role_members.iter().chain(role_reviewers.iter()) {
+            if !member_ids.iter().any(|m| m == u) {
+                member_ids.push((*u).to_string());
+            }
+        }
+        moss_core::brain::channels::upsert_channel_meta(
+            &moss::home_dir(state),
+            &moss_core::brain::ChannelMeta {
+                channel_id: channel_id.to_string(),
+                name: format!("ch-{}", channel_id.to_lowercase()),
+                is_private: channel_id.starts_with('G'),
+                is_member: Some(true),
+                num_members: Some(member_ids.len() as u64),
+                member_ids,
+                role_members: role_members.iter().map(|s| (*s).to_string()).collect(),
+                role_reviewers: role_reviewers.iter().map(|s| (*s).to_string()).collect(),
+                updated_at: "2026-12-13T00:00:00Z".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
     fn base_slack_cfg(mode: MossMode, allow_host_commands: bool) -> Config {
         let mut cfg = Config::default();
         cfg.moss.mode = mode;
@@ -11852,9 +12105,10 @@ mod tests {
         assert_eq!(
             inbox::count(&worker_home),
             0,
-            "non-owner must not forward to channel worker in Host mode"
+            "unassigned channel user must not forward to channel worker"
         );
-        assert_eq!(api.posted.lock().unwrap().len(), 2);
+        // Unassigned channel speaker receives absolute silence (only the 1st Owner kill-switch reply exists).
+        assert_eq!(api.posted.lock().unwrap().len(), 1);
 
         // 3. Host mode + allow_host_commands = true + Owner DM succeeds.
         let owner_frame = SocketFrame::EventsApi {
@@ -11898,7 +12152,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -11959,7 +12215,8 @@ mod tests {
             &mut known_peer_dms,
         );
 
-        // Channel @Moss mention from peer user -> MUST route to isolated worker home.
+        // Channel @Moss mention from assigned Member -> MUST route to isolated worker home.
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &["U0222222222"], &[]);
         let chan_mention = SocketFrame::EventsApi {
             envelope_id: "env-ch".into(),
             accepts_response_payload: false,
@@ -12086,7 +12343,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -12096,6 +12355,7 @@ mod tests {
         let mut known_peer_dms = HashSet::new();
         let home = moss::home_dir(state);
         let worker_home = moss::home::worker_home_dir(state, "C0123456789").unwrap();
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
 
         let ts = "1733000300.000500";
         // 1. Slack delivers `message` (channels) first with the same (channel, ts).
@@ -12585,7 +12845,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -12593,6 +12855,7 @@ mod tests {
         let mut pushed_asks = HashMap::new();
         let mut pending_replies = HashMap::new();
         let mut known_peer_dms = HashSet::new();
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &["U0222222222"], &[]);
 
         // 1. Non-owner clicking a confirm button MUST be denied fail-closed.
         let non_owner_confirm = SocketFrame::Interactive {
@@ -12694,7 +12957,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -12950,7 +13215,9 @@ mod tests {
         api.reactions_removed.lock().unwrap().clear();
         api.statuses.lock().unwrap().clear();
 
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -13033,7 +13300,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -13114,7 +13383,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM is deflected.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -14830,6 +15101,7 @@ mod tests {
 
         // 2. Untrusted channel mention attaches `taint_sources` to the enqueued `inbox::Message`
         //    (activated strictly at dispatch time) instead of prematurely writing global `turn-taint.json`.
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &["U0222222222"], &[]);
         handle_socket_frame(
             state,
             &paths,
@@ -16785,7 +17057,9 @@ mod tests {
         let state = dir.path();
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
-        let cfg = base_slack_cfg(MossMode::Host, true);
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        // Empty DM allowlist: only Owner may DM; non-owner peer DM triggers deflection + Owner notice.
+        cfg.slack.allowed_user_ids.clear();
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();
@@ -17315,6 +17589,7 @@ mod tests {
         let api = MockSlackApi::default();
         let mut cfg = base_slack_cfg(MossMode::Host, true);
         cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into()];
+        seed_active_rbac_channel(state, "C01ALLOWED", "U0123456789", &["U0222222222"], &[]);
         let mut dedup = EventDedup::default();
         let mut active_threads = ActiveThreadTracker::default();
         let mut context_cache = WorkspaceContextCache::new();

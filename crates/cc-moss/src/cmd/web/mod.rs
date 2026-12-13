@@ -890,6 +890,19 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
         }
     }
 
+    // `/api/v1/channels/:cid/roles`
+    if let Some(rest) = path.strip_prefix("/api/v1/channels/") {
+        if let Some(raw_cid) = rest.strip_suffix("/roles") {
+            if !raw_cid.contains('/') && !raw_cid.is_empty() {
+                if *method == Method::Post {
+                    let cid = percent_decode_path(raw_cid);
+                    return api_knowledge_contacts::handle_channel_roles(ctx, &cid, body);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        }
+    }
+
     // `/api/v1/skills/:id` (GET only — strictly NO proposal approve/deny/reject endpoints!)
     if let Some(raw_id) = path.strip_prefix("/api/v1/skills/") {
         if !raw_id.contains('/') && !raw_id.is_empty() {

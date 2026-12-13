@@ -1,11 +1,17 @@
 import {
+  RiChatCheckFill,
+  RiChatCheckLine,
   RiCloseLine,
   RiContactsBook2Line,
+  RiFilter3Line,
   RiHashtag,
   RiInformationLine,
   RiOrganizationChart,
   RiRefreshLine,
-  RiShieldUserLine,
+  RiRobot2Line,
+  RiStarFill,
+  RiStarLine,
+  RiUserLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -23,13 +29,16 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
-import type { ContactColleague, ContactsResponse, TeamTopologyResponse } from '../../lib/types'
+import type {
+  ChannelRolesInput,
+  ContactColleague,
+  ContactsResponse,
+  TeamTopologyResponse,
+} from '../../lib/types'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import {
   ContactsDirectoryView,
-  isContactsAccessFilter,
   isContactsKindFilter,
-  type ContactsAccessFilter,
   type ContactsKindFilter,
 } from '../Contacts/ContactsPage'
 import { OrgTopologyCanvas } from './OrgTopologyCanvas'
@@ -74,11 +83,6 @@ export function TeamPage({
   const [contactsError, setContactsError] = useState<string | null>(null)
   const [sealEpoch, setSealEpoch] = useState(0)
 
-  const [accessFilter, setAccessFilter] = usePersistedState<ContactsAccessFilter>(
-    'team.contacts.accessFilter',
-    'all',
-    { validate: isContactsAccessFilter },
-  )
   const [kindFilter, setKindFilter] = usePersistedState<ContactsKindFilter>(
     'team.contacts.kindFilter',
     'all',
@@ -87,6 +91,11 @@ export function TeamPage({
   const [followedOnly, setFollowedOnly] = usePersistedState<boolean>(
     'team.contacts.followedOnly',
     false,
+    { validate: isBoolean },
+  )
+  const [joinedOnly, setJoinedOnly] = usePersistedState<boolean>(
+    'team.channels.joinedOnly',
+    true,
     { validate: isBoolean },
   )
   const [directoryQuery, setDirectoryQuery] = useState('')
@@ -404,36 +413,38 @@ export function TeamPage({
   const channels = useMemo(() => contacts?.channels ?? [], [contacts?.channels])
   const workspaceName = contacts?.slack_team ?? topology?.moss_kube.slack_team ?? null
 
-  const accessCounts = useMemo(() => {
-    let owner = 0
-    let whitelisted = 0
-    let roster = 0
+  const kindCounts = useMemo(() => {
+    let human = 0
+    let agent = 0
     for (const c of colleagues) {
-      if (c.is_owner) owner += 1
-      if (c.is_whitelisted) whitelisted += 1
-      else roster += 1
+      if (c.member_kind === 'agent') agent += 1
+      else human += 1
     }
-    return { all: colleagues.length, owner, whitelisted, roster }
+    return { all: colleagues.length, human, agent }
   }, [colleagues])
 
-  const accessOptions: readonly FacetedFilterOption<ContactsAccessFilter>[] = useMemo(
+  const kindOptions: readonly FacetedFilterOption<ContactsKindFilter>[] = useMemo(
     () => [
-      { value: 'all', label: '全部成员', count: accessCounts.all },
-      { value: 'owner', label: 'Owner', dotColor: 'var(--primary)', count: accessCounts.owner },
+      { value: 'all', label: '全部成员', count: kindCounts.all },
       {
-        value: 'whitelisted',
-        label: '白名单授权',
-        dotColor: 'var(--moss)',
-        count: accessCounts.whitelisted,
+        value: 'human',
+        label: '真人同事',
+        icon: <RiUserLine className="size-3.5 shrink-0 text-moss-ink" aria-hidden="true" />,
+        count: kindCounts.human,
       },
       {
-        value: 'roster',
-        label: '仅工作区归档',
-        dotColor: 'var(--subtle)',
-        count: accessCounts.roster,
+        value: 'agent',
+        label: 'Agent 同事',
+        icon: <RiRobot2Line className="size-3.5 shrink-0 text-indigo-ink" aria-hidden="true" />,
+        count: kindCounts.agent,
       },
     ],
-    [accessCounts],
+    [kindCounts],
+  )
+
+  const visibleChannelsCount = useMemo(
+    () => (joinedOnly ? channels.filter((c) => c.is_member !== false).length : channels.length),
+    [channels, joinedOnly],
   )
 
   const tabs: readonly AdaptiveTabItem<TeamTab>[] = useMemo(
@@ -453,11 +464,11 @@ export function TeamPage({
       {
         value: 'channels',
         label: '群组',
-        count: channels.length,
+        count: visibleChannelsCount,
         icon: RiHashtag,
       },
     ],
-    [topology?.stats.total, colleagues.length, channels.length],
+    [topology?.stats.total, colleagues.length, visibleChannelsCount],
   )
 
   const headerCenter = useMemo(
@@ -533,16 +544,48 @@ export function TeamPage({
     [loadTopology],
   )
 
+  const handleSaveChannelRoles = useCallback(
+    async (channelId: string, payload: ChannelRolesInput) => {
+      try {
+        const res = await api.setChannelRoles(channelId, payload)
+        if (!mountedRef.current) return
+        setContacts((prev) =>
+          prev
+            ? {
+                ...prev,
+                channels: prev.channels.map((ch) =>
+                  ch.id === channelId
+                    ? {
+                        ...ch,
+                        role_members: res.members,
+                        role_reviewers: res.reviewers,
+                      }
+                    : ch,
+                ),
+              }
+            : prev,
+        )
+        toast.success('已保存频道对话权限配置')
+        void loadTopology({ silent: true })
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '保存频道权限配置失败')
+        throw err
+      }
+    },
+    [loadTopology],
+  )
+
   const handleResetFilters = useCallback(() => {
-    setAccessFilter('all')
     setKindFilter('all')
     setFollowedOnly(false)
+    setJoinedOnly(true)
     searchInput.clear()
     setDirectoryQuery('')
-  }, [setAccessFilter, setKindFilter, setFollowedOnly, searchInput])
+  }, [setKindFilter, setFollowedOnly, setJoinedOnly, searchInput])
 
   const hasDirectoryFilters =
-    (tab === 'colleagues' && (accessFilter !== 'all' || kindFilter !== 'all' || followedOnly)) ||
+    (tab === 'colleagues' && (kindFilter !== 'all' || followedOnly)) ||
+    (tab === 'channels' && !joinedOnly) ||
     directoryQuery.trim() !== '' ||
     searchInput.draft.trim() !== ''
 
@@ -567,16 +610,72 @@ export function TeamPage({
     return (
       <div className="flex items-center gap-1.5">
         {tab === 'colleagues' && (
-          <FacetedFilter
-            compact="lit"
-            align="end"
-            label="权限"
-            value={accessFilter}
-            allValue="all"
-            onChange={setAccessFilter}
-            options={accessOptions}
-            icon={<RiShieldUserLine className="size-3.5 shrink-0" aria-hidden="true" />}
-          />
+          <>
+            <FacetedFilter
+              compact="lit"
+              align="end"
+              label="成员类型"
+              value={kindFilter}
+              allValue="all"
+              onChange={setKindFilter}
+              options={kindOptions}
+              icon={<RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
+            />
+
+            <MossTooltip
+              side="bottom"
+              content={followedOnly ? '显示全部成员' : '仅看已关注'}
+            >
+              <button
+                type="button"
+                data-slot="contacts-followed-filter"
+                aria-pressed={followedOnly}
+                aria-label={followedOnly ? '仅看已关注（点击显示全部成员）' : '仅看已关注'}
+                onClick={() => setFollowedOnly(!followedOnly)}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                  followedOnly
+                    ? 'border-amber-border bg-amber-soft text-amber shadow-2xs hover:border-amber'
+                    : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
+                ].join(' ')}
+              >
+                {followedOnly ? (
+                  <RiStarFill className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <RiStarLine className="size-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </MossTooltip>
+          </>
+        )}
+
+        {tab === 'channels' && (
+          <MossTooltip
+            side="bottom"
+            content={
+              joinedOnly ? '仅看已加入的群组（点击查看全部）' : '已显示全部工作区群组'
+            }
+          >
+            <button
+              type="button"
+              data-slot="channels-joined-filter"
+              aria-pressed={joinedOnly}
+              aria-label={joinedOnly ? '仅看已加入的群组' : '已显示全部工作区群组'}
+              onClick={() => setJoinedOnly(!joinedOnly)}
+              className={[
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                joinedOnly
+                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+              ].join(' ')}
+            >
+              {joinedOnly ? (
+                <RiChatCheckFill className="size-3.5" aria-hidden="true" />
+              ) : (
+                <RiChatCheckLine className="size-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </MossTooltip>
         )}
 
         <HeaderSearch
@@ -584,7 +683,7 @@ export function TeamPage({
           value={searchInput.draft}
           onChange={searchInput.setValue}
           onSubmit={searchInput.commitNow}
-          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、ID…' : '搜索频道、Topic…'}
+          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、岗位…' : '搜索群组、成员、简介…'}
           className="w-auto md:w-48 lg:w-56"
         />
 
@@ -605,8 +704,8 @@ export function TeamPage({
           side="bottom"
           content={
             tab === 'colleagues'
-              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 真人/Agent 同事档案；非 Owner 私信已锁定，私密备注默认封存不入 DOM。`
-              : '实时同步授权群组的 Topic、Plane B 隔离温池状态与守口如瓶保密策略。'
+              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 真人/Agent 同事档案；私密备注默认封存不入 DOM。`
+              : '配置每个群组的 Member（协作者）与 Reviewer（只读查阅）权限；未分配角色的成员默认静默。'
           }
         >
           <span
@@ -621,9 +720,13 @@ export function TeamPage({
     )
   }, [
     tab,
-    accessFilter,
-    setAccessFilter,
-    accessOptions,
+    kindFilter,
+    setKindFilter,
+    kindOptions,
+    followedOnly,
+    setFollowedOnly,
+    joinedOnly,
+    setJoinedOnly,
     searchInput,
     hasDirectoryFilters,
     handleResetFilters,
@@ -712,15 +815,14 @@ export function TeamPage({
           data={contacts}
           loading={contactsLoading}
           error={contactsError}
-          accessFilter={accessFilter}
           kindFilter={kindFilter}
           followedOnly={followedOnly}
+          joinedOnly={joinedOnly}
           query={directoryQuery}
           onReload={loadContacts}
           onResetFilters={handleResetFilters}
-          onKindFilterChange={setKindFilter}
-          onFollowedOnlyChange={setFollowedOnly}
           onToggleFollow={handleToggleFollow}
+          onSaveChannelRoles={handleSaveChannelRoles}
           followingUids={followingUids}
           sealEpoch={sealEpoch}
         />

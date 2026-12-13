@@ -36,7 +36,6 @@ struct SlackSettingsView: View {
 
     @State private var showOwnerPicker = false
     @State private var showAllowedMembersPicker = false
-    @State private var showAllowedChannelsPicker = false
     @State private var showAlertTargetPicker = false
     @State private var showHomeChannelPicker = false
     @State private var showQuietHoursPicker = false
@@ -636,11 +635,12 @@ struct SlackSettingsView: View {
             }
 
             CardRow(
-                title: L.t("Allowed members", "允许的成员"),
+                title: L.t("Allowed DM members", "允许私信的成员"),
                 detail: L.t(
-                    "Owner only when left empty.",
-                    "留空时只响应 Owner。"
-                )
+                    "Only Owner can DM when left empty.",
+                    "留空时仅 Owner 可私信。"
+                ),
+                divider: false
             ) {
                 HStack(spacing: 8) {
                     allowedMembersSummary
@@ -653,7 +653,7 @@ struct SlackSettingsView: View {
                     .disabled(demo != nil)
                     .popover(isPresented: $showAllowedMembersPicker, arrowEdge: .bottom) {
                         SlackMemberPickerPopover(
-                            title: L.t("Allowed members", "允许的成员"),
+                            title: L.t("Allowed DM members", "允许私信的成员"),
                             members: shownDirectory?.members ?? [],
                             mode: .multiple(selectedIds: shownConfig.allowedUserIds) { next in
                                 commitAllowedUsers(next)
@@ -661,45 +661,6 @@ struct SlackSettingsView: View {
                             isRefreshing: refreshingDirectory,
                             onRefresh: { Task { await refreshDirectory() } },
                             onDismiss: { showAllowedMembersPicker = false }
-                        )
-                    }
-                }
-            }
-
-            CardRow(
-                title: L.t("Allowed channels", "允许的频道"),
-                detail: L.t(
-                    "No channels when left empty.",
-                    "留空时不响应任何频道。"
-                ),
-                divider: false
-            ) {
-                HStack(spacing: 8) {
-                    if shownConfig.allowedChannelIds.isEmpty {
-                        mutedPill(L.t("None", "无"))
-                    } else {
-                        SlackChannelChipList(
-                            channelIds: shownConfig.allowedChannelIds,
-                            directory: shownDirectory
-                        )
-                    }
-                    SoftButton(
-                        title: L.t("Choose…", "选择…"),
-                        icon: "chevron.up.chevron.down"
-                    ) {
-                        showAllowedChannelsPicker = true
-                    }
-                    .disabled(demo != nil)
-                    .popover(isPresented: $showAllowedChannelsPicker, arrowEdge: .bottom) {
-                        SlackChannelPickerPopover(
-                            title: L.t("Allowed channels", "允许的频道"),
-                            channels: shownDirectory?.channels ?? [],
-                            mode: .multiple(selectedIds: shownConfig.allowedChannelIds) { next in
-                                commitAllowedChannels(next)
-                            },
-                            isRefreshing: refreshingDirectory,
-                            onRefresh: { Task { await refreshDirectory() } },
-                            onDismiss: { showAllowedChannelsPicker = false }
                         )
                     }
                 }
@@ -1205,7 +1166,6 @@ struct SlackSettingsView: View {
     private func closeAllPopovers() {
         showOwnerPicker = false
         showAllowedMembersPicker = false
-        showAllowedChannelsPicker = false
         showAlertTargetPicker = false
         showHomeChannelPicker = false
         showQuietHoursPicker = false
@@ -1334,14 +1294,6 @@ struct SlackSettingsView: View {
         let formatted = SlackConfigSnapshot.formatIdList(clean)
         saveString(SlackConfigSnapshot.allowedUserIdsKey, formatted) {
             config.allowedUserIds = SlackConfigSnapshot.parseIdList(formatted)
-        }
-    }
-
-    private func commitAllowedChannels(_ ids: [String]) {
-        let clean = ids.filter { SlackPolicyGuard.isValidChannelId($0) }
-        let formatted = SlackConfigSnapshot.formatIdList(clean)
-        saveString(SlackConfigSnapshot.allowedChannelIdsKey, formatted) {
-            config.allowedChannelIds = SlackConfigSnapshot.parseIdList(formatted)
         }
     }
 

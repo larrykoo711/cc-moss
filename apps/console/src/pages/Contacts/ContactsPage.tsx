@@ -1,28 +1,30 @@
 import {
-  RiCheckboxCircleFill,
+  RiAddLine,
+  RiChatCheckFill,
+  RiChatCheckLine,
+  RiCheckLine,
   RiCloseLine,
+  RiErrorWarningLine,
   RiEyeLine,
   RiEyeOffLine,
-  RiFileCopyLine,
-  RiFireFill,
+  RiFilter3Line,
   RiGroupLine,
   RiHashtag,
+  RiIdCardLine,
   RiInformationLine,
   RiLock2Line,
-  RiMoonClearLine,
   RiRefreshLine,
   RiRobot2Line,
   RiShieldCheckLine,
-  RiShieldUserLine,
   RiSlackLine,
   RiStarFill,
   RiStarLine,
   RiTeamLine,
   RiTimeLine,
   RiUserLine,
-  RiUserSmileLine,
   RiVipCrownFill,
 } from '@remixicon/react'
+import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
@@ -39,28 +41,21 @@ import {
   type FacetedFilterOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
-import type { ContactColleague, ContactsResponse } from '../../lib/types'
+import type {
+  ChannelMemberInfo,
+  ChannelRolesInput,
+  ContactColleague,
+  ContactsResponse,
+} from '../../lib/types'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
+import { ChannelRoleModal } from './ChannelRoleModal'
+import { MemberAvatar, MemberProfileTooltip } from './MemberAvatar'
 
 export type ContactsTab = 'colleagues' | 'channels'
-export type ContactsAccessFilter = 'all' | 'owner' | 'whitelisted' | 'roster'
 export type ContactsKindFilter = 'all' | 'human' | 'agent'
 
 export const isContactsTab = isOneOf<ContactsTab>(['colleagues', 'channels'])
-export const isContactsAccessFilter = isOneOf<ContactsAccessFilter>([
-  'all',
-  'owner',
-  'whitelisted',
-  'roster',
-])
 export const isContactsKindFilter = isOneOf<ContactsKindFilter>(['all', 'human', 'agent'])
-
-const AVATAR_RING_CLASSES = [
-  'bg-primary-soft text-primary-ink ring-1 ring-inset ring-primary-border',
-  'bg-moss-soft text-moss-ink ring-1 ring-inset ring-moss-border',
-  'bg-amber-soft text-amber-ink ring-1 ring-inset ring-amber-border',
-  'bg-indigo-soft text-indigo-ink ring-1 ring-inset ring-indigo-border',
-] as const
 
 function formatPrimaryChannel(channel: string | null | undefined): string | null {
   const trimmed = (channel ?? '').trim()
@@ -86,106 +81,39 @@ function formatLastSeen(raw: string): string {
   return `${mm}-${dd} ${hh}:${min}`
 }
 
-function avatarRingFor(uid: string, idx: number): string {
-  let hash = idx
-  for (let i = 0; i < uid.length; i++) {
-    hash = (hash * 31 + uid.charCodeAt(i)) | 0
+function resolveChannelMember(
+  uid: string,
+  channelMembersMap: ReadonlyMap<string, ChannelMemberInfo>,
+  colleaguesMap: ReadonlyMap<string, ContactColleague>,
+): ChannelMemberInfo {
+  const direct = channelMembersMap.get(uid)
+  if (direct) return direct
+  const col = colleaguesMap.get(uid)
+  if (col) {
+    return {
+      uid: col.uid,
+      name: col.name,
+      username: col.username ?? null,
+      initials: col.initials,
+      member_kind: col.member_kind === 'agent' ? 'agent' : 'human',
+      is_owner: Boolean(col.is_owner),
+      role: col.role,
+      has_avatar: Boolean(col.has_avatar),
+      avatar_url: col.avatar_url ?? null,
+    }
   }
-  return AVATAR_RING_CLASSES[Math.abs(hash) % AVATAR_RING_CLASSES.length]!
-}
-
-function ColleagueAvatar({
-  person,
-  idx,
-}: Readonly<{ person: ContactColleague; idx: number }>) {
-  const [imgBroken, setImgBroken] = useState(false)
-  const showImage = Boolean(person.has_avatar && person.avatar_url && !imgBroken)
-
-  const outerRingClass = person.is_owner
-    ? 'ring-2 ring-primary/65 ring-offset-2 ring-offset-card'
-    : person.is_whitelisted
-      ? 'ring-2 ring-moss/55 ring-offset-2 ring-offset-card'
-      : ''
-
-  return (
-    <div className="relative shrink-0">
-      {showImage ? (
-        <img
-          src={person.avatar_url!}
-          alt={`${person.name} 头像`}
-          loading="lazy"
-          onError={() => setImgBroken(true)}
-          className={[
-            'larry-media-frame size-11 rounded-full object-cover',
-            outerRingClass,
-          ]
-            .filter(Boolean)
-            .join(' ')}
-        />
-      ) : (
-        <span
-          className={[
-            'inline-flex size-11 items-center justify-center rounded-full font-mono text-xs font-bold',
-            avatarRingFor(person.uid, idx),
-            outerRingClass,
-          ]
-            .filter(Boolean)
-            .join(' ')}
-        >
-          {person.initials}
-        </span>
-      )}
-
-      {person.is_owner ? (
-        <MossTooltip content="Slack Owner · 最高权限与唯一审批人">
-          <span
-            aria-label="Owner"
-            className="absolute -right-0.5 -bottom-0.5 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card bg-primary text-primary-foreground shadow-2xs"
-          >
-            <RiVipCrownFill className="size-2.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
-      ) : person.is_whitelisted ? (
-        <MossTooltip content="白名单授权成员 · 允许在授权群组内协作">
-          <span
-            aria-label="白名单成员"
-            className="absolute -right-0.5 -bottom-0.5 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card bg-moss text-success-foreground shadow-2xs"
-          >
-            <RiCheckboxCircleFill className="size-2.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
-      ) : null}
-    </div>
-  )
-}
-
-function ActivitySparkline7d({ values }: Readonly<{ values: readonly number[] }>) {
-  const safeVals = values.length > 0 ? values.slice(-7) : [0, 0, 0, 0, 0, 0, 0]
-  const max = Math.max(...safeVals, 1)
-  return (
-    <MossTooltip content="近 7 天互动活跃趋势">
-      <div
-        role="img"
-        aria-label="近 7 天互动活跃柱"
-        className="flex h-6 shrink-0 items-end gap-[3px]"
-      >
-        {safeVals.map((v, i) => {
-          const pct = v <= 0 ? 14 : Math.max(22, Math.round((v / max) * 100))
-          const isLatest = i === safeVals.length - 1
-          return (
-            <span
-              key={i}
-              className={[
-                'w-[4px] rounded-[2px]',
-                v <= 0 ? 'bg-border' : isLatest ? 'bg-primary' : 'bg-primary/55',
-              ].join(' ')}
-              style={{ height: `${pct}%` }}
-            />
-          )
-        })}
-      </div>
-    </MossTooltip>
-  )
+  const clean = uid.replace(/[^a-zA-Z0-9]/g, '').slice(-2).toUpperCase() || '??'
+  return {
+    uid,
+    name: uid,
+    username: null,
+    initials: clean,
+    member_kind: 'human',
+    is_owner: false,
+    role: '频道成员',
+    has_avatar: false,
+    avatar_url: null,
+  }
 }
 
 export interface ContactsDirectoryViewProps {
@@ -194,21 +122,20 @@ export interface ContactsDirectoryViewProps {
   data: ContactsResponse | null
   loading: boolean
   error: string | null
-  accessFilter: ContactsAccessFilter
   kindFilter: ContactsKindFilter
   followedOnly?: boolean
+  joinedOnly?: boolean
   query: string
   onReload: (options?: { manual?: boolean }) => Promise<void>
   onResetFilters: () => void
-  onKindFilterChange?: (next: ContactsKindFilter) => void
-  onFollowedOnlyChange?: (next: boolean) => void
   onToggleFollow?: (person: ContactColleague, nextFollowed: boolean) => Promise<void> | void
+  onSaveChannelRoles?: (channelId: string, payload: ChannelRolesInput) => Promise<void>
   followingUids?: ReadonlySet<string>
   sealEpoch?: number
 }
 
 /**
- * Reusable upgraded Contacts & Channels directory view used by TeamPage (Tabs 2 & 3)
+ * Redesigned Contacts & Channels directory view used by TeamPage (Tabs 2 & 3)
  * and standalone ContactsPage.
  */
 export function ContactsDirectoryView({
@@ -217,27 +144,35 @@ export function ContactsDirectoryView({
   data,
   loading,
   error,
-  accessFilter,
   kindFilter,
   followedOnly = false,
+  joinedOnly = true,
   query,
   onReload,
   onResetFilters,
-  onKindFilterChange,
-  onFollowedOnlyChange,
   onToggleFollow,
+  onSaveChannelRoles,
   followingUids,
   sealEpoch = 0,
 }: Readonly<ContactsDirectoryViewProps>) {
+  const [copiedUid, setCopiedUid] = useState<string | null>(null)
+  const [noteModalPerson, setNoteModalPerson] = useState<ContactColleague | null>(null)
   const [revealedNotes, setRevealedNotes] = useState<Record<string, string>>({})
   const [revealingUids, setRevealingUids] = useState<Set<string>>(() => new Set())
+  const [roleModalChannelId, setRoleModalChannelId] = useState<string | null>(null)
+
   const mountedRef = useRef(true)
   const sealEpochRef = useRef(sealEpoch)
+  const copyTimerRef = useRef<number | null>(null)
+  const noteModalContentRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current)
+      }
     }
   }, [])
 
@@ -245,6 +180,7 @@ export function ContactsDirectoryView({
     if (sealEpochRef.current !== sealEpoch) {
       sealEpochRef.current = sealEpoch
       setRevealedNotes({})
+      setNoteModalPerson(null)
     }
   }, [sealEpoch])
 
@@ -266,27 +202,35 @@ export function ContactsDirectoryView({
 
   const colleagues = useMemo(() => data?.colleagues ?? [], [data?.colleagues])
   const channels = useMemo(() => data?.channels ?? [], [data?.channels])
-  const workspaceName = data?.slack_team ?? null
 
-  const kindCounts = useMemo(() => {
-    let human = 0
-    let agent = 0
-    let followed = 0
-    for (const c of colleagues) {
-      if (c.member_kind === 'agent') agent += 1
-      else human += 1
-      if (!c.is_owner && Boolean(c.followed)) followed += 1
-    }
-    return { all: colleagues.length, human, agent, followed }
+  const colleaguesMap = useMemo(() => {
+    const map = new Map<string, ContactColleague>()
+    for (const c of colleagues) map.set(c.uid, c)
+    return map
   }, [colleagues])
+
+  const globalOwner = useMemo<ChannelMemberInfo | null>(() => {
+    const match = colleagues.find(
+      (c) => c.is_owner || (data?.owner_uid && c.uid === data.owner_uid),
+    )
+    if (!match) return null
+    return {
+      uid: match.uid,
+      name: match.name,
+      username: match.username ?? null,
+      initials: match.initials,
+      member_kind: match.member_kind === 'agent' ? 'agent' : 'human',
+      is_owner: true,
+      role: match.role,
+      has_avatar: Boolean(match.has_avatar),
+      avatar_url: match.avatar_url ?? null,
+    }
+  }, [colleagues, data?.owner_uid])
 
   const filteredColleagues = useMemo(() => {
     const q = query.trim().toLowerCase()
     return colleagues.filter((p) => {
       if (followedOnly && (p.is_owner || !p.followed)) return false
-      if (accessFilter === 'owner' && !p.is_owner) return false
-      if (accessFilter === 'whitelisted' && !p.is_whitelisted) return false
-      if (accessFilter === 'roster' && p.is_whitelisted) return false
       const kind = p.member_kind === 'agent' ? 'agent' : 'human'
       if (kindFilter !== 'all' && kind !== kindFilter) return false
       if (!q) return true
@@ -304,27 +248,56 @@ export function ContactsDirectoryView({
         .toLowerCase()
         .includes(q)
     })
-  }, [colleagues, accessFilter, kindFilter, followedOnly, query])
+  }, [colleagues, kindFilter, followedOnly, query])
 
   const filteredChannels = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return channels
-    return channels.filter((c) =>
-      [c.name, c.topic, c.purpose, c.role_mask].join(' ').toLowerCase().includes(q),
-    )
-  }, [channels, query])
+    return channels.filter((c) => {
+      if (joinedOnly && c.is_member === false) return false
+      if (!q) return true
+      const memberNames = (c.channel_members ?? []).map((m) => m.name).join(' ')
+      return [c.name, c.topic, c.purpose, c.role_mask, memberNames]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [channels, joinedOnly, query])
 
-  const handleCopySlackId = (person: ContactColleague) => {
-    const label = person.username ? `@${person.username} (${person.uid})` : person.uid
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(person.uid).then(
-        () => toast.success(`已复制 Slack ID：${label}`),
-        () => toast.error('复制失败'),
-      )
-    }
+  const activeRoleModalChannel = useMemo(
+    () => (roleModalChannelId ? channels.find((c) => c.id === roleModalChannelId) ?? null : null),
+    [channels, roleModalChannelId],
+  )
+
+  const handleCopyUserId = (person: ContactColleague) => {
+    if (!navigator.clipboard) return
+    void navigator.clipboard.writeText(person.uid).then(
+      () => {
+        setCopiedUid(person.uid)
+        if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+          window.clearTimeout(copyTimerRef.current)
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedUid((curr) => (curr === person.uid ? null : curr))
+        }, 1600)
+        toast.success(`已复制 ${person.name} 的 User ID`)
+      },
+      () => toast.error('复制失败'),
+    )
   }
 
-  const handleRevealNotes = async (person: ContactColleague) => {
+  const handleCopyHandle = (person: ContactColleague) => {
+    if (!person.username || !navigator.clipboard) return
+    const text = `@${person.username}`
+    void navigator.clipboard.writeText(text).then(
+      () => toast.success(`已复制 ${text}`),
+      () => toast.error('复制失败'),
+    )
+  }
+
+  const handleOpenPrivateNotes = async (person: ContactColleague) => {
+    setNoteModalPerson(person)
+    if (Object.prototype.hasOwnProperty.call(revealedNotes, person.uid)) return
+
     const startEpoch = sealEpochRef.current
     setRevealingUids((prev) => {
       if (prev.has(person.uid)) return prev
@@ -361,7 +334,17 @@ export function ContactsDirectoryView({
       delete next[person.uid]
       return next
     })
+    setNoteModalPerson(null)
     toast.info(`已重新封存 ${person.name} 的私密备注`)
+  }
+
+  const handleSaveRolesInternal = async (channelId: string, payload: ChannelRolesInput) => {
+    if (onSaveChannelRoles) {
+      await onSaveChannelRoles(channelId, payload)
+      return
+    }
+    await api.setChannelRoles(channelId, payload)
+    await onReload({ manual: false })
   }
 
   if (error && !data) {
@@ -383,9 +366,9 @@ export function ContactsDirectoryView({
 
   if (loading && !data) {
     return (
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {Array.from({ length: 6 }).map((_, i) => (
-          <div key={i} className="larry-shimmer h-48 rounded-[var(--r-panel)]" />
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <div key={i} className="larry-shimmer h-32 rounded-[var(--r-card)]" />
         ))}
       </div>
     )
@@ -393,102 +376,11 @@ export function ContactsDirectoryView({
 
   const slackDisconnected = data?.slack_enabled === false
 
-  const renderColleaguesTab = () => (
-    <div className="space-y-3.5">
-      {/* Human vs Agent Quick Filter Bar + Followed Filter + DM Policy Banner */}
-      {colleagues.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {onKindFilterChange && (
-              <div
-                role="group"
-                aria-label="按成员类型筛选"
-                className="inline-flex items-center gap-1 rounded-[var(--r-control)] border border-border bg-card p-1 shadow-[var(--shadow-sm)]"
-              >
-                {(
-                  [
-                    { value: 'all', label: '全部成员', count: kindCounts.all },
-                    { value: 'human', label: '真人同事', count: kindCounts.human },
-                    { value: 'agent', label: 'Agent 同事', count: kindCounts.agent },
-                  ] as const
-                ).map((opt) => {
-                  const active = kindFilter === opt.value
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => onKindFilterChange(opt.value)}
-                      className={[
-                        'inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-xs font-medium transition-colors',
-                        active
-                          ? 'bg-primary text-primary-foreground shadow-2xs'
-                          : 'text-muted-foreground hover:bg-primary-soft/75 hover:text-primary-ink',
-                      ].join(' ')}
-                    >
-                      {opt.value === 'human' && <RiUserLine className="size-3" aria-hidden="true" />}
-                      {opt.value === 'agent' && <RiRobot2Line className="size-3" aria-hidden="true" />}
-                      <span>{opt.label}</span>
-                      <span
-                        className={[
-                          'rounded-full px-1.5 font-mono text-[10px] tabular-nums',
-                          active
-                            ? 'bg-primary-foreground/20 text-primary-foreground'
-                            : 'bg-muted text-muted-foreground',
-                        ].join(' ')}
-                      >
-                        {opt.count}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-
-            {onFollowedOnlyChange && (
-              <MossTooltip content="仅查看已关注同事（会在团队协作拓扑图中展示）">
-                <button
-                  type="button"
-                  data-slot="contacts-followed-filter"
-                  aria-pressed={followedOnly}
-                  onClick={() => onFollowedOnlyChange(!followedOnly)}
-                  className={[
-                    'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-medium shadow-[var(--shadow-sm)] transition-colors',
-                    followedOnly
-                      ? 'border-amber-border bg-amber-soft text-amber-ink'
-                      : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
-                  ].join(' ')}
-                >
-                  {followedOnly ? (
-                    <RiStarFill className="size-3.5 text-amber" aria-hidden="true" />
-                  ) : (
-                    <RiStarLine className="size-3.5" aria-hidden="true" />
-                  )}
-                  <span>已关注</span>
-                  <span
-                    className={[
-                      'rounded-full px-1.5 font-mono text-[10px] tabular-nums',
-                      followedOnly
-                        ? 'bg-card text-amber-ink'
-                        : 'bg-muted text-muted-foreground',
-                    ].join(' ')}
-                  >
-                    {kindCounts.followed}
-                  </span>
-                </button>
-              </MossTooltip>
-            )}
-          </div>
-
-          <StatusPill tone="amber" size="xs">
-            <RiShieldCheckLine className="size-3" aria-hidden="true" />
-            <span>非 Owner 私信已锁定 · 自动导流至授权群组协作</span>
-          </StatusPill>
-        </div>
-      )}
-
-      {filteredColleagues.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
+  const renderColleaguesTab = () => {
+    if (filteredColleagues.length === 0) {
+      const canReset = kindFilter !== 'all' || followedOnly || query.trim() !== ''
+      return (
+        <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--dl-card-shadow)]">
           <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
             {slackDisconnected ? (
               <RiSlackLine className="size-5" aria-hidden="true" />
@@ -505,12 +397,12 @@ export function ContactsDirectoryView({
           </h3>
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             {slackDisconnected && colleagues.length === 0
-              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接，接入后将自动同步同事名片、头像、Owner 与白名单标识。'
+              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接，接入后将自动同步同事名片、头像与身份。'
               : colleagues.length === 0
                 ? '待 Slack 互动后自动同步归档同事名片。'
-                : '可尝试清空搜索词或切换权限/成员类型筛选条件。'}
+                : '可尝试清空搜索词或切换筛选条件。'}
           </p>
-          {(accessFilter !== 'all' || kindFilter !== 'all' || followedOnly || query.trim() !== '') && (
+          {canReset && (
             <MossTooltip content="重置筛选">
               <button
                 type="button"
@@ -523,254 +415,185 @@ export function ContactsDirectoryView({
             </MossTooltip>
           )}
         </div>
-      ) : (
-        <div
-          data-slot="contacts-colleagues-wall"
-          className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
-        >
-          {filteredColleagues.map((person, idx) => {
-            const revealed = Object.prototype.hasOwnProperty.call(revealedNotes, person.uid)
-            const noteText = revealed ? revealedNotes[person.uid] : null
-            const isRevealing = revealingUids.has(person.uid)
-            const primaryChannel = formatPrimaryChannel(person.primary_channel)
-            const cleanRole = person.role?.trim()
-            const roleLine = [
-              cleanRole && cleanRole !== '团队成员' ? cleanRole : null,
-              primaryChannel,
-            ]
-              .filter(Boolean)
-              .join(' · ')
-            const slackTeam = person.slack_team || workspaceName
-            const isAgent = person.member_kind === 'agent'
-            const isDmLocked = person.dm_locked ?? !person.is_owner
-            const isFollowed = !person.is_owner && Boolean(person.followed)
-            const isTogglingFollow = followingUids?.has(person.uid) ?? false
+      )
+    }
 
-            return (
-              <article
-                key={person.uid}
-                data-slot="colleague-card"
-                data-owner={person.is_owner ? 'true' : undefined}
-                data-whitelisted={person.is_whitelisted ? 'true' : undefined}
-                data-followed={isFollowed ? 'true' : undefined}
-                data-member-kind={isAgent ? 'agent' : 'human'}
-                className={[
-                  'larry-craft-card flex flex-col gap-3 p-4',
-                  person.is_owner && 'border-primary-border/75',
-                  isFollowed && 'border-amber-border/75',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-              >
-                {/* Header: Real Slack Avatar + Name / Owner & Kind Badges + Sparkline */}
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <ColleagueAvatar person={person} idx={idx} />
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-[14.5px] font-semibold text-foreground">
-                          {person.name}
-                        </span>
-                        <StatusPill tone={isAgent ? 'indigo' : 'moss'} size="xs">
-                          {isAgent ? (
-                            <RiRobot2Line className="size-2.5" aria-hidden="true" />
-                          ) : (
-                            <RiUserLine className="size-2.5" aria-hidden="true" />
-                          )}
-                          <span>{isAgent ? 'Agent' : '真人'}</span>
-                        </StatusPill>
-                        {person.is_owner ? (
-                          <MossTooltip content="唯一 Owner · 拥有最高管理与审批权限">
-                            <span>
-                              <StatusPill tone="primary" size="xs">
-                                <RiVipCrownFill className="size-2.5" aria-hidden="true" />
-                                <span>Owner</span>
-                              </StatusPill>
-                            </span>
-                          </MossTooltip>
-                        ) : person.is_whitelisted ? (
-                          <MossTooltip content="已列入 Slack 白名单，可在授权群组内协作">
-                            <span>
-                              <StatusPill tone="neutral" size="xs">
-                                <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
-                                <span>白名单</span>
-                              </StatusPill>
-                            </span>
-                          </MossTooltip>
-                        ) : null}
-                      </div>
+    return (
+      <div
+        data-slot="contacts-colleagues-wall"
+        className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+      >
+        {filteredColleagues.map((person, idx) => {
+          const isAgent = person.member_kind === 'agent'
+          const isFollowed = !person.is_owner && Boolean(person.followed)
+          const isTogglingFollow = followingUids?.has(person.uid) ?? false
+          const isCopied = copiedUid === person.uid
+          const primaryChannel = formatPrimaryChannel(person.primary_channel)
+          const cleanRole = person.role?.trim()
+          const subtitle =
+            (cleanRole && cleanRole !== '团队成员' ? cleanRole : null) ||
+            person.public_summary?.trim() ||
+            (isAgent ? 'Slack 协作 Agent' : '工作区成员')
 
-                      {/* Slack Account Identity Row */}
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <MossTooltip
-                          content={`点击复制 Slack 用户 ID (${person.uid})${slackTeam ? ` · 工作区 ${slackTeam}` : ''}`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleCopySlackId(person)}
-                            className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] text-foreground/85 transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-                          >
-                            <RiSlackLine className="size-3 shrink-0 text-primary" aria-hidden="true" />
-                            <span className="truncate">
-                              {person.username ? `@${person.username}` : person.uid}
-                            </span>
-                            <RiFileCopyLine className="size-2.5 shrink-0 opacity-55" aria-hidden="true" />
-                          </button>
-                        </MossTooltip>
-                        {slackTeam && (
-                          <span className="truncate rounded-[var(--r-micro)] bg-muted/80 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                            {slackTeam}
-                          </span>
-                        )}
-                      </div>
+          return (
+            <article
+              key={person.uid}
+              data-slot="colleague-card"
+              data-owner={person.is_owner ? 'true' : undefined}
+              data-followed={isFollowed ? 'true' : undefined}
+              data-member-kind={isAgent ? 'agent' : 'human'}
+              className={[
+                'group relative flex flex-col gap-2.5 rounded-[var(--r-card)] border bg-card p-3.5 shadow-[var(--dl-card-shadow)] transition-[border-color,box-shadow,transform] duration-150 hover:border-primary-border hover:shadow-[var(--dl-card-hover-shadow)]',
+                person.is_owner
+                  ? 'border-primary-border/75'
+                  : isFollowed
+                    ? 'border-amber-border/75'
+                    : 'border-border-control/70',
+              ].join(' ')}
+            >
+              {/* Main Identity Row */}
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <MemberAvatar
+                    member={person}
+                    size="md"
+                    idx={idx}
+                    ringClassName={
+                      person.is_owner ? 'ring-2 ring-primary/50 ring-offset-1 ring-offset-card' : undefined
+                    }
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13.5px] leading-snug font-semibold text-foreground">
+                        {person.name}
+                      </span>
                     </div>
-                  </div>
 
-                  <div className="flex shrink-0 flex-col items-end gap-1.5">
-                    {!person.is_owner && onToggleFollow && (
-                      <MossTooltip
-                        content={
-                          isFollowed
-                            ? '取消关注（不再在拓扑图中显示）'
-                            : '关注同事（在拓扑图中显示）'
-                        }
-                      >
+                    {person.username ? (
+                      <MossTooltip content={`点击复制 @${person.username}`}>
                         <button
                           type="button"
-                          data-slot="colleague-follow-btn"
-                          aria-pressed={isFollowed}
-                          aria-label={isFollowed ? `取消关注 ${person.name}` : `关注 ${person.name}`}
-                          disabled={isTogglingFollow}
-                          onClick={() => void onToggleFollow(person, !isFollowed)}
-                          className={[
-                            'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                            isFollowed
-                              ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
-                              : 'border-border bg-surface-stage text-muted-foreground hover:border-amber-border hover:bg-amber-soft/60 hover:text-amber-ink',
-                          ].join(' ')}
+                          onClick={() => handleCopyHandle(person)}
+                          className="mt-0.5 inline-flex max-w-full cursor-pointer items-center truncate rounded-[var(--r-micro)] font-mono text-[11px] leading-tight text-muted-foreground transition-colors hover:text-primary-ink"
                         >
-                          {isFollowed ? (
-                            <RiStarFill className="size-3 shrink-0 text-amber" aria-hidden="true" />
-                          ) : (
-                            <RiStarLine className="size-3 shrink-0" aria-hidden="true" />
-                          )}
-                          <span>{isFollowed ? '已关注' : '关注'}</span>
+                          <span className="truncate">@{person.username}</span>
                         </button>
                       </MossTooltip>
-                    )}
-                    <ActivitySparkline7d values={person.activity_7d} />
+                    ) : null}
+
+                    <p className="m-0 mt-0.5 truncate text-[11.5px] leading-snug text-muted-foreground">
+                      {subtitle}
+                    </p>
                   </div>
                 </div>
 
-                {/* DM Protection Shield Badge for Non-Owner Colleagues */}
-                {isDmLocked && (
-                  <div className="flex items-center">
-                    <MossTooltip content="非 Owner 私信将被礼貌婉拒并引导至授权群组协作，绝不泄露内部状态">
+                {/* Top-Right Micro-Action Cluster */}
+                <div className="flex shrink-0 items-center gap-1">
+                  <MossTooltip content={isCopied ? '已复制 User ID' : '复制 User ID'}>
+                    <button
+                      type="button"
+                      data-slot="colleague-copy-id-btn"
+                      aria-label={`复制 ${person.name} 的 User ID`}
+                      onClick={() => handleCopyUserId(person)}
+                      className={[
+                        'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150',
+                        isCopied
+                          ? 'border-moss-border bg-moss-soft text-moss-ink opacity-100'
+                          : 'border-transparent bg-transparent text-muted-foreground opacity-0 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border hover:bg-surface-stage hover:text-foreground [@media(hover:none)]:opacity-100',
+                      ].join(' ')}
+                    >
+                      {isCopied ? (
+                        <RiCheckLine className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <RiIdCardLine className="size-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </MossTooltip>
+
+                  {person.is_owner ? (
+                    <MossTooltip content="唯一 Owner · 拥有最高管理与审批权限">
                       <span>
-                        <StatusPill tone="amber" size="xs">
-                          <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
-                          <span>私信已锁定 · 仅群组协作</span>
+                        <StatusPill tone="primary" size="xs">
+                          <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+                          <span>Owner</span>
                         </StatusPill>
                       </span>
                     </MossTooltip>
-                  </div>
-                )}
-
-                {/* Public Summary & Role / Last Seen */}
-                <div className="space-y-2">
-                  <p className="m-0 line-clamp-3 text-xs leading-relaxed text-muted-foreground">
-                    {person.public_summary || roleLine || '已从 Slack 工作区同步身份档案'}
-                  </p>
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-subtle">
-                    <span className="truncate font-mono text-[10.5px]">
-                      {roleLine || person.uid}
-                    </span>
-                    <MossTooltip content={`最近互动：${person.last_seen}`}>
-                      <span className="inline-flex shrink-0 items-center gap-1 font-mono tabular-nums">
-                        <RiTimeLine className="size-3" aria-hidden="true" />
-                        <span>{formatLastSeen(person.last_seen)}</span>
-                      </span>
+                  ) : onToggleFollow ? (
+                    <MossTooltip
+                      content={
+                        isFollowed
+                          ? '取消关注（不再在拓扑图中显示）'
+                          : '关注同事（在拓扑图中显示）'
+                      }
+                    >
+                      <button
+                        type="button"
+                        data-slot="colleague-follow-btn"
+                        aria-pressed={isFollowed}
+                        aria-label={isFollowed ? `取消关注 ${person.name}` : `关注 ${person.name}`}
+                        disabled={isTogglingFollow}
+                        onClick={() => void onToggleFollow(person, !isFollowed)}
+                        className={[
+                          'inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-[opacity,background-color,border-color,color] duration-150 disabled:cursor-not-allowed disabled:opacity-50',
+                          isFollowed
+                            ? 'border-amber-border/80 bg-amber-soft text-amber opacity-100 hover:border-amber'
+                            : 'border-transparent bg-transparent text-muted-foreground/70 opacity-45 delay-0 group-focus-within:opacity-100 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-amber-border/70 hover:bg-amber-soft/60 hover:text-amber [@media(hover:none)]:opacity-100',
+                        ].join(' ')}
+                      >
+                        {isFollowed ? (
+                          <RiStarFill className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <RiStarLine className="size-3.5" aria-hidden="true" />
+                        )}
+                      </button>
                     </MossTooltip>
-                  </div>
+                  ) : null}
                 </div>
+              </div>
 
-                {/* DOM-Absent Private Notes Envelope */}
-                <div className="mt-auto pt-1">
-                  {!person.has_private_notes ? (
-                    <div className="flex items-center justify-between rounded-[var(--r-control)] border border-border bg-surface-stage/70 px-3 py-2 text-[11.5px] text-subtle">
-                      <span className="inline-flex items-center gap-1.5">
-                        <RiLock2Line className="size-3.5 opacity-60" aria-hidden="true" />
-                        <span>无私密备注</span>
-                      </span>
-                      <span className="font-mono text-[10px] opacity-75">
-                        {person.is_owner ? 'Owner' : person.is_whitelisted ? '授权群组' : '仅归档'}
-                      </span>
-                    </div>
-                  ) : revealed && noteText !== null ? (
-                    <div
-                      data-slot="private-notes-revealed"
-                      className="space-y-2 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 p-3 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <MossTooltip content="本次拆封已自动写入 audit.jsonl">
-                          <span className="inline-flex items-center gap-1 font-semibold text-amber-ink">
-                            <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
-                            <span>私密备注</span>
-                          </span>
-                        </MossTooltip>
-                        <MossTooltip content="重新封存">
-                          <button
-                            type="button"
-                            aria-label="重新封存私密备注"
-                            onClick={() => handleResealNotes(person)}
-                            className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-amber-border bg-card px-2 text-[11px] font-semibold text-amber-ink transition-colors hover:bg-amber-soft"
-                          >
-                            <RiEyeOffLine className="size-3" aria-hidden="true" />
-                            <span>封存</span>
-                          </button>
-                        </MossTooltip>
-                      </div>
-                      <p className="m-0 leading-relaxed whitespace-pre-wrap text-foreground">
-                        {noteText}
-                      </p>
-                    </div>
-                  ) : (
-                    <div
-                      data-slot="private-notes-sealed"
-                      className="flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-dashed border-border-control bg-surface-stage/70 px-3 py-2"
-                    >
-                      <MossTooltip content="私密备注默认不入 DOM，拆封查看会记入审计">
-                        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
-                          <RiLock2Line className="size-3.5 text-moss" aria-hidden="true" />
-                          <span>已封存</span>
-                        </span>
-                      </MossTooltip>
-                      <MossTooltip content="拆封查看私密备注（自动计入审计）">
-                        <button
-                          type="button"
-                          disabled={isRevealing}
-                          onClick={() => void handleRevealNotes(person)}
-                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-primary-soft px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
-                        >
-                          <RiEyeLine className="size-3" aria-hidden="true" />
-                          <span>{isRevealing ? '拆封中…' : '拆封'}</span>
-                        </button>
-                      </MossTooltip>
-                    </div>
+              {/* Subtle 1-Line Footer */}
+              <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+                <div className="flex min-w-0 items-center gap-2">
+                  <MossTooltip content={`最近互动：${person.last_seen}`}>
+                    <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] text-subtle tabular-nums">
+                      <RiTimeLine className="size-3" aria-hidden="true" />
+                      <span>{formatLastSeen(person.last_seen)}</span>
+                    </span>
+                  </MossTooltip>
+                  {primaryChannel && (
+                    <span className="truncate font-mono text-[10.5px] text-subtle/85">
+                      {primaryChannel}
+                    </span>
                   )}
                 </div>
-              </article>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
+
+                {person.has_private_notes && (
+                  <MossTooltip content="拆封查看私密备注（默认不入 DOM，查看将计入审计）">
+                    <button
+                      type="button"
+                      data-slot="colleague-private-note-btn"
+                      onClick={() => void handleOpenPrivateNotes(person)}
+                      className="inline-flex h-5.5 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-border/80 bg-amber-soft/75 px-2 text-[10.5px] font-semibold text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft"
+                    >
+                      <RiLock2Line className="size-2.5 shrink-0" aria-hidden="true" />
+                      <span>拆封</span>
+                    </button>
+                  </MossTooltip>
+                )}
+              </div>
+            </article>
+          )
+        })}
+      </div>
+    )
+  }
 
   const renderChannelsTab = () => {
     if (filteredChannels.length === 0) {
+      const canReset = query.trim() !== '' || !joinedOnly
       return (
-        <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
+        <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--dl-card-shadow)]">
           <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-moss-border bg-moss-soft text-moss-ink">
             <RiHashtag className="size-5" aria-hidden="true" />
           </span>
@@ -778,16 +601,32 @@ export function ContactsDirectoryView({
             {slackDisconnected && channels.length === 0
               ? '尚未接入 Slack'
               : channels.length === 0
-                ? '暂无白名单群组频道'
-                : '没有匹配的频道'}
+                ? '暂无工作区群组'
+                : joinedOnly && query.trim() === ''
+                  ? '暂无已加入的群组'
+                  : '没有匹配的群组'}
           </h3>
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             {slackDisconnected && channels.length === 0
-              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接并配置白名单频道，接入后将同步频道 Topic、角色面具与隔离温池状态。'
+              ? '请先在桌面端 cc-moss › 设置 › Slack 完成连接，接入后将同步群组频道、成员与角色权限。'
               : channels.length === 0
-                ? `请在 Slack 邀请 ${botName} 入群或于桌面端配置频道白名单。`
-                : '可尝试清空搜索词重新查看。'}
+                ? `请在 Slack 邀请 ${botName} 加入群组后自动同步。`
+                : joinedOnly && query.trim() === ''
+                  ? `当前已开启「仅看已加入的群组」；可关闭筛选查看全部工作区群组，或在 Slack 邀请 ${botName} 入群。`
+                  : '可尝试清空搜索词或切换筛选条件重新查看。'}
           </p>
+          {canReset && (
+            <MossTooltip content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={onResetFilters}
+                className="mt-4 inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+          )}
         </div>
       )
     }
@@ -795,88 +634,270 @@ export function ContactsDirectoryView({
     return (
       <div
         data-slot="contacts-channels-wall"
-        className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
+        className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
       >
-        {filteredChannels.map((ch) => (
-          <article
-            key={ch.id}
-            data-slot="channel-topic-card"
-            className="larry-craft-card flex flex-col gap-3 p-4"
-          >
-            {/* Channel Name + Plane B Warm-Pool State */}
-            <div className="flex items-center justify-between gap-2">
-              <strong className="truncate text-[14.5px] font-semibold text-foreground">
-                {ch.name}
-              </strong>
-              {ch.warm_pool.active ? (
-                <MossTooltip content={`Plane B 隔离温池运行中 · 剩余 ${ch.warm_pool.remaining_min} 分钟`}>
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-moss-border bg-moss-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-moss-ink tabular-nums">
-                    <RiFireFill className="size-3" aria-hidden="true" />
-                    <span>{ch.warm_pool.remaining_min}m</span>
-                  </span>
-                </MossTooltip>
+        {filteredChannels.map((ch) => {
+          const isJoined = ch.is_member !== false
+          const ownerMissing = isJoined && ch.owner_in_channel === false
+          const channelMembersMap = new Map<string, ChannelMemberInfo>()
+          for (const m of ch.channel_members ?? []) {
+            channelMembersMap.set(m.uid, m)
+          }
+
+          const ownerInChannel: ChannelMemberInfo | null = ownerMissing
+            ? null
+            : (ch.channel_members ?? []).find(
+                (m) => m.is_owner || (data?.owner_uid && m.uid === data.owner_uid),
+              ) ?? globalOwner
+
+          const memberInfos = (ch.role_members ?? []).map((uid) =>
+            resolveChannelMember(uid, channelMembersMap, colleaguesMap),
+          )
+          const reviewerInfos = (ch.role_reviewers ?? []).map((uid) =>
+            resolveChannelMember(uid, channelMembersMap, colleaguesMap),
+          )
+
+          const topicText = ch.topic?.trim() || ''
+          const purposeText = ch.purpose?.trim() || ''
+          const summaryText = topicText || purposeText
+
+          return (
+            <article
+              key={ch.id}
+              data-slot="channel-topic-card"
+              data-joined={isJoined ? 'true' : 'false'}
+              data-active={ch.channel_active ? 'true' : 'false'}
+              className={[
+                'larry-craft-card flex flex-col gap-3 p-4',
+                !isJoined && 'border-dashed opacity-70',
+                ownerMissing && 'border-amber-border/75',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              {/* Card Header: Channel Name + Live State on Left, Owner Avatar + Member Count on Right */}
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <strong className="truncate text-[14.5px] leading-snug font-semibold text-foreground">
+                      {ch.name}
+                    </strong>
+                    {ch.is_private && (
+                      <MossTooltip content="私有频道">
+                        <span className="inline-flex shrink-0 text-muted-foreground">
+                          <RiLock2Line className="size-3.5" aria-hidden="true" />
+                        </span>
+                      </MossTooltip>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!isJoined ? (
+                      <StatusPill tone="neutral" size="xs">
+                        未入群
+                      </StatusPill>
+                    ) : ownerMissing ? (
+                      <MossTooltip content="Owner 尚未加入该群组，Bot 在群内将保持绝对静默">
+                        <span>
+                          <StatusPill tone="amber" size="xs">
+                            <RiErrorWarningLine className="size-2.5" aria-hidden="true" />
+                            <span>Owner 未在群 · 绝对静默</span>
+                          </StatusPill>
+                        </span>
+                      </MossTooltip>
+                    ) : ch.warm_pool.active ? (
+                      <MossTooltip
+                        content={`隔离温池运行中 · 剩余 ${ch.warm_pool.remaining_min} 分钟`}
+                      >
+                        <span>
+                          <StatusPill tone="moss" size="xs" dot pulse>
+                            活跃中 · {ch.warm_pool.remaining_min}m
+                          </StatusPill>
+                        </span>
+                      </MossTooltip>
+                    ) : (
+                      <MossTooltip content="按需待命 · 收到授权成员消息时自动唤醒">
+                        <span>
+                          <StatusPill tone="neutral" size="xs">
+                            待命
+                          </StatusPill>
+                        </span>
+                      </MossTooltip>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Dedicated Owner Spot + Member Count */}
+                <div className="flex shrink-0 flex-col items-end gap-1.5">
+                  <div className="flex items-center gap-2">
+                    {ownerMissing ? (
+                      <MossTooltip content="邀请 Owner 入群后即可激活本群协作">
+                        <span>
+                          <StatusPill tone="amber" size="xs">
+                            Owner 未入群
+                          </StatusPill>
+                        </span>
+                      </MossTooltip>
+                    ) : ownerInChannel ? (
+                      <MemberProfileTooltip
+                        member={ownerInChannel}
+                        caption="Owner · 频道主控者"
+                        side="top"
+                      >
+                        <span className="inline-flex cursor-default items-center">
+                          <MemberAvatar
+                            member={ownerInChannel}
+                            size="xs"
+                            ringClassName="ring-1 ring-primary/45 ring-offset-1 ring-offset-card"
+                          />
+                        </span>
+                      </MemberProfileTooltip>
+                    ) : null}
+
+                    <MossTooltip content={`频道总成员 ${ch.member_count} 人`}>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-subtle tabular-nums">
+                        <RiGroupLine className="size-3.5" aria-hidden="true" />
+                        <span>{ch.member_count} 人</span>
+                      </span>
+                    </MossTooltip>
+                  </div>
+                </div>
+              </div>
+
+              {/* Concise 1-2 Line Topic / Purpose (Zero Giant Empty Box) */}
+              {summaryText ? (
+                <p className="m-0 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                  {summaryText}
+                </p>
               ) : (
-                <MossTooltip content="Plane B 按需待命（收到群消息时自动启动隔离温池）">
-                  <span
-                    aria-label="按需待命"
-                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-border bg-surface-stage text-subtle"
-                  >
-                    <RiMoonClearLine className="size-3.5" aria-hidden="true" />
-                  </span>
-                </MossTooltip>
+                <p className="m-0 truncate text-[11.5px] text-subtle/75">暂无频道说明</p>
               )}
-            </div>
 
-            {/* Confidentiality & Plane B Isolation Badges */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <MossTooltip content="Prompt 严格防套话 + 代码出站层脱敏清洗本机路径、ULID 与内网 IP">
-                <span>
-                  <StatusPill tone="indigo" size="xs">
-                    <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
-                    <span>守口如瓶 · 防套话保密</span>
-                  </StatusPill>
-                </span>
-              </MossTooltip>
-              <StatusPill tone={ch.warm_pool.active ? 'moss' : 'neutral'} size="xs" dot={ch.warm_pool.active} pulse={ch.warm_pool.active}>
-                {ch.warm_pool.active ? 'Plane B 隔离运行' : 'Plane B 待命'}
-              </StatusPill>
-            </div>
+              {/* Role Rows or Not-Joined Banner */}
+              {!isJoined ? (
+                <div className="mt-auto flex items-center justify-between gap-2 rounded-[var(--r-control)] border border-dashed border-border-control bg-surface-stage/60 px-3 py-2.5 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <RiSlackLine className="size-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    <span>Bot 尚未加入此群组</span>
+                  </span>
+                  <span className="text-[11px] text-subtle">邀请入群后可配权限</span>
+                </div>
+              ) : (
+                <div className="mt-auto space-y-2">
+                  {/* Role Row 1: Member Collaborators */}
+                  <div
+                    data-slot="channel-role-row-member"
+                    className="group/role flex flex-col gap-2 rounded-[var(--r-control)] border border-moss-border/55 bg-moss-soft/35 px-3 py-2 transition-colors hover:border-moss-border hover:bg-moss-soft/65"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-moss-ink">
+                        <RiTeamLine className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>Member</span>
+                        <span className="font-normal text-muted-foreground">· 协作者</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-moss-ink/85 tabular-nums">
+                        {memberInfos.length}
+                      </span>
+                    </div>
 
-            {/* Framed TOPIC Highlight Box */}
-            <div className="rounded-[var(--r-control)] border border-primary-border/50 bg-surface-stage/60 p-3">
-              <div className="mb-1 text-[10px] font-bold tracking-wider text-primary-ink uppercase">
-                TOPIC
-              </div>
-              <div className="text-[12.5px] leading-relaxed text-foreground">
-                {ch.topic || '暂未设置频道 Topic'}
-              </div>
-            </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {memberInfos.map((m, i) => (
+                        <MemberProfileTooltip
+                          key={m.uid}
+                          member={m}
+                          caption="Member · 可协作处理工作事项"
+                        >
+                          <span className="inline-flex cursor-default">
+                            <MemberAvatar member={m} size="xs" idx={i} />
+                          </span>
+                        </MemberProfileTooltip>
+                      ))}
 
-            {/* Purpose */}
-            <p className="m-0 flex-1 text-xs leading-relaxed text-muted-foreground">
-              {ch.purpose || '暂未填写群用途'}
-            </p>
+                      <MossTooltip content={`配置 ${ch.name} 频道角色`}>
+                        <button
+                          type="button"
+                          data-slot="channel-role-add-member-btn"
+                          aria-label={`配置 ${ch.name} 的 Member 协作者`}
+                          onClick={() => setRoleModalChannelId(ch.id)}
+                          className={[
+                            'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-moss-border text-moss-ink transition-[opacity,border-color,background-color] duration-150 hover:border-moss hover:bg-moss-soft',
+                            memberInfos.length > 0
+                              ? 'opacity-0 delay-0 group-focus-within/role:opacity-100 group-hover/role:opacity-100 group-hover/role:delay-[120ms] [@media(hover:none)]:opacity-100'
+                              : 'opacity-70 delay-0 group-hover/role:opacity-100 group-hover/role:delay-[120ms]',
+                          ].join(' ')}
+                        >
+                          <RiAddLine className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </MossTooltip>
 
-            {/* Bottom Bar: Channel Role Mask + Member Count Icon */}
-            <div className="flex items-center justify-between gap-2 border-t border-border pt-2.5 text-[11.5px] text-muted-foreground">
-              <MossTooltip content="频道面具角色">
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <RiUserSmileLine className="size-3.5 shrink-0 text-indigo" aria-hidden="true" />
-                  <span className="truncate">{ch.role_mask || '默认面具'}</span>
-                </span>
-              </MossTooltip>
-              <MossTooltip content={`频道成员 ${ch.member_count} 人`}>
-                <span className="inline-flex shrink-0 items-center gap-1 font-mono text-subtle tabular-nums">
-                  <RiGroupLine className="size-3.5" aria-hidden="true" />
-                  <span>{ch.member_count}</span>
-                </span>
-              </MossTooltip>
-            </div>
-          </article>
-        ))}
+                      {memberInfos.length === 0 && (
+                        <span className="text-[11px] text-muted-foreground/80">添加协作者</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Role Row 2: Reviewer Read-Only */}
+                  <div
+                    data-slot="channel-role-row-reviewer"
+                    className="group/role flex flex-col gap-2 rounded-[var(--r-control)] border border-indigo-border/55 bg-indigo-soft/35 px-3 py-2 transition-colors hover:border-indigo-border hover:bg-indigo-soft/65"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-indigo-ink">
+                        <RiEyeLine className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>Reviewer</span>
+                        <span className="font-normal text-muted-foreground">· 只读查阅</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-indigo-ink/85 tabular-nums">
+                        {reviewerInfos.length}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {reviewerInfos.map((m, i) => (
+                        <MemberProfileTooltip
+                          key={m.uid}
+                          member={m}
+                          caption="Reviewer · 仅只读查阅沟通"
+                        >
+                          <span className="inline-flex cursor-default">
+                            <MemberAvatar member={m} size="xs" idx={i} />
+                          </span>
+                        </MemberProfileTooltip>
+                      ))}
+
+                      <MossTooltip content={`配置 ${ch.name} 频道角色`}>
+                        <button
+                          type="button"
+                          data-slot="channel-role-add-reviewer-btn"
+                          aria-label={`配置 ${ch.name} 的 Reviewer 只读查阅成员`}
+                          onClick={() => setRoleModalChannelId(ch.id)}
+                          className={[
+                            'inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-dashed border-indigo-border text-indigo-ink transition-[opacity,border-color,background-color] duration-150 hover:border-indigo hover:bg-indigo-soft',
+                            reviewerInfos.length > 0
+                              ? 'opacity-0 delay-0 group-focus-within/role:opacity-100 group-hover/role:opacity-100 group-hover/role:delay-[120ms] [@media(hover:none)]:opacity-100'
+                              : 'opacity-70 delay-0 group-hover/role:opacity-100 group-hover/role:delay-[120ms]',
+                          ].join(' ')}
+                        >
+                          <RiAddLine className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </MossTooltip>
+
+                      {reviewerInfos.length === 0 && (
+                        <span className="text-[11px] text-muted-foreground/80">添加只读成员</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </article>
+          )
+        })}
       </div>
     )
   }
+
+  const activeNoteText = noteModalPerson ? revealedNotes[noteModalPerson.uid] ?? null : null
+  const activeNoteLoading = noteModalPerson ? revealingUids.has(noteModalPerson.uid) : false
 
   return (
     <div className="space-y-3.5">
@@ -884,7 +905,7 @@ export function ContactsDirectoryView({
         <div
           role="status"
           data-slot="contacts-slack-off-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-card px-3.5 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-card px-3.5 py-2 text-xs text-muted-foreground shadow-[var(--dl-card-shadow)]"
         >
           <span className="inline-flex items-center gap-2">
             <RiSlackLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
@@ -899,7 +920,107 @@ export function ContactsDirectoryView({
           </StatusPill>
         </div>
       )}
+
       {tab === 'colleagues' ? renderColleaguesTab() : renderChannelsTab()}
+
+      {/* Private Notes Reveal Modal (DOM-absent until clicked, audited to audit.jsonl) */}
+      <DialogPrimitive.Root
+        open={Boolean(noteModalPerson)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setNoteModalPerson(null)
+        }}
+      >
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="larry-overlay-backdrop fixed inset-0 z-50 bg-[var(--mask-bg)] backdrop-blur-[4px]" />
+          <DialogPrimitive.Content
+            ref={noteModalContentRef}
+            tabIndex={-1}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault()
+              noteModalContentRef.current?.focus({ preventScroll: true })
+            }}
+            data-slot="private-notes-modal"
+            className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,480px)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[var(--r-panel)] border border-border-control bg-card text-foreground shadow-[var(--shadow-md)] outline-none"
+          >
+            {noteModalPerson && (
+              <>
+                <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <MemberAvatar member={noteModalPerson} size="sm" />
+                    <div className="min-w-0">
+                      <DialogPrimitive.Title className="truncate text-sm font-semibold text-foreground">
+                        {noteModalPerson.name} · 私密备注
+                      </DialogPrimitive.Title>
+                      <DialogPrimitive.Description className="m-0 text-[11px] text-muted-foreground">
+                        本次拆封查看已自动记入 audit.jsonl
+                      </DialogPrimitive.Description>
+                    </div>
+                  </div>
+                  <DialogPrimitive.Close asChild>
+                    <button
+                      type="button"
+                      aria-label="关闭私密备注弹窗"
+                      className="inline-flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                    >
+                      <RiCloseLine className="size-4" aria-hidden="true" />
+                    </button>
+                  </DialogPrimitive.Close>
+                </div>
+
+                <div className="max-h-72 overflow-y-auto overscroll-contain bg-background/50 p-4">
+                  {activeNoteLoading ? (
+                    <div className="larry-shimmer h-20 rounded-[var(--r-control)]" />
+                  ) : (
+                    <div
+                      data-slot="private-notes-revealed"
+                      className="space-y-2 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 p-3.5 text-xs"
+                    >
+                      <div className="inline-flex items-center gap-1.5 font-semibold text-amber-ink">
+                        <RiShieldCheckLine className="size-3.5" aria-hidden="true" />
+                        <span>Owner 专属私密备注</span>
+                      </div>
+                      <p className="m-0 leading-relaxed whitespace-pre-wrap text-foreground">
+                        {activeNoteText ?? '正在加载私密备注…'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-border bg-card px-4 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleResealNotes(noteModalPerson)}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-3 text-xs font-semibold text-amber-ink transition-colors hover:border-amber"
+                  >
+                    <RiEyeOffLine className="size-3.5" aria-hidden="true" />
+                    <span>重新封存</span>
+                  </button>
+                  <DialogPrimitive.Close asChild>
+                    <button
+                      type="button"
+                      className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border-control bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-stage"
+                    >
+                      关闭
+                    </button>
+                  </DialogPrimitive.Close>
+                </div>
+              </>
+            )}
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
+
+      {/* Channel Role Drag-and-Drop Modal */}
+      <ChannelRoleModal
+        channel={activeRoleModalChannel}
+        colleagues={colleagues}
+        ownerUid={data?.owner_uid}
+        open={Boolean(activeRoleModalChannel)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setRoleModalChannelId(null)
+        }}
+        onSave={handleSaveRolesInternal}
+      />
     </div>
   )
 }
@@ -910,17 +1031,12 @@ export interface ContactsPageProps {
 
 /**
  * Legacy standalone ContactsPage kept intact for backwards compatibility;
- * primary navigation now uses TeamPage (`/team`).
+ * primary navigation uses TeamPage (`/team`).
  */
 export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) {
   const [tab, setTab] = usePersistedState<ContactsTab>('contacts.tab', 'colleagues', {
     validate: isContactsTab,
   })
-  const [accessFilter, setAccessFilter] = usePersistedState<ContactsAccessFilter>(
-    'team.contacts.accessFilter',
-    'all',
-    { validate: isContactsAccessFilter },
-  )
   const [kindFilter, setKindFilter] = usePersistedState<ContactsKindFilter>(
     'team.contacts.kindFilter',
     'all',
@@ -929,6 +1045,11 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
   const [followedOnly, setFollowedOnly] = usePersistedState<boolean>(
     'team.contacts.followedOnly',
     false,
+    { validate: isBoolean },
+  )
+  const [joinedOnly, setJoinedOnly] = usePersistedState<boolean>(
+    'team.channels.joinedOnly',
+    true,
     { validate: isBoolean },
   )
   const [query, setQuery] = useState('')
@@ -984,44 +1105,46 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
   const channels = useMemo(() => data?.channels ?? [], [data?.channels])
   const workspaceName = data?.slack_team ?? null
 
-  const accessCounts = useMemo(() => {
-    let owner = 0
-    let whitelisted = 0
-    let roster = 0
+  const kindCounts = useMemo(() => {
+    let human = 0
+    let agent = 0
     for (const c of colleagues) {
-      if (c.is_owner) owner += 1
-      if (c.is_whitelisted) whitelisted += 1
-      else roster += 1
+      if (c.member_kind === 'agent') agent += 1
+      else human += 1
     }
-    return { all: colleagues.length, owner, whitelisted, roster }
+    return { all: colleagues.length, human, agent }
   }, [colleagues])
 
-  const accessOptions: readonly FacetedFilterOption<ContactsAccessFilter>[] = useMemo(
+  const kindOptions: readonly FacetedFilterOption<ContactsKindFilter>[] = useMemo(
     () => [
-      { value: 'all', label: '全部成员', count: accessCounts.all },
-      { value: 'owner', label: 'Owner', dotColor: 'var(--primary)', count: accessCounts.owner },
+      { value: 'all', label: '全部成员', count: kindCounts.all },
       {
-        value: 'whitelisted',
-        label: '白名单授权',
-        dotColor: 'var(--moss)',
-        count: accessCounts.whitelisted,
+        value: 'human',
+        label: '真人同事',
+        icon: <RiUserLine className="size-3.5 shrink-0 text-moss-ink" aria-hidden="true" />,
+        count: kindCounts.human,
       },
       {
-        value: 'roster',
-        label: '仅工作区归档',
-        dotColor: 'var(--subtle)',
-        count: accessCounts.roster,
+        value: 'agent',
+        label: 'Agent 同事',
+        icon: <RiRobot2Line className="size-3.5 shrink-0 text-indigo-ink" aria-hidden="true" />,
+        count: kindCounts.agent,
       },
     ],
-    [accessCounts],
+    [kindCounts],
+  )
+
+  const visibleChannelsCount = useMemo(
+    () => (joinedOnly ? channels.filter((c) => c.is_member !== false).length : channels.length),
+    [channels, joinedOnly],
   )
 
   const tabs: readonly AdaptiveTabItem<ContactsTab>[] = useMemo(
     () => [
-      { value: 'colleagues', label: '同事名片', count: colleagues.length, icon: RiTeamLine },
-      { value: 'channels', label: '群组频道', count: channels.length, icon: RiHashtag },
+      { value: 'colleagues', label: '通讯录', count: colleagues.length, icon: RiTeamLine },
+      { value: 'channels', label: '群组', count: visibleChannelsCount, icon: RiHashtag },
     ],
-    [colleagues.length, channels.length],
+    [colleagues.length, visibleChannelsCount],
   )
 
   const headerCenter = useMemo(
@@ -1035,7 +1158,7 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
         onChange={setTab}
       />
     ),
-    [tabs, tab],
+    [tabs, tab, setTab],
   )
 
   const handleToggleFollow = useCallback(
@@ -1097,33 +1220,120 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
     [],
   )
 
+  const handleSaveChannelRoles = useCallback(
+    async (channelId: string, payload: ChannelRolesInput) => {
+      try {
+        const res = await api.setChannelRoles(channelId, payload)
+        if (!mountedRef.current) return
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                channels: prev.channels.map((ch) =>
+                  ch.id === channelId
+                    ? {
+                        ...ch,
+                        role_members: res.members,
+                        role_reviewers: res.reviewers,
+                      }
+                    : ch,
+                ),
+              }
+            : prev,
+        )
+        toast.success('已保存频道对话权限配置')
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '保存频道权限配置失败')
+        throw err
+      }
+    },
+    [],
+  )
+
   const hasActiveFilters =
-    (tab === 'colleagues' && (accessFilter !== 'all' || kindFilter !== 'all' || followedOnly)) ||
+    (tab === 'colleagues' && (kindFilter !== 'all' || followedOnly)) ||
+    (tab === 'channels' && !joinedOnly) ||
     query.trim() !== '' ||
     searchInput.draft.trim() !== ''
 
   const handleResetFilters = useCallback(() => {
-    setAccessFilter('all')
     setKindFilter('all')
     setFollowedOnly(false)
+    setJoinedOnly(true)
     searchInput.clear()
     setQuery('')
-  }, [setAccessFilter, setKindFilter, setFollowedOnly, searchInput])
+  }, [setKindFilter, setFollowedOnly, setJoinedOnly, searchInput])
 
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
         {tab === 'colleagues' && (
-          <FacetedFilter
-            compact="lit"
-            align="end"
-            label="权限"
-            value={accessFilter}
-            allValue="all"
-            onChange={setAccessFilter}
-            options={accessOptions}
-            icon={<RiShieldUserLine className="size-3.5 shrink-0" aria-hidden="true" />}
-          />
+          <>
+            <FacetedFilter
+              compact="lit"
+              align="end"
+              label="成员类型"
+              value={kindFilter}
+              allValue="all"
+              onChange={setKindFilter}
+              options={kindOptions}
+              icon={<RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
+            />
+
+            <MossTooltip
+              side="bottom"
+              content={followedOnly ? '显示全部成员' : '仅看已关注'}
+            >
+              <button
+                type="button"
+                data-slot="contacts-followed-filter"
+                aria-pressed={followedOnly}
+                aria-label={followedOnly ? '仅看已关注（点击显示全部成员）' : '仅看已关注'}
+                onClick={() => setFollowedOnly(!followedOnly)}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                  followedOnly
+                    ? 'border-amber-border bg-amber-soft text-amber shadow-2xs hover:border-amber'
+                    : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
+                ].join(' ')}
+              >
+                {followedOnly ? (
+                  <RiStarFill className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <RiStarLine className="size-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </MossTooltip>
+          </>
+        )}
+
+        {tab === 'channels' && (
+          <MossTooltip
+            side="bottom"
+            content={
+              joinedOnly ? '仅看已加入的群组（点击查看全部）' : '已显示全部工作区群组'
+            }
+          >
+            <button
+              type="button"
+              data-slot="channels-joined-filter"
+              aria-pressed={joinedOnly}
+              aria-label={joinedOnly ? '仅看已加入的群组' : '已显示全部工作区群组'}
+              onClick={() => setJoinedOnly(!joinedOnly)}
+              className={[
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                joinedOnly
+                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+              ].join(' ')}
+            >
+              {joinedOnly ? (
+                <RiChatCheckFill className="size-3.5" aria-hidden="true" />
+              ) : (
+                <RiChatCheckLine className="size-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </MossTooltip>
         )}
 
         <HeaderSearch
@@ -1131,7 +1341,7 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           value={searchInput.draft}
           onChange={searchInput.setValue}
           onSubmit={searchInput.commitNow}
-          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、ID…' : '搜索频道、Topic…'}
+          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、岗位…' : '搜索群组、成员、简介…'}
           className="w-auto md:w-48 lg:w-56"
         />
 
@@ -1152,8 +1362,8 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           side="bottom"
           content={
             tab === 'colleagues'
-              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 成员头像与身份；非 Owner 私信已锁定，私密备注默认封存不入 DOM。`
-              : '实时同步白名单频道的 Topic、群用途、Plane B 隔离温池状态与守口如瓶保密边界。'
+              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 真人/Agent 同事档案；私密备注默认封存不入 DOM。`
+              : '配置每个群组的 Member（协作者）与 Reviewer（只读查阅）权限；未分配角色的成员默认静默。'
           }
         >
           <span
@@ -1168,9 +1378,13 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
     ),
     [
       tab,
-      accessFilter,
-      setAccessFilter,
-      accessOptions,
+      kindFilter,
+      setKindFilter,
+      kindOptions,
+      followedOnly,
+      setFollowedOnly,
+      joinedOnly,
+      setJoinedOnly,
       searchInput,
       hasActiveFilters,
       handleResetFilters,
@@ -1195,15 +1409,14 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
         data={data}
         loading={loading}
         error={error}
-        accessFilter={accessFilter}
         kindFilter={kindFilter}
         followedOnly={followedOnly}
+        joinedOnly={joinedOnly}
         query={query}
         onReload={load}
         onResetFilters={handleResetFilters}
-        onKindFilterChange={setKindFilter}
-        onFollowedOnlyChange={setFollowedOnly}
         onToggleFollow={handleToggleFollow}
+        onSaveChannelRoles={handleSaveChannelRoles}
         followingUids={followingUids}
         sealEpoch={sealEpoch}
       />

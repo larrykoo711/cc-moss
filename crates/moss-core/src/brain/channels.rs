@@ -30,6 +30,15 @@ pub struct ChannelMeta {
     pub is_member: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_members: Option<u64>,
+    /// Synced Slack channel member user IDs from `conversations.members`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_ids: Vec<String>,
+    /// Owner-assigned `member` role user IDs (authorized work collaborators in this channel).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_members: Vec<String>,
+    /// Owner-assigned `reviewer` role user IDs (read-only Q&A / data consultation in this channel).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_reviewers: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -58,6 +67,39 @@ pub fn upsert_channel_meta(home: &Path, meta: &ChannelMeta) -> Result<PathBuf> {
     }
     if let Some(n) = meta.num_members {
         out.push_str(&format!("num_members: {n}\n"));
+    }
+    let clean_uids = |list: &[String]| -> Vec<String> {
+        let mut dedup = Vec::new();
+        for raw in list {
+            let trimmed = raw.trim();
+            if crate::brain::validate_user_id(trimmed).is_ok()
+                && !dedup.iter().any(|u: &String| u == trimmed)
+            {
+                dedup.push(trimmed.to_string());
+            }
+        }
+        dedup
+    };
+    let member_ids = clean_uids(&meta.member_ids);
+    let role_members = clean_uids(&meta.role_members);
+    let role_reviewers = clean_uids(&meta.role_reviewers);
+    if !member_ids.is_empty() {
+        out.push_str(&format!(
+            "member_ids: {}\n",
+            yaml_scalar(&member_ids.join(","))
+        ));
+    }
+    if !role_members.is_empty() {
+        out.push_str(&format!(
+            "role_members: {}\n",
+            yaml_scalar(&role_members.join(","))
+        ));
+    }
+    if !role_reviewers.is_empty() {
+        out.push_str(&format!(
+            "role_reviewers: {}\n",
+            yaml_scalar(&role_reviewers.join(","))
+        ));
     }
     if let Some(ref t) = topic {
         out.push_str(&format!("topic: {}\n", yaml_scalar(t)));
@@ -175,6 +217,23 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
         .get("num_members")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or(bullet_members);
+    let parse_uid_csv = |key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(raw_csv) = fm.get(key) {
+            for part in raw_csv.split(',') {
+                let uid = part.trim();
+                if crate::brain::validate_user_id(uid).is_ok()
+                    && !out.iter().any(|existing: &String| existing == uid)
+                {
+                    out.push(uid.to_string());
+                }
+            }
+        }
+        out
+    };
+    let member_ids = parse_uid_csv("member_ids");
+    let role_members = parse_uid_csv("role_members");
+    let role_reviewers = parse_uid_csv("role_reviewers");
     let updated_at = fm
         .updated_at
         .as_deref()
@@ -190,8 +249,59 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
         is_private,
         is_member,
         num_members,
+        member_ids,
+        role_members,
+        role_reviewers,
         updated_at,
     }
+}
+
+/// Atomically update a channel's Owner-assigned RBAC lists (`role_members` and
+/// `role_reviewers`) in `channels/<cid>.md`, preserving all other synced metadata.
+/// Enforces valid Slack user IDs, removes any Owner UID (Owner is implicit), and
+/// enforces mutual exclusivity (`members` takes precedence if duplicated).
+pub fn upsert_channel_roles(
+    home: &Path,
+    channel_id: &str,
+    members: &[String],
+    reviewers: &[String],
+    owner_uid: Option<&str>,
+) -> Result<ChannelMeta> {
+    let cid = validate_channel_id(channel_id)?;
+    let owner = owner_uid.map(str::trim).filter(|s| !s.is_empty());
+    let mut clean_members = Vec::new();
+    for raw in members {
+        let uid = crate::brain::validate_user_id(raw.trim())?;
+        if owner == Some(uid) {
+            continue;
+        }
+        if !clean_members.iter().any(|u: &String| u == uid) {
+            clean_members.push(uid.to_string());
+        }
+    }
+    let mut clean_reviewers = Vec::new();
+    for raw in reviewers {
+        let uid = crate::brain::validate_user_id(raw.trim())?;
+        if owner == Some(uid) || clean_members.iter().any(|u| u == uid) {
+            continue;
+        }
+        if !clean_reviewers.iter().any(|u: &String| u == uid) {
+            clean_reviewers.push(uid.to_string());
+        }
+    }
+
+    let mut meta =
+        get_channel_meta(home, cid, &CallerScope::OwnerPrivate)?.unwrap_or_else(|| ChannelMeta {
+            channel_id: cid.to_string(),
+            name: cid.to_string(),
+            updated_at: rfc3339(now_ms()),
+            ..ChannelMeta::default()
+        });
+    meta.role_members = clean_members;
+    meta.role_reviewers = clean_reviewers;
+    meta.updated_at = rfc3339(now_ms());
+    upsert_channel_meta(home, &meta)?;
+    Ok(meta)
 }
 
 fn clean_single_line(raw: &str) -> Option<String> {
@@ -229,6 +339,9 @@ mod tests {
             is_private: false,
             is_member: Some(true),
             num_members: Some(24),
+            member_ids: vec!["U0OWNER0001".into(), "U0MEMBR0002".into()],
+            role_members: vec!["U0MEMBR0002".into()],
+            role_reviewers: Vec::new(),
             updated_at: "2026-12-06T12:00:00Z".into(),
         };
 
@@ -261,7 +374,8 @@ mod tests {
             is_private: false,
             is_member: Some(true),
             num_members: Some(12),
-            updated_at: "2026-12-06T12:00:00Z".into(),
+            updated_at: "2026-12-06T10:00:00Z".into(),
+            ..ChannelMeta::default()
         };
         let c2_meta = ChannelMeta {
             channel_id: "G0999999999".into(),
@@ -271,7 +385,8 @@ mod tests {
             is_private: true,
             is_member: Some(false),
             num_members: Some(4),
-            updated_at: "2026-12-06T12:00:00Z".into(),
+            updated_at: "2026-12-06T10:00:00Z".into(),
+            ..ChannelMeta::default()
         };
 
         brain.upsert_channel_meta(&c1_meta).unwrap();
