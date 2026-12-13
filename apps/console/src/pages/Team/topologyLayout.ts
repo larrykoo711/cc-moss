@@ -55,14 +55,79 @@ export function isSessionRecentlyActive(session: TeamSessionNode, nowMs: number 
   )
 }
 
+export interface SquadTheme {
+  id: 'indigo' | 'amber' | 'teal' | 'violet' | 'sky' | 'rose'
+  /** Base accent CSS color (used with color-mix for tray tint, header, border & MiniMap). */
+  accent: string
+  /** High-contrast foreground text color for badges & icon tiles. */
+  ink: string
+  /** Muted MiniMap fill so containers stay low-contrast and architectural. */
+  minimapFill: string
+  /** Muted MiniMap border. */
+  minimapStroke: string
+}
+
+const SQUAD_THEME_PALETTE: readonly SquadTheme[] = [
+  {
+    id: 'indigo',
+    accent: '#4F6EF7',
+    ink: '#3651D4',
+    minimapFill: 'color-mix(in oklab, #4F6EF7 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #4F6EF7 34%, var(--border))',
+  },
+  {
+    id: 'amber',
+    accent: '#D97706',
+    ink: '#B45309',
+    minimapFill: 'color-mix(in oklab, #D97706 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #D97706 34%, var(--border))',
+  },
+  {
+    id: 'teal',
+    accent: '#0D9488',
+    ink: '#0F766E',
+    minimapFill: 'color-mix(in oklab, #0D9488 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #0D9488 34%, var(--border))',
+  },
+  {
+    id: 'violet',
+    accent: '#7C3AED',
+    ink: '#6D28D9',
+    minimapFill: 'color-mix(in oklab, #7C3AED 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #7C3AED 34%, var(--border))',
+  },
+  {
+    id: 'sky',
+    accent: '#0284C7',
+    ink: '#0369A1',
+    minimapFill: 'color-mix(in oklab, #0284C7 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #0284C7 34%, var(--border))',
+  },
+  {
+    id: 'rose',
+    accent: '#E11D48',
+    ink: '#BE123C',
+    minimapFill: 'color-mix(in oklab, #E11D48 10%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, #E11D48 34%, var(--border))',
+  },
+]
+
+export function pickSquadTheme(index: number): SquadTheme {
+  return SQUAD_THEME_PALETTE[index % SQUAD_THEME_PALETTE.length]!
+}
+
 export interface DirectFleetNodeData extends Record<string, unknown> {
   kind: 'directFleet'
   squadTitle: string
+  groupName: string
+  squadTheme: SquadTheme
   managerName: string
   count: number
   leaderCount: number
   busyCount: number
   runningCount: number
+  attentionCount: number
+  interruptedCount: number
   highlighted: boolean
   dimmed: boolean
 }
@@ -105,8 +170,8 @@ export type TopologyNode = Node<TopologyNodeData>
 export const NODE_DIMENSIONS = {
   owner: { width: 240, height: 78 },
   moss: { width: 280, height: 112 },
-  session: { width: 274, height: 168 },
-  directFleet: { width: 320, height: 50 },
+  session: { width: 280, height: 158 },
+  directFleet: { width: 320, height: 52 },
   orphanPool: { width: 320, height: 54 },
   slackChannel: { width: 236, height: 96 },
   slackColleague: { width: 216, height: 78 },
@@ -540,6 +605,8 @@ export function buildTopologyGraph({
       busyCount: number
       runningCount: number
       leaderCount: number
+      attentionCount: number
+      interruptedCount: number
       placements: BuiltSquadPlacement[]
       internalEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }>
     }
@@ -581,6 +648,10 @@ export function buildTopologyGraph({
         const leaderCount = members.filter(
           (s) => (s.org_role ?? '').toLowerCase() === 'leader',
         ).length
+        const attentionCount = members.filter(
+          (s) => s.status === 'running' && Boolean(s.attention),
+        ).length
+        const interruptedCount = members.filter((s) => s.status === 'interrupted').length
 
         if (isSingle) {
           return {
@@ -592,6 +663,8 @@ export function buildTopologyGraph({
             busyCount,
             runningCount,
             leaderCount,
+            attentionCount,
+            interruptedCount,
             placements: [{ session: members[0]!, relX: 0, relY: 0 }],
             internalEdges,
           }
@@ -704,6 +777,8 @@ export function buildTopologyGraph({
           busyCount,
           runningCount,
           leaderCount,
+          attentionCount,
+          interruptedCount,
           placements,
           internalEdges,
         }
@@ -744,6 +819,7 @@ export function buildTopologyGraph({
         : cursorY + SECTION_GAP_Y + 14
 
     let rowTopY = minRowTopY
+    let squadThemeCursor = 0
     for (const row of squadRows) {
       const totalRowW =
         row.reduce((sum, sq) => sum + sq.boxW, 0) + Math.max(0, row.length - 1) * SQUAD_GAP_X
@@ -752,6 +828,7 @@ export function buildTopologyGraph({
 
       for (const sq of row) {
         const anyBusy = sq.busyCount > 0
+        const squadTheme = pickSquadTheme(squadThemeCursor++)
         if (sq.isSingle) {
           const session = sq.members[0]!
           const id = sessionNodeId(session.slot_id)
@@ -770,18 +847,19 @@ export function buildTopologyGraph({
             sourceHandle: 'bottom',
             targetHandle: 'top',
             type: 'smoothstep',
+            pathOptions: { borderRadius: 14, offset: 28 },
             animated: anyBusy,
             style: {
-              stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              stroke: anyBusy ? 'var(--primary)' : squadTheme.accent,
               strokeWidth: anyBusy ? 2 : 1.5,
             },
             markerEnd: {
               type: MarkerType.ArrowClosed,
-              color: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              color: anyBusy ? 'var(--primary)' : squadTheme.accent,
               width: 13,
               height: 13,
             },
-          })
+          } as Edge)
         } else {
           const slug = sq.groupName.replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase()
           const fleetId = `direct-fleet:${slug}`
@@ -799,11 +877,15 @@ export function buildTopologyGraph({
             data: {
               kind: 'directFleet',
               squadTitle: `${sq.groupName} 编队`,
+              groupName: sq.groupName,
+              squadTheme,
               managerName: data.moss_kube.name || 'moss-kube',
               count: sq.members.length,
               leaderCount: sq.leaderCount,
               busyCount: sq.busyCount,
               runningCount: sq.runningCount,
+              attentionCount: sq.attentionCount,
+              interruptedCount: sq.interruptedCount,
               highlighted: false,
               dimmed: hasQuery && matchedNodeIds.length > 0,
             },
@@ -819,12 +901,12 @@ export function buildTopologyGraph({
             pathOptions: { borderRadius: 14, offset: 28 },
             animated: anyBusy,
             style: {
-              stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
-              strokeWidth: anyBusy ? 2 : 1.6,
+              stroke: squadTheme.accent,
+              strokeWidth: anyBusy ? 2.1 : 1.7,
             },
             markerEnd: {
               type: MarkerType.ArrowClosed,
-              color: anyBusy ? 'var(--primary)' : 'var(--moss)',
+              color: squadTheme.accent,
               width: 14,
               height: 14,
             },

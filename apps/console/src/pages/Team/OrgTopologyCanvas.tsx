@@ -71,24 +71,49 @@ const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
 function miniMapNodeColor(node: Node): string {
   switch (node.type) {
     case 'owner':
-      return 'var(--primary)'
+      return 'color-mix(in oklab, var(--primary) 55%, var(--card))'
     case 'moss':
-    case 'directFleet':
-      return 'var(--moss)'
+      return 'color-mix(in oklab, var(--moss) 55%, var(--card))'
+    case 'directFleet': {
+      const data = node.data as { squadTheme?: { minimapFill?: string } }
+      return data.squadTheme?.minimapFill ?? 'color-mix(in oklab, var(--muted-foreground) 12%, var(--card))'
+    }
     case 'orphanPool':
-      return 'var(--amber)'
+      return 'color-mix(in oklab, var(--amber) 12%, var(--card))'
     case 'slackChannel':
     case 'slackColleague':
-      return 'var(--indigo)'
+      return 'color-mix(in oklab, var(--indigo) 38%, var(--card))'
     case 'session': {
-      const data = node.data as { session?: { enrolled?: boolean; status?: string; busy?: boolean } }
-      if (!data.session?.enrolled) return 'var(--amber)'
-      if (data.session?.status === 'interrupted') return 'var(--crimson)'
-      if (data.session?.busy) return 'var(--primary)'
-      return 'var(--moss)'
+      const data = node.data as {
+        session?: { enrolled?: boolean; status?: string; busy?: boolean; attention?: string | null }
+      }
+      if (!data.session?.enrolled) return 'color-mix(in oklab, var(--amber) 45%, var(--card))'
+      if (data.session?.status === 'interrupted') return 'color-mix(in oklab, var(--crimson) 48%, var(--card))'
+      if (data.session?.attention) return 'color-mix(in oklab, var(--amber) 65%, var(--card))'
+      if (data.session?.busy) return 'color-mix(in oklab, var(--primary) 68%, var(--card))'
+      return 'color-mix(in oklab, var(--foreground) 18%, var(--card))'
     }
     default:
-      return 'var(--subtle)'
+      return 'color-mix(in oklab, var(--muted-foreground) 22%, var(--card))'
+  }
+}
+
+function miniMapNodeStrokeColor(node: Node): string {
+  switch (node.type) {
+    case 'directFleet': {
+      const data = node.data as { squadTheme?: { minimapStroke?: string } }
+      return data.squadTheme?.minimapStroke ?? 'var(--border-control)'
+    }
+    case 'orphanPool':
+      return 'var(--amber-border)'
+    case 'session': {
+      const data = node.data as { session?: { busy?: boolean; status?: string } }
+      if (data.session?.busy) return 'var(--primary)'
+      if (data.session?.status === 'interrupted') return 'var(--crimson-border)'
+      return 'var(--border-control)'
+    }
+    default:
+      return 'transparent'
   }
 }
 
@@ -369,8 +394,10 @@ function OrgTopologyCanvasInner({
             zoomable
             position="bottom-right"
             nodeColor={miniMapNodeColor}
-            nodeStrokeWidth={2}
-            className="!h-[108px] !w-[168px]"
+            nodeStrokeColor={miniMapNodeStrokeColor}
+            nodeStrokeWidth={1.5}
+            nodeBorderRadius={4}
+            className="!h-[98px] !w-[158px]"
           />
         </ReactFlow>
       </div>

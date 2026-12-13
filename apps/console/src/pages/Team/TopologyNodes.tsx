@@ -1,23 +1,28 @@
 import {
+  RiAlertLine,
   RiArrowDownLine,
   RiArrowLeftRightLine,
   RiArrowRightSLine,
   RiArrowUpLine,
+  RiCheckDoubleLine,
   RiFireFill,
-  RiFlashlightLine,
+  RiFlashlightFill,
+  RiFolder3Fill,
+  RiGitBranchLine,
   RiHashtag,
-  RiLayoutGrid2Line,
   RiLock2Line,
   RiMoonClearLine,
   RiRobot2Line,
   RiShieldCheckLine,
-  RiTimerLine,
+  RiTimeLine,
+  RiTimerFlashLine,
   RiUserAddLine,
   RiUserLine,
   RiVipCrownFill,
+  RiWifiOffLine,
 } from '@remixicon/react'
 import { Handle, Position, type NodeProps, type NodeTypes } from '@xyflow/react'
-import { memo, useState } from 'react'
+import { memo, useState, type CSSProperties } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { StatusPill } from '../../components/larry-ui'
@@ -200,62 +205,197 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   const roleText = roleLabel(session.org_role)
   const isLeader = (session.org_role ?? '').trim().toLowerCase() === 'leader'
   const isOrphan = !session.enrolled
+  const isInterrupted = session.status === 'interrupted'
+  const isClosed = session.status === 'closed'
+  const isAttention = session.status === 'running' && Boolean(session.attention)
+  const isBusy = session.status === 'running' && session.busy && !isAttention
+  const isIdle = session.status === 'running' && !session.busy && !isAttention
+
+  // 5-state visual tokens: unmistakable even when zoomed out to 45%
+  const visualState = isOrphan
+    ? 'orphan'
+    : isInterrupted || isClosed
+      ? 'interrupted'
+      : isAttention
+        ? 'attention'
+        : isBusy
+          ? 'busy'
+          : 'idle'
+
+  const cardSurfaceStyle: CSSProperties = (() => {
+    switch (visualState) {
+      case 'busy':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--primary) 5.5%, var(--card))',
+          borderColor: selected || highlighted ? 'var(--primary)' : 'color-mix(in oklab, var(--primary) 42%, var(--border))',
+          boxShadow: selected || highlighted
+            ? 'var(--shadow-hover)'
+            : '0 3px 12px -4px color-mix(in oklab, var(--primary) 24%, transparent), 0 0 0 1px color-mix(in oklab, var(--primary) 8%, transparent)',
+        }
+      case 'attention':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--amber) 7%, var(--card))',
+          borderColor: selected || highlighted ? 'var(--amber)' : 'color-mix(in oklab, var(--amber) 55%, var(--border))',
+          boxShadow: selected || highlighted
+            ? 'var(--shadow-hover)'
+            : '0 3px 12px -4px color-mix(in oklab, var(--amber) 28%, transparent)',
+        }
+      case 'interrupted':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--crimson) 4.5%, var(--surface-stage))',
+          borderColor: selected || highlighted ? 'var(--crimson)' : 'var(--crimson-border)',
+        }
+      case 'orphan':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--amber) 5.5%, var(--card))',
+          borderColor: selected || highlighted ? 'var(--amber)' : 'var(--amber-border)',
+        }
+      default:
+        return {
+          backgroundColor: 'var(--card)',
+          borderColor: selected || highlighted ? 'var(--primary)' : 'var(--border-control)',
+        }
+    }
+  })()
+
+  const railColor =
+    visualState === 'busy'
+      ? 'var(--primary)'
+      : visualState === 'attention'
+        ? 'var(--amber)'
+        : visualState === 'interrupted'
+          ? 'var(--crimson)'
+          : visualState === 'orphan'
+            ? 'var(--amber)'
+            : 'var(--moss)'
+
+  const hasTasks = Boolean(
+    session.active_tasks &&
+      (session.active_tasks.cron > 0 ||
+        session.active_tasks.background > 0 ||
+        session.active_tasks.subagent > 0),
+  )
 
   return (
     <div
       data-slot="topology-session-node"
       data-enrolled={session.enrolled ? 'true' : 'false'}
+      data-visual-state={visualState}
+      style={cardSurfaceStyle}
       className={[
-        'flex min-h-[164px] w-[274px] cursor-pointer flex-col rounded-[var(--r-card)] border px-3.5 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
-        isOrphan
-          ? 'border-dashed border-amber-border bg-amber-soft/35'
-          : isLeader
-            ? 'border-border border-t-2 border-t-indigo bg-card'
-            : 'border-border bg-card',
-        selected || highlighted
-          ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-hover)]'
-          : isOrphan
-            ? 'hover:border-amber'
-            : 'hover:border-primary-border',
-        !statusInfo.live && !selected && !highlighted && 'opacity-75',
-        dimmed && 'opacity-35',
+        'group relative flex min-h-[156px] w-[280px] cursor-pointer flex-col overflow-hidden rounded-[var(--r-card)] border pl-4 pr-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        isOrphan || isInterrupted ? 'border-dashed' : 'border-solid',
+        selected || highlighted ? 'ring-2 ring-primary/25' : 'hover:shadow-[var(--shadow-hover)]',
+        (isInterrupted || isClosed) && !selected && !highlighted && 'opacity-82 saturate-[0.82]',
+        dimmed && 'opacity-30',
       ]
         .filter(Boolean)
         .join(' ')}
     >
+      {/* Left semantic status rail with GPU micro-motion for busy / attention */}
+      <span
+        aria-hidden="true"
+        style={{ backgroundColor: railColor }}
+        className={[
+          'pointer-events-none absolute inset-y-0 left-0 w-[4px] overflow-hidden',
+          isAttention && 'moss-attention-pulse',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        {isBusy && <span className="moss-busy-rail-glow" />}
+      </span>
+
       <Handle type="target" position={Position.Top} id="top" />
       <Handle type="target" position={Position.Left} id="peer-left" />
       <Handle type="source" position={Position.Right} id="peer-right" />
 
-      {/* Top Row: Agent Icon + Session Name + Live StatusPill */}
+      {/* Top Row: Agent Tile (with Leader Crown) + Session Name + Distinct Live State Indicator */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <AgentIcon agent={session.agent} size="sm" showTooltip={false} />
-          <span className="truncate text-[13.5px] font-semibold text-foreground">
-            {session.name}
-          </span>
+          <div className="relative shrink-0">
+            <span
+              className={[
+                'inline-flex size-7 items-center justify-center rounded-[7px] border',
+                isBusy
+                  ? 'border-primary-border bg-primary-soft/80'
+                  : isAttention
+                    ? 'border-amber-border bg-amber-soft/90'
+                    : isInterrupted
+                      ? 'border-crimson-border bg-crimson-soft/75'
+                      : isLeader
+                        ? 'border-indigo-border bg-indigo-soft/80'
+                        : 'border-border bg-surface-stage',
+              ].join(' ')}
+            >
+              <AgentIcon agent={session.agent} size="xs" showTooltip={false} />
+            </span>
+            {isLeader && (
+              <span
+                title="团队负责人 (Leader)"
+                className="absolute -top-1.5 -right-1.5 inline-flex size-4 items-center justify-center rounded-full border border-card bg-indigo text-primary-foreground shadow-xs"
+              >
+                <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+              </span>
+            )}
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">
+              {session.name}
+            </div>
+            <div className="mt-0.5 flex items-center gap-1">
+              {roleText && (
+                <span
+                  className={[
+                    'inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border px-1.5 py-0.2 text-[9.5px] font-semibold leading-tight',
+                    isLeader
+                      ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
+                      : 'border-border bg-surface-stage text-muted-foreground',
+                  ].join(' ')}
+                >
+                  <span>{roleText}</span>
+                </span>
+              )}
+              {session.team_group && (
+                <span className="max-w-[92px] truncate font-mono text-[9.5px] text-muted-foreground">
+                  {session.team_group}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
-        <StatusPill tone={statusInfo.tone} size="xs" dot pulse={statusInfo.pulse}>
-          {statusInfo.label}
-        </StatusPill>
+
+        {/* High-signal State Badge with micro-animation */}
+        <div className="shrink-0">
+          {isBusy ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+              <span className="moss-eq" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>忙碌</span>
+            </span>
+          ) : isAttention ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+              <RiAlertLine className="size-3 moss-task-live-icon" aria-hidden="true" />
+              <span>待确认</span>
+            </span>
+          ) : isInterrupted || isClosed ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-[10.5px] font-semibold text-crimson-ink">
+              <RiWifiOffLine className="size-3" aria-hidden="true" />
+              <span>{statusInfo.label}</span>
+            </span>
+          ) : (
+            <StatusPill tone="moss" size="xs" dot>
+              待命
+            </StatusPill>
+          )}
+        </div>
       </div>
 
-      {/* Middle Row: Role + Group + Prompt Sync / Quick Enroll */}
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-1">
-          {roleText && (
-            <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 text-[10px] font-semibold text-indigo-ink">
-              {isLeader && <RiVipCrownFill className="size-2.5 shrink-0" aria-hidden="true" />}
-              <span>{roleText}</span>
-            </span>
-          )}
-          {session.team_group && (
-            <span className="max-w-[108px] truncate rounded-[var(--r-chip)] bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-              {session.team_group}
-            </span>
-          )}
-        </div>
-
+      {/* Middle Zone: Enrollment/Sync Pill + Live Workload Strip (Background / Cron / Subagent) */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
         {isOrphan ? (
           <button
             type="button"
@@ -268,46 +408,47 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             className="nodrag nopan inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border border-amber-border bg-card px-2 text-[10px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
           >
             <RiUserAddLine className="size-2.5" aria-hidden="true" />
-            <span>{enrolling ? '收编中…' : '收编'}</span>
+            <span>{enrolling ? '收编中…' : '收编入队'}</span>
           </button>
         ) : session.prompt_synced ? (
-          <StatusPill tone="moss" size="xs">
-            已入编
-          </StatusPill>
+          <span
+            title="组织任命书已同步至会话上下文"
+            className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-moss-border/70 bg-moss-soft/75 px-1.5 py-0.5 text-[10px] font-medium text-moss-ink"
+          >
+            <RiCheckDoubleLine className="size-2.5 shrink-0" aria-hidden="true" />
+            <span>已入编</span>
+          </span>
         ) : (
-          <span title="组织关系已在系统中实时生效；该会话上下文尚未刷新最新任命书，点开详情可「立即同步」，或在下次对话时自动加载">
-            <StatusPill tone="amber" size="xs">
-              待同步
-            </StatusPill>
+          <span
+            title="组织关系已实时生效；该会话上下文尚未加载最新任命书，点开详情可「立即同步」"
+            className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-amber-border bg-amber-soft px-1.5 py-0.5 text-[10px] font-semibold text-amber-ink"
+          >
+            <RiTimeLine className="size-2.5 shrink-0" aria-hidden="true" />
+            <span>待同步</span>
           </span>
         )}
-      </div>
 
-      {/* Active Background / Cron / Subagent Task Indicators */}
-      {session.active_tasks &&
-        (session.active_tasks.cron > 0 ||
-          session.active_tasks.background > 0 ||
-          session.active_tasks.subagent > 0) && (
+        {hasTasks && session.active_tasks && (
           <div
             data-slot="topology-session-active-tasks"
-            className="mt-1.5 flex flex-wrap items-center gap-1"
+            className="inline-flex flex-wrap items-center gap-1"
           >
-            {session.active_tasks.cron > 0 && (
-              <span
-                title={`${session.active_tasks.cron} 个定时任务运行中`}
-                className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-moss-border bg-moss-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-moss-ink"
-              >
-                <RiTimerLine className="size-2.5 shrink-0" aria-hidden="true" />
-                <span>定时 {session.active_tasks.cron}</span>
-              </span>
-            )}
             {session.active_tasks.background > 0 && (
               <span
                 title={`${session.active_tasks.background} 个后台任务运行中`}
                 className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-primary-border bg-primary-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-primary-ink"
               >
-                <RiFlashlightLine className="size-2.5 shrink-0" aria-hidden="true" />
+                <RiFlashlightFill className="size-2.5 shrink-0 moss-task-live-icon" aria-hidden="true" />
                 <span>后台 {session.active_tasks.background}</span>
+              </span>
+            )}
+            {session.active_tasks.cron > 0 && (
+              <span
+                title={`${session.active_tasks.cron} 个定时任务运行中`}
+                className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-moss-border bg-moss-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-moss-ink"
+              >
+                <RiTimerFlashLine className="size-2.5 shrink-0 moss-task-live-icon" aria-hidden="true" />
+                <span>定时 {session.active_tasks.cron}</span>
               </span>
             )}
             {session.active_tasks.subagent > 0 && (
@@ -315,25 +456,34 @@ export const SessionAgentNode = memo(function SessionAgentNode({
                 title={`${session.active_tasks.subagent} 个子任务运行中`}
                 className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border border-indigo-border bg-indigo-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-indigo-ink"
               >
-                <RiLayoutGrid2Line className="size-2.5 shrink-0" aria-hidden="true" />
+                <RiGitBranchLine className="size-2.5 shrink-0" aria-hidden="true" />
                 <span>子任务 {session.active_tasks.subagent}</span>
               </span>
             )}
           </div>
         )}
+      </div>
 
-      {/* Attention banner (if waiting for user) */}
-      {session.attention && (
-        <div className="mt-1.5 truncate rounded-[var(--r-micro)] border border-amber-border/70 bg-amber-soft/75 px-2 py-0.5 text-[10.5px] font-medium text-amber-ink">
-          {session.attention}
+      {/* Attention Callout Banner (when waiting for owner approval / answer) */}
+      {isAttention && session.attention && (
+        <div className="mt-1.5 flex items-center gap-1.5 truncate rounded-[var(--r-micro)] border border-amber-border bg-amber-soft px-2 py-0.5 text-[10.5px] font-semibold text-amber-ink">
+          <RiAlertLine className="size-3 shrink-0" aria-hidden="true" />
+          <span className="truncate">{session.attention}</span>
+        </div>
+      )}
+
+      {/* Subtle Idle Activity Hint if no tasks & no attention so card feels balanced */}
+      {isIdle && !hasTasks && !isOrphan && (
+        <div className="mt-1.5 text-[10px] text-subtle/80">
+          就绪待命 · 点击查看详情或派活
         </div>
       )}
 
       {/* Compact Relation Footer: ↑ Parent · ↔ N Peer · ↓ M Sub */}
-      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/80 pt-2 text-[10.5px] text-muted-foreground">
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/75 pt-2 text-[10.5px] text-muted-foreground">
         <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
           <RiArrowUpLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
-          <span className="truncate">{parentLabel}</span>
+          <span className="truncate font-medium">{parentLabel}</span>
         </span>
         <span className="inline-flex shrink-0 items-center gap-2 font-mono tabular-nums">
           <span className="inline-flex items-center gap-0.5">
@@ -494,49 +644,115 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
 export const DirectFleetNode = memo(function DirectFleetNode({
   data,
 }: NodeProps & { data: DirectFleetNodeData }) {
-  const { squadTitle, count, leaderCount, busyCount, runningCount, dimmed } = data
+  const {
+    squadTitle,
+    squadTheme,
+    count,
+    leaderCount,
+    busyCount,
+    runningCount,
+    attentionCount,
+    interruptedCount,
+    dimmed,
+  } = data
+
+  const accent = squadTheme?.accent ?? 'var(--moss)'
+  const trayStyle: CSSProperties = {
+    backgroundColor: `color-mix(in oklab, ${accent} 5.5%, var(--shell-inset-surface, #f2f3f5))`,
+    borderColor: `color-mix(in oklab, ${accent} 34%, var(--border))`,
+    boxShadow: `0 6px 24px -10px color-mix(in oklab, ${accent} 22%, rgb(17 19 24 / 0.14)), inset 0 1px 0 rgb(255 255 255 / 0.55)`,
+  }
+  const headerStyle: CSSProperties = {
+    backgroundColor: `color-mix(in oklab, ${accent} 11%, var(--card))`,
+    borderBottomColor: `color-mix(in oklab, ${accent} 24%, var(--border))`,
+  }
+  const badgeStyle: CSSProperties = {
+    backgroundColor: accent,
+    color: '#ffffff',
+  }
+  const countPillStyle: CSSProperties = {
+    borderColor: `color-mix(in oklab, ${accent} 32%, var(--border))`,
+    color: squadTheme?.ink ?? 'var(--foreground)',
+  }
+
   return (
     <div
       data-slot="topology-direct-fleet-node"
+      data-squad-theme={squadTheme?.id ?? 'moss'}
+      style={trayStyle}
       className={[
-        'h-full w-full rounded-[var(--r-panel)] border border-moss-border/75 bg-moss-soft/15 transition-opacity duration-150',
-        dimmed && 'opacity-35',
+        'relative h-full w-full overflow-hidden rounded-[var(--r-panel)] border-[1.5px] transition-opacity duration-150',
+        dimmed && 'opacity-30',
       ]
         .filter(Boolean)
         .join(' ')}
     >
+      {/* Top 3px Squad Identity Accent Bar */}
+      <span
+        aria-hidden="true"
+        style={{ backgroundColor: accent }}
+        className="pointer-events-none absolute inset-x-0 top-0 h-[3px]"
+      />
+
       <Handle
         id="top"
         type="target"
         position={Position.Top}
-        className="!size-2 !border-card !bg-moss"
+        style={{ backgroundColor: accent }}
+        className="!size-2 !border-card"
       />
-      <div className="flex h-[50px] items-center justify-between gap-3 border-b border-moss-border/60 bg-moss-soft/35 px-4 rounded-t-[var(--r-panel)]">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-moss-border bg-card text-moss-ink">
-            <RiLayoutGrid2Line className="size-3.5" aria-hidden="true" />
+
+      <div
+        style={headerStyle}
+        className="flex h-[52px] items-center justify-between gap-3 border-b px-4 pt-[2px]"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span
+            style={badgeStyle}
+            className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[7px] shadow-xs"
+          >
+            <RiFolder3Fill className="size-3.5" aria-hidden="true" />
           </span>
-          <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-foreground">
+          <div className="flex min-w-0 items-center gap-2 text-[13px] font-bold tracking-[-0.01em] text-foreground">
             <span className="truncate">{squadTitle}</span>
-            <span className="inline-flex items-center rounded-full border border-moss-border bg-card px-2 py-0.2 font-mono text-[10.5px] font-semibold tabular-nums text-moss-ink">
+            <span
+              style={countPillStyle}
+              className="inline-flex items-center rounded-full border bg-card px-2 py-0.2 font-mono text-[10.5px] font-bold tabular-nums shadow-2xs"
+            >
               {count}
             </span>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] font-medium tabular-nums text-muted-foreground">
           {leaderCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border/70 bg-indigo-soft/75 px-2 py-0.5 text-indigo-ink">
+            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border/75 bg-card/90 px-2 py-0.5 text-indigo-ink shadow-2xs">
               <RiVipCrownFill className="size-2.5" aria-hidden="true" />
               Leader {leaderCount}
             </span>
           )}
+          {attentionCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-semibold text-amber-ink">
+              <RiAlertLine className="size-2.5" aria-hidden="true" />
+              待确认 {attentionCount}
+            </span>
+          )}
           {busyCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-2 py-0.5 text-primary">
-              <span className="size-1.5 rounded-full bg-primary" />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 font-semibold text-primary-ink">
+              <span className="moss-eq" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
               忙碌 {busyCount}
             </span>
           )}
-          <span className="inline-flex items-center gap-1 rounded-full border border-border-control bg-card px-2 py-0.5 text-foreground">
+          {interruptedCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 font-semibold text-crimson-ink">
+              <RiWifiOffLine className="size-2.5" aria-hidden="true" />
+              断开 {interruptedCount}
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1 rounded-full border border-border-control bg-card/90 px-2 py-0.5 text-foreground shadow-2xs">
             <span className="size-1.5 rounded-full bg-moss" />
             运行 {runningCount}
           </span>
