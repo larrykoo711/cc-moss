@@ -261,6 +261,29 @@ impl<M> BurstBuffer<M> {
         cancelled
     }
 
+    /// Replace a still-buffered message's text in place when Slack delivers a
+    /// `message_changed` edit before the burst flushes. Matches strictly on
+    /// `(channel_id, user_id, ts)` so one user can never mutate another's burst.
+    pub fn replace_item_text(
+        &mut self,
+        channel_id: &str,
+        user_id: &str,
+        ts: &str,
+        new_text: String,
+    ) -> bool {
+        for (key, bucket) in &mut self.buckets {
+            if key.chat_key.channel_id == channel_id && key.user_id == user_id {
+                if let Some(pos) = bucket.item_timestamps.iter().position(|t| t == ts) {
+                    if let Some(slot) = bucket.texts.get_mut(pos) {
+                        *slot = new_text;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Earliest flush deadline across all buffered buckets, for idle-loop wakeups.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.buckets.values().map(|b| b.deadline).min()
@@ -484,5 +507,42 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].key, other_thread);
         assert_eq!(remaining[1].key, other_channel);
+    }
+
+    #[test]
+    fn replace_item_text_updates_matching_buffered_message_only() {
+        let mut buf: BurstBuffer = BurstBuffer::new();
+        let t0 = Instant::now();
+        let k_alice = key("D0123456789", None, "U0ALICE");
+        let k_bob = key("D0123456789", None, "U0BOB");
+
+        buf.push(
+            k_alice.clone(),
+            BurstItem::simple("1700000001.0001", "first"),
+            t0,
+        );
+        buf.push(
+            k_alice,
+            BurstItem::simple("1700000002.0001", "typo line"),
+            t0 + Duration::from_millis(200),
+        );
+        buf.push(k_bob, BurstItem::simple("1700000002.0001", "bob line"), t0);
+
+        // Wrong user or wrong channel returns false without mutating.
+        assert!(!buf.replace_item_text("C0999999999", "U0ALICE", "1700000002.0001", "x".into()));
+        assert!(!buf.replace_item_text("D0123456789", "U0OTHER", "1700000002.0001", "x".into()));
+
+        // Exact match updates Alice's second item only; Bob's bucket is untouched.
+        assert!(buf.replace_item_text(
+            "D0123456789",
+            "U0ALICE",
+            "1700000002.0001",
+            "fixed line".into(),
+        ));
+        let flushed = buf.drain_all();
+        let alice = flushed.iter().find(|f| f.key.user_id == "U0ALICE").unwrap();
+        let bob = flushed.iter().find(|f| f.key.user_id == "U0BOB").unwrap();
+        assert_eq!(alice.merged_text, "first\nfixed line");
+        assert_eq!(bob.merged_text, "bob line");
     }
 }

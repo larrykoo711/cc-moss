@@ -2654,11 +2654,180 @@ struct BurstIndicator {
     status_active: bool,
 }
 
+/// Maximum window after stopping a Slack turn during which editing that stopped
+/// message re-triggers Moss with the updated prompt (3 minutes).
+const STOPPED_EDIT_TTL: Duration = Duration::from_secs(180);
+
+/// Maximum number of most-recent stopped messages remembered for edit-to-rerun.
+/// Any stopped message evicted beyond the 5 most recent is ignored even within 3m.
+const STOPPED_EDIT_CAPACITY: usize = 5;
+
+#[derive(Debug, Clone)]
+struct StoppedMessageEntry {
+    channel_id: String,
+    message_ts: String,
+    user_id: Option<String>,
+    stopped_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct StoppedMessageTracker {
+    entries: VecDeque<StoppedMessageEntry>,
+}
+
+impl StoppedMessageTracker {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.entries.front() {
+            if now.saturating_duration_since(front.stopped_at) > STOPPED_EDIT_TTL {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, channel_id: &str, message_ts: &str, user_id: Option<&str>, now: Instant) {
+        let ch = channel_id.trim();
+        let ts = message_ts.trim();
+        if ch.is_empty() || ts.is_empty() {
+            return;
+        }
+        self.prune_expired(now);
+        self.entries
+            .retain(|e| !(e.channel_id == ch && e.message_ts == ts));
+        self.entries.push_back(StoppedMessageEntry {
+            channel_id: ch.to_string(),
+            message_ts: ts.to_string(),
+            user_id: user_id
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+            stopped_at: now,
+        });
+        while self.entries.len() > STOPPED_EDIT_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Consumes and returns `true` iff `(channel_id, message_ts)` is among the
+    /// 5 most recent stopped messages within `STOPPED_EDIT_TTL` (3m) and the editor
+    /// matches the original sender (when recorded). Single-use consume guarantees
+    /// a post-reply typo fix can never accidentally re-trigger a completed turn.
+    fn take_if_eligible(
+        &mut self,
+        channel_id: &str,
+        message_ts: &str,
+        editor_uid: &str,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        let pos = self.entries.iter().position(|e| {
+            e.channel_id == channel_id
+                && e.message_ts == message_ts
+                && e.user_id.as_deref().is_none_or(|u| u == editor_uid)
+        });
+        if let Some(idx) = pos {
+            self.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct EditedMessageCandidate {
+    user_id: String,
+    message_ts: String,
+    thread_ts: Option<String>,
+    edited_ts: String,
+    subtype: Option<String>,
+    text: String,
+}
+
+/// Parse a Slack `message` event with `subtype == "message_changed"` fail-closed:
+/// - Rejects link unfurls / attachment-only updates (`edited.ts` MUST exist and text MUST change).
+/// - Rejects bot messages, self-echoes, cross-user edits, and disallowed inner subtypes.
+fn extract_edited_message_event(
+    event: &Value,
+    bot_user_id: &str,
+) -> Option<EditedMessageCandidate> {
+    let msg = event.get("message")?.as_object()?;
+    if msg.get("bot_id").and_then(Value::as_str).is_some() {
+        return None;
+    }
+    let inner_subtype = msg
+        .get("subtype")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sub) = inner_subtype {
+        if !matches!(sub.as_str(), "file_share" | "thread_broadcast") {
+            return None;
+        }
+    }
+    let user_id = msg
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())?;
+    if !bot_user_id.is_empty() && user_id == bot_user_id {
+        return None;
+    }
+    let edited = msg.get("edited")?.as_object()?;
+    let edited_ts = edited
+        .get("ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if let Some(editor) = edited
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if editor != user_id {
+            return None;
+        }
+    }
+    let message_ts = msg
+        .get("ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let new_text = msg.get("text").and_then(Value::as_str).unwrap_or_default();
+    if new_text.trim().is_empty() {
+        return None;
+    }
+    let prev_text = event
+        .get("previous_message")
+        .and_then(|pm| pm.get("text"))
+        .and_then(Value::as_str);
+    if prev_text.is_some_and(|p| p.trim() == new_text.trim()) {
+        return None;
+    }
+    let thread_ts = msg
+        .get("thread_ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(EditedMessageCandidate {
+        user_id: user_id.to_string(),
+        message_ts: message_ts.to_string(),
+        thread_ts,
+        edited_ts: edited_ts.to_string(),
+        subtype: inner_subtype,
+        text: new_text.to_string(),
+    })
+}
+
 struct BurstState {
     window: Duration,
     buffer: BurstBuffer<BufferedInbound>,
     indicators: HashMap<BurstKey, BurstIndicator>,
     files: HashMap<BurstKey, Vec<InboundSlackFile>>,
+    stopped_edits: StoppedMessageTracker,
 }
 
 impl BurstState {
@@ -2672,6 +2841,7 @@ impl BurstState {
             buffer: BurstBuffer::with_limits(window, burst::BURST_MAX_WAIT, burst::BURST_MAX_ITEMS),
             indicators: HashMap::new(),
             files: HashMap::new(),
+            stopped_edits: StoppedMessageTracker::default(),
         }
     }
 
@@ -3384,6 +3554,7 @@ fn handle_socket_frame_with_dm_guard(
                     cfg,
                     event,
                     is_ext_shared,
+                    now,
                     active_threads,
                     burst_state,
                     pending_replies,
@@ -3447,43 +3618,100 @@ fn handle_socket_frame_with_dm_guard(
                 return;
             }
 
-            let ts = event
-                .get("ts")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if channel_id.is_empty() || ts.is_empty() {
-                return;
-            }
             let channel_kind = ChannelKind::from_event(
                 event.get("channel_type").and_then(Value::as_str),
                 &channel_id,
             );
-            let inbound = InboundMessage {
-                channel_id: channel_id.clone(),
-                channel_kind,
-                user_id: event
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                bot_id: event
-                    .get("bot_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                subtype,
-                ts: ts.clone(),
-                thread_ts: event
-                    .get("thread_ts")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                text: event
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                is_ext_shared_channel: is_ext_shared,
-                is_app_mention: ev_type == "app_mention",
-            };
+
+            // Handle edited Slack messages (`subtype == "message_changed"`):
+            // 1. Reject unfurls / bot edits / no-op saves fail-closed via `extract_edited_message_event`.
+            // 2. If the edited message is still waiting in `BurstBuffer`, replace its text in place.
+            // 3. Otherwise, ONLY re-trigger if it is among the 5 most recent stopped messages within 3m.
+            let (inbound, ts, dedup_ts, is_edited_rerun) =
+                if ev_type == "message" && subtype.as_deref() == Some("message_changed") {
+                    if channel_id.is_empty() || is_ext_shared {
+                        return;
+                    }
+                    let Some(edited) = extract_edited_message_event(event, bot_user_id) else {
+                        return;
+                    };
+                    let stripped_edit = policy::strip_bot_mention(&edited.text, bot_user_id);
+                    let clean_edit = sanitize_slack_inbound_text(&stripped_edit);
+                    if !clean_edit.is_empty()
+                        && burst_state.buffer.replace_item_text(
+                            &channel_id,
+                            &edited.user_id,
+                            &edited.message_ts,
+                            clean_edit,
+                        )
+                    {
+                        return;
+                    }
+                    if !burst_state.stopped_edits.take_if_eligible(
+                        &channel_id,
+                        &edited.message_ts,
+                        &edited.user_id,
+                        now,
+                    ) {
+                        return;
+                    }
+                    let edited_dedup = format!("edit:{}:{}", edited.message_ts, edited.edited_ts);
+                    let edited_ts_orig = edited.message_ts.clone();
+                    let edited_inbound = InboundMessage {
+                        channel_id: channel_id.clone(),
+                        channel_kind,
+                        user_id: Some(edited.user_id),
+                        bot_id: None,
+                        subtype: edited.subtype,
+                        ts: edited.message_ts,
+                        thread_ts: edited.thread_ts,
+                        text: edited.text,
+                        is_ext_shared_channel: is_ext_shared,
+                        // Stopped channel messages already passed mention/thread gating before being
+                        // stopped; keep `is_app_mention = true` in channels so RBAC (`bot_is_member &&
+                        // owner_in_channel` + 3 roles) still runs fail-closed without requiring a fresh `@`.
+                        is_app_mention: matches!(
+                            channel_kind,
+                            ChannelKind::Channel | ChannelKind::Group
+                        ),
+                    };
+                    (edited_inbound, edited_ts_orig, edited_dedup, true)
+                } else {
+                    let ts = event
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if channel_id.is_empty() || ts.is_empty() {
+                        return;
+                    }
+                    let inbound = InboundMessage {
+                        channel_id: channel_id.clone(),
+                        channel_kind,
+                        user_id: event
+                            .get("user")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        bot_id: event
+                            .get("bot_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        subtype,
+                        ts: ts.clone(),
+                        thread_ts: event
+                            .get("thread_ts")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        text: event
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        is_ext_shared_channel: is_ext_shared,
+                        is_app_mention: ev_type == "app_mention",
+                    };
+                    (inbound, ts.clone(), ts, false)
+                };
 
             let in_active_thread = inbound
                 .thread_ts
@@ -3597,13 +3825,18 @@ fn handle_socket_frame_with_dm_guard(
                     }
                     ChannelKind::Mpim | ChannelKind::Unknown => return,
                 };
-            if !dedup.check_and_insert(&channel_id, &ts, now) {
+            if !dedup.check_and_insert(&channel_id, &dedup_ts, now) {
                 return;
             }
 
+            let content_event = if is_edited_rerun {
+                event.get("message").unwrap_or(event)
+            } else {
+                event
+            };
             let stripped = policy::strip_bot_mention(&inbound.text, bot_user_id);
             let mut clean_text = sanitize_slack_inbound_text(&stripped);
-            if let Some(forwarded) = files::extract_forwarded_attachment_text(event) {
+            if let Some(forwarded) = files::extract_forwarded_attachment_text(content_event) {
                 let clean_fwd = sanitize_slack_inbound_text(&forwarded);
                 if !clean_fwd.is_empty() {
                     if clean_text.is_empty() {
@@ -3614,7 +3847,7 @@ fn handle_socket_frame_with_dm_guard(
                     }
                 }
             }
-            let inbound_files = files::extract_inbound_files(event);
+            let inbound_files = files::extract_inbound_files(content_event);
             if clean_text.is_empty() && inbound_files.is_empty() {
                 return;
             }
@@ -3644,6 +3877,7 @@ fn handle_socket_frame_with_dm_guard(
                     &inbound,
                     &reply_thread,
                     cmd,
+                    now,
                     active_threads,
                     burst_state,
                     pushed_asks,
@@ -3677,6 +3911,7 @@ fn handle_socket_frame_with_dm_guard(
                     &reply_thread,
                     from_owner,
                     pcmd,
+                    now,
                     active_threads,
                     burst_state,
                     pushed_asks,
@@ -3905,7 +4140,7 @@ fn handle_socket_frame_with_dm_guard(
             }
 
             if let Some(turn_ctl) = blockkit::parse_turn_control_interaction(&payload) {
-                handle_turn_control_interaction(
+                if let Some((aborted_ch, aborted_ts, aborted_uid)) = handle_turn_control_interaction(
                     state,
                     paths,
                     api,
@@ -3913,7 +4148,14 @@ fn handle_socket_frame_with_dm_guard(
                     cfg,
                     &turn_ctl,
                     pending_replies,
-                );
+                ) {
+                    burst_state.stopped_edits.record(
+                        &aborted_ch,
+                        &aborted_ts,
+                        Some(&aborted_uid),
+                        now,
+                    );
+                }
                 return;
             }
 
@@ -4143,6 +4385,7 @@ fn handle_agent_session_stopped(
     cfg: &Config,
     event: &Value,
     is_ext_shared: bool,
+    now: Instant,
     active_threads: &mut ActiveThreadTracker,
     burst_state: &mut BurstState,
     pending_replies: &mut HashMap<String, PendingReply>,
@@ -4207,22 +4450,43 @@ fn handle_agent_session_stopped(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && routing::validate_thread_ts(s).is_ok());
+    let mut cancelled_bursts = Vec::new();
     if let Some(ts) = thread_ts {
         active_threads.deactivate(channel_id, ts);
-        for cancelled in burst_state.buffer.cancel_thread(channel_id, ts) {
-            burst_state.files.remove(&cancelled.key);
-            if let Some(ind) = burst_state.indicators.remove(&cancelled.key) {
-                clear_reply_indicators(
-                    paths,
-                    api,
-                    bot_token,
-                    &cancelled.meta.inbound.channel_id,
-                    &cancelled.meta.reply_thread,
-                    Some(&ind.source_ts),
-                    ind.eyes_attached,
-                    ind.status_active,
-                );
-            }
+        cancelled_bursts.extend(burst_state.buffer.cancel_thread(channel_id, ts));
+    }
+    if is_dm && thread_ts.is_none() {
+        let dm_none_roots: Vec<String> = burst_state
+            .indicators
+            .iter()
+            .filter(|(k, _)| k.chat_key.channel_id == channel_id && k.chat_key.thread_ts.is_none())
+            .map(|(_, ind)| ind.source_ts.clone())
+            .collect();
+        for root in dm_none_roots {
+            cancelled_bursts.extend(burst_state.buffer.cancel_thread(channel_id, &root));
+        }
+    }
+    for cancelled in cancelled_bursts {
+        for item_ts in &cancelled.item_timestamps {
+            burst_state.stopped_edits.record(
+                &cancelled.meta.inbound.channel_id,
+                item_ts,
+                Some(&cancelled.key.user_id),
+                now,
+            );
+        }
+        burst_state.files.remove(&cancelled.key);
+        if let Some(ind) = burst_state.indicators.remove(&cancelled.key) {
+            clear_reply_indicators(
+                paths,
+                api,
+                bot_token,
+                &cancelled.meta.inbound.channel_id,
+                &cancelled.meta.reply_thread,
+                Some(&ind.source_ts),
+                ind.eyes_attached,
+                ind.status_active,
+            );
         }
     }
 
@@ -4241,6 +4505,13 @@ fn handle_agent_session_stopped(
     let mut in_flight_by_home: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for id in cancelled_ids {
         if let Some(target) = pending_replies.remove(&id) {
+            let stopped_msg_ts = target
+                .source_ts
+                .as_deref()
+                .unwrap_or(target.thread_ts.as_str());
+            burst_state
+                .stopped_edits
+                .record(&target.channel, stopped_msg_ts, Some(user_id), now);
             clear_reply_indicators(
                 paths,
                 api,
@@ -4303,6 +4574,7 @@ fn handle_thread_command(
     inbound: &InboundMessage,
     reply_thread: &str,
     cmd: ThreadCommand,
+    now: Instant,
     active_threads: &mut ActiveThreadTracker,
     burst_state: &mut BurstState,
     pushed_asks: &mut HashMap<String, PushedAsk>,
@@ -4356,6 +4628,14 @@ fn handle_thread_command(
                 }
             }
             for cancelled in cancelled_bursts {
+                for item_ts in &cancelled.item_timestamps {
+                    burst_state.stopped_edits.record(
+                        &cancelled.meta.inbound.channel_id,
+                        item_ts,
+                        Some(&cancelled.key.user_id),
+                        now,
+                    );
+                }
                 burst_state.files.remove(&cancelled.key);
                 if let Some(ind) = burst_state.indicators.remove(&cancelled.key) {
                     clear_reply_indicators(
@@ -4381,6 +4661,16 @@ fn handle_thread_command(
             let mut in_flight_by_home: HashMap<PathBuf, Vec<String>> = HashMap::new();
             for id in cancelled_ids {
                 if let Some(target) = pending_replies.remove(&id) {
+                    let stopped_msg_ts = target
+                        .source_ts
+                        .as_deref()
+                        .unwrap_or(target.thread_ts.as_str());
+                    burst_state.stopped_edits.record(
+                        &target.channel,
+                        stopped_msg_ts,
+                        inbound.user_id.as_deref(),
+                        now,
+                    );
                     clear_reply_indicators(
                         paths,
                         api,
@@ -5588,6 +5878,7 @@ fn handle_percent_command(
     reply_thread: &str,
     from_owner: bool,
     cmd: PercentCommand,
+    now: Instant,
     active_threads: &mut ActiveThreadTracker,
     burst_state: &mut BurstState,
     pushed_asks: &mut HashMap<String, PushedAsk>,
@@ -5669,6 +5960,7 @@ fn handle_percent_command(
                 inbound,
                 reply_thread,
                 ThreadCommand::Stop,
+                now,
                 active_threads,
                 burst_state,
                 pushed_asks,
@@ -7740,23 +8032,20 @@ fn handle_turn_control_interaction(
     cfg: &Config,
     action: &blockkit::TurnControlInteraction,
     pending_replies: &mut HashMap<String, PendingReply>,
-) {
+) -> Option<(String, String, String)> {
     if action.is_ext_shared_channel {
         log_daemon(
             paths,
             "denied turn control interaction from external Slack Connect channel",
         );
-        return;
+        return None;
     }
-    let Some(owner) = cfg
+    let owner = cfg
         .slack
         .owner_user_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| moss_core::config::is_valid_slack_user_id(s))
-    else {
-        return;
-    };
+        .filter(|s| moss_core::config::is_valid_slack_user_id(s))?;
     let from_owner = action.user_id == owner;
     let user_allowed = from_owner
         || cfg
@@ -7769,7 +8058,7 @@ fn handle_turn_control_interaction(
             paths,
             "denied turn control interaction from unauthorized user",
         );
-        return;
+        return None;
     }
     if cfg.moss.mode == MossMode::Host
         && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, &action.user_id)
@@ -7778,7 +8067,7 @@ fn handle_turn_control_interaction(
             paths,
             "denied turn control interaction under Host-mode command gate",
         );
-        return;
+        return None;
     }
 
     let main_home = moss::home_dir(state);
@@ -7796,7 +8085,7 @@ fn handle_turn_control_interaction(
                     paths,
                     "denied turn control card update for unauthorized channel/ts",
                 );
-                return;
+                return None;
             }
             let done_text = if zh {
                 "刚才那件事已经处理完了。"
@@ -7813,7 +8102,7 @@ fn handle_turn_control_interaction(
                 },
             );
         }
-        return;
+        return None;
     };
 
     // Fail-closed channel binding: stall card click MUST originate from the pending turn's channel.
@@ -7822,7 +8111,7 @@ fn handle_turn_control_interaction(
             paths,
             "denied turn control interaction: channel_id does not match pending turn",
         );
-        return;
+        return None;
     }
 
     // Owner DM turns may ONLY be controlled by the Owner.
@@ -7832,7 +8121,7 @@ fn handle_turn_control_interaction(
             paths,
             "denied Owner DM turn control interaction from non-owner user",
         );
-        return;
+        return None;
     }
 
     if !action.abort {
@@ -7869,12 +8158,17 @@ fn handle_turn_control_interaction(
             }
         }
         persist_pending_replies(state, pending_replies);
-        return;
+        return None;
     }
 
     // Out-of-band Abort: remove queued inbox item first, and signal turn-abort.json
     // only when this turn is actually in-flight (not still waiting in `inbox/`).
     if let Some(target) = pending_replies.remove(&action.msg_id) {
+        let stopped_msg_ts = target
+            .source_ts
+            .clone()
+            .unwrap_or_else(|| target.thread_ts.clone());
+        let stopped_ch = target.channel.clone();
         clear_reply_indicators(
             paths,
             api,
@@ -7922,7 +8216,9 @@ fn handle_turn_control_interaction(
             );
         }
         persist_pending_replies(state, pending_replies);
+        return Some((stopped_ch, stopped_msg_ts, action.user_id.clone()));
     }
+    None
 }
 
 fn download_inbound_attachments(
@@ -19149,5 +19445,294 @@ mod tests {
             alice.private_notes.as_deref(),
             Some("KEEP_OFFLINE_PRIVATE_777")
         );
+    }
+
+    #[test]
+    fn stopped_message_edit_retriggers_within_3m_and_5_cap_while_ignoring_unfurls_and_normal_edits()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let mut dedup = EventDedup::default();
+        let mut active_threads = ActiveThreadTracker::default();
+        let mut context_cache = WorkspaceContextCache::new();
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0123456789".to_string()));
+        let mut guard = NonOwnerDmGuard::default();
+        let t0 = Instant::now();
+        let home = moss::home_dir(state);
+
+        let send_frame = |frame: SocketFrame,
+                          now: Instant,
+                          dedup: &mut EventDedup,
+                          active_threads: &mut ActiveThreadTracker,
+                          context_cache: &mut WorkspaceContextCache,
+                          burst_state: &mut BurstState,
+                          pushed_asks: &mut HashMap<String, PushedAsk>,
+                          pushed_skills: &mut HashMap<String, PushedSkillCard>,
+                          pending_replies: &mut HashMap<String, PendingReply>,
+                          owner_dm_cache: &mut Option<(String, String)>,
+                          guard: &mut NonOwnerDmGuard| {
+            handle_socket_frame_with_dm_guard(
+                state,
+                &paths,
+                &api,
+                concat!("xox", "b-test"),
+                &cfg,
+                "U0BOT12345",
+                "T0123456789",
+                frame,
+                dedup,
+                active_threads,
+                context_cache,
+                burst_state,
+                pushed_asks,
+                pushed_skills,
+                pending_replies,
+                owner_dm_cache,
+                guard,
+                now,
+            );
+            flush_due_bursts(
+                state,
+                &paths,
+                &api,
+                concat!("xox", "b-test"),
+                &cfg,
+                "U0BOT12345",
+                context_cache,
+                burst_state,
+                pending_replies,
+                now,
+            );
+        };
+
+        // 1. Send Owner DM -> click Slack native Stop -> edit message within 3m -> re-triggers!
+        send_frame(
+            SocketFrame::EventsApi {
+                envelope_id: "env-m1".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "message",
+                        "channel": "D0123456789",
+                        "channel_type": "im",
+                        "user": "U0123456789",
+                        "ts": "1733100001.000100",
+                        "text": "original wrong prompt"
+                    }
+                }),
+            },
+            t0,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+        );
+        assert_eq!(pending_replies.len(), 1);
+        assert_eq!(inbox::count(&home), 1);
+
+        // Click native Stop (`agent_session_stopped`).
+        send_frame(
+            SocketFrame::EventsApi {
+                envelope_id: "env-stop1".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "agent_session_stopped",
+                        "channel": "D0123456789",
+                        "user": "U0123456789"
+                    }
+                }),
+            },
+            t0 + Duration::from_secs(2),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+        );
+        assert!(pending_replies.is_empty());
+        assert_eq!(inbox::count(&home), 0);
+
+        // Link unfurl (missing `edited.ts` & unchanged text) MUST be ignored.
+        send_frame(
+            SocketFrame::EventsApi {
+                envelope_id: "env-unfurl".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "message",
+                        "subtype": "message_changed",
+                        "channel": "D0123456789",
+                        "channel_type": "im",
+                        "ts": "1733100004.000100",
+                        "message": {
+                            "type": "message",
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "original wrong prompt"
+                        },
+                        "previous_message": {
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "original wrong prompt"
+                        }
+                    }
+                }),
+            },
+            t0 + Duration::from_secs(3),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+        );
+        assert!(pending_replies.is_empty());
+
+        // Real edit within 3m -> MUST re-enqueue updated text!
+        send_frame(
+            SocketFrame::EventsApi {
+                envelope_id: "env-edit1".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "message",
+                        "subtype": "message_changed",
+                        "channel": "D0123456789",
+                        "channel_type": "im",
+                        "ts": "1733100005.000100",
+                        "message": {
+                            "type": "message",
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "fixed prompt after stop",
+                            "edited": { "user": "U0123456789", "ts": "1733100005.000000" }
+                        },
+                        "previous_message": {
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "original wrong prompt"
+                        }
+                    }
+                }),
+            },
+            t0 + Duration::from_secs(5),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+        );
+        assert_eq!(pending_replies.len(), 1);
+        let msgs = inbox::waiting(&home);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0]
+            .1
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("fixed prompt after stop"));
+
+        // Second edit without another Stop is ignored (single-use consume prevents typo-fix reruns).
+        send_frame(
+            SocketFrame::EventsApi {
+                envelope_id: "env-edit2".into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "message",
+                        "subtype": "message_changed",
+                        "channel": "D0123456789",
+                        "channel_type": "im",
+                        "ts": "1733100008.000100",
+                        "message": {
+                            "type": "message",
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "minor typo fix",
+                            "edited": { "user": "U0123456789", "ts": "1733100008.000000" }
+                        },
+                        "previous_message": {
+                            "user": "U0123456789",
+                            "ts": "1733100001.000100",
+                            "text": "fixed prompt after stop"
+                        }
+                    }
+                }),
+            },
+            t0 + Duration::from_secs(8),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut guard,
+        );
+        assert_eq!(inbox::count(&home), 1, "post-consume edit must not re-run");
+
+        // 2. Unit test StoppedMessageTracker strict 3m TTL & 5-entry capacity cap.
+        let mut tracker = StoppedMessageTracker::default();
+        for i in 1..=6 {
+            tracker.record(
+                "D0123456789",
+                &format!("173320000{i}.000100"),
+                Some("U0123456789"),
+                t0 + Duration::from_secs(i),
+            );
+        }
+        // Entry #1 was evicted by the 5-message cap even though it is within 3m.
+        assert!(!tracker.take_if_eligible(
+            "D0123456789",
+            "1733200001.000100",
+            "U0123456789",
+            t0 + Duration::from_secs(10),
+        ));
+        // Wrong user cannot trigger another user's stopped message.
+        assert!(!tracker.take_if_eligible(
+            "D0123456789",
+            "1733200006.000100",
+            "U0OTHER9999",
+            t0 + Duration::from_secs(10),
+        ));
+        // Entry #6 succeeds within 3m (180s).
+        assert!(tracker.take_if_eligible(
+            "D0123456789",
+            "1733200006.000100",
+            "U0123456789",
+            t0 + Duration::from_secs(186),
+        ));
+        // Entry #2 expires strictly past 3m (180s from t0+2s -> > t0+182s).
+        assert!(!tracker.take_if_eligible(
+            "D0123456789",
+            "1733200002.000100",
+            "U0123456789",
+            t0 + Duration::from_secs(183),
+        ));
     }
 }
