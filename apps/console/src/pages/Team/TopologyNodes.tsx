@@ -26,6 +26,7 @@ import { memo, useState, type CSSProperties } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { StatusPill } from '../../components/larry-ui'
+import { getRoleVisual } from './roleMeta'
 import { sessionStatusMeta } from './sessionStatus'
 import type {
   DirectFleetNodeData,
@@ -36,23 +37,6 @@ import type {
   SlackChannelNodeData,
   SlackColleagueNodeData,
 } from './topologyLayout'
-
-function roleLabel(role: string | null): string | null {
-  const trimmed = (role ?? '').trim()
-  if (!trimmed) return null
-  switch (trimmed.toLowerCase()) {
-    case 'leader':
-      return 'Leader'
-    case 'worker':
-      return 'Worker'
-    case 'reviewer':
-      return 'Reviewer'
-    case 'watchdog':
-      return 'Watchdog'
-    default:
-      return trimmed
-  }
-}
 
 export const OwnerNode = memo(function OwnerNode({
   data,
@@ -202,8 +186,8 @@ export const SessionAgentNode = memo(function SessionAgentNode({
 }: NodeProps & { data: SessionAgentNodeData }) {
   const { session, parentLabel, enrolling, onQuickEnroll, highlighted, dimmed } = data
   const statusInfo = sessionStatusMeta(session)
-  const roleText = roleLabel(session.org_role)
-  const isLeader = (session.org_role ?? '').trim().toLowerCase() === 'leader'
+  const roleVisual = getRoleVisual(session.org_role)
+  const isLeader = roleVisual?.key === 'leader'
   const isOrphan = !session.enrolled
   const isInterrupted = session.status === 'interrupted'
   const isClosed = session.status === 'closed'
@@ -330,12 +314,13 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             >
               <AgentIcon agent={session.agent} size="xs" showTooltip={false} />
             </span>
-            {isLeader && (
+            {roleVisual && roleVisual.emblemBg && (
               <span
-                title="团队负责人 (Leader)"
-                className="absolute -top-1.5 -right-1.5 inline-flex size-4 items-center justify-center rounded-full border border-card bg-indigo text-primary-foreground shadow-xs"
+                title={`角色：${roleVisual.label}`}
+                style={{ backgroundColor: roleVisual.emblemBg }}
+                className="absolute -top-1.5 -right-1.5 inline-flex size-4 items-center justify-center rounded-full border border-card text-white shadow-xs"
               >
-                <RiVipCrownFill className="size-2.5" aria-hidden="true" />
+                {roleVisual.renderIcon('size-2.5')}
               </span>
             )}
           </div>
@@ -344,16 +329,15 @@ export const SessionAgentNode = memo(function SessionAgentNode({
               {session.name}
             </div>
             <div className="mt-0.5 flex items-center gap-1">
-              {roleText && (
+              {roleVisual && (
                 <span
                   className={[
                     'inline-flex items-center gap-0.5 rounded-[var(--r-chip)] border px-1.5 py-0.2 text-[9.5px] font-semibold leading-tight',
-                    isLeader
-                      ? 'border-indigo-border bg-indigo-soft text-indigo-ink'
-                      : 'border-border bg-surface-stage text-muted-foreground',
+                    roleVisual.chipClass,
                   ].join(' ')}
                 >
-                  <span>{roleText}</span>
+                  {roleVisual.renderIcon('size-2.5 shrink-0')}
+                  <span>{roleVisual.label}</span>
                 </span>
               )}
               {session.team_group && (

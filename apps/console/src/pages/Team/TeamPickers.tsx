@@ -4,20 +4,16 @@ import {
   RiCheckLine,
   RiCloseLine,
   RiFolder3Line,
-  RiRadarLine,
   RiSearchLine,
-  RiShieldCheckLine,
-  RiToolsLine,
-  RiUserLine,
-  RiVipCrownFill,
 } from '@remixicon/react'
 import { Command } from 'cmdk'
 import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useState } from 'react'
 import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { isComposingKey, StatusPill } from '../../components/larry-ui'
 import type { TeamSessionNode } from '../../lib/types'
+import { PRESET_ROLE_OPTIONS } from './roleMeta'
 import { sessionStatusMeta } from './sessionStatus'
 
 export interface SessionPickerOption {
@@ -371,20 +367,6 @@ export function GroupPicker({
   )
 }
 
-interface RoleChoice {
-  value: string
-  label: string
-  icon: ReactNode
-}
-
-const PRESET_ROLES: readonly RoleChoice[] = [
-  { value: 'leader', label: 'Leader', icon: <RiVipCrownFill className="size-3" aria-hidden="true" /> },
-  { value: 'worker', label: 'Worker', icon: <RiToolsLine className="size-3" aria-hidden="true" /> },
-  { value: 'reviewer', label: 'Reviewer', icon: <RiShieldCheckLine className="size-3" aria-hidden="true" /> },
-  { value: 'watchdog', label: 'Watchdog', icon: <RiRadarLine className="size-3" aria-hidden="true" /> },
-  { value: '', label: '未指定', icon: <RiUserLine className="size-3" aria-hidden="true" /> },
-]
-
 export interface RolePillSwitchProps {
   value: string
   onValueChange: (next: string) => void
@@ -392,8 +374,8 @@ export interface RolePillSwitchProps {
 }
 
 /**
- * Compact segmented pill-switch bar for organization role selection (replaces redundant
- * free-text role input + chip row).
+ * Compact segmented pill-switch bar for organization role selection, using
+ * shared semantic role icons (`roleMeta.tsx`) mirrored directly onto topology cards.
  */
 export function RolePillSwitch({
   value,
@@ -402,7 +384,7 @@ export function RolePillSwitch({
 }: Readonly<RolePillSwitchProps>) {
   const normalized = value.trim().toLowerCase()
   const isCustom =
-    normalized.length > 0 && !PRESET_ROLES.some((r) => r.value === normalized)
+    normalized.length > 0 && !PRESET_ROLE_OPTIONS.some((r) => r.value === normalized)
 
   return (
     <div
@@ -411,7 +393,7 @@ export function RolePillSwitch({
       data-slot="team-role-pill-switch"
       className="flex flex-wrap gap-1.5 rounded-[var(--r-control)] border border-border bg-surface-stage/85 p-1"
     >
-      {PRESET_ROLES.map((choice) => {
+      {PRESET_ROLE_OPTIONS.map((choice) => {
         const active = normalized === choice.value
         return (
           <button
@@ -424,11 +406,13 @@ export function RolePillSwitch({
             className={[
               'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
               active
-                ? 'bg-card text-primary-ink shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 font-semibold'
+                ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 font-semibold'
                 : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
             ].join(' ')}
           >
-            <span className={active ? 'text-primary' : 'opacity-75'}>{choice.icon}</span>
+            <span className={active ? choice.activeIconClass : 'opacity-75'}>
+              {choice.renderIcon('size-3')}
+            </span>
             <span>{choice.label}</span>
           </button>
         )

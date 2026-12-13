@@ -1,16 +1,18 @@
 import {
   RiAddLine,
+  RiAlertLine,
   RiArrowDownLine,
   RiArrowLeftRightLine,
   RiArrowRightUpLine,
   RiArrowUpLine,
+  RiCheckDoubleLine,
   RiCheckLine,
   RiDeleteBin6Line,
   RiFileCopyLine,
-  RiFlashlightLine,
+  RiFlashlightFill,
   RiFolder3Line,
+  RiGitBranchLine,
   RiHashtag,
-  RiLayoutGrid2Line,
   RiLock2Line,
   RiLogoutBoxRLine,
   RiOrganizationChart,
@@ -20,10 +22,11 @@ import {
   RiShieldCheckLine,
   RiTerminalLine,
   RiTimeLine,
-  RiTimerLine,
+  RiTimerFlashLine,
   RiUserAddLine,
   RiUserLine,
   RiVipCrownFill,
+  RiWifiOffLine,
 } from '@remixicon/react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -39,6 +42,7 @@ import type {
   TeamSlackColleague,
   TeamTopologyResponse,
 } from '../../lib/types'
+import { getRoleVisual } from './roleMeta'
 import { sessionStatusMeta, sortSessionsByStatus } from './sessionStatus'
 import {
   buildProjectGroupOptions,
@@ -288,6 +292,14 @@ export function NodeInspectorDrawer({
   // 1. Session Node Inspector
   if (selectedSession) {
     const statusInfo = sessionStatusMeta(selectedSession)
+    const roleVisual = getRoleVisual(selectedSession.org_role)
+    const isAttention = selectedSession.status === 'running' && Boolean(selectedSession.attention)
+    const isBusy = selectedSession.status === 'running' && selectedSession.busy && !isAttention
+    const isInterrupted = selectedSession.status === 'interrupted' || selectedSession.status === 'closed'
+    const shortSlotId =
+      selectedSession.slot_id.length > 14
+        ? `${selectedSession.slot_id.slice(0, 8)}…${selectedSession.slot_id.slice(-4)}`
+        : selectedSession.slot_id
     const parentSession =
       selectedSession.enrolled && selectedSession.parent_slot_id
         ? sessionBySlot.get(selectedSession.parent_slot_id) ?? null
@@ -301,62 +313,148 @@ export function NodeInspectorDrawer({
 
     const attachCmd = `cc-moss attach ${selectedSession.name}`
 
+    const avatarTileClass = isBusy
+      ? 'border-primary-border bg-primary-soft/85'
+      : isAttention
+        ? 'border-amber-border bg-amber-soft/90'
+        : isInterrupted
+          ? 'border-crimson-border bg-crimson-soft/80'
+          : roleVisual?.key === 'leader'
+            ? 'border-indigo-border bg-indigo-soft/80'
+            : 'border-border-control bg-surface-stage'
+
     return (
       <DetailSheet
         open={open}
         onOpenChange={(v) => !v && onClose()}
         size="detail"
-        leadingIcon={<AgentIcon agent={selectedSession.agent} size="sm" showTooltip={false} />}
-        eyebrow={
-          <>
-            <span>{agentDisplayName(selectedSession.agent)}</span>
-            <span>·</span>
-            <span className="font-mono">{selectedSession.slot_id}</span>
-          </>
+        leadingIcon={
+          <div className="relative">
+            <span
+              className={[
+                'inline-flex size-10 items-center justify-center rounded-[11px] border shadow-[var(--shadow-sm)]',
+                avatarTileClass,
+              ].join(' ')}
+            >
+              <AgentIcon agent={selectedSession.agent} size="sm" showTooltip={false} />
+            </span>
+            {roleVisual && roleVisual.emblemBg && (
+              <span
+                title={`角色：${roleVisual.label}`}
+                style={{ backgroundColor: roleVisual.emblemBg }}
+                className="absolute -top-1 -right-1 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card text-white shadow-xs"
+              >
+                {roleVisual.renderIcon('size-2.5')}
+              </span>
+            )}
+          </div>
         }
-        title={selectedSession.name}
+        title={
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="truncate">{selectedSession.name}</span>
+            {isBusy ? (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary-border bg-primary px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+                <span className="moss-eq" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span>忙碌</span>
+              </span>
+            ) : isAttention ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-border bg-amber px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+                <RiAlertLine className="size-3" aria-hidden="true" />
+                <span>待确认</span>
+              </span>
+            ) : isInterrupted ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-crimson-border bg-crimson-soft px-2 py-0.5 text-[10.5px] font-semibold text-crimson-ink">
+                <RiWifiOffLine className="size-3" aria-hidden="true" />
+                <span>{statusInfo.label}</span>
+              </span>
+            ) : (
+              <StatusPill tone="moss" size="xs" dot>
+                待命
+              </StatusPill>
+            )}
+          </span>
+        }
+        description={
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-muted-foreground">
+            <span className="font-medium text-foreground/80">
+              {agentDisplayName(selectedSession.agent)}
+            </span>
+            {selectedSession.team_group && (
+              <>
+                <span className="opacity-45">·</span>
+                <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                  <RiFolder3Line className="size-3 text-moss" aria-hidden="true" />
+                  <span>{selectedSession.team_group}</span>
+                </span>
+              </>
+            )}
+            <span className="opacity-45">·</span>
+            <button
+              type="button"
+              title={`点击复制完整 ID：${selectedSession.slot_id}`}
+              onClick={() => copyText(selectedSession.slot_id, `已复制会话 ID：${selectedSession.slot_id}`)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.2 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <span>{shortSlotId}</span>
+              <RiFileCopyLine className="size-2.5 opacity-65" aria-hidden="true" />
+            </button>
+          </div>
+        }
         badges={
           <>
-            <StatusPill tone={statusInfo.tone} size="xs" dot pulse={statusInfo.pulse}>
-              {statusInfo.label}
-            </StatusPill>
+            {roleVisual && (
+              <span
+                className={[
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold',
+                  roleVisual.chipClass,
+                ].join(' ')}
+              >
+                {roleVisual.renderIcon('size-3 shrink-0')}
+                <span>{roleVisual.label}</span>
+              </span>
+            )}
             {selectedSession.enrolled ? (
               selectedSession.prompt_synced ? (
-                <StatusPill tone="moss" size="xs">
-                  已入编 · rev {selectedSession.org_rev} / {selectedSession.injected_rev}
-                </StatusPill>
+                <span className="inline-flex items-center gap-1 rounded-full border border-moss-border/75 bg-moss-soft/80 px-2 py-0.5 font-mono text-[10.5px] font-medium text-moss-ink tabular-nums">
+                  <RiCheckDoubleLine className="size-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    已入编 · rev {selectedSession.org_rev}/{selectedSession.injected_rev}
+                  </span>
+                </span>
               ) : (
-                <StatusPill tone="amber" size="xs">
-                  待同步 · rev {selectedSession.org_rev} / {selectedSession.injected_rev}
-                </StatusPill>
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-ink tabular-nums">
+                  <RiTimeLine className="size-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    待同步 · rev {selectedSession.org_rev}/{selectedSession.injected_rev}
+                  </span>
+                </span>
               )
             ) : (
               <StatusPill tone="amber" size="xs">
                 游离会话 · 未入编
               </StatusPill>
             )}
-            {selectedSession.org_role && (
-              <StatusPill tone="indigo" size="xs">
-                {selectedSession.org_role}
-              </StatusPill>
+            {selectedSession.active_tasks && selectedSession.active_tasks.background > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-primary-ink tabular-nums">
+                <RiFlashlightFill className="size-3 shrink-0" aria-hidden="true" />
+                <span>后台 {selectedSession.active_tasks.background}</span>
+              </span>
             )}
             {selectedSession.active_tasks && selectedSession.active_tasks.cron > 0 && (
-              <StatusPill tone="moss" size="xs" mono>
-                <RiTimerLine className="size-2.5" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1 rounded-full border border-moss-border bg-moss-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-moss-ink tabular-nums">
+                <RiTimerFlashLine className="size-3 shrink-0" aria-hidden="true" />
                 <span>定时 {selectedSession.active_tasks.cron}</span>
-              </StatusPill>
-            )}
-            {selectedSession.active_tasks && selectedSession.active_tasks.background > 0 && (
-              <StatusPill tone="primary" size="xs" mono>
-                <RiFlashlightLine className="size-2.5" aria-hidden="true" />
-                <span>后台 {selectedSession.active_tasks.background}</span>
-              </StatusPill>
+              </span>
             )}
             {selectedSession.active_tasks && selectedSession.active_tasks.subagent > 0 && (
-              <StatusPill tone="indigo" size="xs" mono>
-                <RiLayoutGrid2Line className="size-2.5" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-indigo-ink tabular-nums">
+                <RiGitBranchLine className="size-3 shrink-0" aria-hidden="true" />
                 <span>子任务 {selectedSession.active_tasks.subagent}</span>
-              </StatusPill>
+              </span>
             )}
           </>
         }
@@ -936,13 +1034,13 @@ export function NodeInspectorDrawer({
                         )}
                         {s.active_tasks && s.active_tasks.cron > 0 && (
                           <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] bg-moss-soft px-1.5 py-0.2 font-mono text-moss-ink">
-                            <RiTimerLine className="size-2.5" aria-hidden="true" />
+                            <RiTimerFlashLine className="size-2.5" aria-hidden="true" />
                             定时 {s.active_tasks.cron}
                           </span>
                         )}
                         {s.active_tasks && s.active_tasks.background > 0 && (
                           <span className="inline-flex items-center gap-0.5 rounded-[var(--r-chip)] bg-primary-soft px-1.5 py-0.2 font-mono text-primary-ink">
-                            <RiFlashlightLine className="size-2.5" aria-hidden="true" />
+                            <RiFlashlightFill className="size-2.5" aria-hidden="true" />
                             后台 {s.active_tasks.background}
                           </span>
                         )}
