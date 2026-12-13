@@ -1,9 +1,10 @@
 //! Page 05 (Strictly Read-Only Audit Log, Board & Sanitized Export) and
 //! Page 06 (Unified Machine-Wide Skills Scanner & Built-in Sync — ZERO approval writes).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 use moss_core::brain::scope::parse_frontmatter;
 use moss_core::config::Config;
@@ -675,6 +676,13 @@ struct ScannedSkill {
     agent: Option<String>,
     installed_version: Option<String>,
     expected_version: Option<String>,
+    source_repo: Option<String>,
+    source_url: Option<String>,
+    installed_commit: Option<String>,
+    latest_commit: Option<String>,
+    update_available: bool,
+    consistency_status: Option<String>,
+    consistency_detail: Option<String>,
 }
 
 impl ScannedSkill {
@@ -695,11 +703,30 @@ impl ScannedSkill {
             "path": self.path,
             "updated_label": self.updated_label,
             "snapshot_count": self.snapshot_count,
+            "update_available": self.update_available,
         });
         if let Some(ref agent) = self.agent {
             obj["agent"] = json!(agent);
             obj["installed_version"] = json!(self.installed_version);
             obj["expected_version"] = json!(self.expected_version);
+        }
+        if let Some(ref repo) = self.source_repo {
+            obj["source_repo"] = json!(repo);
+        }
+        if let Some(ref url) = self.source_url {
+            obj["source_url"] = json!(url);
+        }
+        if let Some(ref commit) = self.installed_commit {
+            obj["installed_commit"] = json!(commit);
+        }
+        if let Some(ref latest) = self.latest_commit {
+            obj["latest_commit"] = json!(latest);
+        }
+        if let Some(ref cs) = self.consistency_status {
+            obj["consistency_status"] = json!(cs);
+        }
+        if let Some(ref detail) = self.consistency_detail {
+            obj["consistency_detail"] = json!(detail);
         }
         obj
     }
@@ -729,15 +756,174 @@ impl ScannedSkill {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LockSkillEntry {
+    source_repo: String,
+    source_url: Option<String>,
+    git_url: Option<String>,
+    commit_full: Option<String>,
+    commit_short: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SkillUpdatesCache {
+    checked_at: Option<String>,
+    repos: HashMap<String, String>,
+}
+
+fn short_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Strictly validate `https://github.com/<owner>/<repo>[.git]` URLs so
+/// `git ls-remote` only talks to public GitHub repos with safe path segments.
+fn validate_github_urls(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("https://github.com/")?;
+    let clean = rest
+        .strip_suffix(".git")
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let mut parts = clean.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.contains("..")
+            && s.len() <= 100
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return None;
+    }
+    let web_url = format!("https://github.com/{owner}/{repo}");
+    let git_url = format!("{web_url}.git");
+    Some((web_url, git_url))
+}
+
+fn read_skill_lockfile(user_home: &Path) -> HashMap<String, LockSkillEntry> {
+    const MAX_LOCK_BYTES: usize = 512 * 1024;
+    let lock_path = user_home.join(".agents").join(".skill-lock.json");
+    let Some(raw) = read_regular_text_no_follow(&lock_path, MAX_LOCK_BYTES) else {
+        return HashMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    let Some(skills) = val.get("skills").and_then(|v| v.as_object()) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for (name, entry) in skills {
+        let source = entry
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let source_type = entry
+            .get("sourceType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("github");
+        let Some(source) = source else {
+            continue;
+        };
+        let source_repo = format!("{source_type}:{source}");
+        let raw_url = entry
+            .get("sourceUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                if source_type == "github" {
+                    Some(format!("https://github.com/{source}.git"))
+                } else {
+                    None
+                }
+            });
+        let (source_url, git_url) = raw_url
+            .as_deref()
+            .and_then(validate_github_urls)
+            .map(|(w, g)| (Some(w), Some(g)))
+            .unwrap_or((None, None));
+        let commit_full = entry
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_lowercase());
+        let commit_short = commit_full.as_deref().and_then(short_sha);
+        map.insert(
+            name.clone(),
+            LockSkillEntry {
+                source_repo,
+                source_url,
+                git_url,
+                commit_full,
+                commit_short,
+            },
+        );
+    }
+    map
+}
+
+fn skill_updates_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("daemon").join("skill-updates-cache.json")
+}
+
+fn read_skill_updates_cache(state_dir: &Path) -> SkillUpdatesCache {
+    const MAX_CACHE_BYTES: usize = 256 * 1024;
+    let path = skill_updates_cache_path(state_dir);
+    let Some(raw) = read_regular_text_no_follow(&path, MAX_CACHE_BYTES) else {
+        return SkillUpdatesCache::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return SkillUpdatesCache::default();
+    };
+    let checked_at = val
+        .get("checked_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut repos = HashMap::new();
+    if let Some(obj) = val.get("repos").and_then(|v| v.as_object()) {
+        for (repo, info) in obj {
+            let head = info
+                .get("head_commit")
+                .and_then(|v| v.as_str())
+                .or_else(|| info.as_str())
+                .map(str::trim)
+                .filter(|s| s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase());
+            if let Some(h) = head {
+                repos.insert(repo.clone(), h);
+            }
+        }
+    }
+    SkillUpdatesCache { checked_at, repos }
+}
+
 fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
     let home = ctx.moss_home();
     let tok = ctx.current_token_snapshot();
+    let updates_cache = read_skill_updates_cache(&ctx.state_dir);
     let mut out = Vec::new();
 
-    // 1. Global Agent skills (`CLAUDE_CONFIG_DIR`/`HOME/.claude/skills` + `HOME/.gemini/skills`).
+    // 1. Global Agent skills (`CLAUDE_CONFIG_DIR`/`HOME/.claude/skills` + AGY configured/legacy roots).
     if let Ok(user_home) = global_skills::home_dir() {
         let claude_skills = global_skills::claude_root(&user_home).join("skills");
+        let canon_claude_skills = std::fs::canonicalize(&claude_skills).ok();
         let gemini_skills = global_skills::gemini_skills_dir(&user_home);
+        let lockfile = read_skill_lockfile(&user_home);
 
         // 1a. Per-agent five-state truth for bundled `cc-moss-toolkit` (filtering out Unsupported).
         if let Ok(toolkit_targets) = global_skills::status_for(SetupAgent::All) {
@@ -745,8 +931,18 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 if t.state == SkillState::Unsupported {
                     continue;
                 }
+                let shared_claude_root = t.agent == "agy"
+                    && canon_claude_skills.as_ref().is_some_and(|cc| {
+                        t.path
+                            .parent()
+                            .and_then(Path::parent)
+                            .and_then(|r| std::fs::canonicalize(r).ok())
+                            .is_some_and(|cr| cr == *cc)
+                    });
                 let target_label = if t.agent == "claude" {
                     "~/.claude"
+                } else if shared_claude_root {
+                    "~/.gemini (共享 ~/.claude)"
                 } else {
                     "~/.gemini"
                 };
@@ -793,15 +989,29 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         agent: Some(t.agent.to_string()),
                         installed_version: t.installed_version,
                         expected_version: Some(t.expected_version),
+                        source_repo: None,
+                        source_url: None,
+                        installed_commit: None,
+                        latest_commit: None,
+                        update_available: true,
+                        consistency_status: Some("update_available".to_string()),
+                        consistency_detail: Some("当前代理未安装托管技能，建议同步安装。".to_string()),
                     });
                 } else {
-                    let skills_root = if t.agent == "claude" {
-                        &claude_skills
-                    } else {
-                        &gemini_skills
-                    };
+                    let resolved_root = t
+                        .path
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| {
+                            if t.agent == "claude" {
+                                claude_skills.clone()
+                            } else {
+                                gemini_skills.clone()
+                            }
+                        });
                     let safe_body = global_skills::read_safe_skill_file(
-                        skills_root,
+                        &resolved_root,
                         global_skills::SKILL_NAME,
                         SKILL_MAX_BYTES,
                     );
@@ -836,6 +1046,27 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                                 .or_else(|| extract_skill_version(&body))
                                 .unwrap_or_else(|| format!("v{}", t.expected_version)),
                         };
+                        let is_outdated = t.state == SkillState::Outdated;
+                        let consistency_status = if is_outdated {
+                            Some("update_available".to_string())
+                        } else if t.state == SkillState::Current {
+                            Some("consistent".to_string())
+                        } else {
+                            None
+                        };
+                        let consistency_detail = if is_outdated {
+                            Some(format!(
+                                "当前已安装 {}，可同步升级至内置版本 v{}",
+                                version, t.expected_version
+                            ))
+                        } else if shared_claude_root {
+                            Some(
+                                "已通过 ~/.gemini/config/skills.json 与 ~/.claude 单源共享"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        };
                         out.push(ScannedSkill {
                             id: format!("global:{}:{}", global_skills::SKILL_NAME, t.agent),
                             name: global_skills::SKILL_NAME.to_string(),
@@ -864,6 +1095,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             agent: Some(t.agent.to_string()),
                             installed_version: t.installed_version,
                             expected_version: Some(t.expected_version),
+                            source_repo: None,
+                            source_url: None,
+                            installed_commit: None,
+                            latest_commit: None,
+                            update_available: is_outdated,
+                            consistency_status,
+                            consistency_detail,
                         });
                     } else {
                         let body = format!(
@@ -899,6 +1137,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             agent: Some(t.agent.to_string()),
                             installed_version: None,
                             expected_version: Some(t.expected_version),
+                            source_repo: None,
+                            source_url: None,
+                            installed_commit: None,
+                            latest_commit: None,
+                            update_available: false,
+                            consistency_status: None,
+                            consistency_detail: None,
                         });
                     }
                 }
@@ -906,8 +1151,22 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
         }
 
         // 1b. Other global agent skills (skip `cc-moss-toolkit` already emitted above).
-        let mut merged: BTreeMap<String, (Vec<&'static str>, PathBuf, String)> = BTreeMap::new();
-        for (label, dir) in [("~/.claude", claude_skills), ("~/.gemini", gemini_skills)] {
+        // Scan `~/.claude/skills` plus all AGY roots (configured via `skills.json` + legacy `~/.gemini/skills`),
+        // deduplicating shared canonical paths while detecting cross-agent file drift.
+        struct MergedGlobalSkill {
+            targets: Vec<&'static str>,
+            primary_path: PathBuf,
+            canon_paths: Vec<PathBuf>,
+            body: String,
+            diverged_copies: Vec<String>,
+        }
+        let mut scan_roots: Vec<(&'static str, PathBuf)> = vec![("~/.claude", claude_skills)];
+        for agy_root in global_skills::agy_all_skills_roots(&user_home) {
+            scan_roots.push(("~/.gemini", agy_root));
+        }
+
+        let mut merged: BTreeMap<String, MergedGlobalSkill> = BTreeMap::new();
+        for (label, dir) in scan_roots {
             if !dir.is_dir() {
                 continue;
             }
@@ -924,18 +1183,55 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     continue;
                 };
                 let skill_md = entry.path().join("SKILL.md");
+                let canon = std::fs::canonicalize(&skill_md).unwrap_or_else(|_| skill_md.clone());
                 merged
                     .entry(name)
-                    .and_modify(|(targets, _, _)| {
-                        if !targets.contains(&label) {
-                            targets.push(label);
+                    .and_modify(|m| {
+                        if !m.targets.contains(&label) {
+                            m.targets.push(label);
+                        }
+                        if !m.canon_paths.contains(&canon) {
+                            m.canon_paths.push(canon.clone());
+                            if body != m.body {
+                                let p = display_path(&skill_md, &user_home);
+                                if !m.diverged_copies.contains(&p) {
+                                    m.diverged_copies.push(p);
+                                }
+                            }
                         }
                     })
-                    .or_insert_with(|| (vec![label], skill_md, body));
+                    .or_insert_with(|| MergedGlobalSkill {
+                        targets: vec![label],
+                        primary_path: skill_md,
+                        canon_paths: vec![canon],
+                        body,
+                        diverged_copies: Vec::new(),
+                    });
             }
         }
 
-        for (name, (targets, path, body)) in merged {
+        // Precompute distinct pinned commits per third-party repo across locally installed skills
+        // to flag sibling version drift within the same upstream repository.
+        let mut repo_commits: HashMap<String, HashSet<String>> = HashMap::new();
+        for name in merged.keys() {
+            if let Some(lock) = lockfile.get(name) {
+                if let Some(ref short) = lock.commit_short {
+                    repo_commits
+                        .entry(lock.source_repo.clone())
+                        .or_default()
+                        .insert(short.clone());
+                }
+            }
+        }
+
+        for (name, item) in merged {
+            let MergedGlobalSkill {
+                targets,
+                primary_path: path,
+                body,
+                diverged_copies,
+                ..
+            } = item;
             let (fm, _) = parse_frontmatter(&body);
             let desc = fm
                 .get("description")
@@ -944,8 +1240,102 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 .unwrap_or_else(|| first_body_summary(&body));
             let lint_w = lint_skill(&name, &body, 0, 0);
             let guard_rep = scan_skill_with_mode(&name, &body, ScanMode::GlobalAudit);
-            let version = extract_skill_version(&body).unwrap_or_else(|| "v1.0".to_string());
             let (guard, guard_label) = format_guard_verdict(guard_rep.verdict);
+
+            let lock = lockfile.get(&name);
+            let source_repo = lock.map(|l| l.source_repo.clone());
+            let source_url = lock.and_then(|l| l.source_url.clone());
+            let installed_commit = lock.and_then(|l| l.commit_short.clone());
+            let cached_head_full = source_repo
+                .as_deref()
+                .and_then(|repo| updates_cache.repos.get(repo))
+                .cloned();
+            let latest_commit = cached_head_full.as_deref().and_then(short_sha);
+
+            let upstream_update = match (
+                lock.and_then(|l| l.commit_full.as_deref()),
+                cached_head_full.as_deref(),
+            ) {
+                (Some(inst), Some(head)) => inst != head,
+                _ => false,
+            };
+
+            let sibling_drift = source_repo
+                .as_deref()
+                .and_then(|r| repo_commits.get(r))
+                .is_some_and(|set| set.len() > 1);
+
+            let mut consistency_reasons: Vec<String> = Vec::new();
+            if !diverged_copies.is_empty() {
+                consistency_reasons.push(format!(
+                    "检测到多端物理副本内容不一致（另见 {}）",
+                    diverged_copies.join("、")
+                ));
+            }
+            if sibling_drift {
+                if let Some(ref repo) = source_repo {
+                    let mut commits: Vec<&String> = repo_commits
+                        .get(repo)
+                        .map(|s| s.iter().collect())
+                        .unwrap_or_default();
+                    commits.sort();
+                    let list = commits
+                        .into_iter()
+                        .map(|s| format!("@{s}"))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    consistency_reasons.push(format!(
+                        "同源仓库 {repo} 下本地技能锁定了多个不同版本（{list}）"
+                    ));
+                }
+            }
+
+            let (consistency_status, consistency_detail) = if !consistency_reasons.is_empty() {
+                (
+                    Some("version_drift".to_string()),
+                    Some(consistency_reasons.join("；")),
+                )
+            } else if upstream_update {
+                let detail = format!(
+                    "上游 {} 已有新提交（@{} → @{}）",
+                    source_repo.as_deref().unwrap_or("仓库"),
+                    installed_commit.as_deref().unwrap_or("?"),
+                    latest_commit.as_deref().unwrap_or("?")
+                );
+                (Some("update_available".to_string()), Some(detail))
+            } else if lock.is_some() && installed_commit.is_none() {
+                (
+                    Some("unpinned".to_string()),
+                    Some(format!(
+                        "来自 {}，但锁文件缺少 commit 指纹（建议执行升级以锁定版本）",
+                        source_repo.as_deref().unwrap_or("第三方仓库")
+                    )),
+                )
+            } else if lock.is_some() {
+                let detail = latest_commit.as_deref().map(|head| {
+                    format!(
+                        "已与上游 {} 对齐（@{}）",
+                        source_repo.as_deref().unwrap_or("仓库"),
+                        head
+                    )
+                });
+                (Some("consistent".to_string()), detail)
+            } else {
+                (None, None)
+            };
+
+            let version = extract_skill_version(&body)
+                .or_else(|| installed_commit.as_deref().map(|c| format!("@{c}")))
+                .unwrap_or_else(|| "v1.0".to_string());
+
+            let (status, status_label) = if !diverged_copies.is_empty() || sibling_drift {
+                ("outdated", "版本不一致")
+            } else if upstream_update {
+                ("outdated", "有新版本")
+            } else {
+                ("active", "已安装")
+            };
+
             out.push(ScannedSkill {
                 id: format!("global:{name}"),
                 name: name.clone(),
@@ -953,8 +1343,8 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 track_label: "全局 Agent 技能".to_string(),
                 target: targets.join(" & "),
                 version,
-                status: "active".to_string(),
-                status_label: "已安装".to_string(),
+                status: status.to_string(),
+                status_label: status_label.to_string(),
                 linter: format_linter_summary(&lint_w),
                 guard: guard.to_string(),
                 guard_label: guard_label.to_string(),
@@ -974,6 +1364,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 agent: None,
                 installed_version: None,
                 expected_version: None,
+                source_repo,
+                source_url,
+                installed_commit,
+                latest_commit,
+                update_available: upstream_update,
+                consistency_status,
+                consistency_detail,
             });
         }
     }
@@ -1033,6 +1430,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 agent: None,
                 installed_version: None,
                 expected_version: None,
+                source_repo: None,
+                source_url: None,
+                installed_commit: None,
+                latest_commit: None,
+                update_available: false,
+                consistency_status: None,
+                consistency_detail: None,
             });
         }
     }
@@ -1079,6 +1483,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             agent: None,
             installed_version: None,
             expected_version: None,
+            source_repo: None,
+            source_url: None,
+            installed_commit: None,
+            latest_commit: None,
+            update_available: false,
+            consistency_status: None,
+            consistency_detail: None,
         });
     }
 
@@ -1134,6 +1545,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     agent: None,
                     installed_version: None,
                     expected_version: None,
+                    source_repo: None,
+                    source_url: None,
+                    installed_commit: None,
+                    latest_commit: None,
+                    update_available: false,
+                    consistency_status: None,
+                    consistency_detail: None,
                 });
             }
         }
@@ -1214,6 +1632,13 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             agent: None,
             installed_version: None,
             expected_version: None,
+            source_repo: None,
+            source_url: None,
+            installed_commit: None,
+            latest_commit: None,
+            update_available: false,
+            consistency_status: None,
+            consistency_detail: None,
         });
     }
 
@@ -1232,7 +1657,13 @@ pub fn handle_skills(ctx: &WebContext, query: &str) -> WebResponse {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
+    let updates_cache = read_skill_updates_cache(&ctx.state_dir);
     let all = scan_all_skills(ctx);
+    let updates_available_count = all.iter().filter(|s| s.update_available).count();
+    let drift_count = all
+        .iter()
+        .filter(|s| s.consistency_status.as_deref() == Some("version_drift"))
+        .count();
     let counts = json!({
         "all": all.len(),
         "global": all.iter().filter(|s| s.track == "global").count(),
@@ -1240,6 +1671,8 @@ pub fn handle_skills(ctx: &WebContext, query: &str) -> WebResponse {
         "builtin": all.iter().filter(|s| s.track == "builtin").count(),
         "pending": all.iter().filter(|s| s.status == "pending").count(),
         "quarantine": all.iter().filter(|s| s.track == "quarantine" || s.status == "quarantine").count(),
+        "updates_available": updates_available_count,
+        "drift": drift_count,
     });
 
     let items: Vec<Value> = all
@@ -1278,6 +1711,7 @@ pub fn handle_skills(ctx: &WebContext, query: &str) -> WebResponse {
 
     ctx.json_ok(json!({
         "counts": counts,
+        "updates_checked_at": updates_cache.checked_at,
         "items": items,
     }))
 }
@@ -1348,6 +1782,155 @@ pub fn handle_skills_sync_builtin(ctx: &WebContext) -> WebResponse {
     }))
 }
 
+/// `POST /api/v1/skills/check-updates`
+///
+/// Strictly read-only upstream HEAD lookup for third-party skills tracked in
+/// `~/.agents/.skill-lock.json` via `git ls-remote -- <github_url> HEAD`,
+/// caching results under `<state_dir>/daemon/skill-updates-cache.json`.
+pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
+    let checked_at = rfc3339(now_ms());
+    let Ok(user_home) = global_skills::home_dir() else {
+        return ctx.json_error(500, "home_unavailable", "HOME is not set");
+    };
+    let lockfile = read_skill_lockfile(&user_home);
+
+    // Collect deduplicated valid GitHub repos (capped at 32 repos per check).
+    let mut unique_repos: Vec<(String, String)> = Vec::new();
+    let mut seen_repos: HashSet<String> = HashSet::new();
+    for entry in lockfile.values() {
+        let Some(ref git_url) = entry.git_url else {
+            continue;
+        };
+        if seen_repos.insert(entry.source_repo.clone()) {
+            unique_repos.push((entry.source_repo.clone(), git_url.clone()));
+            if unique_repos.len() >= 32 {
+                break;
+            }
+        }
+    }
+    unique_repos.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut existing = read_skill_updates_cache(&ctx.state_dir).repos;
+    let mut checked_repos = 0usize;
+    let mut failed_repos = 0usize;
+
+    // Run bounded parallel `git ls-remote` in chunks of 6 (8s timeout per repo).
+    for chunk in unique_repos.chunks(6) {
+        let results: Vec<(String, Option<String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(repo, url)| s.spawn(move || (repo.clone(), fetch_remote_head_commit(url))))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (repo, head_opt) in results {
+            if let Some(head) = head_opt {
+                existing.insert(repo, head);
+                checked_repos += 1;
+            } else {
+                failed_repos += 1;
+            }
+        }
+    }
+
+    let mut repos_obj = serde_json::Map::new();
+    for (repo, head) in &existing {
+        repos_obj.insert(
+            repo.clone(),
+            json!({
+                "head_commit": head,
+                "checked_at": checked_at,
+            }),
+        );
+    }
+    let cache_payload = json!({
+        "schema": 1,
+        "checked_at": checked_at,
+        "repos": repos_obj,
+    });
+    let cache_path = skill_updates_cache_path(&ctx.state_dir);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&cache_payload) {
+        let _ = crate::cmd::files::write_atomically(&cache_path, &bytes);
+    }
+
+    let all_after = scan_all_skills(ctx);
+    let updates_available = all_after.iter().filter(|s| s.update_available).count();
+    let drift_count = all_after
+        .iter()
+        .filter(|s| s.consistency_status.as_deref() == Some("version_drift"))
+        .count();
+
+    let message = if unique_repos.is_empty() {
+        if updates_available > 0 {
+            format!(
+                "未检测到第三方锁文件；发现 {} 项内置技能可更新。",
+                updates_available
+            )
+        } else {
+            "未检测到第三方技能锁文件，全部内置技能已是最新。".to_string()
+        }
+    } else if updates_available > 0 {
+        format!(
+            "已检查 {} 个上游仓库{}，发现 {} 项技能有新版本。",
+            checked_repos,
+            if failed_repos > 0 {
+                format!("（{} 个超时/不可达）", failed_repos)
+            } else {
+                String::new()
+            },
+            updates_available
+        )
+    } else {
+        format!(
+            "已检查 {} 个上游仓库{}，已锁定技能均与上游最新一致。",
+            checked_repos,
+            if failed_repos > 0 {
+                format!("（{} 个超时/不可达）", failed_repos)
+            } else {
+                String::new()
+            }
+        )
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": checked_at,
+        "by": "web-console",
+        "action": "check_skill_updates",
+        "args": [],
+        "outcome": "done",
+        "message": message,
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "checked_at": checked_at,
+        "checked_repos": checked_repos,
+        "failed_repos": failed_repos,
+        "updates_available": updates_available,
+        "drift": drift_count,
+        "message": message,
+    }))
+}
+
+fn fetch_remote_head_commit(git_url: &str) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["ls-remote", "--", git_url, "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let out = moss_core::command::run_with_timeout(&mut cmd, Duration::from_secs(8)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sha = stdout.split_whitespace().next()?.trim();
+    if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn list_skill_snapshots(home: &Path, name: &str) -> Vec<(String, String)> {
     let dir = snapshots_dir(home).join(name);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -1410,6 +1993,48 @@ fn first_body_summary(raw: &str) -> String {
 }
 
 fn extract_skill_version(raw: &str) -> Option<String> {
+    let (fm, _) = parse_frontmatter(raw);
+    if let Some(v) = fm
+        .get("version")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+    {
+        let clean = v.trim_matches('"').trim_matches('\'').trim();
+        if !clean.is_empty() {
+            return Some(if clean.starts_with('v') || clean.starts_with('V') {
+                clean.to_string()
+            } else {
+                format!("v{clean}")
+            });
+        }
+    }
+    // Check nested `metadata:\n  version: ...` inside frontmatter block.
+    if let Some(rest) = raw
+        .strip_prefix("---\n")
+        .or_else(|| raw.strip_prefix("---\r\n"))
+    {
+        if let Some(end) = rest.find("\n---") {
+            let header = &rest[..end];
+            for line in header.lines() {
+                let trimmed = line.trim();
+                if let Some(val) = trimmed.strip_prefix("version:") {
+                    let clean = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !clean.is_empty()
+                        && clean.len() <= 32
+                        && clean
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+                    {
+                        return Some(if clean.starts_with('v') || clean.starts_with('V') {
+                            clean.to_string()
+                        } else {
+                            format!("v{clean}")
+                        });
+                    }
+                }
+            }
+        }
+    }
     for line in raw.lines().take(20) {
         if let Some(pos) = line.find("v0.") {
             let ver: String = line[pos..]

@@ -563,7 +563,7 @@ export interface SkillItem {
   track_label: string
   target: string
   version: string
-  status: 'active' | 'pending' | 'outdated' | 'quarantine' | 'builtin' | string
+  status: 'active' | 'current' | 'pending' | 'outdated' | 'missing' | 'foreign' | 'quarantine' | 'builtin' | string
   status_label: string
   linter: string
   guard: 'safe' | 'caution' | 'dangerous' | string
@@ -572,6 +572,16 @@ export interface SkillItem {
   path: string
   updated_label: string
   snapshot_count: number
+  agent?: string
+  installed_version?: string | null
+  expected_version?: string | null
+  source_repo?: string
+  source_url?: string
+  installed_commit?: string
+  latest_commit?: string
+  update_available?: boolean
+  consistency_status?: 'consistent' | 'version_drift' | 'update_available' | 'unpinned' | string
+  consistency_detail?: string
 }
 
 export interface SkillsResponse {
@@ -582,8 +592,20 @@ export interface SkillsResponse {
     builtin: number
     pending: number
     quarantine: number
+    updates_available?: number
+    drift?: number
   }
+  updates_checked_at?: string | null
   items: SkillItem[]
+}
+
+export interface SkillCheckUpdatesResponse {
+  checked_at: string
+  checked_repos: number
+  failed_repos: number
+  updates_available: number
+  drift: number
+  message: string
 }
 
 export interface SkillDetailResponse {

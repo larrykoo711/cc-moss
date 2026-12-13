@@ -1506,7 +1506,17 @@ export const demoApi = {
 
   getSkills(): SkillsResponse {
     return {
-      counts: { all: 4, global: 1, user: 1, builtin: 1, pending: 1, quarantine: 0 },
+      counts: {
+        all: 4,
+        global: 1,
+        user: 1,
+        builtin: 1,
+        pending: 1,
+        quarantine: 0,
+        updates_available: 0,
+        drift: 0,
+      },
+      updates_checked_at: null,
       items: [
         {
           id: 'global:cc-moss-toolkit',

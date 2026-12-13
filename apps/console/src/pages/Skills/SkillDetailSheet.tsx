@@ -1,11 +1,15 @@
 import {
   RiAlertLine,
   RiArrowDownSLine,
+  RiArrowUpCircleLine,
   RiArrowUpSLine,
   RiCheckLine,
   RiCodeSSlashLine,
   RiErrorWarningLine,
+  RiExternalLinkLine,
+  RiEyeLine,
   RiFileCopyLine,
+  RiGitBranchLine,
   RiHistoryLine,
   RiLockLine,
   RiRefreshLine,
@@ -13,9 +17,9 @@ import {
   RiShieldFlashLine,
   RiSlackLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { DetailSheet, StatusPill, type StatusPillTone } from '../../components/larry-ui'
+import { DetailSheet, MarkdownView, StatusPill, type StatusPillTone } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import type { SkillDetailResponse, SkillItem } from '../../lib/types'
 
@@ -81,6 +85,63 @@ function UnifiedDiffPreview({ diff }: Readonly<{ diff: string }>) {
   )
 }
 
+function splitSkillFrontmatter(raw: string): {
+  meta: { key: string; value: string }[]
+  body: string
+} {
+  const normalized = raw.replace(/\r\n/g, '\n')
+  if (!normalized.startsWith('---\n')) {
+    return { meta: [], body: normalized }
+  }
+  const endIdx = normalized.indexOf('\n---', 4)
+  if (endIdx < 0) {
+    return { meta: [], body: normalized }
+  }
+  const fmBlock = normalized.slice(4, endIdx)
+  const restStart = normalized.indexOf('\n', endIdx + 4)
+  const body = (restStart >= 0 ? normalized.slice(restStart + 1) : '').replace(/^\n+/, '')
+
+  const meta: { key: string; value: string }[] = []
+  for (const line of fmBlock.split('\n')) {
+    if (!line.trim() || line.startsWith(' ') || line.startsWith('\t') || line.trim().startsWith('#')) {
+      continue
+    }
+    const colon = line.indexOf(':')
+    if (colon <= 0) continue
+    const key = line.slice(0, colon).trim()
+    const rawVal = line.slice(colon + 1).trim()
+    if (
+      !key ||
+      key === 'description' ||
+      !rawVal ||
+      rawVal === '>' ||
+      rawVal === '|' ||
+      rawVal === '>-' ||
+      rawVal === '|-'
+    ) {
+      continue
+    }
+    const cleanVal = rawVal.replace(/^["']|["']$/g, '').trim()
+    if (cleanVal && cleanVal.length <= 80) {
+      meta.push({ key, value: cleanVal })
+    }
+  }
+  return { meta, body: body || normalized }
+}
+
+function getConsistencyTone(status?: string): StatusPillTone {
+  if (status === 'version_drift') return 'crimson'
+  if (status === 'update_available' || status === 'unpinned') return 'amber'
+  return 'moss'
+}
+
+function getConsistencyLabel(status?: string): string {
+  if (status === 'version_drift') return '版本不一致'
+  if (status === 'update_available') return '有新版本'
+  if (status === 'unpinned') return '缺 commit 指纹'
+  return '版本一致'
+}
+
 export function SkillDetailSheet({
   skill,
   open,
@@ -93,6 +154,7 @@ export function SkillDetailSheet({
   const [copiedPath, setCopiedPath] = useState(false)
   const [copiedMarkdown, setCopiedMarkdown] = useState(false)
   const [markdownExpanded, setMarkdownExpanded] = useState(true)
+  const [markdownViewMode, setMarkdownViewMode] = useState<'preview' | 'source'>('preview')
   const [retryNonce, setRetryNonce] = useState(0)
   const pathCopyTimerRef = useRef<number | null>(null)
   const mdCopyTimerRef = useRef<number | null>(null)
@@ -143,6 +205,7 @@ export function SkillDetailSheet({
     setCopiedPath(false)
     setCopiedMarkdown(false)
     setMarkdownExpanded(true)
+    setMarkdownViewMode('preview')
   }, [skillId, open])
 
   const activeItem = detail?.item ?? skill
@@ -198,6 +261,13 @@ export function SkillDetailSheet({
   const isPending = activeItem.status === 'pending' || Boolean(pendingProposal)
   const markdownBody = detail?.body_markdown ?? ''
   const markdownLineCount = markdownBody ? markdownBody.split(/\r?\n/).length : 0
+  const parsedMarkdown = useMemo(() => splitSkillFrontmatter(markdownBody), [markdownBody])
+  const showProvenanceCard = Boolean(
+    activeItem.source_repo ||
+      activeItem.update_available ||
+      activeItem.consistency_status ||
+      activeItem.consistency_detail,
+  )
 
   return (
     <DetailSheet
@@ -245,6 +315,15 @@ export function SkillDetailSheet({
           >
             skills_guard: {activeItem.guard_label}
           </StatusPill>
+          {activeItem.consistency_status === 'version_drift' ? (
+            <StatusPill tone="crimson" size="xs" dot>
+              版本不一致
+            </StatusPill>
+          ) : activeItem.update_available ? (
+            <StatusPill tone="amber" size="xs" dot>
+              有新版本
+            </StatusPill>
+          ) : null}
         </>
       }
       footer={
@@ -349,8 +428,15 @@ export function SkillDetailSheet({
         </div>
         <div className="rounded-[var(--r-control)] border border-border bg-card px-3 py-2.5 shadow-[var(--shadow-sm)]">
           <div className="text-[11px] text-muted-foreground">当前版本</div>
-          <div className="mt-1 font-mono text-xs font-semibold text-foreground">
-            {activeItem.version}
+          <div className="mt-1 flex items-center gap-1.5 font-mono text-xs font-semibold text-foreground">
+            <span>{activeItem.version}</span>
+            {activeItem.latest_commit &&
+              activeItem.installed_commit &&
+              activeItem.latest_commit !== activeItem.installed_commit && (
+                <span className="rounded bg-amber-soft px-1.5 py-0.5 text-[10px] font-medium text-amber-ink">
+                  → @{activeItem.latest_commit}
+                </span>
+              )}
           </div>
         </div>
         <div className="rounded-[var(--r-control)] border border-border bg-card px-3 py-2.5 shadow-[var(--shadow-sm)]">
@@ -368,6 +454,81 @@ export function SkillDetailSheet({
           </div>
         </div>
       </section>
+
+      {/* Third-Party Source Provenance & Version Consistency */}
+      {showProvenanceCard && (
+        <section
+          data-slot="skill-provenance-card"
+          className={[
+            'space-y-2 rounded-[var(--r-control)] border p-3.5',
+            activeItem.consistency_status === 'version_drift'
+              ? 'border-crimson-border bg-crimson-soft/60'
+              : activeItem.update_available || activeItem.consistency_status === 'unpinned'
+                ? 'border-amber-border bg-amber-soft/60'
+                : 'border-border bg-card',
+          ].join(' ')}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              {activeItem.update_available ? (
+                <RiArrowUpCircleLine className="size-4 shrink-0 text-amber" aria-hidden="true" />
+              ) : (
+                <RiGitBranchLine className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              )}
+              <span>来源追踪与版本一致性</span>
+            </div>
+            {activeItem.consistency_status && (
+              <StatusPill tone={getConsistencyTone(activeItem.consistency_status)} size="xs">
+                {getConsistencyLabel(activeItem.consistency_status)}
+              </StatusPill>
+            )}
+          </div>
+
+          {(activeItem.source_repo || activeItem.installed_commit || activeItem.latest_commit) && (
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              {activeItem.source_repo &&
+                (activeItem.source_url ? (
+                  <a
+                    href={activeItem.source_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                  >
+                    <span>{activeItem.source_repo}</span>
+                    <RiExternalLinkLine className="size-3 text-subtle" aria-hidden="true" />
+                  </a>
+                ) : (
+                  <span className="inline-flex items-center rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-foreground">
+                    {activeItem.source_repo}
+                  </span>
+                ))}
+              {activeItem.installed_commit && (
+                <span className="rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-muted-foreground">
+                  本地 @{activeItem.installed_commit}
+                </span>
+              )}
+              {activeItem.latest_commit && (
+                <span
+                  className={[
+                    'rounded-[var(--r-micro)] border px-2 py-0.5 font-mono',
+                    activeItem.update_available
+                      ? 'border-amber-border bg-amber-soft font-semibold text-amber-ink'
+                      : 'border-border bg-card text-moss-ink',
+                  ].join(' ')}
+                >
+                  上游 @{activeItem.latest_commit}
+                </span>
+              )}
+            </div>
+          )}
+
+          {activeItem.consistency_detail && (
+            <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+              {activeItem.consistency_detail}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Loading / Error State for Deep Detail Payload */}
       {loading ? (
@@ -496,11 +657,15 @@ export function SkillDetailSheet({
             </div>
           </section>
 
-          {/* Collapsible L1 SKILL.md Markdown Source Viewer */}
+          {/* Collapsible L1 SKILL.md Markdown Viewer (Rendered Preview + Raw Source Toggle) */}
           <section className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                <RiCodeSSlashLine className="size-3.5 text-subtle" aria-hidden="true" />
+                {markdownViewMode === 'preview' ? (
+                  <RiEyeLine className="size-3.5 text-subtle" aria-hidden="true" />
+                ) : (
+                  <RiCodeSSlashLine className="size-3.5 text-subtle" aria-hidden="true" />
+                )}
                 <span>L1 技能正文（SKILL.md）</span>
                 {markdownLineCount > 0 && (
                   <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
@@ -510,6 +675,44 @@ export function SkillDetailSheet({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {markdownBody && markdownExpanded && (
+                  <div
+                    role="group"
+                    aria-label="SKILL.md 视图切换"
+                    data-slot="skill-md-mode-switch"
+                    className="inline-flex items-center rounded-[var(--r-micro)] border border-border bg-surface-stage p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={markdownViewMode === 'preview'}
+                      onClick={() => setMarkdownViewMode('preview')}
+                      className={[
+                        'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[4px] px-2 text-[11px] font-semibold transition-colors',
+                        markdownViewMode === 'preview'
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground',
+                      ].join(' ')}
+                    >
+                      <RiEyeLine className="size-3" aria-hidden="true" />
+                      <span>预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={markdownViewMode === 'source'}
+                      onClick={() => setMarkdownViewMode('source')}
+                      className={[
+                        'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[4px] px-2 text-[11px] font-semibold transition-colors',
+                        markdownViewMode === 'source'
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground',
+                      ].join(' ')}
+                    >
+                      <RiCodeSSlashLine className="size-3" aria-hidden="true" />
+                      <span>源码</span>
+                    </button>
+                  </div>
+                )}
+
                 {markdownBody && (
                   <button
                     type="button"
@@ -548,11 +751,35 @@ export function SkillDetailSheet({
             </div>
 
             {markdownExpanded && (
-              <div className="overflow-hidden rounded-[var(--r-control)] border border-border bg-surface-stage/75">
+              <div
+                data-slot="skill-md-viewer"
+                className="overflow-hidden rounded-[var(--r-control)] border border-border bg-card"
+              >
                 {markdownBody ? (
-                  <pre className="scrollbar-slim m-0 max-h-[380px] overflow-auto p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                    {markdownBody}
-                  </pre>
+                  markdownViewMode === 'preview' ? (
+                    <div className="scrollbar-slim max-h-[460px] overflow-auto p-4">
+                      {parsedMarkdown.meta.length > 0 && (
+                        <div className="mb-3 flex flex-wrap gap-1.5 border-b border-border/70 pb-3">
+                          {parsedMarkdown.meta.map((entry) => (
+                            <span
+                              key={entry.key}
+                              className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px]"
+                            >
+                              <span className="font-mono text-subtle">{entry.key}:</span>
+                              <span className="font-mono font-medium text-foreground">
+                                {entry.value}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <MarkdownView content={parsedMarkdown.body} />
+                    </div>
+                  ) : (
+                    <pre className="scrollbar-slim m-0 max-h-[460px] overflow-auto bg-surface-stage/75 p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                      {markdownBody}
+                    </pre>
+                  )
                 ) : (
                   <div className="px-3.5 py-4 text-xs text-subtle">
                     暂无可展示的 SKILL.md 正文内容

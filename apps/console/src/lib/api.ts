@@ -16,6 +16,7 @@ import type {
   OverviewResponse,
   PatchSwitchesInput,
   PatchTodoInput,
+  SkillCheckUpdatesResponse,
   SkillDetailResponse,
   SkillsResponse,
   SkillViewFilter,
@@ -491,6 +492,22 @@ export const api = {
       return { synced: true, message: '内置技能已对齐最新', updated_paths: [] }
     }
     return requestJson('/api/v1/skills/sync-builtin', { method: 'POST' })
+  },
+
+  async checkSkillUpdates(): Promise<SkillCheckUpdatesResponse> {
+    if (isDemoMode()) {
+      return {
+        checked_at: new Date().toISOString(),
+        checked_repos: 2,
+        failed_repos: 0,
+        updates_available: 1,
+        drift: 0,
+        message: '已检查 2 个上游仓库，发现 1 项技能有新版本。',
+      }
+    }
+    return requestJson<SkillCheckUpdatesResponse>('/api/v1/skills/check-updates', {
+      method: 'POST',
+    })
   },
 
   async getSwitches(signal?: AbortSignal): Promise<SwitchesResponse> {

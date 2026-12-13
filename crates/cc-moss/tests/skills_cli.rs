@@ -258,8 +258,8 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
     assert_eq!(st_old["targets"][0]["state"], "outdated");
     assert_eq!(st_old["targets"][0]["installed_version"], "0.1.0");
 
-    // Re-running `skill setup --yes --json` updates it cleanly back to current
-    // and keeps a timestamped `.bak` backup next to the overwritten file.
+    // Re-running `skill setup --yes --json` updates the strictly managed file
+    // atomically back to current without piling up `.cc-moss-*.bak` backups.
     let upd: serde_json::Value =
         serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
     assert_eq!(upd["applied"], true);
@@ -270,8 +270,8 @@ fn skill_subcommands_five_state_lifecycle_and_json_contract() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
         .collect();
     assert!(
-        !bak_files.is_empty(),
-        "expected timestamped backup next to overwritten SKILL.md"
+        bak_files.is_empty(),
+        "managed SKILL.md upgrade must not leave .bak files behind: {bak_files:?}"
     );
 
     // 7. `skill remove`: requires --yes or --dry-run with --json; removes managed file.
@@ -623,4 +623,76 @@ fn skill_protects_leaf_symlinks_dir_escapes_dangling_links_and_dedups_shared_dir
         );
         assert_eq!(read(&shared_file), custom);
     }
+}
+
+#[test]
+fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
+    let h = TestHome::new(&["claude", "agy"]);
+    let claude_skills = h.path(".claude/skills");
+    let gemini_cfg_dir = h.path(".gemini/config");
+    fs::create_dir_all(&claude_skills).unwrap();
+    fs::create_dir_all(&gemini_cfg_dir).unwrap();
+    fs::write(
+        gemini_cfg_dir.join("skills.json"),
+        serde_json::json!({
+            "entries": [
+                { "path": claude_skills.display().to_string() }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Setup writes ONLY ~/.claude/skills/cc-moss-toolkit/SKILL.md (single source);
+    //    never creates ~/.gemini/skills/cc-moss-toolkit.
+    let setup: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
+    assert_eq!(setup["applied"], true);
+    assert_eq!(setup["changed_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["targets"][0]["agent"], "claude");
+    assert_eq!(setup["targets"][0]["state"], "current");
+    assert_eq!(setup["targets"][1]["agent"], "agy");
+    assert_eq!(setup["targets"][1]["state"], "current");
+    assert!(
+        !h.path(".gemini/skills").exists(),
+        "~/.gemini/skills must NOT be created when skills.json points to ~/.claude/skills"
+    );
+
+    // 2. Both `skill status --json` and `doctor --json` stay healthy & read-only.
+    let status: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+    assert_eq!(status["healthy"], true);
+    assert_eq!(status["needs_update"], false);
+    assert!(!h.path(".gemini/skills").exists());
+
+    let doc_out = h.run(&["doctor", "--json"]);
+    let doc_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&doc_out.stdout)).unwrap();
+    assert_eq!(doc_json["toolkit_skill"]["targets"][1]["state"], "current");
+    assert!(!h.path(".gemini/skills").exists());
+
+    // 3. Upgrading an outdated managed file leaves ZERO `.cc-moss-*.bak` files behind.
+    let skill_dir = claude_skills.join("cc-moss-toolkit");
+    let skill_md = skill_dir.join("SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: cc-moss-toolkit\n---\n<!-- cc-moss-managed: cc-moss-toolkit v0.0.1 -->\nold\n",
+    )
+    .unwrap();
+    let upgrade: serde_json::Value =
+        serde_json::from_str(&assert_ok(&h.run(&["skill", "setup", "--yes", "--json"]))).unwrap();
+    assert_eq!(upgrade["applied"], true);
+    assert_eq!(upgrade["targets"][0]["state"], "current");
+    assert_eq!(upgrade["targets"][1]["state"], "current");
+
+    let bak_files: Vec<String> = fs::read_dir(&skill_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".bak"))
+        .collect();
+    assert!(
+        bak_files.is_empty(),
+        "managed cc-moss-toolkit upgrade must not pile up .bak files, found: {bak_files:?}"
+    );
 }

@@ -38,11 +38,21 @@ pub struct Change {
 pub enum Removal {
     /// Write `new_text` (with a backup of the old file).
     No,
+    /// Write `new_text` atomically without leaving a `.cc-moss-*.bak` backup
+    /// (for strictly managed files like `cc-moss-toolkit` that are never
+    /// user-authored).
+    NoBackup,
     /// Delete a file that is byte for byte what cc-moss wrote: nothing to keep.
     Verbatim,
     /// Delete a file left empty by taking cc-moss's blocks out; the user may
     /// have typed inside them, so a backup is kept.
     WithBackup,
+}
+
+impl Removal {
+    pub fn is_delete(self) -> bool {
+        matches!(self, Self::Verbatim | Self::WithBackup)
+    }
 }
 
 /// Show every diff, ask once, then back up and write each file. `command`
@@ -61,7 +71,7 @@ pub fn apply(
     }
     for c in changes {
         if let Some(target) = &c.link {
-            if c.remove == Removal::No {
+            if !c.remove.is_delete() {
                 println!(
                     "{}",
                     tr!(
@@ -80,7 +90,7 @@ pub fn apply(
             }
             continue;
         }
-        if c.remove != Removal::No {
+        if c.remove.is_delete() {
             let lines = c.original.as_deref().unwrap_or_default().lines().count();
             println!(
                 "{}",
@@ -148,7 +158,7 @@ pub fn apply(
     }
     for c in changes {
         if let Some(target) = &c.link {
-            if c.remove == Removal::No {
+            if !c.remove.is_delete() {
                 moss_core::aliases::make_link(&c.path, target)?;
             } else {
                 moss_core::aliases::remove_link(&c.path)
@@ -157,7 +167,7 @@ pub fn apply(
             println!("{}", c.done);
             continue;
         }
-        if c.remove != Removal::No {
+        if c.remove.is_delete() {
             if let (Removal::WithBackup, Some(text)) = (c.remove, &c.original) {
                 let backup = write_backup(&c.path, text.as_bytes())?;
                 println!("{} {}", tr!("Backup:", "备份："), backup.display());
@@ -172,9 +182,11 @@ pub fn apply(
             println!("{}", c.done);
             continue;
         }
-        if let Some(text) = &c.original {
-            let backup = write_backup(&c.path, text.as_bytes())?;
-            println!("{} {}", tr!("Backup:", "备份："), backup.display());
+        if c.remove == Removal::No {
+            if let Some(text) = &c.original {
+                let backup = write_backup(&c.path, text.as_bytes())?;
+                println!("{} {}", tr!("Backup:", "备份："), backup.display());
+            }
         }
         write_atomically(&c.path, c.new_text.as_bytes())?;
         println!("{}", c.done);
@@ -188,7 +200,7 @@ pub fn apply(
 pub fn apply_quiet(changes: &[Change]) -> Result<()> {
     for c in changes {
         if let Some(target) = &c.link {
-            if c.remove == Removal::No {
+            if !c.remove.is_delete() {
                 moss_core::aliases::make_link(&c.path, target)?;
             } else {
                 moss_core::aliases::remove_link(&c.path)
@@ -196,7 +208,7 @@ pub fn apply_quiet(changes: &[Change]) -> Result<()> {
             }
             continue;
         }
-        if c.remove != Removal::No {
+        if c.remove.is_delete() {
             if let (Removal::WithBackup, Some(text)) = (c.remove, &c.original) {
                 let _ = write_backup(&c.path, text.as_bytes())?;
             }
@@ -209,8 +221,10 @@ pub fn apply_quiet(changes: &[Change]) -> Result<()> {
             }
             continue;
         }
-        if let Some(text) = &c.original {
-            let _ = write_backup(&c.path, text.as_bytes())?;
+        if c.remove == Removal::No {
+            if let Some(text) = &c.original {
+                let _ = write_backup(&c.path, text.as_bytes())?;
+            }
         }
         write_atomically(&c.path, c.new_text.as_bytes())?;
     }

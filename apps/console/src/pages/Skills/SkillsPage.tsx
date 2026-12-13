@@ -1,5 +1,6 @@
 import {
   RiAlertFill,
+  RiArrowUpCircleLine,
   RiBox3Line,
   RiCheckboxCircleFill,
   RiCheckDoubleLine,
@@ -8,6 +9,7 @@ import {
   RiErrorWarningFill,
   RiFolder3Line,
   RiForbid2Fill,
+  RiGitBranchLine,
   RiHistoryLine,
   RiLoader4Line,
   RiLock2Line,
@@ -307,6 +309,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const [data, setData] = useState<SkillsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -405,6 +408,25 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     }
   }, [loadSkills])
 
+  const handleCheckUpdates = useCallback(async () => {
+    setCheckingUpdates(true)
+    try {
+      const res = await api.checkSkillUpdates()
+      if (res.updates_available > 0 || res.drift > 0) {
+        toast.warning(res.message)
+      } else {
+        toast.success(res.message)
+      }
+      await loadSkills()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '检查第三方技能更新失败')
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }, [loadSkills])
+
+  const updatesAvailableCount = counts.updates_available ?? 0
+
   const headerCenter = useMemo(
     () => (
       <AdaptiveTabSwitch
@@ -438,10 +460,11 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           side="bottom"
           content={
             <div className="space-y-1 text-left">
-              <div className="font-semibold">技能扫描目录</div>
+              <div className="font-semibold">技能扫描目录与来源</div>
               <div className="space-y-0.5 font-mono text-[11px] opacity-90">
                 <div>~/.claude/skills</div>
-                <div>~/.gemini/skills</div>
+                <div>~/.gemini/config/skills.json (单源共享)</div>
+                <div>~/.agents/.skill-lock.json (第三方锁定)</div>
                 <div>skills-user/</div>
                 <div>builtin (托管内置)</div>
               </div>
@@ -482,6 +505,38 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           </MossTooltip>
         )}
 
+        <MossTooltip
+          side="bottom"
+          content={
+            checkingUpdates
+              ? '正在检查上游第三方仓库更新…'
+              : data?.updates_checked_at
+                ? `检查第三方技能上游新版本（上次检查：${data.updates_checked_at}）`
+                : '检查第三方技能上游仓库是否有新版本'
+          }
+        >
+          <button
+            type="button"
+            data-slot="check-skill-updates-btn"
+            aria-label="检查更新"
+            disabled={checkingUpdates}
+            onClick={() => void handleCheckUpdates()}
+            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {checkingUpdates ? (
+              <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">{checkingUpdates ? '检查中…' : '检查更新'}</span>
+            {updatesAvailableCount > 0 && !checkingUpdates && (
+              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber px-1 font-mono text-[10px] font-bold text-white tabular-nums">
+                {updatesAvailableCount}
+              </span>
+            )}
+          </button>
+        </MossTooltip>
+
         <MossTooltip side="bottom" content={syncing ? '正在同步内置托管技能…' : '同步内置托管技能（对齐最新版本）'}>
           <button
             type="button"
@@ -507,7 +562,11 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       guard,
       hasActiveFilters,
       syncing,
+      checkingUpdates,
+      updatesAvailableCount,
+      data?.updates_checked_at,
       handleResetFilters,
+      handleCheckUpdates,
       handleSyncBuiltin,
     ],
   )
@@ -524,21 +583,57 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     () => [
       columnHelper.accessor('name', {
         header: '技能',
-        cell: (info) => (
-          <div className="inline-flex items-center gap-2">
-            <SkillStatusIcon item={info.row.original} />
-            <div className="inline-flex items-baseline gap-1.5">
-              <strong className="font-mono text-[12.5px] font-semibold text-foreground">
-                {info.getValue()}
-              </strong>
-              {info.row.original.version && (
-                <span className="font-mono text-[10.5px] text-subtle">
-                  {info.row.original.version}
-                </span>
-              )}
+        cell: (info) => {
+          const item = info.row.original
+          return (
+            <div className="inline-flex items-center gap-2">
+              <SkillStatusIcon item={item} />
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <strong className="font-mono text-[12.5px] font-semibold text-foreground">
+                  {info.getValue()}
+                </strong>
+                {item.version && (
+                  <span className="font-mono text-[10.5px] text-subtle">{item.version}</span>
+                )}
+                {item.consistency_status === 'version_drift' ? (
+                  <MossTooltip content={item.consistency_detail || '多端或同源仓库版本不一致'}>
+                    <span className="inline-flex items-center rounded-full border border-crimson-border bg-crimson-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-crimson-ink">
+                      版本不一致
+                    </span>
+                  </MossTooltip>
+                ) : item.update_available ? (
+                  <MossTooltip
+                    content={
+                      item.consistency_detail ||
+                      (item.latest_commit
+                        ? `上游有新版本：@${item.latest_commit}`
+                        : item.expected_version
+                          ? `可升级至 v${item.expected_version}`
+                          : '上游有新版本')
+                    }
+                  >
+                    <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-ink">
+                      <RiArrowUpCircleLine className="size-2.5 shrink-0" aria-hidden="true" />
+                      <span>有新版本</span>
+                    </span>
+                  </MossTooltip>
+                ) : null}
+                {item.source_repo && (
+                  <MossTooltip
+                    content={`第三方来源：${item.source_repo}${item.installed_commit ? ` @${item.installed_commit}` : ''}`}
+                  >
+                    <span
+                      aria-label={`第三方来源：${item.source_repo}`}
+                      className="inline-flex items-center text-subtle"
+                    >
+                      <RiGitBranchLine className="size-3" aria-hidden="true" />
+                    </span>
+                  </MossTooltip>
+                )}
+              </div>
             </div>
-          </div>
-        ),
+          )
+        },
       }),
       columnHelper.accessor('track', {
         header: '来源',
@@ -595,7 +690,12 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     if (row.status === 'quarantine' || row.track === 'quarantine' || row.guard === 'dangerous') {
       return 'crimson'
     }
-    if (row.status === 'pending' || row.status === 'outdated') {
+    if (
+      row.status === 'pending' ||
+      row.status === 'outdated' ||
+      row.update_available ||
+      row.consistency_status === 'version_drift'
+    ) {
       return 'amber'
     }
     return null

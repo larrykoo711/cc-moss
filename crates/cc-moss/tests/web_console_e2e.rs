@@ -1222,6 +1222,170 @@ fn web_skills_blocks_symlink_escape_formats_unversioned_outdated_and_abbreviates
 }
 
 #[test]
+fn web_skills_tracks_skills_json_single_source_third_party_updates_and_drift() {
+    let mut tc = TestConsole::new_unstarted();
+    let claude_skills = tc.home().join(".claude/skills");
+    let gemini_cfg = tc.home().join(".gemini/config");
+    let gemini_skills = tc.home().join(".gemini/skills");
+    let agents_dir = tc.home().join(".agents");
+    std::fs::create_dir_all(&claude_skills).unwrap();
+    std::fs::create_dir_all(&gemini_cfg).unwrap();
+    std::fs::create_dir_all(&gemini_skills).unwrap();
+    std::fs::create_dir_all(&agents_dir).unwrap();
+
+    // Configure AGY single-source via `~/.gemini/config/skills.json -> ~/.claude/skills`.
+    std::fs::write(
+        gemini_cfg.join("skills.json"),
+        serde_json::json!({
+            "entries": [
+                { "path": claude_skills.display().to_string() }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Third-party skills tracked in `~/.agents/.skill-lock.json`
+    // - `solo-skill`: single repo, behind upstream HEAD -> `update_available`
+    // - `sibling-a` & `sibling-b`: same repo at different commits -> `version_drift`
+    // - `diverged-skill`: separate differing copy in `~/.gemini/skills` -> `version_drift`
+    for (name, body) in [
+        (
+            "solo-skill",
+            "---\nname: solo-skill\nversion: 1.2.0\ndescription: Solo skill\n---\n# Solo\n",
+        ),
+        (
+            "sibling-a",
+            "---\nname: sibling-a\ndescription: Sibling A\n---\n# A\n",
+        ),
+        (
+            "sibling-b",
+            "---\nname: sibling-b\ndescription: Sibling B\n---\n# B\n",
+        ),
+        (
+            "diverged-skill",
+            "---\nname: diverged-skill\nversion: 2.0.0\ndescription: Diverged\n---\n# Claude Copy\n",
+        ),
+    ] {
+        let dir = claude_skills.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+    let gemini_div_dir = gemini_skills.join("diverged-skill");
+    std::fs::create_dir_all(&gemini_div_dir).unwrap();
+    std::fs::write(
+        gemini_div_dir.join("SKILL.md"),
+        "---\nname: diverged-skill\nversion: 1.0.0\ndescription: Diverged\n---\n# Stale Gemini Copy\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        agents_dir.join(".skill-lock.json"),
+        serde_json::json!({
+            "skills": {
+                "solo-skill": {
+                    "source": "example-org/solo-pack",
+                    "sourceType": "github",
+                    "sourceUrl": "https://github.com/example-org/solo-pack.git",
+                    "commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "sibling-a": {
+                    "source": "example-org/shared-pack",
+                    "sourceType": "github",
+                    "sourceUrl": "https://github.com/example-org/shared-pack.git",
+                    "commit": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                "sibling-b": {
+                    "source": "example-org/shared-pack",
+                    "sourceType": "github",
+                    "sourceUrl": "https://github.com/example-org/shared-pack.git",
+                    "commit": "3333333ccccccccccccccccccccccccccccccccc"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = tc.state().join("daemon");
+    std::fs::create_dir_all(&daemon_dir).unwrap();
+    std::fs::write(
+        daemon_dir.join("skill-updates-cache.json"),
+        serde_json::json!({
+            "schema": 1,
+            "checked_at": "2026-12-13T19:00:00Z",
+            "repos": {
+                "github:example-org/solo-pack": {
+                    "head_commit": "9999999fffffffffffffffffffffffffffffffff",
+                    "checked_at": "2026-12-13T19:00:00Z"
+                },
+                "github:example-org/shared-pack": {
+                    "head_commit": "3333333ccccccccccccccccccccccccccccccccc",
+                    "checked_at": "2026-12-13T19:00:00Z"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // Sync built-in toolkit: must install ONLY into ~/.claude/skills (zero copy under ~/.gemini/skills).
+    let sync = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
+    assert_eq!(sync.status, 200, "sync failed: {}", sync.text());
+    assert!(claude_skills.join("cc-moss-toolkit/SKILL.md").is_file());
+    assert!(!gemini_skills.join("cc-moss-toolkit").exists());
+
+    let res = tc.authed_get("/api/v1/skills", &cookie);
+    assert_eq!(res.status, 200);
+    let body = res.json();
+    assert_eq!(body["updates_checked_at"], "2026-12-13T19:00:00Z");
+    let items = body["items"].as_array().unwrap();
+
+    let agy_tk = items
+        .iter()
+        .find(|i| i["id"] == "global:cc-moss-toolkit:agy")
+        .expect("agy toolkit row");
+    assert_eq!(agy_tk["status"], "current");
+    assert_eq!(agy_tk["target"], "~/.gemini (共享 ~/.claude)");
+    assert_eq!(agy_tk["path"], "~/.claude/skills/cc-moss-toolkit/SKILL.md");
+
+    let solo = items
+        .iter()
+        .find(|i| i["id"] == "global:solo-skill")
+        .expect("solo-skill row");
+    assert_eq!(solo["target"], "~/.claude & ~/.gemini");
+    assert_eq!(solo["version"], "v1.2.0");
+    assert_eq!(solo["source_repo"], "github:example-org/solo-pack");
+    assert_eq!(
+        solo["source_url"],
+        "https://github.com/example-org/solo-pack"
+    );
+    assert_eq!(solo["installed_commit"], "1111111");
+    assert_eq!(solo["latest_commit"], "9999999");
+    assert_eq!(solo["update_available"], true);
+    assert_eq!(solo["consistency_status"], "update_available");
+
+    let sib_a = items
+        .iter()
+        .find(|i| i["id"] == "global:sibling-a")
+        .expect("sibling-a row");
+    assert_eq!(sib_a["version"], "@2222222");
+    assert_eq!(sib_a["update_available"], true);
+    assert_eq!(sib_a["consistency_status"], "version_drift");
+
+    let div = items
+        .iter()
+        .find(|i| i["id"] == "global:diverged-skill")
+        .expect("diverged-skill row");
+    assert_eq!(div["consistency_status"], "version_drift");
+    assert!(body["counts"]["updates_available"].as_u64().unwrap() >= 2);
+    assert!(body["counts"]["drift"].as_u64().unwrap() >= 3);
+}
+
+#[test]
 fn sse_events_stream_delivers_initial_pulse() {
     let mut tc = TestConsole::new_unstarted();
     let _ = StepUpStore::create_request(

@@ -139,8 +139,139 @@ pub(crate) fn gemini_skills_dir(home: &Path) -> PathBuf {
     home.join(".gemini").join("skills")
 }
 
+pub(crate) fn gemini_skills_config_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("config").join("skills.json")
+}
+
 fn claude_skills_dir(home: &Path) -> PathBuf {
     claude_root(home).join("skills")
+}
+
+/// Safely read `~/.gemini/config/skills.json` (`{ "entries": [{ "path": "..." }] }`)
+/// and return deduplicated canonical directory roots contained inside `$HOME`
+/// (or matching `CLAUDE_CONFIG_DIR/skills`).
+///
+/// Fails closed on symlinks at `skills.json`, oversized files, invalid JSON,
+/// relative paths, `..` traversal, or directories outside `$HOME`.
+pub(crate) fn agy_configured_skills_roots(home: &Path) -> Vec<PathBuf> {
+    let cfg_path = gemini_skills_config_path(home);
+    let Ok(meta) = std::fs::symlink_metadata(&cfg_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&cfg_path)
+    else {
+        return Vec::new();
+    };
+    const MAX_CFG_BYTES: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CFG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_CFG_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(entries) = val.get("entries").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let canon_home = std::fs::canonicalize(home).ok();
+    let canon_claude = std::fs::canonicalize(claude_skills_dir(home)).ok();
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let raw = entry
+            .get("path")
+            .and_then(|v| v.as_str())
+            .or_else(|| entry.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if raw.is_empty() {
+            continue;
+        }
+        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        if !expanded.is_absolute()
+            || expanded
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&expanded) else {
+            continue;
+        };
+        if !canon.is_dir() {
+            continue;
+        }
+        let inside_home = canon_home.as_ref().is_some_and(|h| canon.starts_with(h));
+        let matches_claude = canon_claude.as_ref().is_some_and(|c| *c == canon);
+        if !inside_home && !matches_claude {
+            continue;
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Resolve the single canonical skills root for Antigravity (`agy`) `cc-moss-toolkit`.
+///
+/// When `~/.gemini/config/skills.json` declares valid roots (for example
+/// `~/.claude/skills`), AGY shares that configured root natively so cc-moss
+/// never creates a duplicate copy under `~/.gemini/skills/cc-moss-toolkit`.
+/// Falls back to `~/.gemini/skills` when `skills.json` is absent or empty.
+pub(crate) fn agy_toolkit_skills_dir(home: &Path) -> PathBuf {
+    let configured = agy_configured_skills_roots(home);
+    if configured.is_empty() {
+        return gemini_skills_dir(home);
+    }
+    let claude_dir = claude_skills_dir(home);
+    let canon_claude = std::fs::canonicalize(&claude_dir).ok();
+
+    // 1. Prefer a configured root that matches Claude's skills root (single-source convergence).
+    if let Some(ref cc) = canon_claude {
+        if configured.iter().any(|r| r == cc) {
+            return claude_dir;
+        }
+    }
+    // 2. Otherwise prefer a configured root that already holds `cc-moss-toolkit/SKILL.md`.
+    if let Some(found) = configured
+        .iter()
+        .find(|r| !matches!(probe_toolkit_target(r), TargetProbe::Absent { .. }))
+    {
+        return found.clone();
+    }
+    // 3. Otherwise use the first configured root.
+    configured[0].clone()
+}
+
+/// All skills root directories loaded by Antigravity (`agy`), combining
+/// configured `~/.gemini/config/skills.json` entries and legacy `~/.gemini/skills`.
+pub(crate) fn agy_all_skills_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = agy_configured_skills_roots(home);
+    let legacy = gemini_skills_dir(home);
+    if legacy.is_dir() {
+        if let Ok(canon) = std::fs::canonicalize(&legacy) {
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    roots
 }
 
 /// Safely read `<skills_root>/<skill_name>/SKILL.md` up to `max_bytes`.
@@ -353,7 +484,7 @@ fn inspect_targets(agent: SetupAgent) -> Result<Vec<InspectedTarget>> {
             agent: "agy",
             detected: detect_agy(&home),
             explicit: agent == SetupAgent::Agy,
-            probe: probe_toolkit_target(&gemini_skills_dir(&home)),
+            probe: probe_toolkit_target(&agy_toolkit_skills_dir(&home)),
         });
     }
     Ok(out)
@@ -368,6 +499,7 @@ fn detect_agy(home: &Path) -> bool {
     super::launch::agy_bin().is_ok()
         || gemini.join("skills").exists()
         || gemini.join("config").join("hooks.json").exists()
+        || gemini.join("config").join("skills.json").exists()
 }
 
 /// Pure five-state classifier for one agent target.
@@ -522,7 +654,9 @@ pub fn install_changes(agent: SetupAgent) -> Result<(Vec<Change>, Vec<String>)> 
             )
         };
         changes.push(Change {
-            remove: Removal::No,
+            // Strictly managed `cc-moss-toolkit` files (never user-customized
+            // Foreign files) update atomically without piling up `.cc-moss-*.bak`.
+            remove: Removal::NoBackup,
             link: None,
             path,
             original,
@@ -577,21 +711,24 @@ fn allowed_skills_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
         return (Vec::new(), Vec::new());
     };
     let mut roots = Vec::new();
-    let mut symlink_targets = Vec::new();
-    for root in [claude_skills_dir(&home), gemini_skills_dir(&home)] {
+    let mut protected_roots = Vec::new();
+    let configured = agy_configured_skills_roots(&home);
+    let mut candidates = vec![claude_skills_dir(&home), gemini_skills_dir(&home)];
+    candidates.extend(configured.iter().cloned());
+    for root in candidates {
         let is_link = std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink());
         if let Ok(canon) = std::fs::canonicalize(&root) {
             if canon.is_dir() {
                 if !roots.contains(&canon) {
                     roots.push(canon.clone());
                 }
-                if is_link && !symlink_targets.contains(&canon) {
-                    symlink_targets.push(canon);
+                if (is_link || configured.contains(&canon)) && !protected_roots.contains(&canon) {
+                    protected_roots.push(canon);
                 }
             }
         }
     }
-    (roots, symlink_targets)
+    (roots, protected_roots)
 }
 
 /// Remove empty `cc-moss-toolkit/` (and parent `skills/` if empty) directories
@@ -603,7 +740,7 @@ fn allowed_skills_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
 pub fn prune_empty_dirs(changes: &[Change]) {
     let (roots, symlink_targets) = allowed_skills_roots();
     for c in changes {
-        if c.remove == Removal::No {
+        if !c.remove.is_delete() {
             continue;
         }
         if c.path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {

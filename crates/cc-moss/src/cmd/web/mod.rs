@@ -827,6 +827,9 @@ fn route_api(
         (Method::Post, "/api/v1/skills/sync-builtin") => {
             api_audit_skills::handle_skills_sync_builtin(ctx)
         }
+        (Method::Post, "/api/v1/skills/check-updates") => {
+            api_audit_skills::handle_skills_check_updates(ctx)
+        }
 
         // Footer 3 Exclusive Runtime Switches
         (Method::Get, "/api/v1/switches") => api_switches_sse::handle_switches_get(ctx),
