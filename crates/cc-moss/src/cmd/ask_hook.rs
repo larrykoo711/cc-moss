@@ -149,6 +149,11 @@ fn wait(store: &Store, ask: &Ask, wait: Duration) -> Result<()> {
     loop {
         match store.poll(ask, now_ms())? {
             Poll::Deliver(out) => {
+                // Immediately clear any lingering `slots.attention` (crucial when a permission
+                // is denied and Claude does not emit PostToolUse).
+                if let Ok(registry) = Registry::open(&store_dir::registry_path()) {
+                    let _ = registry.clear_attention_for_session(&ask.session_id);
+                }
                 let mut stdout = std::io::stdout().lock();
                 writeln!(stdout, "{out}")?;
                 stdout.flush()?;

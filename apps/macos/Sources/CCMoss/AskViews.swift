@@ -467,6 +467,36 @@ struct ReplyBox: View {
     }
 }
 
+/// Fallback action box in "To Do" when a session is waiting for terminal approval
+/// or a question whose quick Ask card timed out or was not captured.
+struct TerminalAttentionBox: View {
+    @Bindable var model: AppModel
+    let session: Session
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.attention == "permission"
+                     ? L.t("Approval dialog is waiting in its terminal.", "审批对话框正在终端等待你的确认。")
+                     : L.t("Question prompt is waiting in its terminal.", "提问选项正在终端等待你的选择。"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            SoftButton(title: L.t("Open Terminal", "打开终端"), icon: "terminal", prominent: true) {
+                model.open(session)
+            }
+            .focusable(false)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.surface(scheme)))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline(scheme)))
+    }
+}
+
 /// Mo's message box detail area for a question: the question and its
 /// answers, answered right there. Live: it reads the card from the model.
 /// "Type something" takes the keyboard for the bubble while it's open.

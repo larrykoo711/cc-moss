@@ -427,7 +427,7 @@ fn slack_policy_is_fail_closed_and_deduplicates_events() {
 
 #[test]
 fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
-    let cfg = SlackConfig {
+    let mut cfg = SlackConfig {
         enabled: true,
         owner_user_id: Some(OWNER_ID.into()),
         presence_route: true,
@@ -442,21 +442,38 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         away_after_minutes: Some(10),
         updated_at: Some("2026-12-01T10:00:00Z".into()),
     };
+    let away = PresenceHint {
+        state: PresenceState::IdleAway,
+        ..active.clone()
+    };
 
-    // Host mode ALWAYS auto-forwards regardless of active presence or forward_ask=false!
-    assert!(blockkit::should_forward_ask(
+    // forward_ask = false blocks both Host and Steward; active_at_mac stays local when presence_route = true.
+    assert!(!blockkit::should_forward_ask(
         &cfg,
         MossMode::Host,
         true,
         Some(&active)
     ));
-    // Steward mode does NOT forward when forward_ask=false or activeAtMac with presence_route=true.
     assert!(!blockkit::should_forward_ask(
         &cfg,
         MossMode::Steward,
         true,
         Some(&active)
     ));
+    cfg.forward_ask = true;
+    assert!(!blockkit::should_forward_ask(
+        &cfg,
+        MossMode::Host,
+        true,
+        Some(&active)
+    ));
+    assert!(blockkit::should_forward_ask(
+        &cfg,
+        MossMode::Host,
+        true,
+        Some(&away)
+    ));
+    assert!(blockkit::should_forward_ask(&cfg, MossMode::Host, true, None));
 
     let mk = |id: &str| NewAsk {
         id: id.into(),
@@ -949,17 +966,17 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
     std::fs::write(
         env.config(),
         format!(
-            "[moss]\nenabled = false\nmode = \"host\"\n\n[slack]\nenabled = true\nowner_user_id = \"{OWNER_ID}\"\nallow_dm = true\nallow_host_commands = true\npresence_route = true\nforward_ask = false\n"
+            "[moss]\nenabled = false\nmode = \"host\"\n\n[slack]\nenabled = true\nowner_user_id = \"{OWNER_ID}\"\nallow_dm = true\nallow_host_commands = true\npresence_route = true\nforward_ask = true\n"
         ),
     )
     .unwrap();
 
-    // Write desktop presence = active_at_mac to prove Host mode STILL forwards!
+    // Write desktop presence = idle_away so Host mode forwards to Owner DM immediately!
     let desktop_dir = env.state().join("desktop");
     std::fs::create_dir_all(&desktop_dir).unwrap();
     std::fs::write(
         desktop_dir.join("presence.json"),
-        r#"{"schema":1,"state":"active_at_mac","route_to_slack":false,"idle_seconds":2,"away_after_minutes":10,"updated_at":"2026-12-01T10:00:00Z"}"#,
+        r#"{"schema":1,"state":"idle_away","route_to_slack":true,"idle_seconds":900,"away_after_minutes":10,"updated_at":"2026-12-01T10:00:00Z"}"#,
     )
     .unwrap();
 

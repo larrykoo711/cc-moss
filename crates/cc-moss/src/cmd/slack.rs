@@ -9514,9 +9514,23 @@ fn sync_asks(
         return;
     };
     let open = ask_store.open(now);
+    let confirmed_away = presence
+        .as_ref()
+        .is_some_and(blockkit::PresenceHint::is_away_or_locked);
+    // When presence is not confirmed away/locked (e.g. `presence_route = false` or headless),
+    // wait a short 5-second local grace window before posting to Slack so fast local terminal
+    // answers never spam Slack with "Answered locally" cards.
+    const ASK_SLACK_LOCAL_GRACE_MS: i64 = 5_000;
     for a in open {
         if pushed_asks.contains_key(&a.id) {
             continue;
+        }
+        if !confirmed_away {
+            if let Some(created_ms) = moss::reply::parse_ms(&a.created_at) {
+                if now.saturating_sub(created_ms) < ASK_SLACK_LOCAL_GRACE_MS {
+                    continue;
+                }
+            }
         }
         let dm_channel = match owner_dm_cache {
             Some((cached_owner, ch)) if cached_owner == owner_id => ch.clone(),

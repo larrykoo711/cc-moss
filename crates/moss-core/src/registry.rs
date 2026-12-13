@@ -1686,6 +1686,13 @@ impl Registry {
         Ok(slots)
     }
 
+    /// Public helper to clear any stale `attention` mark for `session_id`
+    /// (for example right when an Ask/PermissionRequest answer is delivered).
+    pub fn clear_attention_for_session(&self, session_id: &str) -> Result<()> {
+        let _ = self.write()?;
+        self.clear_attention_of(session_id)
+    }
+
     /// The PostToolUse fast path: clear the attention mark of the slot(s)
     /// whose current id is `session_id`, writing only when one is set.
     fn clear_attention_of(&self, session_id: &str) -> Result<()> {

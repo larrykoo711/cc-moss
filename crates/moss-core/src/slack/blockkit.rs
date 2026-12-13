@@ -99,28 +99,43 @@ pub fn presence_path(state_dir: &Path) -> PathBuf {
     state_dir.join("desktop").join("presence.json")
 }
 
-/// Read the desktop presence hint, if present and valid.
+/// Maximum age of `<state>/desktop/presence.json` before treating the desktop app as absent.
+const PRESENCE_MAX_AGE_SECS: u64 = 5 * 60;
+
+/// Read the desktop presence hint, if present, valid, and recently refreshed.
 pub fn read_presence_hint(state_dir: &Path) -> Option<PresenceHint> {
-    let text = std::fs::read_to_string(presence_path(state_dir)).ok()?;
+    let path = presence_path(state_dir);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = modified.elapsed() {
+                if age.as_secs() > PRESENCE_MAX_AGE_SECS {
+                    return None;
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 /// Decide whether a pending session question (`Ask`) should be forwarded to
 /// the Owner's Slack DM.
 ///
-/// - **Host mode (`MossMode::Host`)**: whenever Slack is connected and a valid
-///   `owner_user_id` is configured, ALWAYS returns `true` (all session questions
-///   forward via Slack DM regardless of away timer or `forward_ask`).
-/// - **Steward mode (`MossMode::Steward`)**: requires connected, valid owner,
-///   `cfg.forward_ask == true`, and either `!cfg.presence_route` or the user is
-///   away/locked according to `presence`.
+/// Both `Host` and `Steward` modes respect `cfg.forward_ask` and `cfg.presence_route`:
+/// - Requires `connected`, a valid `owner_user_id`, and `cfg.forward_ask == true`.
+/// - When `cfg.presence_route == false`: always forwards.
+/// - When `cfg.presence_route == true`:
+///   - If desktop presence is fresh (`Some(p)`): forwards ONLY when away or screen-locked
+///     (never spams Slack while the Owner is actively using this Mac).
+///   - If no desktop presence file exists (`None`, e.g. a headless remote Mac):
+///     forwards in `Host` mode, stays quiet in `Steward` mode.
 pub fn should_forward_ask(
     cfg: &SlackConfig,
     moss_mode: MossMode,
     connected: bool,
     presence: Option<&PresenceHint>,
 ) -> bool {
-    if !connected {
+    if !connected || !cfg.forward_ask {
         return false;
     }
     let has_valid_owner = cfg
@@ -130,17 +145,12 @@ pub fn should_forward_ask(
     if !has_valid_owner {
         return false;
     }
-    match moss_mode {
-        MossMode::Host => true,
-        MossMode::Steward => {
-            if !cfg.forward_ask {
-                return false;
-            }
-            if !cfg.presence_route {
-                return true;
-            }
-            presence.is_some_and(PresenceHint::is_away_or_locked)
-        }
+    if !cfg.presence_route {
+        return true;
+    }
+    match presence {
+        Some(p) => p.is_away_or_locked(),
+        None => matches!(moss_mode, MossMode::Host),
     }
 }
 
@@ -2440,7 +2450,8 @@ mod tests {
 
     #[test]
     fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
-        // 1. Forwarding rules: Host mode ALWAYS forwards even when activeAtMac & forward_ask=false!
+        // 1. Forwarding rules: BOTH Host & Steward respect forward_ask and presence_route;
+        //    Host additionally forwards when headless (presence = None).
         let mut cfg = SlackConfig {
             enabled: true,
             owner_user_id: Some("U0123456789".into()),
@@ -2461,12 +2472,35 @@ mod tests {
             ..active.clone()
         };
 
-        // Host mode: always true when connected & owner valid.
-        assert!(should_forward_ask(
+        // forward_ask = false blocks both Host and Steward.
+        assert!(!should_forward_ask(
+            &cfg,
+            MossMode::Host,
+            true,
+            Some(&away)
+        ));
+        assert!(!should_forward_ask(&cfg, MossMode::Host, true, None));
+        assert!(!should_forward_ask(
+            &cfg,
+            MossMode::Steward,
+            true,
+            Some(&away)
+        ));
+
+        // forward_ask = true + presence_route = true:
+        // activeAtMac stays local (no Slack spam), away forwards, headless forwards in Host only.
+        cfg.forward_ask = true;
+        assert!(!should_forward_ask(
             &cfg,
             MossMode::Host,
             true,
             Some(&active)
+        ));
+        assert!(should_forward_ask(
+            &cfg,
+            MossMode::Host,
+            true,
+            Some(&away)
         ));
         assert!(should_forward_ask(&cfg, MossMode::Host, true, None));
         assert!(!should_forward_ask(
@@ -2475,28 +2509,28 @@ mod tests {
             false,
             Some(&away)
         ));
-
-        // Steward mode: respects forward_ask and presence_route.
-        assert!(!should_forward_ask(
-            &cfg,
-            MossMode::Steward,
-            true,
-            Some(&away)
-        ));
-        cfg.forward_ask = true;
         assert!(!should_forward_ask(
             &cfg,
             MossMode::Steward,
             true,
             Some(&active)
         ));
+        assert!(!should_forward_ask(&cfg, MossMode::Steward, true, None));
         assert!(should_forward_ask(
             &cfg,
             MossMode::Steward,
             true,
             Some(&away)
         ));
+
+        // presence_route = false: always forwards when forward_ask = true.
         cfg.presence_route = false;
+        assert!(should_forward_ask(
+            &cfg,
+            MossMode::Host,
+            true,
+            Some(&active)
+        ));
         assert!(should_forward_ask(
             &cfg,
             MossMode::Steward,

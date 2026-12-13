@@ -105,6 +105,18 @@ import Testing
         #expect(AskDesk.waitingForInput(list, asks: open).map(\.id) == ["A"])
     }
 
+    @Test func waitingForInputIncludesTimedOutPermissionAndQuestionSessions() {
+        let list = sessions([
+            sessionJSON(id: "A", name: "typing", attention: "input"),
+            sessionJSON(id: "P", name: "perm-fallback", attention: "permission"),
+            sessionJSON(id: "Q", name: "question-fallback", attention: "question"),
+            sessionJSON(id: "P_OPEN", name: "perm-with-card", attention: "permission"),
+        ])
+        let open = asks([askJSON(session: "P_OPEN-sid-0000")])
+        // Ordered by attentionRank: permission (0) < question (1) < input (2), skipping P_OPEN which has an active card.
+        #expect(AskDesk.waitingForInput(list, asks: open).map(\.id) == ["P", "Q", "A"])
+    }
+
     @Test func titlesComeFromThePanel() {
         let list = sessions([sessionJSON(id: "01A", name: "renamed")])
         #expect(AskDesk.sessionTitle(ask(askJSON(name: "job-a")), sessions: list) == "renamed")

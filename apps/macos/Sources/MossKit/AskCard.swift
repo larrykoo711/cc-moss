@@ -279,14 +279,21 @@ public struct AskDesk: Equatable, Sendable {
         return false
     }
 
-    /// Sessions waiting for you to type something (Claude Code's "waiting
-    /// for your input"), which have no question open and can be typed into.
+    /// Running sessions waiting for you (`permission`, `question`, or `input`)
+    /// that do not currently have an open Ask card (for example, an Ask timed out
+    /// and fell back to the terminal's own dialog, or the session waits for free-form
+    /// input). Keeps "To Do" and "Needs you" unified as one source of truth.
     /// Moss is left out: waiting is what it does all day.
     public static func waitingForInput(_ sessions: [Session], asks: [Ask]) -> [Session] {
         let asking = Set(asks.map(\.sessionId))
-        return sessions.filter {
-            $0.attention == "input" && !$0.isMoss && Message.allowed($0) && !asking.contains($0.sessionId)
+        return sessions.filter { s in
+            guard s.needsYou, !s.isMoss, !asking.contains(s.sessionId) else { return false }
+            if s.attention == "input" {
+                return Message.allowed(s)
+            }
+            return true
         }
+        .sorted { ($0.attentionRank, $0.lastActiveAt, $0.id) < ($1.attentionRank, $1.lastActiveAt, $1.id) }
     }
 
     /// The name the panel shows for the session that asked.

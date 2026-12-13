@@ -440,7 +440,16 @@ private struct QueueRow: View {
             return card.ask.kind == .permission ? L.t("\(name) wants your OK", "\(name) 想征得你同意")
                                                 : L.t("\(name) asks", "\(name) 问你")
         }
-        if let session { return L.t("\(session.title) is waiting for you", "\(session.title) 在等你回话") }
+        if let session {
+            switch session.attention {
+            case "permission":
+                return L.t("\(session.title) needs your OK", "\(session.title) 等你同意")
+            case "question":
+                return L.t("\(session.title) has a question", "\(session.title) 有个问题")
+            default:
+                return L.t("\(session.title) is waiting for you", "\(session.title) 在等你回话")
+            }
+        }
         return ""
     }
 
@@ -454,7 +463,16 @@ private struct QueueRow: View {
             }
             return card.question?.text
         }
-        if session != nil { return L.t("It's waiting for your reply.", "它在等你回话。") }
+        if let session {
+            switch session.attention {
+            case "permission":
+                return L.t("Waiting in terminal for approval.", "快捷卡已超时或回退终端，点此打开终端确认。")
+            case "question":
+                return L.t("Waiting in terminal for your answer.", "正在终端等待你的回答，点此打开终端处理。")
+            default:
+                return L.t("It's waiting for your reply.", "它在等你回话。")
+            }
+        }
         return nil
     }
 
@@ -469,7 +487,11 @@ private struct QueueRow: View {
                 model.act(on: card.id, body)
             }
         } else if let session {
-            ReplyBox(model: model, session: session)
+            if session.attention == "permission" || session.attention == "question" {
+                TerminalAttentionBox(model: model, session: session)
+            } else {
+                ReplyBox(model: model, session: session)
+            }
         }
     }
 }
@@ -556,8 +578,16 @@ struct QueueNudge: View {
             return card.ask.kind == .permission ? L.t("\(name) wants your OK", "\(name) 想征得你同意")
                                                 : L.t("\(name) asks", "\(name) 问你")
         case let .reply(id):
-            let name = model.sessions.first { $0.id == id }?.title ?? ""
-            return L.t("\(name) is waiting for you", "\(name) 在等你回话")
+            let session = model.sessions.first { $0.id == id }
+            let name = session?.title ?? ""
+            switch session?.attention {
+            case "permission":
+                return L.t("\(name) needs your OK", "\(name) 等你同意")
+            case "question":
+                return L.t("\(name) has a question", "\(name) 有个问题")
+            default:
+                return L.t("\(name) is waiting for you", "\(name) 在等你回话")
+            }
         }
     }
 

@@ -72,8 +72,16 @@ public enum WaitingCard {
                               item: .ask(first.id), want: want(first), more: list.count - 1, since: first.ask.createdAt)
         }
         let asking = Set(rows.map(\.id))
-        rows += replies.filter { !asking.contains($0.id) }.map {
-            WaitingRow(id: $0.id, session: $0, title: $0.title, item: .reply($0.id), want: .input, more: 0, since: $0.lastActiveAt)
+        rows += replies.filter { !asking.contains($0.id) }.map { s in
+            let rowWant: WaitingRow.Want = switch s.attention {
+            case "permission":
+                .permission(tool: L.t("Terminal prompt", "终端确认"), detail: L.t("Waiting in terminal", "在终端等你同意"))
+            case "question":
+                .question(text: L.t("Waiting in terminal for your answer", "在终端等你回答"), options: [])
+            default:
+                .input
+            }
+            return WaitingRow(id: s.id, session: s, title: s.title, item: .reply(s.id), want: rowWant, more: 0, since: s.lastActiveAt)
         }
         return rows.sorted { ($0.since, $0.id) < ($1.since, $1.id) }
     }
