@@ -28,10 +28,20 @@ export interface MossKubeNodeData extends Record<string, unknown> {
   dimmed: boolean
 }
 
+export interface MossManagerBadgeInfo {
+  name: string
+  avatarUrl: string | null
+  hasAvatar: boolean
+}
+
 export interface SessionAgentNodeData extends Record<string, unknown> {
   kind: 'session'
   session: TeamSessionNode
   parentLabel: string
+  /** True when enrolled and directly managed by moss-kube (not under another local Leader). */
+  directManagedByMoss: boolean
+  /** moss-kube identity used to render the top-right direct-report avatar badge. */
+  mossManager: MossManagerBadgeInfo | null
   enrolling: boolean
   onQuickEnroll: (slotId: string) => void
   highlighted: boolean
@@ -462,6 +472,7 @@ export function buildTopologyGraph({
         ? sessionBySlot.get(session.parent_slot_id) ?? null
         : null
     const parentSession = rawParent && rawParent.enrolled ? rawParent : null
+    const directManagedByMoss = session.enrolled && !parentSession
     const parentLabel = !session.enrolled
       ? '游离未归属'
       : parentSession
@@ -482,6 +493,14 @@ export function buildTopologyGraph({
       kind: 'session',
       session,
       parentLabel,
+      directManagedByMoss,
+      mossManager: directManagedByMoss
+        ? {
+            name: data.moss_kube.name || 'Moss',
+            avatarUrl: data.moss_kube.avatar_url ?? null,
+            hasAvatar: Boolean(data.moss_kube.has_avatar),
+          }
+        : null,
       enrolling: enrollingSlotIds.has(session.slot_id),
       onQuickEnroll,
       highlighted: matched,
@@ -1542,6 +1561,9 @@ export function nodeDataFingerprint(data: TopologyNode['data']): string {
         t?.cron ?? 0,
         t?.subagent ?? 0,
         data.parentLabel,
+        data.directManagedByMoss ? 1 : 0,
+        data.mossManager?.hasAvatar ? 1 : 0,
+        data.mossManager?.avatarUrl ?? '',
         data.enrolling ? 1 : 0,
         data.highlighted ? 1 : 0,
         data.dimmed ? 1 : 0,

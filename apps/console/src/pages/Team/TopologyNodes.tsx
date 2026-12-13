@@ -186,7 +186,20 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   data,
   selected,
 }: NodeProps & { data: SessionAgentNodeData }) {
-  const { session, parentLabel, enrolling, onQuickEnroll, highlighted, dimmed } = data
+  const [mossAvatarBroken, setMossAvatarBroken] = useState(false)
+  const {
+    session,
+    parentLabel,
+    directManagedByMoss,
+    mossManager,
+    enrolling,
+    onQuickEnroll,
+    highlighted,
+    dimmed,
+  } = data
+  const showMossAvatar = Boolean(
+    directManagedByMoss && mossManager?.hasAvatar && mossManager.avatarUrl && !mossAvatarBroken,
+  )
   const statusInfo = sessionStatusMeta(session)
   const roleVisual = getRoleVisual(session.org_role)
   const isLeader = roleVisual?.key === 'leader'
@@ -303,10 +316,11 @@ export const SessionAgentNode = memo(function SessionAgentNode({
     <div
       data-slot="topology-session-node"
       data-enrolled={session.enrolled ? 'true' : 'false'}
+      data-direct-managed={directManagedByMoss ? 'true' : 'false'}
       data-visual-state={visualState}
       style={cardSurfaceStyle}
       className={[
-        'group relative flex min-h-[156px] w-[280px] cursor-pointer flex-col overflow-hidden rounded-[var(--r-card)] border pl-4 pr-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        'group relative flex min-h-[156px] w-[280px] cursor-pointer flex-col rounded-[var(--r-card)] border pl-4 pr-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
         isOrphan || isInterrupted ? 'border-dashed' : 'border-solid',
         selected || highlighted ? 'ring-2 ring-primary/25' : 'hover:shadow-[var(--shadow-hover)]',
         (isInterrupted || isClosed) && !selected && !highlighted && 'opacity-82 saturate-[0.82]',
@@ -315,12 +329,33 @@ export const SessionAgentNode = memo(function SessionAgentNode({
         .filter(Boolean)
         .join(' ')}
     >
+      {/* Top-right direct-report medallion showing moss-kube Slack avatar */}
+      {directManagedByMoss && mossManager && (
+        <span
+          data-slot="topology-direct-moss-badge"
+          title={`${mossManager.name} 直管会话`}
+          aria-label={`${mossManager.name} 直管会话`}
+          className="pointer-events-auto absolute -top-2.5 -right-2.5 z-20 inline-flex size-6 items-center justify-center overflow-hidden rounded-full border border-moss-border bg-card shadow-sm ring-2 ring-card"
+        >
+          {showMossAvatar ? (
+            <img
+              src={mossManager.avatarUrl!}
+              alt={mossManager.name}
+              onError={() => setMossAvatarBroken(true)}
+              className="size-full rounded-full object-cover"
+            />
+          ) : (
+            <CcMossIcon className="block size-5 shrink-0" />
+          )}
+        </span>
+      )}
+
       {/* Left semantic status rail with GPU micro-motion for busy / attention */}
       <span
         aria-hidden="true"
         style={{ backgroundColor: railColor }}
         className={[
-          'pointer-events-none absolute inset-y-0 left-0 w-[4px] overflow-hidden',
+          'pointer-events-none absolute inset-y-0 left-0 w-[4px] overflow-hidden rounded-l-[calc(var(--r-card)-1px)]',
           isAttention && 'moss-attention-pulse',
         ]
           .filter(Boolean)
