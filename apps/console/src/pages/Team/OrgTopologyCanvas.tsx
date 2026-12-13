@@ -14,6 +14,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useEdgesState,
+  useNodesInitialized,
   useNodesState,
   useReactFlow,
   type Edge,
@@ -117,6 +118,131 @@ function miniMapNodeStrokeColor(node: Node): string {
   }
 }
 
+function nodeDataFingerprint(data: TopologyNode['data']): string {
+  switch (data.kind) {
+    case 'owner':
+      return `o|${data.owner.uid}|${data.owner.name}|${data.owner.avatar_url ?? ''}|${data.highlighted}|${data.dimmed}`
+    case 'moss':
+      return `m|${data.moss.name}|${data.moss.running}|${data.moss.mode}|${data.moss.active_workers}|${data.stats.managed}|${data.stats.unmanaged}|${data.stats.active}|${data.highlighted}|${data.dimmed}`
+    case 'session': {
+      const s = data.session
+      const t = s.active_tasks
+      return [
+        's',
+        s.slot_id,
+        s.name,
+        s.agent,
+        s.status,
+        s.busy ? 1 : 0,
+        s.attention ?? '',
+        s.enrolled ? 1 : 0,
+        s.parent_slot_id ?? '',
+        s.org_role ?? '',
+        s.team_group ?? '',
+        s.org_rev,
+        s.injected_rev,
+        s.prompt_synced ? 1 : 0,
+        s.peer_count,
+        s.subordinate_count,
+        t?.background ?? 0,
+        t?.cron ?? 0,
+        t?.subagent ?? 0,
+        data.parentLabel,
+        data.enrolling ? 1 : 0,
+        data.highlighted ? 1 : 0,
+        data.dimmed ? 1 : 0,
+      ].join('|')
+    }
+    case 'directFleet':
+      return `f|${data.squadTitle}|${data.squadTheme?.id ?? ''}|${data.count}|${data.leaderCount}|${data.busyCount}|${data.runningCount}|${data.attentionCount}|${data.interruptedCount}|${data.dimmed}`
+    case 'orphanPool':
+      return `p|${data.count}|${data.totalUnmanaged}|${data.runningCount}|${data.dimmed}`
+    case 'slackChannel':
+      return `ch|${data.channel.channel_id}|${data.channel.name}|${data.channel.worker_active}|${data.colleagueCount}|${data.highlighted}|${data.dimmed}`
+    case 'slackColleague':
+      return `co|${data.colleague.uid}|${data.colleague.name}|${data.colleague.member_kind}|${data.colleague.dm_locked}|${data.highlighted}|${data.dimmed}`
+  }
+}
+
+function edgeFingerprint(e: Edge): string {
+  return `${e.id}|${e.source}|${e.target}|${e.sourceHandle ?? ''}|${e.targetHandle ?? ''}|${e.animated ? 1 : 0}|${String(e.style?.stroke ?? '')}|${String(e.style?.strokeWidth ?? '')}|${String(e.label ?? '')}`
+}
+
+function reconcileNodesIncremental(
+  prev: TopologyNode[],
+  next: TopologyNode[],
+  forceRelayout: boolean,
+): TopologyNode[] {
+  const prevById = new Map<string, TopologyNode>()
+  for (const n of prev) prevById.set(n.id, n)
+
+  // Layout changed when node set, parent containment, or container box size changed.
+  const layoutChanged =
+    forceRelayout ||
+    prev.length !== next.length ||
+    next.some((n) => {
+      const p = prevById.get(n.id)
+      if (!p) return true
+      return p.parentId !== n.parentId || p.width !== n.width || p.height !== n.height
+    })
+
+  let anyDiff = prev.length !== next.length
+  const out: TopologyNode[] = next.map((n, idx) => {
+    const p = prevById.get(n.id)
+    if (!p) {
+      anyDiff = true
+      return { ...n, position: { ...n.position } }
+    }
+    const sameData = nodeDataFingerprint(p.data) === nodeDataFingerprint(n.data)
+    if (!layoutChanged && sameData && prev[idx] === p) {
+      return p
+    }
+    if (!layoutChanged) {
+      // Preserve user's drag position & selection when only status/data changed!
+      anyDiff = true
+      return {
+        ...p,
+        data: sameData ? p.data : n.data,
+      }
+    }
+    const samePos = p.position.x === n.position.x && p.position.y === n.position.y
+    const sameParent = p.parentId === n.parentId
+    const sameSize = p.width === n.width && p.height === n.height
+    if (sameData && samePos && sameParent && sameSize && prev[idx] === p) {
+      return p
+    }
+    anyDiff = true
+    return {
+      ...n,
+      position: { ...n.position },
+      selected: p.selected,
+      data: sameData ? p.data : n.data,
+    }
+  })
+
+  return anyDiff ? out : prev
+}
+
+function reconcileEdgesIncremental(prev: Edge[], next: Edge[]): Edge[] {
+  if (prev.length === next.length) {
+    let allSame = true
+    for (let i = 0; i < next.length; i++) {
+      if (edgeFingerprint(prev[i]!) !== edgeFingerprint(next[i]!)) {
+        allSame = false
+        break
+      }
+    }
+    if (allSame) return prev
+  }
+  const prevById = new Map<string, Edge>()
+  for (const e of prev) prevById.set(e.id, e)
+  return next.map((e) => {
+    const p = prevById.get(e.id)
+    if (p && edgeFingerprint(p) === edgeFingerprint(e)) return p
+    return e
+  })
+}
+
 function OrgTopologyCanvasInner({
   data,
   mutating,
@@ -130,11 +256,13 @@ function OrgTopologyCanvasInner({
   onSyncCharter,
 }: Readonly<OrgTopologyCanvasProps>) {
   const { fitView } = useReactFlow()
+  const nodesInitialized = useNodesInitialized()
   const [scope, setScope] = useState<TopologyScope>('all')
   const [activeOnly, setActiveOnly] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
+  const [viewportReady, setViewportReady] = useState(false)
 
   const searchInput = useComposedInput(searchQuery, setSearchQuery, { debounceMs: 160 })
 
@@ -166,26 +294,49 @@ function OrgTopologyCanvasInner({
   const [nodes, setNodes, onNodesChange] = useNodesState<TopologyNode>(built.nodes)
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(built.edges)
 
-  const prevStructureKeyRef = useRef<string>('')
-  const structureKey = useMemo(() => {
-    const ids = built.nodes.map((n) => n.id).join('|')
-    return `${scope}:${activeOnly}:${layoutVersion}:${ids}`
-  }, [built.nodes, scope, activeOnly, layoutVersion])
-
+  const lastRelayoutVersionRef = useRef(0)
   useEffect(() => {
-    setNodes(built.nodes.map((n) => ({ ...n, position: { ...n.position } })))
-    setEdges(built.edges)
+    const forceRelayout = layoutVersion !== lastRelayoutVersionRef.current
+    lastRelayoutVersionRef.current = layoutVersion
+    setNodes((prev) => reconcileNodesIncremental(prev, built.nodes, forceRelayout))
+    setEdges((prev) => reconcileEdgesIncremental(prev, built.edges))
   }, [built.nodes, built.edges, layoutVersion, setNodes, setEdges])
 
-  // Auto-fit when graph structure / scope / manual relayout changes
+  // Zero-flash initial viewport fit: wait until React Flow measures nodes, fit synchronously
+  // with duration=0 BEFORE revealing the canvas (opacity 0 -> 1), eliminating the 100%-zoom flash!
+  const didInitialFitRef = useRef(false)
   useEffect(() => {
-    if (prevStructureKeyRef.current === structureKey) return
-    prevStructureKeyRef.current = structureKey
+    if (didInitialFitRef.current) return
+    if (!nodesInitialized && nodes.length > 0) return
+    didInitialFitRef.current = true
     const raf = window.requestAnimationFrame(() => {
-      void fitView({ padding: 0.16, duration: 280, maxZoom: 1.1 })
+      void fitView({ padding: 0.14, duration: 0, maxZoom: 1.08 })
+      window.requestAnimationFrame(() => {
+        setViewportReady(true)
+      })
     })
     return () => window.cancelAnimationFrame(raf)
-  }, [structureKey, fitView])
+  }, [nodesInitialized, nodes.length, fitView])
+
+  // Fallback reveal guard in case canvas mounts with 0 measurable nodes
+  useEffect(() => {
+    if (viewportReady) return
+    const timer = window.setTimeout(() => setViewportReady(true), 260)
+    return () => window.clearTimeout(timer)
+  }, [viewportReady])
+
+  // Smooth fit ONLY when the user explicitly toggles scope / activeOnly filter (NOT on SSE/auto-refresh!)
+  const filterKey = `${scope}:${activeOnly}`
+  const prevFilterKeyRef = useRef(filterKey)
+  useEffect(() => {
+    if (prevFilterKeyRef.current === filterKey) return
+    prevFilterKeyRef.current = filterKey
+    if (!viewportReady) return
+    const raf = window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.14, duration: 220, maxZoom: 1.08 })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [filterKey, viewportReady, fitView])
 
   // Center on first search match when query changes
   const firstMatchId = built.matchedNodeIds[0] ?? null
@@ -370,36 +521,41 @@ function OrgTopologyCanvasInner({
         data-slot="team-topology-canvas-frame"
         className="moss-team-flow relative min-h-[440px] flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-surface-stage shadow-[var(--shadow-card)]"
       >
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={TOPOLOGY_NODE_TYPES}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onNodeClick={(_event, node) => setSelectedNodeId(node.id)}
-          onPaneClick={() => setSelectedNodeId(null)}
-          nodesDraggable
-          nodesConnectable={false}
-          elementsSelectable
-          fitView
-          fitViewOptions={{ padding: 0.16, maxZoom: 1.1 }}
-          minZoom={0.32}
-          maxZoom={1.65}
-          proOptions={{ hideAttribution: true }}
+        <div
+          className={[
+            'h-full w-full transition-opacity duration-150',
+            viewportReady ? 'opacity-100' : 'opacity-0',
+          ].join(' ')}
         >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1.15} />
-          <Controls showInteractive={false} position="bottom-left" />
-          <MiniMap
-            pannable
-            zoomable
-            position="bottom-right"
-            nodeColor={miniMapNodeColor}
-            nodeStrokeColor={miniMapNodeStrokeColor}
-            nodeStrokeWidth={1.5}
-            nodeBorderRadius={4}
-            className="!h-[98px] !w-[158px]"
-          />
-        </ReactFlow>
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={TOPOLOGY_NODE_TYPES}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onNodeClick={(_event, node) => setSelectedNodeId(node.id)}
+            onPaneClick={() => setSelectedNodeId(null)}
+            nodesDraggable
+            nodesConnectable={false}
+            elementsSelectable
+            minZoom={0.32}
+            maxZoom={1.65}
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background variant={BackgroundVariant.Dots} gap={20} size={1.15} />
+            <Controls showInteractive={false} position="bottom-left" />
+            <MiniMap
+              pannable
+              zoomable
+              position="bottom-right"
+              nodeColor={miniMapNodeColor}
+              nodeStrokeColor={miniMapNodeStrokeColor}
+              nodeStrokeWidth={1.5}
+              nodeBorderRadius={4}
+              className="!h-[98px] !w-[158px]"
+            />
+          </ReactFlow>
+        </div>
       </div>
 
       {/* Node Inspector Slide-in Drawer */}

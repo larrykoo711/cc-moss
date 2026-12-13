@@ -516,12 +516,15 @@ export function TeamPage({
   useDashboardRefresh(
     async () => {
       if (tab === 'org') {
-        await loadTopology()
+        await loadTopology({ silent: true })
       } else {
         await loadContacts({ manual: true })
       }
     },
-    { mode: 'manual', label: tab === 'org' ? '刷新团队拓扑' : '刷新团队通讯录' },
+    {
+      mode: tab === 'org' ? 'auto' : 'manual',
+      label: tab === 'org' ? '刷新团队拓扑' : '刷新团队通讯录',
+    },
   )
 
   const handleResetFilters = useCallback(() => {
