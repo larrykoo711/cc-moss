@@ -101,21 +101,41 @@ pub fn presence_path(state_dir: &Path) -> PathBuf {
 
 /// Maximum age of `<state>/desktop/presence.json` before treating the desktop app as absent.
 const PRESENCE_MAX_AGE_SECS: u64 = 5 * 60;
+/// Maximum tolerated future clock skew for presence file mtime / `updated_at` before rejecting.
+const PRESENCE_MAX_FUTURE_SKEW_SECS: u64 = 60;
 
 /// Read the desktop presence hint, if present, valid, and recently refreshed.
 pub fn read_presence_hint(state_dir: &Path) -> Option<PresenceHint> {
     let path = presence_path(state_dir);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(age) = modified.elapsed() {
-                if age.as_secs() > PRESENCE_MAX_AGE_SECS {
-                    return None;
-                }
-            }
-        }
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let now_sys = std::time::SystemTime::now();
+    match now_sys.duration_since(modified) {
+        Ok(age) if age.as_secs() > PRESENCE_MAX_AGE_SECS => return None,
+        Ok(_) => {}
+        Err(skew) if skew.duration().as_secs() > PRESENCE_MAX_FUTURE_SKEW_SECS => return None,
+        Err(_) => {}
     }
     let text = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&text).ok()
+    let hint: PresenceHint = serde_json::from_str(&text).ok()?;
+    if let Some(ref updated_at) = hint.updated_at {
+        let updated_ms = ask::parse_time(updated_at)?;
+        let now_ms = i64::try_from(
+            now_sys
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()?;
+        let age_ms = now_ms - updated_ms;
+        if age_ms > (PRESENCE_MAX_AGE_SECS as i64) * 1_000 {
+            return None;
+        }
+        if age_ms < -((PRESENCE_MAX_FUTURE_SKEW_SECS as i64) * 1_000) {
+            return None;
+        }
+    }
+    Some(hint)
 }
 
 /// Decide whether a pending session question (`Ask`) should be forwarded to
@@ -702,6 +722,7 @@ pub enum ResolvedStatus {
     AnsweredLocally,
     Expired,
     Denied,
+    NotWaiting,
 }
 
 impl ResolvedStatus {
@@ -711,6 +732,7 @@ impl ResolvedStatus {
             ResolvedStatus::AnsweredLocally => "💻 已在 Mac 本地处理",
             ResolvedStatus::Expired => "⏱️ 已超时失效",
             ResolvedStatus::Denied => "❌ 已拒绝",
+            ResolvedStatus::NotWaiting => "⚠️ 会话已不再等待",
         }
     }
 }
@@ -2449,6 +2471,117 @@ mod tests {
     }
 
     #[test]
+    fn read_presence_hint_validates_mtime_and_updated_at_freshness_and_skew() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let path = presence_path(state);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let now_sys = SystemTime::now();
+        let now_ms =
+            i64::try_from(now_sys.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+
+        // 1. Fresh valid presence -> Some.
+        let fresh_ts = crate::slot::rfc3339(now_ms - 10_000);
+        std::fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "state": "active_at_mac",
+                "updated_at": fresh_ts
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let got = read_presence_hint(state).expect("fresh presence should be accepted");
+        assert_eq!(got.state, PresenceState::ActiveAtMac);
+
+        // 2. Stale `updated_at` (> 5 min old) even with fresh file mtime -> None.
+        let stale_ts = crate::slot::rfc3339(now_ms - ((PRESENCE_MAX_AGE_SECS as i64) + 30) * 1_000);
+        std::fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "state": "active_at_mac",
+                "updated_at": stale_ts
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            read_presence_hint(state).is_none(),
+            "stale updated_at must be rejected even if file mtime is fresh"
+        );
+
+        // 3. Future `updated_at` beyond skew tolerance (> 60s ahead) -> None.
+        let future_ts =
+            crate::slot::rfc3339(now_ms + ((PRESENCE_MAX_FUTURE_SKEW_SECS as i64) + 60) * 1_000);
+        std::fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "state": "idle_away",
+                "updated_at": future_ts
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            read_presence_hint(state).is_none(),
+            "future updated_at beyond skew tolerance must be rejected"
+        );
+
+        // 4. Unparseable `updated_at` -> None.
+        std::fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "state": "active_at_mac",
+                "updated_at": "not-a-timestamp"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(read_presence_hint(state).is_none());
+
+        // 5. Future file `mtime` beyond skew tolerance -> None, even with fresh `updated_at`.
+        std::fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "state": "active_at_mac",
+                "updated_at": fresh_ts
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now_sys + Duration::from_secs(PRESENCE_MAX_FUTURE_SKEW_SECS + 60))
+            .unwrap();
+        assert!(
+            read_presence_hint(state).is_none(),
+            "future file mtime beyond skew tolerance must be rejected"
+        );
+
+        // 6. Stale file `mtime` (> 5 min old) -> None, even with fresh `updated_at`.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now_sys - Duration::from_secs(PRESENCE_MAX_AGE_SECS + 30))
+            .unwrap();
+        assert!(
+            read_presence_hint(state).is_none(),
+            "stale file mtime must be rejected"
+        );
+    }
+
+    #[test]
     fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         // 1. Forwarding rules: BOTH Host & Steward respect forward_ask and presence_route;
         //    Host additionally forwards when headless (presence = None).
@@ -2473,12 +2606,7 @@ mod tests {
         };
 
         // forward_ask = false blocks both Host and Steward.
-        assert!(!should_forward_ask(
-            &cfg,
-            MossMode::Host,
-            true,
-            Some(&away)
-        ));
+        assert!(!should_forward_ask(&cfg, MossMode::Host, true, Some(&away)));
         assert!(!should_forward_ask(&cfg, MossMode::Host, true, None));
         assert!(!should_forward_ask(
             &cfg,
@@ -2496,12 +2624,7 @@ mod tests {
             true,
             Some(&active)
         ));
-        assert!(should_forward_ask(
-            &cfg,
-            MossMode::Host,
-            true,
-            Some(&away)
-        ));
+        assert!(should_forward_ask(&cfg, MossMode::Host, true, Some(&away)));
         assert!(should_forward_ask(&cfg, MossMode::Host, true, None));
         assert!(!should_forward_ask(
             &cfg,
@@ -2739,6 +2862,7 @@ mod tests {
             ResolvedStatus::AnsweredLocally,
             ResolvedStatus::Expired,
             ResolvedStatus::Denied,
+            ResolvedStatus::NotWaiting,
         ] {
             let receipt = render_resolved_blocks(
                 &ask_card_header(&single_small),

@@ -31,10 +31,26 @@ final class SlackPresenceMonitor {
         }
     }
 
+    /// Re-reads Slack config from the CLI and updates/starts or stops monitoring immediately.
+    func refresh(using client: MossClient?, stateDirProvider: (() -> String?)? = nil) {
+        if let stateDirProvider {
+            self.stateDirProvider = stateDirProvider
+        }
+        guard let client else { return }
+        Task { @MainActor [weak self] in
+            let cfg = await client.slackConfig()
+            self?.update(enabled: cfg.enabled && cfg.presenceRoute, awayAfterMinutes: cfg.awayAfterMinutes)
+        }
+    }
+
     func update(enabled: Bool, awayAfterMinutes: Int) {
         self.awayAfterMinutes = max(1, awayAfterMinutes)
         if enabled == self.enabled {
-            if enabled { evaluateNow(forceWrite: true) }
+            if enabled {
+                evaluateNow(forceWrite: true)
+            } else {
+                removePresenceFile()
+            }
             return
         }
         self.enabled = enabled
@@ -45,12 +61,23 @@ final class SlackPresenceMonitor {
             stopWatching()
             state = .activeAtMac
             lastWrittenState = nil
+            lastWrittenAt = .distantPast
+            removePresenceFile()
         }
     }
 
     func stop() {
         enabled = false
         stopWatching()
+        state = .activeAtMac
+        lastWrittenState = nil
+        lastWrittenAt = .distantPast
+        removePresenceFile()
+    }
+
+    private func removePresenceFile() {
+        guard let stateDir = stateDirProvider?(), !stateDir.isEmpty else { return }
+        SlackPresenceStore.remove(stateDir: stateDir)
     }
 
     private func startWatching() {

@@ -9,14 +9,33 @@ use serde::{Deserialize, Serialize};
 /// Canonical parent sentinel denoting direct reporting to `moss-kube` (Host Moss).
 pub const MOSS_ROOT_ID: &str = "moss";
 
-/// Environment variables exported by `cc-moss new` into newly spawned panes so
-/// the first `SessionStart` hook auto-enrolls the session with its intended org
-/// placement and injects the org charter on Turn 1.
+/// One-time launch reservation token exported by `cc-moss new` into newly spawned
+/// panes so the first `SessionStart` hook atomically consumes the DB-backed org
+/// placement intent (preventing env-var spoofing and inherited child enrollment).
+pub const ENV_TEAM_LAUNCH_TOKEN: &str = "CC_MOSS_TEAM_LAUNCH_ID";
+
+/// Legacy environment variable names (ignored for org enrollment; kept only for
+/// cleanup/reference).
 pub const ENV_TEAM_PARENT: &str = "CC_MOSS_TEAM_PARENT";
 pub const ENV_TEAM_ROLE: &str = "CC_MOSS_TEAM_ROLE";
 pub const ENV_TEAM_GROUP: &str = "CC_MOSS_TEAM_GROUP";
 pub const ENV_TEAM_ENROLLED: &str = "CC_MOSS_TEAM_ENROLLED";
 pub const ENV_TEAM_PEERS: &str = "CC_MOSS_TEAM_PEERS";
+
+/// One-time org placement intent persisted in `registry.db` (`team_launch_intents`)
+/// by `cc-moss new` and atomically consumed once by the spawned session's hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLaunchIntent {
+    pub token: String,
+    /// Pre-assigned slot id for agents that adopt `SlotHint` (e.g. Claude), or
+    /// `None` for agents that mint their own conversation ID (e.g. AGY).
+    pub expected_slot_id: Option<String>,
+    pub parent_slot_id: String,
+    pub org_role: Option<String>,
+    pub team_group: Option<String>,
+    pub peers: Vec<String>,
+    pub created_at_ms: i64,
+}
 
 /// Maximum length for a sanitized `org_role` or `team_group` label.
 pub const MAX_LABEL_CHARS: usize = 64;
@@ -302,10 +321,10 @@ mod tests {
             slot_id: "01TESTSLOT".into(),
             org_role: Some("frontend".into()),
             team_group: Some("cc-moss".into()),
-            moss_name: "Groot".into(),
+            moss_name: "Moss".into(),
             superior: OrgRelationSummary {
                 id: "moss".into(),
-                name: "Groot".into(),
+                name: "Moss".into(),
                 role: Some("moss-kube".into()),
                 status: Some("running".into()),
             },
@@ -321,7 +340,7 @@ mod tests {
         };
         let zh = render_org_charter(&ctx, true);
         assert!(zh.contains("rev 2"));
-        assert!(zh.contains("Groot"));
+        assert!(zh.contains("Moss"));
         assert!(zh.contains("rust-core (backend)"));
         assert!(zh.contains("cc-moss team whoami --json"));
 

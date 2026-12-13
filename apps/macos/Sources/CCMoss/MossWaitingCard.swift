@@ -1,3 +1,4 @@
+import AppKit
 import MossKit
 import SwiftUI
 
@@ -139,7 +140,9 @@ private struct WaitingRowView: View {
             Circle().fill(Theme.brand).frame(width: 7, height: 7)
             words.layoutPriority(1)
             Spacer(minLength: 8)
-            RowIconButton(icon: Icons.open, help: L.t("Open the session", "打开会话"), action: openSession)
+            if !isTerminalAttention {
+                RowIconButton(icon: Icons.open, help: L.t("Open the session", "打开会话"), action: openSession)
+            }
             trailing
         }
     }
@@ -213,6 +216,7 @@ private struct WaitingRowView: View {
     }
 
     private var isPermission: Bool { if case .permission = row.want { true } else { false } }
+    private var isTerminalAttention: Bool { if case .terminalAttention = row.want { true } else { false } }
 
     /// The answer, at the row's end: the main one last and filled.
     @ViewBuilder private var trailing: some View {
@@ -225,6 +229,14 @@ private struct WaitingRowView: View {
         case let .question(_, options):
             if options.isEmpty || open {
                 RowButton(title: openTitle(L.t("Answer", "回答")), prominent: !open, action: toggle)
+            }
+        case .terminalAttention:
+            if let s = row.session {
+                RowButton(
+                    title: s.canOpen ? L.t("Open Terminal", "打开终端") : L.t("Show in List", "定位会话"),
+                    prominent: true,
+                    action: openSession
+                )
             }
         case .input:
             RowButton(title: openTitle(L.t("Reply", "回一句")), prominent: !open, action: toggle)
@@ -239,7 +251,11 @@ private struct WaitingRowView: View {
         if let askCard {
             AskCardBody(card: askCard, sessionTitle: row.title, agent: row.session?.agentKind ?? model.askAgent(askCard.ask)) { body in model.act(on: askCard.id, body) }
         } else if let s = row.session {
-            ReplyBox(model: model, session: s)
+            if case .terminalAttention = row.want {
+                TerminalAttentionBox(model: model, session: s)
+            } else {
+                ReplyBox(model: model, session: s)
+            }
         }
     }
 
@@ -251,7 +267,12 @@ private struct WaitingRowView: View {
     /// Into the session: its terminal when it lives in tmux, else its row.
     private func openSession() {
         guard let s = row.session else { return }
-        if s.canOpen { model.open(s) } else { model.goToSession(s.id) }
+        if s.canOpen {
+            let panel = NSApplication.shared.keyWindow
+            model.open(s) { opened in if opened { panel?.close() } }
+        } else {
+            model.goToSession(s.id)
+        }
     }
 }
 

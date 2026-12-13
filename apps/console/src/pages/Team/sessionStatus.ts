@@ -14,7 +14,7 @@ export interface SessionStatusMeta {
  * inspector drawers, and session lists.
  */
 export function sessionStatusMeta(session: TeamSessionNode): SessionStatusMeta {
-  if (session.attention) {
+  if (session.status === 'running' && session.attention) {
     return { label: '等你确认', tone: 'amber', pulse: true, live: true, rank: 0 }
   }
   if (session.status === 'running') {

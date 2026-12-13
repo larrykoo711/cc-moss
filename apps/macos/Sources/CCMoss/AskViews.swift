@@ -1,3 +1,4 @@
+import AppKit
 import MossKit
 import SwiftUI
 
@@ -467,28 +468,52 @@ struct ReplyBox: View {
     }
 }
 
-/// Fallback action box in "To Do" when a session is waiting for terminal approval
-/// or a question whose quick Ask card timed out or was not captured.
+/// Fallback action box in "To Do" when a session is waiting for terminal approval,
+/// a question whose quick Ask card timed out or was not captured, or a session
+/// running outside tmux that cannot receive direct replies here.
 struct TerminalAttentionBox: View {
     @Bindable var model: AppModel
     let session: Session
     @Environment(\.colorScheme) private var scheme
 
+    private var guidance: String {
+        if !session.canOpen {
+            return L.t(
+                "Not in tmux — switch to its terminal window to confirm.",
+                "该会话不在 tmux 中，请切回原终端确认。"
+            )
+        }
+        switch session.effectiveAttention {
+        case "permission":
+            return L.t("Approval dialog is waiting in its terminal.", "审批对话框正在终端等待你的确认。")
+        case "question":
+            return L.t("Question prompt is waiting in its terminal.", "提问选项正在终端等待你的选择。")
+        default:
+            return L.t("Waiting in its terminal.", "正在原终端等待你的处理。")
+        }
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.attention == "permission"
-                     ? L.t("Approval dialog is waiting in its terminal.", "审批对话框正在终端等待你的确认。")
-                     : L.t("Question prompt is waiting in its terminal.", "提问选项正在终端等待你的选择。"))
+                Text(guidance)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            SoftButton(title: L.t("Open Terminal", "打开终端"), icon: "terminal", prominent: true) {
-                model.open(session)
+            if session.canOpen {
+                SoftButton(title: L.t("Open Terminal", "打开终端"), icon: "terminal", prominent: true) {
+                    let panel = NSApplication.shared.keyWindow
+                    model.open(session) { opened in if opened { panel?.close() } }
+                }
+                .focusable(false)
+            } else {
+                SoftButton(title: L.t("Show in List", "定位会话"), icon: "list.bullet", prominent: true) {
+                    model.goToSession(session.id)
+                }
+                .focusable(false)
             }
-            .focusable(false)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

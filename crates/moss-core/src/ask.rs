@@ -779,6 +779,16 @@ impl Store {
         f.set_modified(SystemTime::now())
     }
 
+    /// Withdraw taker `name` by removing `asks/takers/<name>.alive`, ignoring `NotFound`.
+    pub fn untake(&self, name: &str) {
+        if !valid_taker_name(name) {
+            return;
+        }
+        let _ = ignore_missing(std::fs::remove_file(
+            self.takers().join(format!("{name}.alive")),
+        ));
+    }
+
     /// Whether some taker's heartbeat is fresh at `now`.
     pub fn has_taker(&self, now: SystemTime) -> bool {
         let Ok(entries) = std::fs::read_dir(self.takers()) else {
@@ -1658,6 +1668,25 @@ mod tests {
         // A file that is not a heartbeat does not count.
         std::fs::remove_file(tmp.path().join("asks/takers/desktop.alive")).unwrap();
         std::fs::write(tmp.path().join("asks/takers/notes.txt"), "").unwrap();
+        assert!(!store.has_taker(now));
+    }
+
+    #[test]
+    fn untake_removes_heartbeat_and_ignores_missing_or_invalid_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        let now = SystemTime::now();
+        // Removing when absent is a safe no-op.
+        store.untake("slack");
+        store.untake("../escape");
+        assert!(!store.has_taker(now));
+
+        store.take("slack").unwrap();
+        assert!(store.has_taker(now));
+        store.untake("slack");
+        assert!(!store.has_taker(now));
+        // Second untake ignores NotFound.
+        store.untake("slack");
         assert!(!store.has_taker(now));
     }
 

@@ -1322,6 +1322,8 @@ struct HostModeSetupSheet: View {
                 try await client.setConfig(HostReadiness.preventSleepKey, saveSleep ? "true" : "false")
                 try await client.setConfig(HostReadiness.autoRestoreOnBootKey, saveRestore ? "true" : "false")
                 try await client.setMossMode(.host)
+                let appModel = model
+                SlackPresenceMonitor.shared.refresh(using: client) { [weak appModel] in appModel?.stateDir }
                 if model.runtimeStarted {
                     await model.refreshMossStatus()
                 }

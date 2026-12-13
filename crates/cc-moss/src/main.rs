@@ -721,14 +721,17 @@ enum MossCommand {
     },
     /// What Moss asks the daemon to do for it (its sandbox can't reach your
     /// sessions); `restore`, `forget`, `end`, `archive`, `purge`, `restart`,
-    /// `adopt`, `send` and `new` need your go-ahead in Steward mode.
+    /// `adopt`, `send`, `new`, and `team-*` need your go-ahead in Steward mode.
     #[command(hide = true)]
     Act {
         /// setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle
         /// | unarchive | note | inspect | restart-cancel | restore | forget | end
         /// | restart | adopt | send | new | purge | purge-archived | find
+        /// | team-enroll | team-unenroll | team-parent | team-role | team-group
+        /// | team-link | team-unlink
         action: String,
         /// The session/directory and any action arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
         /// For `new`: which agent backend to launch (`claude` or `agy`).
         #[arg(long)]
@@ -748,18 +751,6 @@ enum MossCommand {
         /// For `new`/`send`/`restore`: concise delegated task summary.
         #[arg(long)]
         summary: Option<String>,
-        /// For `team-enroll`: direct superior session or `moss`.
-        #[arg(long)]
-        parent: Option<String>,
-        /// For `team-enroll`: organization role label.
-        #[arg(long)]
-        role: Option<String>,
-        /// For `team-enroll`: squad/project group label.
-        #[arg(long)]
-        group: Option<String>,
-        /// For `team-link`: short peer collaboration note.
-        #[arg(long)]
-        note: Option<String>,
         /// The id of your message that said yes.
         #[arg(long)]
         because: Option<String>,
@@ -1883,21 +1874,22 @@ fn main() -> std::process::ExitCode {
             action:
                 MossCommand::Act {
                     action,
-                    mut args,
+                    args,
                     agent,
                     name,
                     lines,
                     origin_channel,
                     origin_thread,
                     summary,
-                    parent,
-                    role,
-                    group,
-                    note,
                     because,
                     wait,
                 },
         } => {
+            let (mut args, because, wait) =
+                match cmd::act::extract_control_flags(&action, args, because, wait) {
+                    Ok(v) => v,
+                    Err(e) => return report(Err(e)),
+                };
             if let Some(a) = agent {
                 args.push("--agent".into());
                 args.push(a);
@@ -1921,22 +1913,6 @@ fn main() -> std::process::ExitCode {
             if let Some(s) = summary {
                 args.push("--summary".into());
                 args.push(s);
-            }
-            if let Some(p) = parent {
-                args.push("--parent".into());
-                args.push(p);
-            }
-            if let Some(r) = role {
-                args.push("--role".into());
-                args.push(r);
-            }
-            if let Some(g) = group {
-                args.push("--group".into());
-                args.push(g);
-            }
-            if let Some(nt) = note {
-                args.push("--note".into());
-                args.push(nt);
             }
             match cmd::act::run(&action, &args, because.as_deref(), wait) {
                 Ok(true) => std::process::ExitCode::SUCCESS,

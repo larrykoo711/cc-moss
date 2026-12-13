@@ -27,9 +27,9 @@ extension AppModel {
         if !change.isEmpty { onAsks?(change) }
     }
 
-    /// Sessions waiting for you to type something, with no question open.
+    /// Sessions waiting for you without an active or recently-submitted Ask card.
     var waitingForInput: [Session] {
-        AskDesk.waitingForInput(sessions, asks: asks)
+        AskDesk.waitingForInput(sessions, asks: askDesk.cards.map(\.ask))
     }
 
     /// Every session, Moss included, for naming the one that asked.

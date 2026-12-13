@@ -46,6 +46,8 @@ enum SlackSetupWindow {
                 initialOwnerId: initialOwnerId,
                 onCancel: { close() },
                 onReady: {
+                    let appModel = model
+                    SlackPresenceMonitor.shared.refresh(using: appModel.client) { [weak appModel] in appModel?.stateDir }
                     let callback = onReadyHandler
                     onReadyHandler = nil
                     callback?()
@@ -193,6 +195,8 @@ struct SlackSetupWizardView: View {
                 celebratedReady = true
                 WelcomeSound.success()
                 celebrationBurst += 1
+                let appModel = model
+                SlackPresenceMonitor.shared.refresh(using: appModel.client) { [weak appModel] in appModel?.stateDir }
             } else if !ready {
                 celebratedReady = false
             }

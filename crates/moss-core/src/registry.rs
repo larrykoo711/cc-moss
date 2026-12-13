@@ -18,8 +18,8 @@ use crate::host::{BackendKind, HostHandle};
 use crate::slot::{Notes, Slot, Status};
 use crate::status::ActivityState;
 use crate::team::{
-    canonical_peer_pair, sanitize_label, LinkKind, TeamLink, TeamMember, MAX_LABEL_CHARS,
-    MAX_NOTE_CHARS, MOSS_ROOT_ID,
+    canonical_peer_pair, sanitize_label, LinkKind, TeamLaunchIntent, TeamLink, TeamMember,
+    MAX_LABEL_CHARS, MAX_NOTE_CHARS, MOSS_ROOT_ID,
 };
 
 /// Generate a canonical 26-character uppercase ULID for a new slot.
@@ -38,6 +38,11 @@ pub const RECENT_EVENTS: usize = 50;
 /// 10s), and uncontended writes take a few milliseconds; no process is
 /// spawned while the lock is held, so waiting this long means a real stall.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a one-time `cc-moss new` org launch intent stays valid before expiring.
+pub const TEAM_LAUNCH_INTENT_TTL_MS: i64 = 5 * 60 * 1000;
+/// Window after an explicit attention clear (e.g. fast-deny PermissionRequest)
+/// during which a racing late `Notification` hook must not re-apply stale attention.
+const ATTENTION_CLEAR_GUARD_MS: i64 = 3_000;
 
 /// Liveness check for a recorded process: `(pid, recorded start time)`.
 pub type IsAlive<'a> = &'a dyn Fn(u32, Option<&str>) -> bool;
@@ -489,6 +494,7 @@ impl Registry {
                                pid=COALESCE(?4, pid), pid_start=COALESCE(?5, pid_start),
                                status='running', end_reason=NULL, ended_at=NULL, last_active_at=?6,
                                restore_started_at=NULL, busy=0, attention=NULL,
+                               attention_cleared_at_ms=NULL,
                                osc_state=NULL, osc_updated_at=NULL,
                                lost_reported_at=NULL, archived_at_ms=NULL
                              WHERE slot_id=?1",
@@ -502,6 +508,14 @@ impl Registry {
                                 keeps_folder
                             ],
                         )?;
+                        // `/clear` and `/compact` wipe the model's conversation context, so
+                        // force re-injection of the moss-team org charter on the next hook.
+                        if keeps_folder && has_table(&tx, "team_members")? {
+                            tx.execute(
+                                "UPDATE team_members SET injected_rev = 0 WHERE slot_id = ?1",
+                                [&id],
+                            )?;
+                        }
                         id
                     }
                     None => {
@@ -588,6 +602,10 @@ impl Registry {
                         record_event(&tx, &id, "working", &empty(), ctx.now_ms)?;
                     }
                     clear_attention(&tx, &id)?;
+                    tx.execute(
+                        "UPDATE slots SET attention_cleared_at_ms = NULL WHERE slot_id = ?1 AND attention_cleared_at_ms IS NOT NULL",
+                        [&id],
+                    )?;
                     if let Some(preview) = prompt.as_deref().and_then(preview) {
                         tx.execute(
                             "UPDATE slots SET last_prompt = ?2 WHERE slot_id = ?1",
@@ -698,14 +716,27 @@ impl Registry {
                 message,
             } => {
                 if let Some(id) = current_slot(&tx, session_id, ctx)? {
-                    tx.execute(
-                        "UPDATE slots SET attention = ?2 WHERE slot_id = ?1",
-                        params![id, reason.as_str()],
-                    )?;
-                    let message = message.as_deref().map(truncate_message);
-                    let detail =
-                        serde_json::json!({ "reason": reason.as_str(), "message": message });
-                    record_event(&tx, &id, "needs_you", &detail, ctx.now_ms)?;
+                    let cleared_at: Option<i64> = tx
+                        .query_row(
+                            "SELECT attention_cleared_at_ms FROM slots WHERE slot_id = ?1",
+                            [&id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    let suppressed = cleared_at.is_some_and(|t| {
+                        ctx.now_ms <= t || ctx.now_ms.saturating_sub(t) <= ATTENTION_CLEAR_GUARD_MS
+                    });
+                    if !suppressed {
+                        tx.execute(
+                            "UPDATE slots SET attention = ?2 WHERE slot_id = ?1",
+                            params![id, reason.as_str()],
+                        )?;
+                        let message = message.as_deref().map(truncate_message);
+                        let detail =
+                            serde_json::json!({ "reason": reason.as_str(), "message": message });
+                        record_event(&tx, &id, "needs_you", &detail, ctx.now_ms)?;
+                    }
                 }
             }
             // Handled before the transaction.
@@ -1687,10 +1718,24 @@ impl Registry {
     }
 
     /// Public helper to clear any stale `attention` mark for `session_id`
-    /// (for example right when an Ask/PermissionRequest answer is delivered).
+    /// (for example right when an Ask/PermissionRequest answer is delivered)
+    /// and stamp `attention_cleared_at_ms` so a racing late `Notification` hook
+    /// within the guard window does not re-apply stale attention.
     pub fn clear_attention_for_session(&self, session_id: &str) -> Result<()> {
-        let _ = self.write()?;
-        self.clear_attention_of(session_id)
+        self.clear_attention_for_session_at(session_id, crate::slot::now_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::clear_attention_for_session`].
+    pub fn clear_attention_for_session_at(&self, session_id: &str, now_ms: i64) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE slots
+                SET attention = NULL, attention_cleared_at_ms = ?2
+              WHERE session_id = ?1",
+            params![session_id, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The PostToolUse fast path: clear the attention mark of the slot(s)
@@ -2548,7 +2593,8 @@ impl Registry {
     /// Enroll (or update) a session in `moss-team` and bump its `org_rev` so the
     /// next Claude/AGY hook injects its updated org charter cleanly.
     ///
-    /// Rejects self-parenting and ancestor cycles (`A -> B -> A`).
+    /// Rejects missing/closed/archived/Moss slots, unenrolled/dead parents,
+    /// self-parenting, and ancestor cycles (`A -> B -> A`).
     pub fn team_enroll(
         &self,
         slot_id: &str,
@@ -2557,7 +2603,6 @@ impl Registry {
         team_group: Option<&str>,
         now_ms: i64,
     ) -> Result<TeamMember> {
-        let conn = self.write()?;
         let normalized_parent = parent_slot_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2568,22 +2613,43 @@ impl Registry {
         let role = org_role.and_then(|r| sanitize_label(r, MAX_LABEL_CHARS));
         let group = team_group.and_then(|g| sanitize_label(g, MAX_LABEL_CHARS));
 
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        validate_active_non_moss_slot(&tx, slot_id)?;
         if normalized_parent != MOSS_ROOT_ID {
             validate_parent_enrolled(&tx, normalized_parent)?;
             validate_no_team_cycle(&tx, slot_id, normalized_parent)?;
         }
-        type ExistingTeamEnrollRow = (Option<String>, Option<String>, Option<String>, i64, i64);
+        type ExistingTeamEnrollRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+        );
         let existing: Option<ExistingTeamEnrollRow> = tx
             .query_row(
-                "SELECT parent_slot_id, org_role, team_group, org_rev, injected_rev
+                "SELECT parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev
                    FROM team_members WHERE slot_id = ?1",
                 [slot_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
+        let prev_parent = existing
+            .as_ref()
+            .filter(|(_, _, _, en, _, _)| *en != 0)
+            .and_then(|(p, _, _, _, _, _)| p.clone());
         let (final_role, final_group, next_rev, injected_rev) = match existing {
-            Some((_, prev_role, prev_group, prev_rev, prev_inj)) => (
+            Some((_, prev_role, prev_group, _, prev_rev, prev_inj)) => (
                 role.or(prev_role),
                 group.or(prev_group),
                 prev_rev.saturating_add(1),
@@ -2613,8 +2679,19 @@ impl Registry {
                 now_ms
             ],
         )?;
-        // Also bump parent's org_rev if it is another local session so it learns
-        // about its new subordinate on its next turn.
+        // Bump new parent (and former parent if changed) so they learn about
+        // subordinate roster updates on their next turn.
+        if prev_parent.as_deref() != Some(normalized_parent) {
+            if let Some(old_p) = prev_parent.as_deref() {
+                if old_p != MOSS_ROOT_ID {
+                    let _ = tx.execute(
+                        "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                          WHERE slot_id = ?1 AND enrolled = 1",
+                        params![old_p, now_ms],
+                    );
+                }
+            }
+        }
         if normalized_parent != MOSS_ROOT_ID {
             let _ = tx.execute(
                 "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
@@ -2637,7 +2714,7 @@ impl Registry {
 
     /// Update an enrolled member's parent, role, and/or group (patch semantics:
     /// `None` leaves the field unchanged; `Some("")` clears role/group or resets
-    /// parent to `moss`).
+    /// parent to `moss`). Fails closed if `slot_id` is not currently enrolled.
     pub fn team_update_member(
         &self,
         slot_id: &str,
@@ -2646,8 +2723,7 @@ impl Registry {
         team_group: Option<&str>,
         now_ms: i64,
     ) -> Result<TeamMember> {
-        let conn = self.write()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         type ExistingTeamUpdateRow = (
             Option<String>,
             Option<String>,
@@ -2673,8 +2749,14 @@ impl Registry {
                 },
             )
             .optional()?;
-        let (prev_parent, prev_role, prev_group, prev_enrolled, prev_rev, injected_rev) =
-            existing.unwrap_or((Some(MOSS_ROOT_ID.to_string()), None, None, 1, 0, 0));
+        let Some((prev_parent, prev_role, prev_group, prev_enrolled, prev_rev, injected_rev)) =
+            existing
+        else {
+            anyhow::bail!("session `{slot_id}` is not enrolled in moss-team; enroll it first");
+        };
+        if prev_enrolled == 0 {
+            anyhow::bail!("session `{slot_id}` is not enrolled in moss-team; enroll it first");
+        }
 
         let next_parent = match parent_slot_id {
             Some(raw) => {
@@ -2701,7 +2783,6 @@ impl Registry {
             Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
             None => prev_group.clone(),
         };
-        let enrolled_int = if prev_enrolled != 0 { 1 } else { 0 };
         let changed = prev_parent != next_parent
             || prev_role != next_role
             || prev_group != next_group
@@ -2712,24 +2793,19 @@ impl Registry {
             prev_rev
         };
         tx.execute(
-            "INSERT INTO team_members
-               (slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(slot_id) DO UPDATE SET
-               parent_slot_id = excluded.parent_slot_id,
-               org_role = excluded.org_role,
-               team_group = excluded.team_group,
-               enrolled = excluded.enrolled,
-               org_rev = excluded.org_rev,
-               updated_at_ms = excluded.updated_at_ms",
+            "UPDATE team_members
+                SET parent_slot_id = ?2,
+                    org_role = ?3,
+                    team_group = ?4,
+                    org_rev = ?5,
+                    updated_at_ms = ?6
+              WHERE slot_id = ?1 AND enrolled = 1",
             params![
                 slot_id,
                 next_parent,
                 next_role,
                 next_group,
-                enrolled_int,
                 next_rev,
-                injected_rev,
                 now_ms
             ],
         )?;
@@ -2753,7 +2829,7 @@ impl Registry {
             parent_slot_id: next_parent,
             org_role: next_role,
             team_group: next_group,
-            enrolled: enrolled_int != 0,
+            enrolled: true,
             org_rev: next_rev,
             injected_rev,
             updated_at_ms: now_ms,
@@ -2761,21 +2837,67 @@ impl Registry {
     }
 
     /// Remove a session from active org enrollment (moves it back to unmanaged/orphan).
-    /// Any direct subordinates are re-parented to `moss` so no dangling subtrees occur.
+    /// Any direct subordinates are re-parented to `moss`, former parent and linked peers
+    /// receive an `org_rev` bump, and stale `org_role` / `team_group` are cleared.
     pub fn team_unenroll(&self, slot_id: &str, now_ms: i64) -> Result<()> {
-        let conn = self.write()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        let prev_parent: Option<String> = tx
+            .query_row(
+                "SELECT parent_slot_id FROM team_members WHERE slot_id = ?1 AND enrolled = 1",
+                [slot_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let mut linked_peers: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT from_slot_id, to_slot_id FROM team_links
+                  WHERE from_slot_id = ?1 OR to_slot_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([slot_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut out = Vec::new();
+            for (a, b) in rows {
+                let other = if a == slot_id { b } else { a };
+                if other != slot_id && !out.contains(&other) {
+                    out.push(other);
+                }
+            }
+            out
+        };
+        if let Some(p) = prev_parent.as_deref().map(str::trim) {
+            if !p.is_empty()
+                && p != MOSS_ROOT_ID
+                && p != slot_id
+                && !linked_peers.iter().any(|x| x == p)
+            {
+                linked_peers.push(p.to_string());
+            }
+        }
+
         tx.execute(
             "UPDATE team_members SET parent_slot_id = ?2, org_rev = org_rev + 1, updated_at_ms = ?3
-              WHERE parent_slot_id = ?1",
+              WHERE parent_slot_id = ?1 AND enrolled = 1",
             params![slot_id, MOSS_ROOT_ID, now_ms],
         )?;
         tx.execute(
             "DELETE FROM team_links WHERE from_slot_id = ?1 OR to_slot_id = ?1",
             [slot_id],
         )?;
+        for affected in &linked_peers {
+            let _ = tx.execute(
+                "UPDATE team_members SET org_rev = org_rev + 1, updated_at_ms = ?2
+                  WHERE slot_id = ?1 AND enrolled = 1",
+                params![affected, now_ms],
+            );
+        }
         tx.execute(
-            "UPDATE team_members SET enrolled = 0, parent_slot_id = NULL, updated_at_ms = ?2
+            "UPDATE team_members
+                SET enrolled = 0, parent_slot_id = NULL, org_role = NULL, team_group = NULL, updated_at_ms = ?2
               WHERE slot_id = ?1",
             params![slot_id, now_ms],
         )?;
@@ -2783,8 +2905,9 @@ impl Registry {
         Ok(())
     }
 
-    /// Add a symmetric lateral collaboration link between two sessions and bump
-    /// both sessions' `org_rev` so they receive the updated peer roster.
+    /// Add a symmetric lateral collaboration link between two active enrolled
+    /// non-Moss sessions and bump both sessions' `org_rev` so they receive the
+    /// updated peer roster.
     pub fn team_add_link(
         &self,
         slot_a: &str,
@@ -2799,10 +2922,11 @@ impl Registry {
         if slot_a == slot_b {
             anyhow::bail!("cannot link a session to itself");
         }
-        let conn = self.write()?;
         let (from, to) = canonical_peer_pair(slot_a, slot_b);
         let clean_note = note.and_then(|n| sanitize_label(n, MAX_NOTE_CHARS));
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        validate_active_enrolled_member(&tx, from)?;
+        validate_active_enrolled_member(&tx, to)?;
         tx.execute(
             "INSERT INTO team_links (from_slot_id, to_slot_id, kind, note, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2830,9 +2954,8 @@ impl Registry {
 
     /// Remove any lateral link between `slot_a` and `slot_b`.
     pub fn team_remove_link(&self, slot_a: &str, slot_b: &str, now_ms: i64) -> Result<usize> {
-        let conn = self.write()?;
         let (from, to) = canonical_peer_pair(slot_a, slot_b);
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let removed = tx.execute(
             "DELETE FROM team_links
               WHERE (from_slot_id = ?1 AND to_slot_id = ?2)
@@ -2850,6 +2973,181 @@ impl Registry {
         }
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Ensure `org_rev > injected_rev` for an enrolled member so a forced sync
+    /// (`cc-moss team sync --force` / `POST /api/v1/team/sync { force: true }`)
+    /// triggers charter re-injection on the very next hook.
+    pub fn team_prepare_force_sync(&self, slot_id: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE team_members
+                SET injected_rev = CASE WHEN org_rev > 0 THEN org_rev - 1 ELSE 0 END
+              WHERE slot_id = ?1 AND enrolled = 1 AND injected_rev >= org_rev",
+            [slot_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Persist a one-time `cc-moss new` org launch intent and return its CSPRNG
+    /// reservation token. Prunes expired intents atomically inside `BEGIN IMMEDIATE`.
+    pub fn team_create_launch_intent(
+        &self,
+        expected_slot_id: Option<&str>,
+        parent_slot_id: &str,
+        org_role: Option<&str>,
+        team_group: Option<&str>,
+        peers: &[String],
+        now_ms: i64,
+    ) -> Result<String> {
+        let normalized_parent = {
+            let p = parent_slot_id.trim();
+            if p.is_empty() {
+                MOSS_ROOT_ID
+            } else {
+                p
+            }
+        };
+        let clean_role = org_role.and_then(|r| sanitize_label(r, MAX_LABEL_CHARS));
+        let clean_group = team_group.and_then(|g| sanitize_label(g, MAX_LABEL_CHARS));
+        let mut clean_peers = Vec::new();
+        for p in peers {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !clean_peers.iter().any(|x| x == trimmed) {
+                clean_peers.push(trimmed.to_string());
+            }
+        }
+        let peers_json = serde_json::to_string(&clean_peers)?;
+        let token = format!(
+            "{}{}",
+            crate::slack::untrusted::generate_boundary_id(),
+            crate::slack::untrusted::generate_boundary_id()
+        );
+        let tx = self.write_tx()?;
+        let cutoff = now_ms.saturating_sub(TEAM_LAUNCH_INTENT_TTL_MS);
+        tx.execute(
+            "DELETE FROM team_launch_intents WHERE created_at_ms < ?1",
+            [cutoff],
+        )?;
+        tx.execute(
+            "INSERT INTO team_launch_intents
+               (token, expected_slot_id, parent_slot_id, org_role, team_group, peers_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                token,
+                expected_slot_id,
+                normalized_parent,
+                clean_role,
+                clean_group,
+                peers_json,
+                now_ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    /// Atomically consume a one-time `team_launch_intents` reservation inside
+    /// `BEGIN IMMEDIATE`. Returns `Ok(None)` when the token is missing, expired,
+    /// already consumed, or bound to a different `expected_slot_id`.
+    pub fn team_consume_launch_intent(
+        &self,
+        token: &str,
+        actual_slot_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<TeamLaunchIntent>> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let tx = self.write_tx()?;
+        if !has_table(&tx, "team_launch_intents")? {
+            return Ok(None);
+        }
+        type IntentRow = (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+        );
+        let row: Option<IntentRow> = tx
+            .query_row(
+                "SELECT expected_slot_id, parent_slot_id, org_role, team_group, peers_json, created_at_ms
+                   FROM team_launch_intents WHERE token = ?1",
+                [trimmed],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            expected_slot_id,
+            parent_slot_id,
+            org_role,
+            team_group,
+            peers_json,
+            created_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let expired = now_ms.saturating_sub(created_at_ms) > TEAM_LAUNCH_INTENT_TTL_MS
+            || created_at_ms > now_ms.saturating_add(60_000);
+        if expired {
+            tx.execute(
+                "DELETE FROM team_launch_intents WHERE token = ?1",
+                [trimmed],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        if let Some(ref exp) = expected_slot_id {
+            if exp != actual_slot_id {
+                return Ok(None);
+            }
+        }
+        tx.execute(
+            "DELETE FROM team_launch_intents WHERE token = ?1",
+            [trimmed],
+        )?;
+        tx.commit()?;
+        let peers: Vec<String> = serde_json::from_str(&peers_json).unwrap_or_default();
+        Ok(Some(TeamLaunchIntent {
+            token: trimmed.to_string(),
+            expected_slot_id,
+            parent_slot_id,
+            org_role,
+            team_group,
+            peers,
+            created_at_ms,
+        }))
+    }
+
+    /// Delete an unused launch intent (e.g. when spawning the process failed).
+    pub fn team_delete_launch_intent(&self, token: &str) -> Result<()> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        if has_table(&tx, "team_launch_intents")? {
+            tx.execute(
+                "DELETE FROM team_launch_intents WHERE token = ?1",
+                [trimmed],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record that `slot_id`'s hook has injected org charter revision `rev`.
@@ -2925,17 +3223,68 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
         .exists([table])?)
 }
 
-fn validate_parent_enrolled(conn: &Connection, parent_slot_id: &str) -> Result<()> {
+fn validate_active_non_moss_slot(conn: &Connection, slot_id: &str) -> Result<()> {
+    let row: Option<(String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, archived_at_ms, role FROM slots WHERE slot_id = ?1",
+            [slot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, archived_at_ms, role)) = row else {
+        anyhow::bail!("session `{slot_id}` does not exist");
+    };
+    if role.as_deref() == Some(crate::moss::ROLE) {
+        anyhow::bail!("moss-kube cannot be enrolled or linked as a subordinate session");
+    }
+    if status == "closed" || archived_at_ms.is_some() {
+        anyhow::bail!("session `{slot_id}` is closed or archived");
+    }
+    Ok(())
+}
+
+fn validate_active_enrolled_member(conn: &Connection, slot_id: &str) -> Result<()> {
+    validate_active_non_moss_slot(conn, slot_id)?;
     let enrolled: Option<i64> = conn
         .query_row(
             "SELECT enrolled FROM team_members WHERE slot_id = ?1",
-            [parent_slot_id],
+            [slot_id],
             |r| r.get(0),
         )
         .optional()?;
     if enrolled != Some(1) {
+        anyhow::bail!("session `{slot_id}` is not enrolled in moss-team; enroll it first");
+    }
+    Ok(())
+}
+
+fn validate_parent_enrolled(conn: &Connection, parent_slot_id: &str) -> Result<()> {
+    let row: Option<(i64, String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT m.enrolled, s.status, s.archived_at_ms, s.role
+               FROM team_members m
+               JOIN slots s ON s.slot_id = m.slot_id
+              WHERE m.slot_id = ?1",
+            [parent_slot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((enrolled, status, archived_at_ms, role)) = row else {
         anyhow::bail!(
             "parent session `{parent_slot_id}` is not enrolled in moss-team; enroll it first or attach under `moss`"
+        );
+    };
+    if enrolled != 1 {
+        anyhow::bail!(
+            "parent session `{parent_slot_id}` is not enrolled in moss-team; enroll it first or attach under `moss`"
+        );
+    }
+    if role.as_deref() == Some(crate::moss::ROLE) {
+        anyhow::bail!("use `moss` as the root parent instead of Moss's slot id");
+    }
+    if status == "closed" || archived_at_ms.is_some() {
+        anyhow::bail!(
+            "parent session `{parent_slot_id}` is closed or archived and cannot act as a superior"
         );
     }
     Ok(())
@@ -2944,7 +3293,10 @@ fn validate_parent_enrolled(conn: &Connection, parent_slot_id: &str) -> Result<(
 fn validate_no_team_cycle(conn: &Connection, slot_id: &str, new_parent: &str) -> Result<()> {
     let mut cursor = new_parent.to_string();
     let mut hops = 0usize;
-    while cursor != MOSS_ROOT_ID && hops < 64 {
+    while cursor != MOSS_ROOT_ID {
+        if hops >= 64 {
+            anyhow::bail!("team hierarchy exceeds max depth (64) or contains a cycle");
+        }
         if cursor == slot_id {
             anyhow::bail!("org hierarchy cycle detected: `{new_parent}` is already a descendant of `{slot_id}`");
         }
@@ -3027,6 +3379,8 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
         // Pluggable host multiplexer backend (default: tmux) and serialized HostHandle JSON.
         ("backend", "backend TEXT NOT NULL DEFAULT 'tmux'"),
         ("host_handle", "host_handle TEXT"),
+        // Timestamp of explicit attention clearing (fast-deny Notification race guard).
+        ("attention_cleared_at_ms", "attention_cleared_at_ms INTEGER"),
     ] {
         let present = conn
             .prepare("SELECT 1 FROM pragma_table_info('slots') WHERE name = ?1")?
@@ -3073,7 +3427,16 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
            created_at_ms INTEGER NOT NULL,
            PRIMARY KEY (from_slot_id, to_slot_id, kind)
          );
-         CREATE INDEX IF NOT EXISTS team_links_to ON team_links(to_slot_id);",
+         CREATE INDEX IF NOT EXISTS team_links_to ON team_links(to_slot_id);
+         CREATE TABLE IF NOT EXISTS team_launch_intents (
+           token            TEXT PRIMARY KEY,
+           expected_slot_id TEXT,
+           parent_slot_id   TEXT NOT NULL,
+           org_role         TEXT,
+           team_group       TEXT,
+           peers_json       TEXT NOT NULL DEFAULT '[]',
+           created_at_ms    INTEGER NOT NULL
+         );",
     )?;
     Ok(())
 }
@@ -4172,5 +4535,251 @@ mod tests {
         assert_eq!(after_sup.end_reason.as_deref(), Some("switched"));
         assert_eq!(after_sup.osc_state, None);
         assert_eq!(after_sup.osc_updated_at_ms, None);
+    }
+
+    #[test]
+    fn team_invariants_unenroll_cascades_cycle_cap_clear_reset_and_attention_race_guard() {
+        use crate::event::AttentionReason;
+
+        let mut reg = Registry::open_in_memory().unwrap();
+        let seed = |reg: &mut Registry, sid: &str, name: &str, pid: u32, now: i64| -> String {
+            reg.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: sid.into(),
+                    cwd: format!("/work/{name}"),
+                    title: Some(name.into()),
+                    transcript_path: None,
+                },
+                &test_ctx(now, pid),
+            )
+            .unwrap();
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
+                .slot_id
+        };
+
+        let mut now = 5_000_000;
+        let a = seed(&mut reg, "s-a", "alpha", 801, now);
+        let b = seed(&mut reg, "s-b", "beta", 802, now);
+        let c = seed(&mut reg, "s-c", "gamma", 803, now);
+        let d = seed(&mut reg, "s-d", "delta", 804, now);
+        let closed_slot = seed(&mut reg, "s-closed", "closed-one", 805, now);
+        let moss_slot = seed(&mut reg, "s-moss", "Moss", 806, now);
+        reg.set_role(&moss_slot, crate::moss::ROLE).unwrap();
+        reg.close_by_user(&closed_slot, now).unwrap();
+
+        // 1. team_update_member fails closed on unenrolled slot.
+        assert!(reg
+            .team_update_member(&a, Some(MOSS_ROOT_ID), Some("leader"), None, now)
+            .is_err());
+        assert!(reg.team_member(&a).unwrap().is_none());
+
+        // 2. Enrolling Moss or closed slot is rejected.
+        assert!(reg
+            .team_enroll(&moss_slot, Some(MOSS_ROOT_ID), None, None, now)
+            .is_err());
+        assert!(reg
+            .team_enroll(&closed_slot, Some(MOSS_ROOT_ID), None, None, now)
+            .is_err());
+
+        // 3. Enroll A -> B -> C and peer D, then test org_rev no-op guard.
+        let ma = reg
+            .team_enroll(&a, Some(MOSS_ROOT_ID), Some("leader"), Some("core"), now)
+            .unwrap();
+        let mb = reg
+            .team_enroll(&b, Some(&a), Some("manager"), Some("core"), now)
+            .unwrap();
+        let _mc = reg
+            .team_enroll(&c, Some(&b), Some("worker"), Some("core"), now)
+            .unwrap();
+        let _md = reg
+            .team_enroll(&d, Some(MOSS_ROOT_ID), Some("peer"), Some("web"), now)
+            .unwrap();
+        assert_eq!(ma.org_rev, 1);
+        assert_eq!(mb.org_rev, 1);
+
+        // No-op update must NOT bump org_rev.
+        let b_before = reg.team_member(&b).unwrap().unwrap().org_rev;
+        let b_same = reg
+            .team_update_member(&b, None, Some("manager"), Some("core"), now + 10)
+            .unwrap();
+        assert_eq!(b_same.org_rev, b_before);
+
+        // 4. team_add_link rejects unenrolled / Moss / closed endpoints, succeeds for enrolled active slots.
+        let unenrolled = seed(&mut reg, "s-un", "orphan", 807, now);
+        assert!(reg
+            .team_add_link(&b, &unenrolled, LinkKind::Peer, None, now)
+            .is_err());
+        assert!(reg
+            .team_add_link(&b, &moss_slot, LinkKind::Peer, None, now)
+            .is_err());
+        assert!(reg
+            .team_add_link(&b, &closed_slot, LinkKind::Peer, None, now)
+            .is_err());
+        reg.team_add_link(&b, &d, LinkKind::Peer, Some("sync"), now)
+            .unwrap();
+
+        // 5. team_unenroll cascades: bumps former parent (A) & former peer (D),
+        //    re-parents subordinate (C) to moss, and clears role/group on B.
+        let a_rev_before = reg.team_member(&a).unwrap().unwrap().org_rev;
+        let d_rev_before = reg.team_member(&d).unwrap().unwrap().org_rev;
+        let c_rev_before = reg.team_member(&c).unwrap().unwrap().org_rev;
+        reg.team_unenroll(&b, now + 20).unwrap();
+        let b_after = reg.team_member(&b).unwrap().unwrap();
+        assert!(!b_after.enrolled);
+        assert_eq!(b_after.parent_slot_id, None);
+        assert_eq!(b_after.org_role, None);
+        assert_eq!(b_after.team_group, None);
+        assert!(reg.team_member(&a).unwrap().unwrap().org_rev > a_rev_before);
+        assert!(reg.team_member(&d).unwrap().unwrap().org_rev > d_rev_before);
+        let c_after = reg.team_member(&c).unwrap().unwrap();
+        assert_eq!(c_after.parent_slot_id.as_deref(), Some(MOSS_ROOT_ID));
+        assert!(c_after.org_rev > c_rev_before);
+        // Updating previously-unenrolled B fails closed!
+        assert!(reg
+            .team_update_member(&b, Some(MOSS_ROOT_ID), Some("worker"), None, now + 30)
+            .is_err());
+
+        // 6. validate_no_team_cycle fails CLOSED at depth >= 64.
+        let mut prev = a.clone();
+        for idx in 0..64 {
+            let sid = format!("s-chain-{idx}");
+            let slot_id = seed(
+                &mut reg,
+                &sid,
+                &format!("chain-{idx}"),
+                900 + idx as u32,
+                now,
+            );
+            reg.team_enroll(&slot_id, Some(&prev), None, None, now)
+                .unwrap();
+            prev = slot_id;
+        }
+        let deep = seed(&mut reg, "s-deep", "deep", 999, now);
+        assert!(
+            reg.team_enroll(&deep, Some(&prev), None, None, now)
+                .is_err(),
+            "depth >= 64 must fail closed"
+        );
+
+        // 7. Event::Start(Clear | Compact) resets injected_rev = 0.
+        let a_rev = reg.team_member(&a).unwrap().unwrap().org_rev;
+        reg.team_mark_injected(&a, a_rev).unwrap();
+        assert!(!reg.team_member(&a).unwrap().unwrap().needs_injection());
+        now += 100;
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Clear,
+                session_id: "s-a-cleared".into(),
+                cwd: "/work/alpha".into(),
+                title: None,
+                transcript_path: None,
+            },
+            &test_ctx(now, 801),
+        )
+        .unwrap();
+        let a_after_clear = reg.team_member(&a).unwrap().unwrap();
+        assert_eq!(a_after_clear.injected_rev, 0);
+        assert!(a_after_clear.needs_injection());
+
+        reg.team_mark_injected(&a, a_after_clear.org_rev).unwrap();
+        now += 100;
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Compact,
+                session_id: "s-a-cleared".into(),
+                cwd: "/work/alpha".into(),
+                title: None,
+                transcript_path: None,
+            },
+            &test_ctx(now, 801),
+        )
+        .unwrap();
+        assert_eq!(reg.team_member(&a).unwrap().unwrap().injected_rev, 0);
+
+        // 8. Fast-Deny Notification race guard: clear_attention_for_session_at
+        //    suppresses immediate racing Event::Attention within 3s, allows after window.
+        let t0 = 6_000_000;
+        reg.clear_attention_for_session_at("s-a-cleared", t0)
+            .unwrap();
+        reg.apply(
+            &Event::Attention {
+                session_id: "s-a-cleared".into(),
+                reason: AttentionReason::Permission,
+                message: Some("late notification".into()),
+            },
+            &test_ctx(t0 + 500, 801),
+        )
+        .unwrap();
+        let slot_suppressed = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.slot_id == a)
+            .unwrap();
+        assert_eq!(
+            slot_suppressed.attention, None,
+            "late notification within guard window must be suppressed"
+        );
+
+        // After the 3s guard window, a real attention event succeeds.
+        reg.apply(
+            &Event::Attention {
+                session_id: "s-a-cleared".into(),
+                reason: AttentionReason::Question,
+                message: Some("real question".into()),
+            },
+            &test_ctx(t0 + ATTENTION_CLEAR_GUARD_MS + 1, 801),
+        )
+        .unwrap();
+        let slot_allowed = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.slot_id == a)
+            .unwrap();
+        assert_eq!(slot_allowed.attention.as_deref(), Some("question"));
+
+        // 9. One-time team_launch_intents create, consume-once, expected_slot_id & TTL checks.
+        let tok = reg
+            .team_create_launch_intent(
+                Some(&a),
+                MOSS_ROOT_ID,
+                Some("worker"),
+                Some("core"),
+                std::slice::from_ref(&d),
+                t0,
+            )
+            .unwrap();
+        // Wrong slot_id does NOT consume token.
+        assert!(reg
+            .team_consume_launch_intent(&tok, &d, t0 + 1_000)
+            .unwrap()
+            .is_none());
+        // Matching slot_id consumes atomically once.
+        let intent = reg
+            .team_consume_launch_intent(&tok, &a, t0 + 1_000)
+            .unwrap()
+            .expect("intent consumed");
+        assert_eq!(intent.parent_slot_id, MOSS_ROOT_ID);
+        assert_eq!(intent.org_role.as_deref(), Some("worker"));
+        assert_eq!(intent.peers, vec![d.clone()]);
+        // Replay fails.
+        assert!(reg
+            .team_consume_launch_intent(&tok, &a, t0 + 2_000)
+            .unwrap()
+            .is_none());
+        // Expired intent returns None and is purged.
+        let expired_tok = reg
+            .team_create_launch_intent(None, MOSS_ROOT_ID, None, None, &[], t0)
+            .unwrap();
+        assert!(reg
+            .team_consume_launch_intent(&expired_tok, &a, t0 + TEAM_LAUNCH_INTENT_TTL_MS + 1)
+            .unwrap()
+            .is_none());
     }
 }

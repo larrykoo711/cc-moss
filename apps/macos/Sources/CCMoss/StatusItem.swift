@@ -942,6 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.syncBackgroundAlerts()
                 self.events?.resume()
+                SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
             }
         })
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in

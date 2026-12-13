@@ -413,14 +413,21 @@ private struct QueueRow: View {
         case let .ask(id):
             AskTile(kind: model.askDesk.card(id)?.ask.kind ?? .question)
         case .reply:
-            ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
-                Image(systemName: Icons.message)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.brand)
+            switch session?.effectiveAttention {
+            case "permission":
+                AskTile(kind: .permission)
+            case "question":
+                AskTile(kind: .question)
+            default:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6).fill(Theme.brand.opacity(scheme == .dark ? 0.22 : 0.14))
+                    Image(systemName: Icons.message)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                }
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
             }
-            .frame(width: 22, height: 22)
-            .accessibilityHidden(true)
         }
     }
 
@@ -441,7 +448,7 @@ private struct QueueRow: View {
                                                 : L.t("\(name) asks", "\(name) 问你")
         }
         if let session {
-            switch session.attention {
+            switch session.effectiveAttention {
             case "permission":
                 return L.t("\(session.title) needs your OK", "\(session.title) 等你同意")
             case "question":
@@ -464,12 +471,15 @@ private struct QueueRow: View {
             return card.question?.text
         }
         if let session {
-            switch session.attention {
+            switch session.effectiveAttention {
             case "permission":
                 return L.t("Waiting in terminal for approval.", "快捷卡已超时或回退终端，点此打开终端确认。")
             case "question":
                 return L.t("Waiting in terminal for your answer.", "正在终端等待你的回答，点此打开终端处理。")
             default:
+                if !Message.allowed(session) {
+                    return L.t("Not in tmux — switch to its terminal window.", "该会话不在 tmux 中，请切回原终端处理。")
+                }
                 return L.t("It's waiting for your reply.", "它在等你回话。")
             }
         }
@@ -487,7 +497,7 @@ private struct QueueRow: View {
                 model.act(on: card.id, body)
             }
         } else if let session {
-            if session.attention == "permission" || session.attention == "question" {
+            if session.effectiveAttention == "permission" || session.effectiveAttention == "question" || !Message.allowed(session) {
                 TerminalAttentionBox(model: model, session: session)
             } else {
                 ReplyBox(model: model, session: session)
@@ -580,7 +590,7 @@ struct QueueNudge: View {
         case let .reply(id):
             let session = model.sessions.first { $0.id == id }
             let name = session?.title ?? ""
-            switch session?.attention {
+            switch session?.effectiveAttention {
             case "permission":
                 return L.t("\(name) needs your OK", "\(name) 等你同意")
             case "question":

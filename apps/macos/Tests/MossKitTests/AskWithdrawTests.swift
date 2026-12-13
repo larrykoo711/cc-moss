@@ -94,15 +94,16 @@ import Testing
         #expect(desk.focused == nil)
     }
 
-    @Test func waitingForInputSkipsQuestionsMossAndOutsideTmux() {
+    @Test func waitingForInputSkipsQuestionsAndMossButIncludesOutsideTmuxForParity() {
         let list = sessions([
             sessionJSON(id: "A", name: "typing", attention: "input"),
             sessionJSON(id: "B", name: "asking", attention: "input"),
             sessionJSON(id: "C", name: "plain"),
             sessionJSON(id: "D", name: "no-tmux", tmux: false, attention: "input"),
+            with(sessionJSON(id: "M", name: "moss", attention: "input"), ["role": "moss"]),
         ])
         let open = asks([askJSON(session: "B-sid-0000")])
-        #expect(AskDesk.waitingForInput(list, asks: open).map(\.id) == ["A"])
+        #expect(AskDesk.waitingForInput(list, asks: open).map(\.id) == ["A", "D"])
     }
 
     @Test func waitingForInputIncludesTimedOutPermissionAndQuestionSessions() {
@@ -115,6 +116,39 @@ import Testing
         let open = asks([askJSON(session: "P_OPEN-sid-0000")])
         // Ordered by attentionRank: permission (0) < question (1) < input (2), skipping P_OPEN which has an active card.
         #expect(AskDesk.waitingForInput(list, asks: open).map(\.id) == ["P", "Q", "A"])
+    }
+
+    @Test func effectiveAttentionUnifiesHookAndOsc7501BlockedAndDeskCardsDeduplicateSubmitting() {
+        let oscPerm = with(sessionJSON(id: "OSC_P", name: "osc-perm"), [
+            "activity": ["state": "blocked", "source": "osc7501", "reason": "permission", "detail": "Approve Bash"],
+        ])
+        let oscQ = with(sessionJSON(id: "OSC_Q", name: "osc-q"), [
+            "activity": ["state": "blocked", "source": "osc7501", "reason": "question"],
+        ])
+        let hookInput = sessionJSON(id: "HK_I", name: "hook-input", attention: "input")
+        let list = sessions([hookInput, oscQ, oscPerm])
+
+        #expect(list[2].effectiveAttention == "permission")
+        #expect(list[2].needsYou)
+        #expect(list[2].attentionRank == 0)
+        #expect(list[2].attentionHint(lang: .en) == "Needs your OK")
+        #expect(list[1].effectiveAttention == "question")
+        #expect(list[1].attentionRank == 1)
+
+        // Ordered by effectiveAttention rank: permission < question < input.
+        #expect(AskDesk.waitingForInput(list, asks: []).map(\.id) == ["OSC_P", "OSC_Q", "HK_I"])
+
+        // A card in `.submitting` / `.finished` phase still lives in `desk.cards`, so passing
+        // `desk.cards.map(\.ask)` prevents a duplicate `.reply` row while `ls --json` catches up.
+        var desk = AskDesk()
+        desk.update(asks([askJSON(id: "a1", kind: "permission", session: "OSC_P-sid-0000")]))
+        _ = desk.edit("a1") { $0.allow() }
+        #expect(desk.card("a1")?.phase == .submitting)
+        _ = desk.update([]) // ask left `ask list`, card remains in `.submitting`
+        #expect(AskDesk.waitingForInput(list, asks: desk.cards.map(\.ask)).map(\.id) == ["OSC_Q", "HK_I"])
+
+        desk.finish("a1", .answered)
+        #expect(AskDesk.waitingForInput(list, asks: desk.cards.map(\.ask)).map(\.id) == ["OSC_Q", "HK_I"])
     }
 
     @Test func titlesComeFromThePanel() {

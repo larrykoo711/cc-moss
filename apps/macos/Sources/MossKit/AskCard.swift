@@ -279,19 +279,15 @@ public struct AskDesk: Equatable, Sendable {
         return false
     }
 
-    /// Running sessions waiting for you (`permission`, `question`, or `input`)
-    /// that do not currently have an open Ask card (for example, an Ask timed out
-    /// and fell back to the terminal's own dialog, or the session waits for free-form
-    /// input). Keeps "To Do" and "Needs you" unified as one source of truth.
-    /// Moss is left out: waiting is what it does all day.
+    /// Running sessions waiting for you (`permission`, `question`, `input`, or OSC 7501
+    /// `blocked`) that do not currently have an open Ask card (for example, an Ask timed
+    /// out and fell back to the terminal's own dialog, the session runs outside tmux, or
+    /// it waits for free-form input). Keeps "To Do" and "Needs you" unified as one source
+    /// of truth. Moss is left out: waiting is what it does all day.
     public static func waitingForInput(_ sessions: [Session], asks: [Ask]) -> [Session] {
         let asking = Set(asks.map(\.sessionId))
         return sessions.filter { s in
-            guard s.needsYou, !s.isMoss, !asking.contains(s.sessionId) else { return false }
-            if s.attention == "input" {
-                return Message.allowed(s)
-            }
-            return true
+            s.needsYou && !s.isMoss && !asking.contains(s.sessionId)
         }
         .sorted { ($0.attentionRank, $0.lastActiveAt, $0.id) < ($1.attentionRank, $1.lastActiveAt, $1.id) }
     }

@@ -122,4 +122,18 @@ import Testing
         #expect(note.id == NotificationPlan.askNoteID("q1"))
         #expect(note.title.contains("job-a"))
     }
+
+    @Test func askHandledInOpenPanelOrAnsweredMomentsAgoStillSuppressesTrailingPermissionEvent() {
+        var alerts = AskAlerts()
+        // Ask arrives while panel is open (destination == .none) and is answered immediately.
+        _ = arrive(&alerts, [ask(askJSON(id: "q-open", kind: "question"))], AlertContext(mode: .auto, panelOpen: true))
+        _ = alerts.gone(["q-open"])
+        // 6 seconds later Claude's trailing Notification(permission_prompt) event arrives: MUST be suppressed.
+        let trailing = SessionAlert(id: 42, slotId: "01A", kind: .needsYou, reason: "permission", at: now.addingTimeInterval(6))
+        let blocked = alerts.allows(trailing, now: now.addingTimeInterval(6))
+        #expect(!blocked)
+        // After the overlap window expires, a brand-new event is allowed again.
+        let allowedAfter = alerts.allows(trailing, now: now.addingTimeInterval(AskAlerts.overlap + 5))
+        #expect(allowedAfter)
+    }
 }

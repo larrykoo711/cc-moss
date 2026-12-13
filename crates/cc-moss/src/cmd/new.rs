@@ -11,11 +11,8 @@ use moss_core::host::{BackendKind, HostBackend, SpawnSpec, TmuxBackend};
 use moss_core::host_rex::RexBackend;
 use moss_core::launch_args::{sets_permissions, without_permissions};
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, Status};
-use moss_core::team::{
-    sanitize_label, LinkKind, ENV_TEAM_ENROLLED, ENV_TEAM_GROUP, ENV_TEAM_PARENT, ENV_TEAM_PEERS,
-    ENV_TEAM_ROLE, MAX_LABEL_CHARS, MOSS_ROOT_ID,
-};
+use moss_core::slot::{now_ms, Slot, Status};
+use moss_core::team::{sanitize_label, ENV_TEAM_LAUNCH_TOKEN, MAX_LABEL_CHARS, MOSS_ROOT_ID};
 use moss_core::tmux::{NewSessionFailure, Pane, Socket};
 use moss_core::{naming, proc, store_dir};
 use serde_json::json;
@@ -65,12 +62,27 @@ fn resolve_team_launch_plan(
     } else {
         (Vec::new(), Vec::new())
     };
-    let member_map: std::collections::HashMap<&str, &moss_core::team::TeamMember> = members
-        .iter()
-        .map(|m| (m.slot_id.as_str(), m))
-        .collect();
-
     let caller_slot = detect_caller_slot(&slots);
+    resolve_team_launch_plan_for_caller(config, args, cwd, &slots, &members, caller_slot, &|s| {
+        crate::reconcile::slot_effective_status(s) != Status::Closed
+    })
+}
+
+fn resolve_team_launch_plan_for_caller(
+    config: &Config,
+    args: &NewArgs,
+    cwd: &std::path::Path,
+    slots: &[Slot],
+    members: &[moss_core::team::TeamMember],
+    caller_slot: Option<&Slot>,
+    is_active: &dyn Fn(&Slot) -> bool,
+) -> Result<Option<TeamLaunchPlan>> {
+    if !config.is_moss_kube_enabled() {
+        return Ok(None);
+    }
+    let member_map: std::collections::HashMap<&str, &moss_core::team::TeamMember> =
+        members.iter().map(|m| (m.slot_id.as_str(), m)).collect();
+    let caller_slot = caller_slot.filter(|s| !s.is_moss());
     let caller_member = caller_slot.and_then(|s| member_map.get(s.slot_id.as_str()).copied());
 
     let explicit_group = args
@@ -82,8 +94,17 @@ fn resolve_team_launch_plan(
 
     let (parent_id, inherited_group) = match args.parent.as_deref() {
         Some(raw) => {
-            let resolved = super::team::resolve_parent_id(&slots, raw)?;
+            let resolved = super::team::resolve_parent_id(slots, raw)?;
             if resolved != MOSS_ROOT_ID {
+                let parent_slot = slots
+                    .iter()
+                    .find(|s| s.slot_id == resolved)
+                    .ok_or_else(|| anyhow::anyhow!("parent session `{raw}` not found"))?;
+                if parent_slot.is_archived() || !is_active(parent_slot) {
+                    bail!(
+                        "parent session `{raw}` is closed or archived and cannot act as a superior"
+                    );
+                }
                 let parent_enrolled = member_map
                     .get(resolved.as_str())
                     .is_some_and(|m| m.enrolled);
@@ -93,7 +114,7 @@ fn resolve_team_launch_plan(
                     );
                 }
                 if let Some(caller) = caller_slot {
-                    if !caller.is_moss() && resolved != caller.slot_id {
+                    if resolved != caller.slot_id {
                         let allowed = is_descendant_in_map(&member_map, &caller.slot_id, &resolved);
                         if !allowed {
                             bail!(
@@ -111,16 +132,21 @@ fn resolve_team_launch_plan(
         }
         None => {
             if let (Some(caller), Some(cm)) = (caller_slot, caller_member) {
-                if !caller.is_moss()
-                    && cm.enrolled
+                let caller_cwd_group = super::team::default_group_from_cwd(&caller.cwd)
+                    .and_then(|g| sanitize_label(&g, MAX_LABEL_CHARS));
+                let eff_caller_group = cm.team_group.as_deref().or(caller_cwd_group.as_deref());
+                if cm.enrolled
                     && same_workspace_or_group(
                         &caller.cwd,
                         cwd,
-                        cm.team_group.as_deref(),
+                        eff_caller_group,
                         explicit_group.as_deref().or(cwd_group.as_deref()),
                     )
                 {
-                    (caller.slot_id.clone(), cm.team_group.clone())
+                    (
+                        caller.slot_id.clone(),
+                        cm.team_group.clone().or(caller_cwd_group),
+                    )
                 } else {
                     (MOSS_ROOT_ID.to_string(), None)
                 }
@@ -137,9 +163,41 @@ fn resolve_team_launch_plan(
     let group = explicit_group.or(inherited_group).or(cwd_group);
 
     let mut peers = Vec::new();
+    if !args.peers.is_empty() {
+        if let Some(caller) = caller_slot {
+            if !caller_member.is_some_and(|m| m.enrolled) {
+                bail!(
+                    "pyramid org policy: unenrolled session `{}` cannot declare --peer links",
+                    caller.name.as_deref().unwrap_or(&caller.slot_id)
+                );
+            }
+        }
+    }
     for raw_peer in &args.peers {
-        let peer_slot = super::team::resolve_slot_by_ref(&slots, raw_peer)?;
-        if !peer_slot.is_moss() && !peers.contains(&peer_slot.slot_id) {
+        let peer_slot = super::team::resolve_slot_by_ref(slots, raw_peer)?;
+        if peer_slot.is_moss() {
+            bail!("cannot link moss-kube as a lateral peer");
+        }
+        if peer_slot.is_archived() || !is_active(peer_slot) {
+            bail!("peer session `{raw_peer}` is closed or archived");
+        }
+        if !member_map
+            .get(peer_slot.slot_id.as_str())
+            .is_some_and(|m| m.enrolled)
+        {
+            bail!("peer session `{raw_peer}` is not enrolled in moss-team; enroll it first");
+        }
+        if let Some(caller) = caller_slot {
+            let in_subtree = peer_slot.slot_id == caller.slot_id
+                || is_descendant_in_map(&member_map, &caller.slot_id, &peer_slot.slot_id);
+            if !in_subtree {
+                bail!(
+                    "pyramid org policy: session `{}` can only link --peer targets inside its own subtree (not `{raw_peer}`)",
+                    caller.name.as_deref().unwrap_or(&caller.slot_id)
+                );
+            }
+        }
+        if !peers.contains(&peer_slot.slot_id) {
             peers.push(peer_slot.slot_id.clone());
         }
     }
@@ -185,8 +243,10 @@ fn same_workspace_or_group(
 ) -> bool {
     let caller_path = std::path::Path::new(caller_cwd);
     if !caller_cwd.is_empty() {
-        let c_canon = std::fs::canonicalize(caller_path).unwrap_or_else(|_| caller_path.to_path_buf());
-        let t_canon = std::fs::canonicalize(target_cwd).unwrap_or_else(|_| target_cwd.to_path_buf());
+        let c_canon =
+            std::fs::canonicalize(caller_path).unwrap_or_else(|_| caller_path.to_path_buf());
+        let t_canon =
+            std::fs::canonicalize(target_cwd).unwrap_or_else(|_| target_cwd.to_path_buf());
         if t_canon.starts_with(&c_canon) || c_canon.starts_with(&t_canon) {
             return true;
         }
@@ -199,69 +259,67 @@ fn same_workspace_or_group(
     false
 }
 
-fn detect_caller_slot(slots: &[moss_core::slot::Slot]) -> Option<&moss_core::slot::Slot> {
+fn detect_caller_slot(slots: &[Slot]) -> Option<&Slot> {
     let probe = super::whoami::probe_current_process();
-    if let Some((slot, _)) = super::whoami::resolve_self(slots, &probe, proc::is_alive) {
-        return (!slot.is_moss()).then_some(slot);
+    super::whoami::resolve_self(slots, &probe, proc::is_alive)
+        .map(|(slot, _)| slot)
+        .filter(|slot| !slot.is_moss())
+}
+
+/// RAII guard for a one-time `team_launch_intents` token: deletes the unused
+/// intent if launching the session fails before completion.
+struct LaunchIntentGuard(Option<String>);
+
+impl LaunchIntentGuard {
+    fn reserve(agent: AgentKind, slot_id: &str, plan: Option<&TeamLaunchPlan>) -> Self {
+        let Some(plan) = plan else {
+            return Self(None);
+        };
+        let Ok(registry) = Registry::open(&store_dir::registry_path()) else {
+            return Self(None);
+        };
+        if registry.read_only() {
+            return Self(None);
+        }
+        // Only Claude adopts the pre-assigned `SlotHint` (`--session-id`); AGY
+        // mints its own conversation UUID, so bind `expected_slot_id` only for Claude.
+        let expected_slot_id = (agent == AgentKind::Claude).then_some(slot_id);
+        let token = registry
+            .team_create_launch_intent(
+                expected_slot_id,
+                &plan.parent_id,
+                plan.role.as_deref(),
+                plan.group.as_deref(),
+                &plan.peers,
+                now_ms(),
+            )
+            .ok();
+        Self(token)
     }
-    if let Ok(env_id) = std::env::var(moss_core::event::SLOT_ID_ENV) {
-        let trimmed = env_id.trim();
-        if !trimmed.is_empty() {
-            if let Some(slot) = slots
-                .iter()
-                .find(|s| s.slot_id == trimmed && !s.is_archived() && !s.is_moss())
-            {
-                return Some(slot);
+
+    fn token(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for LaunchIntentGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.0.take() {
+            if let Ok(registry) = Registry::open(&store_dir::registry_path()) {
+                let _ = registry.team_delete_launch_intent(&tok);
             }
         }
     }
-    if let Some(ref tmux) = probe.tmux {
-        if let Some(slot) = slots.iter().find(|s| {
-            !s.is_archived()
-                && !s.is_moss()
-                && s.tmux
-                    .as_ref()
-                    .is_some_and(|t| t.socket == tmux.socket && t.pane_id == tmux.pane_id)
-        }) {
-            return Some(slot);
-        }
-    }
-    None
 }
 
-fn push_team_env(argv: &mut Vec<String>, plan: &TeamLaunchPlan) {
-    argv.push(format!("{ENV_TEAM_ENROLLED}=1"));
-    argv.push(format!("{ENV_TEAM_PARENT}={}", plan.parent_id));
-    if let Some(ref role) = plan.role {
-        argv.push(format!("{ENV_TEAM_ROLE}={role}"));
-    }
-    if let Some(ref group) = plan.group {
-        argv.push(format!("{ENV_TEAM_GROUP}={group}"));
-    }
-    if !plan.peers.is_empty() {
-        argv.push(format!("{ENV_TEAM_PEERS}={}", plan.peers.join(",")));
-    }
-}
-
-fn enroll_spawned_slot(slot_id: &str, plan: &TeamLaunchPlan) {
-    let Ok(registry) = Registry::open(&store_dir::registry_path()) else {
-        return;
-    };
-    if registry.read_only() {
-        return;
-    }
-    let now = now_ms();
-    let _ = registry.team_enroll(
-        slot_id,
-        Some(&plan.parent_id),
-        plan.role.as_deref(),
-        plan.group.as_deref(),
-        now,
-    );
-    for peer_id in &plan.peers {
-        if peer_id != slot_id {
-            let _ = registry.team_add_link(slot_id, peer_id, LinkKind::Peer, None, now);
-        }
+fn push_team_launch_env(argv: &mut Vec<String>, token: Option<&str>) {
+    match token {
+        Some(tok) => argv.push(format!("{ENV_TEAM_LAUNCH_TOKEN}={tok}")),
+        None => argv.push(format!("{ENV_TEAM_LAUNCH_TOKEN}=")),
     }
 }
 
@@ -390,6 +448,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         AgentKind::Agy => wants_agy_bypass(&config, args.safe, &args.claude_args),
     };
     let mut occupied = occupied_names()?;
+    let mut launch_intent = LaunchIntentGuard::reserve(agent, &slot_id, team_plan.as_ref());
 
     if backend_kind == BackendKind::Rex {
         let rex_backend = RexBackend::with_timeout(config.multiplexer.rex_server.clone(), timeout);
@@ -411,9 +470,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
             };
             let mut argv = launch_env.clone();
             super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
-            if let Some(ref plan) = team_plan {
-                push_team_env(&mut argv, plan);
-            }
+            push_team_launch_env(&mut argv, launch_intent.token());
             argv.push(format!(
                 "{}={}",
                 moss_core::host::HOST_BACKEND_ENV,
@@ -472,9 +529,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
                 }
                 Err(error) => return Err(error).context("start rex session"),
             };
-            if let Some(ref plan) = team_plan {
-                enroll_spawned_slot(&slot_id, plan);
-            }
+            launch_intent.disarm();
             if json_out {
                 println!(
                     "{}",
@@ -528,9 +583,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         };
         let mut argv = launch_env.clone();
         super::restart::push_slot_env(&mut argv, &slot_id, &session_id, Some(&name))?;
-        if let Some(ref plan) = team_plan {
-            push_team_env(&mut argv, plan);
-        }
+        push_team_launch_env(&mut argv, launch_intent.token());
         append_agent_args(
             &mut argv,
             agent,
@@ -596,9 +649,7 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         }
         let _ = backend.tmux().set_display_name(&pane.session_id, &name);
         let _ = backend.tmux().mark_managed(&pane.session_id);
-        if let Some(ref plan) = team_plan {
-            enroll_spawned_slot(&slot_id, plan);
-        }
+        launch_intent.disarm();
         if json_out {
             println!(
                 "{}",
@@ -693,4 +744,231 @@ fn has_agy_resume_flag(args: &[String]) -> bool {
         let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
         matches!(flag, "--conversation" | "-r" | "--resume")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moss_core::config::MossMode;
+    use moss_core::team::TeamMember;
+
+    fn test_slot(id: &str, name: &str, cwd: &str, status: Status) -> Slot {
+        Slot {
+            slot_id: id.into(),
+            agent: "claude".into(),
+            session_id: format!("sess-{id}"),
+            session_ids: vec![format!("sess-{id}")],
+            name: Some(name.into()),
+            cwd: cwd.into(),
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            status,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: 1000,
+            last_active_at_ms: 1000,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        }
+    }
+
+    fn test_member(slot_id: &str, parent: &str, group: Option<&str>, enrolled: bool) -> TeamMember {
+        TeamMember {
+            slot_id: slot_id.into(),
+            parent_slot_id: Some(parent.into()),
+            org_role: Some("member".into()),
+            team_group: group.map(String::from),
+            enrolled,
+            org_rev: 1,
+            injected_rev: 0,
+            updated_at_ms: 1000,
+        }
+    }
+
+    fn base_args() -> NewArgs {
+        NewArgs {
+            name: None,
+            dir: None,
+            agent: None,
+            backend: None,
+            parent: None,
+            role: Some("worker".into()),
+            group: None,
+            peers: vec![],
+            detach: true,
+            yes: false,
+            safe: false,
+            claude_args: vec![],
+        }
+    }
+
+    #[test]
+    fn resolve_team_launch_plan_handles_workspace_worktree_fallback_and_peer_boundaries() {
+        let mut cfg = Config::default();
+        cfg.moss.enabled = true;
+        cfg.moss.mode = MossMode::Host;
+
+        let leader = test_slot(
+            "01LEAD00000000000000000000",
+            "alpha-lead",
+            "/tmp/repos/acme/.worktrees/wt-1",
+            Status::Running,
+        );
+        let sub = test_slot(
+            "01SUB000000000000000000000",
+            "alpha-sub",
+            "/tmp/repos/acme/.worktrees/wt-2",
+            Status::Running,
+        );
+        let outsider = test_slot(
+            "01OUT000000000000000000000",
+            "beta-lead",
+            "/tmp/repos/beta",
+            Status::Running,
+        );
+        let orphan = test_slot(
+            "01ORPH00000000000000000000",
+            "stray",
+            "/tmp/repos/acme",
+            Status::Running,
+        );
+        let closed = test_slot(
+            "01CLSD00000000000000000000",
+            "old-sub",
+            "/tmp/repos/acme",
+            Status::Closed,
+        );
+        let slots = vec![
+            leader.clone(),
+            sub.clone(),
+            outsider.clone(),
+            orphan.clone(),
+            closed.clone(),
+        ];
+        // Note: leader has `team_group = None` so sibling worktree matching MUST fall back
+        // to `default_group_from_cwd(&leader.cwd)` -> `"acme"`.
+        let members = vec![
+            test_member(&leader.slot_id, MOSS_ROOT_ID, None, true),
+            test_member(&sub.slot_id, &leader.slot_id, Some("acme"), true),
+            test_member(&outsider.slot_id, MOSS_ROOT_ID, Some("beta"), true),
+            test_member(&closed.slot_id, &leader.slot_id, Some("acme"), true),
+        ];
+        let active = |s: &Slot| s.status != Status::Closed;
+
+        // 1. Sibling worktree of the same repo auto-attaches under caller even when caller's team_group is None.
+        let plan_same = resolve_team_launch_plan_for_caller(
+            &cfg,
+            &base_args(),
+            std::path::Path::new("/tmp/repos/acme/.worktrees/wt-3"),
+            &slots,
+            &members,
+            Some(&leader),
+            &active,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan_same.parent_id, leader.slot_id);
+        assert_eq!(plan_same.group.as_deref(), Some("acme"));
+
+        // 2. Cross-workspace launch defaults to moss-kube.
+        let plan_cross = resolve_team_launch_plan_for_caller(
+            &cfg,
+            &base_args(),
+            std::path::Path::new("/tmp/repos/other-proj"),
+            &slots,
+            &members,
+            Some(&leader),
+            &active,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan_cross.parent_id, MOSS_ROOT_ID);
+
+        // 3. Subtree peer allowed; outside-subtree, unenrolled, and closed peers rejected for non-Owner.
+        let mut args_ok_peer = base_args();
+        args_ok_peer.peers = vec!["alpha-sub".into()];
+        let plan_peer = resolve_team_launch_plan_for_caller(
+            &cfg,
+            &args_ok_peer,
+            std::path::Path::new("/tmp/repos/acme/.worktrees/wt-4"),
+            &slots,
+            &members,
+            Some(&leader),
+            &active,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan_peer.peers, vec![sub.slot_id.clone()]);
+
+        for bad_peer in ["beta-lead", "stray", "old-sub"] {
+            let mut args_bad = base_args();
+            args_bad.peers = vec![bad_peer.into()];
+            assert!(
+                resolve_team_launch_plan_for_caller(
+                    &cfg,
+                    &args_bad,
+                    std::path::Path::new("/tmp/repos/acme"),
+                    &slots,
+                    &members,
+                    Some(&leader),
+                    &active,
+                )
+                .is_err(),
+                "non-Owner --peer {bad_peer} must be rejected"
+            );
+        }
+
+        // 4. Unenrolled caller cannot declare --peers at all.
+        let mut args_orphan = base_args();
+        args_orphan.peers = vec!["alpha-sub".into()];
+        assert!(resolve_team_launch_plan_for_caller(
+            &cfg,
+            &args_orphan,
+            std::path::Path::new("/tmp/repos/acme"),
+            &slots,
+            &members,
+            Some(&orphan),
+            &active,
+        )
+        .is_err());
+
+        // 5. Launch intent for AGY leaves expected_slot_id = None (no phantom team_members row).
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(&dir.path().join("registry.db")).unwrap();
+        let tok = reg
+            .team_create_launch_intent(
+                None,
+                MOSS_ROOT_ID,
+                Some("worker"),
+                Some("acme"),
+                &[],
+                now_ms(),
+            )
+            .unwrap();
+        assert!(
+            reg.team_members().unwrap().is_empty(),
+            "creating AGY launch intent must not create phantom team_members rows"
+        );
+        let consumed = reg
+            .team_consume_launch_intent(&tok, "01AGYACTUALSLOT00000000000", now_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(consumed.expected_slot_id, None);
+        assert_eq!(consumed.org_role.as_deref(), Some("worker"));
+    }
 }

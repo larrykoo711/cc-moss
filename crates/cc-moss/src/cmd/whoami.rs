@@ -6,13 +6,13 @@
 //!    or the current process's ancestor PID chain (forged or stale cross-pane
 //!    values are rejected and fall through);
 //! 2. `tmux_pane`: `tmux::locate(TMUX, TMUX_PANE)` matching a running slot;
-//! 3. `ancestor_pid`: walking up to 32 ancestor PIDs (from a single `ps`) from
-//!    nearest to farthest.
+//! 3. `ancestor_pid`: walking the ancestor PID chain up to PID 1 (from a single
+//!    `ps`) from nearest to farthest with cycle detection.
 //!
 //! Outside any managed session (including when `registry.db` does not exist),
 //! prints unmanaged output and exits 0.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use moss_core::event::{TmuxLoc, SLOT_ID_ENV};
@@ -23,8 +23,6 @@ use moss_core::registry::Registry;
 use moss_core::slot::{Slot, Status};
 use moss_core::store_dir;
 use serde_json::{json, Value};
-
-const MAX_ANCESTOR_HOPS: usize = 32;
 
 /// Which verification tier identified the current managed session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,20 +50,19 @@ pub struct SelfProbe {
     pub env_slot_id: Option<String>,
     pub tmux: Option<TmuxLoc>,
     pub rex: Option<HostHandle>,
-    /// Ancestor PIDs from nearest (parent) to farthest, at most [`MAX_ANCESTOR_HOPS`].
+    /// Ancestor PIDs from nearest (parent) to farthest up to PID 1.
     pub ancestor_pids: Vec<u32>,
 }
 
-/// Walk `parents` (pid -> ppid) starting from `start_pid` up to `max_hops`,
-/// returning ancestor PIDs ordered from nearest to farthest.
-pub fn ancestor_chain(start_pid: u32, parents: &HashMap<u32, u32>, max_hops: usize) -> Vec<u32> {
-    let mut chain = Vec::with_capacity(max_hops);
+/// Walk `parents` (pid -> ppid) starting from `start_pid` up to PID 1 with a
+/// visited-set cycle guard, returning ancestor PIDs ordered from nearest to farthest.
+pub fn ancestor_chain(start_pid: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(start_pid);
     let mut cur = start_pid;
-    for _ in 0..max_hops {
-        let Some(&ppid) = parents.get(&cur) else {
-            break;
-        };
-        if ppid <= 1 || ppid == cur || ppid == start_pid || chain.contains(&ppid) {
+    while let Some(&ppid) = parents.get(&cur) {
+        if ppid <= 1 || !visited.insert(ppid) {
             break;
         }
         chain.push(ppid);
@@ -343,7 +340,7 @@ pub fn probe_current_process() -> SelfProbe {
         env_slot_id: env(SLOT_ID_ENV),
         tmux,
         rex,
-        ancestor_pids: ancestor_chain(std::process::id(), &proc::parents(), MAX_ANCESTOR_HOPS),
+        ancestor_pids: ancestor_chain(std::process::id(), &proc::parents()),
     }
 }
 
@@ -643,18 +640,30 @@ mod tests {
         };
         assert!(resolve_self_with_boot(&slots, &p_none, alive, Some(0)).is_none());
 
-        // 5. `ancestor_chain` respects max_hops and terminates on PID 1 or cycles
+        // 5. `ancestor_chain` walks past 32 hops to PID 1 and terminates on PID 1 or cycles
         //    (excluding `start_pid` itself on a 2-cycle).
         let mut parents = HashMap::new();
         parents.insert(500, 400);
         parents.insert(400, 300);
         parents.insert(300, 1);
-        assert_eq!(ancestor_chain(500, &parents, 32), vec![400, 300]);
-        assert_eq!(ancestor_chain(500, &parents, 1), vec![400]);
+        assert_eq!(ancestor_chain(500, &parents), vec![400, 300]);
+
+        let mut deep = HashMap::new();
+        for pid in 2..=60u32 {
+            deep.insert(pid, pid - 1);
+        }
+        let deep_chain = ancestor_chain(60, &deep);
+        assert_eq!(
+            deep_chain.len(),
+            58,
+            "must walk deeply nested subshells beyond 32 hops"
+        );
+        assert_eq!(deep_chain.first().copied(), Some(59));
+        assert_eq!(deep_chain.last().copied(), Some(2));
 
         let mut cycle = HashMap::new();
         cycle.insert(10, 20);
         cycle.insert(20, 10);
-        assert_eq!(ancestor_chain(10, &cycle, 32), vec![20]);
+        assert_eq!(ancestor_chain(10, &cycle), vec![20]);
     }
 }

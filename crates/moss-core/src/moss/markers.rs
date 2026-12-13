@@ -153,6 +153,13 @@ pub const CONSENT_ACTIONS: &[&str] = &[
     "adopt",
     "send",
     "new",
+    "team-enroll",
+    "team-unenroll",
+    "team-parent",
+    "team-role",
+    "team-group",
+    "team-link",
+    "team-unlink",
 ];
 
 /// The one consent action that names no session: it covers every archived
@@ -206,6 +213,13 @@ pub fn yes_label(action: &str, names: &[String], chinese: bool) -> String {
         ("adopt", true) => ("移进 tmux", "、"),
         ("send", true) => ("发送给", "、"),
         ("new", true) => ("新建会话", "、"),
+        ("team-enroll", true) => ("收编", "、"),
+        ("team-unenroll", true) => ("移出编队", "、"),
+        ("team-parent", true) => ("调整上级", "、"),
+        ("team-role", true) => ("设置角色", "、"),
+        ("team-group", true) => ("设置分组", "、"),
+        ("team-link", true) => ("建立协作连线", "、"),
+        ("team-unlink", true) => ("移除协作连线", "、"),
         ("restore", false) => ("Bring back", ", "),
         ("forget", false) => ("Stop offering", ", "),
         ("end", false) => ("End", ", "),
@@ -215,6 +229,13 @@ pub fn yes_label(action: &str, names: &[String], chinese: bool) -> String {
         ("adopt", false) => ("Move into tmux", ", "),
         ("send", false) => ("Send to", ", "),
         ("new", false) => ("Start session in", ", "),
+        ("team-enroll", false) => ("Enroll", ", "),
+        ("team-unenroll", false) => ("Unenroll", ", "),
+        ("team-parent", false) => ("Reparent", ", "),
+        ("team-role", false) => ("Set role for", ", "),
+        ("team-group", false) => ("Set group for", ", "),
+        ("team-link", false) => ("Link peers for", ", "),
+        ("team-unlink", false) => ("Unlink peers for", ", "),
         (other, _) => (other, ", "),
     };
     format!("{verb} {}", names.join(sep))
@@ -688,5 +709,36 @@ mod tests {
         assert_eq!(p.buttons, ["Retry"]);
         assert_eq!(p.quick, ["today"]);
         assert!(p.text.is_empty());
+    }
+
+    #[test]
+    fn reply_markers_confirm_team_actions_and_labels() {
+        let team_actions = [
+            ("team-enroll", "收编 api", "Enroll api"),
+            ("team-unenroll", "移出编队 api", "Unenroll api"),
+            ("team-parent", "调整上级 api", "Reparent api"),
+            ("team-role", "设置角色 api", "Set role for api"),
+            ("team-group", "设置分组 api", "Set group for api"),
+            ("team-link", "建立协作连线 api", "Link peers for api"),
+            ("team-unlink", "移除协作连线 api", "Unlink peers for api"),
+        ];
+        for (action, zh_want, en_want) in team_actions {
+            assert!(
+                CONSENT_ACTIONS.contains(&action),
+                "{action} missing from CONSENT_ACTIONS"
+            );
+            let p = parse(&format!("Proceed? [[confirm: {action} api]]"));
+            assert_eq!(p.text, "Proceed?");
+            assert_eq!(
+                p.confirms,
+                vec![Confirm {
+                    action: action.to_string(),
+                    session: "api".to_string(),
+                }],
+                "failed to parse confirm for {action}"
+            );
+            assert_eq!(yes_label(action, &["api".into()], true), zh_want);
+            assert_eq!(yes_label(action, &["api".into()], false), en_want);
+        }
     }
 }

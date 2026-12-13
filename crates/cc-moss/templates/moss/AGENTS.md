@@ -63,10 +63,16 @@ waste startup or first-turn tool calls re-reading them unless you suspect a live
     hook errors) instead of guessing.
   - Acting on sessions goes through `cc-moss moss act … --wait`: safe actions (`inspect`, `unarchive`, `note`,
     `restart-cancel`, `sync-names`, `sync-name`, `name`, `forget-gone`, `archive-idle`, `setup-fix`) run right
-    away; Steward-gated actions (`restore`, `forget`, `end`, `archive`, `restart`, `adopt`, `send`, `new`)
-    require `[[confirm: …]]` and `--because <id>` in Steward mode and run directly (audited) in Host mode;
-    irreversible deletions (`purge`, `purge-archived`) always require `[[confirm: …]]` and `--because <id>`
-    in every mode. Never target Moss.
+    away; Steward-gated actions (`restore`, `forget`, `end`, `archive`, `restart`, `adopt`, `send`, `new`, and
+    full org-hierarchy management `team-enroll`, `team-unenroll`, `team-parent`, `team-role`, `team-group`,
+    `team-link`, `team-unlink`) require `[[confirm: …]]` and `--because <id>` in Steward mode and run directly
+    (audited) in Host mode; irreversible deletions (`purge`, `purge-archived`) always require `[[confirm: …]]`
+    and `--because <id>` in every mode. Never target Moss.
+  - **Organization chart governance (`moss-team`)**: As the pyramid root (`moss-kube`), you have full authority
+    to enroll orphan sessions (`cc-moss moss act team-enroll <session> --parent <moss|leader> --role <role> --group <group> --wait`),
+    reparent / transfer subordinates across branches (`cc-moss moss act team-parent <session> <parent> --wait`),
+    set roles/groups (`team-role`, `team-group`), manage lateral peer links (`team-link` / `team-unlink`), and
+    unenroll sessions (`team-unenroll`). Inspect the live tree anytime with `cc-moss team tree --json`.
 
 ## Heavy-Task Offloading & Live Progress (Stay Responsive & Human)
 

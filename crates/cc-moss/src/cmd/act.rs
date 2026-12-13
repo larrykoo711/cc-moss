@@ -138,6 +138,51 @@ pub fn expand_tilde(dir: &str) -> PathBuf {
     PathBuf::from(dir)
 }
 
+/// Extract `--wait` and `--because <id>` from trailing `moss act` arguments
+/// captured by clap's `trailing_var_arg`, leaving every action-specific flag
+/// (`--parent`, `--role`, `--group`, `--note`, `--agent`, etc.) untouched in
+/// exact order so free-text actions (`send`, `note`, `find`) are never hijacked.
+pub fn extract_control_flags(
+    action: &str,
+    raw_args: Vec<String>,
+    mut because: Option<String>,
+    mut wait: bool,
+) -> Result<(Vec<String>, Option<String>, bool)> {
+    let keeps_double_dash = matches!(action, "new" | "send" | "restore");
+    let mut out = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        i += 1;
+        if after_double_dash {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            if keeps_double_dash {
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        if arg == "--wait" {
+            wait = true;
+        } else if arg == "--because" {
+            let val = raw_args
+                .get(i)
+                .ok_or_else(|| anyhow::anyhow!("--because requires a message id"))?;
+            i += 1;
+            because = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--because=") {
+            because = Some(val.to_string());
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    Ok((out, because, wait))
+}
+
 /// Optional Slack thread callback metadata attached to `moss act new|send|restore`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DelegationMeta {
@@ -280,20 +325,9 @@ impl Action {
             "new" => parse_new(args),
             "team-enroll" => parse_team_enroll(args),
             "team-unenroll" => one(Action::TeamUnenroll),
-            "team-parent" => match args {
-                [s, p] => Ok(Action::TeamParent(s.clone(), p.clone())),
-                _ => Err("team-parent takes a session and a parent (`moss` or session)".into()),
-            },
-            "team-role" => match args {
-                [s] => Ok(Action::TeamRole(s.clone(), String::new())),
-                [s, r] => Ok(Action::TeamRole(s.clone(), r.clone())),
-                _ => Err("team-role takes a session and a role label".into()),
-            },
-            "team-group" => match args {
-                [s] => Ok(Action::TeamGroup(s.clone(), String::new())),
-                [s, g] => Ok(Action::TeamGroup(s.clone(), g.clone())),
-                _ => Err("team-group takes a session and a group label".into()),
-            },
+            "team-parent" => parse_team_parent(args),
+            "team-role" => parse_team_role(args),
+            "team-group" => parse_team_group(args),
             "team-link" => parse_team_link(args),
             "team-unlink" => match args {
                 [a, b] => Ok(Action::TeamUnlink(a.clone(), b.clone())),
@@ -570,9 +604,9 @@ fn parse_team_enroll(args: &[String]) -> Result<Action, String> {
         let arg = &args[i];
         i += 1;
         if arg == "--parent" {
-            let val = args
-                .get(i)
-                .ok_or_else(|| "team-enroll --parent requires a parent session or `moss`".to_string())?;
+            let val = args.get(i).ok_or_else(|| {
+                "team-enroll --parent requires a parent session or `moss`".to_string()
+            })?;
             i += 1;
             parent = Some(val.clone());
         } else if let Some(val) = arg.strip_prefix("--parent=") {
@@ -610,6 +644,92 @@ fn parse_team_enroll(args: &[String]) -> Result<Action, String> {
         role,
         group,
     })
+}
+
+fn parse_team_parent(args: &[String]) -> Result<Action, String> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut parent: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--parent" {
+            let val = args.get(i).ok_or_else(|| {
+                "team-parent --parent requires a parent session or `moss`".to_string()
+            })?;
+            i += 1;
+            parent = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--parent=") {
+            parent = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for team-parent"));
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    match (pos.as_slice(), parent) {
+        ([s], Some(p)) => Ok(Action::TeamParent(s.clone(), p)),
+        ([s, p], None) => Ok(Action::TeamParent(s.clone(), p.clone())),
+        _ => Err("team-parent takes a session and a parent (`moss` or session)".into()),
+    }
+}
+
+fn parse_team_role(args: &[String]) -> Result<Action, String> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut role: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--role" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| "team-role --role requires a role label".to_string())?;
+            i += 1;
+            role = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--role=") {
+            role = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for team-role"));
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    match (pos.as_slice(), role) {
+        ([s], Some(r)) => Ok(Action::TeamRole(s.clone(), r)),
+        ([s], None) => Ok(Action::TeamRole(s.clone(), String::new())),
+        ([s, r], None) => Ok(Action::TeamRole(s.clone(), r.clone())),
+        _ => Err("team-role takes a session and a role label".into()),
+    }
+}
+
+fn parse_team_group(args: &[String]) -> Result<Action, String> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut group: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--group" {
+            let val = args
+                .get(i)
+                .ok_or_else(|| "team-group --group requires a group label".to_string())?;
+            i += 1;
+            group = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--group=") {
+            group = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for team-group"));
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    match (pos.as_slice(), group) {
+        ([s], Some(g)) => Ok(Action::TeamGroup(s.clone(), g)),
+        ([s], None) => Ok(Action::TeamGroup(s.clone(), String::new())),
+        ([s, g], None) => Ok(Action::TeamGroup(s.clone(), g.clone())),
+        _ => Err("team-group takes a session and a group label".into()),
+    }
 }
 
 fn parse_team_link(args: &[String]) -> Result<Action, String> {
@@ -796,6 +916,55 @@ pub fn check(
             (_, s) => format!("it is {} now", s.as_str()),
         };
         return Check::Skip(why);
+    }
+    // Validate secondary target for 2-target `team-*` actions before consent/execution.
+    match action {
+        Action::TeamEnroll {
+            parent: Some(parent),
+            ..
+        }
+        | Action::TeamParent(_, parent) => {
+            let p = parent.trim();
+            if !p.is_empty() && !p.eq_ignore_ascii_case(moss_core::team::MOSS_ROOT_ID) {
+                let p_slot = match moss_core::restore::resolve(slots, p) {
+                    Ok(s) => s,
+                    Err(e) => return Check::Refuse(e.to_string()),
+                };
+                if !p_slot.is_moss() {
+                    if p_slot.slot_id == slot.slot_id {
+                        return Check::Refuse("a session cannot report to itself".into());
+                    }
+                    if p_slot.is_archived() || status(p_slot) == Status::Closed {
+                        return Check::Skip(format!("parent `{p}` is closed or archived"));
+                    }
+                }
+            }
+        }
+        Action::TeamLink { session_b, .. } => {
+            let slot_b = match moss_core::restore::resolve(slots, session_b) {
+                Ok(s) => s,
+                Err(e) => return Check::Refuse(e.to_string()),
+            };
+            if slot_b.is_moss() {
+                return Check::Refuse("cannot link moss-kube as a lateral peer".into());
+            }
+            if slot_b.slot_id == slot.slot_id {
+                return Check::Refuse("cannot link a session to itself".into());
+            }
+            if slot_b.is_archived() || status(slot_b) == Status::Closed {
+                return Check::Skip(format!("peer `{session_b}` is closed or archived"));
+            }
+        }
+        Action::TeamUnlink(_, session_b) => {
+            let slot_b = match moss_core::restore::resolve(slots, session_b) {
+                Ok(s) => s,
+                Err(e) => return Check::Refuse(e.to_string()),
+            };
+            if slot_b.is_moss() {
+                return Check::Refuse("cannot unlink moss-kube".into());
+            }
+        }
+        _ => {}
     }
     Check::Go(Box::new(slot.clone()))
 }
@@ -1035,11 +1204,15 @@ impl Hands {
     }
 
     fn use_consent(&self, key: &str) {
+        let path = self.consents_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let mut all = self.used_consents();
         all.push(key.to_string());
         let keep = all.len().saturating_sub(500);
         let text = all[keep..].join("\n") + "\n";
-        let _ = moss::home::write_if_changed(&self.consents_path(), &text);
+        let _ = moss::home::write_if_changed(&path, &text);
     }
 
     /// Results nobody read within an hour.
@@ -1475,9 +1648,12 @@ impl Hands {
                     sync.as_code()
                 ))
             })(),
-            Action::TeamUnenroll(_) => registry
-                .team_unenroll(&slot.slot_id, now_ms())
-                .map(|()| format!("unenrolled `{}`", slot.name.as_deref().unwrap_or(&slot.slot_id))),
+            Action::TeamUnenroll(_) => registry.team_unenroll(&slot.slot_id, now_ms()).map(|()| {
+                format!(
+                    "unenrolled `{}`",
+                    slot.name.as_deref().unwrap_or(&slot.slot_id)
+                )
+            }),
             Action::TeamParent(_, parent) => (|| -> Result<String> {
                 let parent_id = super::team::resolve_parent_id(&slots, parent)?;
                 let member = registry.team_update_member(
@@ -1497,13 +1673,8 @@ impl Hands {
                 ))
             })(),
             Action::TeamRole(_, role) => (|| -> Result<String> {
-                let member = registry.team_update_member(
-                    &slot.slot_id,
-                    None,
-                    Some(role),
-                    None,
-                    now_ms(),
-                )?;
+                let member =
+                    registry.team_update_member(&slot.slot_id, None, Some(role), None, now_ms())?;
                 let sync = super::team::sync_charter_if_idle(&self.state, &registry, &slot, false);
                 Ok(format!(
                     "updated role of `{}` to `{}` (rev {}, sync: {})",
@@ -3219,7 +3390,7 @@ mod tests {
                 &Event::Start {
                     source: StartSource::Startup,
                     session_id: format!("{name}-live-0001"),
-                    cwd: "/work/emma-studio".into(),
+                    cwd: "/work/acme-api".into(),
                     title: Some(name.into()),
                     transcript_path: None,
                 },
@@ -3228,22 +3399,38 @@ mod tests {
             .unwrap();
             w.id(name).unwrap()
         };
-        let lead_id = seed_live("em-leader");
-        let worker_id = seed_live("em-worker");
-        let peer_id = seed_live("koo-peer");
+        let lead_id = seed_live("alpha-lead");
+        let worker_id = seed_live("alpha-worker");
+        let peer_id = seed_live("beta-peer");
 
         // 1. Enroll leader under moss.
         let (out, msg) = w.act(
             "team-enroll",
-            &["em-leader", "--parent", "moss", "--role", "leader", "--group", "emma-studio"],
+            &[
+                "alpha-lead",
+                "--parent",
+                "moss",
+                "--role",
+                "leader",
+                "--group",
+                "acme-api",
+            ],
             None,
         );
         assert_eq!(out, "done", "team-enroll leader failed: {msg}");
 
-        // 2. Enroll worker under em-leader.
+        // 2. Enroll worker under alpha-lead.
         let (out, msg) = w.act(
             "team-enroll",
-            &["em-worker", "--parent", "em-leader", "--role", "worker", "--group", "emma-studio"],
+            &[
+                "alpha-worker",
+                "--parent",
+                "alpha-lead",
+                "--role",
+                "worker",
+                "--group",
+                "acme-api",
+            ],
             None,
         );
         assert_eq!(out, "done", "team-enroll worker failed: {msg}");
@@ -3251,36 +3438,222 @@ mod tests {
         // 3. Enroll peer under moss.
         let (out, msg) = w.act(
             "team-enroll",
-            &["koo-peer", "--parent", "moss", "--role", "leader", "--group", "koo-studio"],
+            &[
+                "beta-peer",
+                "--parent",
+                "moss",
+                "--role",
+                "leader",
+                "--group",
+                "acme-web",
+            ],
             None,
         );
         assert_eq!(out, "done", "team-enroll peer failed: {msg}");
 
-        // 4. Reparent worker to koo-peer, update role and group.
-        let (out, msg) = w.act("team-parent", &["em-worker", "koo-peer"], None);
+        // 4. Reparent worker to beta-peer, update role and group (including flag forms!).
+        let (out, msg) = w.act(
+            "team-parent",
+            &["alpha-worker", "--parent", "beta-peer"],
+            None,
+        );
         assert_eq!(out, "done", "team-parent failed: {msg}");
-        let (out, msg) = w.act("team-role", &["em-worker", "reviewer"], None);
+        let (out, msg) = w.act("team-role", &["alpha-worker", "--role", "reviewer"], None);
         assert_eq!(out, "done", "team-role failed: {msg}");
-        let (out, msg) = w.act("team-group", &["em-worker", "koo-studio"], None);
+        let (out, msg) = w.act("team-group", &["alpha-worker", "--group", "acme-web"], None);
         assert_eq!(out, "done", "team-group failed: {msg}");
 
         let member = w.registry().team_member(&worker_id).unwrap().unwrap();
         assert_eq!(member.parent_slot_id.as_deref(), Some(peer_id.as_str()));
         assert_eq!(member.org_role.as_deref(), Some("reviewer"));
-        assert_eq!(member.team_group.as_deref(), Some("koo-studio"));
+        assert_eq!(member.team_group.as_deref(), Some("acme-web"));
 
-        // 5. Link and unlink em-leader <-> koo-peer.
-        let (out, msg) = w.act("team-link", &["em-leader", "koo-peer", "--note", "sync"], None);
+        // 5. Link and unlink alpha-lead <-> beta-peer.
+        let (out, msg) = w.act(
+            "team-link",
+            &["alpha-lead", "beta-peer", "--note", "sync"],
+            None,
+        );
         assert_eq!(out, "done", "team-link failed: {msg}");
         assert_eq!(w.registry().team_links().unwrap().len(), 1);
-        let (out, msg) = w.act("team-unlink", &["em-leader", "koo-peer"], None);
+        let (out, msg) = w.act("team-unlink", &["alpha-lead", "beta-peer"], None);
         assert_eq!(out, "done", "team-unlink failed: {msg}");
         assert_eq!(w.registry().team_links().unwrap().len(), 0);
 
         // 6. Unenroll worker.
-        let (out, msg) = w.act("team-unenroll", &["em-worker"], None);
+        let (out, msg) = w.act("team-unenroll", &["alpha-worker"], None);
         assert_eq!(out, "done", "team-unenroll failed: {msg}");
-        assert!(!w.registry().team_member(&worker_id).unwrap().unwrap().enrolled);
-        assert!(w.registry().team_member(&lead_id).unwrap().unwrap().enrolled);
+        assert!(
+            !w.registry()
+                .team_member(&worker_id)
+                .unwrap()
+                .unwrap()
+                .enrolled
+        );
+        assert!(
+            w.registry()
+                .team_member(&lead_id)
+                .unwrap()
+                .unwrap()
+                .enrolled
+        );
+    }
+
+    #[test]
+    fn steward_mode_team_act_requires_consent_rejects_moss_peer_and_preserves_send_flags() {
+        let w = World::in_mode(MossMode::Steward);
+        let seed_live = |name: &str| -> String {
+            use moss_core::event::{Context, Event, StartSource};
+            let mut r = w.registry();
+            let ctx = Context {
+                pid: None,
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now_ms(),
+            };
+            r.apply(
+                &Event::Start {
+                    source: StartSource::Startup,
+                    session_id: format!("{name}-st-0001"),
+                    cwd: "/work/acme-api".into(),
+                    title: Some(name.into()),
+                    transcript_path: None,
+                },
+                &ctx,
+            )
+            .unwrap();
+            w.id(name).unwrap()
+        };
+        let a_id = seed_live("alpha");
+        let _b_id = seed_live("beta");
+
+        // 1. Steward mode refuses `team-enroll` without `--because`.
+        let (denied, _) = w.act("team-enroll", &["alpha", "--role", "leader"], None);
+        assert_eq!(denied, "refused");
+
+        // 2. With valid `--because` matching the proposal, `team-enroll` succeeds once and cannot replay.
+        let yes = moss_core::moss::markers::yes_label("team-enroll", &["alpha".into()], false);
+        let because_id = w.asked("team-enroll", &[&a_id], &yes, &yes);
+        let (ok, msg) = w.act(
+            "team-enroll",
+            &["alpha", "--role", "leader"],
+            Some(&because_id),
+        );
+        assert_eq!(ok, "done", "{msg}");
+        let (replay, _) = w.act(
+            "team-enroll",
+            &["alpha", "--role", "worker"],
+            Some(&because_id),
+        );
+        assert_eq!(replay, "refused", "used Steward consent must not replay");
+
+        // 3. `team-link` and `team-unlink` refuse Moss as secondary target in `check()`.
+        let mut moss_s = slot("m", "Moss", Some("moss"));
+        moss_s.status = Status::Running;
+        let mut a_s = slot("a", "alpha", None);
+        a_s.status = Status::Running;
+        let slots = vec![moss_s, a_s];
+        assert!(matches!(
+            check(
+                &Action::TeamLink {
+                    session_a: "alpha".into(),
+                    session_b: "Moss".into(),
+                    note: None,
+                },
+                &slots,
+                &as_recorded,
+                &|_| false,
+            ),
+            Check::Refuse(_)
+        ));
+        assert!(matches!(
+            check(
+                &Action::TeamUnlink("alpha".into(), "Moss".into()),
+                &slots,
+                &as_recorded,
+                &|_| false,
+            ),
+            Check::Refuse(_)
+        ));
+
+        // 4. `extract_control_flags` never hijacks `--role` / `--parent` / `--note` inside `send`.
+        let (clean, bec, wait) = extract_control_flags(
+            "send",
+            vec![
+                "alpha".into(),
+                "fix".into(),
+                "--role".into(),
+                "bug".into(),
+                "--note".into(),
+                "urgent".into(),
+                "--because".into(),
+                "y1".into(),
+                "--wait".into(),
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bec.as_deref(), Some("y1"));
+        assert!(wait);
+        assert_eq!(
+            Action::parse("send", &clean),
+            Ok(Action::Send(
+                "alpha".into(),
+                "fix --role bug --note urgent".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn claude_md_and_agents_md_list_identical_moss_act_actions() {
+        let claude = include_str!("../../templates/moss/CLAUDE.md");
+        let agents = include_str!("../../templates/moss/AGENTS.md");
+        let canonical_actions = [
+            "inspect",
+            "unarchive",
+            "note",
+            "restart-cancel",
+            "sync-names",
+            "sync-name",
+            "name",
+            "forget-gone",
+            "archive-idle",
+            "setup-fix",
+            "restore",
+            "forget",
+            "end",
+            "archive",
+            "restart",
+            "adopt",
+            "send",
+            "new",
+            "team-enroll",
+            "team-unenroll",
+            "team-parent",
+            "team-role",
+            "team-group",
+            "team-link",
+            "team-unlink",
+            "purge",
+            "purge-archived",
+        ];
+        for action in canonical_actions {
+            let needle = format!("`{action}`");
+            assert!(
+                claude.contains(&needle),
+                "CLAUDE.md missing moss act action {needle}"
+            );
+            assert!(
+                agents.contains(&needle),
+                "AGENTS.md missing moss act action {needle}"
+            );
+        }
+        assert!(
+            agents.contains("Organization chart governance (`moss-team`)"),
+            "AGENTS.md missing moss-team governance section"
+        );
     }
 }

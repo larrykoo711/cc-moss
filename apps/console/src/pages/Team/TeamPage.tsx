@@ -241,8 +241,8 @@ export function TeamPage({
   )
 
   const handleEnrollSelected = useCallback(
-    async (slotIds: string[]) => {
-      if (slotIds.length === 0) return
+    async (slotIds: string[]): Promise<boolean> => {
+      if (slotIds.length === 0) return false
 
       setMutating(true)
       setEnrollingSlotIds(new Set(slotIds))
@@ -255,11 +255,13 @@ export function TeamPage({
         await loadTopology({ silent: true })
         if (failed === 0) {
           toast.success(`已收编所选的 ${succeeded} 个游离会话`)
-        } else {
-          toast.warning(`已收编 ${succeeded} 个会话，${failed} 个失败`)
+          return true
         }
+        toast.warning(`已收编 ${succeeded} 个会话，${failed} 个失败`)
+        return false
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '批量收编失败')
+        return false
       } finally {
         if (mountedRef.current) {
           setMutating(false)
@@ -317,14 +319,16 @@ export function TeamPage({
       to_slot_id: string
       kind?: 'peer' | 'collaborates_with'
       note?: string | null
-    }) => {
+    }): Promise<boolean> => {
       setMutating(true)
       try {
         const res = await api.teamAddLink(payload)
         await syncAfterMutation(res)
         toast.success('已建立平级协作连线')
+        return true
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '添加平级协作失败')
+        return false
       } finally {
         if (mountedRef.current) setMutating(false)
       }
@@ -554,7 +558,7 @@ export function TeamPage({
 
     if (topologyLoading && !topology) {
       return (
-        <div className="flex min-h-[560px] flex-1 flex-col gap-3">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
           <div className="larry-shimmer flex-1 rounded-[var(--r-panel)]" />
         </div>

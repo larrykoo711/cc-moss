@@ -5,14 +5,34 @@
 
 use std::path::Path;
 
+use moss_core::config::Config;
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, rfc3339};
+use moss_core::slot::{now_ms, rfc3339, Slot, Status};
 use moss_core::team::{LinkKind, MOSS_ROOT_ID};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{WebContext, WebResponse};
+
+/// Normalize a parent alias (`""`, `"moss"`, `"__moss__"`, case-insensitive) to `MOSS_ROOT_ID`.
+fn normalize_parent_alias(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(MOSS_ROOT_ID)
+        || trimmed.eq_ignore_ascii_case("__moss__")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn is_active_non_moss_slot(slot: &Slot) -> bool {
+    !slot.is_moss()
+        && !slot.is_archived()
+        && crate::reconcile::slot_effective_status(slot) != Status::Closed
+}
 
 /// `GET /api/v1/team/topology`
 pub fn handle_team_topology(ctx: &WebContext) -> WebResponse {
@@ -67,15 +87,29 @@ pub fn handle_team_enroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
             "moss-kube is the org root and cannot be enrolled as a subordinate",
         );
     }
+    if !is_active_non_moss_slot(slot) {
+        return ctx.json_error(
+            400,
+            "invalid_slot_id",
+            &format!("session `{slot_id}` is closed or archived and cannot be enrolled"),
+        );
+    }
 
-    let parent_id = match input.parent_slot_id.as_deref().map(str::trim) {
-        None | Some("") | Some("moss") => MOSS_ROOT_ID.to_string(),
+    let parent_id = match input
+        .parent_slot_id
+        .as_deref()
+        .and_then(normalize_parent_alias)
+    {
+        None => MOSS_ROOT_ID.to_string(),
         Some(other) => {
-            if !slots.iter().any(|s| s.slot_id == other && !s.is_moss()) {
+            if !slots
+                .iter()
+                .any(|s| s.slot_id == other && is_active_non_moss_slot(s))
+            {
                 return ctx.json_error(
                     400,
                     "invalid_parent",
-                    &format!("parent session `{other}` not found"),
+                    &format!("parent session `{other}` not found or is not active"),
                 );
             }
             other.to_string()
@@ -108,10 +142,17 @@ pub fn handle_team_enroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
         format!("已收编会话 {slot_id} 至上级 {parent_id}"),
     );
 
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
     let sync = if input.notify == Some(false) {
-        crate::cmd::team::SyncOutcome::SkippedNotRunning
+        crate::cmd::team::SyncOutcome::SkippedNotifyOff
     } else {
-        crate::cmd::team::sync_charter_if_idle(&ctx.state_dir, &registry, slot, input.notify == Some(true))
+        crate::cmd::team::sync_charter_if_idle_with_config(
+            &ctx.state_dir,
+            &cfg,
+            &registry,
+            slot,
+            input.notify == Some(true),
+        )
     };
 
     ctx.json_ok(json!({
@@ -145,6 +186,17 @@ pub fn handle_team_unenroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Ok(r) => r,
         Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
     };
+    let slots = registry.slots().unwrap_or_default();
+    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id) else {
+        return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
+    };
+    if slot.is_moss() {
+        return ctx.json_error(
+            400,
+            "invalid_slot_id",
+            "moss-kube is the org root and cannot be unenrolled",
+        );
+    }
     if let Err(e) = registry.team_unenroll(slot_id, now_ms()) {
         return ctx.json_error(400, "unenroll_failed", &format!("{e:#}"));
     }
@@ -200,32 +252,37 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
     };
     let slots = registry.slots().unwrap_or_default();
-    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id && !s.is_moss()) else {
+    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id) else {
         return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
     };
+    if !is_active_non_moss_slot(slot) {
+        return ctx.json_error(
+            400,
+            "invalid_slot_id",
+            &format!("session `{slot_id}` is Moss, closed, or archived"),
+        );
+    }
     let prev_member = registry.team_member(slot_id).ok().flatten();
 
     let validated_parent = match input.parent_slot_id {
         None => None,
         Some(None) => Some(MOSS_ROOT_ID.to_string()),
-        Some(Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case(MOSS_ROOT_ID)
-                || trimmed.eq_ignore_ascii_case("__moss__")
-            {
-                Some(MOSS_ROOT_ID.to_string())
-            } else {
-                if !slots.iter().any(|s| s.slot_id == trimmed && !s.is_moss()) {
+        Some(Some(raw)) => match normalize_parent_alias(&raw) {
+            None => Some(MOSS_ROOT_ID.to_string()),
+            Some(trimmed) => {
+                if !slots
+                    .iter()
+                    .any(|s| s.slot_id == trimmed && is_active_non_moss_slot(s))
+                {
                     return ctx.json_error(
                         400,
                         "invalid_parent",
-                        &format!("parent session `{trimmed}` not found"),
+                        &format!("parent session `{trimmed}` not found or is not active"),
                     );
                 }
                 Some(trimmed.to_string())
             }
-        }
+        },
     };
     let next_role = input.org_role.map(|opt| opt.unwrap_or_default());
     let next_group = input.team_group.map(|opt| opt.unwrap_or_default());
@@ -241,12 +298,21 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Err(e) => return ctx.json_error(400, "update_failed", &format!("{e:#}")),
     };
 
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
     let core_changed = prev_member
         .as_ref()
         .map(|p| p.parent_slot_id != member.parent_slot_id || p.org_role != member.org_role)
         .unwrap_or(true);
     let sync = if core_changed {
-        crate::cmd::team::sync_charter_if_idle(&ctx.state_dir, &registry, slot, false)
+        crate::cmd::team::sync_charter_if_idle_with_config(
+            &ctx.state_dir,
+            &cfg,
+            &registry,
+            slot,
+            false,
+        )
+    } else if member.needs_injection() {
+        crate::cmd::team::SyncOutcome::PendingNextTurn
     } else {
         crate::cmd::team::SyncOutcome::AlreadySynced
     };
@@ -298,8 +364,10 @@ pub fn handle_team_sync(ctx: &WebContext, body: &[u8]) -> WebResponse {
     let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id && !s.is_moss()) else {
         return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
     };
-    let outcome = crate::cmd::team::sync_charter_if_idle(
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let outcome = crate::cmd::team::sync_charter_if_idle_with_config(
         &ctx.state_dir,
+        &cfg,
         &registry,
         slot,
         input.force == Some(true),
@@ -354,13 +422,25 @@ pub fn handle_team_links_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
     };
     let slots = registry.slots().unwrap_or_default();
-    if !slots.iter().any(|s| s.slot_id == from && !s.is_moss())
-        || !slots.iter().any(|s| s.slot_id == to && !s.is_moss())
-    {
+    let Some(from_slot) = slots.iter().find(|s| s.slot_id == from) else {
         return ctx.json_error(
             404,
             "not_found",
             "both from_slot_id and to_slot_id must reference existing sessions",
+        );
+    };
+    let Some(to_slot) = slots.iter().find(|s| s.slot_id == to) else {
+        return ctx.json_error(
+            404,
+            "not_found",
+            "both from_slot_id and to_slot_id must reference existing sessions",
+        );
+    };
+    if !is_active_non_moss_slot(from_slot) || !is_active_non_moss_slot(to_slot) {
+        return ctx.json_error(
+            400,
+            "invalid_link",
+            "both from_slot_id and to_slot_id must reference active non-Moss sessions",
         );
     }
 
@@ -642,5 +722,111 @@ mod tests {
         assert!(audit.contains("team.link_add"));
         assert!(audit.contains("team.link_remove"));
         assert!(audit.contains("team.unenroll"));
+    }
+
+    #[test]
+    fn team_api_sync_moss_alias_notify_off_group_patch_and_unenroll_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let mut reg = Registry::open(&dir.path().join("registry.db")).unwrap();
+        let slot_a = seed_slot(&mut reg, "s-a", "alpha");
+        let slot_b = seed_slot(&mut reg, "s-b", "beta");
+        let moss_id = seed_slot(&mut reg, "s-moss", "Moss");
+        reg.set_role(&moss_id, moss_core::moss::ROLE).unwrap();
+        drop(reg);
+
+        // 1. Enroll with `__moss__` alias and `notify: false` -> `notify_disabled`, NOT `not_running`.
+        let r_en = handle_team_enroll(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_a,
+                "parent_slot_id": "__moss__",
+                "org_role": "leader",
+                "team_group": "core",
+                "notify": false
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_en.status, 200);
+        let en_body: Value = serde_json::from_slice(&r_en.body).unwrap();
+        assert_eq!(en_body["member"]["parent_slot_id"], MOSS_ROOT_ID);
+        assert_eq!(en_body["sync_status"], "notify_disabled");
+
+        // 2. Patch `team_group` only -> returns `pending_next_turn` instead of lying `already_synced`.
+        let r_grp = handle_team_member_patch(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_a,
+                "team_group": "platform"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_grp.status, 200);
+        let grp_body: Value = serde_json::from_slice(&r_grp.body).unwrap();
+        assert_eq!(grp_body["sync_status"], "pending_next_turn");
+
+        // 3. Patch `parent_slot_id` via `__moss__` alias works identically.
+        let r_p = handle_team_member_patch(
+            &ctx,
+            serde_json::to_vec(&json!({
+                "slot_id": slot_a,
+                "parent_slot_id": "__MOSS__"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(r_p.status, 200);
+        let p_body: Value = serde_json::from_slice(&r_p.body).unwrap();
+        assert_eq!(p_body["member"]["parent_slot_id"], MOSS_ROOT_ID);
+
+        // 4. POST /api/v1/team/sync returns structured status (`not_running` for non-live slot,
+        //    `unenrolled` for unenrolled slot, 404 for nonexistent/Moss).
+        let r_sync_a = handle_team_sync(
+            &ctx,
+            serde_json::to_vec(&json!({ "slot_id": slot_a, "force": true }))
+                .unwrap()
+                .as_slice(),
+        );
+        assert_eq!(r_sync_a.status, 200);
+        let sync_a: Value = serde_json::from_slice(&r_sync_a.body).unwrap();
+        assert_eq!(sync_a["synced"], false);
+        assert_eq!(sync_a["sync_status"], "not_running");
+
+        let r_sync_b = handle_team_sync(
+            &ctx,
+            serde_json::to_vec(&json!({ "slot_id": slot_b }))
+                .unwrap()
+                .as_slice(),
+        );
+        assert_eq!(r_sync_b.status, 200);
+        let sync_b: Value = serde_json::from_slice(&r_sync_b.body).unwrap();
+        assert_eq!(sync_b["sync_status"], "unenrolled");
+
+        let r_sync_missing = handle_team_sync(
+            &ctx,
+            serde_json::to_vec(&json!({ "slot_id": "01DOESNOTEXIST" }))
+                .unwrap()
+                .as_slice(),
+        );
+        assert_eq!(r_sync_missing.status, 404);
+
+        // 5. Unenroll rejects nonexistent (404) and Moss (400) instead of returning 200 OK.
+        let r_un_missing = handle_team_unenroll(
+            &ctx,
+            serde_json::to_vec(&json!({ "slot_id": "01DOESNOTEXIST" }))
+                .unwrap()
+                .as_slice(),
+        );
+        assert_eq!(r_un_missing.status, 404);
+
+        let r_un_moss = handle_team_unenroll(
+            &ctx,
+            serde_json::to_vec(&json!({ "slot_id": moss_id }))
+                .unwrap()
+                .as_slice(),
+        );
+        assert_eq!(r_un_moss.status, 400);
     }
 }

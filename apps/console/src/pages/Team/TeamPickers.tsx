@@ -8,7 +8,7 @@ import {
 } from '@remixicon/react'
 import { Command } from 'cmdk'
 import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { isComposingKey, StatusPill } from '../../components/larry-ui'
@@ -89,7 +89,7 @@ export function SessionPicker({
   }
 
   return (
-    <PopoverPrimitive.Root open={open} onOpenChange={handleOpenChange}>
+    <PopoverPrimitive.Root modal open={open} onOpenChange={handleOpenChange}>
       <PopoverPrimitive.Trigger asChild>
         <button
           type="button"
@@ -245,38 +245,57 @@ export function GroupPicker({
     if (!next) setQuery('')
   }
 
+  const canClear = trimmedValue.length > 0 && !disabled
+
   return (
-    <PopoverPrimitive.Root open={open} onOpenChange={handleOpenChange}>
-      <PopoverPrimitive.Trigger asChild>
-        <button
-          type="button"
-          role="combobox"
-          aria-expanded={open}
-          aria-label={ariaLabel}
-          disabled={disabled}
-          data-slot="team-group-picker-trigger"
-          className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-left text-xs text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft/25 focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/25 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
-            <span className="flex min-w-0 items-center gap-2">
-              <RiFolder3Line className="size-3.5 shrink-0 text-moss" aria-hidden="true" />
-              {trimmedValue ? (
-                <span className="truncate font-mono font-medium text-foreground">
-                  {trimmedValue}
+    <PopoverPrimitive.Root modal open={open} onOpenChange={handleOpenChange}>
+      <div className="relative flex w-full items-center">
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            type="button"
+            role="combobox"
+            aria-expanded={open}
+            aria-label={ariaLabel}
+            disabled={disabled}
+            data-slot="team-group-picker-trigger"
+            className={[
+              'flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control)] border border-border-control bg-input-surface pl-2.5 text-left text-xs text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft/25 focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/25 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+              canClear ? 'pr-8' : 'pr-2.5',
+            ].join(' ')}
+          >
+            <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-2">
+                <RiFolder3Line className="size-3.5 shrink-0 text-moss" aria-hidden="true" />
+                {trimmedValue ? (
+                  <span className="truncate font-mono font-medium text-foreground">
+                    {trimmedValue}
+                  </span>
+                ) : (
+                  <span className="truncate text-muted-foreground">直属 / 不分组</span>
+                )}
+              </span>
+              {selectedMeta && (
+                <span className="shrink-0 rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+                  {selectedMeta.sessionCount} 个会话
                 </span>
-              ) : (
-                <span className="truncate text-muted-foreground">选择工作小组…</span>
               )}
             </span>
-            {selectedMeta && (
-              <span className="shrink-0 rounded-full border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
-                {selectedMeta.sessionCount} 个会话
-              </span>
+            {!canClear && (
+              <RiArrowDownSLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             )}
-          </span>
-          <RiArrowDownSLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        </button>
-      </PopoverPrimitive.Trigger>
+          </button>
+        </PopoverPrimitive.Trigger>
+        {canClear && (
+          <button
+            type="button"
+            aria-label="清除工作小组"
+            onClick={() => onValueChange('')}
+            className="absolute right-2 inline-flex size-5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+          >
+            <RiCloseLine className="size-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
 
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
@@ -310,6 +329,23 @@ export function GroupPicker({
             </div>
 
             <Command.List className="max-h-64 overflow-y-auto overscroll-contain p-1">
+              <Command.Item
+                value="__none__ 直属 不分组 无分组 清空"
+                onSelect={() => {
+                  onValueChange('')
+                  handleOpenChange(false)
+                }}
+                className="mb-1 flex cursor-pointer items-center justify-between gap-2 rounded-[var(--r-control-sm)] border-b border-border/60 px-2.5 py-2 text-xs text-popover-foreground outline-none select-none data-[selected=true]:bg-primary-soft/80 data-[selected=true]:text-primary-ink"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <RiCloseLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="truncate font-medium text-muted-foreground">直属 / 不分组</span>
+                </span>
+                <span className="inline-flex w-3.5 shrink-0 justify-center text-primary">
+                  {!trimmedValue && <RiCheckLine className="size-3.5" aria-hidden="true" />}
+                </span>
+              </Command.Item>
+
               {options.map((g) => {
                 const isSelected = g.name.toLowerCase() === trimmedValue.toLowerCase()
                 return (
@@ -382,9 +418,41 @@ export function RolePillSwitch({
   onValueChange,
   disabled = false,
 }: Readonly<RolePillSwitchProps>) {
-  const normalized = value.trim().toLowerCase()
+  const trimmed = value.trim()
+  const normalized = trimmed.toLowerCase()
   const isCustom =
     normalized.length > 0 && !PRESET_ROLE_OPTIONS.some((r) => r.value === normalized)
+
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const allValues = useMemo(
+    () => (isCustom ? [...PRESET_ROLE_OPTIONS.map((r) => r.value), trimmed] : PRESET_ROLE_OPTIONS.map((r) => r.value)),
+    [isCustom, trimmed],
+  )
+  const activeIndex = useMemo(() => {
+    if (isCustom) return PRESET_ROLE_OPTIONS.length
+    const idx = PRESET_ROLE_OPTIONS.findIndex((r) => r.value === normalized)
+    return idx >= 0 ? idx : 0
+  }, [isCustom, normalized])
+
+  const handleRadioKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (disabled) return
+    const total = allValues.length
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % total
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + total) % total
+    } else if (e.key === 'Home') {
+      nextIdx = 0
+    } else if (e.key === 'End') {
+      nextIdx = total - 1
+    }
+    if (nextIdx !== null) {
+      e.preventDefault()
+      onValueChange(allValues[nextIdx]!)
+      buttonRefs.current[nextIdx]?.focus()
+    }
+  }
 
   return (
     <div
@@ -393,18 +461,23 @@ export function RolePillSwitch({
       data-slot="team-role-pill-switch"
       className="flex flex-wrap gap-1.5 rounded-[var(--r-control)] border border-border bg-surface-stage/85 p-1"
     >
-      {PRESET_ROLE_OPTIONS.map((choice) => {
-        const active = normalized === choice.value
+      {PRESET_ROLE_OPTIONS.map((choice, idx) => {
+        const active = !isCustom && normalized === choice.value
         return (
           <button
             key={choice.value || '__none__'}
+            ref={(el) => {
+              buttonRefs.current[idx] = el
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={idx === activeIndex ? 0 : -1}
             disabled={disabled}
             onClick={() => onValueChange(choice.value)}
+            onKeyDown={(e) => handleRadioKeyDown(e, idx)}
             className={[
-              'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+              'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50',
               active
                 ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 font-semibold'
                 : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
@@ -419,14 +492,19 @@ export function RolePillSwitch({
       })}
       {isCustom && (
         <button
+          ref={(el) => {
+            buttonRefs.current[PRESET_ROLE_OPTIONS.length] = el
+          }}
           type="button"
           role="radio"
           aria-checked
+          tabIndex={activeIndex === PRESET_ROLE_OPTIONS.length ? 0 : -1}
           disabled={disabled}
-          onClick={() => onValueChange(value.trim())}
-          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-card px-2.5 text-[11.5px] font-semibold text-primary-ink shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80"
+          onClick={() => onValueChange(trimmed)}
+          onKeyDown={(e) => handleRadioKeyDown(e, PRESET_ROLE_OPTIONS.length)}
+          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-card px-2.5 text-[11.5px] font-semibold text-primary-ink shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
         >
-          <span>{value.trim()}</span>
+          <span>{trimmed}</span>
         </button>
       )}
     </div>

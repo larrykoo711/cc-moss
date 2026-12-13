@@ -127,10 +127,18 @@ When the user asks what is wrong with a session, or asks you to operate on one:
   - `cc-moss moss act unarchive <session> --wait` — bring an archived session back into the list
   - `cc-moss moss act note <session> <text> --wait` — update a session's note (single line, max 240 chars)
   - `cc-moss moss act restart-cancel <session> --wait` — cancel a queued restart
-- **Confirmation-gated actions (Steward mode: MUST ask with `[[confirm: …]]` and pass `--because <id>`):**
+- **Confirmation-gated actions (Steward mode: MUST ask with `[[confirm: <action> <session>]]` and pass `--because <id>`; Host mode: runs directly & audited):**
   - `cc-moss moss act restart <session> --because <id> --wait` — restart a running tmux session in place
   - `cc-moss moss act adopt <session> --because <id> --wait` — move a non-tmux session into tmux
   - `cc-moss moss act send <session> <text> --because <id> --wait` — send text to a running tmux session (max 1000 chars, no control characters)
   - `cc-moss moss act new <dir> [--agent claude|agy] [--name <name>] --because <id> --wait` — start a new detached session in a valid project directory
-  - Plus `restore`, `forget`, `end`, `archive`, `purge`, `purge-archived` (see `moss-doctor`).
+  - Organization chart (`moss-team`) governance:
+    - `cc-moss moss act team-enroll <session> [--parent <moss|slot>] [--role <role>] [--group <group>] --because <id> --wait` — enroll a session into `moss-team`
+    - `cc-moss moss act team-unenroll <session> --because <id> --wait` — move a session out of `moss-team` to the unmanaged pool
+    - `cc-moss moss act team-parent <session> <moss|parent> --because <id> --wait` — reparent / transfer an enrolled session
+    - `cc-moss moss act team-role <session> [role] --because <id> --wait` — set or clear an enrolled session's org role
+    - `cc-moss moss act team-group <session> [group] --because <id> --wait` — set or clear an enrolled session's squad/project group
+    - `cc-moss moss act team-link <session_a> <session_b> [--note <text>] --because <id> --wait` — create a lateral peer link between two enrolled sessions
+    - `cc-moss moss act team-unlink <session_a> <session_b> --because <id> --wait` — remove a lateral peer link
+  - Plus `restore`, `forget`, `end`, `archive`, and always-gated deletions `purge`, `purge-archived` (see `moss-doctor`).
 - Never target Moss itself; the daemon refuses every action on Moss.

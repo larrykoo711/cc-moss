@@ -10,6 +10,9 @@ public struct WaitingRow: Equatable, Identifiable, Sendable {
         case permission(tool: String, detail: String)
         /// A question: its text, and its answers when one click can send one.
         case question(text: String, options: [String])
+        /// Terminal-fallback attention (timed-out/askless permission or question,
+        /// or a non-tmux session that cannot receive direct replies here).
+        case terminalAttention(kind: String, detail: String?)
         /// Its turn is over and it waits for you to type.
         case input
     }
@@ -45,9 +48,19 @@ public struct WaitingRow: Equatable, Identifiable, Sendable {
     /// The row's second line, in plain words.
     public var line: String {
         switch want {
-        case let .permission(tool, detail): detail.isEmpty ? tool : "\(tool) · \(detail)"
-        case let .question(text, _): text
-        case .input: L.t("Waiting for your reply", "等你回话")
+        case let .permission(tool, detail):
+            return detail.isEmpty ? tool : "\(tool) · \(detail)"
+        case let .question(text, _):
+            return text
+        case let .terminalAttention(kind, detail):
+            if let detail, !detail.isEmpty { return detail }
+            switch kind {
+            case "permission": return L.t("Waiting in terminal for your OK", "在终端等你同意")
+            case "question": return L.t("Waiting in terminal for your answer", "在终端等你回答")
+            default: return L.t("Waiting in its terminal", "在原终端等你处理")
+            }
+        case .input:
+            return L.t("Waiting for your reply", "等你回话")
         }
     }
 }
@@ -73,13 +86,12 @@ public enum WaitingCard {
         }
         let asking = Set(rows.map(\.id))
         rows += replies.filter { !asking.contains($0.id) }.map { s in
-            let rowWant: WaitingRow.Want = switch s.attention {
-            case "permission":
-                .permission(tool: L.t("Terminal prompt", "终端确认"), detail: L.t("Waiting in terminal", "在终端等你同意"))
-            case "question":
-                .question(text: L.t("Waiting in terminal for your answer", "在终端等你回答"), options: [])
-            default:
-                .input
+            let att = s.effectiveAttention
+            let rowWant: WaitingRow.Want
+            if att == "permission" || att == "question" || !Message.allowed(s) {
+                rowWant = .terminalAttention(kind: att ?? "input", detail: s.activity?.detail)
+            } else {
+                rowWant = .input
             }
             return WaitingRow(id: s.id, session: s, title: s.title, item: .reply(s.id), want: rowWant, more: 0, since: s.lastActiveAt)
         }

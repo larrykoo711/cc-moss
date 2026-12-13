@@ -473,7 +473,12 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         true,
         Some(&away)
     ));
-    assert!(blockkit::should_forward_ask(&cfg, MossMode::Host, true, None));
+    assert!(blockkit::should_forward_ask(
+        &cfg,
+        MossMode::Host,
+        true,
+        None
+    ));
 
     let mk = |id: &str| NewAsk {
         id: id.into(),
@@ -1182,7 +1187,8 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(inbox::waiting(&moss_home).len(), 1);
 
-    // Append Moss's reply to chat.jsonl and verify daemon posts it back to the Slack thread!
+    // Append Moss's reply to chat.jsonl and verify daemon posts it back top-level to the Owner DM
+    // (top-level DMs omit `thread_ts` so 1:1 conversations flow naturally instead of forced threads).
     let reply_line = chat::Line {
         reply_to: Some(queued_msg_id),
         ..chat::Line::message(
@@ -1202,7 +1208,7 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
             let v: Value = serde_json::from_str(&r.body).unwrap();
             v["text"] == "All 3 sessions are healthy."
                 && v["channel"] == DM_CHANNEL_ID
-                && v["thread_ts"] == "1700000099.000100"
+                && v.get("thread_ts").is_none_or(Value::is_null)
                 && v["unfurl_links"] == false
                 && v["unfurl_media"] == false
         })

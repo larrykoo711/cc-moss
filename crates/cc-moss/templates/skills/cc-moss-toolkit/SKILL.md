@@ -13,6 +13,7 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 1. **Never run raw `tmux kill-session` on a `cc-moss` session.** Always use `cc-moss end <name>` (or `cc-moss end --archive <name> --json`) so the registry marks `closed-by-user` before teardown and cleans up SIGHUP-ignoring children (such as `agy`).
 2. **Never end Moss itself.** Use `cc-moss moss stop` / `restart` only when explicitly asked by the user.
 3. **Only touch sessions you own** (or those the user explicitly asked you to act on).
+4. **Follow pyramid governance (`moss-team`)**: same-workspace `cc-moss new` auto-attaches under you (cross-workspace defaults to `moss-kube`); manage only your own strict descendants, never enroll orphans yourself, and use `cc-moss team transfer <subordinate> --to <target> --reason "..."` for cross-branch handoffs.
 
 ## Quick Commands
 
@@ -20,7 +21,9 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 |---|---|
 | Identify current managed session | `cc-moss whoami --json` |
 | List active & interrupted sessions | `cc-moss ls --json` (`--all` / `--archived`) |
-| Start a new worker session | `cc-moss new <name> -C <dir> --agent <claude\|agy> --detach --json` |
+| Start a new worker session | `cc-moss new <name> -C <dir> --agent <claude\|agy> [--parent <moss\|slot>] [--role <r>] [--group <g>] [--peer <slot>] --detach --json` |
+| Inspect org chart & own team placement | `cc-moss team tree --json` · `cc-moss team whoami --json` |
+| Manage subordinates & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink}` |
 | Send text to a running session | `cc-moss send <name> -- "<text>"` |
 | Wait for idle / stopped / attention | `cc-moss wait <name> --until idle --timeout 5m --json` |
 | Stream live session events | `cc-moss events --follow --slot <name> --json` |

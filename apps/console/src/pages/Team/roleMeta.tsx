@@ -18,6 +18,8 @@ export interface RoleVisualMeta {
   chipClass: string
   /** Small circular corner emblem fill on Agent avatar tiles in topology & drawer header. */
   emblemBg: string
+  /** High-contrast icon color inside the circular corner emblem. */
+  emblemFg: string
   /** Semantic icon tint when selected in the RolePillSwitch. */
   activeIconClass: string
   renderIcon: (className?: string) => ReactNode
@@ -29,7 +31,8 @@ const ROLE_VISUALS: Record<PresetRoleKey, RoleVisualMeta> = {
     value: 'leader',
     label: 'Leader',
     chipClass: 'border-indigo-border bg-indigo-soft text-indigo-ink',
-    emblemBg: '#4F6EF7',
+    emblemBg: 'var(--squad-indigo-accent, #4F6EF7)',
+    emblemFg: 'var(--squad-indigo-badge-fg, #FFFFFF)',
     activeIconClass: 'text-indigo-ink',
     renderIcon: (cls = 'size-3') => <RiVipCrownFill className={cls} aria-hidden="true" />,
   },
@@ -38,17 +41,19 @@ const ROLE_VISUALS: Record<PresetRoleKey, RoleVisualMeta> = {
     value: 'worker',
     label: 'Worker',
     chipClass: 'border-primary-border/75 bg-primary-soft/75 text-primary-ink',
-    emblemBg: '#EA580C',
-    activeIconClass: 'text-primary',
+    emblemBg: 'var(--status-orange, #EA580C)',
+    emblemFg: '#FFFFFF',
+    activeIconClass: 'text-primary-ink',
     renderIcon: (cls = 'size-3') => <RiCodeSSlashLine className={cls} aria-hidden="true" />,
   },
   reviewer: {
     key: 'reviewer',
     value: 'reviewer',
     label: 'Reviewer',
-    chipClass: 'border-[#0284C7]/30 bg-[#0284C7]/10 text-[#0369A1] dark:text-[#38BDF8]',
-    emblemBg: '#0284C7',
-    activeIconClass: 'text-[#0284C7]',
+    chipClass: 'border-sky-600/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/35 dark:bg-sky-400/15 dark:text-sky-300',
+    emblemBg: 'var(--squad-sky-accent, #0284C7)',
+    emblemFg: 'var(--squad-sky-badge-fg, #FFFFFF)',
+    activeIconClass: 'text-sky-700 dark:text-sky-300',
     renderIcon: (cls = 'size-3') => <RiSearchEyeLine className={cls} aria-hidden="true" />,
   },
   watchdog: {
@@ -56,7 +61,8 @@ const ROLE_VISUALS: Record<PresetRoleKey, RoleVisualMeta> = {
     value: 'watchdog',
     label: 'Watchdog',
     chipClass: 'border-moss-border bg-moss-soft text-moss-ink',
-    emblemBg: '#0D9488',
+    emblemBg: 'var(--squad-teal-accent, #0D9488)',
+    emblemFg: 'var(--squad-teal-badge-fg, #FFFFFF)',
     activeIconClass: 'text-moss-ink',
     renderIcon: (cls = 'size-3') => <RiHeartPulseLine className={cls} aria-hidden="true" />,
   },
@@ -73,6 +79,7 @@ export const PRESET_ROLE_OPTIONS: readonly RoleVisualMeta[] = [
     label: '未指定',
     chipClass: 'border-border bg-surface-stage text-muted-foreground',
     emblemBg: '',
+    emblemFg: '',
     activeIconClass: 'text-muted-foreground',
     renderIcon: (cls = 'size-3') => <RiSubtractLine className={cls} aria-hidden="true" />,
   },
@@ -92,7 +99,8 @@ export function getRoleVisual(role: string | null | undefined): RoleVisualMeta |
     label: trimmed,
     chipClass: 'border-border bg-surface-stage text-muted-foreground',
     emblemBg: '#64748B',
-    activeIconClass: 'text-primary',
+    emblemFg: '#FFFFFF',
+    activeIconClass: 'text-primary-ink',
     renderIcon: (cls = 'size-3') => <RiUserLine className={cls} aria-hidden="true" />,
   }
 }

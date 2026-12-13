@@ -6,10 +6,11 @@ public enum PetPose: String, CaseIterable, Sendable {
 
     /// The pose the sessions call for. Sleeping wins (do not disturb is the
     /// user's own word), then the same order as the menu bar icon:
-    /// needs you > interrupted > working > idle. `happy` is never a resting
-    /// pose: it is a show (`PetStage`).
-    public static func resting(_ sessions: [Session], doNotDisturb: Bool) -> PetPose {
+    /// needs you (including open To Do asks) > interrupted > working > idle.
+    /// `happy` is never a resting pose: it is a show (`PetStage`).
+    public static func resting(_ sessions: [Session], openAsks: Int = 0, doNotDisturb: Bool) -> PetPose {
         if doNotDisturb { return .sleeping }
+        if openAsks > 0 { return .needsYou }
         switch IconState(sessions) {
         case .needsYou: return .needsYou
         case .interrupted: return .interrupted

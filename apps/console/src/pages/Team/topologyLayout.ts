@@ -57,10 +57,16 @@ export function isSessionRecentlyActive(session: TeamSessionNode, nowMs: number 
 
 export interface SquadTheme {
   id: 'indigo' | 'amber' | 'teal' | 'violet' | 'sky' | 'rose'
-  /** Base accent CSS color (used with color-mix for tray tint, header, border & MiniMap). */
+  /** Base accent CSS variable (used with color-mix for tray tint, header, border & MiniMap). */
   accent: string
-  /** High-contrast foreground text color for badges & icon tiles. */
+  /** High-contrast foreground text CSS variable for badges & count pills. */
   ink: string
+  /** High-contrast foreground CSS variable for icon inside solid accent badge tile. */
+  badgeFg: string
+  /** Calibrated tray surface tint CSS variable. */
+  surface: string
+  /** Calibrated tray border CSS variable. */
+  border: string
   /** Muted MiniMap fill so containers stay low-contrast and architectural. */
   minimapFill: string
   /** Muted MiniMap border. */
@@ -70,47 +76,73 @@ export interface SquadTheme {
 const SQUAD_THEME_PALETTE: readonly SquadTheme[] = [
   {
     id: 'indigo',
-    accent: '#4F6EF7',
-    ink: '#3651D4',
-    minimapFill: 'color-mix(in oklab, #4F6EF7 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #4F6EF7 34%, var(--border))',
+    accent: 'var(--squad-indigo-accent)',
+    ink: 'var(--squad-indigo-ink)',
+    badgeFg: 'var(--squad-indigo-badge-fg)',
+    surface: 'var(--squad-indigo-surface)',
+    border: 'var(--squad-indigo-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-indigo-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-indigo-accent) 36%, var(--border))',
   },
   {
     id: 'amber',
-    accent: '#D97706',
-    ink: '#B45309',
-    minimapFill: 'color-mix(in oklab, #D97706 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #D97706 34%, var(--border))',
+    accent: 'var(--squad-amber-accent)',
+    ink: 'var(--squad-amber-ink)',
+    badgeFg: 'var(--squad-amber-badge-fg)',
+    surface: 'var(--squad-amber-surface)',
+    border: 'var(--squad-amber-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-amber-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-amber-accent) 36%, var(--border))',
   },
   {
     id: 'teal',
-    accent: '#0D9488',
-    ink: '#0F766E',
-    minimapFill: 'color-mix(in oklab, #0D9488 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #0D9488 34%, var(--border))',
+    accent: 'var(--squad-teal-accent)',
+    ink: 'var(--squad-teal-ink)',
+    badgeFg: 'var(--squad-teal-badge-fg)',
+    surface: 'var(--squad-teal-surface)',
+    border: 'var(--squad-teal-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-teal-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-teal-accent) 36%, var(--border))',
   },
   {
     id: 'violet',
-    accent: '#7C3AED',
-    ink: '#6D28D9',
-    minimapFill: 'color-mix(in oklab, #7C3AED 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #7C3AED 34%, var(--border))',
+    accent: 'var(--squad-violet-accent)',
+    ink: 'var(--squad-violet-ink)',
+    badgeFg: 'var(--squad-violet-badge-fg)',
+    surface: 'var(--squad-violet-surface)',
+    border: 'var(--squad-violet-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-violet-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-violet-accent) 36%, var(--border))',
   },
   {
     id: 'sky',
-    accent: '#0284C7',
-    ink: '#0369A1',
-    minimapFill: 'color-mix(in oklab, #0284C7 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #0284C7 34%, var(--border))',
+    accent: 'var(--squad-sky-accent)',
+    ink: 'var(--squad-sky-ink)',
+    badgeFg: 'var(--squad-sky-badge-fg)',
+    surface: 'var(--squad-sky-surface)',
+    border: 'var(--squad-sky-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-sky-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-sky-accent) 36%, var(--border))',
   },
   {
     id: 'rose',
-    accent: '#E11D48',
-    ink: '#BE123C',
-    minimapFill: 'color-mix(in oklab, #E11D48 10%, var(--card))',
-    minimapStroke: 'color-mix(in oklab, #E11D48 34%, var(--border))',
+    accent: 'var(--squad-rose-accent)',
+    ink: 'var(--squad-rose-ink)',
+    badgeFg: 'var(--squad-rose-badge-fg)',
+    surface: 'var(--squad-rose-surface)',
+    border: 'var(--squad-rose-border)',
+    minimapFill: 'color-mix(in oklab, var(--squad-rose-accent) 12%, var(--card))',
+    minimapStroke: 'color-mix(in oklab, var(--squad-rose-accent) 36%, var(--border))',
   },
 ]
+
+export function normalizeSquadKey(groupName: string): string {
+  return groupName.trim().toLowerCase()
+}
+
+export function makeSquadFleetId(normalizedKey: string): string {
+  return `direct-fleet:${encodeURIComponent(normalizedKey)}`
+}
 
 export function pickSquadTheme(index: number): SquadTheme {
   return SQUAD_THEME_PALETTE[index % SQUAD_THEME_PALETTE.length]!
@@ -327,14 +359,36 @@ export function buildTopologyGraph({
   })
 
   // Partition local sessions: managed (enrolled) vs unmanaged (orphan pool)
-  const visibleSessions = includeLocal
-    ? data.nodes.filter((n) => (activeOnly ? isSessionRecentlyActive(n, nowMs) : true))
-    : []
-
   const sessionBySlot = new Map<string, TeamSessionNode>()
   for (const s of data.nodes) {
     sessionBySlot.set(s.slot_id, s)
   }
+
+  const visibleMap = new Map<string, TeamSessionNode>()
+  if (includeLocal) {
+    const baseVisible = activeOnly
+      ? data.nodes.filter((n) => isSessionRecentlyActive(n, nowMs))
+      : data.nodes
+    for (const s of baseVisible) {
+      visibleMap.set(s.slot_id, s)
+    }
+    // When activeOnly is enabled, preserve enrolled ancestors of visible enrolled sessions
+    // so active workers never get orphaned/broken parent edges or fake moss-kube edges.
+    if (activeOnly) {
+      const queue = [...visibleMap.values()]
+      while (queue.length > 0) {
+        const cur = queue.pop()!
+        if (!cur.enrolled || !cur.parent_slot_id || cur.parent_slot_id === cur.slot_id) continue
+        if (visibleMap.has(cur.parent_slot_id)) continue
+        const ancestor = sessionBySlot.get(cur.parent_slot_id)
+        if (ancestor && ancestor.enrolled) {
+          visibleMap.set(ancestor.slot_id, ancestor)
+          queue.push(ancestor)
+        }
+      }
+    }
+  }
+  const visibleSessions = [...visibleMap.values()]
   const visibleSlotSet = new Set(visibleSessions.map((s) => s.slot_id))
 
   const roleOrder = (role: string | null): number => {
@@ -350,27 +404,32 @@ export function buildTopologyGraph({
     }
   }
 
+  // Stable deterministic ordering (role rank -> normalized group -> name -> slot_id)
+  // so transient busy/status flips NEVER shuffle card positions.
   const sortSessions = (list: TeamSessionNode[]): TeamSessionNode[] =>
     [...list].sort((a, b) => {
       const rCmp = roleOrder(a.org_role) - roleOrder(b.org_role)
       if (rCmp !== 0) return rCmp
-      if ((a.status === 'running') !== (b.status === 'running')) {
-        return a.status === 'running' ? -1 : 1
-      }
-      if (a.busy !== b.busy) return a.busy ? -1 : 1
-      const gCmp = (a.team_group ?? '').localeCompare(b.team_group ?? '')
+      const gCmp = (a.team_group ?? '')
+        .trim()
+        .toLowerCase()
+        .localeCompare((b.team_group ?? '').trim().toLowerCase())
       if (gCmp !== 0) return gCmp
-      return a.name.localeCompare(b.name)
+      const nCmp = a.name.localeCompare(b.name)
+      if (nCmp !== 0) return nCmp
+      return a.slot_id.localeCompare(b.slot_id)
     })
 
   const managedSessions = sortSessions(visibleSessions.filter((s) => s.enrolled))
   const unmanagedSessions = sortSessions(visibleSessions.filter((s) => !s.enrolled))
+  const managedSlotSet = new Set(managedSessions.map((s) => s.slot_id))
 
   const makeSessionNodeData = (session: TeamSessionNode, id: string): SessionAgentNodeData => {
-    const parentSession =
-      session.enrolled && session.parent_slot_id
+    const rawParent =
+      session.enrolled && session.parent_slot_id && session.parent_slot_id !== session.slot_id
         ? sessionBySlot.get(session.parent_slot_id) ?? null
         : null
+    const parentSession = rawParent && rawParent.enrolled ? rawParent : null
     const parentLabel = !session.enrolled
       ? '游离未归属'
       : parentSession
@@ -412,6 +471,8 @@ export function buildTopologyGraph({
       id: n.id,
       type: n.type,
       position: { x, y },
+      initialWidth: dim.width,
+      initialHeight: dim.height,
       data: n.data,
     }
   })
@@ -457,18 +518,23 @@ export function buildTopologyGraph({
     const colH = NODE_DIMENSIONS.slackColleague.height
     const wingStartY = mossPos.y - 46
     const placedColleagues = new Set<string>()
+    let wingBlockY = wingStartY
 
-    effectiveSlackChannels.forEach((ch, chIdx) => {
+    // Stack channels cleanly vertically in right-wing mode so every edge from moss-kube
+    // (`slack-right` -> `left`) routes through the empty gutter without slicing across cards.
+    effectiveSlackChannels.forEach((ch) => {
       const chId = channelNodeId(ch.channel_id)
-      const chX = slackWingStartX + chIdx * (chW + SLACK_CHANNEL_GAP_X)
-      const chY = wingStartY
+      const chX = slackWingStartX
+      const chY = wingBlockY
       const matched = checkMatch(chId, [ch.name, ch.channel_id, 'slack', '群组', '守口如瓶'])
       nodePosById.set(chId, { x: chX, y: chY })
-      slackWingRightBottomY = Math.max(slackWingRightBottomY, chY + chH)
+      let blockBottomY = chY + chH
       nodes.push({
         id: chId,
         type: 'slackChannel',
         position: { x: chX, y: chY },
+        initialWidth: chW,
+        initialHeight: chH,
         data: {
           kind: 'slackChannel',
           channel: ch,
@@ -484,6 +550,7 @@ export function buildTopologyGraph({
         sourceHandle: 'slack-right',
         targetHandle: 'left',
         type: 'smoothstep',
+        pathOptions: { borderRadius: 12, offset: 28 },
         animated: ch.worker_active,
         style: {
           stroke: 'var(--indigo)',
@@ -496,7 +563,7 @@ export function buildTopologyGraph({
           width: 13,
           height: 13,
         },
-      })
+      } as Edge)
 
       let colRow = 0
       for (const uid of ch.bound_colleague_ids) {
@@ -508,7 +575,7 @@ export function buildTopologyGraph({
           const colX = chX + Math.round((chW - colW) / 2)
           const colY = chY + chH + 24 + colRow * (colH + SLACK_COLLEAGUE_GAP_Y)
           colRow += 1
-          slackWingRightBottomY = Math.max(slackWingRightBottomY, colY + colH)
+          blockBottomY = Math.max(blockBottomY, colY + colH)
           const colMatched = checkMatch(colId, [
             colleague.name,
             colleague.uid,
@@ -521,6 +588,8 @@ export function buildTopologyGraph({
             id: colId,
             type: 'slackColleague',
             position: { x: colX, y: colY },
+            initialWidth: colW,
+            initialHeight: colH,
             data: {
               kind: 'slackColleague',
               colleague,
@@ -559,7 +628,18 @@ export function buildTopologyGraph({
           })
         }
       }
+      slackWingRightBottomY = Math.max(slackWingRightBottomY, blockBottomY)
+      wingBlockY = blockBottomY + 32
     })
+  }
+
+  // Helper guaranteeing neither any squad row nor orphan-pool ever overlaps the Slack right wing
+  const clearSlackRightWingY = (candidateY: number, itemRightX: number): number => {
+    if (!slackIsRightWing) return candidateY
+    if (itemRightX > slackWingStartX - 24 && candidateY < slackWingRightBottomY + 36) {
+      return Math.max(candidateY, slackWingRightBottomY + 36)
+    }
+    return candidateY
   }
 
   // Unified Project-Squad Layer under moss-kube:
@@ -568,7 +648,7 @@ export function buildTopologyGraph({
   // under moss-kube. Each squad renders its internal pyramid tree(s) cleanly above any
   // same-group direct leaves, with ZERO edges slicing across cards!
   if (includeLocal && managedSessions.length > 0) {
-    const FLEET_HEADER_H = 50
+    const FLEET_HEADER_H = 52
     const FLEET_PAD_X = 26
     const FLEET_PAD_BOTTOM = 24
     const FLEET_HEADER_GAP = 18
@@ -582,12 +662,14 @@ export function buildTopologyGraph({
     const defaultSquadName = `${data.moss_kube.name || 'moss-kube'} 直属`
     const groupOf = (s: TeamSessionNode): string => s.team_group?.trim() || defaultSquadName
 
-    const groupsMap = new Map<string, TeamSessionNode[]>()
+    // Case-insensitive grouping preserving first-seen display label (matches TeamPickers.tsx)
+    const groupsMap = new Map<string, { displayName: string; members: TeamSessionNode[] }>()
     for (const s of managedSessions) {
-      const key = groupOf(s)
-      const arr = groupsMap.get(key)
-      if (arr) arr.push(s)
-      else groupsMap.set(key, [s])
+      const displayName = groupOf(s)
+      const normalizedKey = normalizeSquadKey(displayName)
+      const entry = groupsMap.get(normalizedKey)
+      if (entry) entry.members.push(s)
+      else groupsMap.set(normalizedKey, { displayName, members: [s] })
     }
 
     interface BuiltSquadPlacement {
@@ -597,6 +679,7 @@ export function buildTopologyGraph({
     }
 
     interface BuiltSquad {
+      normalizedKey: string
       groupName: string
       members: TeamSessionNode[]
       isSingle: boolean
@@ -612,25 +695,31 @@ export function buildTopologyGraph({
     }
 
     const crossSquadEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }> = []
+    const crossSquadChildSlots = new Set<string>()
 
     const squads: BuiltSquad[] = [...groupsMap.entries()]
-      .map(([groupName, rawMembers]) => {
+      .map(([normalizedKey, { displayName: groupName, members: rawMembers }]) => {
         const members = sortSessions(rawMembers)
         const squadSlotSet = new Set(members.map((m) => m.slot_id))
         const isSingle = members.length === 1
 
-        // Identify in-group hierarchy edges vs cross-squad edges
+        // Identify in-group hierarchy edges vs cross-squad edges (managed/enrolled parents ONLY, no self-loops)
         const inGroupParent = new Map<string, string>()
         const hasInGroupChild = new Set<string>()
         const internalEdges: BuiltSquad['internalEdges'] = []
 
         for (const m of members) {
-          if (m.parent_slot_id && visibleSlotSet.has(m.parent_slot_id)) {
+          if (
+            m.parent_slot_id &&
+            m.parent_slot_id !== m.slot_id &&
+            managedSlotSet.has(m.parent_slot_id)
+          ) {
             if (squadSlotSet.has(m.parent_slot_id)) {
               inGroupParent.set(m.slot_id, m.parent_slot_id)
               hasInGroupChild.add(m.parent_slot_id)
               internalEdges.push({ sourceSlot: m.parent_slot_id, targetSlot: m.slot_id, child: m })
             } else {
+              crossSquadChildSlots.add(m.slot_id)
               crossSquadEdges.push({ sourceSlot: m.parent_slot_id, targetSlot: m.slot_id, child: m })
             }
           }
@@ -655,6 +744,7 @@ export function buildTopologyGraph({
 
         if (isSingle) {
           return {
+            normalizedKey,
             groupName,
             members,
             isSingle: true,
@@ -740,7 +830,8 @@ export function buildTopologyGraph({
           (treeH > 0 ? treeH : 0) +
           (treeH > 0 && leafH > 0 ? TREE_TO_LEAF_GAP : 0) +
           (leafH > 0 ? leafH : 0)
-        const boxW = Math.max(380, innerW + FLEET_PAD_X * 2)
+        // Guarantee comfortable header breathing room for narrow 2-member vertical squads
+        const boxW = Math.max(460, innerW + FLEET_PAD_X * 2)
         const boxH = FLEET_HEADER_H + FLEET_HEADER_GAP + innerH + FLEET_PAD_BOTTOM
 
         const placements: BuiltSquadPlacement[] = []
@@ -769,6 +860,7 @@ export function buildTopologyGraph({
         })
 
         return {
+          normalizedKey,
           groupName,
           members,
           isSingle: false,
@@ -783,10 +875,10 @@ export function buildTopologyGraph({
           internalEdges,
         }
       })
+      // Stable deterministic squad ordering (member count -> normalized squad name; never volatile busyCount)
       .sort((a, b) => {
         if (b.members.length !== a.members.length) return b.members.length - a.members.length
-        if (b.busyCount !== a.busyCount) return b.busyCount - a.busyCount
-        return a.groupName.localeCompare(b.groupName)
+        return a.normalizedKey.localeCompare(b.normalizedKey)
       })
 
     // Partition squads into balanced horizontal rows
@@ -806,23 +898,14 @@ export function buildTopologyGraph({
     }
     if (currentRow.length > 0) squadRows.push(currentRow)
 
-    // Ensure the first squad row clears the right-side Slack wing if they overlap horizontally
-    const firstRowTotalW =
-      squadRows.length > 0
-        ? squadRows[0]!.reduce((sum, sq) => sum + sq.boxW, 0) +
-          Math.max(0, squadRows[0]!.length - 1) * SQUAD_GAP_X
-        : 0
-    const firstRowRightX = anchorCenterX + firstRowTotalW / 2
-    const minRowTopY =
-      slackIsRightWing && firstRowRightX > slackWingStartX - 24
-        ? Math.max(cursorY + SECTION_GAP_Y + 14, slackWingRightBottomY + 36)
-        : cursorY + SECTION_GAP_Y + 14
-
-    let rowTopY = minRowTopY
+    let rowTopY = cursorY + SECTION_GAP_Y + 14
     let squadThemeCursor = 0
     for (const row of squadRows) {
       const totalRowW =
         row.reduce((sum, sq) => sum + sq.boxW, 0) + Math.max(0, row.length - 1) * SQUAD_GAP_X
+      const rowRightX = anchorCenterX + totalRowW / 2
+      rowTopY = clearSlackRightWingY(rowTopY, rowRightX)
+
       let xCursor = Math.round(anchorCenterX - totalRowW / 2)
       let rowMaxH = 0
 
@@ -838,38 +921,65 @@ export function buildTopologyGraph({
             type: 'session',
             zIndex: 10,
             position: { x: xCursor, y: rowTopY },
+            initialWidth: cardW,
+            initialHeight: cardH,
             data: makeSessionNodeData(session, id),
           })
-          structuralEdges.push({
-            id: `edge:moss-kube->${id}`,
-            source: 'moss-kube',
-            target: id,
-            sourceHandle: 'bottom',
-            targetHandle: 'top',
-            type: 'smoothstep',
-            pathOptions: { borderRadius: 14, offset: 28 },
-            animated: anyBusy,
-            style: {
-              stroke: anyBusy ? 'var(--primary)' : squadTheme.accent,
-              strokeWidth: anyBusy ? 2 : 1.5,
-            },
-            markerEnd: {
-              type: MarkerType.ArrowClosed,
-              color: anyBusy ? 'var(--primary)' : squadTheme.accent,
-              width: 13,
-              height: 13,
-            },
-          } as Edge)
+          // Avoid drawing a conflicting moss-kube edge when the session already has a visible cross-squad parent
+          if (!crossSquadChildSlots.has(session.slot_id)) {
+            structuralEdges.push({
+              id: `edge:moss-kube->${id}`,
+              source: 'moss-kube',
+              target: id,
+              sourceHandle: 'bottom',
+              targetHandle: 'top',
+              type: 'smoothstep',
+              pathOptions: { borderRadius: 14, offset: 28 },
+              animated: anyBusy,
+              style: {
+                stroke: anyBusy ? 'var(--primary)' : squadTheme.accent,
+                strokeWidth: anyBusy ? 2 : 1.5,
+              },
+              markerEnd: {
+                type: MarkerType.ArrowClosed,
+                color: anyBusy ? 'var(--primary)' : squadTheme.accent,
+                width: 13,
+                height: 13,
+              },
+            } as Edge)
+          }
         } else {
-          const slug = sq.groupName.replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase()
-          const fleetId = `direct-fleet:${slug}`
+          const fleetId = makeSquadFleetId(sq.normalizedKey)
           nodePosById.set(fleetId, { x: xCursor, y: rowTopY })
+
+          // Pre-build child session data so container `dimmed` is order-independent
+          let squadHasMatch = hasQuery && sq.groupName.toLowerCase().includes(q)
+          const childNodes: TopologyNode[] = sq.placements.map((p) => {
+            const id = sessionNodeId(p.session.slot_id)
+            const childData = makeSessionNodeData(p.session, id)
+            if (childData.highlighted) squadHasMatch = true
+            nodePosById.set(id, { x: xCursor + p.relX, y: rowTopY + p.relY })
+            return {
+              id,
+              type: 'session',
+              parentId: fleetId,
+              extent: 'parent',
+              zIndex: 10,
+              position: { x: p.relX, y: p.relY },
+              initialWidth: cardW,
+              initialHeight: cardH,
+              data: childData,
+            }
+          })
+
           nodes.push({
             id: fleetId,
             type: 'directFleet',
             position: { x: xCursor, y: rowTopY },
             width: sq.boxW,
             height: sq.boxH,
+            initialWidth: sq.boxW,
+            initialHeight: sq.boxH,
             style: { width: sq.boxW, height: sq.boxH },
             zIndex: 0,
             draggable: false,
@@ -887,7 +997,7 @@ export function buildTopologyGraph({
               attentionCount: sq.attentionCount,
               interruptedCount: sq.interruptedCount,
               highlighted: false,
-              dimmed: hasQuery && matchedNodeIds.length > 0,
+              dimmed: hasQuery && !squadHasMatch,
             },
           })
 
@@ -912,19 +1022,7 @@ export function buildTopologyGraph({
             },
           } as Edge)
 
-          for (const p of sq.placements) {
-            const id = sessionNodeId(p.session.slot_id)
-            nodePosById.set(id, { x: xCursor + p.relX, y: rowTopY + p.relY })
-            nodes.push({
-              id,
-              type: 'session',
-              parentId: fleetId,
-              extent: 'parent',
-              zIndex: 10,
-              position: { x: p.relX, y: p.relY },
-              data: makeSessionNodeData(p.session, id),
-            })
-          }
+          nodes.push(...childNodes)
 
           for (const edge of sq.internalEdges) {
             const srcId = sessionNodeId(edge.sourceSlot)
@@ -1010,17 +1108,45 @@ export function buildTopologyGraph({
     const boxW = Math.max(420, gridW + ORPHAN_PAD_X * 2)
     const boxH = ORPHAN_HEADER_H + ORPHAN_HEADER_GAP + gridH + ORPHAN_PAD_BOTTOM
 
-    const poolY = cursorY + SECTION_GAP_Y
     const poolX = Math.round(anchorCenterX - boxW / 2)
+    const poolY = clearSlackRightWingY(cursorY + SECTION_GAP_Y, poolX + boxW)
     const poolRunning = unmanagedSessions.filter((s) => s.status === 'running').length
     const poolId = 'orphan-pool'
     nodePosById.set(poolId, { x: poolX, y: poolY })
+
+    const innerStartX = Math.round((boxW - gridW) / 2)
+    const innerStartY = ORPHAN_HEADER_H + ORPHAN_HEADER_GAP
+    let poolHasMatch = false
+    const poolChildNodes: TopologyNode[] = unmanagedSessions.map((session, idx) => {
+      const col = idx % cols
+      const row = Math.floor(idx / cols)
+      const relX = innerStartX + col * (cardW + GRID_GAP_X)
+      const relY = innerStartY + row * (cardH + GRID_GAP_Y)
+      const id = sessionNodeId(session.slot_id)
+      const childData = makeSessionNodeData(session, id)
+      if (childData.highlighted) poolHasMatch = true
+      nodePosById.set(id, { x: poolX + relX, y: poolY + relY })
+      return {
+        id,
+        type: 'session',
+        parentId: poolId,
+        extent: 'parent',
+        zIndex: 10,
+        position: { x: relX, y: relY },
+        initialWidth: cardW,
+        initialHeight: cardH,
+        data: childData,
+      }
+    })
+
     nodes.push({
       id: poolId,
       type: 'orphanPool',
       position: { x: poolX, y: poolY },
       width: boxW,
       height: boxH,
+      initialWidth: boxW,
+      initialHeight: boxH,
       style: { width: boxW, height: boxH },
       zIndex: 0,
       draggable: false,
@@ -1031,29 +1157,10 @@ export function buildTopologyGraph({
         totalUnmanaged: data.stats.unmanaged,
         runningCount: poolRunning,
         highlighted: false,
-        dimmed: hasQuery && matchedNodeIds.length > 0,
+        dimmed: hasQuery && !poolHasMatch,
       },
     })
-
-    const innerStartX = Math.round((boxW - gridW) / 2)
-    const innerStartY = ORPHAN_HEADER_H + ORPHAN_HEADER_GAP
-    unmanagedSessions.forEach((session, idx) => {
-      const col = idx % cols
-      const row = Math.floor(idx / cols)
-      const relX = innerStartX + col * (cardW + GRID_GAP_X)
-      const relY = innerStartY + row * (cardH + GRID_GAP_Y)
-      const id = sessionNodeId(session.slot_id)
-      nodePosById.set(id, { x: poolX + relX, y: poolY + relY })
-      nodes.push({
-        id,
-        type: 'session',
-        parentId: poolId,
-        extent: 'parent',
-        zIndex: 10,
-        position: { x: relX, y: relY },
-        data: makeSessionNodeData(session, id),
-      })
-    })
+    nodes.push(...poolChildNodes)
     cursorY = poolY + boxH
   }
 
@@ -1081,6 +1188,8 @@ export function buildTopologyGraph({
         id: chId,
         type: 'slackChannel',
         position: { x: chX, y: chY },
+        initialWidth: chW,
+        initialHeight: chH,
         data: {
           kind: 'slackChannel',
           channel: ch,
@@ -1131,6 +1240,8 @@ export function buildTopologyGraph({
             id: colId,
             type: 'slackColleague',
             position: { x: colX, y: colY },
+            initialWidth: colW,
+            initialHeight: colH,
             data: {
               kind: 'slackColleague',
               colleague,
@@ -1269,4 +1380,150 @@ export function getPeerLinksForSlot(
     }
   }
   return out
+}
+
+export function nodeDataFingerprint(data: TopologyNode['data']): string {
+  switch (data.kind) {
+    case 'owner':
+      return `o|${data.owner.uid}|${data.owner.name}|${data.owner.avatar_url ?? ''}|${data.highlighted}|${data.dimmed}`
+    case 'moss':
+      return `m|${data.moss.name}|${data.moss.running}|${data.moss.mode}|${data.moss.active_workers}|${data.stats.managed}|${data.stats.unmanaged}|${data.stats.active}|${data.highlighted}|${data.dimmed}`
+    case 'session': {
+      const s = data.session
+      const t = s.active_tasks
+      return [
+        's',
+        s.slot_id,
+        s.name,
+        s.agent,
+        s.status,
+        s.busy ? 1 : 0,
+        s.attention ?? '',
+        s.enrolled ? 1 : 0,
+        s.parent_slot_id ?? '',
+        s.org_role ?? '',
+        s.team_group ?? '',
+        s.org_rev,
+        s.injected_rev,
+        s.prompt_synced ? 1 : 0,
+        s.peer_count,
+        s.subordinate_count,
+        t?.background ?? 0,
+        t?.cron ?? 0,
+        t?.subagent ?? 0,
+        data.parentLabel,
+        data.enrolling ? 1 : 0,
+        data.highlighted ? 1 : 0,
+        data.dimmed ? 1 : 0,
+      ].join('|')
+    }
+    case 'directFleet':
+      return `f|${data.squadTitle}|${data.squadTheme?.id ?? ''}|${data.count}|${data.leaderCount}|${data.busyCount}|${data.runningCount}|${data.attentionCount}|${data.interruptedCount}|${data.dimmed}`
+    case 'orphanPool':
+      return `p|${data.count}|${data.totalUnmanaged}|${data.runningCount}|${data.dimmed}`
+    case 'slackChannel':
+      return `ch|${data.channel.channel_id}|${data.channel.name}|${data.channel.worker_active}|${data.colleagueCount}|${data.highlighted}|${data.dimmed}`
+    case 'slackColleague':
+      return `co|${data.colleague.uid}|${data.colleague.name}|${data.colleague.member_kind}|${data.colleague.dm_locked}|${data.highlighted}|${data.dimmed}`
+  }
+}
+
+export function edgeFingerprint(e: Edge): string {
+  return `${e.id}|${e.source}|${e.target}|${e.sourceHandle ?? ''}|${e.targetHandle ?? ''}|${e.animated ? 1 : 0}|${String(e.style?.stroke ?? '')}|${String(e.style?.strokeWidth ?? '')}|${String(e.label ?? '')}`
+}
+
+/**
+ * Computes a structural signature of the topology graph covering membership, container bounds,
+ * hierarchy (parent_slot_id), squad grouping, and role rank so in-squad reparenting triggers
+ * relayout while pure status/busy/task ticks preserve user drag positions.
+ */
+export function computeStructuralSignature(nodes: readonly TopologyNode[]): string {
+  const parts: string[] = []
+  for (const n of nodes) {
+    if (n.data.kind === 'session') {
+      const s = n.data.session
+      parts.push(
+        `s|${n.id}|${n.parentId ?? ''}|${s.enrolled ? 1 : 0}|${s.parent_slot_id ?? ''}|${normalizeSquadKey(s.team_group ?? '')}|${(s.org_role ?? '').trim().toLowerCase()}`,
+      )
+    } else {
+      parts.push(`c|${n.id}|${n.parentId ?? ''}|${n.width ?? ''}|${n.height ?? ''}`)
+    }
+  }
+  parts.sort()
+  return parts.join('\n')
+}
+
+export function reconcileNodesIncremental(
+  prev: TopologyNode[],
+  next: TopologyNode[],
+  forceRelayout: boolean,
+): TopologyNode[] {
+  const prevById = new Map<string, TopologyNode>()
+  for (const n of prev) prevById.set(n.id, n)
+
+  // Layout changed when node set, container containment/size, or org hierarchy/squad structure changed.
+  const layoutChanged =
+    forceRelayout ||
+    prev.length !== next.length ||
+    computeStructuralSignature(prev) !== computeStructuralSignature(next)
+
+  let anyDiff = prev.length !== next.length
+  const out: TopologyNode[] = next.map((n, idx) => {
+    const p = prevById.get(n.id)
+    if (!p) {
+      anyDiff = true
+      return { ...n, position: { ...n.position } }
+    }
+    const sameCallback =
+      p.data.kind === 'session' && n.data.kind === 'session'
+        ? p.data.onQuickEnroll === n.data.onQuickEnroll
+        : true
+    const sameData = sameCallback && nodeDataFingerprint(p.data) === nodeDataFingerprint(n.data)
+    if (!layoutChanged && sameData && prev[idx] === p) {
+      return p
+    }
+    if (!layoutChanged) {
+      // Preserve user's drag position & selection when only status/data/callbacks changed!
+      anyDiff = true
+      return {
+        ...p,
+        data: sameData ? p.data : n.data,
+      }
+    }
+    const samePos = p.position.x === n.position.x && p.position.y === n.position.y
+    const sameParent = p.parentId === n.parentId
+    const sameSize = p.width === n.width && p.height === n.height
+    if (sameData && samePos && sameParent && sameSize && prev[idx] === p) {
+      return p
+    }
+    anyDiff = true
+    return {
+      ...n,
+      position: { ...n.position },
+      selected: p.selected,
+      data: sameData ? p.data : n.data,
+    }
+  })
+
+  return anyDiff ? out : prev
+}
+
+export function reconcileEdgesIncremental(prev: Edge[], next: Edge[]): Edge[] {
+  if (prev.length === next.length) {
+    let allSame = true
+    for (let i = 0; i < next.length; i++) {
+      if (edgeFingerprint(prev[i]!) !== edgeFingerprint(next[i]!)) {
+        allSame = false
+        break
+      }
+    }
+    if (allSame) return prev
+  }
+  const prevById = new Map<string, Edge>()
+  for (const e of prev) prevById.set(e.id, e)
+  return next.map((e) => {
+    const p = prevById.get(e.id)
+    if (p && edgeFingerprint(p) === edgeFingerprint(e)) return p
+    return e
+  })
 }

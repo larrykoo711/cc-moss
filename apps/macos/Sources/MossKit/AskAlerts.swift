@@ -19,6 +19,10 @@ public struct AskAlerts: Sendable {
     /// The last "needs you" event alert per session, to keep the two
     /// sources (the event stream and the question list) from both speaking.
     private var eventAlerted: [String: Date] = [:]
+    /// Slots recently covered by an Ask (including asks seen in an open panel
+    /// or answered/withdrawn moments ago), so Claude's delayed `Notification`
+    /// hook never fires a phantom `"<name> needs you"` voice/banner afterwards.
+    private var recentAskSlots: [String: Date] = [:]
     private var serial = 0
 
     /// An event alert and a question within this long are the same moment.
@@ -46,10 +50,12 @@ public struct AskAlerts: Sendable {
                 destination = .none
             }
             if context.panelOpen { heldByPanel[ask.id] = alert }
+            recentAskSlots[alert.slotId] = now
             let t = Told(alert: alert, destination: destination)
             told[ask.id] = t
             out.append(t)
         }
+        recentAskSlots = recentAskSlots.filter { now.timeIntervalSince($0.value) < Self.overlap }
         return out
     }
 
@@ -89,10 +95,12 @@ public struct AskAlerts: Sendable {
     /// doesn't post a second banner.
     public mutating func allows(_ alert: SessionAlert, now: Date) -> Bool {
         guard alert.kind == .needsYou, alert.reason == "question" || alert.reason == "permission" else { return true }
-        let covered = told.values.contains {
-            $0.alert.slotId == alert.slotId && $0.destination != .none && now.timeIntervalSince($0.alert.at) < Self.overlap
+        recentAskSlots = recentAskSlots.filter { now.timeIntervalSince($0.value) < Self.overlap }
+        let coveredByOpen = told.values.contains {
+            $0.alert.slotId == alert.slotId && now.timeIntervalSince($0.alert.at) < Self.overlap
         }
-        if covered { return false }
+        let coveredRecently = recentAskSlots[alert.slotId].map { now.timeIntervalSince($0) < Self.overlap } ?? false
+        if coveredByOpen || coveredRecently { return false }
         eventAlerted[alert.slotId] = now
         eventAlerted = eventAlerted.filter { now.timeIntervalSince($0.value) < Self.overlap }
         return true

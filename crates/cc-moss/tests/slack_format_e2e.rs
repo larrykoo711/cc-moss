@@ -308,11 +308,13 @@ impl IsolatedEnv {
 
 struct DaemonGuard {
     child: std::process::Child,
+    ws_stop: Arc<AtomicBool>,
     ws_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
+        self.ws_stop.store(true, Ordering::Relaxed);
         unsafe {
             libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
         }
@@ -334,6 +336,8 @@ fn spawn_bridge_daemon(
     let (tx_ws, rx_ws) = std::sync::mpsc::channel::<String>();
     let ws_connected = Arc::new(AtomicBool::new(false));
     let ws_connected_bg = Arc::clone(&ws_connected);
+    let ws_stop = Arc::new(AtomicBool::new(false));
+    let ws_stop_bg = Arc::clone(&ws_stop);
 
     let ws_thread = std::thread::spawn(move || {
         let Ok((stream, _)) = ws_listener.accept() else {
@@ -346,11 +350,17 @@ fn spawn_bridge_daemon(
         let _ = ws.send(Message::Text(
             r#"{"type":"hello","num_connections":1}"#.into(),
         ));
-        while let Ok(frame_text) = rx_ws.recv() {
-            if ws.send(Message::Text(frame_text)).is_err() {
-                break;
+        while !ws_stop_bg.load(Ordering::Relaxed) {
+            match rx_ws.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame_text) => {
+                    if ws.send(Message::Text(frame_text)).is_err() {
+                        break;
+                    }
+                    let _ = ws.read();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let _ = ws.read();
         }
         let _ = ws.close(None);
     });
@@ -386,9 +396,17 @@ fn spawn_bridge_daemon(
         tx_ws,
         DaemonGuard {
             child,
+            ws_stop,
             ws_thread: Some(ws_thread),
         },
     )
+}
+
+fn is_top_level_dm_post(r: &RecordedRequest) -> bool {
+    let body = r.json_body();
+    r.path == "/chat.postMessage"
+        && body["channel"] == OWNER_DM_ID
+        && body.get("thread_ts").is_none_or(Value::is_null)
 }
 
 fn wait_until<T, F: FnMut() -> Option<T>>(timeout: Duration, mut f: F) -> T {
@@ -721,12 +739,10 @@ fn top_level_dm_burst_merges_without_thread_ts() {
     )
     .unwrap();
     wait_until(Duration::from_secs(10), || {
-        mock_http.snapshot().into_iter().find(|r| {
-            r.path == "/chat.postMessage"
-                && r.json_body()["channel"] == OWNER_DM_ID
-                && r.json_body()["thread_ts"] == ts1
-                && r.json_body()["text"] == "Got both parts."
-        })
+        mock_http
+            .snapshot()
+            .into_iter()
+            .find(|r| is_top_level_dm_post(r) && r.json_body()["text"] == "Got both parts.")
     });
 
     // Top-level DM `!stop` cancels a buffered top-level DM burst before it flushes.
@@ -827,11 +843,10 @@ fn status_and_eyes_cleared_before_reply_and_on_silent_or_timeout() {
     .unwrap();
 
     wait_until(Duration::from_secs(10), || {
-        mock_http.snapshot().into_iter().find(|r| {
-            r.path == "/chat.postMessage"
-                && r.json_body()["thread_ts"] == ts1
-                && r.json_body()["text"] == "All pods are healthy."
-        })
+        mock_http
+            .snapshot()
+            .into_iter()
+            .find(|r| is_top_level_dm_post(r) && r.json_body()["text"] == "All pods are healthy.")
     });
 
     // Assert exact chronological ordering for ts1!
@@ -870,7 +885,7 @@ fn status_and_eyes_cleared_before_reply_and_on_silent_or_timeout() {
         .expect("assistant status clear missing");
     let idx_post = reqs
         .iter()
-        .position(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts1)
+        .position(|r| is_top_level_dm_post(r) && r.json_body()["text"] == "All pods are healthy.")
         .expect("chat.postMessage missing");
 
     assert!(idx_eyes_add < idx_eyes_rm, "eyes added before removed");
@@ -1007,18 +1022,32 @@ fn status_and_eyes_cleared_before_reply_and_on_silent_or_timeout() {
         });
         let noticed = snap
             .iter()
-            .any(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts4);
+            .skip(
+                snap.iter()
+                    .position(|r| {
+                        r.path == "/reactions.add"
+                            && r.json_body()["timestamp"] == ts4
+                            && r.json_body()["name"] == "eyes"
+                    })
+                    .unwrap_or(0),
+            )
+            .any(is_top_level_dm_post);
         (rm && clr && noticed).then_some(())
     });
     let snap4 = mock_http.snapshot();
+    let idx4_add = snap4
+        .iter()
+        .position(|r| r.path == "/reactions.add" && r.json_body()["timestamp"] == ts4)
+        .unwrap();
     let idx4_rm = snap4
         .iter()
         .position(|r| r.path == "/reactions.remove" && r.json_body()["timestamp"] == ts4)
         .unwrap();
-    let idx4_post = snap4
-        .iter()
-        .position(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts4)
-        .unwrap();
+    let idx4_post = idx4_add
+        + snap4[idx4_add..]
+            .iter()
+            .position(is_top_level_dm_post)
+            .unwrap();
     assert!(
         idx4_rm < idx4_post,
         "L4 timeout must remove :eyes: BEFORE posting recovery notice"
@@ -1086,8 +1115,7 @@ fn failed_delivery_state_clears_indicators_immediately_without_timeout() {
                 && r.json_body()["status"] == ""
         });
         let noticed = snap.iter().any(|r| {
-            r.path == "/chat.postMessage"
-                && r.json_body()["thread_ts"] == ts_fail
+            is_top_level_dm_post(r)
                 && r.json_body()["text"]
                     .as_str()
                     .is_some_and(|t| t.contains("paste failed"))
@@ -1149,10 +1177,12 @@ fn native_blockkit_markdown_table_markers_and_invalid_blocks_fallback() {
     .unwrap();
 
     let posted_rich = wait_until(Duration::from_secs(10), || {
-        mock_http
-            .snapshot()
-            .into_iter()
-            .find(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts1)
+        mock_http.snapshot().into_iter().find(|r| {
+            is_top_level_dm_post(r)
+                && r.json_body()["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Deployment Report"))
+        })
     });
     let rich_json = posted_rich.json_body();
     let blocks = rich_json["blocks"]
@@ -1217,14 +1247,24 @@ fn native_blockkit_markdown_table_markers_and_invalid_blocks_fallback() {
         let posts: Vec<_> = mock_http
             .snapshot()
             .into_iter()
-            .filter(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts2)
+            .filter(|r| {
+                is_top_level_dm_post(r)
+                    && r.json_body()["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Build Report"))
+            })
             .collect();
         (posts.len() >= 2).then_some(posts)
     });
     let fallback_posts: Vec<_> = mock_http
         .snapshot()
         .into_iter()
-        .filter(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts2)
+        .filter(|r| {
+            is_top_level_dm_post(r)
+                && r.json_body()["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Build Report"))
+        })
         .collect();
     assert_eq!(fallback_posts.len(), 2);
     assert!(
@@ -1468,7 +1508,7 @@ fn sla_l0_to_l3_intermediate_feedback_edits_in_place_then_delivers_final_reply()
     let mid_posts: Vec<_> = mock_http
         .snapshot()
         .into_iter()
-        .filter(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts_sla)
+        .filter(is_top_level_dm_post)
         .collect();
     assert!(
         mid_posts.is_empty(),
@@ -1493,8 +1533,7 @@ fn sla_l0_to_l3_intermediate_feedback_edits_in_place_then_delivers_final_reply()
 
     wait_until(Duration::from_secs(10), || {
         mock_http.snapshot().into_iter().find(|r| {
-            r.path == "/chat.postMessage"
-                && r.json_body()["thread_ts"] == ts_sla
+            is_top_level_dm_post(r)
                 && r.json_body()["text"]
                     .as_str()
                     .is_some_and(|s| s.contains("Deep check finished"))
@@ -1502,10 +1541,7 @@ fn sla_l0_to_l3_intermediate_feedback_edits_in_place_then_delivers_final_reply()
     });
 
     let snap = mock_http.snapshot();
-    let thread_posts: Vec<_> = snap
-        .iter()
-        .filter(|r| r.path == "/chat.postMessage" && r.json_body()["thread_ts"] == ts_sla)
-        .collect();
+    let thread_posts: Vec<_> = snap.iter().filter(|r| is_top_level_dm_post(r)).collect();
     assert_eq!(
         thread_posts.len(),
         1,

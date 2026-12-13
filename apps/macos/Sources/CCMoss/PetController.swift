@@ -264,7 +264,8 @@ final class PetController {
     private func observeModel(_ generation: Int) {
         withObservationTracking {
             _ = model.sessions
-            _ = model.askDesk.cards.map(\.id)
+            _ = model.moss
+            _ = model.askDesk.cards
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.watching == generation, self.window != nil else { return }
@@ -305,7 +306,8 @@ final class PetController {
     /// The sessions or the settings changed: work out the pose again.
     private func update() {
         let dnd = doNotDisturbUntil
-        stage.rest(PetPose.resting(model.sessions, doNotDisturb: dnd != nil))
+        let alerting = Grouping.alerting(model.sessions, moss: model.moss)
+        stage.rest(PetPose.resting(alerting, openAsks: model.askDesk.open.count, doNotDisturb: dnd != nil))
         director.doNotDisturb = dnd != nil
         let sessions = model.sessions
         let clock = Date()
@@ -394,9 +396,9 @@ final class PetController {
 
     /// "2 working · 1 needs you", for the tooltip.
     private var summary: String {
-        let s = model.sessions
+        let s = Grouping.alerting(model.sessions, moss: model.moss)
         var parts: [String] = []
-        let needs = s.filter { $0.state == .needsYou }.count
+        let needs = max(s.filter { $0.state == .needsYou }.count, model.askDesk.open.count)
         let broken = s.filter { $0.state == .interrupted }.count
         let busy = s.filter { $0.state == .working }.count
         if needs > 0 { parts.append(L.t("\(needs) needs you", "\(needs) 需要你")) }

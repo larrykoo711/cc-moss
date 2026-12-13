@@ -152,4 +152,29 @@ import Testing
     @Test func outsideTmuxItStillOffersTheMove() {
         #expect(mention(sessionJSON(id: "01D", tmux: false)).shown)
     }
+
+    @Test func terminalFallbackPermissionQuestionAndOutsideTmuxMapToTerminalAttention() {
+        let fallbackList = sessions([
+            sessionJSON(id: "P_TERM", name: "perm-term", lastActive: "2026-10-18T10:01:00Z", attention: "permission"),
+            sessionJSON(id: "Q_TERM", name: "q-term", lastActive: "2026-10-18T10:02:00Z", attention: "question"),
+            sessionJSON(id: "NO_TMUX", name: "outside", lastActive: "2026-10-18T10:03:00Z", tmux: false, attention: "input"),
+            with(sessionJSON(id: "OSC_BLK", name: "osc-blk", lastActive: "2026-10-18T10:04:00Z"), [
+                "activity": ["state": "blocked", "source": "osc7501", "reason": "permission", "detail": "Approve command in terminal"],
+            ]),
+        ])
+        let replies = AskDesk.waitingForInput(fallbackList, asks: [])
+        let built = WaitingCard.rows(cards: [], replies: replies, sessions: fallbackList)
+
+        #expect(built.map(\.id) == ["P_TERM", "Q_TERM", "NO_TMUX", "OSC_BLK"])
+        #expect(built[0].want == .terminalAttention(kind: "permission", detail: nil))
+        #expect(built[1].want == .terminalAttention(kind: "question", detail: nil))
+        #expect(built[2].want == .terminalAttention(kind: "input", detail: nil))
+        #expect(built[3].want == .terminalAttention(kind: "permission", detail: "Approve command in terminal"))
+        L.$override.withValue(.zh) {
+            #expect(built[0].line == "在终端等你同意")
+            #expect(built[1].line == "在终端等你回答")
+            #expect(built[2].line == "在原终端等你处理")
+            #expect(built[3].line == "Approve command in terminal")
+        }
+    }
 }

@@ -33,6 +33,13 @@ import Testing
         #expect(PetPose.resting([], doNotDisturb: false) == .idle)
     }
 
+    @Test func openAsksTriggerNeedsYouUnlessDoNotDisturb() {
+        let idle = sessions([sessionJSON(id: "A")])
+        #expect(PetPose.resting(idle, openAsks: 1, doNotDisturb: false) == .needsYou)
+        #expect(PetPose.resting([], openAsks: 2, doNotDisturb: false) == .needsYou)
+        #expect(PetPose.resting(idle, openAsks: 1, doNotDisturb: true) == .sleeping)
+    }
+
     @Test func happyPlaysOnceThenFallsBack() {
         var stage = PetStage()
         stage.rest(.working)

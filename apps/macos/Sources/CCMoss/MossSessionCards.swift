@@ -22,13 +22,18 @@ extension AppModel {
     /// What To Do holds for these sessions: an open question or permission,
     /// else a reply it waits for. Handled, it's gone and the card is plain again.
     private func mossWaiting(_ ids: [String]) -> [String: MossSessionCard.Waiting] {
-        let replies = Set(waitingForInput.map(\.id))
+        let repliesByID = Dictionary(waitingForInput.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [String: MossSessionCard.Waiting] = [:]
         for id in ids {
             if let card = openAsk(forSlot: id) {
                 out[id] = .init(reason: card.ask.kind == .permission ? .permission : .question, item: .ask(card.id))
-            } else if replies.contains(id) {
-                out[id] = .init(reason: .input, item: .reply(id))
+            } else if let s = repliesByID[id] {
+                let reason: MossSessionCard.Waiting.Reason = switch s.effectiveAttention {
+                case "permission": .permission
+                case "question": .question
+                default: .input
+                }
+                out[id] = .init(reason: reason, item: .reply(id))
             }
         }
         return out

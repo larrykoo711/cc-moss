@@ -279,11 +279,13 @@ impl IsolatedDualEnv {
 
 struct DaemonGuard {
     child: std::process::Child,
+    ws_stop: Arc<AtomicBool>,
     ws_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
+        self.ws_stop.store(true, Ordering::Relaxed);
         unsafe {
             libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
         }
@@ -312,6 +314,8 @@ fn spawn_bridge_daemon(
     let acks_bg = Arc::clone(&acks);
     let connected = Arc::new(AtomicBool::new(false));
     let connected_bg = Arc::clone(&connected);
+    let ws_stop = Arc::new(AtomicBool::new(false));
+    let ws_stop_bg = Arc::clone(&ws_stop);
 
     let ws_thread = std::thread::spawn(move || {
         let Ok((stream, _)) = ws_listener.accept() else {
@@ -324,12 +328,18 @@ fn spawn_bridge_daemon(
         let _ = ws.send(Message::Text(
             r#"{"type":"hello","num_connections":1}"#.into(),
         ));
-        for frame in rx_ws {
-            if ws.send(Message::Text(frame)).is_err() {
-                break;
-            }
-            if let Ok(Message::Text(ack)) = ws.read() {
-                acks_bg.lock().unwrap().push(ack);
+        while !ws_stop_bg.load(Ordering::Relaxed) {
+            match rx_ws.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame) => {
+                    if ws.send(Message::Text(frame)).is_err() {
+                        break;
+                    }
+                    if let Ok(Message::Text(ack)) = ws.read() {
+                        acks_bg.lock().unwrap().push(ack);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         let _ = ws.close(None);
@@ -353,6 +363,7 @@ fn spawn_bridge_daemon(
         acks,
         DaemonGuard {
             child,
+            ws_stop,
             ws_thread: Some(ws_thread),
         },
     )
@@ -605,7 +616,10 @@ fn owner_dm_and_channel_are_physically_isolated() {
             r.path == "/chat.postMessage"
                 && r.body.contains("Your private notes are ready.")
                 && r.body.contains(OWNER_DM_ID)
-                && r.body.contains("1733001004.000100")
+                && serde_json::from_str::<Value>(&r.body)
+                    .ok()
+                    .and_then(|v| v.get("thread_ts").cloned())
+                    .is_none_or(|t| t.is_null())
         });
         (got_chan && got_owner).then_some(())
     });

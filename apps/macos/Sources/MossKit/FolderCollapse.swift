@@ -61,30 +61,42 @@ public struct FolderSummary: Equatable, Sendable {
 /// Persistent user expand/collapse overrides for working-directory folder groups.
 ///
 /// Folders without an explicit user override default to expanded when they
-/// contain an active session (`working` / `needsYou`) and collapsed otherwise.
+/// contain an active session (`working` / `needsYou`) in the All tab, or expanded
+/// by default in state-filtered tabs. Manual user toggles always win in every tab
+/// and are scoped per filter tab so collapsing a folder in one tab never mutates
+/// the All tab or another filter tab.
 public struct FolderCollapse: Equatable, Sendable {
-    /// Explicit per-directory user overrides keyed by canonical folder path.
+    /// Explicit per-directory user overrides keyed by canonical folder path (All tab)
+    /// or `"filter:<scope>:<path>"` (filtered tabs).
     public private(set) var overrides: [String: Bool]
 
     public init(_ overrides: [String: Bool] = [:]) {
         self.overrides = overrides
     }
 
+    /// Storage key for `path` within `filterScope` (`nil` = All tab, backwards-compatible raw path).
+    public static func storageKey(path: String, filterScope: String? = nil) -> String {
+        guard let filterScope, !filterScope.isEmpty else { return path }
+        return "filter:\(filterScope):\(path)"
+    }
+
     /// Whether a working-directory group should render expanded right now.
-    public func isExpanded(path: String, summary: FolderSummary, stateFilterActive: Bool = false) -> Bool {
-        if stateFilterActive { return true }
-        if let manual = overrides[path] { return manual }
+    public func isExpanded(path: String, summary: FolderSummary, filterScope: String? = nil) -> Bool {
+        if let manual = overrides[Self.storageKey(path: path, filterScope: filterScope)] {
+            return manual
+        }
+        if let filterScope, !filterScope.isEmpty { return true }
         return summary.hasActive
     }
 
-    /// Record an explicit manual expand or collapse choice for `path`.
-    public mutating func setExpanded(_ expanded: Bool, for path: String) {
-        overrides[path] = expanded
+    /// Record an explicit manual expand or collapse choice for `path` within `filterScope`.
+    public mutating func setExpanded(_ expanded: Bool, for path: String, filterScope: String? = nil) {
+        overrides[Self.storageKey(path: path, filterScope: filterScope)] = expanded
     }
 
-    /// Toggle a folder's current rendered state and persist it as an explicit override.
-    public mutating func toggle(path: String, currentlyExpanded: Bool) {
-        overrides[path] = !currentlyExpanded
+    /// Toggle a folder's current rendered state and persist it as an explicit override within `filterScope`.
+    public mutating func toggle(path: String, currentlyExpanded: Bool, filterScope: String? = nil) {
+        overrides[Self.storageKey(path: path, filterScope: filterScope)] = !currentlyExpanded
     }
 
     public static let key = "folderCollapseOverrides"

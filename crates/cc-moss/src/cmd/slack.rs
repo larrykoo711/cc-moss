@@ -1778,11 +1778,27 @@ pub fn worker(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         .expect("spawn cc-moss-slack worker")
 }
 
+/// How long Slack waits for the waiting hook to close an Ask after writing `.answer.json`
+/// before reporting that the session is no longer waiting (matches `cmd/ask.rs` `CONFIRM`).
+const ASK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct PendingAskConfirm {
+    summary: String,
+    intended_status: ResolvedStatus,
+    /// Optional thread reply target for `!approve` / `!deny` text commands:
+    /// `(channel, thread_ts, allow)`.
+    reply_target: Option<(String, Option<String>, bool)>,
+    deadline: Instant,
+}
+
+#[derive(Clone)]
 struct PushedAsk {
     channel: String,
     ts: String,
     thread_ts: Option<String>,
     header: String,
+    pending_confirm: Option<PendingAskConfirm>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2015,6 +2031,7 @@ fn run_bridge(
     while !stop.load(Ordering::Relaxed) {
         let cfg = Config::load_from(cfg_path).unwrap_or_default();
         if !cfg.slack.enabled {
+            ask::Store::new(state).untake("slack");
             fatal_auth_pause = None;
             backoff = BACKOFF_MIN;
             sleep_interruptible(stop, CONFIG_RELOAD_INTERVAL);
@@ -2323,6 +2340,9 @@ fn run_bridge(
                 }
             });
 
+        // Socket session ended or disconnected: withdraw Slack's taker heartbeat so hooks
+        // do not stall waiting on a disconnected bridge.
+        ask::Store::new(state).untake("slack");
         match exit {
             Ok(SessionExit::Stopped) => {
                 if stop.load(Ordering::Relaxed) {
@@ -2392,6 +2412,7 @@ fn run_bridge(
             }
         }
     }
+    ask::Store::new(state).untake("slack");
 }
 
 fn update_bridge_disconnected(state: &Path, err: Option<&str>) {
@@ -3779,42 +3800,64 @@ fn handle_thread_command(
 
             match ask_store.answer(&ask_obj.id, &answer) {
                 Ok(()) => {
-                    if let Some(card) = pushed_asks.remove(&ask_obj.id) {
-                        let blocks = blockkit::render_resolved_blocks(
-                            &card.header,
-                            &summary,
-                            resolved_status,
-                        );
-                        let _ = api.chat_update(
+                    let pending = PendingAskConfirm {
+                        summary,
+                        intended_status: resolved_status,
+                        reply_target: Some((
+                            inbound.channel_id.clone(),
+                            post_reply_thread.clone(),
+                            allow,
+                        )),
+                        deadline: Instant::now() + ASK_CONFIRM_TIMEOUT,
+                    };
+                    if let Some(closed) = ask_store.closed(&ask_obj.id) {
+                        let card = pushed_asks
+                            .remove(&ask_obj.id)
+                            .unwrap_or_else(|| PushedAsk {
+                                channel: String::new(),
+                                ts: String::new(),
+                                thread_ts: None,
+                                header: blockkit::ask_card_header(&ask_obj),
+                                pending_confirm: None,
+                            });
+                        let _ = finalize_ask_confirmation(
+                            paths,
+                            api,
                             bot_token,
-                            &UpdateMessageRequest {
-                                channel: card.channel,
-                                ts: card.ts,
-                                text: format!("{} — {summary}", card.header),
-                                blocks: Some(blocks),
+                            &ask_obj.id,
+                            &card,
+                            &pending,
+                            Some(closed.reason),
+                        );
+                    } else if let Some(card) = pushed_asks.get_mut(&ask_obj.id) {
+                        card.pending_confirm = Some(pending);
+                    } else {
+                        pushed_asks.insert(
+                            ask_obj.id.clone(),
+                            PushedAsk {
+                                channel: String::new(),
+                                ts: String::new(),
+                                thread_ts: None,
+                                header: blockkit::ask_card_header(&ask_obj),
+                                pending_confirm: Some(pending),
                             },
                         );
                     }
-                    let msg = if allow {
-                        tr!(
-                            format!("Approved request `{}`.", ask_obj.id),
-                            format!("已批准请求 `{}`。", ask_obj.id)
-                        )
-                    } else {
-                        tr!(
-                            format!("Denied request `{}`.", ask_obj.id),
-                            format!("已拒绝请求 `{}`。", ask_obj.id)
-                        )
-                    };
-                    post_reply(&msg);
                 }
                 Err(AnswerError::AlreadyAnswered) => {
+                    if !pushed_asks
+                        .get(&ask_obj.id)
+                        .is_some_and(|p| p.pending_confirm.is_some())
+                    {
+                        pushed_asks.remove(&ask_obj.id);
+                    }
                     post_reply(tr!(
                         "That request was already answered.",
                         "该请求已处理过。"
                     ));
                 }
                 Err(AnswerError::Closed | AnswerError::NotFound) => {
+                    pushed_asks.remove(&ask_obj.id);
                     post_reply(tr!(
                         "That request has already expired or closed.",
                         "该请求已过期或关闭。"
@@ -9434,6 +9477,124 @@ fn flush_proactive_notices(
     }
 }
 
+fn map_ask_confirm_outcome(
+    reason: Option<Reason>,
+    intended_status: ResolvedStatus,
+    summary: &str,
+) -> (ResolvedStatus, String) {
+    match reason {
+        Some(Reason::Answered) => (intended_status, summary.to_string()),
+        Some(Reason::Timeout) => (ResolvedStatus::Expired, "已超时，请在终端确认".into()),
+        Some(Reason::AnsweredInSession | Reason::SessionEnded) => {
+            (ResolvedStatus::AnsweredLocally, "会话已不再等待".into())
+        }
+        Some(Reason::InvalidAnswer) => (
+            ResolvedStatus::NotWaiting,
+            "回答未能应用，请在终端确认".into(),
+        ),
+        None => {
+            let note = if summary.is_empty() {
+                "答案已记录，但会话当前未在等待，请在终端确认".to_string()
+            } else {
+                format!("{summary}\n（答案已记录，但会话当前未在等待，请在终端确认）")
+            };
+            (ResolvedStatus::NotWaiting, note)
+        }
+    }
+}
+
+fn format_thread_ask_confirm_reply(ask_id: &str, allow: bool, reason: Option<Reason>) -> String {
+    match reason {
+        Some(Reason::Answered) => {
+            if allow {
+                tr!(
+                    format!("Approved request `{ask_id}`."),
+                    format!("已批准请求 `{ask_id}`。")
+                )
+            } else {
+                tr!(
+                    format!("Denied request `{ask_id}`."),
+                    format!("已拒绝请求 `{ask_id}`。")
+                )
+            }
+        }
+        Some(Reason::Timeout) => tr!(
+            format!("Request `{ask_id}` timed out — please confirm in the terminal."),
+            format!("请求 `{ask_id}` 已超时，请在终端确认。")
+        ),
+        Some(Reason::AnsweredInSession | Reason::SessionEnded) => tr!(
+            format!("Too late: session is no longer waiting on `{ask_id}`."),
+            format!("晚了一步：会话已不再等待请求 `{ask_id}`。")
+        ),
+        Some(Reason::InvalidAnswer) => tr!(
+            format!(
+                "Session could not apply answer for `{ask_id}` — please confirm in the terminal."
+            ),
+            format!("会话未能应用请求 `{ask_id}` 的回答，请在终端确认。")
+        ),
+        None => tr!(
+            format!(
+                "Recorded answer for `{ask_id}`, but the session is not waiting right now — please confirm in the terminal."
+            ),
+            format!("请求 `{ask_id}` 答案已记录，但会话当前未在等待，请在终端确认。")
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_ask_confirmation(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    ask_id: &str,
+    card: &PushedAsk,
+    pending: &PendingAskConfirm,
+    reason: Option<Reason>,
+) -> std::result::Result<(), SlackApiError> {
+    let (final_status, final_summary) =
+        map_ask_confirm_outcome(reason, pending.intended_status, &pending.summary);
+    let mut update_err: Option<SlackApiError> = None;
+    if !card.channel.is_empty() && !card.ts.is_empty() {
+        let blocks = blockkit::render_resolved_blocks(&card.header, &final_summary, final_status);
+        let text = if final_summary.is_empty() {
+            card.header.clone()
+        } else {
+            format!("{} — {final_summary}", card.header)
+        };
+        if let Err(e) = api.chat_update(
+            bot_token,
+            &UpdateMessageRequest {
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                text,
+                blocks: Some(blocks),
+            },
+        ) {
+            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+            update_err = Some(e);
+        }
+    }
+    if let Some((ref channel, ref thread_ts, allow)) = pending.reply_target {
+        let reply = format_thread_ask_confirm_reply(ask_id, allow, reason);
+        let req = PostMessageRequest {
+            channel: channel.clone(),
+            text: reply,
+            thread_ts: thread_ts.clone(),
+            blocks: None,
+        };
+        if let Err(e) = api.chat_post_message(bot_token, &req) {
+            log_daemon(
+                paths,
+                &format!("failed to post ask confirmation reply for {ask_id}: {e}"),
+            );
+        }
+    }
+    match update_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_asks(
     state: &Path,
@@ -9454,9 +9615,27 @@ fn sync_asks(
     let presence = blockkit::read_presence_hint(state);
     let mut saw_error: Option<Option<u64>> = None;
 
-    // 1. Update cards for any previously pushed asks that resolved locally or expired.
+    // 1. Confirm pending Slack-submitted answers (non-blocking) and update cards for any
+    //    previously pushed asks that resolved locally or expired.
+    let check_now = Instant::now();
     let mut resolved = Vec::new();
     for (ask_id, card) in pushed_asks.iter() {
+        if let Some(ref pending) = card.pending_confirm {
+            let reason = ask_store.closed(ask_id).map(|c| c.reason);
+            if reason.is_none() && check_now < pending.deadline {
+                continue;
+            }
+            if let Err(e) =
+                finalize_ask_confirmation(paths, api, bot_token, ask_id, card, pending, reason)
+            {
+                saw_error = Some(rate_limit_retry_after(&e));
+                if matches!(e, SlackApiError::RateLimited { .. }) {
+                    break;
+                }
+            }
+            resolved.push(ask_id.clone());
+            continue;
+        }
         let still_open = ask_store
             .get(ask_id)
             .is_some_and(|a| ask_store.is_open(&a, now));
@@ -9500,6 +9679,8 @@ fn sync_asks(
 
     // 2. Check if we should forward new pending asks to Owner DM.
     if !blockkit::should_forward_ask(&cfg.slack, cfg.moss.mode, true, presence.as_ref()) {
+        ask_store.untake("slack");
+        *last_taker_touch = None;
         backoff.reset();
         return;
     }
@@ -9510,22 +9691,23 @@ fn sync_asks(
     }
 
     let Some(owner_id) = cfg.slack.owner_user_id.as_deref() else {
+        ask_store.untake("slack");
+        *last_taker_touch = None;
         backoff.reset();
         return;
     };
     let open = ask_store.open(now);
-    let confirmed_away = presence
-        .as_ref()
-        .is_some_and(blockkit::PresenceHint::is_away_or_locked);
-    // When presence is not confirmed away/locked (e.g. `presence_route = false` or headless),
-    // wait a short 5-second local grace window before posting to Slack so fast local terminal
-    // answers never spam Slack with "Answered locally" cards.
+    let active_at_mac = matches!(presence, Some(ref p) if !p.is_away_or_locked());
+    // When a fresh desktop presence hint explicitly reports the Owner is active at this Mac
+    // (e.g. `presence_route = false`), wait a short 5-second local grace window before posting
+    // to Slack so fast local terminal answers never spam Slack with "Answered locally" cards.
+    // Headless Macs (`presence == None`) and confirmed away/locked sessions forward immediately.
     const ASK_SLACK_LOCAL_GRACE_MS: i64 = 5_000;
     for a in open {
         if pushed_asks.contains_key(&a.id) {
             continue;
         }
-        if !confirmed_away {
+        if active_at_mac {
             if let Some(created_ms) = moss::reply::parse_ms(&a.created_at) {
                 if now.saturating_sub(created_ms) < ASK_SLACK_LOCAL_GRACE_MS {
                     continue;
@@ -9565,6 +9747,7 @@ fn sync_asks(
                         ts: posted.response.ts,
                         thread_ts: posted.thread_ts,
                         header,
+                        pending_confirm: None,
                     },
                 );
             }
@@ -10344,7 +10527,16 @@ fn handle_ask_interaction(
                 _ => return,
             };
 
-            let tracked = pushed_asks.remove(&ask_id);
+            // Keep `pushed_asks` intact until validation & `ask_store.answer` succeed or hit a
+            // terminal state, so validation errors (e.g. incomplete multi-question form) or
+            // transient I/O errors never cause `sync_asks` to re-post duplicate cards every 250ms.
+            let tracked = pushed_asks.get(&ask_id).cloned();
+            if tracked
+                .as_ref()
+                .is_some_and(|p| p.pending_confirm.is_some())
+            {
+                return;
+            }
             let target_channel = if !channel_id.is_empty() {
                 channel_id
             } else {
@@ -10360,6 +10552,7 @@ fn handle_ask_interaction(
             };
 
             let Some(ask_obj) = ask_store.get(&ask_id) else {
+                pushed_asks.remove(&ask_id);
                 if !target_channel.is_empty() && !target_ts.is_empty() {
                     let header = tracked
                         .map(|p| p.header)
@@ -10380,7 +10573,8 @@ fn handle_ask_interaction(
             };
 
             let header = tracked
-                .map(|p| p.header)
+                .as_ref()
+                .map(|p| p.header.clone())
                 .unwrap_or_else(|| blockkit::ask_card_header(&ask_obj));
 
             let (answer, summary, resolved_status) =
@@ -10392,28 +10586,87 @@ fn handle_ask_interaction(
                     }
                 };
 
-            let final_status = match ask_store.answer(&ask_id, &answer) {
-                Ok(()) => resolved_status,
-                Err(AnswerError::AlreadyAnswered) => ResolvedStatus::AnsweredLocally,
-                Err(AnswerError::Closed | AnswerError::NotFound) => ResolvedStatus::Expired,
+            match ask_store.answer(&ask_id, &answer) {
+                Ok(()) => {
+                    let pending = PendingAskConfirm {
+                        summary,
+                        intended_status: resolved_status,
+                        reply_target: None,
+                        deadline: Instant::now() + ASK_CONFIRM_TIMEOUT,
+                    };
+                    let thread_ts = tracked.and_then(|p| p.thread_ts);
+                    if let Some(closed) = ask_store.closed(&ask_id) {
+                        pushed_asks.remove(&ask_id);
+                        let card = PushedAsk {
+                            channel: target_channel,
+                            ts: target_ts,
+                            thread_ts,
+                            header,
+                            pending_confirm: None,
+                        };
+                        let _ = finalize_ask_confirmation(
+                            paths,
+                            api,
+                            bot_token,
+                            &ask_id,
+                            &card,
+                            &pending,
+                            Some(closed.reason),
+                        );
+                    } else {
+                        pushed_asks.insert(
+                            ask_id,
+                            PushedAsk {
+                                channel: target_channel,
+                                ts: target_ts,
+                                thread_ts,
+                                header,
+                                pending_confirm: Some(pending),
+                            },
+                        );
+                    }
+                }
+                Err(AnswerError::AlreadyAnswered) => {
+                    pushed_asks.remove(&ask_id);
+                    if !target_channel.is_empty() && !target_ts.is_empty() {
+                        let blocks = blockkit::render_resolved_blocks(
+                            &header,
+                            &summary,
+                            ResolvedStatus::AnsweredLocally,
+                        );
+                        if let Err(e) = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel: target_channel,
+                                ts: target_ts,
+                                text: format!("{header} — {summary}"),
+                                blocks: Some(blocks),
+                            },
+                        ) {
+                            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+                        }
+                    }
+                }
+                Err(AnswerError::Closed | AnswerError::NotFound) => {
+                    pushed_asks.remove(&ask_id);
+                    if !target_channel.is_empty() && !target_ts.is_empty() {
+                        let blocks =
+                            blockkit::render_resolved_blocks(&header, "", ResolvedStatus::Expired);
+                        if let Err(e) = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel: target_channel,
+                                ts: target_ts,
+                                text: header,
+                                blocks: Some(blocks),
+                            },
+                        ) {
+                            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+                        }
+                    }
+                }
                 Err(e) => {
                     log_daemon(paths, &format!("failed to record ask answer {ask_id}: {e}"));
-                    return;
-                }
-            };
-
-            if !target_channel.is_empty() && !target_ts.is_empty() {
-                let blocks = blockkit::render_resolved_blocks(&header, &summary, final_status);
-                if let Err(e) = api.chat_update(
-                    bot_token,
-                    &UpdateMessageRequest {
-                        channel: target_channel,
-                        ts: target_ts,
-                        text: format!("{header} — {summary}"),
-                        blocks: Some(blocks),
-                    },
-                ) {
-                    log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
                 }
             }
         }
@@ -16869,5 +17122,471 @@ mod tests {
         let msg = queued[0].1.as_ref().unwrap();
         assert_eq!(msg.from, chat::FROM_SLACK_OWNER);
         assert!(msg.text.contains("排查今天上午偶发超时"));
+    }
+
+    #[test]
+    fn sync_asks_local_grace_applies_only_when_active_at_mac_and_untakes_when_disabled() {
+        use moss_core::ask::{NewAsk, Store as AskStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let ask_store = AskStore::new(state);
+        let mut pushed_asks = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0123456789".to_string()));
+        let mut last_taker = None;
+        let mut backoff = RetryBackoff::default();
+
+        // (a) Headless Host Mac (`presence == None`): forwards immediately with zero 5s grace.
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        cfg.slack.forward_ask = true;
+        cfg.slack.presence_route = true;
+        let ask_headless = NewAsk {
+            id: "askheadless1".into(),
+            session_id: "sess-h1",
+            prompt_id: "p-h1",
+            tool_use_id: Some("toolu_h1"),
+            session_name: Some("api".into()),
+            cwd: "/work/api",
+            now_ms: now_ms(),
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "echo hi"}));
+        ask_store.create(&ask_headless).unwrap();
+
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(
+            pushed_asks.contains_key("askheadless1"),
+            "headless Mac (presence == None) must forward immediately without 5s grace"
+        );
+        assert!(ask_store.has_taker(SystemTime::now()));
+
+        // (b) Fresh `active_at_mac` with `presence_route = false`: waits during 5s grace,
+        //     then forwards once older than 5s.
+        let presence_file = blockkit::presence_path(state);
+        std::fs::create_dir_all(presence_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &presence_file,
+            json!({
+                "schema": 1,
+                "state": "active_at_mac",
+                "updated_at": rfc3339(now_ms())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        cfg.slack.presence_route = false;
+
+        let ask_fresh = NewAsk {
+            id: "askactive001".into(),
+            session_id: "sess-a1",
+            prompt_id: "p-a1",
+            tool_use_id: Some("toolu_a1"),
+            session_name: Some("web".into()),
+            cwd: "/work/web",
+            now_ms: now_ms(),
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "npm test"}));
+        ask_store.create(&ask_fresh).unwrap();
+
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(
+            !pushed_asks.contains_key("askactive001"),
+            "fresh active_at_mac must defer during the 5s local grace window"
+        );
+
+        let ask_aged = NewAsk {
+            id: "askactive002".into(),
+            session_id: "sess-a2",
+            prompt_id: "p-a2",
+            tool_use_id: Some("toolu_a2"),
+            session_name: Some("web2".into()),
+            cwd: "/work/web2",
+            now_ms: now_ms() - 6_000,
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "npm run build"}));
+        ask_store.create(&ask_aged).unwrap();
+
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(
+            pushed_asks.contains_key("askactive002"),
+            "active_at_mac ask older than 5s must forward"
+        );
+
+        // (c) `idle_away` / `screen_locked`: forwards immediately with zero 5s grace.
+        std::fs::write(
+            &presence_file,
+            json!({
+                "schema": 1,
+                "state": "screen_locked",
+                "updated_at": rfc3339(now_ms())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        cfg.slack.presence_route = true;
+
+        let ask_locked = NewAsk {
+            id: "asklocked001".into(),
+            session_id: "sess-l1",
+            prompt_id: "p-l1",
+            tool_use_id: Some("toolu_l1"),
+            session_name: Some("ops".into()),
+            cwd: "/work/ops",
+            now_ms: now_ms(),
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "ls"}));
+        ask_store.create(&ask_locked).unwrap();
+
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(
+            pushed_asks.contains_key("asklocked001"),
+            "screen_locked must forward immediately without 5s grace"
+        );
+
+        // (d) Disabling forwarding calls `untake("slack")` and clears `last_taker`.
+        cfg.slack.forward_ask = false;
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(last_taker.is_none());
+        assert!(
+            !ask_store.has_taker(SystemTime::now()),
+            "disabling ask forwarding must remove asks/takers/slack.alive"
+        );
+    }
+
+    #[test]
+    fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_outcome() {
+        use moss_core::ask::{NewAsk, Store as AskStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let ask_store = AskStore::new(state);
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        cfg.slack.forward_ask = true;
+        cfg.slack.presence_route = false;
+
+        let mut pushed_asks = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0123456789".to_string()));
+        let mut last_taker = None;
+        let mut backoff = RetryBackoff::default();
+
+        // 1. Multi-question ask pushed once. Submitting with missing selection fails validation
+        //    and MUST keep `pushed_asks` intact so subsequent `sync_asks` does NOT re-post a duplicate.
+        let multi = NewAsk {
+            id: "askmulti0001".into(),
+            session_id: "sess-m1",
+            prompt_id: "p-m1",
+            tool_use_id: Some("toolu_m1"),
+            session_name: Some("api".into()),
+            cwd: "/work/api",
+            now_ms: now_ms() - 6_000,
+            wait_secs: 300,
+        }
+        .question(&json!({
+            "questions": [
+                {
+                    "header": "Q1",
+                    "question": "Pick DB?",
+                    "multiSelect": false,
+                    "options": [{"label": "Postgres"}, {"label": "SQLite"}]
+                },
+                {
+                    "header": "Q2",
+                    "question": "Pick cache?",
+                    "multiSelect": false,
+                    "options": [{"label": "Redis"}, {"label": "None"}]
+                }
+            ]
+        }))
+        .unwrap();
+        ask_store.create(&multi).unwrap();
+
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert_eq!(api.posted.lock().unwrap().len(), 1);
+        assert!(pushed_asks.contains_key("askmulti0001"));
+
+        // Invalid form submit (missing Q2) -> must NOT remove from `pushed_asks`.
+        handle_ask_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            SlackAskAction::FormSubmit {
+                user_id: "U0123456789".into(),
+                ask_id: "askmulti0001".into(),
+                selections: std::collections::BTreeMap::from([(0usize, vec![0usize])]),
+                channel_id: "D0123456789".into(),
+                message_ts: pushed_asks["askmulti0001"].ts.clone(),
+            },
+            &mut pushed_asks,
+        );
+        assert!(
+            pushed_asks.contains_key("askmulti0001"),
+            "validation failure must preserve pushed_asks entry"
+        );
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert_eq!(
+            api.posted.lock().unwrap().len(),
+            1,
+            "sync_asks must not spam duplicate Slack cards after validation failure"
+        );
+
+        // 2. Valid submit -> waits for hook confirmation before locking card.
+        //    When hook closes with Reason::Timeout, card reports timeout rather than success!
+        handle_ask_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            SlackAskAction::FormSubmit {
+                user_id: "U0123456789".into(),
+                ask_id: "askmulti0001".into(),
+                selections: std::collections::BTreeMap::from([
+                    (0usize, vec![0usize]),
+                    (1usize, vec![1usize]),
+                ]),
+                channel_id: "D0123456789".into(),
+                message_ts: pushed_asks["askmulti0001"].ts.clone(),
+            },
+            &mut pushed_asks,
+        );
+        assert!(
+            api.updated.lock().unwrap().is_empty(),
+            "card must not prematurely lock before hook confirms delivery"
+        );
+        assert!(pushed_asks["askmulti0001"].pending_confirm.is_some());
+
+        // Simulate hook timing out right before consuming `.answer.json`.
+        ask_store.close("askmulti0001", Reason::Timeout).unwrap();
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(!pushed_asks.contains_key("askmulti0001"));
+        {
+            let updated = api.updated.lock().unwrap();
+            assert_eq!(updated.len(), 1);
+            let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
+            assert!(
+                blocks_json.contains("已超时"),
+                "timed-out ask must render timeout status, not success: {blocks_json}"
+            );
+            assert!(!blocks_json.contains("已在 Slack 回答"), "{blocks_json}");
+        }
+
+        // 3. When no hook ever picks up `.answer.json`, expiry of deadline locks card as NotWaiting.
+        api.updated.lock().unwrap().clear();
+        let perm = NewAsk {
+            id: "asknowait001".into(),
+            session_id: "sess-nw1",
+            prompt_id: "p-nw1",
+            tool_use_id: Some("toolu_nw1"),
+            session_name: Some("worker".into()),
+            cwd: "/work/worker",
+            now_ms: now_ms() - 6_000,
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "ls"}));
+        ask_store.create(&perm).unwrap();
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        handle_ask_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            SlackAskAction::Permission {
+                user_id: "U0123456789".into(),
+                ask_id: "asknowait001".into(),
+                allow: true,
+                channel_id: "D0123456789".into(),
+                message_ts: pushed_asks["asknowait001"].ts.clone(),
+            },
+            &mut pushed_asks,
+        );
+        // Fast-forward deadline to avoid sleeping 2s in unit test.
+        pushed_asks
+            .get_mut("asknowait001")
+            .unwrap()
+            .pending_confirm
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now() - Duration::from_millis(1);
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(!pushed_asks.contains_key("asknowait001"));
+        {
+            let updated = api.updated.lock().unwrap();
+            assert_eq!(updated.len(), 1);
+            let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
+            assert!(
+                blocks_json.contains("会话已不再等待"),
+                "unpicked answer must render NotWaiting receipt: {blocks_json}"
+            );
+            assert!(!blocks_json.contains("已在 Slack 回答"), "{blocks_json}");
+        }
+
+        // 4. Happy path: hook delivers answer and closes with Reason::Answered -> card locks as success!
+        api.updated.lock().unwrap().clear();
+        let ok_perm = NewAsk {
+            id: "askok0000001".into(),
+            session_id: "sess-ok1",
+            prompt_id: "p-ok1",
+            tool_use_id: Some("toolu_ok1"),
+            session_name: Some("worker".into()),
+            cwd: "/work/worker",
+            now_ms: now_ms() - 6_000,
+            wait_secs: 300,
+        }
+        .permission("Bash", &json!({"command": "cargo check"}));
+        ask_store.create(&ok_perm).unwrap();
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        handle_ask_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            SlackAskAction::Permission {
+                user_id: "U0123456789".into(),
+                ask_id: "askok0000001".into(),
+                allow: true,
+                channel_id: "D0123456789".into(),
+                message_ts: pushed_asks["askok0000001"].ts.clone(),
+            },
+            &mut pushed_asks,
+        );
+        ask_store.close("askok0000001", Reason::Answered).unwrap();
+        sync_asks(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_asks,
+            &mut owner_dm_cache,
+            &mut last_taker,
+            &mut backoff,
+        );
+        assert!(!pushed_asks.contains_key("askok0000001"));
+        {
+            let updated = api.updated.lock().unwrap();
+            assert_eq!(updated.len(), 1);
+            let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
+            assert!(
+                blocks_json.contains("已在 Slack 回答"),
+                "delivered ask must render AnsweredInSlack receipt: {blocks_json}"
+            );
+        }
     }
 }

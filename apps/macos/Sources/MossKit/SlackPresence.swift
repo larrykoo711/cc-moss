@@ -108,4 +108,10 @@ public enum SlackPresenceStore: Sendable {
         }
         return try? JSONDecoder().decode(SlackPresenceHint.self, from: data)
     }
+
+    /// Removes `<stateDir>/desktop/presence.json` if present (ignoring missing file).
+    public static func remove(stateDir: String) {
+        let file = path(stateDir: stateDir)
+        try? FileManager.default.removeItem(atPath: file)
+    }
 }

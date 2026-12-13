@@ -34,6 +34,7 @@ import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import {
   DetailSheet,
+  MossTooltip,
   StatusPill,
 } from '../../components/larry-ui'
 import type {
@@ -68,7 +69,7 @@ export interface NodeInspectorDrawerProps {
   onClose: () => void
   onSelectNode: (nodeId: string) => void
   onEnroll: (slotId: string) => Promise<void>
-  onEnrollSelected: (slotIds: string[]) => Promise<void>
+  onEnrollSelected: (slotIds: string[]) => Promise<boolean>
   onUnenroll: (slotId: string) => Promise<void>
   onUpdateMember: (payload: {
     slot_id: string
@@ -81,7 +82,7 @@ export interface NodeInspectorDrawerProps {
     to_slot_id: string
     kind?: 'peer' | 'collaborates_with'
     note?: string | null
-  }) => Promise<void>
+  }) => Promise<boolean>
   onRemoveLink: (fromSlotId: string, toSlotId: string) => Promise<void>
   onSyncCharter: (slotId: string) => Promise<void>
 }
@@ -201,7 +202,7 @@ export function NodeInspectorDrawer({
         mossBackend: data.moss_kube.backend,
         mossRunning: data.moss_kube.running,
         subtitle: '本机组织主脑 · 直属管理',
-        searchText: `${mossLabel} moss moss-kube groot 主脑 直属`,
+        searchText: `${mossLabel} moss moss-kube 主脑 直属`,
       },
     ]
     const candidates = sortSessionsByStatus(
@@ -241,14 +242,14 @@ export function NodeInspectorDrawer({
   const siblingPeers = useMemo(() => {
     if (!selectedSession || !selectedSession.enrolled) return []
     const explicitSet = new Set(peerEntries.map((e) => e.peerSlotId))
-    const myParent = selectedSession.parent_slot_id ?? MOSS_PARENT_VALUE
+    const myParent = selectedSession.parent_slot_id || MOSS_PARENT_VALUE
     return sortSessionsByStatus(
       data.nodes.filter(
         (n) =>
           n.enrolled &&
           n.slot_id !== selectedSession.slot_id &&
           !explicitSet.has(n.slot_id) &&
-          (n.parent_slot_id ?? MOSS_PARENT_VALUE) === myParent,
+          (n.parent_slot_id || MOSS_PARENT_VALUE) === myParent,
       ),
     )
   }, [data.nodes, peerEntries, selectedSession])
@@ -305,7 +306,7 @@ export function NodeInspectorDrawer({
         ? sessionBySlot.get(selectedSession.parent_slot_id) ?? null
         : null
     const parentStatus = parentSession ? sessionStatusMeta(parentSession) : null
-    const currentParentValue = selectedSession.parent_slot_id ?? MOSS_PARENT_VALUE
+    const currentParentValue = selectedSession.parent_slot_id || MOSS_PARENT_VALUE
     const hasMetaChanges =
       roleDraft.trim() !== (selectedSession.org_role ?? '') ||
       groupDraft.trim() !== (selectedSession.team_group ?? '') ||
@@ -341,8 +342,8 @@ export function NodeInspectorDrawer({
             {roleVisual && roleVisual.emblemBg && (
               <span
                 title={`角色：${roleVisual.label}`}
-                style={{ backgroundColor: roleVisual.emblemBg }}
-                className="absolute -top-1 -right-1 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card text-white shadow-xs"
+                style={{ backgroundColor: roleVisual.emblemBg, color: roleVisual.emblemFg }}
+                className="absolute -top-1 -right-1 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card shadow-xs"
               >
                 {roleVisual.renderIcon('size-2.5')}
               </span>
@@ -393,15 +394,17 @@ export function NodeInspectorDrawer({
               </>
             )}
             <span className="opacity-45">·</span>
-            <button
-              type="button"
-              title={`点击复制完整 ID：${selectedSession.slot_id}`}
-              onClick={() => copyText(selectedSession.slot_id, `已复制会话 ID：${selectedSession.slot_id}`)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.2 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <span>{shortSlotId}</span>
-              <RiFileCopyLine className="size-2.5 opacity-65" aria-hidden="true" />
-            </button>
+            <MossTooltip content={`点击复制完整 ID：${selectedSession.slot_id}`}>
+              <button
+                type="button"
+                aria-label={`复制完整会话 ID：${selectedSession.slot_id}`}
+                onClick={() => copyText(selectedSession.slot_id, `已复制会话 ID：${selectedSession.slot_id}`)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-0.2 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <span>{shortSlotId}</span>
+                <RiFileCopyLine className="size-2.5 opacity-65" aria-hidden="true" />
+              </button>
+            </MossTooltip>
           </div>
         }
         badges={
@@ -485,11 +488,11 @@ export function NodeInspectorDrawer({
             <button
               type="button"
               onClick={() => copyText(attachCmd, `已复制命令：${attachCmd}`)}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-3 font-mono text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              className="inline-flex h-8 min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-3 font-mono text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
             >
-              <RiTerminalLine className="size-3.5 text-primary" aria-hidden="true" />
-              <span>{attachCmd}</span>
-              <RiFileCopyLine className="size-3 opacity-60" aria-hidden="true" />
+              <RiTerminalLine className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span className="min-w-0 truncate">{attachCmd}</span>
+              <RiFileCopyLine className="size-3 shrink-0 opacity-60" aria-hidden="true" />
             </button>
           </>
         }
@@ -528,7 +531,7 @@ export function NodeInspectorDrawer({
         )}
 
         {/* Attention Callout */}
-        {selectedSession.attention && (
+        {isAttention && selectedSession.attention && (
           <div className="rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-3.5 py-2.5 text-xs text-amber-ink">
             <div className="font-semibold">等待确认</div>
             <p className="mt-0.5 mb-0 opacity-90">{selectedSession.attention}</p>
@@ -798,9 +801,11 @@ export function NodeInspectorDrawer({
                     to_slot_id: newPeerSlot,
                     kind: 'collaborates_with',
                     note: newPeerNote.trim() || null,
-                  }).then(() => {
-                    setNewPeerSlot('')
-                    setNewPeerNote('')
+                  }).then((ok) => {
+                    if (ok) {
+                      setNewPeerSlot('')
+                      setNewPeerNote('')
+                    }
                   })
                 }}
                 className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-indigo-border bg-indigo-soft px-2.5 text-xs font-semibold text-indigo-ink transition-colors hover:bg-indigo hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
@@ -904,8 +909,10 @@ export function NodeInspectorDrawer({
 
     const handleConfirmSelected = async () => {
       if (selectedIds.length === 0) return
-      await onEnrollSelected(selectedIds)
-      setOrphanCheckedIds(new Set())
+      const ok = await onEnrollSelected(selectedIds)
+      if (ok) {
+        setOrphanCheckedIds(new Set())
+      }
     }
 
     return (
@@ -996,19 +1003,23 @@ export function NodeInspectorDrawer({
               return (
                 <div
                   key={s.slot_id}
-                  onClick={() => toggleOrphan(s.slot_id)}
                   className={[
-                    'flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-card)] border px-3 py-2.5 transition-colors',
+                    'flex items-center justify-between gap-2 rounded-[var(--r-card)] border px-2.5 py-2 transition-colors',
                     checked
                       ? 'border-primary bg-primary-soft/55'
                       : 'border-border bg-card hover:border-primary-border',
                   ].join(' ')}
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={checked}
+                    aria-label={`选择 ${s.name}`}
+                    onClick={() => toggleOrphan(s.slot_id)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-[var(--r-control-sm)] px-0.5 py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                  >
                     <span
-                      role="checkbox"
-                      aria-checked={checked}
-                      aria-label={`选择 ${s.name}`}
+                      aria-hidden="true"
                       className={[
                         'inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors',
                         checked
@@ -1019,7 +1030,7 @@ export function NodeInspectorDrawer({
                       {checked && <RiCheckLine className="size-3" aria-hidden="true" />}
                     </span>
 
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <AgentIcon agent={s.agent} size="xs" showTooltip={false} />
                         <span className="truncate text-xs font-semibold text-foreground">
@@ -1046,23 +1057,22 @@ export function NodeInspectorDrawer({
                         )}
                       </div>
                     </div>
-                  </div>
+                  </button>
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     <StatusPill tone={st.tone} size="xs" dot pulse={st.pulse}>
                       {st.label}
                     </StatusPill>
-                    <button
-                      type="button"
-                      title="查看单个会话详情"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onSelectNode(sessionNodeId(s.slot_id))
-                      }}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground"
-                    >
-                      <RiArrowRightUpLine className="size-3.5" aria-hidden="true" />
-                    </button>
+                    <MossTooltip content="查看单个会话详情">
+                      <button
+                        type="button"
+                        aria-label={`查看 ${s.name} 详情`}
+                        onClick={() => onSelectNode(sessionNodeId(s.slot_id))}
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                      >
+                        <RiArrowRightUpLine className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </MossTooltip>
                   </div>
                 </div>
               )
@@ -1135,14 +1145,14 @@ export function NodeInspectorDrawer({
             <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
             <span>安全与协同边界</span>
           </div>
-          <div className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-3 py-2">
             <span className="text-muted-foreground">Slack 私信策略</span>
             <StatusPill tone="amber" size="xs">
               <RiLock2Line className="size-2.5" aria-hidden="true" />
               <span>仅 Owner 私信 · 非 Owner 礼貌导流群组</span>
             </StatusPill>
           </div>
-          <div className="flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control-sm)] bg-surface-stage px-3 py-2">
             <span className="text-muted-foreground">历史会话自动收编</span>
             <StatusPill tone={data.auto_enroll ? 'moss' : 'neutral'} size="xs">
               {data.auto_enroll ? '已开启' : '手动收编（默认）'}

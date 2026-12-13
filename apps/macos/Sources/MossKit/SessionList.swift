@@ -85,11 +85,12 @@ public enum SessionList {
     /// `needsYou`: unpinned running sessions asking for attention, lifted above `projects`.
     /// `archived`: shown last, folded under "Archived (N)" unless expanded.
     /// `folderCollapse`: when provided, folders without active sessions collapse by default
-    /// unless manually expanded by the user (or a state filter is active).
+    /// in the All tab (and expand by default in filtered tabs), while manual user toggles
+    /// always win within the active `filterScope`.
     public static func items(pinned: [Session], needsYou: [Session] = [], projects: [Project], older: [Session],
                              olderExpanded: Bool, archived: [Session] = [], archivedExpanded: Bool = false,
                              folderCollapse: FolderCollapse? = nil,
-                             stateFilterActive: Bool = false) -> [SessionListItem] {
+                             filterScope: String? = nil) -> [SessionListItem] {
         var out: [SessionListItem] = []
         var seen = Set<String>()
         func add(_ s: Session, pinned: Bool) {
@@ -111,7 +112,7 @@ public enum SessionList {
             let rows = p.sessions.filter { !seen.contains($0.id) }
             guard !rows.isEmpty else { continue }
             let summary = FolderSummary.make(rows)
-            let expanded = folderCollapse?.isExpanded(path: p.path, summary: summary, stateFilterActive: stateFilterActive) ?? true
+            let expanded = folderCollapse?.isExpanded(path: p.path, summary: summary, filterScope: filterScope) ?? true
             out.append(.projectHeader(p, expanded: expanded, summary: summary))
             if expanded {
                 rows.forEach { add($0, pinned: false) }

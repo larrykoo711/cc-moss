@@ -173,7 +173,15 @@ final class AlertCenter {
         guard !alerts.isEmpty else { return }
         let ctx = context()
         // A question already told you about this session: no second alert.
+        // Also drop stale or already-resolved `needsYou` events so desktop Mo
+        // never speaks "<name> needs you" when nothing is waiting in the panel.
         for alert in alerts where askAlerts.allows(alert, now: now) {
+            if alert.kind == .needsYou {
+                let liveNeedsYou = model.session(alert.slotId)?.needsYou == true
+                let hasOpenAsk = model.askDesk.open.contains { model.askSlot($0.ask) == alert.slotId }
+                let isStale = now.timeIntervalSince(alert.at) > AskAlerts.overlap
+                guard (liveNeedsYou || hasOpenAsk), !isStale else { continue }
+            }
             switch router.route(alert, in: ctx) {
             case .pet:
                 toPet(alert)

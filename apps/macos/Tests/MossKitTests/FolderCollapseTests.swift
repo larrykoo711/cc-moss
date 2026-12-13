@@ -50,8 +50,62 @@ import Testing
         let reloaded = FolderCollapse.load(defaults)
         #expect(reloaded.isExpanded(path: "/work/idle", summary: idleSummary))
         #expect(!reloaded.isExpanded(path: "/work/active", summary: activeSummary))
-        // State filter always expands so filtered rows are visible.
-        #expect(reloaded.isExpanded(path: "/work/active", summary: activeSummary, stateFilterActive: true))
+        // State filter defaults to expanded when no filter-scoped override exists (isolated from All tab).
+        #expect(reloaded.isExpanded(path: "/work/active", summary: activeSummary, filterScope: SessionState.working.rawValue))
+    }
+
+    @Test func filteredTabManualToggleWorksPersistsAndIsolatesFromAllTab() {
+        let defaults = scratchDefaults("FolderCollapseFilteredTests")
+        var collapse = FolderCollapse.load(defaults)
+        let summary = FolderSummary(total: 2, waiting: 2)
+        let waitingScope = SessionState.waiting.rawValue
+        let workingScope = SessionState.working.rawValue
+
+        // Filtered tab defaults to expanded even when All tab defaults to collapsed.
+        #expect(!collapse.isExpanded(path: "/work/repo", summary: summary, filterScope: nil))
+        #expect(collapse.isExpanded(path: "/work/repo", summary: summary, filterScope: waitingScope))
+
+        // User clicks header in Waiting tab to collapse it: manual click wins!
+        collapse.toggle(path: "/work/repo", currentlyExpanded: true, filterScope: waitingScope)
+        #expect(!collapse.isExpanded(path: "/work/repo", summary: summary, filterScope: waitingScope))
+        // Other filter tabs and All tab are unaffected.
+        #expect(collapse.isExpanded(path: "/work/repo", summary: summary, filterScope: workingScope))
+        #expect(!collapse.isExpanded(path: "/work/repo", summary: summary, filterScope: nil))
+        #expect(collapse.overrides["/work/repo"] == nil)
+        #expect(collapse.overrides["filter:waiting:/work/repo"] == false)
+
+        // Persists cleanly across save/load.
+        collapse.save(defaults)
+        var reloaded = FolderCollapse.load(defaults)
+        #expect(!reloaded.isExpanded(path: "/work/repo", summary: summary, filterScope: waitingScope))
+
+        // SessionList respects the collapsed override inside the filtered tab.
+        let list = sessions([
+            sessionJSON(id: "W1", name: "idle-1", busy: false, cwd: "/work/repo", lastActive: "2026-12-11T09:00:00Z"),
+            sessionJSON(id: "W2", name: "idle-2", busy: false, cwd: "/work/repo", lastActive: "2026-12-11T08:00:00Z"),
+        ])
+        let projects = Grouping.projects(list, home: "/home/u")
+        let collapsedItems = SessionList.items(
+            pinned: [],
+            projects: projects,
+            older: [],
+            olderExpanded: false,
+            folderCollapse: reloaded,
+            filterScope: waitingScope
+        )
+        #expect(collapsedItems.map(\.id) == ["header:project:/work/repo"])
+
+        // Clicking again re-expands it in Waiting tab.
+        reloaded.toggle(path: "/work/repo", currentlyExpanded: false, filterScope: waitingScope)
+        let expandedItems = SessionList.items(
+            pinned: [],
+            projects: projects,
+            older: [],
+            olderExpanded: false,
+            folderCollapse: reloaded,
+            filterScope: waitingScope
+        )
+        #expect(expandedItems.map(\.id) == ["header:project:/work/repo", "W1", "W2"])
     }
 
     @Test func mossReplyWatchSurfacesHostModeFirstFetchReplyAndConfirmTitle() {

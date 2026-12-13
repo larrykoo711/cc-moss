@@ -35,6 +35,8 @@ import { NodeInspectorDrawer } from './NodeInspectorDrawer'
 import {
   buildTopologyGraph,
   isSessionRecentlyActive,
+  reconcileEdgesIncremental,
+  reconcileNodesIncremental,
   type TopologyNode,
   type TopologyScope,
 } from './topologyLayout'
@@ -45,7 +47,7 @@ export interface OrgTopologyCanvasProps {
   mutating: boolean
   enrollingSlotIds: ReadonlySet<string>
   onEnroll: (slotId: string) => Promise<void>
-  onEnrollSelected: (slotIds: string[]) => Promise<void>
+  onEnrollSelected: (slotIds: string[]) => Promise<boolean>
   onUnenroll: (slotId: string) => Promise<void>
   onUpdateMember: (payload: {
     slot_id: string
@@ -58,7 +60,7 @@ export interface OrgTopologyCanvasProps {
     to_slot_id: string
     kind?: 'peer' | 'collaborates_with'
     note?: string | null
-  }) => Promise<void>
+  }) => Promise<boolean>
   onRemoveLink: (fromSlotId: string, toSlotId: string) => Promise<void>
   onSyncCharter: (slotId: string) => Promise<void>
 }
@@ -90,8 +92,12 @@ function miniMapNodeColor(node: Node): string {
       }
       if (!data.session?.enrolled) return 'color-mix(in oklab, var(--amber) 45%, var(--card))'
       if (data.session?.status === 'interrupted') return 'color-mix(in oklab, var(--crimson) 48%, var(--card))'
-      if (data.session?.attention) return 'color-mix(in oklab, var(--amber) 65%, var(--card))'
-      if (data.session?.busy) return 'color-mix(in oklab, var(--primary) 68%, var(--card))'
+      if (data.session?.status === 'running' && data.session?.attention) {
+        return 'color-mix(in oklab, var(--amber) 65%, var(--card))'
+      }
+      if (data.session?.status === 'running' && data.session?.busy) {
+        return 'color-mix(in oklab, var(--primary) 68%, var(--card))'
+      }
       return 'color-mix(in oklab, var(--foreground) 18%, var(--card))'
     }
     default:
@@ -116,131 +122,6 @@ function miniMapNodeStrokeColor(node: Node): string {
     default:
       return 'transparent'
   }
-}
-
-function nodeDataFingerprint(data: TopologyNode['data']): string {
-  switch (data.kind) {
-    case 'owner':
-      return `o|${data.owner.uid}|${data.owner.name}|${data.owner.avatar_url ?? ''}|${data.highlighted}|${data.dimmed}`
-    case 'moss':
-      return `m|${data.moss.name}|${data.moss.running}|${data.moss.mode}|${data.moss.active_workers}|${data.stats.managed}|${data.stats.unmanaged}|${data.stats.active}|${data.highlighted}|${data.dimmed}`
-    case 'session': {
-      const s = data.session
-      const t = s.active_tasks
-      return [
-        's',
-        s.slot_id,
-        s.name,
-        s.agent,
-        s.status,
-        s.busy ? 1 : 0,
-        s.attention ?? '',
-        s.enrolled ? 1 : 0,
-        s.parent_slot_id ?? '',
-        s.org_role ?? '',
-        s.team_group ?? '',
-        s.org_rev,
-        s.injected_rev,
-        s.prompt_synced ? 1 : 0,
-        s.peer_count,
-        s.subordinate_count,
-        t?.background ?? 0,
-        t?.cron ?? 0,
-        t?.subagent ?? 0,
-        data.parentLabel,
-        data.enrolling ? 1 : 0,
-        data.highlighted ? 1 : 0,
-        data.dimmed ? 1 : 0,
-      ].join('|')
-    }
-    case 'directFleet':
-      return `f|${data.squadTitle}|${data.squadTheme?.id ?? ''}|${data.count}|${data.leaderCount}|${data.busyCount}|${data.runningCount}|${data.attentionCount}|${data.interruptedCount}|${data.dimmed}`
-    case 'orphanPool':
-      return `p|${data.count}|${data.totalUnmanaged}|${data.runningCount}|${data.dimmed}`
-    case 'slackChannel':
-      return `ch|${data.channel.channel_id}|${data.channel.name}|${data.channel.worker_active}|${data.colleagueCount}|${data.highlighted}|${data.dimmed}`
-    case 'slackColleague':
-      return `co|${data.colleague.uid}|${data.colleague.name}|${data.colleague.member_kind}|${data.colleague.dm_locked}|${data.highlighted}|${data.dimmed}`
-  }
-}
-
-function edgeFingerprint(e: Edge): string {
-  return `${e.id}|${e.source}|${e.target}|${e.sourceHandle ?? ''}|${e.targetHandle ?? ''}|${e.animated ? 1 : 0}|${String(e.style?.stroke ?? '')}|${String(e.style?.strokeWidth ?? '')}|${String(e.label ?? '')}`
-}
-
-function reconcileNodesIncremental(
-  prev: TopologyNode[],
-  next: TopologyNode[],
-  forceRelayout: boolean,
-): TopologyNode[] {
-  const prevById = new Map<string, TopologyNode>()
-  for (const n of prev) prevById.set(n.id, n)
-
-  // Layout changed when node set, parent containment, or container box size changed.
-  const layoutChanged =
-    forceRelayout ||
-    prev.length !== next.length ||
-    next.some((n) => {
-      const p = prevById.get(n.id)
-      if (!p) return true
-      return p.parentId !== n.parentId || p.width !== n.width || p.height !== n.height
-    })
-
-  let anyDiff = prev.length !== next.length
-  const out: TopologyNode[] = next.map((n, idx) => {
-    const p = prevById.get(n.id)
-    if (!p) {
-      anyDiff = true
-      return { ...n, position: { ...n.position } }
-    }
-    const sameData = nodeDataFingerprint(p.data) === nodeDataFingerprint(n.data)
-    if (!layoutChanged && sameData && prev[idx] === p) {
-      return p
-    }
-    if (!layoutChanged) {
-      // Preserve user's drag position & selection when only status/data changed!
-      anyDiff = true
-      return {
-        ...p,
-        data: sameData ? p.data : n.data,
-      }
-    }
-    const samePos = p.position.x === n.position.x && p.position.y === n.position.y
-    const sameParent = p.parentId === n.parentId
-    const sameSize = p.width === n.width && p.height === n.height
-    if (sameData && samePos && sameParent && sameSize && prev[idx] === p) {
-      return p
-    }
-    anyDiff = true
-    return {
-      ...n,
-      position: { ...n.position },
-      selected: p.selected,
-      data: sameData ? p.data : n.data,
-    }
-  })
-
-  return anyDiff ? out : prev
-}
-
-function reconcileEdgesIncremental(prev: Edge[], next: Edge[]): Edge[] {
-  if (prev.length === next.length) {
-    let allSame = true
-    for (let i = 0; i < next.length; i++) {
-      if (edgeFingerprint(prev[i]!) !== edgeFingerprint(next[i]!)) {
-        allSame = false
-        break
-      }
-    }
-    if (allSame) return prev
-  }
-  const prevById = new Map<string, Edge>()
-  for (const e of prev) prevById.set(e.id, e)
-  return next.map((e) => {
-    const p = prevById.get(e.id)
-    if (p && edgeFingerprint(p) === edgeFingerprint(e)) return p
-    return e
-  })
 }
 
 function OrgTopologyCanvasInner({
@@ -291,6 +172,13 @@ function OrgTopologyCanvasInner({
     [data.stats.active, data.nodes],
   )
 
+  const visibleSessionCount = useMemo(
+    () => built.nodes.filter((n) => n.type === 'session').length,
+    [built.nodes],
+  )
+  const activeFilterHidAll =
+    activeOnly && scope !== 'slack' && data.nodes.length > 0 && visibleSessionCount === 0
+
   const [nodes, setNodes, onNodesChange] = useNodesState<TopologyNode>(built.nodes)
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(built.edges)
 
@@ -304,18 +192,23 @@ function OrgTopologyCanvasInner({
 
   // Zero-flash initial viewport fit: wait until React Flow measures nodes, fit synchronously
   // with duration=0 BEFORE revealing the canvas (opacity 0 -> 1), eliminating the 100%-zoom flash!
+  // Mark didInitialFitRef inside the rAF callback so StrictMode / early cleanup never swallows the fit.
   const didInitialFitRef = useRef(false)
   useEffect(() => {
     if (didInitialFitRef.current) return
     if (!nodesInitialized && nodes.length > 0) return
-    didInitialFitRef.current = true
-    const raf = window.requestAnimationFrame(() => {
+    let innerRaf: number | null = null
+    const outerRaf = window.requestAnimationFrame(() => {
+      didInitialFitRef.current = true
       void fitView({ padding: 0.14, duration: 0, maxZoom: 1.08 })
-      window.requestAnimationFrame(() => {
+      innerRaf = window.requestAnimationFrame(() => {
         setViewportReady(true)
       })
     })
-    return () => window.cancelAnimationFrame(raf)
+    return () => {
+      window.cancelAnimationFrame(outerRaf)
+      if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
+    }
   }, [nodesInitialized, nodes.length, fitView])
 
   // Fallback reveal guard in case canvas mounts with 0 measurable nodes
@@ -326,17 +219,31 @@ function OrgTopologyCanvasInner({
   }, [viewportReady])
 
   // Smooth fit ONLY when the user explicitly toggles scope / activeOnly filter (NOT on SSE/auto-refresh!)
+  // Wait for React Flow nodesInitialized + next frame so newly un-hidden sessions are measured first.
   const filterKey = `${scope}:${activeOnly}`
   const prevFilterKeyRef = useRef(filterKey)
+  const pendingFilterFitRef = useRef(false)
   useEffect(() => {
-    if (prevFilterKeyRef.current === filterKey) return
-    prevFilterKeyRef.current = filterKey
-    if (!viewportReady) return
-    const raf = window.requestAnimationFrame(() => {
-      void fitView({ padding: 0.14, duration: 220, maxZoom: 1.08 })
+    if (prevFilterKeyRef.current !== filterKey) {
+      prevFilterKeyRef.current = filterKey
+      if (viewportReady) {
+        pendingFilterFitRef.current = true
+      }
+    }
+    if (!pendingFilterFitRef.current || !viewportReady) return
+    if (!nodesInitialized && nodes.length > 0) return
+    let innerRaf: number | null = null
+    const outerRaf = window.requestAnimationFrame(() => {
+      innerRaf = window.requestAnimationFrame(() => {
+        pendingFilterFitRef.current = false
+        void fitView({ padding: 0.14, duration: 220, maxZoom: 1.08 })
+      })
     })
-    return () => window.cancelAnimationFrame(raf)
-  }, [filterKey, viewportReady, fitView])
+    return () => {
+      window.cancelAnimationFrame(outerRaf)
+      if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
+    }
+  }, [filterKey, viewportReady, nodesInitialized, nodes.length, fitView])
 
   // Center on first search match when query changes
   const firstMatchId = built.matchedNodeIds[0] ?? null
@@ -388,7 +295,7 @@ function OrgTopologyCanvasInner({
   return (
     <div
       data-slot="team-topology-stage"
-      className="flex min-h-[560px] h-[calc(100vh-146px)] flex-1 flex-col gap-2.5"
+      className="flex min-h-0 flex-1 flex-col gap-2.5"
     >
       {/* Top Canvas Toolbar — single-row on xl+, clean zero-overlap two-row on narrow/mobile */}
       <div
@@ -519,8 +426,25 @@ function OrgTopologyCanvasInner({
       {/* Full-bleed Interactive React Flow Canvas */}
       <div
         data-slot="team-topology-canvas-frame"
-        className="moss-team-flow relative min-h-[440px] flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-surface-stage shadow-[var(--shadow-card)]"
+        className="moss-team-flow relative min-h-[260px] flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-surface-stage shadow-[var(--shadow-card)]"
       >
+        {activeFilterHidAll && (
+          <div
+            data-slot="team-topology-empty-active-banner"
+            className="pointer-events-auto absolute top-3 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-full border border-border-control bg-card/95 px-3.5 py-1.5 text-xs text-muted-foreground shadow-[var(--shadow-md)] backdrop-blur-sm"
+          >
+            <span>
+              当前已隐藏 <strong className="font-mono text-foreground">{data.nodes.length}</strong> 个历史非活跃会话
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveOnly(false)}
+              className="inline-flex cursor-pointer items-center rounded-full border border-primary-border bg-primary-soft px-2.5 py-0.5 text-[11px] font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground"
+            >
+              显示全部会话
+            </button>
+          </div>
+        )}
         <div
           className={[
             'h-full w-full transition-opacity duration-150',

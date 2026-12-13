@@ -155,7 +155,7 @@ final class AppModel {
         }
         return SessionList.items(pinned: pinnedShown, needsYou: needsYouShown, projects: projects, older: olderShown,
                                  olderExpanded: olderExpanded, archived: archivedShown, archivedExpanded: archivedExpanded,
-                                 folderCollapse: folderCollapse, stateFilterActive: stateFilter != nil)
+                                 folderCollapse: folderCollapse, filterScope: stateFilter?.rawValue)
     }
     /// You typed in the line: a suggestion arriving later leaves it alone.
     /// Claude Code's suggestion in that line: quiet until you touch it.
@@ -537,7 +537,7 @@ final class AppModel {
 
     /// Manually expand or collapse a working-directory group and persist the choice.
     func toggleFolder(_ path: String, currentlyExpanded: Bool) {
-        folderCollapse.toggle(path: path, currentlyExpanded: currentlyExpanded)
+        folderCollapse.toggle(path: path, currentlyExpanded: currentlyExpanded, filterScope: stateFilter?.rawValue)
         if folderCollapsePersist { folderCollapse.save() }
     }
 
@@ -545,8 +545,9 @@ final class AppModel {
     func expandFolderIfNeeded(for session: Session) {
         guard let project = projects.first(where: { $0.sessions.contains(where: { $0.id == session.id }) }) else { return }
         let summary = FolderSummary.make(project.sessions)
-        if !folderCollapse.isExpanded(path: project.path, summary: summary, stateFilterActive: stateFilter != nil) {
-            folderCollapse.setExpanded(true, for: project.path)
+        let scope = stateFilter?.rawValue
+        if !folderCollapse.isExpanded(path: project.path, summary: summary, filterScope: scope) {
+            folderCollapse.setExpanded(true, for: project.path, filterScope: scope)
             if folderCollapsePersist { folderCollapse.save() }
         }
     }

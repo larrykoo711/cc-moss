@@ -23,10 +23,7 @@ use moss_core::host::{BackendKind, HostBackend, HostEnv, HostHandle, TmuxBackend
 use moss_core::host_rex::RexBackend;
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, rfc3339, Slot};
-use moss_core::team::{
-    LinkKind, ENV_TEAM_ENROLLED, ENV_TEAM_GROUP, ENV_TEAM_PARENT, ENV_TEAM_PEERS, ENV_TEAM_ROLE,
-    MOSS_ROOT_ID,
-};
+use moss_core::team::{LinkKind, ENV_TEAM_LAUNCH_TOKEN, MOSS_ROOT_ID};
 use moss_core::tmux::Socket;
 use moss_core::{launch_args, moss, naming, proc, store_dir};
 
@@ -865,78 +862,104 @@ fn format_agy_inject_output(charter: &str) -> String {
     .to_string()
 }
 
-/// Auto-enroll (when `CC_MOSS_TEAM_ENROLLED=1` or `config.team.auto_enroll` is set) and
-/// render the compact `moss-team` org charter ONCE whenever `enrolled && org_rev > injected_rev`,
+/// Auto-enroll (when a valid one-time `CC_MOSS_TEAM_LAUNCH_ID` intent exists in
+/// `registry.db` or `config.team.auto_enroll` is enabled) and render the compact
+/// `moss-team` org charter ONCE whenever `enrolled && org_rev > injected_rev`,
 /// advancing `injected_rev` atomically.
+///
+/// Untrusted raw `CC_MOSS_TEAM_*` environment variables are NEVER trusted for org
+/// placement or peer links.
 fn maybe_inject_team_charter(registry: &Registry, slot: &Slot, config: &Config) -> Option<String> {
-    maybe_inject_team_charter_with_env(
+    maybe_inject_team_charter_with_token(
         registry,
         slot,
         config,
         &store_dir::state_dir(),
-        env(ENV_TEAM_ENROLLED).as_deref(),
-        env(ENV_TEAM_PARENT).as_deref(),
-        env(ENV_TEAM_ROLE).as_deref(),
-        env(ENV_TEAM_GROUP).as_deref(),
-        env(ENV_TEAM_PEERS).as_deref(),
+        env(ENV_TEAM_LAUNCH_TOKEN).as_deref(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_inject_team_charter_with_env(
+fn maybe_inject_team_charter_with_token(
     registry: &Registry,
     slot: &Slot,
     config: &Config,
     state_dir: &std::path::Path,
-    env_enrolled: Option<&str>,
-    env_parent: Option<&str>,
-    env_role: Option<&str>,
-    env_group: Option<&str>,
-    env_peers: Option<&str>,
+    launch_token: Option<&str>,
 ) -> Option<String> {
     if slot.is_moss() || !config.is_moss_kube_enabled() {
         return None;
     }
 
     let existing = registry.team_member(&slot.slot_id).ok().flatten();
-    if existing.is_none() && (env_enrolled == Some("1") || config.team.auto_enroll) {
-        let candidate_parent = env_parent
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != slot.slot_id)
-            .unwrap_or(MOSS_ROOT_ID);
-        let raw_parent = if candidate_parent != MOSS_ROOT_ID
-            && !registry
-                .team_member(candidate_parent)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.enrolled)
-        {
-            MOSS_ROOT_ID
-        } else {
-            candidate_parent
-        };
-        let fallback_group = super::team::default_group_from_cwd(&slot.cwd);
-        let eff_group = env_group
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(fallback_group);
+    if existing.is_none() {
         let now = now_ms();
-        let _ = registry.team_enroll(
-            &slot.slot_id,
-            Some(raw_parent),
-            env_role,
-            eff_group.as_deref(),
-            now,
-        );
-        if let Some(peers_csv) = env_peers {
-            for peer_id in peers_csv
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != slot.slot_id)
+        let consumed = launch_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .and_then(|tok| {
+                registry
+                    .team_consume_launch_intent(tok, &slot.slot_id, now)
+                    .ok()
+                    .flatten()
+            });
+        if let Some(intent) = consumed {
+            let candidate_parent = intent.parent_slot_id.trim();
+            let raw_parent = if candidate_parent.is_empty()
+                || candidate_parent == slot.slot_id
+                || candidate_parent == MOSS_ROOT_ID
             {
-                let _ = registry.team_add_link(&slot.slot_id, peer_id, LinkKind::Peer, None, now);
+                MOSS_ROOT_ID
+            } else {
+                let parent_valid = registry
+                    .team_member(candidate_parent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.enrolled)
+                    && registry.slots().ok().is_some_and(|slots| {
+                        slots.iter().any(|s| {
+                            s.slot_id == candidate_parent
+                                && !s.is_moss()
+                                && !s.is_archived()
+                                && crate::reconcile::slot_effective_status(s)
+                                    != moss_core::slot::Status::Closed
+                        })
+                    });
+                if parent_valid {
+                    candidate_parent
+                } else {
+                    MOSS_ROOT_ID
+                }
+            };
+            let eff_group = intent
+                .team_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| super::team::default_group_from_cwd(&slot.cwd));
+            let _ = registry.team_enroll(
+                &slot.slot_id,
+                Some(raw_parent),
+                intent.org_role.as_deref(),
+                eff_group.as_deref(),
+                now,
+            );
+            for peer_id in &intent.peers {
+                let peer = peer_id.trim();
+                if !peer.is_empty() && peer != slot.slot_id {
+                    // `team_add_link` enforces peer is active, non-Moss, and enrolled.
+                    let _ = registry.team_add_link(&slot.slot_id, peer, LinkKind::Peer, None, now);
+                }
             }
+        } else if config.team.auto_enroll {
+            let fallback_group = super::team::default_group_from_cwd(&slot.cwd);
+            let _ = registry.team_enroll(
+                &slot.slot_id,
+                Some(MOSS_ROOT_ID),
+                None,
+                fallback_group.as_deref(),
+                now,
+            );
         }
     }
 
@@ -1119,76 +1142,118 @@ mod tests {
     }
 
     #[test]
-    fn maybe_inject_team_charter_enrolls_once_and_reinjects_on_org_rev_bump() {
+    fn maybe_inject_team_charter_consumes_one_time_intent_and_rejects_forgery_and_replay() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
         let mut reg = Registry::open(&state.join("registry.db")).unwrap();
-        let ev = Event::Start {
-            source: StartSource::Startup,
-            session_id: "sess-team-1".into(),
-            cwd: "/tmp/work/demo".into(),
-            title: Some("worker-1".into()),
-            transcript_path: None,
+        let seed_slot = |reg: &mut Registry, sid: &str, name: &str| -> Slot {
+            let ev = Event::Start {
+                source: StartSource::Startup,
+                session_id: sid.into(),
+                cwd: "/tmp/work/demo".into(),
+                title: Some(name.into()),
+                transcript_path: None,
+            };
+            let ctx = Context {
+                pid: None,
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now_ms(),
+            };
+            reg.apply_for(AgentKind::Agy, &ev, &ctx).unwrap();
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.session_id == sid)
+                .unwrap()
         };
-        let ctx = Context {
-            pid: Some(std::process::id()),
-            pid_start: proc::start_time(std::process::id()),
-            tmux: None,
-            launch_args: None,
-            provider: None,
-            now_ms: now_ms(),
-        };
-        reg.apply_for(AgentKind::Agy, &ev, &ctx).unwrap();
-        let slot = reg.slots().unwrap().into_iter().next().unwrap();
 
-        // Steward mode: never injects.
+        let slot = seed_slot(&mut reg, "sess-team-1", "worker-1");
+        let enrolled_peer = seed_slot(&mut reg, "sess-peer-ok", "peer-ok");
+        let orphan_peer = seed_slot(&mut reg, "sess-peer-orphan", "peer-orphan");
+        let moss_slot = seed_slot(&mut reg, "sess-moss", "Moss");
+        reg.set_role(&moss_slot.slot_id, moss::ROLE).unwrap();
+        reg.team_enroll(
+            &enrolled_peer.slot_id,
+            Some(MOSS_ROOT_ID),
+            Some("peer"),
+            Some("core"),
+            now_ms(),
+        )
+        .unwrap();
+
+        let token = reg
+            .team_create_launch_intent(
+                None,
+                MOSS_ROOT_ID,
+                Some("worker"),
+                Some("core"),
+                &[
+                    enrolled_peer.slot_id.clone(),
+                    orphan_peer.slot_id.clone(),
+                    moss_slot.slot_id.clone(),
+                ],
+                now_ms(),
+            )
+            .unwrap();
+
+        // Steward mode: never consumes token or injects.
         let mut cfg = Config::default();
         cfg.moss.enabled = true;
         cfg.moss.mode = MossMode::Steward;
-        assert!(maybe_inject_team_charter_with_env(
+        assert!(
+            maybe_inject_team_charter_with_token(&reg, &slot, &cfg, state, Some(&token)).is_none()
+        );
+        assert!(reg.team_member(&slot.slot_id).unwrap().is_none());
+
+        // Host mode (`moss-kube`): forged/unknown token does NOT enroll.
+        cfg.moss.mode = MossMode::Host;
+        assert!(maybe_inject_team_charter_with_token(
             &reg,
             &slot,
             &cfg,
             state,
-            Some("1"),
-            Some("moss"),
-            Some("worker"),
-            Some("core"),
-            None,
+            Some("forged-token-deadbeef"),
         )
         .is_none());
+        assert!(reg.team_member(&slot.slot_id).unwrap().is_none());
 
-        // Host mode (`moss-kube`): auto-enrolls from env and injects once (rev 1).
-        cfg.moss.mode = MossMode::Host;
-        let first = maybe_inject_team_charter_with_env(
-            &reg,
-            &slot,
-            &cfg,
-            state,
-            Some("1"),
-            Some("moss"),
-            Some("worker"),
-            Some("core"),
-            None,
-        );
+        // Valid one-time token enrolls slot, links ONLY valid enrolled non-Moss peer, and injects charter.
+        let first = maybe_inject_team_charter_with_token(&reg, &slot, &cfg, state, Some(&token));
         assert!(first.is_some());
-        assert!(first.unwrap().contains("rev 1"));
+        assert!(first.unwrap().contains("peer-ok"));
+        let links = reg.team_links().unwrap();
+        assert_eq!(
+            links.len(),
+            1,
+            "only enrolled non-Moss peer may be linked: {links:?}"
+        );
 
         // Second call with unchanged org_rev -> None (zero redundant injection!).
-        assert!(maybe_inject_team_charter_with_env(
-            &reg, &slot, &cfg, state, None, None, None, None, None,
+        assert!(maybe_inject_team_charter_with_token(&reg, &slot, &cfg, state, None).is_none());
+
+        // Replaying the same consumed token on a nested child session MUST NOT enroll it!
+        let nested_child = seed_slot(&mut reg, "sess-nested-child", "nested");
+        assert!(maybe_inject_team_charter_with_token(
+            &reg,
+            &nested_child,
+            &cfg,
+            state,
+            Some(&token),
         )
         .is_none());
+        assert!(reg.team_member(&nested_child.slot_id).unwrap().is_none());
 
-        // Updating role bumps org_rev to 2 -> injects rev 2 once.
+        // Updating role bumps org_rev -> injects updated charter once.
+        let rev_before = reg.team_member(&slot.slot_id).unwrap().unwrap().org_rev;
         reg.team_update_member(&slot.slot_id, None, Some("leader"), None, now_ms())
             .unwrap();
-        let second = maybe_inject_team_charter_with_env(
-            &reg, &slot, &cfg, state, None, None, None, None, None,
-        );
+        let second = maybe_inject_team_charter_with_token(&reg, &slot, &cfg, state, None);
         assert!(second.is_some());
         let text = second.unwrap();
-        assert!(text.contains("rev 2"), "{text}");
+        assert!(text.contains(&format!("rev {}", rev_before + 1)), "{text}");
         assert!(text.contains("leader"), "{text}");
     }
 }

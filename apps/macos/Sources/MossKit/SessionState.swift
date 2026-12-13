@@ -1,7 +1,7 @@
 import Foundation
 
 /// What a session is doing, as the picker shows it.
-public enum SessionState: Equatable, Sendable {
+public enum SessionState: String, Equatable, Sendable {
     /// Running and asking for your attention (permission, question, or input).
     case needsYou
     /// Claude is working on a turn.
@@ -68,7 +68,7 @@ extension Session {
     /// Priority rank inside the "Needs you" triage section:
     /// `permission` (0) > `question` (1) > `input` (2) > any other non-empty attention (3).
     public var attentionRank: Int {
-        switch attention {
+        switch effectiveAttention {
         case "permission": 0
         case "question": 1
         case "input": 2
@@ -84,7 +84,7 @@ extension Session {
     public func attentionHint(lang: Lang) -> String? {
         guard needsYou else { return nil }
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
-        switch attention {
+        switch effectiveAttention {
         case "permission": return t("Needs your OK", "等你同意")
         case "question": return t("Has a question", "有个问题")
         case "input": return t("Waiting for your reply", "等你回话")

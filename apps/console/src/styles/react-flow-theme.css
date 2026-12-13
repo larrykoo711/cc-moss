@@ -5,6 +5,86 @@
  * Zero transition-all · Zero hardcoded hover colors.
  * --------------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------------
+ * Squad Palette CSS Custom Properties (WCAG AA >= 4.5:1 Light & Dark)
+ * --------------------------------------------------------------------------- */
+:root {
+  --squad-indigo-accent: #4f6ef7;
+  --squad-indigo-ink: #3730a3;
+  --squad-indigo-badge-fg: #ffffff;
+  --squad-indigo-surface: color-mix(in oklab, var(--squad-indigo-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-indigo-border: color-mix(in oklab, var(--squad-indigo-accent) 34%, var(--border));
+
+  --squad-amber-accent: #d97706;
+  --squad-amber-ink: #b45309;
+  --squad-amber-badge-fg: #ffffff;
+  --squad-amber-surface: color-mix(in oklab, var(--squad-amber-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-amber-border: color-mix(in oklab, var(--squad-amber-accent) 34%, var(--border));
+
+  --squad-teal-accent: #0d9488;
+  --squad-teal-ink: #0f766e;
+  --squad-teal-badge-fg: #ffffff;
+  --squad-teal-surface: color-mix(in oklab, var(--squad-teal-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-teal-border: color-mix(in oklab, var(--squad-teal-accent) 34%, var(--border));
+
+  --squad-violet-accent: #7c3aed;
+  --squad-violet-ink: #6d28d9;
+  --squad-violet-badge-fg: #ffffff;
+  --squad-violet-surface: color-mix(in oklab, var(--squad-violet-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-violet-border: color-mix(in oklab, var(--squad-violet-accent) 34%, var(--border));
+
+  --squad-sky-accent: #0284c7;
+  --squad-sky-ink: #0369a1;
+  --squad-sky-badge-fg: #ffffff;
+  --squad-sky-surface: color-mix(in oklab, var(--squad-sky-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-sky-border: color-mix(in oklab, var(--squad-sky-accent) 34%, var(--border));
+
+  --squad-rose-accent: #e11d48;
+  --squad-rose-ink: #be123c;
+  --squad-rose-badge-fg: #ffffff;
+  --squad-rose-surface: color-mix(in oklab, var(--squad-rose-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
+  --squad-rose-border: color-mix(in oklab, var(--squad-rose-accent) 34%, var(--border));
+}
+
+:root[data-theme="dark"],
+:root.dark {
+  --squad-indigo-accent: #818cf8;
+  --squad-indigo-ink: #a5b4fc;
+  --squad-indigo-badge-fg: #0f172a;
+  --squad-indigo-surface: color-mix(in oklab, var(--squad-indigo-accent) 8%, var(--card));
+  --squad-indigo-border: color-mix(in oklab, var(--squad-indigo-accent) 36%, var(--border));
+
+  --squad-amber-accent: #f59e0b;
+  --squad-amber-ink: #fcd34d;
+  --squad-amber-badge-fg: #111318;
+  --squad-amber-surface: color-mix(in oklab, var(--squad-amber-accent) 8%, var(--card));
+  --squad-amber-border: color-mix(in oklab, var(--squad-amber-accent) 36%, var(--border));
+
+  --squad-teal-accent: #2dd4bf;
+  --squad-teal-ink: #5eead4;
+  --squad-teal-badge-fg: #0b1a19;
+  --squad-teal-surface: color-mix(in oklab, var(--squad-teal-accent) 8%, var(--card));
+  --squad-teal-border: color-mix(in oklab, var(--squad-teal-accent) 36%, var(--border));
+
+  --squad-violet-accent: #a78bfa;
+  --squad-violet-ink: #c4b5fd;
+  --squad-violet-badge-fg: #111318;
+  --squad-violet-surface: color-mix(in oklab, var(--squad-violet-accent) 8%, var(--card));
+  --squad-violet-border: color-mix(in oklab, var(--squad-violet-accent) 36%, var(--border));
+
+  --squad-sky-accent: #38bdf8;
+  --squad-sky-ink: #7dd3fc;
+  --squad-sky-badge-fg: #0b1520;
+  --squad-sky-surface: color-mix(in oklab, var(--squad-sky-accent) 8%, var(--card));
+  --squad-sky-border: color-mix(in oklab, var(--squad-sky-accent) 36%, var(--border));
+
+  --squad-rose-accent: #fb7185;
+  --squad-rose-ink: #fda4af;
+  --squad-rose-badge-fg: #1a0b10;
+  --squad-rose-surface: color-mix(in oklab, var(--squad-rose-accent) 8%, var(--card));
+  --squad-rose-border: color-mix(in oklab, var(--squad-rose-accent) 36%, var(--border));
+}
+
 .moss-team-flow {
   --xy-background-color: var(--surface-stage);
   --xy-background-pattern-dots-color: var(--border-control);

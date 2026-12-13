@@ -167,6 +167,11 @@ private actor StdinRecordingRunner: CommandRunner {
         #expect(readBack == hint)
         let attrs = try FileManager.default.attributesOfItem(atPath: SlackPresenceStore.path(stateDir: dir))
         #expect((attrs[.posixPermissions] as? Int) == 0o600)
+
+        // Removing clears presence.json and ignores missing file on repeat.
+        SlackPresenceStore.remove(stateDir: dir)
+        #expect(SlackPresenceStore.read(stateDir: dir) == nil)
+        SlackPresenceStore.remove(stateDir: dir)
     }
 
     // MARK: - Security Red Line: Tokens MUST pass via stdin JSON, NEVER argv

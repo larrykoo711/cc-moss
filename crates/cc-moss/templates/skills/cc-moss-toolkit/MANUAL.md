@@ -21,7 +21,9 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 | Recent session events (one-shot) | `cc-moss events --json` (`--since <seq> --limit <n> --slot <name>`) |
 | Stream live session events (NDJSON) | `cc-moss events --follow --slot <name> --json` |
 | Block until a session changes state | `cc-moss wait <name> --until <idle\|stopped\|attention\|any> --timeout <dur> --json` |
-| Start a new managed worker session | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--backend <tmux\|rex>] --detach --json` |
+| Start a new managed worker session | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--backend <tmux\|rex>] [--parent <moss\|slot>] [--role <role>] [--group <group>] [--peer <slot>] --detach --json` |
+| Inspect org chart & own org relations | `cc-moss team tree [--json]` · `cc-moss team whoami [--json]` |
+| Manage org hierarchy & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink}` |
 | Send text to a running session | `cc-moss send <name> -- "<text>"` |
 | Read-only sanitized screen & hook check | `cc-moss moss inspect <name> --json` |
 | Record progress / handoff note | `cc-moss note <name> --goal "<goal>" --state "<state>"` |
@@ -61,6 +63,18 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
   2. `tmux_pane` / `rex_block`: current `TMUX` + `TMUX_PANE` or `REX_BLOCK` (+ `REX_SESSION`) matching a live running slot;
   3. `ancestor_pid`: nearest running slot PID in the current process ancestor chain.
 - Outside any managed session, `cc-moss whoami --json` exits `0` with `"managed": false` and `null` slot fields.
+
+## Organization Chart & Pyramid Governance (`moss-team`)
+
+In Host mode (`moss-kube`), sessions form a strict pyramid rooted at `moss`:
+
+- **Inspection**: `cc-moss team tree [--json]` displays the full hierarchy, unmanaged/orphan pool, and Slack summary; `cc-moss team whoami [--json]` prints your current superior, authorized lateral peers, subordinates, and authorized Slack channels.
+- **Spawning with placement (`cc-moss new`)**: pass `--parent <moss|slot>`, `--role <role>`, `--group <group>`, and repeatable `--peer <slot>`. When `--parent` is omitted by an enrolled caller, same-workspace or same-group (including sibling git worktrees) launches auto-attach under the caller; cross-workspace launches default to `moss`. Non-Owner callers may only target `--parent` or `--peer` inside their own subtree (and `--parent moss`).
+- **Pyramid authority**:
+  - **Enroll / unenroll orphans** (`team enroll`, `team unenroll`): restricted to Owner or `moss-kube` (via `cc-moss moss act team-enroll|team-unenroll`).
+  - **Downward management** (`team role`, `team group`, `team parent`, `team sync`, `team link`, `team unlink`): an enrolled session may manage only its own strict descendants (and in-subtree links/reparenting) — never itself, superiors, peers, or outside branches.
+  - **Cross-branch transfer**: `cc-moss team transfer <subordinate> --to <target-parent> [--reason "..."]` moves directly if `<target-parent>` is in your subtree, or escalates to your direct superior / `moss-kube` when crossing branches.
+  - **Live charter sync**: `cc-moss team sync <session> [--force]` pushes an updated org charter into an idle running session with an empty prompt (and `/clear` / `/compact` automatically reset `injected_rev` so the charter re-injects on the next turn).
 
 ## Protocol-First Activity, Active Subtasks & Restore Policy
 

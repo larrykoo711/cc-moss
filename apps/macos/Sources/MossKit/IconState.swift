@@ -1,11 +1,22 @@
 import Foundation
 
 extension Session {
+    /// Unified attention kind (`permission`, `question`, `input`, etc.) combining
+    /// Hook `attention` with an OSC 7501 `blocked` reason so every view shares
+    /// one source of truth.
+    public var effectiveAttention: String? {
+        if let attention, !attention.isEmpty { return attention }
+        if activity?.source == "osc7501", activity?.state == "blocked" {
+            return activity?.reason?.isEmpty == false ? activity?.reason : nil
+        }
+        return nil
+    }
+
     /// A running session that is asking you something: a permission prompt,
     /// a question, a request for input, or a fresh OSC 7501 blocked signal.
     public var needsYou: Bool {
         guard status == "running" else { return false }
-        if attention?.isEmpty == false { return true }
+        if effectiveAttention != nil { return true }
         return activity?.source == "osc7501" && activity?.state == "blocked"
     }
 }
