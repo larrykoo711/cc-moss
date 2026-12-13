@@ -37,7 +37,7 @@ import type {
   MossSseStatus,
   OverviewResponse,
 } from './lib/types'
-import { AuditPage } from './pages/Audit/AuditPage'
+import { AuditPage, prefetchAuditRoute } from './pages/Audit/AuditPage'
 import { KnowledgePage } from './pages/Knowledge/KnowledgePage'
 import { OverviewPage } from './pages/Overview/OverviewPage'
 import { SkillsPage } from './pages/Skills/SkillsPage'
@@ -188,7 +188,15 @@ function ConsoleAppInner() {
       typeof (document as Document & { startViewTransition?: unknown }).startViewTransition ===
         'function'
 
-    void runDirectionalViewTransition(dir, () => {
+    void runDirectionalViewTransition(dir, async () => {
+      // Pre-warm Audit data (bounded to 150ms) before View Transition captures the
+      // incoming frame so Overview › 安全动态 never flashes a skeleton list.
+      if (parsed.path === '/audit') {
+        await Promise.race([
+          prefetchAuditRoute(parsed.search),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 150)),
+        ])
+      }
       flushSync(() => {
         setRoute(parsed)
         setNavMotion((prev) => ({

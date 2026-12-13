@@ -45,6 +45,29 @@ import { planeDisplayLabel } from './AuditDetailSheet'
 
 export type AuditBoardRange = '24h' | '7d' | '30d'
 
+const AUDIT_BOARD_CACHE_TTL_MS = 15_000
+const auditBoardCache = new Map<
+  AuditBoardRange,
+  { data: AuditBoardResponse; fetchedAt: number }
+>()
+
+export function readCachedAuditBoard(range: AuditBoardRange): AuditBoardResponse | null {
+  const entry = auditBoardCache.get(range)
+  if (!entry) return null
+  if (Date.now() - entry.fetchedAt > AUDIT_BOARD_CACHE_TTL_MS) return null
+  return entry.data
+}
+
+export async function prefetchAuditBoard(range: AuditBoardRange): Promise<void> {
+  if (readCachedAuditBoard(range)) return
+  try {
+    const res = await api.getAuditBoard(range)
+    auditBoardCache.set(range, { data: res, fetchedAt: Date.now() })
+  } catch {
+    // Non-fatal: AuditBoard will load and surface any real error on mount.
+  }
+}
+
 export interface AuditDrillOptions {
   plane?: 'ALL' | 'Plane A' | 'Plane B' | 'Plane C' | 'Daemon'
   result?: 'ALL' | 'allowed' | 'denied' | 'slack_pending'
@@ -281,13 +304,14 @@ export function AuditBoard({
   onDrillDown,
   onSelectRow,
 }: Readonly<AuditBoardProps>) {
-  const [data, setData] = useState<AuditBoardResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [data, setData] = useState<AuditBoardResponse | null>(() => readCachedAuditBoard(range))
+  const [loading, setLoading] = useState(() => readCachedAuditBoard(range) === null)
   const [error, setError] = useState<string | null>(null)
   const [localReload, setLocalReload] = useState(0)
 
   const silentAbortRef = useRef<AbortController | null>(null)
   const prevRefreshSeqRef = useRef(refreshSeq)
+  const hasCachedInitialRef = useRef(data !== null)
 
   const loadBoard = useCallback(
     async (signal?: AbortSignal, options?: { silent?: boolean }) => {
@@ -300,6 +324,7 @@ export function AuditBoard({
       try {
         const res = await api.getAuditBoard(range, signal)
         if (!signal?.aborted) {
+          auditBoardCache.set(range, { data: res, fetchedAt: Date.now() })
           setData(res)
           setError(null)
         }
@@ -327,7 +352,9 @@ export function AuditBoard({
 
   useEffect(() => {
     const controller = new AbortController()
-    void loadBoard(controller.signal)
+    const cached = hasCachedInitialRef.current
+    hasCachedInitialRef.current = false
+    void loadBoard(controller.signal, { silent: cached })
     return () => {
       controller.abort()
       silentAbortRef.current?.abort()

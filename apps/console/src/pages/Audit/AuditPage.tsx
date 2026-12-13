@@ -44,8 +44,13 @@ import {
 import { api, isDemoMode } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditResponse, AuditRow, AuditViewFilter } from '../../lib/types'
-import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
-import { AuditBoard, type AuditBoardRange, type AuditDrillOptions } from './AuditBoard'
+import { isOneOf, readPersistedState, usePersistedState } from '../../lib/usePersistedState'
+import {
+  AuditBoard,
+  prefetchAuditBoard,
+  type AuditBoardRange,
+  type AuditDrillOptions,
+} from './AuditBoard'
 import { AuditDetailSheet, planeDisplayLabel } from './AuditDetailSheet'
 
 export interface AuditPageProps {
@@ -326,11 +331,87 @@ const isAuditResultFilter = isOneOf<AuditResultFilter>([
 ])
 const isAuditSearchScope = isOneOf<AuditSearchScope>(['actor', 'action', 'target'])
 
+const AUDIT_RECORDS_CACHE_TTL_MS = 15_000
+const auditRecordsCache = new Map<string, { data: AuditResponse; fetchedAt: number }>()
+
+function auditRecordsCacheKey(params: {
+  view: AuditViewFilter
+  plane: AuditPlaneFilter
+  result: AuditResultFilter
+  scope: AuditSearchScope
+  q: string
+  page: number
+}): string {
+  return `${params.view}|${params.plane}|${params.result}|${params.scope}|${params.q}|${params.page}`
+}
+
+function readCachedAuditRecords(key: string): AuditResponse | null {
+  const entry = auditRecordsCache.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.fetchedAt > AUDIT_RECORDS_CACHE_TTL_MS) return null
+  return entry.data
+}
+
+/**
+ * Prefetches the exact target Audit sub-view payload before `startViewTransition`
+ * commits so navigating from Overview › 安全动态 renders populated data + detail
+ * drawer on Frame 1 with zero shimmer-list flash.
+ */
+export async function prefetchAuditRoute(search: string): Promise<void> {
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
+  const rawView = params.get('view')
+  const validView = rawView && isAuditViewFilter(rawView) ? rawView : undefined
+  const deepId = params.get('id')
+  const hasDeepLink = validView !== undefined || Boolean(deepId)
+  const targetSubView: AuditSubView = hasDeepLink
+    ? 'records'
+    : readPersistedState<AuditSubView>('audit.subView', 'board', isAuditSubView)
+
+  if (targetSubView === 'board') {
+    const range = readPersistedState<AuditBoardRange>('audit.boardRange', '7d', isAuditBoardRange)
+    await prefetchAuditBoard(range)
+    return
+  }
+
+  const view: AuditViewFilter =
+    validView ??
+    (deepId
+      ? 'all'
+      : readPersistedState<AuditViewFilter>('audit.records.view', 'all', isAuditViewFilter))
+  const plane: AuditPlaneFilter = deepId
+    ? 'ALL'
+    : readPersistedState<AuditPlaneFilter>('audit.records.plane', 'ALL', isAuditPlaneFilter)
+  const result: AuditResultFilter = deepId
+    ? 'ALL'
+    : readPersistedState<AuditResultFilter>('audit.records.result', 'ALL', isAuditResultFilter)
+  const scope = readPersistedState<AuditSearchScope>(
+    'audit.records.scope',
+    'actor',
+    isAuditSearchScope,
+  )
+  const key = auditRecordsCacheKey({ view, plane, result, scope, q: '', page: 0 })
+  if (readCachedAuditRecords(key)) return
+  try {
+    const res = await api.getAudit({
+      view,
+      plane,
+      result,
+      scope,
+      page: 0,
+      page_size: PAGE_SIZE,
+    })
+    auditRecordsCache.set(key, { data: res, fetchedAt: Date.now() })
+  } catch {
+    // Non-fatal: AuditPage will load and show error UI if backend is unreachable.
+  }
+}
+
 export function AuditPage({
   initialView,
   refreshSeq = 0,
 }: Readonly<AuditPageProps>) {
-  const initialHasDeepLink = initialView !== undefined || readDeepLinkedAuditId() !== null
+  const initialDeepId = readDeepLinkedAuditId()
+  const initialHasDeepLink = initialView !== undefined || initialDeepId !== null
   const [persistedSubView, setPersistedSubView] = usePersistedState<AuditSubView>(
     'audit.subView',
     'board',
@@ -351,14 +432,26 @@ export function AuditPage({
     'all',
     { validate: isAuditViewFilter },
   )
-  const [view, setViewState] = useState<AuditViewFilter>(initialView ?? persistedView)
-  const [plane, setPlane] = usePersistedState<AuditPlaneFilter>('audit.records.plane', 'ALL', {
-    validate: isAuditPlaneFilter,
-  })
-  const [resultFilter, setResultFilter] = usePersistedState<AuditResultFilter>(
+  const [persistedPlane, setPersistedPlane] = usePersistedState<AuditPlaneFilter>(
+    'audit.records.plane',
+    'ALL',
+    { validate: isAuditPlaneFilter },
+  )
+  const [persistedResultFilter, setPersistedResultFilter] = usePersistedState<AuditResultFilter>(
     'audit.records.result',
     'ALL',
     { validate: isAuditResultFilter },
+  )
+  // Deep-linking `/audit?id=...` from Overview › 安全动态 bypasses stale persisted filters so
+  // the clicked record is guaranteed visible and opens immediately without a filter miss.
+  const [view, setViewState] = useState<AuditViewFilter>(
+    initialView ?? (initialDeepId ? 'all' : persistedView),
+  )
+  const [plane, setPlaneState] = useState<AuditPlaneFilter>(
+    initialDeepId ? 'ALL' : persistedPlane,
+  )
+  const [resultFilter, setResultFilterState] = useState<AuditResultFilter>(
+    initialDeepId ? 'ALL' : persistedResultFilter,
   )
   const [scope, setScope] = usePersistedState<AuditSearchScope>('audit.records.scope', 'actor', {
     validate: isAuditSearchScope,
@@ -366,14 +459,29 @@ export function AuditPage({
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
 
-  const [data, setData] = useState<AuditResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const initialCacheKey = auditRecordsCacheKey({
+    view,
+    plane,
+    result: resultFilter,
+    scope,
+    q: '',
+    page: 0,
+  })
+  const initialCachedData = subView === 'records' ? readCachedAuditRecords(initialCacheKey) : null
+  const initialMatchedRow =
+    initialDeepId && initialCachedData
+      ? (initialCachedData.rows.find((r) => r.id === initialDeepId) ?? null)
+      : null
+
+  const [data, setData] = useState<AuditResponse | null>(initialCachedData)
+  const [loading, setLoading] = useState(initialCachedData === null)
   const [error, setError] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
-  const [selectedRow, setSelectedRow] = useState<AuditRow | null>(null)
+  const [selectedRow, setSelectedRow] = useState<AuditRow | null>(initialMatchedRow)
   const [elapsedSec, setElapsedSec] = useState(0)
 
-  const handledDeepLinkRef = useRef<string | null>(null)
+  const handledDeepLinkRef = useRef<string | null>(initialMatchedRow ? initialDeepId : null)
+  const hasCachedInitialRef = useRef(initialCachedData !== null)
   const silentAbortRef = useRef<AbortController | null>(null)
   const prevRefreshSeqRef = useRef(refreshSeq)
 
@@ -391,6 +499,22 @@ export function AuditPage({
       setPersistedView(next)
     },
     [setPersistedView],
+  )
+
+  const setPlane = useCallback(
+    (next: AuditPlaneFilter) => {
+      setPlaneState(next)
+      setPersistedPlane(next)
+    },
+    [setPersistedPlane],
+  )
+
+  const setResultFilter = useCallback(
+    (next: AuditResultFilter) => {
+      setResultFilterState(next)
+      setPersistedResultFilter(next)
+    },
+    [setPersistedResultFilter],
   )
 
   useEffect(() => {
@@ -433,6 +557,10 @@ export function AuditPage({
           signal,
         )
         if (!signal?.aborted) {
+          auditRecordsCache.set(
+            auditRecordsCacheKey({ view, plane, result: resultFilter, scope, q: query.trim(), page }),
+            { data: res, fetchedAt: Date.now() },
+          )
           setData(res)
           setElapsedSec(0)
           setError(null)
@@ -477,7 +605,9 @@ export function AuditPage({
   useEffect(() => {
     if (subView !== 'records') return
     const controller = new AbortController()
-    void load(controller.signal)
+    const cached = hasCachedInitialRef.current
+    hasCachedInitialRef.current = false
+    void load(controller.signal, { silent: cached })
     return () => {
       controller.abort()
       silentAbortRef.current?.abort()
@@ -1118,7 +1248,21 @@ export function AuditPage({
         row={selectedRow}
         open={selectedRow !== null}
         onOpenChange={(open) => {
-          if (!open) setSelectedRow(null)
+          if (!open) {
+            setSelectedRow(null)
+            if (typeof window !== 'undefined' && window.location.search.includes('id=')) {
+              const sp = new URLSearchParams(window.location.search)
+              if (sp.has('id')) {
+                sp.delete('id')
+                const qs = sp.toString()
+                window.history.replaceState(
+                  {},
+                  '',
+                  `${window.location.pathname}${qs ? `?${qs}` : ''}`,
+                )
+              }
+            }
+          }
         }}
         liveRemainingSec={selectedLiveRemainingSec}
       />

@@ -162,6 +162,17 @@ export function DataTable<TData extends RowData>({
     }
   }, [isManual, clientPagination.pageIndex, clientTotalPages])
 
+  // Delay shimmer rows by 150ms so fast localhost transitions never flash a skeleton list.
+  const [showSkeleton, setShowSkeleton] = useState(false)
+  useEffect(() => {
+    if (!loading || data.length > 0) {
+      setShowSkeleton(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowSkeleton(true), 150)
+    return () => window.clearTimeout(timer)
+  }, [loading, data.length])
+
   const table = useTable({
     features: mossTableFeatures,
     data: tableData,
@@ -291,15 +302,21 @@ export function DataTable<TData extends RowData>({
 
           <tbody>
             {loading && rows.length === 0 ? (
-              Array.from({ length: 5 }).map((_, rIdx) => (
-                <tr key={rIdx} className="border-b border-border last:border-b-0">
-                  {columns.map((_, cIdx) => (
-                    <td key={cIdx} className="px-3.5 py-3">
-                      <div className="larry-shimmer h-4 w-24 rounded" />
-                    </td>
-                  ))}
+              showSkeleton ? (
+                Array.from({ length: 5 }).map((_, rIdx) => (
+                  <tr key={rIdx} className="border-b border-border last:border-b-0">
+                    {columns.map((_, cIdx) => (
+                      <td key={cIdx} className="px-3.5 py-3">
+                        <div className="larry-shimmer h-4 w-24 rounded" />
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={Math.max(1, columns.length)} className="h-48" aria-busy="true" />
                 </tr>
-              ))
+              )
             ) : rows.length === 0 ? (
               <tr>
                 <td colSpan={Math.max(1, columns.length)} className="px-6 py-12 text-center">
