@@ -394,10 +394,10 @@ function OrgTopologyCanvasInner({
               aria-pressed={activeOnly}
               onClick={() => setActiveOnly((v) => !v)}
               className={[
-                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors',
+                'inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs transition-colors',
                 activeOnly
-                  ? 'border-moss-border bg-moss-soft text-moss-ink'
-                  : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
+                  ? 'border-moss bg-moss font-semibold text-primary-foreground shadow-2xs'
+                  : 'border-border bg-card font-medium text-muted-foreground hover:border-moss-border hover:bg-moss-soft/50 hover:text-moss-ink',
               ].join(' ')}
             >
               <RiPulseLine className="size-3.5 shrink-0" aria-hidden="true" />
@@ -423,8 +423,8 @@ function OrgTopologyCanvasInner({
                 className={[
                   'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
                   showSlackTopics && scope !== 'local'
-                    ? 'border-indigo-border bg-indigo-soft text-indigo-ink shadow-2xs'
-                    : 'border-border bg-surface-stage text-muted-foreground opacity-65 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100',
+                    ? 'border-indigo bg-indigo text-primary-foreground shadow-2xs'
+                    : 'border-border bg-card text-muted-foreground opacity-70 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100',
                 ].join(' ')}
               >
                 <RiHashtag className="size-3.5" aria-hidden="true" />
@@ -447,8 +447,8 @@ function OrgTopologyCanvasInner({
                 className={[
                   'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
                   showColleagues && scope !== 'local'
-                    ? 'border-moss-border bg-moss-soft text-moss-ink shadow-2xs'
-                    : 'border-border bg-surface-stage text-muted-foreground opacity-65 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100',
+                    ? 'border-moss bg-moss text-primary-foreground shadow-2xs'
+                    : 'border-border bg-card text-muted-foreground opacity-70 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100',
                 ].join(' ')}
               >
                 <RiGroupLine className="size-3.5" aria-hidden="true" />

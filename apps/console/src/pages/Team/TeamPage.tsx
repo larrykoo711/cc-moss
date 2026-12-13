@@ -635,7 +635,7 @@ export function TeamPage({
                 className={[
                   'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
                   followedOnly
-                    ? 'border-amber-border bg-amber-soft text-amber shadow-2xs hover:border-amber'
+                    ? 'border-amber bg-amber text-primary-foreground shadow-2xs'
                     : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
                 ].join(' ')}
               >

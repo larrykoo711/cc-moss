@@ -272,7 +272,7 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
               <div
                 role="radiogroup"
                 aria-label="切换记忆检索视角"
-                className="hidden items-center gap-0.5 rounded-[var(--r-control-sm)] border border-border bg-secondary p-[2px] md:inline-flex"
+                className="hidden items-center gap-0.5 rounded-[var(--r-control-sm)] border border-border-control/70 bg-secondary p-[2px] md:inline-flex"
               >
                 <MossTooltip side="bottom" content="Owner 完整视角">
                   <button
@@ -283,8 +283,8 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
                     className={[
                       'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[4px] px-2 text-xs transition-colors',
                       scope === 'owner'
-                        ? 'bg-card font-semibold text-foreground shadow-[var(--shadow-sm)]'
-                        : 'font-medium text-muted-foreground hover:bg-card/80 hover:text-primary-ink',
+                        ? 'bg-primary font-semibold text-primary-foreground shadow-xs'
+                        : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
                     ].join(' ')}
                   >
                     <RiEyeLine className="size-3.5" aria-hidden="true" />
@@ -304,8 +304,8 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
                         className={[
                           'inline-flex h-6.5 max-w-[110px] cursor-pointer items-center gap-1 rounded-[4px] px-2 text-xs transition-colors',
                           active
-                            ? 'bg-card font-semibold text-moss-ink shadow-[var(--shadow-sm)]'
-                            : 'font-medium text-muted-foreground hover:bg-card/80 hover:text-primary-ink',
+                            ? 'bg-moss font-semibold text-primary-foreground shadow-xs'
+                            : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
                         ].join(' ')}
                       >
                         <RiShieldKeyholeLine className="size-3 shrink-0" aria-hidden="true" />

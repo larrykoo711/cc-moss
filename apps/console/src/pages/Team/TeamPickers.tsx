@@ -459,7 +459,7 @@ export function RolePillSwitch({
       role="radiogroup"
       aria-label="角色定位"
       data-slot="team-role-pill-switch"
-      className="flex flex-wrap gap-1.5 rounded-[var(--r-control)] border border-border bg-surface-stage/85 p-1"
+      className="flex flex-wrap gap-1.5 rounded-[var(--r-control)] border border-border-control/75 bg-secondary p-1"
     >
       {PRESET_ROLE_OPTIONS.map((choice, idx) => {
         const active = !isCustom && normalized === choice.value
@@ -477,13 +477,13 @@ export function RolePillSwitch({
             onClick={() => onValueChange(choice.value)}
             onKeyDown={(e) => handleRadioKeyDown(e, idx)}
             className={[
-              'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50',
+              'inline-flex h-7 flex-1 min-w-[78px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] px-2 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50',
               active
-                ? 'bg-card text-foreground shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 font-semibold'
-                : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
+                ? 'bg-primary font-semibold text-primary-foreground shadow-xs'
+                : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
             ].join(' ')}
           >
-            <span className={active ? choice.activeIconClass : 'opacity-75'}>
+            <span className={active ? 'text-primary-foreground' : 'opacity-75'}>
               {choice.renderIcon('size-3')}
             </span>
             <span>{choice.label}</span>
@@ -502,7 +502,7 @@ export function RolePillSwitch({
           disabled={disabled}
           onClick={() => onValueChange(trimmed)}
           onKeyDown={(e) => handleRadioKeyDown(e, PRESET_ROLE_OPTIONS.length)}
-          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-card px-2.5 text-[11.5px] font-semibold text-primary-ink shadow-[var(--shadow-sm)] ring-1 ring-primary-border/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
         >
           <span>{trimmed}</span>
         </button>

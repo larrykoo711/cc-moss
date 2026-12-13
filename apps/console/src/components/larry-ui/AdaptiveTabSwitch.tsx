@@ -562,6 +562,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
             onKeyDown={handleKeyDown}
             className={joinClass(
               'relative inline-flex w-fit shrink-0 items-center gap-1 rounded-[var(--r-control)] bg-secondary',
+              variant === 'segmented' && 'border border-border-control/65',
               sz.height,
               sz.trackPad,
               disabled && 'opacity-50',
@@ -572,9 +573,11 @@ export function AdaptiveTabSwitch<T extends string = string>({
                 aria-hidden="true"
                 data-slot={variant === 'pill-tabs' ? 'pill-indicator' : 'segmented-thumb'}
                 className={joinClass(
-                  'pointer-events-none absolute left-0 rounded-[var(--r-control-sm)] border border-transparent transition-[transform,width] duration-150 ease-out motion-reduce:transition-none',
+                  'pointer-events-none absolute left-0 rounded-[var(--r-control-sm)] border transition-[transform,width] duration-150 ease-out motion-reduce:transition-none',
                   sz.inset,
-                  variant === 'pill-tabs' ? 'bg-primary shadow-xs' : 'bg-card shadow-xs',
+                  variant === 'pill-tabs'
+                    ? 'border-transparent bg-primary shadow-xs'
+                    : 'border-primary-border bg-primary-soft shadow-2xs',
                 )}
                 style={{
                   width: indicator.width,
@@ -608,15 +611,15 @@ export function AdaptiveTabSwitch<T extends string = string>({
                     if (!itemDisabled) onChange(item.value)
                   }}
                   className={joinClass(
-                    'relative z-10 inline-flex cursor-pointer items-center rounded-[var(--r-control-sm)] font-medium whitespace-nowrap transition-[color] duration-150 focus-visible:ring-2 focus-visible:ring-primary/35 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+                    'relative z-10 inline-flex cursor-pointer items-center rounded-[var(--r-control-sm)] whitespace-nowrap transition-[color] duration-150 focus-visible:ring-2 focus-visible:ring-primary/35 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
                     sz.btn,
                     active
                       ? variant === 'pill-tabs'
-                        ? 'text-brand-mark'
-                        : 'text-foreground'
+                        ? 'font-medium text-brand-mark'
+                        : 'font-semibold text-primary-ink'
                       : variant === 'pill-tabs'
-                        ? 'text-muted-foreground hover:bg-primary-soft/85 hover:text-primary-ink'
-                        : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                        ? 'font-medium text-muted-foreground hover:bg-primary-soft/85 hover:text-primary-ink'
+                        : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
                   )}
                 >
                   {Icon && <Icon aria-hidden="true" className={joinClass(sz.icon, 'shrink-0')} />}

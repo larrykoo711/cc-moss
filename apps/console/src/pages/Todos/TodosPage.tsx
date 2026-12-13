@@ -501,7 +501,7 @@ export function TodosPage({
                   className={[
                     'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
                     onlyWithArtifacts
-                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
                       : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
                   ].join(' ')}
                 >
@@ -518,7 +518,7 @@ export function TodosPage({
                   className={[
                     'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
                     compact
-                      ? 'border-primary-border bg-primary-soft text-primary-ink'
+                      ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
                       : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
                   ].join(' ')}
                 >
@@ -600,10 +600,10 @@ export function TodosPage({
                             type="button"
                             onClick={() => setPriorityFilter(opt.value)}
                             className={[
-                              'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] font-medium transition-colors',
+                              'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] transition-colors',
                               active
-                                ? 'border-primary-border bg-primary-soft text-primary-ink'
-                                : 'border-border bg-card text-foreground hover:bg-surface-stage',
+                                ? 'border-primary bg-primary font-semibold text-primary-foreground shadow-2xs'
+                                : 'border-border bg-card font-medium text-foreground hover:bg-surface-stage',
                             ].join(' ')}
                           >
                             {opt.label}
@@ -620,7 +620,7 @@ export function TodosPage({
                       className={[
                         'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
                         onlyWithArtifacts
-                          ? 'border-primary-border bg-primary-soft text-primary-ink'
+                          ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                           : 'border-border bg-card text-foreground hover:bg-surface-stage',
                       ].join(' ')}
                     >
@@ -637,7 +637,7 @@ export function TodosPage({
                       className={[
                         'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
                         compact
-                          ? 'border-primary-border bg-primary-soft text-primary-ink'
+                          ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
                           : 'border-border bg-card text-foreground hover:bg-surface-stage',
                       ].join(' ')}
                     >
