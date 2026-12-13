@@ -2,7 +2,10 @@ import '@xyflow/react/dist/style.css'
 import '../../styles/react-flow-theme.css'
 
 import {
+  RiCloseLine,
   RiFocus3Line,
+  RiGroupLine,
+  RiHashtag,
   RiLayoutGridLine,
   RiPulseLine,
 } from '@remixicon/react'
@@ -31,6 +34,7 @@ import {
   type AdaptiveTabItem,
 } from '../../components/larry-ui'
 import type { TeamTopologyResponse } from '../../lib/types'
+import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { NodeInspectorDrawer } from './NodeInspectorDrawer'
 import {
   buildTopologyGraph,
@@ -71,6 +75,8 @@ const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
   { value: 'slack', label: '含 Slack 协作网' },
 ]
 
+const isTopologyScope = isOneOf<TopologyScope>(['all', 'local', 'slack'])
+
 function miniMapNodeColor(node: Node): string {
   switch (node.type) {
     case 'owner':
@@ -83,6 +89,12 @@ function miniMapNodeColor(node: Node): string {
     }
     case 'orphanPool':
       return 'color-mix(in oklab, var(--amber) 12%, var(--card))'
+    case 'slackGroup': {
+      const data = node.data as { variant?: string }
+      if (data.variant === 'humans') return 'color-mix(in oklab, var(--moss) 12%, var(--card))'
+      if (data.variant === 'agents') return 'color-mix(in oklab, var(--squad-violet-accent) 12%, var(--card))'
+      return 'color-mix(in oklab, var(--indigo) 12%, var(--card))'
+    }
     case 'slackChannel':
     case 'slackColleague':
       return 'color-mix(in oklab, var(--indigo) 38%, var(--card))'
@@ -113,6 +125,12 @@ function miniMapNodeStrokeColor(node: Node): string {
     }
     case 'orphanPool':
       return 'var(--amber-border)'
+    case 'slackGroup': {
+      const data = node.data as { variant?: string }
+      if (data.variant === 'humans') return 'var(--moss-border)'
+      if (data.variant === 'agents') return 'var(--squad-violet-border)'
+      return 'var(--indigo-border)'
+    }
     case 'session': {
       const data = node.data as { session?: { busy?: boolean; status?: string } }
       if (data.session?.busy) return 'var(--primary)'
@@ -138,8 +156,22 @@ function OrgTopologyCanvasInner({
 }: Readonly<OrgTopologyCanvasProps>) {
   const { fitView } = useReactFlow()
   const nodesInitialized = useNodesInitialized()
-  const [scope, setScope] = useState<TopologyScope>('all')
-  const [activeOnly, setActiveOnly] = useState(true)
+  const [scope, setScope] = usePersistedState<TopologyScope>('team.topology.scope', 'all', {
+    validate: isTopologyScope,
+  })
+  const [activeOnly, setActiveOnly] = usePersistedState<boolean>('team.topology.activeOnly', true, {
+    validate: isBoolean,
+  })
+  const [showSlackTopics, setShowSlackTopics] = usePersistedState<boolean>(
+    'team.topology.showSlackTopics',
+    true,
+    { validate: isBoolean },
+  )
+  const [showColleagues, setShowColleagues] = usePersistedState<boolean>(
+    'team.topology.showColleagues',
+    false,
+    { validate: isBoolean },
+  )
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
@@ -160,12 +192,54 @@ function OrgTopologyCanvasInner({
         data,
         scope,
         activeOnly,
+        showSlackTopics,
+        showColleagues,
         searchQuery,
         enrollingSlotIds,
         onQuickEnroll: handleQuickEnroll,
       }),
-    [data, scope, activeOnly, searchQuery, enrollingSlotIds, handleQuickEnroll],
+    [data, scope, activeOnly, showSlackTopics, showColleagues, searchQuery, enrollingSlotIds, handleQuickEnroll],
   )
+
+  const followedColleagueCount = useMemo(
+    () => data.slack_colleagues.filter((c) => !c.is_owner && Boolean(c.followed)).length,
+    [data.slack_colleagues],
+  )
+
+  const hasNonDefaultFilters =
+    scope !== 'all' ||
+    !activeOnly ||
+    !showSlackTopics ||
+    showColleagues ||
+    searchQuery.trim() !== '' ||
+    searchInput.draft.trim() !== ''
+
+  const handleResetTopologyFilters = useCallback(() => {
+    setScope('all')
+    setActiveOnly(true)
+    setShowSlackTopics(true)
+    setShowColleagues(false)
+    searchInput.clear()
+    setSearchQuery('')
+  }, [setScope, setActiveOnly, setShowSlackTopics, setShowColleagues, searchInput])
+
+  const handleToggleSlackTopics = useCallback(() => {
+    if (scope === 'local') {
+      setScope('all')
+      setShowSlackTopics(true)
+      return
+    }
+    setShowSlackTopics((v) => !v)
+  }, [scope, setScope, setShowSlackTopics])
+
+  const handleToggleColleagues = useCallback(() => {
+    if (scope === 'local') {
+      setScope('all')
+      setShowColleagues(true)
+      return
+    }
+    setShowColleagues((v) => !v)
+  }, [scope, setScope, setShowColleagues])
 
   const activeCount = useMemo(
     () => data.stats.active ?? data.nodes.filter((n) => isSessionRecentlyActive(n)).length,
@@ -218,9 +292,9 @@ function OrgTopologyCanvasInner({
     return () => window.clearTimeout(timer)
   }, [viewportReady])
 
-  // Smooth fit ONLY when the user explicitly toggles scope / activeOnly filter (NOT on SSE/auto-refresh!)
-  // Wait for React Flow nodesInitialized + next frame so newly un-hidden sessions are measured first.
-  const filterKey = `${scope}:${activeOnly}`
+  // Smooth fit ONLY when the user explicitly toggles scope / activeOnly / Slack layer filter (NOT on SSE/auto-refresh!)
+  // Wait for React Flow nodesInitialized + next frame so newly un-hidden sessions/groups are measured first.
+  const filterKey = `${scope}:${activeOnly}:${showSlackTopics}:${showColleagues}`
   const prevFilterKeyRef = useRef(filterKey)
   const pendingFilterFitRef = useRef(false)
   useEffect(() => {
@@ -330,6 +404,71 @@ function OrgTopologyCanvasInner({
               <span>活跃中</span>
             </button>
           </MossTooltip>
+
+          {/* Compact Icon-Only Slack Layer Toggles (Lit / Dim) */}
+          <div className="flex shrink-0 items-center gap-1">
+            <MossTooltip
+              content={
+                showSlackTopics && scope !== 'local'
+                  ? `隐藏 Slack 群组（共 ${data.slack_channels.length} 个）`
+                  : `显示 Slack 群组（共 ${data.slack_channels.length} 个）`
+              }
+            >
+              <button
+                type="button"
+                data-slot="topology-toggle-slack-topics"
+                aria-label="切换显示 Slack 群组"
+                aria-pressed={showSlackTopics && scope !== 'local'}
+                onClick={handleToggleSlackTopics}
+                className={[
+                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
+                  showSlackTopics && scope !== 'local'
+                    ? 'border-indigo-border bg-indigo-soft text-indigo-ink shadow-2xs'
+                    : 'border-border bg-surface-stage text-muted-foreground opacity-65 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100',
+                ].join(' ')}
+              >
+                <RiHashtag className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+
+            <MossTooltip
+              content={
+                showColleagues && scope !== 'local'
+                  ? `隐藏关注同事（已关注 ${followedColleagueCount} 人）`
+                  : `显示关注同事（已关注 ${followedColleagueCount} 人，可在通讯录中关注）`
+              }
+            >
+              <button
+                type="button"
+                data-slot="topology-toggle-colleagues"
+                aria-label="切换显示关注同事"
+                aria-pressed={showColleagues && scope !== 'local'}
+                onClick={handleToggleColleagues}
+                className={[
+                  'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
+                  showColleagues && scope !== 'local'
+                    ? 'border-moss-border bg-moss-soft text-moss-ink shadow-2xs'
+                    : 'border-border bg-surface-stage text-muted-foreground opacity-65 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100',
+                ].join(' ')}
+              >
+                <RiGroupLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+
+            {hasNonDefaultFilters && (
+              <MossTooltip content="重置筛选">
+                <button
+                  type="button"
+                  data-slot="topology-reset-filters"
+                  aria-label="重置筛选"
+                  onClick={handleResetTopologyFilters}
+                  className="inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border bg-surface-stage text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                >
+                  <RiCloseLine className="size-3.5" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+            )}
+          </div>
         </div>
 
         <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
@@ -396,7 +535,10 @@ function OrgTopologyCanvasInner({
             </StatusPill>
           )}
           <StatusPill tone="indigo" size="xs" mono>
-            Slack 同事 {data.stats.slack_humans + data.stats.slack_agents}
+            Slack 群组 {data.slack_channels.length}
+          </StatusPill>
+          <StatusPill tone={followedColleagueCount > 0 ? 'amber' : 'neutral'} size="xs" mono>
+            关注同事 {followedColleagueCount}
           </StatusPill>
         </div>
 

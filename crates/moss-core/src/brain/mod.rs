@@ -819,6 +819,7 @@ mod tests {
                 last_seen_at: Some("2026-12-01T08:00:00Z".into()),
                 notes: Some("Owns core gateway.".into()),
                 private_notes: Some("Sensitive 1:1 career feedback.".into()),
+                ..Default::default()
             })
             .unwrap();
 

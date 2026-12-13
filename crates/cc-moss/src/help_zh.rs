@@ -90,6 +90,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("new", "yes", "兼容旧命令；新建不会恢复已有同名会话"),
     ("new", "json", "返回本次新会话的结构化回执（传入 --prompt/--prompt-file 时自动 --detach，否则需配合 --detach）"),
     ("new", "safe", "这一次按普通模式开，不用 bypass，连配置里 default_args 额外加的也不用"),
+    ("new", "bypass", "这一次显式开启 bypass 权限模式（对 claude 与 agy 均注入 --dangerously-skip-permissions）"),
     (
         "new",
         "claude_args",
@@ -262,6 +263,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("archive", "", "把没在运行的会话收进归档：不在列表里，随时能拿回来"),
     ("archive", "names", "会话名（Claude 名、tmux 名或 id 前缀）"),
     ("archive", "end", "还在运行的会话若闲着，先结束它再归档"),
+    ("archive", "force", "配合 --end：即使会话正忙碌或卡在 /compact 也先强制安全结束再归档"),
     ("archive", "json", "机器可读的输出（schema 1）"),
     ("restart", "", "在原来的 tmux 窗格里重开，继续同一个会话"),
     ("restart", "names", "会话名（Claude 名、tmux 名或 id 前缀）"),
@@ -363,7 +365,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "moss act",
         "action",
-        "setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle | unarchive | note | inspect | restart-cancel | restore | forget | end | restart | adopt | send | new | purge | purge-archived | find | team-enroll | team-unenroll | team-parent | team-role | team-group | team-link | team-unlink",
+        "setup-fix | sync-names | sync-name | name | forget-gone | archive | archive-idle | unarchive | note | inspect | restart-cancel | restore | forget | end | restart | adopt | send | new | purge | purge-archived | find | team-enroll | team-unenroll | team-parent | team-role | team-group | team-link | team-unlink | team-handoff",
     ),
     ("moss act", "args", "会话或目录，以及该动作所需的参数"),
     ("moss act", "agent", "供 `new` 使用：指定代理（claude 或 agy）"),
@@ -883,8 +885,8 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("team group", "", "设置或更新已入编会话的项目小组标签"),
     ("team group", "session", "会话名、tmux 名、slot_id 或 session_id"),
     ("team group", "group", "新的项目小组标签（空字符串可清空）"),
-    ("team transfer", "", "转交下级给其他上级（跨子树时自动向你的上级发起申请）"),
-    ("team transfer", "session", "待转交的下级会话"),
+    ("team transfer", "", "转交一个或多个下级给其他上级（跨分支时合并为一条申请提交上级/主脑触发 Owner 审批）"),
+    ("team transfer", "sessions", "一个或多个待转交的会话（名称、tmux 名、slot_id 或 session_id）"),
     ("team transfer", "to", "目标上级会话或 `moss`"),
     ("team transfer", "reason", "可选的转交原因说明"),
     ("team sync", "", "立即向运行且空闲的会话推送同步最新组织任命书"),
@@ -897,7 +899,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("team unlink", "", "移除两个会话之间的平级协作连线"),
     ("team unlink", "session_a", "第一个会话（名称、slot_id 或 session_id）"),
     ("team unlink", "session_b", "第二个会话（名称、slot_id 或 session_id）"),
-    ("team handoff", "", "原子交接替换已有会话：自动继承工作目录、组织隶属、角色分组与活跃平级协作者"),
+    ("team handoff", "", "原子交接替换已有会话：自动继承工作目录、组织隶属、角色分组、活跃平级协作者与全部直属下级"),
     ("team handoff", "old", "待交接替换的旧会话（名称、tmux 名、slot_id 或 session_id）"),
     ("team handoff", "new_name", "新替换会话的名称"),
     ("team handoff", "agent", "目标代理：claude 或 agy（默认沿用旧会话代理）"),
@@ -908,9 +910,14 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("team handoff", "role", "覆盖组织角色标签（默认继承旧会话角色）"),
     ("team handoff", "group", "覆盖所属分组/项目标签（默认继承旧会话分组）"),
     ("team handoff", "no_copy_peers", "不继承旧会话的活跃已入编平级协作连线"),
-    ("team handoff", "archive_old", "新会话就绪后，若旧会话空闲则安全结束并归档"),
+    ("team handoff", "no_transfer_subordinates", "不自动把旧会话的活跃直属下级转交给新会话"),
+    ("team handoff", "archive_old", "新会话就绪且下级转交完成后，若旧会话空闲则安全结束并归档"),
+    ("team handoff", "force_archive_old", "新会话就绪且下级转交完成后，强制安全结束（含忙碌/compact 卡死会话）并归档旧会话"),
     ("team handoff", "ready_timeout", "等待新会话就绪的最长时长（默认 45s）"),
     ("team handoff", "safe", "新会话关闭 bypass 权限模式"),
+    ("team handoff", "bypass", "新会话显式开启 bypass 权限模式（注入 --dangerously-skip-permissions）"),
+    ("team handoff", "request", "跨分支申请交接：向 moss-kube 提交带污点申请，由 Owner 在 Slack 一键 Step-Up 审批执行"),
+    ("team handoff", "reason", "配合 --request 使用的简短交接原因说明"),
     ("team handoff", "json", "机器可读的交接回执 JSON（schema 1）"),
     (
         "skill",
@@ -1121,47 +1128,63 @@ mod tests {
 
     #[test]
     fn every_translated_argument_exists() {
-        // mut_arg panics on an unknown id; debug_assert checks the rest.
-        super::localize(crate::Cli::command()).debug_assert();
+        // Run with an 8 MiB stack (matching main thread) because debug `Cli::command()`
+        // materializes all subcommand builders on the stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // mut_arg panics on an unknown id; debug_assert checks the rest.
+                super::localize(crate::Cli::command()).debug_assert();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
     fn every_command_and_argument_is_translated() {
-        fn collect<'a>(
-            cmd: &'a clap::Command,
-            prefix: &str,
-            out: &mut Vec<(String, &'a clap::Command)>,
-        ) {
-            for sub in cmd.get_subcommands() {
-                if prefix.is_empty() && sub.is_hide_set() {
-                    continue;
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                fn collect<'a>(
+                    cmd: &'a clap::Command,
+                    prefix: &str,
+                    out: &mut Vec<(String, &'a clap::Command)>,
+                ) {
+                    for sub in cmd.get_subcommands() {
+                        if prefix.is_empty() && sub.is_hide_set() {
+                            continue;
+                        }
+                        let name = if prefix.is_empty() {
+                            sub.get_name().to_string()
+                        } else {
+                            format!("{prefix} {}", sub.get_name())
+                        };
+                        out.push((name.clone(), sub));
+                        collect(sub, &name, out);
+                    }
                 }
-                let name = if prefix.is_empty() {
-                    sub.get_name().to_string()
-                } else {
-                    format!("{prefix} {}", sub.get_name())
-                };
-                out.push((name.clone(), sub));
-                collect(sub, &name, out);
-            }
-        }
-        let cmd = crate::Cli::command();
-        let mut commands: Vec<(String, &clap::Command)> = Vec::new();
-        collect(&cmd, "", &mut commands);
-        for (name, sub) in commands {
-            assert!(
-                super::TEXT
-                    .iter()
-                    .any(|(c, a, _)| *c == name && a.is_empty()),
-                "{name}"
-            );
-            for arg in sub.get_arguments() {
-                let id = arg.get_id().as_str();
-                assert!(
-                    super::TEXT.iter().any(|(c, a, _)| *c == name && *a == id),
-                    "{name} {id}"
-                );
-            }
-        }
+                let cmd = crate::Cli::command();
+                let mut commands: Vec<(String, &clap::Command)> = Vec::new();
+                collect(&cmd, "", &mut commands);
+                for (name, sub) in commands {
+                    assert!(
+                        super::TEXT
+                            .iter()
+                            .any(|(c, a, _)| *c == name && a.is_empty()),
+                        "{name}"
+                    );
+                    for arg in sub.get_arguments() {
+                        let id = arg.get_id().as_str();
+                        assert!(
+                            super::TEXT.iter().any(|(c, a, _)| *c == name && *a == id),
+                            "{name} {id}"
+                        );
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -126,6 +126,7 @@ fn dispatch_launch(
             detach: false,
             yes: false,
             safe: false,
+            bypass: false,
             claude_args: Vec::new(),
         }),
         Action::Restore(row) => restore(&row),

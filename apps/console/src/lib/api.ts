@@ -325,6 +325,19 @@ export const api = {
     )
   },
 
+  async setContactFollow(
+    uid: string,
+    followed: boolean,
+  ): Promise<{ ok: boolean; uid: string; followed: boolean }> {
+    if (isDemoMode()) {
+      return demoApi.setContactFollow(uid, followed)
+    }
+    return requestJson<{ ok: boolean; uid: string; followed: boolean }>(
+      `/api/v1/contacts/${encodeURIComponent(uid)}/follow`,
+      { method: 'POST', body: { followed } },
+    )
+  },
+
   async teamTopology(signal?: AbortSignal): Promise<TeamTopologyResponse> {
     if (isDemoMode()) return demoApi.teamTopology()
     return requestJson<TeamTopologyResponse>('/api/v1/team/topology', { signal })

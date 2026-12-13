@@ -283,6 +283,7 @@ export interface ContactColleague {
   member_kind?: 'human' | 'agent'
   is_owner?: boolean
   is_whitelisted?: boolean
+  followed?: boolean
   dm_locked?: boolean
   has_avatar?: boolean
   avatar_url?: string | null
@@ -301,6 +302,7 @@ export interface ContactChannel {
   topic: string
   purpose: string
   member_count: number
+  is_member?: boolean | null
   warm_pool: { active: boolean; remaining_min: number }
   role_mask: string
 }
@@ -406,6 +408,7 @@ export interface TeamSlackColleague {
   member_kind: 'human' | 'agent'
   is_owner: boolean
   is_whitelisted: boolean
+  followed?: boolean
   dm_locked: boolean
   avatar_url: string | null
   has_avatar: boolean

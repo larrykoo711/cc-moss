@@ -740,6 +740,7 @@ fn cmd_contact(sub: ContactAction) -> Result<()> {
                 last_seen_at: last_seen_at.or_else(|| Some(rfc3339(now_ms()))),
                 notes: note,
                 private_notes: private_note,
+                followed: None,
             })?;
             let output_scope = ceiling.unwrap_or(CallerScope::OwnerPrivate);
             let card = sanitize_contact_for_scope(card, &output_scope);

@@ -1,5 +1,6 @@
 import {
   RiBookOpenLine,
+  RiCloseLine,
   RiEditLine,
   RiFileCopyLine,
   RiFileTextLine,
@@ -327,14 +328,17 @@ export function MemoryMasonry({
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             清空搜索关键词或切回「全部」分类以查看 {botName} 的长期记忆。
           </p>
-          {(category !== '全部' || query.trim() !== '') && onResetFilters && (
-            <button
-              type="button"
-              onClick={onResetFilters}
-              className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card-soft px-3 text-xs font-semibold text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
-            >
-              重置筛选
-            </button>
+          {(scope !== 'owner' || category !== '全部' || query.trim() !== '') && onResetFilters && (
+            <MossTooltip content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={onResetFilters}
+                className="mt-4 inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
           )}
         </div>
       ) : (

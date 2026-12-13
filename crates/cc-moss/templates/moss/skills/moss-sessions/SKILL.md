@@ -140,5 +140,6 @@ When the user asks what is wrong with a session, or asks you to operate on one:
     - `cc-moss moss act team-group <session> [group] --because <id> --wait` — set or clear an enrolled session's squad/project group
     - `cc-moss moss act team-link <session_a> <session_b> [--note <text>] --because <id> --wait` — create a lateral peer link between two enrolled sessions
     - `cc-moss moss act team-unlink <session_a> <session_b> --because <id> --wait` — remove a lateral peer link
+    - `cc-moss moss act team-handoff <old> <new-name> [--agent claude|agy] [--prompt-file <path>] [--archive-old|--force-archive-old] --because <id> --wait` — atomically replace a session, inheriting org placement, peers, and all active direct subordinates before archiving the old session
   - Plus `restore`, `forget`, `end`, `archive`, and always-gated deletions `purge`, `purge-archived` (see `moss-doctor`).
 - Never target Moss itself; the daemon refuses every action on Moss.

@@ -1,4 +1,5 @@
 import {
+  RiCloseLine,
   RiContactsBook2Line,
   RiHashtag,
   RiInformationLine,
@@ -22,15 +23,20 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
-import type { ContactsResponse, TeamTopologyResponse } from '../../lib/types'
+import type { ContactColleague, ContactsResponse, TeamTopologyResponse } from '../../lib/types'
+import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import {
   ContactsDirectoryView,
+  isContactsAccessFilter,
+  isContactsKindFilter,
   type ContactsAccessFilter,
   type ContactsKindFilter,
 } from '../Contacts/ContactsPage'
 import { OrgTopologyCanvas } from './OrgTopologyCanvas'
 
 export type TeamTab = 'org' | 'colleagues' | 'channels'
+
+const isTeamTab = isOneOf<TeamTab>(['org', 'colleagues', 'channels'])
 
 export interface TeamPageProps {
   botName?: string
@@ -51,11 +57,14 @@ function isTeamTopologyResponse(val: unknown): val is TeamTopologyResponse {
 
 export function TeamPage({
   botName = 'Moss',
-  initialTab = 'org',
+  initialTab,
   refreshSeq = 0,
   onTabChange,
 }: Readonly<TeamPageProps>) {
-  const [tab, setTab] = useState<TeamTab>(initialTab)
+  const [persistedTab, setPersistedTab] = usePersistedState<TeamTab>('team.tab', 'org', {
+    validate: isTeamTab,
+  })
+  const [tab, setTab] = useState<TeamTab>(initialTab ?? persistedTab)
   const [topology, setTopology] = useState<TeamTopologyResponse | null>(null)
   const [topologyLoading, setTopologyLoading] = useState(true)
   const [topologyError, setTopologyError] = useState<string | null>(null)
@@ -65,9 +74,23 @@ export function TeamPage({
   const [contactsError, setContactsError] = useState<string | null>(null)
   const [sealEpoch, setSealEpoch] = useState(0)
 
-  const [accessFilter, setAccessFilter] = useState<ContactsAccessFilter>('all')
-  const [kindFilter, setKindFilter] = useState<ContactsKindFilter>('all')
+  const [accessFilter, setAccessFilter] = usePersistedState<ContactsAccessFilter>(
+    'team.contacts.accessFilter',
+    'all',
+    { validate: isContactsAccessFilter },
+  )
+  const [kindFilter, setKindFilter] = usePersistedState<ContactsKindFilter>(
+    'team.contacts.kindFilter',
+    'all',
+    { validate: isContactsKindFilter },
+  )
+  const [followedOnly, setFollowedOnly] = usePersistedState<boolean>(
+    'team.contacts.followedOnly',
+    false,
+    { validate: isBoolean },
+  )
   const [directoryQuery, setDirectoryQuery] = useState('')
+  const [followingUids, setFollowingUids] = useState<Set<string>>(() => new Set())
 
   const [mutating, setMutating] = useState(false)
   const [enrollingSlotIds, setEnrollingSlotIds] = useState<Set<string>>(() => new Set())
@@ -80,15 +103,19 @@ export function TeamPage({
   const searchInput = useComposedInput(directoryQuery, setDirectoryQuery, { debounceMs: 180 })
 
   useEffect(() => {
-    setTab(initialTab)
-  }, [initialTab])
+    if (initialTab !== undefined) {
+      setTab(initialTab)
+      setPersistedTab(initialTab)
+    }
+  }, [initialTab, setPersistedTab])
 
   const handleTabChange = useCallback(
     (next: TeamTab) => {
       setTab(next)
+      setPersistedTab(next)
       onTabChange?.(next)
     },
-    [onTabChange],
+    [onTabChange, setPersistedTab],
   )
 
   const loadTopology = useCallback(async (options?: { silent?: boolean }) => {
@@ -447,6 +474,78 @@ export function TeamPage({
     [tabs, tab, handleTabChange],
   )
 
+  const handleToggleFollow = useCallback(
+    async (person: ContactColleague, nextFollowed: boolean) => {
+      const prevFollowed = Boolean(person.followed)
+      setFollowingUids((prev) => {
+        const next = new Set(prev)
+        next.add(person.uid)
+        return next
+      })
+      const applyFollow = (val: boolean) => {
+        setContacts((prev) =>
+          prev
+            ? {
+                ...prev,
+                colleagues: prev.colleagues.map((c) =>
+                  c.uid === person.uid ? { ...c, followed: val } : c,
+                ),
+              }
+            : prev,
+        )
+        setTopology((prev) =>
+          prev
+            ? {
+                ...prev,
+                slack_colleagues: prev.slack_colleagues.map((c) =>
+                  c.uid === person.uid ? { ...c, followed: val } : c,
+                ),
+              }
+            : prev,
+        )
+      }
+      applyFollow(nextFollowed)
+      try {
+        const res = await api.setContactFollow(person.uid, nextFollowed)
+        if (!mountedRef.current) return
+        applyFollow(res.followed)
+        toast.success(
+          res.followed
+            ? `已关注 ${person.name}（可在协作拓扑中显示）`
+            : `已取消关注 ${person.name}`,
+        )
+        void loadTopology({ silent: true })
+      } catch (err) {
+        if (!mountedRef.current) return
+        applyFollow(prevFollowed)
+        toast.error(err instanceof Error ? err.message : '更新关注状态失败')
+      } finally {
+        if (mountedRef.current) {
+          setFollowingUids((prev) => {
+            if (!prev.has(person.uid)) return prev
+            const next = new Set(prev)
+            next.delete(person.uid)
+            return next
+          })
+        }
+      }
+    },
+    [loadTopology],
+  )
+
+  const handleResetFilters = useCallback(() => {
+    setAccessFilter('all')
+    setKindFilter('all')
+    setFollowedOnly(false)
+    searchInput.clear()
+    setDirectoryQuery('')
+  }, [setAccessFilter, setKindFilter, setFollowedOnly, searchInput])
+
+  const hasDirectoryFilters =
+    (tab === 'colleagues' && (accessFilter !== 'all' || kindFilter !== 'all' || followedOnly)) ||
+    directoryQuery.trim() !== '' ||
+    searchInput.draft.trim() !== ''
+
   const headerRight = useMemo(() => {
     if (tab === 'org') {
       return (
@@ -489,6 +588,19 @@ export function TeamPage({
           className="w-auto md:w-48 lg:w-56"
         />
 
+        {hasDirectoryFilters && (
+          <MossTooltip side="bottom" content="重置筛选">
+            <button
+              type="button"
+              aria-label="重置筛选"
+              onClick={handleResetFilters}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiCloseLine className="size-3.5" aria-hidden="true" />
+            </button>
+          </MossTooltip>
+        )}
+
         <MossTooltip
           side="bottom"
           content={
@@ -507,7 +619,16 @@ export function TeamPage({
         </MossTooltip>
       </div>
     )
-  }, [tab, accessFilter, accessOptions, searchInput, workspaceName])
+  }, [
+    tab,
+    accessFilter,
+    setAccessFilter,
+    accessOptions,
+    searchInput,
+    hasDirectoryFilters,
+    handleResetFilters,
+    workspaceName,
+  ])
 
   usePageChrome({
     center: headerCenter,
@@ -530,13 +651,6 @@ export function TeamPage({
       label: tab === 'org' ? '刷新团队拓扑' : '刷新团队通讯录',
     },
   )
-
-  const handleResetFilters = useCallback(() => {
-    setAccessFilter('all')
-    setKindFilter('all')
-    searchInput.clear()
-    setDirectoryQuery('')
-  }, [searchInput])
 
   const renderOrgTab = () => {
     if (topologyError && !topology) {
@@ -600,10 +714,14 @@ export function TeamPage({
           error={contactsError}
           accessFilter={accessFilter}
           kindFilter={kindFilter}
+          followedOnly={followedOnly}
           query={directoryQuery}
           onReload={loadContacts}
           onResetFilters={handleResetFilters}
           onKindFilterChange={setKindFilter}
+          onFollowedOnlyChange={setFollowedOnly}
+          onToggleFollow={handleToggleFollow}
+          followingUids={followingUids}
           sealEpoch={sealEpoch}
         />
       )}

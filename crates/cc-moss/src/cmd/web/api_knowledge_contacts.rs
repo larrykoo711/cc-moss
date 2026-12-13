@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use moss_core::brain::channels::get_channel_meta;
-use moss_core::brain::contacts::{get_contact, list_contacts};
+use moss_core::brain::contacts::{get_contact, list_contacts, upsert_contact, ContactUpdate};
 use moss_core::brain::scope::{
     effective_scope, infer_title, parse_frontmatter, CallerScope, DocScope,
 };
@@ -857,10 +857,12 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
             let avatar_url = has_avatar.then(|| format!("/api/v1/contacts/{}/avatar", c.user_id));
             let rank = if is_owner {
                 0
-            } else if is_whitelisted {
+            } else if c.followed {
                 1
-            } else {
+            } else if is_whitelisted {
                 2
+            } else {
+                3
             };
             let sort_key = clean_name.to_lowercase();
             let row = json!({
@@ -871,6 +873,7 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 "member_kind": member_kind,
                 "is_owner": is_owner,
                 "is_whitelisted": is_whitelisted,
+                "followed": c.followed,
                 "dm_locked": !is_owner,
                 "has_avatar": has_avatar,
                 "avatar_url": avatar_url,
@@ -925,6 +928,7 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
                 "topic": scrub_secrets(ch.topic.as_deref().unwrap_or(""), &tok),
                 "purpose": scrub_secrets(ch.purpose.as_deref().unwrap_or(""), &tok),
                 "member_count": ch.num_members.unwrap_or(0),
+                "is_member": ch.is_member,
                 "warm_pool": {
                     "active": active,
                     "remaining_min": remaining_min,
@@ -991,6 +995,54 @@ pub fn handle_contact_avatar(ctx: &WebContext, uid: &str) -> WebResponse {
     let mut resp = WebResponse::bytes(200, ct, bytes);
     resp.add_header("Cache-Control", "private, max-age=300");
     resp
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowContactRequest {
+    followed: bool,
+}
+
+/// `POST /api/v1/contacts/:uid/follow`
+///
+/// Marks or unmarks a colleague as followed (`followed: true|false`) so the Team
+/// Topology canvas only displays Owner-followed Slack colleagues.
+pub fn handle_contacts_follow(ctx: &WebContext, uid: &str, body: &[u8]) -> WebResponse {
+    let valid_uid = match validate_user_id(uid) {
+        Ok(u) => u,
+        Err(e) => return ctx.json_error(400, "invalid_uid", &format!("{e:#}")),
+    };
+    let req: FollowContactRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("invalid body: {e}")),
+    };
+    let home = ctx.moss_home();
+    match get_contact(&home, valid_uid, &CallerScope::OwnerPrivate) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return ctx.json_error(
+                404,
+                "not_found",
+                &format!("contact `{valid_uid}` not found"),
+            );
+        }
+        Err(e) => return ctx.json_error(400, "contact_error", &format!("{e:#}")),
+    }
+    let updated = match upsert_contact(
+        &home,
+        &ContactUpdate {
+            user_id: valid_uid.to_string(),
+            followed: Some(req.followed),
+            ..ContactUpdate::default()
+        },
+    ) {
+        Ok(c) => c,
+        Err(e) => return ctx.json_error(500, "contact_write_failed", &format!("{e:#}")),
+    };
+    ctx.json_ok(json!({
+        "ok": true,
+        "uid": updated.user_id,
+        "followed": updated.followed,
+    }))
 }
 
 /// `POST /api/v1/contacts/:uid/reveal-notes`

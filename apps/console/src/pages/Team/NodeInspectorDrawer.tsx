@@ -20,6 +20,7 @@ import {
   RiRobot2Line,
   RiSaveLine,
   RiShieldCheckLine,
+  RiStarFill,
   RiTerminalLine,
   RiTimeLine,
   RiTimerFlashLine,
@@ -43,6 +44,7 @@ import type {
   TeamSlackColleague,
   TeamTopologyResponse,
 } from '../../lib/types'
+import { isBoolean, usePersistedState } from '../../lib/usePersistedState'
 import { getRoleVisual } from './roleMeta'
 import { sessionStatusMeta, sortSessionsByStatus } from './sessionStatus'
 import {
@@ -162,9 +164,17 @@ export function NodeInspectorDrawer({
   const [parentDraft, setParentDraft] = useState<string>(MOSS_PARENT_VALUE)
   const [newPeerSlot, setNewPeerSlot] = useState<string>('')
   const [newPeerNote, setNewPeerNote] = useState('')
-  const [mossShowDisconnected, setMossShowDisconnected] = useState(false)
+  const [mossShowDisconnected, setMossShowDisconnected] = usePersistedState<boolean>(
+    'team.inspector.mossShowDisconnected',
+    false,
+    { validate: isBoolean },
+  )
   const [orphanCheckedIds, setOrphanCheckedIds] = useState<Set<string>>(() => new Set())
-  const [orphanShowInactive, setOrphanShowInactive] = useState(false)
+  const [orphanShowInactive, setOrphanShowInactive] = usePersistedState<boolean>(
+    'team.inspector.orphanShowInactive',
+    false,
+    { validate: isBoolean },
+  )
 
   useEffect(() => {
     if (nodeId === 'orphan-pool') {
@@ -1438,6 +1448,12 @@ export function NodeInspectorDrawer({
               )}
               <span>{isAgent ? 'Agent 同事' : '真人同事'}</span>
             </StatusPill>
+            {selectedColleague.followed && (
+              <StatusPill tone="amber" size="xs">
+                <RiStarFill className="size-2.5" aria-hidden="true" />
+                <span>已关注</span>
+              </StatusPill>
+            )}
             {selectedColleague.dm_locked && (
               <StatusPill tone="amber" size="xs">
                 <RiLock2Line className="size-2.5" aria-hidden="true" />

@@ -160,6 +160,7 @@ pub const CONSENT_ACTIONS: &[&str] = &[
     "team-group",
     "team-link",
     "team-unlink",
+    "team-handoff",
 ];
 
 /// The one consent action that names no session: it covers every archived

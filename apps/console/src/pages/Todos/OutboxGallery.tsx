@@ -1,4 +1,5 @@
 import {
+  RiCloseLine,
   RiDownload2Line,
   RiEyeLine,
   RiFileCodeLine,
@@ -8,13 +9,14 @@ import {
   RiLayoutMasonryLine,
 } from '@remixicon/react'
 import { useMemo, useState } from 'react'
-import { StatusPill, type StatusPillTone } from '../../components/larry-ui'
+import { MossTooltip, StatusPill, type StatusPillTone } from '../../components/larry-ui'
 import {
   MediaLightbox,
   type LightboxItem,
   type LightboxMediaKind,
 } from '../../components/larry-ui/MediaLightbox'
 import type { DeliverableItem } from '../../lib/types'
+import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 
 export interface OutboxGalleryProps {
   botName?: string
@@ -143,12 +145,16 @@ function DeliverableThumbnail({
   )
 }
 
+const isOutboxKindFilter = isOneOf<KindFilter>(['ALL', 'html', 'md', 'canvas', 'image'])
+
 export function OutboxGallery({
   botName = 'Moss',
   items,
   loading = false,
 }: Readonly<OutboxGalleryProps>) {
-  const [kindFilter, setKindFilter] = useState<KindFilter>('ALL')
+  const [kindFilter, setKindFilter] = usePersistedState<KindFilter>('todos.gallery.kind', 'ALL', {
+    validate: isOutboxKindFilter,
+  })
   const [lightboxIndex, setLightboxIndex] = useState<number>(0)
   const [lightboxOpen, setLightboxOpen] = useState(false)
 
@@ -235,6 +241,19 @@ export function OutboxGallery({
               </button>
             )
           })}
+
+          {kindFilter !== 'ALL' && (
+            <MossTooltip content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={() => setKindFilter('ALL')}
+                className="inline-flex size-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+          )}
         </div>
 
         <span className="font-mono text-xs text-muted-foreground tabular-nums">
@@ -257,13 +276,16 @@ export function OutboxGallery({
               : '可以切换其他类型筛选，或回到全部成品列表查看。'}
           </p>
           {kindFilter !== 'ALL' && (
-            <button
-              type="button"
-              onClick={() => setKindFilter('ALL')}
-              className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card-soft px-3 text-xs font-semibold text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
-            >
-              查看全部成品
-            </button>
+            <MossTooltip content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={() => setKindFilter('ALL')}
+                className="mt-4 inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
           )}
         </div>
       ) : (

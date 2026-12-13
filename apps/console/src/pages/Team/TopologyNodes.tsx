@@ -9,6 +9,7 @@ import {
   RiFlashlightFill,
   RiFolder3Fill,
   RiGitBranchLine,
+  RiGroupLine,
   RiHashtag,
   RiLock2Line,
   RiMoonClearLine,
@@ -36,6 +37,7 @@ import type {
   SessionAgentNodeData,
   SlackChannelNodeData,
   SlackColleagueNodeData,
+  SlackGroupNodeData,
 } from './topologyLayout'
 
 export const OwnerNode = memo(function OwnerNode({
@@ -828,12 +830,135 @@ export const OrphanPoolNode = memo(function OrphanPoolNode({
   )
 })
 
+export const SlackGroupNode = memo(function SlackGroupNode({
+  data,
+}: NodeProps & { data: SlackGroupNodeData }) {
+  const { variant, title, subtitle, count, activeCount, dimmed } = data
+
+  const theme =
+    variant === 'channels'
+      ? {
+          accent: 'var(--indigo)',
+          surface: 'color-mix(in oklab, var(--indigo) 5.5%, var(--surface-stage))',
+          border: 'color-mix(in oklab, var(--indigo) 34%, var(--border))',
+          headerBg: 'color-mix(in oklab, var(--indigo) 10%, var(--card))',
+          headerBorder: 'color-mix(in oklab, var(--indigo) 22%, var(--border))',
+          badgeClass: 'border-indigo-border bg-indigo-soft text-indigo-ink',
+          pillClass: 'border-indigo-border bg-card text-indigo-ink',
+          icon: <RiHashtag className="size-3.5" aria-hidden="true" />,
+        }
+      : variant === 'humans'
+        ? {
+            accent: 'var(--moss)',
+            surface: 'color-mix(in oklab, var(--moss) 5%, var(--surface-stage))',
+            border: 'color-mix(in oklab, var(--moss) 34%, var(--border))',
+            headerBg: 'color-mix(in oklab, var(--moss) 9.5%, var(--card))',
+            headerBorder: 'color-mix(in oklab, var(--moss) 22%, var(--border))',
+            badgeClass: 'border-moss-border bg-moss-soft text-moss-ink',
+            pillClass: 'border-moss-border bg-card text-moss-ink',
+            icon: <RiGroupLine className="size-3.5" aria-hidden="true" />,
+          }
+        : {
+            accent: 'var(--squad-violet-accent)',
+            surface: 'var(--squad-violet-surface)',
+            border: 'var(--squad-violet-border)',
+            headerBg: 'color-mix(in oklab, var(--squad-violet-accent) 10%, var(--card))',
+            headerBorder: 'color-mix(in oklab, var(--squad-violet-accent) 22%, var(--border))',
+            badgeClass: 'border-indigo-border bg-indigo-soft text-indigo-ink',
+            pillClass: 'border-border-control bg-card text-foreground',
+            icon: <RiRobot2Line className="size-3.5" aria-hidden="true" />,
+          }
+
+  return (
+    <div
+      data-slot="topology-slack-group-node"
+      data-slack-group={variant}
+      style={{
+        backgroundColor: theme.surface,
+        borderColor: theme.border,
+      }}
+      className={[
+        'relative h-full w-full overflow-hidden rounded-[var(--r-panel)] border-[1.5px] border-dashed transition-opacity duration-150',
+        dimmed && 'opacity-30',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle
+        id="left"
+        type="target"
+        position={Position.Left}
+        style={{ top: 22, backgroundColor: theme.accent }}
+        className="!size-2 !border-card"
+      />
+      <Handle
+        id="top"
+        type="target"
+        position={Position.Top}
+        style={{ backgroundColor: theme.accent }}
+        className="!size-2 !border-card"
+      />
+
+      <div
+        style={{
+          backgroundColor: theme.headerBg,
+          borderBottomColor: theme.headerBorder,
+        }}
+        className="flex h-[44px] items-center justify-between gap-2 border-b border-dashed px-3"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={[
+              'inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] border',
+              theme.badgeClass,
+            ].join(' ')}
+          >
+            {theme.icon}
+          </span>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-[12.5px] font-bold tracking-[-0.01em] text-foreground">
+              {title}
+            </span>
+            <span
+              className={[
+                'inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums',
+                theme.pillClass,
+              ].join(' ')}
+            >
+              {count}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+          {variant === 'channels' && typeof activeCount === 'number' && activeCount > 0 ? (
+            <StatusPill tone="moss" size="xs" dot pulse>
+              温池 {activeCount}
+            </StatusPill>
+          ) : (
+            <span className="truncate text-[10.5px] text-muted-foreground">{subtitle}</span>
+          )}
+        </div>
+      </div>
+
+      <Handle
+        id="bottom"
+        type="source"
+        position={Position.Bottom}
+        style={{ backgroundColor: theme.accent }}
+        className="!size-2 !border-card"
+      />
+    </div>
+  )
+})
+
 export const TOPOLOGY_NODE_TYPES: NodeTypes = {
   owner: OwnerNode as NodeTypes['owner'],
   moss: MossKubeNode as NodeTypes['moss'],
   session: SessionAgentNode as NodeTypes['session'],
   directFleet: DirectFleetNode as NodeTypes['directFleet'],
   orphanPool: OrphanPoolNode as NodeTypes['orphanPool'],
+  slackGroup: SlackGroupNode as NodeTypes['slackGroup'],
   slackChannel: SlackChannelNode as NodeTypes['slackChannel'],
   slackColleague: SlackColleagueNode as NodeTypes['slackColleague'],
 }

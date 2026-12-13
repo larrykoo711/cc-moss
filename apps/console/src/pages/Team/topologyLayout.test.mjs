@@ -3,11 +3,16 @@ import test from 'node:test'
 import { sessionStatusMeta } from './sessionStatus.ts'
 import {
   buildTopologyGraph,
+  channelNodeId,
+  colleagueNodeId,
   makeSquadFleetId,
   NODE_DIMENSIONS,
   normalizeSquadKey,
   reconcileNodesIncremental,
   sessionNodeId,
+  SLACK_AGENTS_GROUP_ID,
+  SLACK_CHANNELS_GROUP_ID,
+  SLACK_HUMANS_GROUP_ID,
 } from './topologyLayout.ts'
 
 const NOW_MS = 1_750_000_000_000
@@ -140,7 +145,7 @@ test('non-ASCII / Chinese & case-insensitive squad slugs never collide', () => {
   assert.equal(ids.size, 3, 'all directFleet IDs must be unique')
 })
 
-test('first-run managedSessions=[] + unmanagedSessions>0 + Slack right-wing has ZERO overlap', () => {
+test('first-run managedSessions=[] + unmanagedSessions>0 + grouped Slack right-wing has ZERO overlap', () => {
   const data = makeTopology({
     nodes: [
       makeSession({ slot_id: 'o1', name: 'orphan-1', enrolled: false }),
@@ -165,9 +170,9 @@ test('first-run managedSessions=[] + unmanagedSessions>0 + Slack right-wing has 
       },
     ],
     slack_colleagues: [
-      { uid: 'U1', name: 'Alice', initials: 'AL', member_kind: 'human', is_owner: false, is_whitelisted: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#ops'] },
-      { uid: 'U2', name: 'Bob', initials: 'BO', member_kind: 'agent', is_owner: false, is_whitelisted: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#ops'] },
-      { uid: 'U3', name: 'Carol', initials: 'CA', member_kind: 'human', is_owner: false, is_whitelisted: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#dev'] },
+      { uid: 'U1', name: 'Alice', initials: 'AL', member_kind: 'human', is_owner: false, is_whitelisted: true, followed: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#ops'] },
+      { uid: 'U2', name: 'Bob-Bot', initials: 'BB', member_kind: 'agent', is_owner: false, is_whitelisted: true, followed: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#ops'] },
+      { uid: 'U3', name: 'Carol', initials: 'CA', member_kind: 'human', is_owner: false, is_whitelisted: true, followed: false, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#dev'] },
     ],
   })
 
@@ -175,6 +180,8 @@ test('first-run managedSessions=[] + unmanagedSessions>0 + Slack right-wing has 
     data,
     scope: 'all',
     activeOnly: false,
+    showSlackTopics: true,
+    showColleagues: true,
     searchQuery: '',
     enrollingSlotIds: new Set(),
     onQuickEnroll: () => {},
@@ -185,25 +192,154 @@ test('first-run managedSessions=[] + unmanagedSessions>0 + Slack right-wing has 
   assert.ok(orphanPool, 'orphan-pool must exist')
   const orphanBox = nodeBox(orphanPool)
 
-  const slackNodes = graph.nodes.filter(
-    (n) => n.type === 'slackChannel' || n.type === 'slackColleague',
-  )
-  assert.equal(slackNodes.length, 5)
-  for (const sNode of slackNodes) {
-    assert.equal(
-      boxesOverlap(orphanBox, nodeBox(sNode)),
-      false,
-      `orphan-pool must not overlap Slack node ${sNode.id}`,
-    )
+  const channelsGroup = graph.nodes.find((n) => n.id === SLACK_CHANNELS_GROUP_ID)
+  const humansGroup = graph.nodes.find((n) => n.id === SLACK_HUMANS_GROUP_ID)
+  const agentsGroup = graph.nodes.find((n) => n.id === SLACK_AGENTS_GROUP_ID)
+  assert.ok(channelsGroup, 'slack-channels-group must exist')
+  assert.ok(humansGroup, 'slack-humans-group must exist')
+  assert.ok(agentsGroup, 'slack-agents-group must exist')
+
+  const groupBoxes = [channelsGroup, humansGroup, agentsGroup].map((g) => ({
+    id: g.id,
+    box: nodeBox(g),
+  }))
+
+  // All Slack group frames sit strictly to the right of orphan-pool with ZERO overlap
+  for (const { id, box } of groupBoxes) {
+    assert.equal(boxesOverlap(orphanBox, box), false, `orphan-pool must not overlap ${id}`)
+    assert.ok(box.x1 > orphanBox.x2, `${id} must sit strictly right of orphan-pool`)
   }
 
-  // Multi-channel Slack right-wing stacks vertically (same X, non-overlapping Y)
-  const channels = graph.nodes.filter((n) => n.type === 'slackChannel')
-  assert.equal(channels.length, 2)
-  assert.equal(channels[0].position.x, channels[1].position.x)
+  // Group frames stack cleanly vertically with identical X and non-overlapping Y
+  assert.equal(groupBoxes[0].box.x1, groupBoxes[1].box.x1)
+  assert.equal(groupBoxes[1].box.x1, groupBoxes[2].box.x1)
+  assert.ok(groupBoxes[1].box.y1 > groupBoxes[0].box.y2, 'humans group stacks below channels group')
+  assert.ok(groupBoxes[2].box.y1 > groupBoxes[1].box.y2, 'agents group stacks below humans group')
+
+  // Unfollowed colleague Carol (U3) must NOT be rendered
+  assert.equal(graph.nodes.some((n) => n.id === colleagueNodeId('U3')), false)
+  assert.equal(graph.nodes.find((n) => n.id === colleagueNodeId('U1'))?.parentId, SLACK_HUMANS_GROUP_ID)
+  assert.equal(graph.nodes.find((n) => n.id === colleagueNodeId('U2'))?.parentId, SLACK_AGENTS_GROUP_ID)
+  assert.equal(graph.nodes.find((n) => n.id === channelNodeId('C1'))?.parentId, SLACK_CHANNELS_GROUP_ID)
+  assert.equal(graph.nodes.find((n) => n.id === channelNodeId('C2'))?.parentId, SLACK_CHANNELS_GROUP_ID)
+})
+
+test('grouped Slack channels frame has ZERO overlap against wide multi-squad session fleets', () => {
+  const data = makeTopology({
+    nodes: [
+      makeSession({ slot_id: 'a1', name: 'lead-a', org_role: 'leader', team_group: 'Alpha' }),
+      makeSession({ slot_id: 'a2', name: 'w-a1', org_role: 'worker', team_group: 'Alpha', parent_slot_id: 'a1' }),
+      makeSession({ slot_id: 'a3', name: 'w-a2', org_role: 'worker', team_group: 'Alpha', parent_slot_id: 'a1' }),
+      makeSession({ slot_id: 'b1', name: 'lead-b', org_role: 'leader', team_group: 'Beta' }),
+      makeSession({ slot_id: 'b2', name: 'w-b1', org_role: 'worker', team_group: 'Beta', parent_slot_id: 'b1' }),
+      makeSession({ slot_id: 'c1', name: 'solo-c', org_role: 'worker', team_group: 'Gamma' }),
+    ],
+    slack_channels: [
+      { channel_id: 'C1', name: '#eng-release', worker_active: true, confidentiality: 'strict', bound_colleague_ids: ['U1'] },
+      { channel_id: 'C2', name: '#ops-alerts', worker_active: false, confidentiality: 'strict', bound_colleague_ids: [] },
+    ],
+    slack_colleagues: [
+      { uid: 'U_OWNER', name: 'Owner', initials: 'OW', member_kind: 'human', is_owner: true, is_whitelisted: true, followed: true, dm_locked: false, avatar_url: null, has_avatar: false, channels: ['#eng-release'] },
+      { uid: 'U1', name: 'Maya', initials: 'MY', member_kind: 'human', is_owner: false, is_whitelisted: true, followed: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#eng-release'] },
+    ],
+  })
+
+  const graph = buildTopologyGraph({
+    data,
+    scope: 'all',
+    activeOnly: false,
+    showSlackTopics: true,
+    showColleagues: true,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const localTopNodes = graph.nodes.filter(
+    (n) => !n.parentId && (n.type === 'directFleet' || n.type === 'session' || n.type === 'orphanPool' || n.type === 'moss' || n.type === 'owner'),
+  )
+  const slackGroups = graph.nodes.filter((n) => n.type === 'slackGroup')
+  assert.equal(slackGroups.length, 2, 'channels + followed humans groups (owner is excluded, 0 followed agents)')
+
+  for (const sg of slackGroups) {
+    const sgBox = nodeBox(sg)
+    for (const ln of localTopNodes) {
+      const lBox = nodeBox(ln)
+      assert.equal(boxesOverlap(lBox, sgBox), false, `Slack group ${sg.id} must not overlap ${ln.id}`)
+      assert.ok(sgBox.x1 > lBox.x2, `Slack group ${sg.id} must sit strictly right of ${ln.id}`)
+    }
+  }
+
+  // Owner must never appear as a SlackColleagueNode even if followed=true
+  assert.equal(graph.nodes.some((n) => n.id === colleagueNodeId('U_OWNER')), false)
+})
+
+test('showSlackTopics (default true) & showColleagues (default false) visibility toggles work accurately', () => {
+  const data = makeTopology({
+    nodes: [makeSession({ slot_id: 's1', name: 'solo', team_group: 'Core' })],
+    slack_channels: [
+      { channel_id: 'C1', name: '#eng', worker_active: false, confidentiality: 'strict', bound_colleague_ids: ['U1', 'U2'] },
+    ],
+    slack_colleagues: [
+      { uid: 'U1', name: 'Alice', initials: 'AL', member_kind: 'human', is_owner: false, is_whitelisted: true, followed: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#eng'] },
+      { uid: 'U2', name: 'Bot', initials: 'BT', member_kind: 'agent', is_owner: false, is_whitelisted: true, followed: true, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#eng'] },
+      { uid: 'U3', name: 'Unfollowed', initials: 'UN', member_kind: 'human', is_owner: false, is_whitelisted: true, followed: false, dm_locked: true, avatar_url: null, has_avatar: false, channels: ['#eng'] },
+    ],
+  })
+
+  // 1. Defaults: showSlackTopics=true, showColleagues=false
+  const gDefault = buildTopologyGraph({
+    data,
+    scope: 'all',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  assert.ok(gDefault.nodes.some((n) => n.id === SLACK_CHANNELS_GROUP_ID), 'channels group visible by default')
+  assert.equal(gDefault.nodes.some((n) => n.id === SLACK_HUMANS_GROUP_ID), false, 'humans group hidden by default')
+  assert.equal(gDefault.nodes.some((n) => n.id === SLACK_AGENTS_GROUP_ID), false, 'agents group hidden by default')
+  assert.equal(gDefault.nodes.some((n) => n.type === 'slackColleague'), false)
+
+  // 2. Both OFF: zero Slack nodes at all
+  const gNone = buildTopologyGraph({
+    data,
+    scope: 'all',
+    activeOnly: false,
+    showSlackTopics: false,
+    showColleagues: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  assert.equal(
+    gNone.nodes.some((n) => n.type === 'slackGroup' || n.type === 'slackChannel' || n.type === 'slackColleague'),
+    false,
+    'disabling both toggles removes all Slack nodes so session tree centers cleanly',
+  )
+
+  // 3. Only colleagues ON (topics OFF): renders humans + agents groups, hides channels group
+  const gColsOnly = buildTopologyGraph({
+    data,
+    scope: 'all',
+    activeOnly: false,
+    showSlackTopics: false,
+    showColleagues: true,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  assert.equal(gColsOnly.nodes.some((n) => n.id === SLACK_CHANNELS_GROUP_ID), false)
+  assert.ok(gColsOnly.nodes.some((n) => n.id === SLACK_HUMANS_GROUP_ID))
+  assert.ok(gColsOnly.nodes.some((n) => n.id === SLACK_AGENTS_GROUP_ID))
+  assert.equal(gColsOnly.nodes.some((n) => n.id === colleagueNodeId('U3')), false, 'unfollowed colleague stays hidden')
   assert.ok(
-    channels[1].position.y > channels[0].position.y + NODE_DIMENSIONS.slackChannel.height,
-    'second Slack channel should stack below first channel block',
+    gColsOnly.edges.some((e) => e.source === 'moss-kube' && e.target === SLACK_HUMANS_GROUP_ID),
+    'moss-kube connects directly to first visible right-wing group',
   )
 })
 

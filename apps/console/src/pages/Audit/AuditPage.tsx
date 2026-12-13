@@ -44,6 +44,7 @@ import {
 import { api, isDemoMode } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditResponse, AuditRow, AuditViewFilter } from '../../lib/types'
+import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { AuditBoard, type AuditBoardRange, type AuditDrillOptions } from './AuditBoard'
 import { AuditDetailSheet, planeDisplayLabel } from './AuditDetailSheet'
 
@@ -300,19 +301,68 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+const isAuditSubView = isOneOf<AuditSubView>(['board', 'records'])
+const isAuditBoardRange = isOneOf<AuditBoardRange>(['24h', '7d', '30d'])
+const isAuditViewFilter = isOneOf<AuditViewFilter>([
+  'all',
+  'security',
+  'isolation',
+  'patrol',
+  'delivery',
+  'slack_pending',
+])
+const isAuditPlaneFilter = isOneOf<AuditPlaneFilter>([
+  'ALL',
+  'Plane A',
+  'Plane B',
+  'Plane C',
+  'Daemon',
+])
+const isAuditResultFilter = isOneOf<AuditResultFilter>([
+  'ALL',
+  'allowed',
+  'denied',
+  'slack_pending',
+])
+const isAuditSearchScope = isOneOf<AuditSearchScope>(['actor', 'action', 'target'])
+
 export function AuditPage({
-  initialView = 'all',
+  initialView,
   refreshSeq = 0,
 }: Readonly<AuditPageProps>) {
-  const initialHasDeepLink = initialView !== 'all' || readDeepLinkedAuditId() !== null
-  const [subView, setSubView] = useState<AuditSubView>(initialHasDeepLink ? 'records' : 'board')
-  const [boardRange, setBoardRange] = useState<AuditBoardRange>('7d')
+  const initialHasDeepLink = initialView !== undefined || readDeepLinkedAuditId() !== null
+  const [persistedSubView, setPersistedSubView] = usePersistedState<AuditSubView>(
+    'audit.subView',
+    'board',
+    { validate: isAuditSubView },
+  )
+  const [subView, setSubViewState] = useState<AuditSubView>(
+    initialHasDeepLink ? 'records' : persistedSubView,
+  )
+  const [boardRange, setBoardRange] = usePersistedState<AuditBoardRange>(
+    'audit.boardRange',
+    '7d',
+    { validate: isAuditBoardRange },
+  )
   const boardRefreshRef = useRef<(() => Promise<void>) | null>(null)
 
-  const [view, setView] = useState<AuditViewFilter>(initialView)
-  const [plane, setPlane] = useState<AuditPlaneFilter>('ALL')
-  const [resultFilter, setResultFilter] = useState<AuditResultFilter>('ALL')
-  const [scope, setScope] = useState<AuditSearchScope>('actor')
+  const [persistedView, setPersistedView] = usePersistedState<AuditViewFilter>(
+    'audit.records.view',
+    'all',
+    { validate: isAuditViewFilter },
+  )
+  const [view, setViewState] = useState<AuditViewFilter>(initialView ?? persistedView)
+  const [plane, setPlane] = usePersistedState<AuditPlaneFilter>('audit.records.plane', 'ALL', {
+    validate: isAuditPlaneFilter,
+  })
+  const [resultFilter, setResultFilter] = usePersistedState<AuditResultFilter>(
+    'audit.records.result',
+    'ALL',
+    { validate: isAuditResultFilter },
+  )
+  const [scope, setScope] = usePersistedState<AuditSearchScope>('audit.records.scope', 'actor', {
+    validate: isAuditSearchScope,
+  })
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
 
@@ -327,13 +377,33 @@ export function AuditPage({
   const silentAbortRef = useRef<AbortController | null>(null)
   const prevRefreshSeqRef = useRef(refreshSeq)
 
+  const setSubView = useCallback(
+    (next: AuditSubView) => {
+      setSubViewState(next)
+      setPersistedSubView(next)
+    },
+    [setPersistedSubView],
+  )
+
+  const setView = useCallback(
+    (next: AuditViewFilter) => {
+      setViewState(next)
+      setPersistedView(next)
+    },
+    [setPersistedView],
+  )
+
   useEffect(() => {
-    setView(initialView)
-    setPage(0)
-    if (initialView !== 'all') {
-      setSubView('records')
+    if (initialView !== undefined) {
+      setViewState(initialView)
+      setPersistedView(initialView)
+      setPage(0)
+      if (initialView !== 'all') {
+        setSubViewState('records')
+        setPersistedSubView('records')
+      }
     }
-  }, [initialView])
+  }, [initialView, setPersistedView, setPersistedSubView])
 
   const handleQueryCommit = useCallback((next: string) => {
     setQuery(next)
@@ -609,6 +679,7 @@ export function AuditPage({
     view !== 'all' ||
     plane !== 'ALL' ||
     resultFilter !== 'ALL' ||
+    scope !== 'actor' ||
     query.trim() !== '' ||
     searchInput.draft.trim() !== ''
 
@@ -618,10 +689,11 @@ export function AuditPage({
     setView('all')
     setPlane('ALL')
     setResultFilter('ALL')
+    setScope('actor')
     clearSearchInput()
     setQuery('')
     setPage(0)
-  }, [clearSearchInput])
+  }, [setView, setPlane, setResultFilter, setScope, clearSearchInput])
 
   const handleExportJsonl = useCallback(async () => {
     setExporting(true)
@@ -824,7 +896,21 @@ export function AuditPage({
                   className="console-popover-surface z-50 w-64 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
                 >
                   <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold text-muted-foreground">执行来源</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-muted-foreground">执行来源</span>
+                      {(view !== 'all' || plane !== 'ALL' || resultFilter !== 'ALL') && (
+                        <MossTooltip side="top" content="重置筛选">
+                          <button
+                            type="button"
+                            aria-label="重置筛选"
+                            onClick={handleResetFilters}
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                          >
+                            <RiCloseLine className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </MossTooltip>
+                      )}
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {PLANE_FILTER_OPTIONS.map((opt) => (
                         <button

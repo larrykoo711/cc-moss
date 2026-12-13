@@ -106,13 +106,14 @@ pub struct UsersListResponse {
 }
 
 /// Channel / private group summary returned by `conversations.list` and `conversations.info`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelSummary {
     pub id: String,
     pub name: String,
     pub topic: Option<String>,
     pub purpose: Option<String>,
     pub is_private: bool,
+    pub is_member: Option<bool>,
     pub num_members: Option<u64>,
 }
 
@@ -904,6 +905,7 @@ fn parse_channel_summary(ch: &Value) -> Option<ChannelSummary> {
         .get("is_private")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_member = ch.get("is_member").and_then(Value::as_bool);
     let num_members = ch.get("num_members").and_then(Value::as_u64);
     Some(ChannelSummary {
         id,
@@ -911,6 +913,7 @@ fn parse_channel_summary(ch: &Value) -> Option<ChannelSummary> {
         topic,
         purpose,
         is_private,
+        is_member,
         num_members,
     })
 }

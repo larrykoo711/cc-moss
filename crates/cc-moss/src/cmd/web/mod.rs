@@ -861,13 +861,21 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
         }
     }
 
-    // `/api/v1/contacts/:uid/reveal-notes` and `/api/v1/contacts/:uid/avatar`
+    // `/api/v1/contacts/:uid/reveal-notes`, `/api/v1/contacts/:uid/follow`, and `/api/v1/contacts/:uid/avatar`
     if let Some(rest) = path.strip_prefix("/api/v1/contacts/") {
         if let Some(raw_uid) = rest.strip_suffix("/reveal-notes") {
             if !raw_uid.contains('/') && !raw_uid.is_empty() {
                 if *method == Method::Post {
                     let uid = percent_decode_path(raw_uid);
                     return api_knowledge_contacts::handle_contacts_reveal_notes(ctx, &uid);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        } else if let Some(raw_uid) = rest.strip_suffix("/follow") {
+            if !raw_uid.contains('/') && !raw_uid.is_empty() {
+                if *method == Method::Post {
+                    let uid = percent_decode_path(raw_uid);
+                    return api_knowledge_contacts::handle_contacts_follow(ctx, &uid, body);
                 }
                 return ctx.json_error(405, "method_not_allowed", "Method not allowed");
             }

@@ -147,8 +147,11 @@ enum Command {
         #[arg(long)]
         yes: bool,
         /// Normal mode this time: no bypass, not even one added in the config's default_args.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "bypass")]
         safe: bool,
+        /// Explicitly enable bypass permission mode (`--dangerously-skip-permissions`) for Claude or AGY.
+        #[arg(long, conflicts_with = "safe")]
+        bypass: bool,
         /// Extra arguments for the agent, e.g. `--model opus`; `--` is optional.
         #[arg(last = true)]
         claude_args: Vec<String>,
@@ -322,6 +325,9 @@ enum Command {
         /// End a running session first, if it is idle (its turn is over, nothing typed).
         #[arg(long)]
         end: bool,
+        /// With --end: forcefully end even a busy or compact-hung running session before archiving.
+        #[arg(long, requires = "end")]
+        force: bool,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -758,7 +764,7 @@ enum MossCommand {
         /// | unarchive | note | inspect | restart-cancel | restore | forget | end
         /// | restart | adopt | send | new | purge | purge-archived | find
         /// | team-enroll | team-unenroll | team-parent | team-role | team-group
-        /// | team-link | team-unlink
+        /// | team-link | team-unlink | team-handoff
         action: String,
         /// The session/directory and any action arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1520,10 +1526,11 @@ enum TeamCommand {
         /// New group label (pass empty string to clear).
         group: String,
     },
-    /// Transfer a subordinate to another manager (or escalate to your superior if outside your subtree).
+    /// Transfer one or more subordinates to another manager (or escalate to superior / moss-kube if crossing branches).
     Transfer {
-        /// Subordinate session (name, tmux name, slot_id, or session_id).
-        session: String,
+        /// Subordinate session(s) (name, tmux name, slot_id, or session_id).
+        #[arg(required = true)]
+        sessions: Vec<String>,
         /// Target superior session or `moss`.
         #[arg(long, value_name = "SLOT|MOSS")]
         to: String,
@@ -1595,9 +1602,15 @@ struct HandoffCliArgs {
     /// Do not inherit active enrolled lateral peer links from the old session.
     #[arg(long = "no-copy-peers")]
     no_copy_peers: bool,
-    /// After the new session is ready, safely end (if idle) and archive the old session.
+    /// Do not automatically transfer active enrolled direct subordinates from the old session to the new session.
+    #[arg(long = "no-transfer-subordinates")]
+    no_transfer_subordinates: bool,
+    /// After the new session is ready (and subordinates transferred), safely end (if idle) and archive the old session.
     #[arg(long = "archive-old")]
     archive_old: bool,
+    /// After the new session is ready (and subordinates transferred), forcefully end (even if busy/compact-hung) and archive the old session.
+    #[arg(long = "force-archive-old")]
+    force_archive_old: bool,
     /// Maximum time to wait for the new session to become ready (default: 45s).
     #[arg(
         long = "ready-timeout",
@@ -1606,8 +1619,17 @@ struct HandoffCliArgs {
     )]
     ready_timeout: Option<String>,
     /// Disable bypass permission mode for the new session.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "bypass")]
     safe: bool,
+    /// Explicitly enable bypass permission mode (`--dangerously-skip-permissions`) for the new session.
+    #[arg(long, conflicts_with = "safe")]
+    bypass: bool,
+    /// Submit a cross-branch handoff request to moss-kube (triggers Owner Step-Up confirmation instead of executing directly).
+    #[arg(long)]
+    request: bool,
+    /// Optional short reason attached to `--request`.
+    #[arg(long, value_name = "TEXT", requires = "request")]
+    reason: Option<String>,
     /// Machine-readable JSON receipt (schema 1).
     #[arg(long)]
     json: bool,
@@ -1745,6 +1767,7 @@ fn main() -> std::process::ExitCode {
             json,
             yes,
             safe,
+            bypass,
             claude_args,
         } => {
             let args = cmd::new::NewArgs {
@@ -1759,6 +1782,7 @@ fn main() -> std::process::ExitCode {
                 detach,
                 yes,
                 safe,
+                bypass,
                 claude_args,
             };
             let ready = cmd::new::NewReadyArgs {
@@ -1775,7 +1799,12 @@ fn main() -> std::process::ExitCode {
             archived,
             json,
         } => report(cmd::ls::run(all, archived, json)),
-        Command::Archive { names, end, json } => exit(cmd::archive::archive(&names, end, json)),
+        Command::Archive {
+            names,
+            end,
+            force,
+            json,
+        } => exit(cmd::archive::archive(&names, end, force, json)),
         Command::Unarchive { names, json } => exit(cmd::archive::unarchive(&names, json)),
         Command::Restart {
             rebuild_pane,
@@ -2420,11 +2449,11 @@ fn main() -> std::process::ExitCode {
             TeamCommand::Role { session, role } => cmd::team::Action::Role { session, role },
             TeamCommand::Group { session, group } => cmd::team::Action::Group { session, group },
             TeamCommand::Transfer {
-                session,
+                sessions,
                 to,
                 reason,
             } => cmd::team::Action::Transfer {
-                session,
+                sessions,
                 to,
                 reason,
             },
@@ -2456,9 +2485,14 @@ fn main() -> std::process::ExitCode {
                 role: args.role,
                 group: args.group,
                 no_copy_peers: args.no_copy_peers,
+                no_transfer_subordinates: args.no_transfer_subordinates,
                 archive_old: args.archive_old,
+                force_archive_old: args.force_archive_old,
                 ready_timeout: args.ready_timeout,
                 safe: args.safe,
+                bypass: args.bypass,
+                request: args.request,
+                reason: args.reason,
                 json: args.json,
             }),
         })),
@@ -2557,7 +2591,7 @@ fn main() -> std::process::ExitCode {
 /// untouched.
 fn normalize_new_argv(rest: &[String]) -> Vec<String> {
     const READY_WITH_VALUE: [&str; 3] = ["--prompt", "--prompt-file", "--ready-timeout"];
-    const READY_BOOLEAN: [&str; 1] = ["--wait-ready"];
+    const READY_BOOLEAN: [&str; 2] = ["--wait-ready", "--bypass"];
     const PASS_THROUGH_WITH_VALUE: [&str; 11] = [
         "-C",
         "--dir",
@@ -2694,6 +2728,7 @@ mod tests {
                     "--wait-ready",
                     "--ready-timeout",
                     "30s",
+                    "--bypass",
                     "--model",
                     "opus",
                     "--detach",
@@ -2711,6 +2746,7 @@ mod tests {
                         prompt,
                         wait_ready,
                         ready_timeout,
+                        bypass,
                         detach,
                         json,
                         claude_args,
@@ -2720,6 +2756,7 @@ mod tests {
                         assert_eq!(prompt.as_deref(), Some("-hyphen prompt"));
                         assert!(wait_ready);
                         assert_eq!(ready_timeout.as_deref(), Some("30s"));
+                        assert!(bypass);
                         assert!(detach);
                         assert!(json);
                         assert_eq!(claude_args, vec!["--model", "opus"]);

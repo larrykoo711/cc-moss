@@ -124,6 +124,26 @@ pub enum Action {
     },
     /// Remove any lateral collaboration link between two sessions.
     TeamUnlink(String, String),
+    /// Atomically replace an existing session with a new one, inheriting cwd,
+    /// org placement, peers, and direct subordinates.
+    TeamHandoff {
+        old: String,
+        new_name: String,
+        agent: Option<AgentKind>,
+        dir: Option<String>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        parent: Option<String>,
+        role: Option<String>,
+        group: Option<String>,
+        no_copy_peers: bool,
+        no_transfer_subordinates: bool,
+        archive_old: bool,
+        force_archive_old: bool,
+        ready_timeout: Option<String>,
+        safe: bool,
+        bypass: bool,
+    },
 }
 
 /// Expand leading `~` or `~/` against `$HOME`; otherwise return `dir` as-is.
@@ -333,6 +353,7 @@ impl Action {
                 [a, b] => Ok(Action::TeamUnlink(a.clone(), b.clone())),
                 _ => Err("team-unlink takes two sessions".into()),
             },
+            "team-handoff" => parse_team_handoff(args),
             "find" => {
                 let words = args.join(" ");
                 let words = words.trim();
@@ -400,7 +421,8 @@ impl Action {
             | Action::TeamRole(..)
             | Action::TeamGroup(..)
             | Action::TeamLink { .. }
-            | Action::TeamUnlink(..) => ConsentTier::StewardGated,
+            | Action::TeamUnlink(..)
+            | Action::TeamHandoff { .. } => ConsentTier::StewardGated,
 
             Action::Purge(_) | Action::PurgeArchived => ConsentTier::AlwaysGated,
         }
@@ -469,7 +491,8 @@ impl Action {
             | Action::TeamRole(s, _)
             | Action::TeamGroup(s, _)
             | Action::TeamLink { session_a: s, .. }
-            | Action::TeamUnlink(s, _) => Some(s),
+            | Action::TeamUnlink(s, _)
+            | Action::TeamHandoff { old: s, .. } => Some(s),
         }
     }
 }
@@ -763,6 +786,135 @@ fn parse_team_link(args: &[String]) -> Result<Action, String> {
     })
 }
 
+fn parse_team_handoff(args: &[String]) -> Result<Action, String> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut agent: Option<AgentKind> = None;
+    let mut dir: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut prompt_file: Option<String> = None;
+    let mut parent: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut group: Option<String> = None;
+    let mut ready_timeout: Option<String> = None;
+    let mut no_copy_peers = false;
+    let mut no_transfer_subordinates = false;
+    let mut archive_old = false;
+    let mut force_archive_old = false;
+    let mut safe = false;
+    let mut bypass = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        let take_val = |flag: &str, idx: &mut usize| -> Result<String, String> {
+            let v = args
+                .get(*idx)
+                .ok_or_else(|| format!("team-handoff {flag} requires a value"))?;
+            *idx += 1;
+            Ok(v.clone())
+        };
+        if arg == "--agent" || arg == "-a" {
+            let val = take_val(arg, &mut i)?;
+            agent = Some(parse_agent_kind(&val)?);
+        } else if let Some(val) = arg.strip_prefix("--agent=") {
+            agent = Some(parse_agent_kind(val)?);
+        } else if arg == "--dir" || arg == "-C" {
+            dir = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--dir=") {
+            dir = Some(val.to_string());
+        } else if arg == "--prompt" {
+            prompt = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--prompt=") {
+            prompt = Some(val.to_string());
+        } else if arg == "--prompt-file" {
+            prompt_file = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--prompt-file=") {
+            prompt_file = Some(val.to_string());
+        } else if arg == "--parent" {
+            parent = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--parent=") {
+            parent = Some(val.to_string());
+        } else if arg == "--role" {
+            role = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--role=") {
+            role = Some(val.to_string());
+        } else if arg == "--group" {
+            group = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--group=") {
+            group = Some(val.to_string());
+        } else if arg == "--ready-timeout" {
+            ready_timeout = Some(take_val(arg, &mut i)?);
+        } else if let Some(val) = arg.strip_prefix("--ready-timeout=") {
+            ready_timeout = Some(val.to_string());
+        } else if arg == "--no-copy-peers" {
+            no_copy_peers = true;
+        } else if arg == "--no-transfer-subordinates" {
+            no_transfer_subordinates = true;
+        } else if arg == "--archive-old" {
+            archive_old = true;
+        } else if arg == "--force-archive-old" {
+            force_archive_old = true;
+        } else if arg == "--safe" {
+            safe = true;
+        } else if arg == "--bypass" {
+            bypass = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for team-handoff"));
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    if pos.len() != 2 {
+        return Err("team-handoff takes `<old-session>` and `<new-name>`".into());
+    }
+    if safe && bypass {
+        return Err("team-handoff cannot combine --safe and --bypass".into());
+    }
+    if prompt.is_some() && prompt_file.is_some() {
+        return Err("team-handoff cannot combine --prompt and --prompt-file".into());
+    }
+    let new_name = pos[1].trim();
+    if new_name.is_empty()
+        || new_name.chars().count() > 60
+        || new_name.chars().any(char::is_control)
+    {
+        return Err(
+            "team-handoff `<new-name>` must be a single line of at most 60 characters".into(),
+        );
+    }
+    if moss_core::naming::has_hidden_chars(new_name) {
+        return Err("team-handoff `<new-name>` cannot contain invisible characters".into());
+    }
+    Ok(Action::TeamHandoff {
+        old: pos[0].clone(),
+        new_name: new_name.to_string(),
+        agent,
+        dir,
+        prompt,
+        prompt_file,
+        parent,
+        role,
+        group,
+        no_copy_peers,
+        no_transfer_subordinates,
+        archive_old,
+        force_archive_old,
+        ready_timeout,
+        safe,
+        bypass,
+    })
+}
+
+fn parse_agent_kind(raw: &str) -> Result<AgentKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => Ok(AgentKind::Claude),
+        "agy" => Ok(AgentKind::Agy),
+        other => Err(format!(
+            "unknown agent `{other}` for team-handoff (expected `claude` or `agy`)"
+        )),
+    }
+}
+
 fn validate_session_name(given: &str) -> Result<String, String> {
     let name = given.trim();
     if name.is_empty()
@@ -884,7 +1036,8 @@ pub fn check(
         | Action::TeamRole(..)
         | Action::TeamGroup(..)
         | Action::TeamLink { .. }
-        | Action::TeamUnlink(..) => now != Status::Closed && !slot.is_archived(),
+        | Action::TeamUnlink(..)
+        | Action::TeamHandoff { .. } => now != Status::Closed && !slot.is_archived(),
         Action::Name(..) | Action::End(_) | Action::Restart(_) => now == Status::Running,
         Action::Adopt(_) => now == Status::Running && slot.resolved_host_handle().is_none(),
         Action::Send(..) => now == Status::Running && slot.resolved_host_handle().is_some(),
@@ -920,6 +1073,10 @@ pub fn check(
     // Validate secondary target for 2-target `team-*` actions before consent/execution.
     match action {
         Action::TeamEnroll {
+            parent: Some(parent),
+            ..
+        }
+        | Action::TeamHandoff {
             parent: Some(parent),
             ..
         }
@@ -1727,6 +1884,93 @@ impl Hands {
                     "unlinked `{}` <-> `{}` ({removed} removed)",
                     slot.name.as_deref().unwrap_or(&slot.slot_id),
                     slot_b.name.as_deref().unwrap_or(&slot_b.slot_id)
+                ))
+            })(),
+            Action::TeamHandoff {
+                old,
+                new_name,
+                agent,
+                dir,
+                prompt,
+                prompt_file,
+                parent,
+                role,
+                group,
+                no_copy_peers,
+                no_transfer_subordinates,
+                archive_old,
+                force_archive_old,
+                ready_timeout,
+                safe,
+                bypass,
+            } => (|| -> Result<String> {
+                let raw_dir = dir.as_deref().unwrap_or(slot.cwd.as_str());
+                if raw_dir.trim().is_empty() {
+                    bail!("old session has no recorded working directory; pass `--dir <dir>`");
+                }
+                let target_path = expand_tilde(raw_dir);
+                let resolved_agent = agent.unwrap_or_else(|| match slot.agent.as_str() {
+                    "agy" => AgentKind::Agy,
+                    "claude" => AgentKind::Claude,
+                    _ => Config::load()
+                        .map(|c| c.sessions.default_agent)
+                        .unwrap_or_default(),
+                });
+                let wd_context = match resolved_agent {
+                    AgentKind::Claude => super::working_directory::current_context(),
+                    AgentKind::Agy => super::working_directory::agy_context(),
+                };
+                let validated = wd_context
+                    .and_then(|ctx| Ok(moss_core::working_directory::check(&target_path, &ctx)?))?;
+                if let Ok(canon_state) = std::fs::canonicalize(&self.state) {
+                    if validated.canonical().starts_with(&canon_state) {
+                        bail!("cannot start a user session inside cc-moss's own state directory");
+                    }
+                }
+                if let Err(e) = check_tcc_tmux_guardrail(validated.canonical()) {
+                    bail!("{e}");
+                }
+                let outcome = super::team::execute_handoff_with_authority(
+                    &self.state,
+                    super::team::CallerAuthority::Owner,
+                    super::team::HandoffArgs {
+                        old: old.clone(),
+                        new_name: new_name.clone(),
+                        agent: *agent,
+                        dir: Some(validated.canonical().to_path_buf()),
+                        prompt: prompt.clone(),
+                        prompt_file: prompt_file.as_deref().map(expand_tilde),
+                        parent: parent.clone(),
+                        role: role.clone(),
+                        group: group.clone(),
+                        no_copy_peers: *no_copy_peers,
+                        no_transfer_subordinates: *no_transfer_subordinates,
+                        archive_old: *archive_old,
+                        force_archive_old: *force_archive_old,
+                        ready_timeout: ready_timeout.clone(),
+                        safe: *safe,
+                        bypass: *bypass,
+                        request: false,
+                        reason: None,
+                        json: false,
+                    },
+                )?;
+                let sub_ok = outcome
+                    .transferred_subordinates
+                    .iter()
+                    .filter(|s| s.ok)
+                    .count();
+                let new_slot = outcome.receipt.slot_id.as_deref().unwrap_or("pending");
+                Ok(format!(
+                    "handed off `{}` -> `{}` [{} · slot {} · prompt_delivered={} · peers={} · subordinates={} · old_archived={}]",
+                    outcome.old_name,
+                    outcome.receipt.name,
+                    outcome.receipt.agent,
+                    new_slot,
+                    outcome.receipt.prompt_delivered,
+                    outcome.copied_peer_count,
+                    sub_ok,
+                    outcome.old_archived
                 ))
             })(),
             Action::SetupFix
@@ -3637,6 +3881,7 @@ mod tests {
             "team-group",
             "team-link",
             "team-unlink",
+            "team-handoff",
             "purge",
             "purge-archived",
         ];
@@ -3655,5 +3900,48 @@ mod tests {
             agents.contains("Organization chart governance (`moss-team`)"),
             "AGENTS.md missing moss-team governance section"
         );
+    }
+
+    #[test]
+    fn parse_and_gate_team_handoff_action() {
+        let args: Vec<String> = [
+            "alpha-lead",
+            "alpha-lead2",
+            "--agent",
+            "agy",
+            "--prompt-file",
+            "/tmp/handoff.md",
+            "--force-archive-old",
+            "--bypass",
+            "--no-copy-peers",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = Action::parse("team-handoff", &args).unwrap();
+        assert_eq!(parsed.consent_tier(), ConsentTier::StewardGated);
+        assert!(parsed.needs_consent_in(MossMode::Steward));
+        assert!(!parsed.needs_consent_in(MossMode::Host));
+        assert_eq!(parsed.session(), Some("alpha-lead"));
+        assert!(moss_core::moss::markers::CONSENT_ACTIONS.contains(&"team-handoff"));
+
+        // Conflicting `--safe` + `--bypass` or `--prompt` + `--prompt-file` are rejected.
+        assert!(Action::parse(
+            "team-handoff",
+            &["a".into(), "b".into(), "--safe".into(), "--bypass".into()]
+        )
+        .is_err());
+        assert!(Action::parse(
+            "team-handoff",
+            &[
+                "a".into(),
+                "b".into(),
+                "--prompt".into(),
+                "hi".into(),
+                "--prompt-file".into(),
+                "/tmp/x".into(),
+            ]
+        )
+        .is_err());
     }
 }

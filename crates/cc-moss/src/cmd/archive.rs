@@ -107,7 +107,13 @@ fn unresolved(name: &str, u: super::Unresolved) -> Outcome {
     }
 }
 
-fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> Result<Outcome> {
+fn archive_item(
+    registry: &Registry,
+    slots: &[Slot],
+    name: &str,
+    end: bool,
+    force: bool,
+) -> Result<Outcome> {
     let slot = match super::resolve_item(slots, name) {
         Ok(s) => s,
         Err(u) => return Ok(unresolved(name, u)),
@@ -123,7 +129,19 @@ fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> R
     let eff_status = slot.effective_status(proc::is_alive);
     let running = eff_status == Status::Running;
     if running && end {
-        if let Some(no) = end_idle(registry, name, slot) {
+        if force {
+            if let Err(e) = super::end::end_slot(registry, slot) {
+                return Ok(refused(
+                    name,
+                    Some(slot),
+                    "failed",
+                    tr!(
+                        format!("Couldn't force-end {name}: {e:#}"),
+                        format!("没能强制结束 {name}：{e:#}")
+                    ),
+                ));
+            }
+        } else if let Some(no) = end_idle(registry, name, slot) {
             return Ok(no);
         }
     } else if running {
@@ -137,6 +155,9 @@ fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> R
             ),
         ));
     }
+    if !running && eff_status == Status::Interrupted && force {
+        let _ = registry.close_by_user(&slot.slot_id, now_ms());
+    }
     registry.archive(
         std::slice::from_ref(&slot.slot_id),
         "you",
@@ -148,7 +169,7 @@ fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> R
         &store_dir::state_dir(),
         &slot.slot_id,
     );
-    let final_status = if running && end {
+    let final_status = if (running && end) || (eff_status == Status::Interrupted && force) {
         Status::Closed.as_str().to_string()
     } else {
         eff_status.as_str().to_string()
@@ -169,23 +190,29 @@ fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> R
     })
 }
 
-/// Safely end (if idle & `end == true`) and archive a single session target.
-/// Reused by `cc-moss team handoff --archive-old`.
-pub(crate) fn archive_one(target: &str, end: bool) -> Result<Outcome> {
+/// Safely end (if idle & `end == true`, or forcefully if `end && force`) and
+/// archive a single session target. Reused by `cc-moss team handoff`.
+pub(crate) fn archive_one_with_force(target: &str, end: bool, force: bool) -> Result<Outcome> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
-    archive_item(&registry, &slots, target, end)
+    archive_item(&registry, &slots, target, end, force)
 }
 
-/// `cc-moss archive <name>… [--end] [--json]`. False when one was refused.
-/// With `end`, a running session that is idle is ended first (asked to
-/// quit, recorded as closed) and then archived.
-pub fn archive(names: &[String], end: bool, as_json: bool) -> Result<bool> {
+/// Safely end (if idle & `end == true`) and archive a single session target.
+#[allow(dead_code)]
+pub(crate) fn archive_one(target: &str, end: bool) -> Result<Outcome> {
+    archive_one_with_force(target, end, false)
+}
+
+/// `cc-moss archive <name>… [--end [--force]] [--json]`. False when one was refused.
+/// With `end`, a running session that is idle is ended first (or forcefully when
+/// `force` is set, e.g. for compact-hung sessions) and then archived.
+pub fn archive(names: &[String], end: bool, force: bool, as_json: bool) -> Result<bool> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
     let mut outcomes = Vec::new();
     for name in names {
-        outcomes.push(archive_item(&registry, &slots, name, end)?);
+        outcomes.push(archive_item(&registry, &slots, name, end, force)?);
     }
     print(&outcomes, as_json)
 }

@@ -1379,6 +1379,7 @@ fn upsert_contact_lossless_direct(
             last_seen_at: None,
             notes: None,
             private_notes: None,
+            followed: None,
         },
     )?;
     Ok(true)
@@ -1397,6 +1398,7 @@ fn upsert_channel_meta_if_changed_direct(
             && existing.topic == meta.topic
             && existing.purpose == meta.purpose
             && existing.is_private == meta.is_private
+            && existing.is_member == meta.is_member
             && existing.num_members == meta.num_members
         {
             return Ok(false);
@@ -1488,6 +1490,7 @@ fn refresh_slack_directory_live(
                 topic: summary.topic.clone(),
                 purpose: summary.purpose.clone(),
                 is_private: summary.is_private,
+                is_member: summary.is_member,
                 num_members: summary.num_members,
                 updated_at: updated_at.clone(),
             };
@@ -1515,6 +1518,7 @@ fn refresh_slack_directory_live(
                     topic: info.topic,
                     purpose: info.purpose,
                     is_private: info.is_private,
+                    is_member: info.is_member,
                     num_members: info.num_members,
                     updated_at: updated_at.clone(),
                 };
@@ -10892,6 +10896,7 @@ fn resolve_step_up_thread_command(
                 sender_id,
             );
             let msg = if allow {
+                maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now);
                 tr!(
                     format!("Approved step-up request `{}`.", updated.id),
                     format!("已批准敏感操作请求 `{}`。", updated.id)
@@ -11032,6 +11037,61 @@ fn sync_step_up_requests(
     }
 }
 
+/// When the Owner approves a `MossAct` Step-Up card AFTER Moss's original
+/// tainted turn has already ended (so `turn_taint` was cleared or moved on),
+/// wake Moss with a verified Owner-authorized inbox turn so Moss immediately
+/// executes the approved `moss act` without requiring the Owner to paste CLI
+/// commands or send a follow-up message.
+fn maybe_wake_moss_after_step_up_approval(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    updated: &StepUpRequest,
+    now: i64,
+) {
+    if !cfg.is_moss_kube_enabled()
+        || updated.action_kind != moss_core::slack::step_up::StepUpActionKind::MossAct
+    {
+        return;
+    }
+    let home = moss::home_dir(state);
+    if !home.join("inbox").is_dir() {
+        return;
+    }
+    let same_turn_still_active =
+        moss_core::slack::step_up::read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.turn_id == updated.turn_id);
+    if same_turn_still_active {
+        return;
+    }
+    let text = format!(
+        "[Step-Up 已批准 · {}] Owner 已在 Slack 确认批准操作：{}\n\
+         请立即执行对应 `cc-moss {} --wait` 并向 Owner 简短回执结果。",
+        updated.id, updated.action_summary, updated.action_summary
+    );
+    let msg = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "you".to_string(),
+        kind: Some("step-up-approved".to_string()),
+        text,
+        ..inbox::Message::default()
+    };
+    if let Err(e) = inbox::put(&home, &msg) {
+        log_daemon(
+            paths,
+            &format!(
+                "step-up request {} approved wake-up enqueue failed: {}",
+                updated.id,
+                redact_text(&e.to_string())
+            ),
+        );
+    }
+}
+
 fn handle_step_up_interaction(
     state: &Path,
     paths: &Paths,
@@ -11086,6 +11146,9 @@ fn handle_step_up_interaction(
                 interaction.approve,
                 &interaction.user_id,
             );
+            if interaction.approve {
+                maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now);
+            }
             log_daemon(
                 paths,
                 &format!(
@@ -18733,6 +18796,7 @@ mod tests {
                     topic: Some("Operations".into()),
                     purpose: None,
                     is_private: false,
+                    is_member: Some(true),
                     num_members: Some(5),
                 },
                 moss_core::slack::api::ChannelSummary {
@@ -18741,6 +18805,7 @@ mod tests {
                     topic: None,
                     purpose: None,
                     is_private: true,
+                    is_member: Some(true),
                     num_members: Some(3),
                 },
             ],

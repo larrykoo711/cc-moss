@@ -500,15 +500,15 @@ function ConsoleAppInner() {
   )
 
   const routeParams = useMemo(() => new URLSearchParams(route.search), [route.search])
-  const todosInitialView = ((): TodosSubView => {
+  const todosInitialView = ((): TodosSubView | undefined => {
     const v = routeParams.get('view')
-    if (v === 'gallery' || v === 'inbox') return v
-    return 'kanban'
+    if (v === 'kanban' || v === 'gallery' || v === 'inbox') return v
+    return undefined
   })()
-  const teamInitialTab = ((): TeamTab => {
+  const teamInitialTab = ((): TeamTab | undefined => {
     const t = routeParams.get('tab')
     if (t === 'colleagues' || t === 'channels' || t === 'org') return t
-    return 'org'
+    return undefined
   })()
 
   const handleTeamTabChange = useCallback((nextTab: TeamTab) => {
@@ -527,9 +527,10 @@ function ConsoleAppInner() {
     )
   }, [])
 
-  const auditInitialView = ((): AuditViewFilter => {
+  const auditInitialView = ((): AuditViewFilter | undefined => {
     const v = routeParams.get('view')
     if (
+      v === 'all' ||
       v === 'security' ||
       v === 'isolation' ||
       v === 'patrol' ||
@@ -538,7 +539,7 @@ function ConsoleAppInner() {
     ) {
       return v
     }
-    return 'all'
+    return undefined
   })()
 
   const handleOpenHomeFinder = useCallback(async () => {

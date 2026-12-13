@@ -514,6 +514,7 @@ fn channel_scope_lens_redacts_private_memory() {
             topic: Some("Release window".into()),
             purpose: Some("Release coordination".into()),
             is_private: false,
+            is_member: Some(true),
             num_members: Some(8),
             updated_at: "2026-12-07T09:00:00Z".into(),
         })
@@ -1997,7 +1998,7 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
     moss_core::slack::save_user_avatar(&tc.state(), "U0OWNER1234", "png", png_bytes).unwrap();
 
     tc.start();
-    let (cookie, _) = tc.authenticate_cookie();
+    let (cookie, csrf) = tc.authenticate_cookie();
 
     let resp = tc.authed_get("/api/v1/contacts", &cookie);
     assert_eq!(resp.status, 200, "contacts failed: {}", resp.text());
@@ -2032,6 +2033,92 @@ fn contacts_returns_slack_identity_privileges_and_cached_avatar() {
     assert_eq!(av_404.status, 404);
     let av_400 = tc.authed_get("/api/v1/contacts/..bad/avatar", &cookie);
     assert_eq!(av_400.status, 400);
+
+    // Follow toggle persists on ContactCard and flows into both /api/v1/contacts and /api/v1/team/topology.
+    let follow_res = tc.authed_mutate(
+        "POST",
+        "/api/v1/contacts/U0ROSTR9012/follow",
+        &cookie,
+        &csrf,
+        Some(serde_json::json!({ "followed": true })),
+    );
+    assert_eq!(follow_res.status, 200);
+    let follow_json = follow_res.json();
+    assert_eq!(follow_json["ok"], true);
+    assert_eq!(follow_json["followed"], true);
+
+    let after_follow = tc.authed_get("/api/v1/contacts", &cookie).json();
+    let cols_after = after_follow["colleagues"].as_array().unwrap();
+    // Followed colleague ranks right after Owner.
+    assert_eq!(cols_after[1]["uid"], "U0ROSTR9012");
+    assert_eq!(cols_after[1]["followed"], true);
+
+    // Topology filters Slack channels strictly by bot membership (`is_member`) and exposes `followed`.
+    let brain = Brain::open(&tc.moss_home()).unwrap();
+    brain
+        .upsert_channel_meta(&ChannelMeta {
+            channel_id: "C0JOINED001".into(),
+            name: "joined-ops".into(),
+            topic: None,
+            purpose: None,
+            is_private: false,
+            is_member: Some(true),
+            num_members: Some(5),
+            updated_at: "2026-12-13T00:00:00Z".into(),
+        })
+        .unwrap();
+    brain
+        .upsert_channel_meta(&ChannelMeta {
+            channel_id: "C0OUTSID002".into(),
+            name: "not-joined".into(),
+            topic: None,
+            purpose: None,
+            is_private: false,
+            is_member: Some(false),
+            num_members: Some(20),
+            updated_at: "2026-12-13T00:00:00Z".into(),
+        })
+        .unwrap();
+    brain
+        .upsert_channel_meta(&ChannelMeta {
+            channel_id: "C0LEGACY003".into(),
+            name: "legacy-unlisted".into(),
+            topic: None,
+            purpose: None,
+            is_private: false,
+            is_member: None,
+            num_members: Some(10),
+            updated_at: "2026-12-13T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let topo = tc.authed_get("/api/v1/team/topology", &cookie).json();
+    let chan_ids: Vec<&str> = topo["slack_channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["channel_id"].as_str())
+        .collect();
+    assert!(
+        chan_ids.contains(&"C0JOINED001"),
+        "joined channel must appear: {chan_ids:?}"
+    );
+    assert!(
+        !chan_ids.contains(&"C0OUTSID002"),
+        "non-member channel must be excluded: {chan_ids:?}"
+    );
+    assert!(
+        !chan_ids.contains(&"C0LEGACY003"),
+        "legacy unallowlisted channel must be excluded: {chan_ids:?}"
+    );
+
+    let topo_col = topo["slack_colleagues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["uid"] == "U0ROSTR9012")
+        .expect("followed colleague present in topology");
+    assert_eq!(topo_col["followed"], true);
 }
 
 #[test]

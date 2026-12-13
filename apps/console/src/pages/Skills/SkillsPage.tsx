@@ -39,6 +39,7 @@ import {
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import type { SkillItem, SkillsResponse, SkillViewFilter } from '../../lib/types'
+import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { SkillDetailSheet } from './SkillDetailSheet'
 
 export interface SkillsPageProps {
@@ -280,10 +281,27 @@ function filterDemoItems(
   })
 }
 
+const isSkillViewFilter = isOneOf<SkillViewFilter>([
+  'all',
+  'global',
+  'user',
+  'builtin',
+  'pending',
+  'quarantine',
+])
+const isSkillGuardFilter = isOneOf<SkillGuardFilter>(['ALL', 'safe', 'caution', 'dangerous'])
+const isSkillSearchScope = isOneOf<SkillSearchScope>(['name', 'desc', 'path'])
+
 export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
-  const [view, setView] = useState<SkillViewFilter>('all')
-  const [guard, setGuard] = useState<SkillGuardFilter>('ALL')
-  const [scope, setScope] = useState<SkillSearchScope>('name')
+  const [view, setView] = usePersistedState<SkillViewFilter>('skills.view', 'all', {
+    validate: isSkillViewFilter,
+  })
+  const [guard, setGuard] = usePersistedState<SkillGuardFilter>('skills.guard', 'ALL', {
+    validate: isSkillGuardFilter,
+  })
+  const [scope, setScope] = usePersistedState<SkillSearchScope>('skills.scope', 'name', {
+    validate: isSkillSearchScope,
+  })
   const [query, setQuery] = useState('')
 
   const [data, setData] = useState<SkillsResponse | null>(null)

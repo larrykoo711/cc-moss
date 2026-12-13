@@ -1,5 +1,6 @@
 import {
   RiCheckboxCircleFill,
+  RiCloseLine,
   RiEyeLine,
   RiEyeOffLine,
   RiFileCopyLine,
@@ -14,6 +15,8 @@ import {
   RiShieldCheckLine,
   RiShieldUserLine,
   RiSlackLine,
+  RiStarFill,
+  RiStarLine,
   RiTeamLine,
   RiTimeLine,
   RiUserLine,
@@ -37,10 +40,20 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import type { ContactColleague, ContactsResponse } from '../../lib/types'
+import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 
 export type ContactsTab = 'colleagues' | 'channels'
 export type ContactsAccessFilter = 'all' | 'owner' | 'whitelisted' | 'roster'
 export type ContactsKindFilter = 'all' | 'human' | 'agent'
+
+export const isContactsTab = isOneOf<ContactsTab>(['colleagues', 'channels'])
+export const isContactsAccessFilter = isOneOf<ContactsAccessFilter>([
+  'all',
+  'owner',
+  'whitelisted',
+  'roster',
+])
+export const isContactsKindFilter = isOneOf<ContactsKindFilter>(['all', 'human', 'agent'])
 
 const AVATAR_RING_CLASSES = [
   'bg-primary-soft text-primary-ink ring-1 ring-inset ring-primary-border',
@@ -183,10 +196,14 @@ export interface ContactsDirectoryViewProps {
   error: string | null
   accessFilter: ContactsAccessFilter
   kindFilter: ContactsKindFilter
+  followedOnly?: boolean
   query: string
   onReload: (options?: { manual?: boolean }) => Promise<void>
   onResetFilters: () => void
   onKindFilterChange?: (next: ContactsKindFilter) => void
+  onFollowedOnlyChange?: (next: boolean) => void
+  onToggleFollow?: (person: ContactColleague, nextFollowed: boolean) => Promise<void> | void
+  followingUids?: ReadonlySet<string>
   sealEpoch?: number
 }
 
@@ -202,10 +219,14 @@ export function ContactsDirectoryView({
   error,
   accessFilter,
   kindFilter,
+  followedOnly = false,
   query,
   onReload,
   onResetFilters,
   onKindFilterChange,
+  onFollowedOnlyChange,
+  onToggleFollow,
+  followingUids,
   sealEpoch = 0,
 }: Readonly<ContactsDirectoryViewProps>) {
   const [revealedNotes, setRevealedNotes] = useState<Record<string, string>>({})
@@ -250,16 +271,19 @@ export function ContactsDirectoryView({
   const kindCounts = useMemo(() => {
     let human = 0
     let agent = 0
+    let followed = 0
     for (const c of colleagues) {
       if (c.member_kind === 'agent') agent += 1
       else human += 1
+      if (!c.is_owner && Boolean(c.followed)) followed += 1
     }
-    return { all: colleagues.length, human, agent }
+    return { all: colleagues.length, human, agent, followed }
   }, [colleagues])
 
   const filteredColleagues = useMemo(() => {
     const q = query.trim().toLowerCase()
     return colleagues.filter((p) => {
+      if (followedOnly && (p.is_owner || !p.followed)) return false
       if (accessFilter === 'owner' && !p.is_owner) return false
       if (accessFilter === 'whitelisted' && !p.is_whitelisted) return false
       if (accessFilter === 'roster' && p.is_whitelisted) return false
@@ -280,7 +304,7 @@ export function ContactsDirectoryView({
         .toLowerCase()
         .includes(q)
     })
-  }, [colleagues, accessFilter, kindFilter, query])
+  }, [colleagues, accessFilter, kindFilter, followedOnly, query])
 
   const filteredChannels = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -371,56 +395,90 @@ export function ContactsDirectoryView({
 
   const renderColleaguesTab = () => (
     <div className="space-y-3.5">
-      {/* Human vs Agent Quick Filter Bar + DM Policy Banner */}
+      {/* Human vs Agent Quick Filter Bar + Followed Filter + DM Policy Banner */}
       {colleagues.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {onKindFilterChange ? (
-            <div
-              role="group"
-              aria-label="按成员类型筛选"
-              className="inline-flex items-center gap-1 rounded-[var(--r-control)] border border-border bg-card p-1 shadow-[var(--shadow-sm)]"
-            >
-              {(
-                [
-                  { value: 'all', label: '全部成员', count: kindCounts.all },
-                  { value: 'human', label: '真人同事', count: kindCounts.human },
-                  { value: 'agent', label: 'Agent 同事', count: kindCounts.agent },
-                ] as const
-              ).map((opt) => {
-                const active = kindFilter === opt.value
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onKindFilterChange(opt.value)}
-                    className={[
-                      'inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-xs font-medium transition-colors',
-                      active
-                        ? 'bg-primary text-primary-foreground shadow-2xs'
-                        : 'text-muted-foreground hover:bg-primary-soft/75 hover:text-primary-ink',
-                    ].join(' ')}
-                  >
-                    {opt.value === 'human' && <RiUserLine className="size-3" aria-hidden="true" />}
-                    {opt.value === 'agent' && <RiRobot2Line className="size-3" aria-hidden="true" />}
-                    <span>{opt.label}</span>
-                    <span
+          <div className="flex flex-wrap items-center gap-2">
+            {onKindFilterChange && (
+              <div
+                role="group"
+                aria-label="按成员类型筛选"
+                className="inline-flex items-center gap-1 rounded-[var(--r-control)] border border-border bg-card p-1 shadow-[var(--shadow-sm)]"
+              >
+                {(
+                  [
+                    { value: 'all', label: '全部成员', count: kindCounts.all },
+                    { value: 'human', label: '真人同事', count: kindCounts.human },
+                    { value: 'agent', label: 'Agent 同事', count: kindCounts.agent },
+                  ] as const
+                ).map((opt) => {
+                  const active = kindFilter === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onKindFilterChange(opt.value)}
                       className={[
-                        'rounded-full px-1.5 font-mono text-[10px] tabular-nums',
+                        'inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-xs font-medium transition-colors',
                         active
-                          ? 'bg-primary-foreground/20 text-primary-foreground'
-                          : 'bg-muted text-muted-foreground',
+                          ? 'bg-primary text-primary-foreground shadow-2xs'
+                          : 'text-muted-foreground hover:bg-primary-soft/75 hover:text-primary-ink',
                       ].join(' ')}
                     >
-                      {opt.count}
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-          ) : (
-            <div />
-          )}
+                      {opt.value === 'human' && <RiUserLine className="size-3" aria-hidden="true" />}
+                      {opt.value === 'agent' && <RiRobot2Line className="size-3" aria-hidden="true" />}
+                      <span>{opt.label}</span>
+                      <span
+                        className={[
+                          'rounded-full px-1.5 font-mono text-[10px] tabular-nums',
+                          active
+                            ? 'bg-primary-foreground/20 text-primary-foreground'
+                            : 'bg-muted text-muted-foreground',
+                        ].join(' ')}
+                      >
+                        {opt.count}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {onFollowedOnlyChange && (
+              <MossTooltip content="仅查看已关注同事（会在团队协作拓扑图中展示）">
+                <button
+                  type="button"
+                  data-slot="contacts-followed-filter"
+                  aria-pressed={followedOnly}
+                  onClick={() => onFollowedOnlyChange(!followedOnly)}
+                  className={[
+                    'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-medium shadow-[var(--shadow-sm)] transition-colors',
+                    followedOnly
+                      ? 'border-amber-border bg-amber-soft text-amber-ink'
+                      : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
+                  ].join(' ')}
+                >
+                  {followedOnly ? (
+                    <RiStarFill className="size-3.5 text-amber" aria-hidden="true" />
+                  ) : (
+                    <RiStarLine className="size-3.5" aria-hidden="true" />
+                  )}
+                  <span>已关注</span>
+                  <span
+                    className={[
+                      'rounded-full px-1.5 font-mono text-[10px] tabular-nums',
+                      followedOnly
+                        ? 'bg-card text-amber-ink'
+                        : 'bg-muted text-muted-foreground',
+                    ].join(' ')}
+                  >
+                    {kindCounts.followed}
+                  </span>
+                </button>
+              </MossTooltip>
+            )}
+          </div>
 
           <StatusPill tone="amber" size="xs">
             <RiShieldCheckLine className="size-3" aria-hidden="true" />
@@ -452,14 +510,17 @@ export function ContactsDirectoryView({
                 ? '待 Slack 互动后自动同步归档同事名片。'
                 : '可尝试清空搜索词或切换权限/成员类型筛选条件。'}
           </p>
-          {(accessFilter !== 'all' || kindFilter !== 'all' || query.trim() !== '') && (
-            <button
-              type="button"
-              onClick={onResetFilters}
-              className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-            >
-              重置筛选
-            </button>
+          {(accessFilter !== 'all' || kindFilter !== 'all' || followedOnly || query.trim() !== '') && (
+            <MossTooltip content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={onResetFilters}
+                className="mt-4 inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
           )}
         </div>
       ) : (
@@ -482,6 +543,8 @@ export function ContactsDirectoryView({
             const slackTeam = person.slack_team || workspaceName
             const isAgent = person.member_kind === 'agent'
             const isDmLocked = person.dm_locked ?? !person.is_owner
+            const isFollowed = !person.is_owner && Boolean(person.followed)
+            const isTogglingFollow = followingUids?.has(person.uid) ?? false
 
             return (
               <article
@@ -489,10 +552,12 @@ export function ContactsDirectoryView({
                 data-slot="colleague-card"
                 data-owner={person.is_owner ? 'true' : undefined}
                 data-whitelisted={person.is_whitelisted ? 'true' : undefined}
+                data-followed={isFollowed ? 'true' : undefined}
                 data-member-kind={isAgent ? 'agent' : 'human'}
                 className={[
                   'larry-craft-card flex flex-col gap-3 p-4',
                   person.is_owner && 'border-primary-border/75',
+                  isFollowed && 'border-amber-border/75',
                 ]
                   .filter(Boolean)
                   .join(' ')}
@@ -561,7 +626,40 @@ export function ContactsDirectoryView({
                     </div>
                   </div>
 
-                  <ActivitySparkline7d values={person.activity_7d} />
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    {!person.is_owner && onToggleFollow && (
+                      <MossTooltip
+                        content={
+                          isFollowed
+                            ? '取消关注（不再在拓扑图中显示）'
+                            : '关注同事（在拓扑图中显示）'
+                        }
+                      >
+                        <button
+                          type="button"
+                          data-slot="colleague-follow-btn"
+                          aria-pressed={isFollowed}
+                          aria-label={isFollowed ? `取消关注 ${person.name}` : `关注 ${person.name}`}
+                          disabled={isTogglingFollow}
+                          onClick={() => void onToggleFollow(person, !isFollowed)}
+                          className={[
+                            'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                            isFollowed
+                              ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
+                              : 'border-border bg-surface-stage text-muted-foreground hover:border-amber-border hover:bg-amber-soft/60 hover:text-amber-ink',
+                          ].join(' ')}
+                        >
+                          {isFollowed ? (
+                            <RiStarFill className="size-3 shrink-0 text-amber" aria-hidden="true" />
+                          ) : (
+                            <RiStarLine className="size-3 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{isFollowed ? '已关注' : '关注'}</span>
+                        </button>
+                      </MossTooltip>
+                    )}
+                    <ActivitySparkline7d values={person.activity_7d} />
+                  </div>
                 </div>
 
                 {/* DM Protection Shield Badge for Non-Owner Colleagues */}
@@ -815,14 +913,30 @@ export interface ContactsPageProps {
  * primary navigation now uses TeamPage (`/team`).
  */
 export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) {
-  const [tab, setTab] = useState<ContactsTab>('colleagues')
-  const [accessFilter, setAccessFilter] = useState<ContactsAccessFilter>('all')
-  const [kindFilter, setKindFilter] = useState<ContactsKindFilter>('all')
+  const [tab, setTab] = usePersistedState<ContactsTab>('contacts.tab', 'colleagues', {
+    validate: isContactsTab,
+  })
+  const [accessFilter, setAccessFilter] = usePersistedState<ContactsAccessFilter>(
+    'team.contacts.accessFilter',
+    'all',
+    { validate: isContactsAccessFilter },
+  )
+  const [kindFilter, setKindFilter] = usePersistedState<ContactsKindFilter>(
+    'team.contacts.kindFilter',
+    'all',
+    { validate: isContactsKindFilter },
+  )
+  const [followedOnly, setFollowedOnly] = usePersistedState<boolean>(
+    'team.contacts.followedOnly',
+    false,
+    { validate: isBoolean },
+  )
   const [query, setQuery] = useState('')
   const [data, setData] = useState<ContactsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [sealEpoch, setSealEpoch] = useState(0)
+  const [followingUids, setFollowingUids] = useState<Set<string>>(() => new Set())
 
   const mountedRef = useRef(true)
   const loadAbortRef = useRef<AbortController | null>(null)
@@ -924,6 +1038,78 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
     [tabs, tab],
   )
 
+  const handleToggleFollow = useCallback(
+    async (person: ContactColleague, nextFollowed: boolean) => {
+      const prevFollowed = Boolean(person.followed)
+      setFollowingUids((prev) => {
+        const next = new Set(prev)
+        next.add(person.uid)
+        return next
+      })
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              colleagues: prev.colleagues.map((c) =>
+                c.uid === person.uid ? { ...c, followed: nextFollowed } : c,
+              ),
+            }
+          : prev,
+      )
+      try {
+        const res = await api.setContactFollow(person.uid, nextFollowed)
+        if (!mountedRef.current) return
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                colleagues: prev.colleagues.map((c) =>
+                  c.uid === person.uid ? { ...c, followed: res.followed } : c,
+                ),
+              }
+            : prev,
+        )
+        toast.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`)
+      } catch (err) {
+        if (!mountedRef.current) return
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                colleagues: prev.colleagues.map((c) =>
+                  c.uid === person.uid ? { ...c, followed: prevFollowed } : c,
+                ),
+              }
+            : prev,
+        )
+        toast.error(err instanceof Error ? err.message : '更新关注状态失败')
+      } finally {
+        if (mountedRef.current) {
+          setFollowingUids((prev) => {
+            if (!prev.has(person.uid)) return prev
+            const next = new Set(prev)
+            next.delete(person.uid)
+            return next
+          })
+        }
+      }
+    },
+    [],
+  )
+
+  const hasActiveFilters =
+    (tab === 'colleagues' && (accessFilter !== 'all' || kindFilter !== 'all' || followedOnly)) ||
+    query.trim() !== '' ||
+    searchInput.draft.trim() !== ''
+
+  const handleResetFilters = useCallback(() => {
+    setAccessFilter('all')
+    setKindFilter('all')
+    setFollowedOnly(false)
+    searchInput.clear()
+    setQuery('')
+  }, [setAccessFilter, setKindFilter, setFollowedOnly, searchInput])
+
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
@@ -949,6 +1135,19 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           className="w-auto md:w-48 lg:w-56"
         />
 
+        {hasActiveFilters && (
+          <MossTooltip side="bottom" content="重置筛选">
+            <button
+              type="button"
+              aria-label="重置筛选"
+              onClick={handleResetFilters}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiCloseLine className="size-3.5" aria-hidden="true" />
+            </button>
+          </MossTooltip>
+        )}
+
         <MossTooltip
           side="bottom"
           content={
@@ -967,7 +1166,16 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
         </MossTooltip>
       </div>
     ),
-    [tab, accessFilter, accessOptions, searchInput, workspaceName],
+    [
+      tab,
+      accessFilter,
+      setAccessFilter,
+      accessOptions,
+      searchInput,
+      hasActiveFilters,
+      handleResetFilters,
+      workspaceName,
+    ],
   )
 
   usePageChrome({
@@ -979,13 +1187,6 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
   })
   useDashboardRefresh(() => load({ manual: true }), { mode: 'manual', label: '刷新通讯名片' })
 
-  const handleResetFilters = useCallback(() => {
-    setAccessFilter('all')
-    setKindFilter('all')
-    searchInput.clear()
-    setQuery('')
-  }, [searchInput])
-
   return (
     <SwapStage activeKey={tab} slot="contacts-tab-stage" className="space-y-3.5">
       <ContactsDirectoryView
@@ -996,10 +1197,14 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
         error={error}
         accessFilter={accessFilter}
         kindFilter={kindFilter}
+        followedOnly={followedOnly}
         query={query}
         onReload={load}
         onResetFilters={handleResetFilters}
         onKindFilterChange={setKindFilter}
+        onFollowedOnlyChange={setFollowedOnly}
+        onToggleFollow={handleToggleFollow}
+        followingUids={followingUids}
         sealEpoch={sealEpoch}
       />
     </SwapStage>

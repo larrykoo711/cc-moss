@@ -162,10 +162,42 @@ export function FacetedFilter<T extends string = string>({
                   }}
                   className="h-full w-full border-0 bg-transparent text-xs text-foreground shadow-none outline-none placeholder:text-muted-foreground"
                 />
+                {isActive && (
+                  <MossTooltip side="top" content="重置筛选">
+                    <button
+                      type="button"
+                      aria-label="重置筛选"
+                      onClick={() => {
+                        onChange(allValue)
+                        setOpen(false)
+                      }}
+                      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                    >
+                      <RiCloseLine className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </MossTooltip>
+                )}
               </div>
             ) : (
-              <div className="border-b border-border/60 px-2.5 py-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground">
-                {label}
+              <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2.5 py-1.5">
+                <span className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                  {label}
+                </span>
+                {isActive && (
+                  <MossTooltip side="top" content="重置筛选">
+                    <button
+                      type="button"
+                      aria-label="重置筛选"
+                      onClick={() => {
+                        onChange(allValue)
+                        setOpen(false)
+                      }}
+                      className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                    >
+                      <RiCloseLine className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </MossTooltip>
+                )}
               </div>
             )}
 
@@ -218,22 +250,6 @@ export function FacetedFilter<T extends string = string>({
                 })}
               </Command.Group>
             </Command.List>
-
-            {isActive && (
-              <div className="border-t border-border p-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onChange(allValue)
-                    setOpen(false)
-                  }}
-                  className="flex w-full cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
-                >
-                  <RiCloseLine className="size-3.5" aria-hidden="true" />
-                  <span>清除筛选</span>
-                </button>
-              </div>
-            )}
           </Command>
         </PopoverPrimitive.Content>
       </PopoverPrimitive.Portal>

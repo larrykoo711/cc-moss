@@ -24,6 +24,10 @@ pub struct ChannelMeta {
     pub purpose: Option<String>,
     #[serde(default)]
     pub is_private: bool,
+    /// Whether the connected Slack App bot is currently a member of this channel
+    /// (from Slack `conversations.list` / `conversations.info` `is_member`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_member: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_members: Option<u64>,
     #[serde(default)]
@@ -49,6 +53,9 @@ pub fn upsert_channel_meta(home: &Path, meta: &ChannelMeta) -> Result<PathBuf> {
     out.push_str(&format!("name: {}\n", yaml_scalar(&name)));
     out.push_str(&format!("title: {}\n", yaml_scalar(&format!("#{name}"))));
     out.push_str(&format!("is_private: {}\n", meta.is_private));
+    if let Some(m) = meta.is_member {
+        out.push_str(&format!("is_member: {m}\n"));
+    }
     if let Some(n) = meta.num_members {
         out.push_str(&format!("num_members: {n}\n"));
     }
@@ -104,6 +111,7 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
     let mut bullet_topic = None;
     let mut bullet_purpose = None;
     let mut bullet_private = None;
+    let mut bullet_member = None;
     let mut bullet_members = None;
     let mut bullet_updated = None;
 
@@ -126,6 +134,11 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
             "private" | "is_private" => {
                 if let Ok(b) = val.parse::<bool>() {
                     bullet_private = Some(b);
+                }
+            }
+            "member" | "is_member" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    bullet_member = Some(b);
                 }
             }
             "members" | "num_members" => {
@@ -154,6 +167,10 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
         .and_then(|s| s.trim().parse::<bool>().ok())
         .or(bullet_private)
         .unwrap_or(false);
+    let is_member = fm
+        .get("is_member")
+        .and_then(|s| s.trim().parse::<bool>().ok())
+        .or(bullet_member);
     let num_members = fm
         .get("num_members")
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -171,6 +188,7 @@ fn parse_channel_meta(cid: &str, raw: &str) -> ChannelMeta {
         topic,
         purpose,
         is_private,
+        is_member,
         num_members,
         updated_at,
     }
@@ -209,6 +227,7 @@ mod tests {
             topic: Some("Release: v2.4 #hotfix \"green\"".into()),
             purpose: Some("Coordinate deploys & incident triage".into()),
             is_private: false,
+            is_member: Some(true),
             num_members: Some(24),
             updated_at: "2026-12-06T12:00:00Z".into(),
         };
@@ -240,6 +259,7 @@ mod tests {
             topic: Some("Alpha secret topic ALPHATOPIC77".into()),
             purpose: Some("Alpha internal purpose".into()),
             is_private: false,
+            is_member: Some(true),
             num_members: Some(12),
             updated_at: "2026-12-06T12:00:00Z".into(),
         };
@@ -249,6 +269,7 @@ mod tests {
             topic: Some("Beta secret topic BETATOPIC88".into()),
             purpose: Some("Beta confidential purpose".into()),
             is_private: true,
+            is_member: Some(false),
             num_members: Some(4),
             updated_at: "2026-12-06T12:00:00Z".into(),
         };

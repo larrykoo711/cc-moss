@@ -38,6 +38,7 @@ import type {
   TodoPriority,
   TodoStep,
 } from '../../lib/types'
+import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { InboxPanel } from './InboxPanel'
 import { KanbanBoard } from './KanbanBoard'
 import { OutboxGallery } from './OutboxGallery'
@@ -80,13 +81,21 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`
 }
 
+const isTodosSubView = isOneOf<TodosSubView>(['kanban', 'gallery', 'inbox'])
+const isTodoPriorityFilter = isOneOf<'ALL' | TodoPriority>(['ALL', 'P0', 'P1', 'P2'])
+
 export function TodosPage({
   botName = 'Moss',
-  initialView = 'kanban',
+  initialView,
   refreshSeq = 0,
   onTodosCountChange,
 }: Readonly<TodosPageProps>) {
-  const [subView, setSubView] = useState<TodosSubView>(initialView)
+  const [persistedSubView, setPersistedSubView] = usePersistedState<TodosSubView>(
+    'todos.subView',
+    'kanban',
+    { validate: isTodosSubView },
+  )
+  const [subView, setSubViewState] = useState<TodosSubView>(initialView ?? persistedSubView)
   const [todos, setTodos] = useState<TodoItem[]>([])
   const [deliverables, setDeliverables] = useState<DeliverableItem[]>([])
   const [inbox, setInbox] = useState<InboxResponse | null>(null)
@@ -95,10 +104,20 @@ export function TodosPage({
   const [deliverablesError, setDeliverablesError] = useState<string | null>(null)
   const [inboxError, setInboxError] = useState<string | null>(null)
 
-  // Kanban filters & density (rendered as compact icon controls in Global Header)
-  const [priorityFilter, setPriorityFilter] = useState<'ALL' | TodoPriority>('ALL')
-  const [onlyWithArtifacts, setOnlyWithArtifacts] = useState(false)
-  const [compact, setCompact] = useState(false)
+  // Kanban filters & density (persisted, rendered as compact icon controls in Global Header)
+  const [priorityFilter, setPriorityFilter] = usePersistedState<'ALL' | TodoPriority>(
+    'todos.kanban.priority',
+    'ALL',
+    { validate: isTodoPriorityFilter },
+  )
+  const [onlyWithArtifacts, setOnlyWithArtifacts] = usePersistedState<boolean>(
+    'todos.kanban.onlyWithArtifacts',
+    false,
+    { validate: isBoolean },
+  )
+  const [compact, setCompact] = usePersistedState<boolean>('todos.kanban.compact', false, {
+    validate: isBoolean,
+  })
 
   // Drawers & Create Modal
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null)
@@ -114,9 +133,20 @@ export function TodosPage({
   const manualTitleRef = useRef<HTMLInputElement | null>(null)
   const ime = useComposingKeyGuard()
 
+  const setSubView = useCallback(
+    (next: TodosSubView) => {
+      setSubViewState(next)
+      setPersistedSubView(next)
+    },
+    [setPersistedSubView],
+  )
+
   useEffect(() => {
-    setSubView(initialView)
-  }, [initialView])
+    if (initialView !== undefined) {
+      setSubViewState(initialView)
+      setPersistedSubView(initialView)
+    }
+  }, [initialView, setPersistedSubView])
 
   const prevRefreshSeqRef = useRef(refreshSeq)
   const todosRef = useRef<TodoItem[]>(todos)
@@ -438,6 +468,12 @@ export function TodosPage({
   const activeKanbanFilters =
     (priorityFilter !== 'ALL' ? 1 : 0) + (onlyWithArtifacts ? 1 : 0) + (compact ? 1 : 0)
 
+  const handleResetKanbanFilters = useCallback(() => {
+    setPriorityFilter('ALL')
+    setOnlyWithArtifacts(false)
+    setCompact(false)
+  }, [setPriorityFilter, setOnlyWithArtifacts, setCompact])
+
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
@@ -493,6 +529,19 @@ export function TodosPage({
                   )}
                 </button>
               </MossTooltip>
+
+              {activeKanbanFilters > 0 && (
+                <MossTooltip side="bottom" content="重置筛选">
+                  <button
+                    type="button"
+                    aria-label="重置筛选"
+                    onClick={handleResetKanbanFilters}
+                    className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  >
+                    <RiCloseLine className="size-3.5" aria-hidden="true" />
+                  </button>
+                </MossTooltip>
+              )}
             </div>
 
             {/* Mobile grouped filter & view options popover (keeps header spacious) */}
@@ -527,7 +576,21 @@ export function TodosPage({
                   className="console-popover-surface z-50 w-56 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
                 >
                   <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold text-muted-foreground">优先级筛选</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-muted-foreground">优先级筛选</span>
+                      {activeKanbanFilters > 0 && (
+                        <MossTooltip side="top" content="重置筛选">
+                          <button
+                            type="button"
+                            aria-label="重置筛选"
+                            onClick={handleResetKanbanFilters}
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                          >
+                            <RiCloseLine className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </MossTooltip>
+                      )}
+                    </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       {PRIORITY_FILTER_OPTIONS.map((opt) => {
                         const active = priorityFilter === opt.value
@@ -608,7 +671,17 @@ export function TodosPage({
         )}
       </div>
     ),
-    [subView, priorityFilter, onlyWithArtifacts, compact, activeKanbanFilters],
+    [
+      subView,
+      priorityFilter,
+      setPriorityFilter,
+      onlyWithArtifacts,
+      setOnlyWithArtifacts,
+      compact,
+      setCompact,
+      activeKanbanFilters,
+      handleResetKanbanFilters,
+    ],
   )
 
   usePageChrome({

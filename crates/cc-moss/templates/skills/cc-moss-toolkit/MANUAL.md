@@ -21,8 +21,8 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 | Recent session events (one-shot) | `cc-moss events --json` (`--since <seq> --limit <n> --slot <name>`) |
 | Stream live session events (NDJSON) | `cc-moss events --follow --slot <name> --json` |
 | Block until a session changes state | `cc-moss wait <name> --until <idle\|stopped\|attention\|any> --timeout <dur> --json` |
-| Start a new managed worker session (optional wait + initial prompt) | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--backend <tmux\|rex>] [--parent <moss\|slot>] [--role <role>] [--group <group>] [--peer <slot>] [--prompt <text>\|--prompt-file <path>] [--wait-ready] [--ready-timeout 45s] --detach --json` |
-| Atomic 1-command session replacement & handoff | `cc-moss team handoff <old> <new-name> [--agent <claude\|agy>] [-C <dir>] [--prompt <text>\|--prompt-file <path>] [--parent <slot\|moss>] [--role <r>] [--group <g>] [--no-copy-peers] [--archive-old] [--ready-timeout 45s] --json` |
+| Start a new managed worker session (optional wait + initial prompt) | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--bypass\|--safe] [--backend <tmux\|rex>] [--parent <moss\|slot>] [--role <role>] [--group <group>] [--peer <slot>] [--prompt <text>\|--prompt-file <path>] [--wait-ready] [--ready-timeout 45s] --detach --json` |
+| Atomic 1-command session replacement & handoff | `cc-moss team handoff <old> <new-name> [--agent <claude\|agy>] [-C <dir>] [--bypass\|--safe] [--prompt <text>\|--prompt-file <path>] [--parent <slot\|moss>] [--role <r>] [--group <g>] [--no-copy-peers] [--no-transfer-subordinates] [--archive-old\|--force-archive-old] [--request --reason "..."] [--ready-timeout 45s] --json` |
 | Inspect org chart & own org relations | `cc-moss team tree [--json]` · `cc-moss team whoami [--json]` |
 | Manage org hierarchy & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
 | Send text to a running session | `cc-moss send <name> -- "<text>"` |
@@ -30,7 +30,7 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 | Record progress / handoff note | `cc-moss note <name> --goal "<goal>" --state "<state>"` |
 | **Safely end & recycle a running session** | `cc-moss end <name> --json` (add `--archive` to archive immediately) |
 | Dismiss an already-interrupted session | `cc-moss close <name>` |
-| Archive / unarchive (single-target `--json` hoists top-level `slot_id`, `archived`, `result`, `status`) | `cc-moss archive <name> [--end] --json` · `cc-moss unarchive <name> --json` |
+| Archive / unarchive (`--end --force` handles compact-hung sessions; single-target `--json` hoists top-level `slot_id`, `archived`, `result`, `status`) | `cc-moss archive <name> [--end [--force]] --json` · `cc-moss unarchive <name> --json` |
 | Restore interrupted session(s) | `cc-moss restore --yes --json <name>` |
 | Restart a session in place | `cc-moss restart <name> --json` |
 | Attach interactively (for humans) | `cc-moss attach <name>` or `cc-moss` (`t`) |
@@ -50,8 +50,11 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 3. **Replace / hand off an existing session in one command**:
    ```bash
    cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file /path/to/handoff.md --archive-old --json
+   # For a compact-hung / busy session that cannot go idle:
+   cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file /path/to/handoff.md --force-archive-old --json
    ```
-   - Inherits `<old>`'s `cwd`, active enrolled `parent`, `org_role`, `team_group`, and active enrolled peer links (including authorized cross-squad peers; pass `--no-copy-peers` to skip), spawns & briefs `<new-name>` via `--wait-ready`, and (with `--archive-old`) safely ends & archives `<old>` only if it is idle (if `<old>` is busy, `<new-name>` stays running and `old.archive_reason: "busy"` is reported without force-killing).
+   - Inherits `<old>`'s `cwd`, active enrolled `parent`, `org_role`, `team_group`, and active enrolled peer links (pass `--no-copy-peers` to skip), spawns & briefs `<new-name>` via `--wait-ready`, **automatically transfers all active enrolled direct subordinates from `<old>` to `<new-name>` BEFORE archiving `<old>`** (pass `--no-transfer-subordinates` to skip; auto-syncs idle subordinates' charters and reports `transferred_subordinates[]` in JSON), and safely ends & archives `<old>` (`--archive-old` for idle-only, `--force-archive-old` for hung/busy sessions).
+   - If you do not manage `<old>` (cross-branch peer/Leader request), pass `--request --reason "..."` to submit a tainted escalation to `moss-kube` — Moss triggers a 1-tap Owner Step-Up approval card in Slack DM and executes `moss act team-handoff` once approved.
 4. **Wait & observe without busy-polling**:
    - Prefer `cc-moss wait <name> --until idle --timeout 5m --json` (exits `0` on match, `124` on timeout, `1` on invalid arguments, missing slot, signal interruption, or when invoked from a worker/subtask) or `cc-moss events --follow --slot <name> --json` over tight polling loops.
    - Use `cc-moss ls --json` and `cc-moss moss inspect <name> --json` instead of scraping raw state files.
@@ -85,8 +88,8 @@ In Host mode (`moss-kube`), sessions form a strict pyramid rooted at `moss`:
 - **Pyramid authority**:
   - **Enroll / unenroll orphans** (`team enroll`, `team unenroll`): restricted to Owner or `moss-kube` (via `cc-moss moss act team-enroll|team-unenroll`).
   - **Downward management** (`team role`, `team group`, `team parent`, `team sync`, `team link`, `team unlink`): an enrolled session may manage only its own strict descendants (and in-subtree links/reparenting) — never itself, superiors, peers, or outside branches.
-  - **Cross-branch transfer**: `cc-moss team transfer <subordinate> --to <target-parent> [--reason "..."]` moves directly if `<target-parent>` is in your subtree, or escalates to your direct superior / `moss-kube` when crossing branches.
-  - **Atomic session handoff**: `cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file <path> --archive-old --json` enforces the same pyramid authority (Owner or managing Leader of `<old>`, never Moss directly or leaf workers), inherits org placement and active enrolled peers (cannot promote above caller's subtree), and safely archives `<old>` only when idle.
+  - **Cross-branch transfer**: `cc-moss team transfer <session>... --to <target-parent> [--reason "..."]` moves directly if every target and `<target-parent>` are in your subtree, or submits one consolidated tainted escalation to your superior / `moss-kube` (for 1-tap Owner Step-Up approval) when crossing branches.
+  - **Atomic session handoff**: `cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file <path> [--archive-old|--force-archive-old] --json` enforces pyramid authority (Owner, `moss act team-handoff`, or managing Leader of `<old>`), inherits org placement, active enrolled peers, AND transfers all active enrolled direct subordinates before archiving `<old>`. Use `--request --reason "..."` for cross-branch requests routed through Moss Step-Up.
   - **Live charter sync**: `cc-moss team sync <session> [--force]` pushes an updated org charter into an idle running session with an empty prompt (and `/clear` / `/compact` automatically reset `injected_rev` so the charter re-injects on the next turn).
 
 ## Protocol-First Activity, Active Subtasks & Restore Policy

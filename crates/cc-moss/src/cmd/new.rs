@@ -39,6 +39,7 @@ pub struct NewArgs {
     /// 兼容旧命令；新建不再把此参数解释为恢复已有会话。
     pub yes: bool,
     pub safe: bool,
+    pub bypass: bool,
     pub claude_args: Vec<String>,
 }
 
@@ -1008,8 +1009,8 @@ fn spawn_session_inner(
         .flatten();
     let bin = super::launch::agent_bin(agent)?;
     let bypass = match agent {
-        AgentKind::Claude => wants_bypass(&config, args.safe, &args.claude_args),
-        AgentKind::Agy => wants_agy_bypass(&config, args.safe, &args.claude_args),
+        AgentKind::Claude => wants_bypass(&config, args.safe, args.bypass, &args.claude_args),
+        AgentKind::Agy => wants_agy_bypass(&config, args.safe, args.bypass, &args.claude_args),
     };
     let mut occupied = occupied_names()?;
     let mut launch_intent = LaunchIntentGuard::reserve(agent, &slot_id, team_plan.as_ref());
@@ -1352,17 +1353,17 @@ fn append_agent_args(
     }
 }
 
-fn wants_bypass(config: &Config, safe: bool, claude_args: &[String]) -> bool {
+fn wants_bypass(config: &Config, safe: bool, bypass: bool, claude_args: &[String]) -> bool {
     !safe
-        && config.claude.permission_mode == PermissionMode::Bypass
+        && (bypass || config.claude.permission_mode == PermissionMode::Bypass)
         && !sets_permissions(&config.claude.default_args)
         && !sets_permissions(claude_args)
         && super::setup::bypass_blocked_by().is_none()
 }
 
-fn wants_agy_bypass(config: &Config, safe: bool, extra_args: &[String]) -> bool {
+fn wants_agy_bypass(config: &Config, safe: bool, bypass: bool, extra_args: &[String]) -> bool {
     !safe
-        && config.agy.permission_mode == PermissionMode::Bypass
+        && (bypass || config.agy.permission_mode == PermissionMode::Bypass)
         && !sets_permissions(&config.agy.default_args)
         && !sets_permissions(extra_args)
 }
@@ -1441,6 +1442,7 @@ mod tests {
             detach: true,
             yes: false,
             safe: false,
+            bypass: false,
             claude_args: vec![],
         }
     }
@@ -1747,5 +1749,15 @@ mod tests {
         assert_eq!(v_ready["team"]["team_group"], "em");
         assert_eq!(v_ready["team"]["org_rev"], 3);
         assert_eq!(v_ready["team"]["injected_rev"], 3);
+    }
+
+    #[test]
+    fn explicit_bypass_flag_overrides_default_permission_mode_for_agy_and_respects_safe() {
+        let mut cfg = Config::default();
+        assert!(wants_agy_bypass(&cfg, false, false, &[]));
+        cfg.agy.permission_mode = PermissionMode::Default;
+        assert!(!wants_agy_bypass(&cfg, false, false, &[]));
+        assert!(wants_agy_bypass(&cfg, false, true, &[]));
+        assert!(!wants_agy_bypass(&cfg, true, true, &[]));
     }
 }

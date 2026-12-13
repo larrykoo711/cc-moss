@@ -37,6 +37,9 @@ pub struct ContactCard {
     /// Owner-only private notes; ALWAYS `None` when returned to non-owner callers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private_notes: Option<String>,
+    /// Whether the Owner starred/followed this colleague to appear in the Team Topology graph.
+    #[serde(default)]
+    pub followed: bool,
 }
 
 impl ContactCard {
@@ -69,6 +72,7 @@ pub struct ContactUpdate {
     pub last_seen_at: Option<String>,
     pub notes: Option<String>,
     pub private_notes: Option<String>,
+    pub followed: Option<bool>,
 }
 
 /// Split representation used by `brain.db` FTS5 indexing so private notes
@@ -117,6 +121,7 @@ pub fn upsert_contact(home: &Path, update: &ContactUpdate) -> Result<ContactCard
         last_seen_at: clean_opt(&update.last_seen_at).or(existing.last_seen_at),
         notes: clean_multiline_opt(&update.notes).or(existing.notes),
         private_notes: clean_multiline_opt(&update.private_notes).or(existing.private_notes),
+        followed: update.followed.unwrap_or(existing.followed),
     };
 
     let md = render_contact_md_with_scope(&merged, &scope);
@@ -321,6 +326,9 @@ fn render_contact_md_with_scope(c: &ContactCard, scope: &DocScope) -> String {
     if let Some(ref seen) = c.last_seen_at {
         out.push_str(&format!("last_seen_at: {}\n", yaml_scalar(seen)));
     }
+    if c.followed {
+        out.push_str("followed: true\n");
+    }
     out.push_str("---\n\n");
 
     let heading = match (&c.display_name, &c.username) {
@@ -452,6 +460,11 @@ pub(crate) fn parse_contact(user_id: &str, raw: &str) -> ContactCard {
         (!s.is_empty()).then_some(s)
     };
 
+    let followed = fm
+        .get("followed")
+        .and_then(|s| s.trim().parse::<bool>().ok())
+        .unwrap_or(false);
+
     ContactCard {
         user_id: user_id.to_string(),
         username: bullet_username
@@ -463,6 +476,7 @@ pub(crate) fn parse_contact(user_id: &str, raw: &str) -> ContactCard {
         last_seen_at: bullet_seen.or_else(|| fm_str("last_seen_at")),
         notes,
         private_notes,
+        followed,
     }
 }
 

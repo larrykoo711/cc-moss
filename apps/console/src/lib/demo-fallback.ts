@@ -360,7 +360,7 @@ const DEMO_SLACK_CHANNELS: TeamSlackChannel[] = [
   },
 ]
 
-const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
+let demoSlackColleagues: TeamSlackColleague[] = [
   {
     uid: 'U001',
     name: 'Alex Chen',
@@ -368,6 +368,7 @@ const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
     member_kind: 'human',
     is_owner: true,
     is_whitelisted: true,
+    followed: false,
     dm_locked: false,
     avatar_url: null,
     has_avatar: false,
@@ -380,6 +381,7 @@ const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
     member_kind: 'human',
     is_owner: false,
     is_whitelisted: true,
+    followed: true,
     dm_locked: true,
     avatar_url: null,
     has_avatar: false,
@@ -392,6 +394,7 @@ const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
     member_kind: 'agent',
     is_owner: false,
     is_whitelisted: true,
+    followed: true,
     dm_locked: true,
     avatar_url: null,
     has_avatar: false,
@@ -404,12 +407,15 @@ const DEMO_SLACK_COLLEAGUES: TeamSlackColleague[] = [
     member_kind: 'human',
     is_owner: false,
     is_whitelisted: false,
+    followed: false,
     dm_locked: true,
     avatar_url: null,
     has_avatar: false,
     channels: ['#ops-alerts'],
   },
 ]
+
+const demoFollowedSet = new Set<string>(['U002', 'U003'])
 
 function recomputeDemoTeamTopology(): TeamTopologyResponse {
   const nodes = demoTeamNodes.map((n) => {
@@ -441,8 +447,8 @@ function recomputeDemoTeamTopology(): TeamTopologyResponse {
     (n) => n.status === 'running' && (!n.busy || Boolean(n.attention)),
   ).length
   const interrupted = nodes.filter((n) => n.status === 'interrupted').length
-  const slack_humans = DEMO_SLACK_COLLEAGUES.filter((c) => c.member_kind === 'human').length
-  const slack_agents = DEMO_SLACK_COLLEAGUES.filter((c) => c.member_kind === 'agent').length
+  const slack_humans = demoSlackColleagues.filter((c) => c.member_kind === 'human').length
+  const slack_agents = demoSlackColleagues.filter((c) => c.member_kind === 'agent').length
 
   return {
     host_mode: true,
@@ -471,7 +477,11 @@ function recomputeDemoTeamTopology(): TeamTopologyResponse {
       ...c,
       bound_colleague_ids: [...c.bound_colleague_ids],
     })),
-    slack_colleagues: DEMO_SLACK_COLLEAGUES.map((c) => ({ ...c, channels: [...c.channels] })),
+    slack_colleagues: demoSlackColleagues.map((c) => ({
+      ...c,
+      followed: !c.is_owner && demoFollowedSet.has(c.uid),
+      channels: [...c.channels],
+    })),
     stats: {
       total: nodes.length,
       managed,
@@ -923,6 +933,7 @@ export const demoApi = {
           member_kind: 'human',
           is_owner: true,
           is_whitelisted: true,
+          followed: false,
           dm_locked: false,
           has_avatar: false,
           avatar_url: null,
@@ -942,6 +953,7 @@ export const demoApi = {
           member_kind: 'human',
           is_owner: false,
           is_whitelisted: true,
+          followed: demoFollowedSet.has('U002'),
           dm_locked: true,
           has_avatar: false,
           avatar_url: null,
@@ -961,6 +973,7 @@ export const demoApi = {
           member_kind: 'agent',
           is_owner: false,
           is_whitelisted: true,
+          followed: demoFollowedSet.has('U003'),
           dm_locked: true,
           has_avatar: false,
           avatar_url: null,
@@ -980,6 +993,7 @@ export const demoApi = {
           member_kind: 'human',
           is_owner: false,
           is_whitelisted: false,
+          followed: demoFollowedSet.has('U004'),
           dm_locked: true,
           has_avatar: false,
           avatar_url: null,
@@ -999,6 +1013,7 @@ export const demoApi = {
           topic: '每周版本发布窗口与回归门禁同步',
           purpose: '跨端发布协调与回滚记录',
           member_count: 14,
+          is_member: true,
           warm_pool: { active: true, remaining_min: 7 },
           role_mask: '工程搭档 · 结论先行，附实测数字',
         },
@@ -1008,11 +1023,24 @@ export const demoApi = {
           topic: '告警聚合与值班处置追踪',
           purpose: '值班排障协作',
           member_count: 9,
+          is_member: true,
           warm_pool: { active: false, remaining_min: 0 },
           role_mask: '巡检助手 · 仅同步实测证据',
         },
       ],
     }
+  },
+
+  setContactFollow(
+    uid: string,
+    followed: boolean,
+  ): { ok: boolean; uid: string; followed: boolean } {
+    if (followed) demoFollowedSet.add(uid)
+    else demoFollowedSet.delete(uid)
+    demoSlackColleagues = demoSlackColleagues.map((c) =>
+      c.uid === uid && !c.is_owner ? { ...c, followed } : c,
+    )
+    return { ok: true, uid, followed }
   },
 
   teamTopology(): TeamTopologyResponse {

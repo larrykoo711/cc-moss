@@ -24,10 +24,13 @@ import Testing
     }
 
     @Test func setsThroughConfigSet() async throws {
-        let runner = RecordingRunner([reply("default")])
+        let runner = RecordingRunner([reply("default"), reply("default")])
         let client = MossClient(executable: "/x/cc-moss", runner: runner)
         try await client.setPermissionMode(.default)
-        #expect(await runner.calls == [["config", "set", "claude.permission_mode", "default", "--json"]])
+        #expect(await runner.calls == [
+            ["config", "set", "claude.permission_mode", "default", "--json"],
+            ["config", "set", "agy.permission_mode", "default", "--json"],
+        ])
     }
 
     @Test func aRefusalIsAFailure() async {

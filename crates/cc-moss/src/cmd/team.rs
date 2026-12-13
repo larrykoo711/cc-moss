@@ -94,6 +94,7 @@ pub struct TopologySlackChannel {
     pub channel_id: String,
     pub name: String,
     pub worker_active: bool,
+    pub is_member: bool,
     pub confidentiality: String,
     pub bound_colleague_ids: Vec<String>,
 }
@@ -106,6 +107,7 @@ pub struct TopologySlackColleague {
     pub member_kind: String,
     pub is_owner: bool,
     pub is_whitelisted: bool,
+    pub followed: bool,
     pub dm_locked: bool,
     pub avatar_url: Option<String>,
     pub has_avatar: bool,
@@ -663,25 +665,47 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
     let active_workers_count = workers_status.workers.len();
 
     let channel_metas = list_channel_metas(&home);
-    let meta_by_id: HashMap<String, String> = channel_metas
+    let meta_by_id: HashMap<String, &moss_core::brain::ChannelMeta> = channel_metas
         .iter()
-        .map(|m| {
-            let clean = m.name.trim().trim_start_matches('#');
-            let label = if clean.is_empty() {
-                format!("#{}", m.channel_id)
-            } else {
-                format!("#{clean}")
-            };
-            (m.channel_id.clone(), label)
-        })
+        .map(|m| (m.channel_id.clone(), m))
         .collect();
+    let label_for_channel = |cid: &str| -> String {
+        meta_by_id
+            .get(cid)
+            .map(|m| {
+                let clean = m.name.trim().trim_start_matches('#');
+                if clean.is_empty() {
+                    format!("#{cid}")
+                } else {
+                    format!("#{clean}")
+                }
+            })
+            .unwrap_or_else(|| format!("#{cid}"))
+    };
 
-    let mut channel_ids: Vec<String> = cfg.slack.allowed_channel_ids.clone();
-    for m in &channel_metas {
-        if !channel_ids.contains(&m.channel_id) {
-            channel_ids.push(m.channel_id.clone());
+    // Only include Slack channels (topics) where the Slack App bot is actually a
+    // member (`is_member == Some(true)`). For legacy cached channel files that do
+    // not yet record `is_member`, fall back strictly to explicitly allowlisted
+    // channels or live active workers (never blindly dumping every workspace channel).
+    let mut candidate_channel_ids: Vec<String> = cfg.slack.allowed_channel_ids.clone();
+    for cid in &active_worker_cids {
+        if !candidate_channel_ids.contains(cid) {
+            candidate_channel_ids.push(cid.clone());
         }
     }
+    for m in &channel_metas {
+        if m.is_member == Some(true) && !candidate_channel_ids.contains(&m.channel_id) {
+            candidate_channel_ids.push(m.channel_id.clone());
+        }
+    }
+    let channel_ids: Vec<String> = candidate_channel_ids
+        .into_iter()
+        .filter(|cid| match meta_by_id.get(cid).and_then(|m| m.is_member) {
+            Some(true) => true,
+            Some(false) => false,
+            None => cfg.slack.allowed_channel_ids.contains(cid) || active_worker_cids.contains(cid),
+        })
+        .collect();
 
     let contacts = list_contacts(&home, &CallerScope::OwnerPrivate).unwrap_or_default();
     let mut owner_contact: Option<&moss_core::brain::ContactCard> = None;
@@ -725,6 +749,7 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
             member_kind,
             is_owner,
             is_whitelisted,
+            followed: c.followed,
             dm_locked: !is_owner,
             avatar_url,
             has_avatar,
@@ -734,6 +759,7 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
     slack_colleagues.sort_by(|a, b| {
         b.is_owner
             .cmp(&a.is_owner)
+            .then_with(|| b.followed.cmp(&a.followed))
             .then_with(|| b.is_whitelisted.cmp(&a.is_whitelisted))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
@@ -777,11 +803,9 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
         .iter()
         .map(|cid| TopologySlackChannel {
             channel_id: cid.clone(),
-            name: meta_by_id
-                .get(cid)
-                .cloned()
-                .unwrap_or_else(|| format!("#{cid}")),
+            name: label_for_channel(cid),
             worker_active: active_worker_cids.contains(cid),
+            is_member: true,
             confidentiality: "strict".to_string(),
             bound_colleague_ids: whitelisted_uids.clone(),
         })
@@ -824,9 +848,14 @@ pub struct HandoffArgs {
     pub role: Option<String>,
     pub group: Option<String>,
     pub no_copy_peers: bool,
+    pub no_transfer_subordinates: bool,
     pub archive_old: bool,
+    pub force_archive_old: bool,
     pub ready_timeout: Option<String>,
     pub safe: bool,
+    pub bypass: bool,
+    pub request: bool,
+    pub reason: Option<String>,
     pub json: bool,
 }
 
@@ -860,7 +889,7 @@ pub enum Action {
         group: String,
     },
     Transfer {
-        session: String,
+        sessions: Vec<String>,
         to: String,
         reason: Option<String>,
     },
@@ -902,10 +931,10 @@ pub fn run(action: Action) -> Result<()> {
         Action::Role { session, role } => run_role(&session, &role),
         Action::Group { session, group } => run_group(&session, &group),
         Action::Transfer {
-            session,
+            sessions,
             to,
             reason,
-        } => run_transfer(&session, &to, reason.as_deref()),
+        } => run_transfer(&sessions, &to, reason.as_deref()),
         Action::Sync { session, force } => run_sync(&session, force),
         Action::Link {
             session_a,
@@ -2067,12 +2096,307 @@ fn execute_transfer(
     }
 }
 
-fn run_transfer(session: &str, to: &str, reason: Option<&str>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn escalate_batch_transfer_to_moss_inbox(
+    state_dir: &Path,
+    caller_id: &str,
+    caller_name: &str,
+    targets: &[(String, String)],
+    dest_parent_id: &str,
+    dest_label: &str,
+    sanitized_reason: Option<&str>,
+) -> Result<()> {
+    let home = moss::home_dir(state_dir);
+    let now = now_ms();
+    let mut cmds = Vec::with_capacity(targets.len());
+    let mut target_lines = Vec::with_capacity(targets.len());
+    for (tid, tname) in targets {
+        cmds.push(format!(
+            "cc-moss moss act team-parent {tid} {dest_parent_id} --wait"
+        ));
+        target_lines.push(format!("- {tname} ({tid})"));
+    }
+    let untrusted_body = match sanitized_reason {
+        Some(r) => format!(
+            "caller_name: {caller_name}\ntargets:\n{}\ndest_name: {dest_label}\nreason: {r}",
+            target_lines.join("\n")
+        ),
+        None => format!(
+            "caller_name: {caller_name}\ntargets:\n{}\ndest_name: {dest_label}",
+            target_lines.join("\n")
+        ),
+    };
+    let wrapped = wrap_untrusted_content(
+        &UntrustedSource::ExternalContent {
+            label: format!("team-transfer:{caller_id}"),
+        },
+        &untrusted_body,
+    );
+    let target_ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+    let cmds_block = cmds
+        .iter()
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "[moss-team 组织调整申请]\n\
+         caller_slot_id: {caller_id}\n\
+         target_slot_ids: {}\n\
+         dest_parent_id: {dest_parent_id}\n\
+         核验后可发起 Owner Step-Up 审批执行以下指令：\n{cmds_block}\n\
+         {}",
+        target_ids.join(", "),
+        wrapped.wrapped
+    );
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "events".to_string(),
+        kind: Some("team-transfer".to_string()),
+        text,
+        ..inbox::Message::default()
+    }
+    .with_taint_sources(vec![format!("team-transfer:{caller_id}")]);
+    inbox::put(&home, &message)?;
+    Ok(())
+}
+
+fn execute_transfer_batch(
+    state_dir: &Path,
+    registry: &Registry,
+    slots: &[Slot],
+    auth: &CallerAuthority,
+    sessions: &[String],
+    to: &str,
+    reason: Option<&str>,
+) -> Result<String> {
+    if sessions.is_empty() {
+        bail!(tr!(
+            "at least one session must be provided to transfer",
+            "至少需要指定一个待转交的会话"
+        ));
+    }
+    if sessions.len() == 1 {
+        return execute_transfer(state_dir, registry, slots, auth, &sessions[0], to, reason);
+    }
+
+    let dest_parent_id = resolve_parent_id(slots, to)?;
+    if dest_parent_id != MOSS_ROOT_ID {
+        let dest_slot = slots
+            .iter()
+            .find(|s| s.slot_id == dest_parent_id)
+            .ok_or_else(|| anyhow::anyhow!("destination superior `{to}` not found"))?;
+        if !is_slot_active_non_moss(dest_slot) {
+            bail!(tr!(
+                format!(
+                    "destination superior `{}` is closed or archived",
+                    slot_display_name(dest_slot)
+                ),
+                format!(
+                    "目标上级 `{}` 已关闭或已归档，无法接收转交",
+                    slot_display_name(dest_slot)
+                )
+            ));
+        }
+        if !registry
+            .team_member(&dest_parent_id)?
+            .is_some_and(|m| m.enrolled)
+        {
+            bail!(tr!(
+                format!(
+                    "destination superior `{}` is not enrolled in moss-team",
+                    slot_display_name(dest_slot)
+                ),
+                format!(
+                    "目标上级 `{}` 尚未入编，请先收编后再转交",
+                    slot_display_name(dest_slot)
+                )
+            ));
+        }
+    }
+
+    let mut resolved_targets: Vec<&Slot> = Vec::with_capacity(sessions.len());
+    let mut seen_ids = HashSet::new();
+    for raw in sessions {
+        let target_slot = resolve_slot_by_ref(slots, raw)?;
+        if target_slot.is_moss() {
+            bail!(tr!("cannot transfer moss-kube", "不能转交 moss-kube 主脑"));
+        }
+        if !is_slot_active_non_moss(target_slot) {
+            bail!(tr!(
+                format!(
+                    "session `{}` is closed or archived and cannot be transferred",
+                    slot_display_name(target_slot)
+                ),
+                format!(
+                    "会话 `{}` 已关闭或已归档，无法转交",
+                    slot_display_name(target_slot)
+                )
+            ));
+        }
+        if !registry
+            .team_member(&target_slot.slot_id)?
+            .is_some_and(|m| m.enrolled)
+        {
+            bail!(tr!(
+                format!(
+                    "session `{}` is not enrolled in moss-team",
+                    slot_display_name(target_slot)
+                ),
+                format!(
+                    "会话 `{}` 尚未入编，无法转交",
+                    slot_display_name(target_slot)
+                )
+            ));
+        }
+        if dest_parent_id == target_slot.slot_id {
+            bail!(tr!(
+                "a session cannot report to itself",
+                "会话不能将自己设为直属上级"
+            ));
+        }
+        if dest_parent_id != MOSS_ROOT_ID
+            && registry.team_is_descendant(&target_slot.slot_id, &dest_parent_id)?
+        {
+            bail!(tr!(
+                format!(
+                    "org hierarchy cycle detected for `{}`",
+                    slot_display_name(target_slot)
+                ),
+                format!("检测到组织层级环路：`{}`", slot_display_name(target_slot))
+            ));
+        }
+        if seen_ids.insert(target_slot.slot_id.clone()) {
+            resolved_targets.push(target_slot);
+        }
+    }
+
+    let dest_label = if dest_parent_id == MOSS_ROOT_ID {
+        let home = moss::home_dir(state_dir);
+        resolve_bot_display_name(state_dir, &home, None)
+    } else {
+        slots
+            .iter()
+            .find(|s| s.slot_id == dest_parent_id)
+            .map(slot_display_name)
+            .unwrap_or_else(|| dest_parent_id.clone())
+    };
+    let clean_reason = reason.and_then(|r| sanitize_label(r, MAX_NOTE_CHARS));
+
+    match auth {
+        CallerAuthority::Owner => {
+            let mut names = Vec::with_capacity(resolved_targets.len());
+            for t in &resolved_targets {
+                let _ = registry.team_update_member(
+                    &t.slot_id,
+                    Some(&dest_parent_id),
+                    None,
+                    None,
+                    now_ms(),
+                )?;
+                let _ = sync_charter_if_idle(state_dir, registry, t, false);
+                names.push(slot_display_name(t));
+            }
+            Ok(tr!(
+                format!(
+                    "Transferred {} session(s) ({}) to `{dest_label}`.",
+                    names.len(),
+                    names.join(", ")
+                ),
+                format!(
+                    "已将 {} 个会话（{}）转交给 `{dest_label}`。",
+                    names.len(),
+                    names.join("、")
+                )
+            ))
+        }
+        CallerAuthority::Moss => bail!(tr!(
+            "Moss can execute transfers directly via `cc-moss moss act team-parent <session> <target-parent> --wait`",
+            "Moss 请直接通过 `cc-moss moss act team-parent <会话> <目标上级> --wait` 完成转交"
+        )),
+        CallerAuthority::Session {
+            slot_id: caller_id,
+            name: caller_name,
+            enrolled,
+        } => {
+            if !enrolled {
+                bail!(tr!(
+                    format!("session `{caller_name}` is not enrolled and cannot transfer sessions"),
+                    format!("会话 `{caller_name}` 尚未入编，无法发起转交")
+                ));
+            }
+            let mut all_descendants = true;
+            for t in &resolved_targets {
+                if !registry.team_is_descendant(caller_id, &t.slot_id)? {
+                    all_descendants = false;
+                    break;
+                }
+            }
+            if all_descendants
+                && dest_parent_id != MOSS_ROOT_ID
+                && registry.team_is_in_subtree(caller_id, &dest_parent_id)?
+            {
+                let mut names = Vec::with_capacity(resolved_targets.len());
+                for t in &resolved_targets {
+                    let _ = registry.team_update_member(
+                        &t.slot_id,
+                        Some(&dest_parent_id),
+                        None,
+                        None,
+                        now_ms(),
+                    )?;
+                    let _ = sync_charter_if_idle(state_dir, registry, t, false);
+                    names.push(slot_display_name(t));
+                }
+                return Ok(tr!(
+                    format!(
+                        "Transferred {} session(s) ({}) within your subtree to `{dest_label}`.",
+                        names.len(),
+                        names.join(", ")
+                    ),
+                    format!(
+                        "已在你的子树内将 {} 个会话（{}）转交给 `{dest_label}`。",
+                        names.len(),
+                        names.join("、")
+                    )
+                ));
+            }
+            // Cross-branch or peer-requested batch transfer: submit ONE consolidated
+            // tainted escalation to Moss so Owner can approve via Step-Up.
+            let target_pairs: Vec<(String, String)> = resolved_targets
+                .iter()
+                .map(|s| (s.slot_id.clone(), slot_display_name(s)))
+                .collect();
+            escalate_batch_transfer_to_moss_inbox(
+                state_dir,
+                caller_id,
+                caller_name,
+                &target_pairs,
+                &dest_parent_id,
+                &dest_label,
+                clean_reason.as_deref(),
+            )?;
+            Ok(tr!(
+                format!(
+                    "Submitted cross-branch transfer request for {} session(s) -> `{dest_label}` to moss-kube (pending Owner Step-Up approval).",
+                    target_pairs.len()
+                ),
+                format!(
+                    "已向 moss-kube 提交跨分支批量转交申请（{} 个会话 -> `{dest_label}`，等待 Owner Step-Up 确认后执行）。",
+                    target_pairs.len()
+                )
+            ))
+        }
+    }
+}
+
+fn run_transfer(sessions: &[String], to: &str, reason: Option<&str>) -> Result<()> {
     let state_dir = store_dir::state_dir();
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
     let auth = detect_caller_authority(&registry, &slots);
-    let msg = execute_transfer(&state_dir, &registry, &slots, &auth, session, to, reason)?;
+    let msg = execute_transfer_batch(&state_dir, &registry, &slots, &auth, sessions, to, reason)?;
     println!("{msg}");
     Ok(())
 }
@@ -2219,6 +2543,32 @@ struct HandoffPlan {
     agent: AgentKind,
     cwd: PathBuf,
     team_plan: super::new::TeamLaunchPlan,
+    /// Direct active enrolled subordinates of `old_slot` to re-parent onto `new_slot`
+    /// BEFORE archiving/ending `old_slot` (`(slot_id, display_name)`).
+    subordinates: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TransferredSubordinate {
+    pub(crate) slot_id: String,
+    pub(crate) name: String,
+    pub(crate) ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sync: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) struct HandoffOutcome {
+    pub(crate) old_slot_id: String,
+    pub(crate) old_name: String,
+    pub(crate) old_archived: bool,
+    pub(crate) archive_result: Option<&'static str>,
+    pub(crate) archive_reason: Option<&'static str>,
+    pub(crate) archive_message: Option<String>,
+    pub(crate) copied_peer_count: usize,
+    pub(crate) transferred_subordinates: Vec<TransferredSubordinate>,
+    pub(crate) receipt: super::new::NewReceipt,
 }
 
 fn is_descendant_in_members(
@@ -2270,6 +2620,7 @@ fn plan_handoff(
     role_override: Option<&str>,
     group_override: Option<&str>,
     no_copy_peers: bool,
+    no_transfer_subordinates: bool,
     is_active: &dyn Fn(&Slot) -> bool,
 ) -> Result<HandoffPlan> {
     let clean_new_name = new_name.trim();
@@ -2447,6 +2798,28 @@ fn plan_handoff(
         peers.sort();
     }
 
+    // Collect active enrolled direct subordinates of `old_slot` so they are
+    // seamlessly re-parented to the new replacement slot BEFORE archiving/ending
+    // `old_slot` (avoiding orphaning subordinates back to `moss`).
+    let mut subordinates: Vec<(String, String)> = Vec::new();
+    if !no_transfer_subordinates {
+        for member in members {
+            if !member.enrolled || member.slot_id == old_slot.slot_id {
+                continue;
+            }
+            if member.effective_parent() == old_slot.slot_id
+                && is_active_enrolled_non_moss(&member.slot_id)
+            {
+                let sub_name = slot_map
+                    .get(member.slot_id.as_str())
+                    .map(|s| slot_display_name(s))
+                    .unwrap_or_else(|| member.slot_id.clone());
+                subordinates.push((member.slot_id.clone(), sub_name));
+            }
+        }
+        subordinates.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     Ok(HandoffPlan {
         old_slot_id: old_slot.slot_id.clone(),
         old_name,
@@ -2459,16 +2832,280 @@ fn plan_handoff(
             group,
             peers,
         },
+        subordinates,
     })
 }
 
-fn run_handoff(args: HandoffArgs) -> Result<()> {
+fn transfer_subordinates_to_new_slot(
+    state_dir: &Path,
+    registry: &Registry,
+    subordinates: &[(String, String)],
+    new_slot_id: &str,
+) -> Vec<TransferredSubordinate> {
+    if subordinates.is_empty() {
+        return Vec::new();
+    }
+    let slots = registry.slots().unwrap_or_default();
+    let slot_map: HashMap<&str, &Slot> = slots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    let mut out = Vec::with_capacity(subordinates.len());
+    for (sub_id, sub_name) in subordinates {
+        match registry.team_update_member(sub_id, Some(new_slot_id), None, None, now_ms()) {
+            Ok(_) => {
+                let sync = slot_map.get(sub_id.as_str()).map(|s| {
+                    sync_charter_if_idle(state_dir, registry, s, false)
+                        .as_code()
+                        .to_string()
+                });
+                out.push(TransferredSubordinate {
+                    slot_id: sub_id.clone(),
+                    name: sub_name.clone(),
+                    ok: true,
+                    sync,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                out.push(TransferredSubordinate {
+                    slot_id: sub_id.clone(),
+                    name: sub_name.clone(),
+                    ok: false,
+                    sync: None,
+                    error: Some(format!("{e:#}")),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn escalate_handoff_to_moss_inbox(
+    state_dir: &Path,
+    caller_id: &str,
+    caller_name: &str,
+    old_slot_id: &str,
+    old_name: &str,
+    new_name: &str,
+    agent: Option<AgentKind>,
+    dir: Option<&Path>,
+    prompt_file: Option<&Path>,
+    parent_id: Option<&str>,
+    role: Option<&str>,
+    group: Option<&str>,
+    no_copy_peers: bool,
+    no_transfer_subordinates: bool,
+    archive_old: bool,
+    force_archive_old: bool,
+    safe: bool,
+    bypass: bool,
+    subordinate_count: usize,
+    sanitized_reason: Option<&str>,
+) -> Result<()> {
+    let home = moss::home_dir(state_dir);
+    let now = now_ms();
+    let clean_new = sanitize_label(new_name, MAX_LABEL_CHARS).unwrap_or_else(|| "handoff".into());
+    let mut cmd_parts = vec![
+        "cc-moss".to_string(),
+        "moss".to_string(),
+        "act".to_string(),
+        "team-handoff".to_string(),
+        old_slot_id.to_string(),
+        clean_new.clone(),
+    ];
+    if let Some(a) = agent {
+        cmd_parts.push("--agent".into());
+        cmd_parts.push(a.as_str().into());
+    }
+    if let Some(d) = dir {
+        cmd_parts.push("--dir".into());
+        cmd_parts.push(d.to_string_lossy().into_owned());
+    }
+    if let Some(pf) = prompt_file {
+        cmd_parts.push("--prompt-file".into());
+        cmd_parts.push(pf.to_string_lossy().into_owned());
+    }
+    if let Some(p) = parent_id {
+        cmd_parts.push("--parent".into());
+        cmd_parts.push(p.to_string());
+    }
+    if let Some(r) = role.and_then(|s| sanitize_label(s, MAX_LABEL_CHARS)) {
+        cmd_parts.push("--role".into());
+        cmd_parts.push(r);
+    }
+    if let Some(g) = group.and_then(|s| sanitize_label(s, MAX_LABEL_CHARS)) {
+        cmd_parts.push("--group".into());
+        cmd_parts.push(g);
+    }
+    if no_copy_peers {
+        cmd_parts.push("--no-copy-peers".into());
+    }
+    if no_transfer_subordinates {
+        cmd_parts.push("--no-transfer-subordinates".into());
+    }
+    if force_archive_old {
+        cmd_parts.push("--force-archive-old".into());
+    } else if archive_old {
+        cmd_parts.push("--archive-old".into());
+    }
+    if safe {
+        cmd_parts.push("--safe".into());
+    } else if bypass {
+        cmd_parts.push("--bypass".into());
+    }
+    cmd_parts.push("--wait".into());
+    let moss_cmd = cmd_parts.join(" ");
+
+    let untrusted_body = match sanitized_reason {
+        Some(r) => format!(
+            "caller_name: {caller_name}\nold_name: {old_name}\nnew_name: {clean_new}\nsubordinates_to_inherit: {subordinate_count}\nreason: {r}"
+        ),
+        None => format!(
+            "caller_name: {caller_name}\nold_name: {old_name}\nnew_name: {clean_new}\nsubordinates_to_inherit: {subordinate_count}"
+        ),
+    };
+    let wrapped = wrap_untrusted_content(
+        &UntrustedSource::ExternalContent {
+            label: format!("team-handoff-request:{caller_id}"),
+        },
+        &untrusted_body,
+    );
+    let text = format!(
+        "[moss-team 会话交接申请]\n\
+         caller_slot_id: {caller_id}\n\
+         old_slot_id: {old_slot_id}\n\
+         new_name: {clean_new}\n\
+         subordinates_to_inherit: {subordinate_count}\n\
+         核验后可发起 Owner Step-Up 审批执行：`{moss_cmd}`\n\
+         {}",
+        wrapped.wrapped
+    );
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "events".to_string(),
+        kind: Some("team-handoff-request".to_string()),
+        text,
+        ..inbox::Message::default()
+    }
+    .with_taint_sources(vec![format!("team-handoff-request:{caller_id}")]);
+    inbox::put(&home, &message)?;
+    Ok(())
+}
+
+fn execute_handoff_request(
+    state_dir: &Path,
+    auth: &CallerAuthority,
+    slots: &[Slot],
+    members: &[TeamMember],
+    args: &HandoffArgs,
+    is_active: &dyn Fn(&Slot) -> bool,
+) -> Result<(String, String, usize)> {
+    let (caller_id, caller_name) = match auth {
+        CallerAuthority::Session {
+            slot_id,
+            name,
+            enrolled: true,
+        } => (slot_id.as_str(), name.as_str()),
+        CallerAuthority::Session {
+            name,
+            enrolled: false,
+            ..
+        } => bail!(tr!(
+            format!("session `{name}` is not enrolled and cannot submit a handoff request"),
+            format!("会话 `{name}` 尚未入编，无权向主脑提交交接申请")
+        )),
+        CallerAuthority::Moss => bail!(tr!(
+            "Moss executes handoffs directly via `cc-moss moss act team-handoff ... --wait`",
+            "Moss 请直接通过 `cc-moss moss act team-handoff ... --wait` 执行交接"
+        )),
+        CallerAuthority::Owner => bail!(tr!(
+            "Owner can run `cc-moss team handoff` directly without `--request`",
+            "Owner 可直接执行 `cc-moss team handoff`，无需传入 `--request`"
+        )),
+    };
+    let clean_new = args.new_name.trim();
+    if clean_new.is_empty() {
+        bail!(tr!(
+            "new session name cannot be empty",
+            "新会话名称不能为空"
+        ));
+    }
+    let old_slot = resolve_slot_by_ref(slots, &args.old)?;
+    if old_slot.is_moss() {
+        bail!(tr!(
+            "cannot hand off moss-kube itself",
+            "不能对 moss-kube 主脑本身执行交接替换"
+        ));
+    }
+    let old_name = slot_display_name(old_slot);
+    let resolved_parent = match args.parent.as_deref() {
+        Some(p) => Some(resolve_parent_id(slots, p)?),
+        None => None,
+    };
+    let slot_map: HashMap<&str, &Slot> = slots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    let sub_count = if args.no_transfer_subordinates {
+        0
+    } else {
+        members
+            .iter()
+            .filter(|m| {
+                m.enrolled
+                    && m.slot_id != old_slot.slot_id
+                    && m.effective_parent() == old_slot.slot_id
+                    && slot_map
+                        .get(m.slot_id.as_str())
+                        .is_some_and(|s| !s.is_moss() && !s.is_archived() && is_active(s))
+            })
+            .count()
+    };
+    let clean_reason = args
+        .reason
+        .as_deref()
+        .and_then(|r| sanitize_label(r, MAX_NOTE_CHARS));
+    escalate_handoff_to_moss_inbox(
+        state_dir,
+        caller_id,
+        caller_name,
+        &old_slot.slot_id,
+        &old_name,
+        clean_new,
+        args.agent,
+        args.dir.as_deref(),
+        args.prompt_file.as_deref(),
+        resolved_parent.as_deref(),
+        args.role.as_deref(),
+        args.group.as_deref(),
+        args.no_copy_peers,
+        args.no_transfer_subordinates,
+        args.archive_old,
+        args.force_archive_old,
+        args.safe,
+        args.bypass,
+        sub_count,
+        clean_reason.as_deref(),
+    )?;
+    Ok((old_slot.slot_id.clone(), old_name, sub_count))
+}
+
+/// Shared execution core for `cc-moss team handoff` and `cc-moss moss act team-handoff`.
+pub(crate) fn execute_handoff_with_authority(
+    state_dir: &Path,
+    auth: CallerAuthority,
+    args: HandoffArgs,
+) -> Result<HandoffOutcome> {
+    if args.safe && args.bypass {
+        bail!(tr!(
+            "`--safe` and `--bypass` cannot be used together",
+            "`--safe` 和 `--bypass` 不能同时传入"
+        ));
+    }
     // Pre-validate prompt & ready_timeout BEFORE spawning anything.
     super::new::load_and_validate_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?;
     super::new::parse_ready_timeout(args.ready_timeout.as_deref())?;
 
     let config = Config::load()?;
-    let db_path = store_dir::registry_path();
+    let db_path = state_dir.join("registry.db");
     if !db_path.exists() {
         bail!(tr!(
             format!("no session registry yet; cannot find `{}`", args.old),
@@ -2479,7 +3116,6 @@ fn run_handoff(args: HandoffArgs) -> Result<()> {
     let slots = registry.slots()?;
     let members = registry.team_members()?;
     let links = registry.team_links()?;
-    let auth = detect_caller_authority(&registry, &slots);
 
     let plan = plan_handoff(
         &auth,
@@ -2495,6 +3131,7 @@ fn run_handoff(args: HandoffArgs) -> Result<()> {
         args.role.as_deref(),
         args.group.as_deref(),
         args.no_copy_peers,
+        args.no_transfer_subordinates,
         &|s| crate::reconcile::slot_effective_status(s) != Status::Closed,
     )?;
 
@@ -2511,6 +3148,7 @@ fn run_handoff(args: HandoffArgs) -> Result<()> {
         detach: true,
         yes: false,
         safe: args.safe,
+        bypass: args.bypass,
         claude_args: Vec::new(),
     };
     let ready_args = super::new::NewReadyArgs {
@@ -2521,79 +3159,211 @@ fn run_handoff(args: HandoffArgs) -> Result<()> {
         team_plan_override: Some(plan.team_plan),
     };
 
-    let receipt = super::new::spawn_session(new_args, ready_args)?;
+    let mut receipt = super::new::spawn_session(new_args, ready_args)?;
 
-    let (old_archived, archive_result, archive_reason, archive_message) = if args.archive_old {
-        let out = super::archive::archive_one(&plan.old_slot_id, true)?;
-        (
-            out.archived,
-            Some(out.result),
-            out.reason,
-            Some(out.message),
-        )
+    // Transfer all direct active enrolled subordinates strictly BEFORE ending/archiving
+    // the old slot so none of them ever fall back to `moss`.
+    let mut skipped_archive_due_to_unregistered = false;
+    let transferred_subordinates = if plan.subordinates.is_empty() {
+        Vec::new()
+    } else if let Some(new_slot_id) = receipt.slot_id.as_deref() {
+        let fresh_reg = Registry::open(&db_path)?;
+        transfer_subordinates_to_new_slot(state_dir, &fresh_reg, &plan.subordinates, new_slot_id)
     } else {
-        (false, None, None, None)
+        skipped_archive_due_to_unregistered = true;
+        let warn = tr!(
+            format!(
+                "Skipped transferring {} direct subordinate(s) and archiving `{}` because the new session did not register a slot_id before --ready-timeout.",
+                plan.subordinates.len(),
+                plan.old_name
+            ),
+            format!(
+                "新会话在超时前未注册 slot_id，已跳过转交 {} 个直属下级与归档旧会话 `{}`（避免下级掉回主脑）。",
+                plan.subordinates.len(),
+                plan.old_name
+            )
+        );
+        receipt.note = Some(match receipt.note.take() {
+            Some(prev) => format!("{prev} {warn}"),
+            None => warn,
+        });
+        plan.subordinates
+            .iter()
+            .map(|(sid, sname)| TransferredSubordinate {
+                slot_id: sid.clone(),
+                name: sname.clone(),
+                ok: false,
+                sync: None,
+                error: Some("new_slot_unregistered".into()),
+            })
+            .collect()
     };
 
-    if args.json {
+    let wants_archive = args.archive_old || args.force_archive_old;
+    let (old_archived, archive_result, archive_reason, archive_message) =
+        if wants_archive && skipped_archive_due_to_unregistered {
+            (
+                false,
+                Some("skipped"),
+                Some("new_slot_unregistered"),
+                Some(
+                    tr!(
+                        "Skipped archiving old session because new slot_id was not registered yet.",
+                        "新会话尚未完成注册，已跳过归档旧会话。"
+                    )
+                    .to_string(),
+                ),
+            )
+        } else if wants_archive {
+            let out = super::archive::archive_one_with_force(
+                &plan.old_slot_id,
+                true,
+                args.force_archive_old,
+            )?;
+            (
+                out.archived,
+                Some(out.result),
+                out.reason,
+                Some(out.message),
+            )
+        } else {
+            (false, None, None, None)
+        };
+
+    Ok(HandoffOutcome {
+        old_slot_id: plan.old_slot_id,
+        old_name: plan.old_name,
+        old_archived,
+        archive_result,
+        archive_reason,
+        archive_message,
+        copied_peer_count,
+        transferred_subordinates,
+        receipt,
+    })
+}
+
+fn run_handoff(args: HandoffArgs) -> Result<()> {
+    let state_dir = store_dir::state_dir();
+    let db_path = store_dir::registry_path();
+    if !db_path.exists() {
+        bail!(tr!(
+            format!("no session registry yet; cannot find `{}`", args.old),
+            format!("还没有会话记录，找不到 `{}`", args.old)
+        ));
+    }
+    let registry = Registry::open(&db_path)?;
+    let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
+
+    if args.request {
+        let members = registry.team_members()?;
+        let (old_slot_id, old_name, sub_count) =
+            execute_handoff_request(&state_dir, &auth, &slots, &members, &args, &|s| {
+                crate::reconcile::slot_effective_status(s) != Status::Closed
+            })?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema": 1,
+                    "result": "requested",
+                    "old_slot_id": old_slot_id,
+                    "old_name": old_name,
+                    "new_name": args.new_name.trim(),
+                    "subordinates_to_inherit": sub_count,
+                    "approval": "owner_step_up",
+                }))?
+            );
+        } else {
+            println!(
+                "{}",
+                tr!(
+                    format!(
+                        "Submitted handoff request `{old_name}` -> `{}` ({sub_count} subordinate(s)) to moss-kube (pending Owner Step-Up approval).",
+                        args.new_name.trim()
+                    ),
+                    format!(
+                        "已向 moss-kube 提交会话交接申请：`{old_name}` -> `{}`（将继承 {sub_count} 个直属下级，等待 Owner Step-Up 确认后执行）。",
+                        args.new_name.trim()
+                    )
+                )
+            );
+        }
+        return Ok(());
+    }
+
+    let as_json = args.json;
+    let outcome = execute_handoff_with_authority(&state_dir, auth, args)?;
+    let transferred_ok_count = outcome
+        .transferred_subordinates
+        .iter()
+        .filter(|s| s.ok)
+        .count();
+
+    if as_json {
         let payload = json!({
             "schema": 1,
             "result": "handed_off",
             "old": {
-                "slot_id": plan.old_slot_id,
-                "name": plan.old_name,
-                "archived": old_archived,
-                "archive_result": archive_result,
-                "archive_reason": archive_reason,
+                "slot_id": outcome.old_slot_id,
+                "name": outcome.old_name,
+                "archived": outcome.old_archived,
+                "archive_result": outcome.archive_result,
+                "archive_reason": outcome.archive_reason,
             },
+            "transferred_subordinate_count": transferred_ok_count,
+            "transferred_subordinates": outcome.transferred_subordinates,
             "new": {
-                "slot_id": receipt.slot_id,
-                "id": receipt.id,
-                "session_id": receipt.session_id,
-                "name": receipt.name,
-                "agent": receipt.agent,
-                "backend": receipt.backend,
-                "cwd": receipt.cwd,
-                "status": receipt.status,
-                "prompt_delivered": receipt.prompt_delivered,
-                "tmux": receipt.tmux,
-                "host_handle": receipt.host_handle,
-                "team": receipt.team,
-                "note": receipt.note,
+                "slot_id": outcome.receipt.slot_id,
+                "id": outcome.receipt.id,
+                "session_id": outcome.receipt.session_id,
+                "name": outcome.receipt.name,
+                "agent": outcome.receipt.agent,
+                "backend": outcome.receipt.backend,
+                "cwd": outcome.receipt.cwd,
+                "status": outcome.receipt.status,
+                "prompt_delivered": outcome.receipt.prompt_delivered,
+                "tmux": outcome.receipt.tmux,
+                "host_handle": outcome.receipt.host_handle,
+                "team": outcome.receipt.team,
+                "note": outcome.receipt.note,
             },
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    let new_slot_label = receipt.slot_id.as_deref().unwrap_or("pending");
+    let new_slot_label = outcome.receipt.slot_id.as_deref().unwrap_or("pending");
     println!(
         "{}",
         tr!(
             format!(
-                "Handed off `{}` -> `{}` [{} · slot {} · prompt_delivered={} · peers_copied={}].",
-                plan.old_name,
-                receipt.name,
-                receipt.agent,
+                "Handed off `{}` -> `{}` [{} · slot {} · prompt_delivered={} · peers_copied={} · subordinates_transferred={}].",
+                outcome.old_name,
+                outcome.receipt.name,
+                outcome.receipt.agent,
                 new_slot_label,
-                receipt.prompt_delivered,
-                copied_peer_count
+                outcome.receipt.prompt_delivered,
+                outcome.copied_peer_count,
+                transferred_ok_count
             ),
             format!(
-                "已完成交接 `{}` -> `{}` [{} · slot {} · 提示词已投递={} · 继承协作者={}]。",
-                plan.old_name,
-                receipt.name,
-                receipt.agent,
+                "已完成交接 `{}` -> `{}` [{} · slot {} · 提示词已投递={} · 继承协作者={} · 转交下级={}]。",
+                outcome.old_name,
+                outcome.receipt.name,
+                outcome.receipt.agent,
                 new_slot_label,
-                receipt.prompt_delivered,
-                copied_peer_count
+                outcome.receipt.prompt_delivered,
+                outcome.copied_peer_count,
+                transferred_ok_count
             )
         )
     );
-    if let Some(msg) = archive_message {
+    if let Some(msg) = outcome.archive_message {
         println!("  {msg}");
     }
-    if let Some(note) = receipt.note.as_deref() {
+    if let Some(note) = outcome.receipt.note.as_deref() {
         eprintln!("{note}");
     }
     Ok(())
@@ -3395,6 +4165,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     &active,
                 )
                 .is_err(),
@@ -3418,6 +4189,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             &active,
         )
@@ -3450,6 +4222,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     &active,
                 )
                 .is_err(),
@@ -3473,6 +4246,7 @@ mod tests {
             Some("lead-guard"),
             Some("platform"),
             true,
+            false,
             &active,
         )
         .unwrap();
@@ -3482,5 +4256,196 @@ mod tests {
         assert_eq!(owner_plan.team_plan.role.as_deref(), Some("lead-guard"));
         assert_eq!(owner_plan.team_plan.group.as_deref(), Some("platform"));
         assert!(owner_plan.team_plan.peers.is_empty());
+
+        // 5. Leader handoff collects active enrolled direct subordinates by default,
+        //    skipping closed & unenrolled slots, and honors `--no-transfer-subordinates`.
+        let lead_plan = plan_handoff(
+            &CallerAuthority::Owner,
+            &slots,
+            &members,
+            &links,
+            "em-leader",
+            "em-leader2",
+            Some(AgentKind::Agy),
+            AgentKind::Claude,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &active,
+        )
+        .unwrap();
+        let mut expected_subs = vec![old_guard.slot_id.clone(), sub_peer.slot_id.clone()];
+        expected_subs.sort();
+        let actual_subs: Vec<String> = lead_plan
+            .subordinates
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(actual_subs, expected_subs);
+
+        let no_subs_plan = plan_handoff(
+            &CallerAuthority::Owner,
+            &slots,
+            &members,
+            &links,
+            "em-leader",
+            "em-leader2",
+            Some(AgentKind::Agy),
+            AgentKind::Claude,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            &active,
+        )
+        .unwrap();
+        assert!(no_subs_plan.subordinates.is_empty());
+
+        // 6. `transfer_subordinates_to_new_slot` re-parents all direct subordinates to
+        //    the replacement Leader BEFORE old Leader is closed/archived.
+        let new_lead = seed_slot(&mut reg, "s-lead2", "em-leader2", "/tmp/work/em", now + 20);
+        reg.team_enroll(
+            &new_lead.slot_id,
+            Some(MOSS_ROOT_ID),
+            Some("leader"),
+            Some("em"),
+            now + 20,
+        )
+        .unwrap();
+        let transferred = transfer_subordinates_to_new_slot(
+            dir.path(),
+            &reg,
+            &lead_plan.subordinates,
+            &new_lead.slot_id,
+        );
+        assert_eq!(transferred.len(), 2);
+        assert!(transferred.iter().all(|t| t.ok));
+        assert_eq!(
+            reg.team_member(&old_guard.slot_id)
+                .unwrap()
+                .unwrap()
+                .effective_parent(),
+            new_lead.slot_id
+        );
+        assert_eq!(
+            reg.team_member(&sub_peer.slot_id)
+                .unwrap()
+                .unwrap()
+                .effective_parent(),
+            new_lead.slot_id
+        );
+    }
+
+    #[test]
+    fn handoff_request_and_batch_transfer_submit_tainted_moss_escalations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(home.join("inbox")).unwrap();
+        let now = now_ms();
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+
+        let lead = seed_slot(&mut reg, "s-lead", "alpha-lead", "/tmp/work/alpha", now);
+        let lead2 = seed_slot(&mut reg, "s-lead2", "alpha-lead2", "/tmp/work/alpha", now);
+        let peer = seed_slot(&mut reg, "s-peer", "peer-helper", "/tmp/work/peer", now);
+        let w1 = seed_slot(&mut reg, "s-w1", "worker-1", "/tmp/work/alpha", now);
+        let w2 = seed_slot(&mut reg, "s-w2", "worker-2", "/tmp/work/alpha", now);
+        let orphan = seed_slot(&mut reg, "s-orph", "orphan-x", "/tmp/work/other", now);
+
+        for (s, parent, role) in [
+            (&lead, MOSS_ROOT_ID, "leader"),
+            (&lead2, MOSS_ROOT_ID, "leader"),
+            (&peer, MOSS_ROOT_ID, "leader"),
+            (&w1, lead.slot_id.as_str(), "worker"),
+            (&w2, lead.slot_id.as_str(), "worker"),
+        ] {
+            reg.team_enroll(&s.slot_id, Some(parent), Some(role), Some("alpha"), now)
+                .unwrap();
+        }
+
+        let slots = reg.slots().unwrap();
+        let members = reg.team_members().unwrap();
+        let active = |s: &Slot| s.status != Status::Closed;
+
+        let peer_auth = CallerAuthority::Session {
+            slot_id: peer.slot_id.clone(),
+            name: "peer-helper".into(),
+            enrolled: true,
+        };
+        let orphan_auth = CallerAuthority::Session {
+            slot_id: orphan.slot_id.clone(),
+            name: "orphan-x".into(),
+            enrolled: false,
+        };
+
+        let req_args = HandoffArgs {
+            old: "alpha-lead".into(),
+            new_name: "alpha-lead-v2".into(),
+            agent: Some(AgentKind::Agy),
+            dir: None,
+            prompt: None,
+            prompt_file: Some(PathBuf::from("/tmp/handoff.md")),
+            parent: None,
+            role: None,
+            group: None,
+            no_copy_peers: false,
+            no_transfer_subordinates: false,
+            archive_old: false,
+            force_archive_old: true,
+            ready_timeout: None,
+            safe: false,
+            bypass: true,
+            request: true,
+            reason: Some("compact hung".into()),
+            json: false,
+        };
+        // Unenrolled session is refused even for `--request`.
+        assert!(
+            execute_handoff_request(state, &orphan_auth, &slots, &members, &req_args, &active)
+                .is_err()
+        );
+
+        // Enrolled peer submits ONE tainted escalation to Moss inbox.
+        let (old_id, _, sub_count) =
+            execute_handoff_request(state, &peer_auth, &slots, &members, &req_args, &active)
+                .unwrap();
+        assert_eq!(old_id, lead.slot_id);
+        assert_eq!(sub_count, 2);
+
+        // Batch transfer from enrolled peer submits ONE consolidated tainted escalation.
+        let msg = execute_transfer_batch(
+            state,
+            &reg,
+            &slots,
+            &peer_auth,
+            &["worker-1".into(), "worker-2".into()],
+            "alpha-lead2",
+            Some("reparent after handoff"),
+        )
+        .unwrap();
+        assert!(msg.contains("2"));
+
+        let mut inbox_files: Vec<_> = std::fs::read_dir(home.join("inbox"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+            .collect();
+        inbox_files.sort_by_key(|e| e.file_name());
+        assert_eq!(inbox_files.len(), 2);
+        for entry in inbox_files {
+            let raw = std::fs::read_to_string(entry.path()).unwrap();
+            let parsed: inbox::Message = serde_json::from_str(&raw).unwrap();
+            assert!(
+                !parsed.taint_sources.as_deref().unwrap_or(&[]).is_empty(),
+                "escalation message MUST carry taint_sources: {}",
+                parsed.text
+            );
+            assert!(parsed.text.contains("EXTERNAL_UNTRUSTED_CONTENT"));
+        }
     }
 }

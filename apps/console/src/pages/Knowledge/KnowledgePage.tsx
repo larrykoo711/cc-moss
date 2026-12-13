@@ -1,5 +1,6 @@
 import {
   RiBookOpenLine,
+  RiCloseLine,
   RiDatabase2Line,
   RiEyeLine,
   RiPriceTag3Line,
@@ -23,10 +24,13 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import type { KnowledgeMemoryResponse, KnowledgePersonaResponse } from '../../lib/types'
+import { isNonEmptyString, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { MemoryMasonry } from './MemoryMasonry'
 import { PersonaMasonry } from './PersonaMasonry'
 
 type KnowledgeTab = 'memory' | 'persona'
+
+const isKnowledgeTab = isOneOf<KnowledgeTab>(['memory', 'persona'])
 
 export interface KnowledgePageProps {
   botName?: string
@@ -131,10 +135,16 @@ function KnowledgeIndexPopover({
 }
 
 export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>) {
-  const [tab, setTab] = useState<KnowledgeTab>('memory')
+  const [tab, setTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
+    validate: isKnowledgeTab,
+  })
   const [memoryCount, setMemoryCount] = useState<number>(0)
-  const [scope, setScope] = useState<string>('owner')
-  const [category, setCategory] = useState<string>('全部')
+  const [scope, setScope] = usePersistedState<string>('knowledge.memory.scope', 'owner', {
+    validate: isNonEmptyString,
+  })
+  const [category, setCategory] = usePersistedState<string>('knowledge.memory.category', '全部', {
+    validate: isNonEmptyString,
+  })
   const [query, setQuery] = useState<string>('')
   const [categories, setCategories] = useState<string[]>(['全部'])
   const [availableChannels, setAvailableChannels] = useState<
@@ -203,11 +213,18 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
     [],
   )
 
+  const hasMemoryFilters =
+    scope !== 'owner' ||
+    category !== '全部' ||
+    query.trim() !== '' ||
+    searchInput.draft.trim() !== ''
+
   const handleResetFilters = useCallback(() => {
+    setScope('owner')
     setCategory('全部')
     searchInput.clear()
     setQuery('')
-  }, [searchInput])
+  }, [setScope, setCategory, searchInput])
 
   const tabs: readonly AdaptiveTabItem<KnowledgeTab>[] = useMemo(
     () => [
@@ -320,6 +337,19 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
               className="w-auto md:w-48 lg:w-56"
             />
 
+            {hasMemoryFilters && (
+              <MossTooltip side="bottom" content="重置筛选">
+                <button
+                  type="button"
+                  aria-label="重置筛选"
+                  onClick={handleResetFilters}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                >
+                  <RiCloseLine className="size-3.5" aria-hidden="true" />
+                </button>
+              </MossTooltip>
+            )}
+
             {budgets && <KnowledgeIndexPopover budgets={budgets} />}
           </>
         )}
@@ -329,9 +359,13 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
       tab,
       availableChannels,
       scope,
+      setScope,
       category,
+      setCategory,
       categoryOptions,
       searchInput,
+      hasMemoryFilters,
+      handleResetFilters,
       budgets,
     ],
   )
