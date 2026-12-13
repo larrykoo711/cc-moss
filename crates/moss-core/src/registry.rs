@@ -2563,6 +2563,7 @@ impl Registry {
 
         let tx = conn.unchecked_transaction()?;
         if normalized_parent != MOSS_ROOT_ID {
+            validate_parent_enrolled(&tx, normalized_parent)?;
             validate_no_team_cycle(&tx, slot_id, normalized_parent)?;
         }
         type ExistingTeamEnrollRow = (Option<String>, Option<String>, Option<String>, i64, i64);
@@ -2676,6 +2677,7 @@ impl Registry {
                     anyhow::bail!("a session cannot report to itself");
                 }
                 if target != MOSS_ROOT_ID {
+                    validate_parent_enrolled(&tx, target)?;
                     validate_no_team_cycle(&tx, slot_id, target)?;
                 }
                 Some(target.to_string())
@@ -2686,14 +2688,22 @@ impl Registry {
         };
         let next_role = match org_role {
             Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
-            None => prev_role,
+            None => prev_role.clone(),
         };
         let next_group = match team_group {
             Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
-            None => prev_group,
+            None => prev_group.clone(),
         };
-        let next_rev = prev_rev.saturating_add(1);
         let enrolled_int = if prev_enrolled != 0 { 1 } else { 0 };
+        let changed = prev_parent != next_parent
+            || prev_role != next_role
+            || prev_group != next_group
+            || prev_rev == 0;
+        let next_rev = if changed {
+            prev_rev.saturating_add(1)
+        } else {
+            prev_rev
+        };
         tx.execute(
             "INSERT INTO team_members
                (slot_id, parent_slot_id, org_role, team_group, enrolled, org_rev, injected_rev, updated_at_ms)
@@ -2844,12 +2854,84 @@ impl Registry {
         )?;
         Ok(())
     }
+
+    /// Return `true` when `candidate_slot_id` is an enrolled strict descendant
+    /// of `ancestor_slot_id` in the `moss-team` hierarchy (walking up to 64 hops).
+    pub fn team_is_descendant(
+        &self,
+        ancestor_slot_id: &str,
+        candidate_slot_id: &str,
+    ) -> Result<bool> {
+        if ancestor_slot_id.is_empty()
+            || candidate_slot_id.is_empty()
+            || ancestor_slot_id == candidate_slot_id
+        {
+            return Ok(false);
+        }
+        if !has_table(&self.conn, "team_members")? {
+            return Ok(false);
+        }
+        let mut cursor = candidate_slot_id.to_string();
+        let mut hops = 0usize;
+        while cursor != MOSS_ROOT_ID && hops < 64 {
+            let row: Option<(Option<String>, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT parent_slot_id, enrolled FROM team_members WHERE slot_id = ?1",
+                    [&cursor],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((parent_opt, enrolled)) = row else {
+                return Ok(false);
+            };
+            if enrolled == 0 {
+                return Ok(false);
+            }
+            match parent_opt.as_deref().map(str::trim) {
+                Some(p) if !p.is_empty() => {
+                    if p == ancestor_slot_id {
+                        return Ok(true);
+                    }
+                    cursor = p.to_string();
+                }
+                _ => return Ok(false),
+            }
+            hops += 1;
+        }
+        Ok(false)
+    }
+
+    /// Return `true` when `candidate_slot_id` is `root_slot_id` itself or an
+    /// enrolled strict descendant of `root_slot_id`.
+    pub fn team_is_in_subtree(&self, root_slot_id: &str, candidate_slot_id: &str) -> Result<bool> {
+        if root_slot_id == candidate_slot_id {
+            return Ok(true);
+        }
+        self.team_is_descendant(root_slot_id, candidate_slot_id)
+    }
 }
 
 fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     Ok(conn
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
         .exists([table])?)
+}
+
+fn validate_parent_enrolled(conn: &Connection, parent_slot_id: &str) -> Result<()> {
+    let enrolled: Option<i64> = conn
+        .query_row(
+            "SELECT enrolled FROM team_members WHERE slot_id = ?1",
+            [parent_slot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if enrolled != Some(1) {
+        anyhow::bail!(
+            "parent session `{parent_slot_id}` is not enrolled in moss-team; enroll it first or attach under `moss`"
+        );
+    }
+    Ok(())
 }
 
 fn validate_no_team_cycle(conn: &Connection, slot_id: &str, new_parent: &str) -> Result<()> {

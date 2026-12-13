@@ -330,9 +330,13 @@ export const api = {
     return requestJson<TeamTopologyResponse>('/api/v1/team/topology', { signal })
   },
 
-  async teamEnroll(payload: TeamEnrollInput): Promise<TeamTopologyResponse | { ok?: boolean }> {
+  async teamEnroll(
+    payload: TeamEnrollInput,
+  ): Promise<TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }> {
     if (isDemoMode()) return demoApi.teamEnroll(payload)
-    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/enroll', {
+    return requestJson<
+      TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }
+    >('/api/v1/team/enroll', {
       method: 'POST',
       body: payload,
     })
@@ -348,12 +352,28 @@ export const api = {
 
   async teamUpdateMember(
     payload: TeamUpdateMemberInput,
-  ): Promise<TeamTopologyResponse | { ok?: boolean }> {
+  ): Promise<TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }> {
     if (isDemoMode()) return demoApi.teamUpdateMember(payload)
-    return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/member', {
+    return requestJson<
+      TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }
+    >('/api/v1/team/member', {
       method: 'PATCH',
       body: payload,
     })
+  },
+
+  async teamSync(
+    slot_id: string,
+    force = false,
+  ): Promise<{ ok?: boolean; synced?: boolean; sync_status?: string; message?: string }> {
+    if (isDemoMode()) return demoApi.teamSync(slot_id)
+    return requestJson<{ ok?: boolean; synced?: boolean; sync_status?: string; message?: string }>(
+      '/api/v1/team/sync',
+      {
+        method: 'POST',
+        body: { slot_id, force },
+      },
+    )
   },
 
   async teamAddLink(payload: TeamAddLinkInput): Promise<TeamTopologyResponse | { ok?: boolean }> {

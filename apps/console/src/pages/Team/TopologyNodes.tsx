@@ -275,9 +275,9 @@ export const SessionAgentNode = memo(function SessionAgentNode({
             已入编
           </StatusPill>
         ) : (
-          <span title="组织关系已更新，将在该会话下次发消息或唤醒时自动注入最新任命书">
+          <span title="组织关系已在系统中实时生效；该会话上下文尚未刷新最新任命书，点开详情可「立即同步」，或在下次对话时自动加载">
             <StatusPill tone="amber" size="xs">
-              待注入
+              待同步
             </StatusPill>
           </span>
         )}

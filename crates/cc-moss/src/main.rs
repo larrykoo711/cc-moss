@@ -748,6 +748,18 @@ enum MossCommand {
         /// For `new`/`send`/`restore`: concise delegated task summary.
         #[arg(long)]
         summary: Option<String>,
+        /// For `team-enroll`: direct superior session or `moss`.
+        #[arg(long)]
+        parent: Option<String>,
+        /// For `team-enroll`: organization role label.
+        #[arg(long)]
+        role: Option<String>,
+        /// For `team-enroll`: squad/project group label.
+        #[arg(long)]
+        group: Option<String>,
+        /// For `team-link`: short peer collaboration note.
+        #[arg(long)]
+        note: Option<String>,
         /// The id of your message that said yes.
         #[arg(long)]
         because: Option<String>,
@@ -1480,6 +1492,32 @@ enum TeamCommand {
         /// New role label (pass empty string to clear).
         role: String,
     },
+    /// Set or update an enrolled session's squad/project group label.
+    Group {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+        /// New group label (pass empty string to clear).
+        group: String,
+    },
+    /// Transfer a subordinate to another manager (or escalate to your superior if outside your subtree).
+    Transfer {
+        /// Subordinate session (name, tmux name, slot_id, or session_id).
+        session: String,
+        /// Target superior session or `moss`.
+        #[arg(long, value_name = "SLOT|MOSS")]
+        to: String,
+        /// Optional short reason for the transfer request.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Immediately sync the latest org charter into a running idle session.
+    Sync {
+        /// Session name, tmux name, slot_id, or session_id.
+        session: String,
+        /// Force sync even if `injected_rev` already matches `org_rev`.
+        #[arg(long)]
+        force: bool,
+    },
     /// Create a symmetric lateral peer collaboration link between two sessions.
     Link {
         /// First session (name, slot_id, or session_id).
@@ -1852,6 +1890,10 @@ fn main() -> std::process::ExitCode {
                     origin_channel,
                     origin_thread,
                     summary,
+                    parent,
+                    role,
+                    group,
+                    note,
                     because,
                     wait,
                 },
@@ -1879,6 +1921,22 @@ fn main() -> std::process::ExitCode {
             if let Some(s) = summary {
                 args.push("--summary".into());
                 args.push(s);
+            }
+            if let Some(p) = parent {
+                args.push("--parent".into());
+                args.push(p);
+            }
+            if let Some(r) = role {
+                args.push("--role".into());
+                args.push(r);
+            }
+            if let Some(g) = group {
+                args.push("--group".into());
+                args.push(g);
+            }
+            if let Some(nt) = note {
+                args.push("--note".into());
+                args.push(nt);
             }
             match cmd::act::run(&action, &args, because.as_deref(), wait) {
                 Ok(true) => std::process::ExitCode::SUCCESS,
@@ -2293,6 +2351,17 @@ fn main() -> std::process::ExitCode {
                 cmd::team::Action::Parent { session, parent }
             }
             TeamCommand::Role { session, role } => cmd::team::Action::Role { session, role },
+            TeamCommand::Group { session, group } => cmd::team::Action::Group { session, group },
+            TeamCommand::Transfer {
+                session,
+                to,
+                reason,
+            } => cmd::team::Action::Transfer {
+                session,
+                to,
+                reason,
+            },
+            TeamCommand::Sync { session, force } => cmd::team::Action::Sync { session, force },
             TeamCommand::Link {
                 session_a,
                 session_b,

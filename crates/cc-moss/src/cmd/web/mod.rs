@@ -815,6 +815,7 @@ fn route_api(
         (Method::Patch, "/api/v1/team/member") => api_team::handle_team_member_patch(ctx, body),
         (Method::Post, "/api/v1/team/links") => api_team::handle_team_links_create(ctx, body),
         (Method::Delete, "/api/v1/team/links") => api_team::handle_team_links_delete(ctx, body),
+        (Method::Post, "/api/v1/team/sync") => api_team::handle_team_sync(ctx, body),
 
         // 05 Audit (Strictly Read-Only)
         (Method::Get, "/api/v1/audit") => api_audit_skills::handle_audit(ctx, query),

@@ -53,32 +53,88 @@ fn resolve_team_launch_plan(
         return Ok(None);
     }
     let db_path = store_dir::registry_path();
-    let slots = if db_path.exists() {
+    let (slots, members) = if db_path.exists() {
         Registry::open_read_only(&db_path)
-            .and_then(|r| r.slots())
+            .map(|r| {
+                (
+                    r.slots().unwrap_or_default(),
+                    r.team_members().unwrap_or_default(),
+                )
+            })
             .unwrap_or_default()
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    let member_map: std::collections::HashMap<&str, &moss_core::team::TeamMember> = members
+        .iter()
+        .map(|m| (m.slot_id.as_str(), m))
+        .collect();
 
-    let parent_id = match args.parent.as_deref() {
-        Some(raw) => super::team::resolve_parent_id(&slots, raw)?,
-        None => detect_caller_parent_slot_id(&slots).unwrap_or_else(|| MOSS_ROOT_ID.to_string()),
+    let caller_slot = detect_caller_slot(&slots);
+    let caller_member = caller_slot.and_then(|s| member_map.get(s.slot_id.as_str()).copied());
+
+    let explicit_group = args
+        .group
+        .as_deref()
+        .and_then(|g| sanitize_label(g, MAX_LABEL_CHARS));
+    let cwd_group = super::team::default_group_from_cwd(&cwd.to_string_lossy())
+        .and_then(|g| sanitize_label(&g, MAX_LABEL_CHARS));
+
+    let (parent_id, inherited_group) = match args.parent.as_deref() {
+        Some(raw) => {
+            let resolved = super::team::resolve_parent_id(&slots, raw)?;
+            if resolved != MOSS_ROOT_ID {
+                let parent_enrolled = member_map
+                    .get(resolved.as_str())
+                    .is_some_and(|m| m.enrolled);
+                if !parent_enrolled {
+                    bail!(
+                        "parent session `{raw}` is not enrolled in moss-team; enroll it first or pass `--parent moss`"
+                    );
+                }
+                if let Some(caller) = caller_slot {
+                    if !caller.is_moss() && resolved != caller.slot_id {
+                        let allowed = is_descendant_in_map(&member_map, &caller.slot_id, &resolved);
+                        if !allowed {
+                            bail!(
+                                "pyramid org policy: session `{}` can only attach new sub-sessions under itself, its own subordinates, or `moss` (not `{raw}`)",
+                                caller.name.as_deref().unwrap_or(&caller.slot_id)
+                            );
+                        }
+                    }
+                }
+            }
+            let grp = member_map
+                .get(resolved.as_str())
+                .and_then(|m| m.team_group.clone());
+            (resolved, grp)
+        }
+        None => {
+            if let (Some(caller), Some(cm)) = (caller_slot, caller_member) {
+                if !caller.is_moss()
+                    && cm.enrolled
+                    && same_workspace_or_group(
+                        &caller.cwd,
+                        cwd,
+                        cm.team_group.as_deref(),
+                        explicit_group.as_deref().or(cwd_group.as_deref()),
+                    )
+                {
+                    (caller.slot_id.clone(), cm.team_group.clone())
+                } else {
+                    (MOSS_ROOT_ID.to_string(), None)
+                }
+            } else {
+                (MOSS_ROOT_ID.to_string(), None)
+            }
+        }
     };
 
     let role = args
         .role
         .as_deref()
         .and_then(|r| sanitize_label(r, MAX_LABEL_CHARS));
-    let group = args
-        .group
-        .as_deref()
-        .and_then(|g| sanitize_label(g, MAX_LABEL_CHARS))
-        .or_else(|| {
-            cwd.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|g| sanitize_label(g, MAX_LABEL_CHARS))
-        });
+    let group = explicit_group.or(inherited_group).or(cwd_group);
 
     let mut peers = Vec::new();
     for raw_peer in &args.peers {
@@ -96,10 +152,57 @@ fn resolve_team_launch_plan(
     }))
 }
 
-fn detect_caller_parent_slot_id(slots: &[moss_core::slot::Slot]) -> Option<String> {
+fn is_descendant_in_map(
+    member_map: &std::collections::HashMap<&str, &moss_core::team::TeamMember>,
+    ancestor: &str,
+    candidate: &str,
+) -> bool {
+    let mut cursor = candidate;
+    for _ in 0..64 {
+        let Some(m) = member_map.get(cursor) else {
+            return false;
+        };
+        if !m.enrolled {
+            return false;
+        }
+        let parent = m.effective_parent();
+        if parent == ancestor {
+            return true;
+        }
+        if parent == MOSS_ROOT_ID {
+            return false;
+        }
+        cursor = parent;
+    }
+    false
+}
+
+fn same_workspace_or_group(
+    caller_cwd: &str,
+    target_cwd: &std::path::Path,
+    caller_group: Option<&str>,
+    target_group: Option<&str>,
+) -> bool {
+    let caller_path = std::path::Path::new(caller_cwd);
+    if !caller_cwd.is_empty() {
+        let c_canon = std::fs::canonicalize(caller_path).unwrap_or_else(|_| caller_path.to_path_buf());
+        let t_canon = std::fs::canonicalize(target_cwd).unwrap_or_else(|_| target_cwd.to_path_buf());
+        if t_canon.starts_with(&c_canon) || c_canon.starts_with(&t_canon) {
+            return true;
+        }
+    }
+    if let (Some(cg), Some(tg)) = (caller_group, target_group) {
+        if !cg.is_empty() && cg.eq_ignore_ascii_case(tg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_caller_slot(slots: &[moss_core::slot::Slot]) -> Option<&moss_core::slot::Slot> {
     let probe = super::whoami::probe_current_process();
     if let Some((slot, _)) = super::whoami::resolve_self(slots, &probe, proc::is_alive) {
-        return (!slot.is_moss()).then(|| slot.slot_id.clone());
+        return (!slot.is_moss()).then_some(slot);
     }
     if let Ok(env_id) = std::env::var(moss_core::event::SLOT_ID_ENV) {
         let trimmed = env_id.trim();
@@ -108,7 +211,7 @@ fn detect_caller_parent_slot_id(slots: &[moss_core::slot::Slot]) -> Option<Strin
                 .iter()
                 .find(|s| s.slot_id == trimmed && !s.is_archived() && !s.is_moss())
             {
-                return Some(slot.slot_id.clone());
+                return Some(slot);
             }
         }
     }
@@ -120,7 +223,7 @@ fn detect_caller_parent_slot_id(slots: &[moss_core::slot::Slot]) -> Option<Strin
                     .as_ref()
                     .is_some_and(|t| t.socket == tmux.socket && t.pane_id == tmux.pane_id)
         }) {
-            return Some(slot.slot_id.clone());
+            return Some(slot);
         }
     }
     None

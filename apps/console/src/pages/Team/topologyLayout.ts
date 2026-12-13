@@ -146,9 +146,9 @@ export function colleagueNodeId(uid: string): string {
 }
 
 const GRID_COLUMNS = 4
-const GRID_GAP_X = 26
-const GRID_GAP_Y = 22
-const SECTION_GAP_Y = 52
+const GRID_GAP_X = 32
+const GRID_GAP_Y = 26
+const SECTION_GAP_Y = 72
 const SLACK_WING_GAP_X = 110
 const SLACK_CHANNEL_GAP_X = 28
 const SLACK_COLLEAGUE_GAP_Y = 18
@@ -301,23 +301,6 @@ export function buildTopologyGraph({
   const managedSessions = sortSessions(visibleSessions.filter((s) => s.enrolled))
   const unmanagedSessions = sortSessions(visibleSessions.filter((s) => !s.enrolled))
 
-  const hasVisibleChild = new Set<string>()
-  for (const s of managedSessions) {
-    if (s.parent_slot_id && visibleSlotSet.has(s.parent_slot_id)) {
-      hasVisibleChild.add(s.parent_slot_id)
-    }
-  }
-
-  const directMossLeaves = managedSessions.filter((s) => {
-    const parentVisible = s.parent_slot_id !== null && visibleSlotSet.has(s.parent_slot_id)
-    return !parentVisible && !hasVisibleChild.has(s.slot_id)
-  })
-  const distinctDirectGroups = new Set(directMossLeaves.map((s) => s.team_group?.trim() || '直属编队'))
-  const wrapManagedLeaves =
-    directMossLeaves.length > GRID_COLUMNS ||
-    (directMossLeaves.length >= 3 && distinctDirectGroups.size >= 2)
-  const wrappedManagedSet = new Set(wrapManagedLeaves ? directMossLeaves.map((s) => s.slot_id) : [])
-
   const makeSessionNodeData = (session: TeamSessionNode, id: string): SessionAgentNodeData => {
     const parentSession =
       session.enrolled && session.parent_slot_id
@@ -350,51 +333,7 @@ export function buildTopologyGraph({
     }
   }
 
-  // Place hierarchical managed sessions in Dagre
-  for (const session of managedSessions) {
-    if (wrappedManagedSet.has(session.slot_id)) continue
-    const id = sessionNodeId(session.slot_id)
-    dagreNodes.push({
-      id,
-      type: 'session',
-      data: makeSessionNodeData(session, id),
-    })
-    g.setNode(id, freshDim('session'))
-
-    const parentVisible =
-      session.parent_slot_id !== null && visibleSlotSet.has(session.parent_slot_id)
-    const sourceId = parentVisible ? sessionNodeId(session.parent_slot_id!) : 'moss-kube'
-    g.setEdge(sourceId, id)
-
-    const isBusy = session.status === 'running' && session.busy
-    const strokeColor = isBusy
-      ? 'var(--primary)'
-      : session.status === 'interrupted'
-        ? 'var(--crimson)'
-        : 'var(--border-control)'
-
-    structuralEdges.push({
-      id: `edge:${sourceId}->${id}`,
-      source: sourceId,
-      target: id,
-      sourceHandle: 'bottom',
-      targetHandle: 'top',
-      type: 'smoothstep',
-      animated: isBusy,
-      style: {
-        stroke: strokeColor,
-        strokeWidth: isBusy ? 2 : 1.5,
-      },
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        color: strokeColor,
-        width: 14,
-        height: 14,
-      },
-    })
-  }
-
-  // Compute Dagre coordinates for core vertical org tree
+  // Compute Dagre coordinates for L0 Owner -> L1 moss-kube core spine
   dagre.layout(g)
 
   const nodePosById = new Map<string, { x: number; y: number }>()
@@ -414,63 +353,359 @@ export function buildTopologyGraph({
 
   const mossPos = nodePosById.get('moss-kube') ?? { x: 0, y: 150 }
   const anchorCenterX = mossPos.x + NODE_DIMENSIONS.moss.width / 2
-  let cursorY = mossPos.y + NODE_DIMENSIONS.moss.height
-  let coreMaxX = mossPos.x + NODE_DIMENSIONS.moss.width
-  for (const n of nodes) {
-    const dim = NODE_DIMENSIONS[n.data.kind]
-    cursorY = Math.max(cursorY, n.position.y + dim.height)
-    coreMaxX = Math.max(coreMaxX, n.position.x + dim.width)
+  const mossBottomY = mossPos.y + NODE_DIMENSIONS.moss.height
+  const mossRightX = mossPos.x + NODE_DIMENSIONS.moss.width
+  let cursorY = mossBottomY
+
+  // Precompute Slack right-wing bounds so Project Squads below moss-kube NEVER collide
+  // with Slack channel/colleague cards placed beside moss-kube.
+  const extraSlackEdges: Edge[] = []
+  let slackWingRightBottomY = mossBottomY
+  let slackWingStartX = mossRightX + SLACK_WING_GAP_X
+  const slackColleagueByUid = new Map<string, TeamSlackColleague>()
+  for (const col of data.slack_colleagues) {
+    slackColleagueByUid.set(col.uid, col)
+  }
+  const nonOwnerColleagues = data.slack_colleagues.filter((c) => !c.is_owner)
+  const effectiveSlackChannels: TeamSlackChannel[] = includeSlack
+    ? data.slack_channels.length > 0
+      ? data.slack_channels
+      : nonOwnerColleagues.length > 0
+        ? [
+            {
+              channel_id: 'slack-hub',
+              name: 'Slack 群组协作网',
+              worker_active: false,
+              confidentiality: 'strict',
+              bound_colleague_ids: nonOwnerColleagues.slice(0, 6).map((c) => c.uid),
+            },
+          ]
+        : []
+    : []
+  const slackIsRightWing =
+    includeSlack && effectiveSlackChannels.length > 0 && includeLocal && visibleSessions.length > 0
+
+  if (slackIsRightWing) {
+    const chW = NODE_DIMENSIONS.slackChannel.width
+    const chH = NODE_DIMENSIONS.slackChannel.height
+    const colW = NODE_DIMENSIONS.slackColleague.width
+    const colH = NODE_DIMENSIONS.slackColleague.height
+    const wingStartY = mossPos.y - 46
+    const placedColleagues = new Set<string>()
+
+    effectiveSlackChannels.forEach((ch, chIdx) => {
+      const chId = channelNodeId(ch.channel_id)
+      const chX = slackWingStartX + chIdx * (chW + SLACK_CHANNEL_GAP_X)
+      const chY = wingStartY
+      const matched = checkMatch(chId, [ch.name, ch.channel_id, 'slack', '群组', '守口如瓶'])
+      nodePosById.set(chId, { x: chX, y: chY })
+      slackWingRightBottomY = Math.max(slackWingRightBottomY, chY + chH)
+      nodes.push({
+        id: chId,
+        type: 'slackChannel',
+        position: { x: chX, y: chY },
+        data: {
+          kind: 'slackChannel',
+          channel: ch,
+          colleagueCount: ch.bound_colleague_ids.length,
+          highlighted: matched,
+          dimmed: hasQuery && !matched,
+        },
+      })
+      structuralEdges.push({
+        id: `edge:moss->${chId}`,
+        source: 'moss-kube',
+        target: chId,
+        sourceHandle: 'slack-right',
+        targetHandle: 'left',
+        type: 'smoothstep',
+        animated: ch.worker_active,
+        style: {
+          stroke: 'var(--indigo)',
+          strokeWidth: ch.worker_active ? 1.8 : 1.4,
+          strokeDasharray: '5 4',
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: 'var(--indigo)',
+          width: 13,
+          height: 13,
+        },
+      })
+
+      let colRow = 0
+      for (const uid of ch.bound_colleague_ids) {
+        const colleague = slackColleagueByUid.get(uid)
+        if (!colleague || colleague.is_owner) continue
+        const colId = colleagueNodeId(colleague.uid)
+        if (!placedColleagues.has(colId)) {
+          placedColleagues.add(colId)
+          const colX = chX + Math.round((chW - colW) / 2)
+          const colY = chY + chH + 24 + colRow * (colH + SLACK_COLLEAGUE_GAP_Y)
+          colRow += 1
+          slackWingRightBottomY = Math.max(slackWingRightBottomY, colY + colH)
+          const colMatched = checkMatch(colId, [
+            colleague.name,
+            colleague.uid,
+            colleague.member_kind,
+            colleague.member_kind === 'agent' ? 'agent' : '真人',
+            ...colleague.channels,
+          ])
+          nodePosById.set(colId, { x: colX, y: colY })
+          nodes.push({
+            id: colId,
+            type: 'slackColleague',
+            position: { x: colX, y: colY },
+            data: {
+              kind: 'slackColleague',
+              colleague,
+              highlighted: colMatched,
+              dimmed: hasQuery && !colMatched,
+            },
+          })
+          structuralEdges.push({
+            id: `edge:${chId}->${colId}`,
+            source: chId,
+            target: colId,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            style: {
+              stroke: 'var(--indigo)',
+              strokeWidth: 1.25,
+              strokeDasharray: '4 4',
+              opacity: 0.72,
+            },
+          })
+        } else {
+          extraSlackEdges.push({
+            id: `edge:secondary:${chId}->${colId}`,
+            source: chId,
+            target: colId,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            style: {
+              stroke: 'var(--indigo)',
+              strokeWidth: 1.1,
+              strokeDasharray: '3 5',
+              opacity: 0.45,
+            },
+          })
+        }
+      }
+    })
   }
 
-  // Project-Squad Branching Layer under moss-kube:
-  // Group direct enrolled leaves by `team_group` into horizontal Project Squad frames
-  // (or direct leaf cards for single-member groups), each connected by its own crisp
-  // branching edge straight from moss-kube — zero floating rows, crystal-clear org hierarchy.
-  if (wrapManagedLeaves && directMossLeaves.length > 0) {
+  // Unified Project-Squad Layer under moss-kube:
+  // ALL enrolled sessions (including leaders with nested subordinate trees AND direct leaves)
+  // are grouped by `team_group` into cohesive Project Squad containers arranged horizontally
+  // under moss-kube. Each squad renders its internal pyramid tree(s) cleanly above any
+  // same-group direct leaves, with ZERO edges slicing across cards!
+  if (includeLocal && managedSessions.length > 0) {
     const FLEET_HEADER_H = 50
-    const FLEET_PAD_X = 20
-    const FLEET_PAD_BOTTOM = 20
-    const FLEET_HEADER_GAP = 14
-    const SQUAD_GAP_X = 32
-    const SQUAD_GAP_Y = 30
-    const MAX_ROW_WIDTH = 2160
+    const FLEET_PAD_X = 26
+    const FLEET_PAD_BOTTOM = 24
+    const FLEET_HEADER_GAP = 18
+    const TREE_TO_LEAF_GAP = 48
+    const SQUAD_GAP_X = 44
+    const SQUAD_GAP_Y = 38
+    const MAX_ROW_WIDTH = 2680
     const cardW = NODE_DIMENSIONS.session.width
     const cardH = NODE_DIMENSIONS.session.height
 
+    const defaultSquadName = `${data.moss_kube.name || 'moss-kube'} 直属`
+    const groupOf = (s: TeamSessionNode): string => s.team_group?.trim() || defaultSquadName
+
     const groupsMap = new Map<string, TeamSessionNode[]>()
-    for (const s of directMossLeaves) {
-      const key = s.team_group?.trim() || `${data.moss_kube.name || 'moss-kube'} 直属`
+    for (const s of managedSessions) {
+      const key = groupOf(s)
       const arr = groupsMap.get(key)
       if (arr) arr.push(s)
       else groupsMap.set(key, [s])
     }
 
-    const squads = [...groupsMap.entries()]
-      .map(([groupName, members]) => {
-        const sorted = sortSessions(members)
-        const isSingle = sorted.length === 1
-        const cols = isSingle ? 1 : sorted.length <= 4 ? 2 : sorted.length <= 9 ? 3 : 4
-        const rows = Math.ceil(sorted.length / cols)
-        const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
-        const gridH = rows * cardH + (rows - 1) * GRID_GAP_Y
-        const boxW = isSingle ? cardW : Math.max(360, gridW + FLEET_PAD_X * 2)
-        const boxH = isSingle
-          ? cardH
-          : FLEET_HEADER_H + FLEET_HEADER_GAP + gridH + FLEET_PAD_BOTTOM
-        const busyCount = sorted.filter((s) => s.status === 'running' && s.busy).length
-        const runningCount = sorted.filter((s) => s.status === 'running').length
-        const leaderCount = sorted.filter((s) => (s.org_role ?? '').toLowerCase() === 'leader').length
+    interface BuiltSquadPlacement {
+      session: TeamSessionNode
+      relX: number
+      relY: number
+    }
+
+    interface BuiltSquad {
+      groupName: string
+      members: TeamSessionNode[]
+      isSingle: boolean
+      boxW: number
+      boxH: number
+      busyCount: number
+      runningCount: number
+      leaderCount: number
+      placements: BuiltSquadPlacement[]
+      internalEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }>
+    }
+
+    const crossSquadEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }> = []
+
+    const squads: BuiltSquad[] = [...groupsMap.entries()]
+      .map(([groupName, rawMembers]) => {
+        const members = sortSessions(rawMembers)
+        const squadSlotSet = new Set(members.map((m) => m.slot_id))
+        const isSingle = members.length === 1
+
+        // Identify in-group hierarchy edges vs cross-squad edges
+        const inGroupParent = new Map<string, string>()
+        const hasInGroupChild = new Set<string>()
+        const internalEdges: BuiltSquad['internalEdges'] = []
+
+        for (const m of members) {
+          if (m.parent_slot_id && visibleSlotSet.has(m.parent_slot_id)) {
+            if (squadSlotSet.has(m.parent_slot_id)) {
+              inGroupParent.set(m.slot_id, m.parent_slot_id)
+              hasInGroupChild.add(m.parent_slot_id)
+              internalEdges.push({ sourceSlot: m.parent_slot_id, targetSlot: m.slot_id, child: m })
+            } else {
+              crossSquadEdges.push({ sourceSlot: m.parent_slot_id, targetSlot: m.slot_id, child: m })
+            }
+          }
+        }
+
+        const treeMembers = members.filter(
+          (m) => inGroupParent.has(m.slot_id) || hasInGroupChild.has(m.slot_id),
+        )
+        const leafMembers = members.filter(
+          (m) => !inGroupParent.has(m.slot_id) && !hasInGroupChild.has(m.slot_id),
+        )
+
+        const busyCount = members.filter((s) => s.status === 'running' && s.busy).length
+        const runningCount = members.filter((s) => s.status === 'running').length
+        const leaderCount = members.filter(
+          (s) => (s.org_role ?? '').toLowerCase() === 'leader',
+        ).length
+
+        if (isSingle) {
+          return {
+            groupName,
+            members,
+            isSingle: true,
+            boxW: cardW,
+            boxH: cardH,
+            busyCount,
+            runningCount,
+            leaderCount,
+            placements: [{ session: members[0]!, relX: 0, relY: 0 }],
+            internalEdges,
+          }
+        }
+
+        // 1. Lay out internal pyramid tree(s) with a local Dagre TB graph
+        const treeCoords = new Map<string, { x: number; y: number }>()
+        let treeW = 0
+        let treeH = 0
+        if (treeMembers.length > 0) {
+          const sub = new dagre.graphlib.Graph({ compound: false })
+          sub.setDefaultEdgeLabel(() => ({}))
+          sub.setGraph({
+            rankdir: 'TB',
+            nodesep: 42,
+            ranksep: 74,
+            edgesep: 26,
+            marginx: 0,
+            marginy: 0,
+          })
+          for (const tm of treeMembers) {
+            sub.setNode(tm.slot_id, freshDim('session'))
+          }
+          for (const edge of internalEdges) {
+            sub.setEdge(edge.sourceSlot, edge.targetSlot)
+          }
+          dagre.layout(sub)
+
+          let minX = Infinity
+          let minY = Infinity
+          let maxX = -Infinity
+          let maxY = -Infinity
+          for (const tm of treeMembers) {
+            const p = sub.node(tm.slot_id) as { x?: number; y?: number } | undefined
+            const x = Math.round((p?.x ?? 0) - cardW / 2)
+            const y = Math.round((p?.y ?? 0) - cardH / 2)
+            treeCoords.set(tm.slot_id, { x, y })
+            minX = Math.min(minX, x)
+            minY = Math.min(minY, y)
+            maxX = Math.max(maxX, x + cardW)
+            maxY = Math.max(maxY, y + cardH)
+          }
+          for (const tm of treeMembers) {
+            const c = treeCoords.get(tm.slot_id)!
+            treeCoords.set(tm.slot_id, { x: c.x - minX, y: c.y - minY })
+          }
+          treeW = Math.max(cardW, maxX - minX)
+          treeH = Math.max(cardH, maxY - minY)
+        }
+
+        // 2. Lay out same-group direct leaf members in a balanced grid below tree(s)
+        let leafW = 0
+        let leafH = 0
+        let leafCols = 1
+        if (leafMembers.length > 0) {
+          if (treeW > 0) {
+            const fitCols = Math.max(
+              2,
+              Math.min(4, Math.floor((treeW + GRID_GAP_X) / (cardW + GRID_GAP_X))),
+            )
+            leafCols = Math.min(leafMembers.length, Math.max(3, fitCols))
+          } else {
+            leafCols = leafMembers.length <= 4 ? 2 : leafMembers.length <= 9 ? 3 : 4
+            leafCols = Math.min(leafCols, leafMembers.length)
+          }
+          const leafRows = Math.ceil(leafMembers.length / leafCols)
+          leafW = leafCols * cardW + (leafCols - 1) * GRID_GAP_X
+          leafH = leafRows * cardH + (leafRows - 1) * GRID_GAP_Y
+        }
+
+        const innerW = Math.max(treeW, leafW)
+        const innerH =
+          (treeH > 0 ? treeH : 0) +
+          (treeH > 0 && leafH > 0 ? TREE_TO_LEAF_GAP : 0) +
+          (leafH > 0 ? leafH : 0)
+        const boxW = Math.max(380, innerW + FLEET_PAD_X * 2)
+        const boxH = FLEET_HEADER_H + FLEET_HEADER_GAP + innerH + FLEET_PAD_BOTTOM
+
+        const placements: BuiltSquadPlacement[] = []
+        const treeStartX = Math.round((boxW - treeW) / 2)
+        const treeStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
+        for (const tm of treeMembers) {
+          const c = treeCoords.get(tm.slot_id)!
+          placements.push({
+            session: tm,
+            relX: treeStartX + c.x,
+            relY: treeStartY + c.y,
+          })
+        }
+
+        const leafStartX = Math.round((boxW - leafW) / 2)
+        const leafStartY =
+          treeStartY + (treeH > 0 ? treeH + TREE_TO_LEAF_GAP : 0)
+        leafMembers.forEach((lm, idx) => {
+          const col = idx % leafCols
+          const r = Math.floor(idx / leafCols)
+          placements.push({
+            session: lm,
+            relX: leafStartX + col * (cardW + GRID_GAP_X),
+            relY: leafStartY + r * (cardH + GRID_GAP_Y),
+          })
+        })
+
         return {
           groupName,
-          members: sorted,
-          isSingle,
-          cols,
-          gridW,
+          members,
+          isSingle: false,
           boxW,
           boxH,
           busyCount,
           runningCount,
           leaderCount,
+          placements,
+          internalEdges,
         }
       })
       .sort((a, b) => {
@@ -479,9 +714,9 @@ export function buildTopologyGraph({
         return a.groupName.localeCompare(b.groupName)
       })
 
-    // Partition squads into balanced horizontal rows (usually 1 single crisp tier!)
-    const squadRows: typeof squads[] = []
-    let currentRow: typeof squads = []
+    // Partition squads into balanced horizontal rows
+    const squadRows: BuiltSquad[][] = []
+    let currentRow: BuiltSquad[] = []
     let currentWidth = 0
     for (const sq of squads) {
       const addedW = currentRow.length === 0 ? sq.boxW : SQUAD_GAP_X + sq.boxW
@@ -496,7 +731,19 @@ export function buildTopologyGraph({
     }
     if (currentRow.length > 0) squadRows.push(currentRow)
 
-    let rowTopY = cursorY + SECTION_GAP_Y
+    // Ensure the first squad row clears the right-side Slack wing if they overlap horizontally
+    const firstRowTotalW =
+      squadRows.length > 0
+        ? squadRows[0]!.reduce((sum, sq) => sum + sq.boxW, 0) +
+          Math.max(0, squadRows[0]!.length - 1) * SQUAD_GAP_X
+        : 0
+    const firstRowRightX = anchorCenterX + firstRowTotalW / 2
+    const minRowTopY =
+      slackIsRightWing && firstRowRightX > slackWingStartX - 24
+        ? Math.max(cursorY + SECTION_GAP_Y + 14, slackWingRightBottomY + 36)
+        : cursorY + SECTION_GAP_Y + 14
+
+    let rowTopY = minRowTopY
     for (const row of squadRows) {
       const totalRowW =
         row.reduce((sum, sq) => sum + sq.boxW, 0) + Math.max(0, row.length - 1) * SQUAD_GAP_X
@@ -569,6 +816,7 @@ export function buildTopologyGraph({
             sourceHandle: 'bottom',
             targetHandle: 'top',
             type: 'smoothstep',
+            pathOptions: { borderRadius: 14, offset: 28 },
             animated: anyBusy,
             style: {
               stroke: anyBusy ? 'var(--primary)' : 'var(--moss)',
@@ -580,27 +828,53 @@ export function buildTopologyGraph({
               width: 14,
               height: 14,
             },
-          })
+          } as Edge)
 
-          const innerStartX = Math.round((sq.boxW - sq.gridW) / 2)
-          const innerStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
-          sq.members.forEach((session, idx) => {
-            const col = idx % sq.cols
-            const r = Math.floor(idx / sq.cols)
-            const relX = innerStartX + col * (cardW + GRID_GAP_X)
-            const relY = innerStartY + r * (cardH + GRID_GAP_Y)
-            const id = sessionNodeId(session.slot_id)
-            nodePosById.set(id, { x: xCursor + relX, y: rowTopY + relY })
+          for (const p of sq.placements) {
+            const id = sessionNodeId(p.session.slot_id)
+            nodePosById.set(id, { x: xCursor + p.relX, y: rowTopY + p.relY })
             nodes.push({
               id,
               type: 'session',
               parentId: fleetId,
               extent: 'parent',
               zIndex: 10,
-              position: { x: relX, y: relY },
-              data: makeSessionNodeData(session, id),
+              position: { x: p.relX, y: p.relY },
+              data: makeSessionNodeData(p.session, id),
             })
-          })
+          }
+
+          for (const edge of sq.internalEdges) {
+            const srcId = sessionNodeId(edge.sourceSlot)
+            const dstId = sessionNodeId(edge.targetSlot)
+            const isBusy = edge.child.status === 'running' && edge.child.busy
+            const strokeColor = isBusy
+              ? 'var(--primary)'
+              : edge.child.status === 'interrupted'
+                ? 'var(--crimson)'
+                : 'var(--moss)'
+            structuralEdges.push({
+              id: `edge:${srcId}->${dstId}`,
+              source: srcId,
+              target: dstId,
+              sourceHandle: 'bottom',
+              targetHandle: 'top',
+              type: 'smoothstep',
+              pathOptions: { borderRadius: 12, offset: 26 },
+              zIndex: 15,
+              animated: isBusy,
+              style: {
+                stroke: strokeColor,
+                strokeWidth: isBusy ? 2 : 1.6,
+              },
+              markerEnd: {
+                type: MarkerType.ArrowClosed,
+                color: strokeColor,
+                width: 13,
+                height: 13,
+              },
+            } as Edge)
+          }
         }
 
         xCursor += sq.boxW + SQUAD_GAP_X
@@ -608,6 +882,32 @@ export function buildTopologyGraph({
       }
       cursorY = rowTopY + rowMaxH
       rowTopY = cursorY + SQUAD_GAP_Y
+    }
+
+    // Cross-squad reporting edges (rare case where a session reports to a leader in another group)
+    for (const edge of crossSquadEdges) {
+      const srcId = sessionNodeId(edge.sourceSlot)
+      const dstId = sessionNodeId(edge.targetSlot)
+      structuralEdges.push({
+        id: `edge:cross:${srcId}->${dstId}`,
+        source: srcId,
+        target: dstId,
+        sourceHandle: 'bottom',
+        targetHandle: 'top',
+        type: 'smoothstep',
+        zIndex: 16,
+        style: {
+          stroke: 'var(--primary)',
+          strokeWidth: 1.5,
+          strokeDasharray: '5 4',
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: 'var(--primary)',
+          width: 13,
+          height: 13,
+        },
+      })
     }
   }
 
@@ -675,152 +975,119 @@ export function buildTopologyGraph({
     cursorY = poolY + boxH
   }
 
-  // Slack Collaboration Wing: placed cleanly to the RIGHT of moss-kube when local sessions
-  // are visible (zero edge crossings!), or centered directly beneath moss-kube in `slack`-only mode.
-  const extraSlackEdges: Edge[] = []
-  if (includeSlack) {
-    const colleagueByUid = new Map<string, TeamSlackColleague>()
-    for (const col of data.slack_colleagues) {
-      colleagueByUid.set(col.uid, col)
-    }
-
-    const nonOwnerColleagues = data.slack_colleagues.filter((c) => !c.is_owner)
-    const effectiveChannels: TeamSlackChannel[] =
-      data.slack_channels.length > 0
-        ? data.slack_channels
-        : nonOwnerColleagues.length > 0
-          ? [
-              {
-                channel_id: 'slack-hub',
-                name: 'Slack 群组协作网',
-                worker_active: false,
-                confidentiality: 'strict',
-                bound_colleague_ids: nonOwnerColleagues.slice(0, 6).map((c) => c.uid),
-              },
-            ]
-          : []
-
-    if (effectiveChannels.length > 0) {
-      const chW = NODE_DIMENSIONS.slackChannel.width
-      const chH = NODE_DIMENSIONS.slackChannel.height
-      const colW = NODE_DIMENSIONS.slackColleague.width
-      const colH = NODE_DIMENSIONS.slackColleague.height
-      const isRightWing = includeLocal && visibleSessions.length > 0
-
-      const wingStartX = isRightWing
-        ? coreMaxX + SLACK_WING_GAP_X
-        : Math.round(
-            anchorCenterX -
-              (effectiveChannels.length * chW +
-                Math.max(0, effectiveChannels.length - 1) * SLACK_CHANNEL_GAP_X) /
-                2,
-          )
-      const wingStartY = isRightWing ? mossPos.y - 54 : cursorY + SECTION_GAP_Y
-
-      const placedColleagues = new Set<string>()
-      effectiveChannels.forEach((ch, chIdx) => {
-        const chId = channelNodeId(ch.channel_id)
-        const chX = wingStartX + chIdx * (chW + SLACK_CHANNEL_GAP_X)
-        const chY = wingStartY
-        const matched = checkMatch(chId, [ch.name, ch.channel_id, 'slack', '群组', '守口如瓶'])
-        nodePosById.set(chId, { x: chX, y: chY })
-        nodes.push({
-          id: chId,
-          type: 'slackChannel',
-          position: { x: chX, y: chY },
-          data: {
-            kind: 'slackChannel',
-            channel: ch,
-            colleagueCount: ch.bound_colleague_ids.length,
-            highlighted: matched,
-            dimmed: hasQuery && !matched,
-          },
-        })
-
-        structuralEdges.push({
-          id: `edge:moss->${chId}`,
-          source: 'moss-kube',
-          target: chId,
-          sourceHandle: isRightWing ? 'slack-right' : 'bottom',
-          targetHandle: isRightWing ? 'left' : 'top',
-          type: 'smoothstep',
-          animated: ch.worker_active,
-          style: {
-            stroke: 'var(--indigo)',
-            strokeWidth: ch.worker_active ? 1.8 : 1.4,
-            strokeDasharray: '5 4',
-          },
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-            color: 'var(--indigo)',
-            width: 13,
-            height: 13,
-          },
-        })
-
-        let colRow = 0
-        for (const uid of ch.bound_colleague_ids) {
-          const colleague = colleagueByUid.get(uid)
-          if (!colleague || colleague.is_owner) continue
-          const colId = colleagueNodeId(colleague.uid)
-
-          if (!placedColleagues.has(colId)) {
-            placedColleagues.add(colId)
-            const colX = chX + Math.round((chW - colW) / 2)
-            const colY = chY + chH + 28 + colRow * (colH + SLACK_COLLEAGUE_GAP_Y)
-            colRow += 1
-            const colMatched = checkMatch(colId, [
-              colleague.name,
-              colleague.uid,
-              colleague.member_kind,
-              colleague.member_kind === 'agent' ? 'agent' : '真人',
-              ...colleague.channels,
-            ])
-            nodePosById.set(colId, { x: colX, y: colY })
-            nodes.push({
-              id: colId,
-              type: 'slackColleague',
-              position: { x: colX, y: colY },
-              data: {
-                kind: 'slackColleague',
-                colleague,
-                highlighted: colMatched,
-                dimmed: hasQuery && !colMatched,
-              },
-            })
-            structuralEdges.push({
-              id: `edge:${chId}->${colId}`,
-              source: chId,
-              target: colId,
-              sourceHandle: 'bottom',
-              targetHandle: 'top',
-              type: 'smoothstep',
-              style: {
-                stroke: 'var(--indigo)',
-                strokeWidth: 1.25,
-                strokeDasharray: '4 4',
-                opacity: 0.72,
-              },
-            })
-          } else {
-            extraSlackEdges.push({
-              id: `edge:secondary:${chId}->${colId}`,
-              source: chId,
-              target: colId,
-              sourceHandle: 'bottom',
-              targetHandle: 'top',
-              type: 'smoothstep',
-              style: {
-                stroke: 'var(--indigo)',
-                strokeWidth: 1.1,
-                strokeDasharray: '3 5',
-                opacity: 0.45,
-              },
-            })
-          }
-        }
+  // Slack Collaboration Bottom Placement (ONLY when in `slack`-only scope or no local sessions)
+  if (includeSlack && !slackIsRightWing && effectiveSlackChannels.length > 0) {
+    const chW = NODE_DIMENSIONS.slackChannel.width
+    const chH = NODE_DIMENSIONS.slackChannel.height
+    const colW = NODE_DIMENSIONS.slackColleague.width
+    const colH = NODE_DIMENSIONS.slackColleague.height
+    const wingStartX = Math.round(
+      anchorCenterX -
+        (effectiveSlackChannels.length * chW +
+          Math.max(0, effectiveSlackChannels.length - 1) * SLACK_CHANNEL_GAP_X) /
+          2,
+    )
+    const wingStartY = cursorY + SECTION_GAP_Y
+    const placedColleagues = new Set<string>()
+    effectiveSlackChannels.forEach((ch, chIdx) => {
+      const chId = channelNodeId(ch.channel_id)
+      const chX = wingStartX + chIdx * (chW + SLACK_CHANNEL_GAP_X)
+      const chY = wingStartY
+      const matched = checkMatch(chId, [ch.name, ch.channel_id, 'slack', '群组', '守口如瓶'])
+      nodePosById.set(chId, { x: chX, y: chY })
+      nodes.push({
+        id: chId,
+        type: 'slackChannel',
+        position: { x: chX, y: chY },
+        data: {
+          kind: 'slackChannel',
+          channel: ch,
+          colleagueCount: ch.bound_colleague_ids.length,
+          highlighted: matched,
+          dimmed: hasQuery && !matched,
+        },
       })
-    }
+      structuralEdges.push({
+        id: `edge:moss->${chId}`,
+        source: 'moss-kube',
+        target: chId,
+        sourceHandle: 'bottom',
+        targetHandle: 'top',
+        type: 'smoothstep',
+        animated: ch.worker_active,
+        style: {
+          stroke: 'var(--indigo)',
+          strokeWidth: ch.worker_active ? 1.8 : 1.4,
+          strokeDasharray: '5 4',
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: 'var(--indigo)',
+          width: 13,
+          height: 13,
+        },
+      })
+      let colRow = 0
+      for (const uid of ch.bound_colleague_ids) {
+        const colleague = slackColleagueByUid.get(uid)
+        if (!colleague || colleague.is_owner) continue
+        const colId = colleagueNodeId(colleague.uid)
+        if (!placedColleagues.has(colId)) {
+          placedColleagues.add(colId)
+          const colX = chX + Math.round((chW - colW) / 2)
+          const colY = chY + chH + 28 + colRow * (colH + SLACK_COLLEAGUE_GAP_Y)
+          colRow += 1
+          const colMatched = checkMatch(colId, [
+            colleague.name,
+            colleague.uid,
+            colleague.member_kind,
+            colleague.member_kind === 'agent' ? 'agent' : '真人',
+            ...colleague.channels,
+          ])
+          nodePosById.set(colId, { x: colX, y: colY })
+          nodes.push({
+            id: colId,
+            type: 'slackColleague',
+            position: { x: colX, y: colY },
+            data: {
+              kind: 'slackColleague',
+              colleague,
+              highlighted: colMatched,
+              dimmed: hasQuery && !colMatched,
+            },
+          })
+          structuralEdges.push({
+            id: `edge:${chId}->${colId}`,
+            source: chId,
+            target: colId,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            style: {
+              stroke: 'var(--indigo)',
+              strokeWidth: 1.25,
+              strokeDasharray: '4 4',
+              opacity: 0.72,
+            },
+          })
+        } else {
+          extraSlackEdges.push({
+            id: `edge:secondary:${chId}->${colId}`,
+            source: chId,
+            target: colId,
+            sourceHandle: 'bottom',
+            targetHandle: 'top',
+            type: 'smoothstep',
+            style: {
+              stroke: 'var(--indigo)',
+              strokeWidth: 1.1,
+              strokeDasharray: '3 5',
+              opacity: 0.45,
+            },
+          })
+        }
+      }
+    })
   }
 
   // Lateral peer collaboration links (excluded from Dagre so hierarchy stays crisp)
@@ -835,6 +1102,16 @@ export function buildTopologyGraph({
       if (seenPairs.has(pairKey)) continue
       seenPairs.add(pairKey)
 
+      const fromSession = sessionBySlot.get(link.from_slot_id)
+      const toSession = sessionBySlot.get(link.to_slot_id)
+      // Avoid drawing a cluttered lateral edge directly on top of a direct parent-child edge
+      if (
+        fromSession?.parent_slot_id === link.to_slot_id ||
+        toSession?.parent_slot_id === link.from_slot_id
+      ) {
+        continue
+      }
+
       const fromId = sessionNodeId(link.from_slot_id)
       const toId = sessionNodeId(link.to_slot_id)
       const fromPos = nodePosById.get(fromId)
@@ -847,7 +1124,9 @@ export function buildTopologyGraph({
         target: leftToRight ? toId : fromId,
         sourceHandle: 'peer-right',
         targetHandle: 'peer-left',
-        type: 'default',
+        type: 'smoothstep',
+        pathOptions: { borderRadius: 14, offset: 22 },
+        zIndex: 18,
         label: link.note ? link.note : link.kind === 'collaborates_with' ? '协作' : '平级',
         labelStyle: {
           fill: 'var(--indigo-ink)',
@@ -866,7 +1145,7 @@ export function buildTopologyGraph({
           strokeWidth: 1.6,
           strokeDasharray: '6 4',
         },
-      })
+      } as Edge)
     }
   }
 

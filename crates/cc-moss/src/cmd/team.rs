@@ -9,9 +9,10 @@ use moss_core::brain::contacts::list_contacts;
 use moss_core::brain::scope::CallerScope;
 use moss_core::config::Config;
 use moss_core::event::SLOT_ID_ENV;
+use moss_core::moss::inbox;
 use moss_core::proactive::read_workers_status;
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, Slot, Status};
+use moss_core::slot::{now_ms, rfc3339, Slot, Status};
 use moss_core::team::{LinkKind, OrgCharterContext, OrgRelationSummary, TeamMember, MOSS_ROOT_ID};
 use moss_core::{moss, proc, store_dir};
 use serde::Serialize;
@@ -185,8 +186,41 @@ fn slot_display_name(slot: &Slot) -> String {
         })
 }
 
-fn default_group_from_cwd(cwd: &str) -> Option<String> {
-    Path::new(cwd)
+/// Derive the default project/squad `team_group` from a session's working directory,
+/// resolving git linked worktrees back to their main repository folder so ephemeral
+/// worktree names (e.g. `.worktrees/card-215`, `.claude/worktrees/97-t7.1`) never
+/// pollute the project squad roster.
+pub fn default_group_from_cwd(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(wt) = moss_core::worktree::of(trimmed) {
+        if let Some(name) = Path::new(&wt.repo)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+    }
+    // Lexical fallback for deleted or unmounted worktree paths such as
+    // `<repo>/.worktrees/<branch>`, `<repo>/.claude/worktrees/<branch>`, or `<repo>/worktrees/<branch>`.
+    let normalized = trimmed.replace('\\', "/");
+    for marker in ["/.claude/worktrees/", "/.worktrees/", "/worktrees/"] {
+        if let Some((prefix, _)) = normalized.split_once(marker) {
+            if let Some(name) = Path::new(prefix)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::trim)
@@ -775,6 +809,19 @@ pub enum Action {
         session: String,
         role: String,
     },
+    Group {
+        session: String,
+        group: String,
+    },
+    Transfer {
+        session: String,
+        to: String,
+        reason: Option<String>,
+    },
+    Sync {
+        session: String,
+        force: bool,
+    },
     Link {
         session_a: String,
         session_b: String,
@@ -806,6 +853,13 @@ pub fn run(action: Action) -> Result<()> {
         Action::Unenroll { session } => run_unenroll(&session),
         Action::Parent { session, parent } => run_parent(&session, &parent),
         Action::Role { session, role } => run_role(&session, &role),
+        Action::Group { session, group } => run_group(&session, &group),
+        Action::Transfer {
+            session,
+            to,
+            reason,
+        } => run_transfer(&session, &to, reason.as_deref()),
+        Action::Sync { session, force } => run_sync(&session, force),
         Action::Link {
             session_a,
             session_b,
@@ -1117,6 +1171,295 @@ fn print_whoami_unmanaged(json_out: bool) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- Pyramid Authority & Live Sync
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerAuthority {
+    /// Local human terminal (not inside any managed session) or internal daemon/web call.
+    Owner,
+    /// Running inside Moss's own process; must route mutations via `cc-moss moss act team-*`.
+    Moss,
+    /// Running inside a managed session; strictly limited to its own descendant subtree.
+    Session {
+        slot_id: String,
+        name: String,
+        enrolled: bool,
+    },
+}
+
+fn detect_caller_authority(registry: &Registry, slots: &[Slot]) -> CallerAuthority {
+    if std::env::var(moss::ROLE_ENV).ok().as_deref() == Some(moss::ROLE) {
+        return CallerAuthority::Moss;
+    }
+    let Some(slot) = resolve_calling_slot(slots) else {
+        return CallerAuthority::Owner;
+    };
+    if slot.is_moss() {
+        return CallerAuthority::Moss;
+    }
+    let enrolled = registry
+        .team_member(&slot.slot_id)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.enrolled);
+    CallerAuthority::Session {
+        slot_id: slot.slot_id.clone(),
+        name: slot_display_name(slot),
+        enrolled,
+    }
+}
+
+fn ensure_can_enroll_or_unenroll(auth: &CallerAuthority, action: &str) -> Result<()> {
+    match auth {
+        CallerAuthority::Owner => Ok(()),
+        CallerAuthority::Moss => bail!(tr!(
+            format!(
+                "Moss cannot write team records directly; use `cc-moss moss act team-{action} ... --wait`"
+            ),
+            format!(
+                "Moss 不能直接修改组织库，请改用 `cc-moss moss act team-{action} ... --wait`"
+            )
+        )),
+        CallerAuthority::Session { name, .. } => bail!(tr!(
+            format!(
+                "pyramid org policy: session `{name}` cannot `{action}` unmanaged sessions; only Owner or moss-kube may enroll/unenroll sessions"
+            ),
+            format!(
+                "金字塔组织权限限制：会话 `{name}` 无权执行 `{action}`；仅 Owner 或 moss-kube 主脑可收编或移出游离会话，如需收编请向主脑申请"
+            )
+        )),
+    }
+}
+
+fn ensure_can_manage_target(
+    auth: &CallerAuthority,
+    registry: &Registry,
+    target_slot_id: &str,
+    target_name: &str,
+    act_hint: &str,
+) -> Result<()> {
+    match auth {
+        CallerAuthority::Owner => Ok(()),
+        CallerAuthority::Moss => bail!(tr!(
+            format!(
+                "Moss cannot write team records directly; use `cc-moss moss act {act_hint} ... --wait`"
+            ),
+            format!(
+                "Moss 不能直接修改组织库，请改用 `cc-moss moss act {act_hint} ... --wait`"
+            )
+        )),
+        CallerAuthority::Session {
+            slot_id,
+            name,
+            enrolled,
+        } => {
+            if !enrolled {
+                bail!(tr!(
+                    format!("session `{name}` is not enrolled and cannot manage org hierarchy"),
+                    format!("会话 `{name}` 尚未入编，无权调整组织架构")
+                ));
+            }
+            if slot_id == target_slot_id {
+                bail!(tr!(
+                    format!("pyramid org policy: `{name}` cannot modify its own org placement; ask your superior"),
+                    format!("金字塔组织权限限制：`{name}` 不能修改自身的组织定位，请向你的直属上级申请")
+                ));
+            }
+            if !registry.team_is_descendant(slot_id, target_slot_id)? {
+                bail!(tr!(
+                    format!(
+                        "pyramid org policy: `{name}` can only manage its own subordinates (not `{target_name}`)"
+                    ),
+                    format!(
+                        "金字塔组织权限限制：`{name}` 仅可管理自己的下级会话，无权调整 `{target_name}`"
+                    )
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ensure_can_reparent(
+    auth: &CallerAuthority,
+    registry: &Registry,
+    target_slot_id: &str,
+    target_name: &str,
+    new_parent_id: &str,
+    new_parent_label: &str,
+) -> Result<()> {
+    ensure_can_manage_target(auth, registry, target_slot_id, target_name, "team-parent")?;
+    if let CallerAuthority::Session { slot_id, name, .. } = auth {
+        if new_parent_id == MOSS_ROOT_ID || !registry.team_is_in_subtree(slot_id, new_parent_id)? {
+            bail!(tr!(
+                format!(
+                    "pyramid org policy: `{name}` cannot move `{target_name}` outside its subtree to `{new_parent_label}`; request a transfer via `cc-moss team transfer {target_name} --to {new_parent_label} --reason \"...\"`"
+                ),
+                format!(
+                    "金字塔组织权限限制：`{name}` 不能直接将下级 `{target_name}` 挂到子树外的 `{new_parent_label}`；请执行 `cc-moss team transfer {target_name} --to {new_parent_label} --reason \"...\"` 向你的直属上级发起转交申请"
+                )
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_can_manage_link(
+    auth: &CallerAuthority,
+    registry: &Registry,
+    slot_a: &Slot,
+    slot_b: &Slot,
+    act_hint: &str,
+) -> Result<()> {
+    match auth {
+        CallerAuthority::Owner => Ok(()),
+        CallerAuthority::Moss => bail!(tr!(
+            format!(
+                "Moss cannot write team records directly; use `cc-moss moss act {act_hint} ... --wait`"
+            ),
+            format!(
+                "Moss 不能直接修改组织库，请改用 `cc-moss moss act {act_hint} ... --wait`"
+            )
+        )),
+        CallerAuthority::Session {
+            slot_id,
+            name,
+            enrolled,
+        } => {
+            if !enrolled {
+                bail!(tr!(
+                    format!("session `{name}` is not enrolled and cannot manage peer links"),
+                    format!("会话 `{name}` 尚未入编，无权管理协作连线")
+                ));
+            }
+            let a_in = registry.team_is_in_subtree(slot_id, &slot_a.slot_id)?;
+            let b_in = registry.team_is_in_subtree(slot_id, &slot_b.slot_id)?;
+            if !a_in || !b_in {
+                bail!(tr!(
+                    format!(
+                        "pyramid org policy: `{name}` can only manage links within its own subtree (ask your superior for cross-branch links)"
+                    ),
+                    format!(
+                        "金字塔组织权限限制：`{name}` 仅可在自己子树内部建立或移除协作连线；跨支线连线请向你的直属上级申请"
+                    )
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Synced,
+    AlreadySynced,
+    SkippedBusy,
+    SkippedAttention,
+    SkippedNotRunning,
+    SkippedUnenrolled,
+    Failed(String),
+}
+
+impl SyncOutcome {
+    pub fn as_code(&self) -> &'static str {
+        match self {
+            SyncOutcome::Synced => "synced",
+            SyncOutcome::AlreadySynced => "already_synced",
+            SyncOutcome::SkippedBusy => "busy",
+            SyncOutcome::SkippedAttention => "waiting_attention",
+            SyncOutcome::SkippedNotRunning => "not_running",
+            SyncOutcome::SkippedUnenrolled => "unenrolled",
+            SyncOutcome::Failed(_) => "failed",
+        }
+    }
+
+    pub fn is_synced(&self) -> bool {
+        matches!(self, SyncOutcome::Synced)
+    }
+
+    pub fn describe_zh(&self) -> String {
+        match self {
+            SyncOutcome::Synced => "已即时推送组织同步，目标会话将立即加载最新任命书".to_string(),
+            SyncOutcome::AlreadySynced => "该会话已同步至最新组织版本".to_string(),
+            SyncOutcome::SkippedBusy => {
+                "会话正在忙碌中，待本轮结束后的下一轮对话将自动注入最新任命书".to_string()
+            }
+            SyncOutcome::SkippedAttention => {
+                "会话正在等待人工确认，避免打断；确认后下轮对话将自动注入".to_string()
+            }
+            SyncOutcome::SkippedNotRunning => {
+                "会话当前未运行，恢复或下次对话时将自动注入最新任命书".to_string()
+            }
+            SyncOutcome::SkippedUnenrolled => "会话尚未入编，无需同步任命书".to_string(),
+            SyncOutcome::Failed(e) => format!("推送同步失败（下次对话仍会自动注入）：{e}"),
+        }
+    }
+}
+
+/// Immediately deliver a lightweight sync cue into an idle running session so its
+/// Claude/AGY hook fires right away, injecting the latest `[moss-team 组织任命书]`
+/// and advancing `injected_rev` to `org_rev`.
+///
+/// Never interrupts busy sessions, sessions awaiting user attention, or non-running slots.
+pub fn sync_charter_if_idle(
+    state_dir: &Path,
+    registry: &Registry,
+    slot: &Slot,
+    force: bool,
+) -> SyncOutcome {
+    if slot.is_moss() {
+        return SyncOutcome::SkippedUnenrolled;
+    }
+    let Some(member) = registry.team_member(&slot.slot_id).ok().flatten() else {
+        return SyncOutcome::SkippedUnenrolled;
+    };
+    if !member.enrolled {
+        return SyncOutcome::SkippedUnenrolled;
+    }
+    if !force && !member.needs_injection() {
+        return SyncOutcome::AlreadySynced;
+    }
+    if crate::reconcile::slot_effective_status(slot) != Status::Running {
+        return SyncOutcome::SkippedNotRunning;
+    }
+    if slot.busy {
+        return SyncOutcome::SkippedBusy;
+    }
+    if slot.attention.is_some() {
+        return SyncOutcome::SkippedAttention;
+    }
+    if slot.resolved_host_handle().is_none() {
+        return SyncOutcome::SkippedNotRunning;
+    }
+    let slots = registry.slots().unwrap_or_default();
+    let parent_label = match member.effective_parent() {
+        MOSS_ROOT_ID => {
+            let home = moss::home_dir(state_dir);
+            resolve_bot_display_name(state_dir, &home, None)
+        }
+        pid => slots
+            .iter()
+            .find(|s| s.slot_id == pid)
+            .map(slot_display_name)
+            .unwrap_or_else(|| pid.to_string()),
+    };
+    let role_label = member.org_role.as_deref().unwrap_or("执行成员");
+    let cue = tr!(
+        format!(
+            "[moss-team sync · rev {}] Your org charter was updated (superior: {} · role: {}). Acknowledge briefly with \"ok\" and take no other action.",
+            member.org_rev, parent_label, role_label
+        ),
+        format!(
+            "[moss-team 同步 · rev {}] 你的组织关系已更新（上级：{} · 角色：{}）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。",
+            member.org_rev, parent_label, role_label
+        )
+    );
+    match super::send::send_to_slot(state_dir, slot, &cue) {
+        Ok(()) => SyncOutcome::Synced,
+        Err(e) => SyncOutcome::Failed(format!("{e:#}")),
+    }
+}
+
 fn run_enroll(
     session: &str,
     parent: Option<&str>,
@@ -1126,6 +1469,9 @@ fn run_enroll(
 ) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
+    ensure_can_enroll_or_unenroll(&auth, "enroll")?;
+
     let slot = resolve_slot_by_ref(&slots, session)?;
     if slot.is_moss() {
         bail!(tr!(
@@ -1147,47 +1493,38 @@ fn run_enroll(
         eff_group.as_deref(),
         now_ms(),
     )?;
+    let sync = sync_charter_if_idle(&store_dir::state_dir(), &registry, slot, notify);
     let name = slot_display_name(slot);
     println!(
         "{}",
         tr!(
             format!(
-                "Enrolled `{name}` under `{}` (role: {}, group: {}, rev {}).",
+                "Enrolled `{name}` under `{}` (role: {}, group: {}, rev {}, sync: {}).",
                 member.effective_parent(),
                 member.org_role.as_deref().unwrap_or("-"),
                 member.team_group.as_deref().unwrap_or("-"),
-                member.org_rev
+                member.org_rev,
+                sync.as_code()
             ),
             format!(
-                "已收编 `{name}`，直属 `{}`（角色：{} · 分组：{} · rev {}）。",
+                "已收编 `{name}`，直属 `{}`（角色：{} · 分组：{} · rev {} · {}）。",
                 member.effective_parent(),
                 member.org_role.as_deref().unwrap_or("-"),
                 member.team_group.as_deref().unwrap_or("-"),
-                member.org_rev
+                member.org_rev,
+                sync.describe_zh()
             )
         )
     );
-    if notify && crate::reconcile::slot_effective_status(slot) == Status::Running && !slot.busy {
-        let note = tr!(
-            format!(
-                "[moss-team] You have been enrolled under `{}` (role: {}). Run `cc-moss team whoami --json` to view your org context.",
-                member.effective_parent(),
-                member.org_role.as_deref().unwrap_or("member")
-            ),
-            format!(
-                "[moss-team] 你已被纳入组织架构（上级：{} · 角色：{}）。执行 `cc-moss team whoami --json` 可查看最新上下平级关系。",
-                member.effective_parent(),
-                member.org_role.as_deref().unwrap_or("执行成员")
-            )
-        );
-        let _ = super::send::send_to_slot(&store_dir::state_dir(), slot, &note);
-    }
     Ok(())
 }
 
 fn run_unenroll(session: &str) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
+    ensure_can_enroll_or_unenroll(&auth, "unenroll")?;
+
     let slot = resolve_slot_by_ref(&slots, session)?;
     registry.team_unenroll(&slot.slot_id, now_ms())?;
     let name = slot_display_name(slot);
@@ -1204,6 +1541,7 @@ fn run_unenroll(session: &str) -> Result<()> {
 fn run_parent(session: &str, parent: &str) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
     let slot = resolve_slot_by_ref(&slots, session)?;
     if slot.is_moss() {
         bail!(tr!(
@@ -1212,21 +1550,42 @@ fn run_parent(session: &str, parent: &str) -> Result<()> {
         ));
     }
     let parent_id = resolve_parent_id(&slots, parent)?;
+    let parent_label = if parent_id == MOSS_ROOT_ID {
+        MOSS_ROOT_ID.to_string()
+    } else {
+        slots
+            .iter()
+            .find(|s| s.slot_id == parent_id)
+            .map(slot_display_name)
+            .unwrap_or_else(|| parent_id.clone())
+    };
+    let name = slot_display_name(slot);
+    ensure_can_reparent(
+        &auth,
+        &registry,
+        &slot.slot_id,
+        &name,
+        &parent_id,
+        &parent_label,
+    )?;
+
     let member =
         registry.team_update_member(&slot.slot_id, Some(&parent_id), None, None, now_ms())?;
-    let name = slot_display_name(slot);
+    let sync = sync_charter_if_idle(&store_dir::state_dir(), &registry, slot, false);
     println!(
         "{}",
         tr!(
             format!(
-                "Updated superior of `{name}` to `{}` (rev {}).",
+                "Updated superior of `{name}` to `{}` (rev {}, sync: {}).",
                 member.effective_parent(),
-                member.org_rev
+                member.org_rev,
+                sync.as_code()
             ),
             format!(
-                "已调整 `{name}` 的直属上级为 `{}`（rev {}）。",
-                member.effective_parent(),
-                member.org_rev
+                "已调整 `{name}` 的直属上级为 `{}`（rev {} · {}）。",
+                parent_label,
+                member.org_rev,
+                sync.describe_zh()
             )
         )
     );
@@ -1236,22 +1595,251 @@ fn run_parent(session: &str, parent: &str) -> Result<()> {
 fn run_role(session: &str, role: &str) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
     let slot = resolve_slot_by_ref(&slots, session)?;
-    let member = registry.team_update_member(&slot.slot_id, None, Some(role), None, now_ms())?;
     let name = slot_display_name(slot);
+    ensure_can_manage_target(&auth, &registry, &slot.slot_id, &name, "team-role")?;
+
+    let member = registry.team_update_member(&slot.slot_id, None, Some(role), None, now_ms())?;
+    let sync = sync_charter_if_idle(&store_dir::state_dir(), &registry, slot, false);
     println!(
         "{}",
         tr!(
             format!(
-                "Updated role of `{name}` to `{}` (rev {}).",
+                "Updated role of `{name}` to `{}` (rev {}, sync: {}).",
                 member.org_role.as_deref().unwrap_or("-"),
+                member.org_rev,
+                sync.as_code()
+            ),
+            format!(
+                "已设置 `{name}` 的角色为 `{}`（rev {} · {}）。",
+                member.org_role.as_deref().unwrap_or("-"),
+                member.org_rev,
+                sync.describe_zh()
+            )
+        )
+    );
+    Ok(())
+}
+
+fn run_group(session: &str, group: &str) -> Result<()> {
+    let registry = Registry::open(&store_dir::registry_path())?;
+    let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
+    let slot = resolve_slot_by_ref(&slots, session)?;
+    let name = slot_display_name(slot);
+    ensure_can_manage_target(&auth, &registry, &slot.slot_id, &name, "team-group")?;
+
+    let member = registry.team_update_member(&slot.slot_id, None, None, Some(group), now_ms())?;
+    println!(
+        "{}",
+        tr!(
+            format!(
+                "Updated group of `{name}` to `{}` (rev {}).",
+                member.team_group.as_deref().unwrap_or("-"),
                 member.org_rev
             ),
             format!(
-                "已设置 `{name}` 的角色为 `{}`（rev {}）。",
-                member.org_role.as_deref().unwrap_or("-"),
+                "已设置 `{name}` 的项目小组为 `{}`（rev {}）。",
+                member.team_group.as_deref().unwrap_or("-"),
                 member.org_rev
             )
+        )
+    );
+    Ok(())
+}
+
+fn run_transfer(session: &str, to: &str, reason: Option<&str>) -> Result<()> {
+    let state_dir = store_dir::state_dir();
+    let registry = Registry::open(&store_dir::registry_path())?;
+    let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
+
+    let target_slot = resolve_slot_by_ref(&slots, session)?;
+    if target_slot.is_moss() {
+        bail!(tr!(
+            "cannot transfer moss-kube",
+            "不能转交 moss-kube 主脑"
+        ));
+    }
+    let target_name = slot_display_name(target_slot);
+    let dest_parent_id = resolve_parent_id(&slots, to)?;
+    let dest_label = if dest_parent_id == MOSS_ROOT_ID {
+        let home = moss::home_dir(&state_dir);
+        resolve_bot_display_name(&state_dir, &home, None)
+    } else {
+        slots
+            .iter()
+            .find(|s| s.slot_id == dest_parent_id)
+            .map(slot_display_name)
+            .unwrap_or_else(|| dest_parent_id.clone())
+    };
+
+    match &auth {
+        CallerAuthority::Owner => {
+            let member = registry.team_update_member(
+                &target_slot.slot_id,
+                Some(&dest_parent_id),
+                None,
+                None,
+                now_ms(),
+            )?;
+            let sync = sync_charter_if_idle(&state_dir, &registry, target_slot, false);
+            println!(
+                "{}",
+                tr!(
+                    format!(
+                        "Transferred `{target_name}` to `{dest_label}` (rev {}, sync: {}).",
+                        member.org_rev,
+                        sync.as_code()
+                    ),
+                    format!(
+                        "已直接将 `{target_name}` 转交给 `{dest_label}`（rev {} · {}）。",
+                        member.org_rev,
+                        sync.describe_zh()
+                    )
+                )
+            );
+            Ok(())
+        }
+        CallerAuthority::Moss => bail!(tr!(
+            "Moss can execute transfers directly via `cc-moss moss act team-parent <session> <target-parent> --wait`",
+            "Moss 请直接通过 `cc-moss moss act team-parent <会话> <目标上级> --wait` 完成转交"
+        )),
+        CallerAuthority::Session {
+            slot_id: caller_id,
+            name: caller_name,
+            enrolled,
+        } => {
+            if !enrolled {
+                bail!(tr!(
+                    format!("session `{caller_name}` is not enrolled and cannot transfer subordinates"),
+                    format!("会话 `{caller_name}` 尚未入编，无法发起下级转交")
+                ));
+            }
+            if !registry.team_is_descendant(caller_id, &target_slot.slot_id)? {
+                bail!(tr!(
+                    format!("pyramid org policy: `{caller_name}` can only transfer its own subordinates (not `{target_name}`)"),
+                    format!("金字塔组织权限限制：`{caller_name}` 只能转交自己名下的下级，无权转交 `{target_name}`")
+                ));
+            }
+            // If destination is already within caller's subtree, execute directly!
+            if dest_parent_id != MOSS_ROOT_ID
+                && registry.team_is_in_subtree(caller_id, &dest_parent_id)?
+            {
+                let member = registry.team_update_member(
+                    &target_slot.slot_id,
+                    Some(&dest_parent_id),
+                    None,
+                    None,
+                    now_ms(),
+                )?;
+                let sync = sync_charter_if_idle(&state_dir, &registry, target_slot, false);
+                println!(
+                    "{}",
+                    tr!(
+                        format!(
+                            "Transferred `{target_name}` within your subtree to `{dest_label}` (rev {}, sync: {}).",
+                            member.org_rev,
+                            sync.as_code()
+                        ),
+                        format!(
+                            "已在你的子树内将 `{target_name}` 转交给 `{dest_label}`（rev {} · {}）。",
+                            member.org_rev,
+                            sync.describe_zh()
+                        )
+                    )
+                );
+                return Ok(());
+            }
+
+            // Cross-branch transfer: escalate request to caller's direct superior!
+            let caller_member = registry.team_member(caller_id)?.unwrap_or(TeamMember {
+                slot_id: caller_id.clone(),
+                parent_slot_id: Some(MOSS_ROOT_ID.to_string()),
+                org_role: None,
+                team_group: None,
+                enrolled: true,
+                org_rev: 0,
+                injected_rev: 0,
+                updated_at_ms: 0,
+            });
+            let superior_id = caller_member.effective_parent();
+            let reason_line = reason
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("\n原因：{r}"))
+                .unwrap_or_default();
+
+            if superior_id == MOSS_ROOT_ID {
+                let home = moss::home_dir(&state_dir);
+                let now = now_ms();
+                let moss_cmd = format!(
+                    "cc-moss moss act team-parent {} {} --wait",
+                    target_slot.slot_id, dest_parent_id
+                );
+                let text = format!(
+                    "[moss-team 下级转交申请]\n发起人：{caller_name} ({caller_id})\n申请将下级 `{target_name}` ({}) 转交给 `{dest_label}` ({dest_parent_id}){reason_line}\n如确认同意，请执行：`{moss_cmd}`",
+                    target_slot.slot_id
+                );
+                let message = inbox::Message {
+                    schema: 1,
+                    id: inbox::new_id(now),
+                    at: rfc3339(now),
+                    from: "events".to_string(),
+                    kind: Some("team-transfer".to_string()),
+                    text,
+                    ..inbox::Message::default()
+                };
+                inbox::put(&home, &message)?;
+                println!(
+                    "{}",
+                    tr!(
+                        format!("Sent cross-branch transfer request for `{target_name}` -> `{dest_label}` to moss-kube."),
+                        format!("已向 moss-kube 主脑发送转交申请：请求将 `{target_name}` 转交给 `{dest_label}`。")
+                    )
+                );
+            } else if let Some(sup_slot) = slots.iter().find(|s| s.slot_id == superior_id) {
+                let sup_name = slot_display_name(sup_slot);
+                let text = format!(
+                    "[moss-team 下级转交申请] `{caller_name}` 请求将下级 `{target_name}` ({}) 转交给 `{dest_label}` ({dest_parent_id})。{reason_line}\n若目标在你的子树内，可执行 `cc-moss team parent {} {}`；否则请继续执行 `cc-moss team transfer {} --to {}` 向上级申请。",
+                    target_slot.slot_id,
+                    target_slot.slot_id,
+                    dest_parent_id,
+                    target_slot.slot_id,
+                    dest_parent_id
+                );
+                super::send::send_to_slot(&state_dir, sup_slot, &text)?;
+                println!(
+                    "{}",
+                    tr!(
+                        format!("Sent cross-branch transfer request for `{target_name}` -> `{dest_label}` to superior `{sup_name}`."),
+                        format!("已向你的直属上级 `{sup_name}` 发送转交申请：请求将 `{target_name}` 转交给 `{dest_label}`。")
+                    )
+                );
+            } else {
+                bail!(tr!(
+                    format!("superior `{superior_id}` is not available to receive transfer request"),
+                    format!("直属上级 `{superior_id}` 当前不可达，无法递交转交申请")
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_sync(session: &str, force: bool) -> Result<()> {
+    let state_dir = store_dir::state_dir();
+    let registry = Registry::open(&store_dir::registry_path())?;
+    let slots = registry.slots()?;
+    let slot = resolve_slot_by_ref(&slots, session)?;
+    let name = slot_display_name(slot);
+    let outcome = sync_charter_if_idle(&state_dir, &registry, slot, force);
+    println!(
+        "{}",
+        tr!(
+            format!("Sync `{name}`: {}", outcome.as_code()),
+            format!("同步 `{name}`：{}", outcome.describe_zh())
         )
     );
     Ok(())
@@ -1260,8 +1848,10 @@ fn run_role(session: &str, role: &str) -> Result<()> {
 fn run_link(session_a: &str, session_b: &str, note: Option<&str>) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
     let slot_a = resolve_slot_by_ref(&slots, session_a)?;
     let slot_b = resolve_slot_by_ref(&slots, session_b)?;
+    ensure_can_manage_link(&auth, &registry, slot_a, slot_b, "team-link")?;
     registry.team_add_link(
         &slot_a.slot_id,
         &slot_b.slot_id,
@@ -1290,8 +1880,10 @@ fn run_link(session_a: &str, session_b: &str, note: Option<&str>) -> Result<()> 
 fn run_unlink(session_a: &str, session_b: &str) -> Result<()> {
     let registry = Registry::open(&store_dir::registry_path())?;
     let slots = registry.slots()?;
+    let auth = detect_caller_authority(&registry, &slots);
     let slot_a = resolve_slot_by_ref(&slots, session_a)?;
     let slot_b = resolve_slot_by_ref(&slots, session_b)?;
+    ensure_can_manage_link(&auth, &registry, slot_a, slot_b, "team-unlink")?;
     let removed = registry.team_remove_link(&slot_a.slot_id, &slot_b.slot_id, now_ms())?;
     println!(
         "{}",
@@ -1489,5 +2081,70 @@ mod tests {
             .unwrap();
         assert_eq!(owner_col.member_kind, "human");
         assert!(!owner_col.dm_locked);
+    }
+
+    #[test]
+    fn pyramid_authority_enforces_owner_moss_leader_and_worker_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut reg = Registry::open(&dir.path().join("registry.db")).unwrap();
+
+        let leader = seed_slot(&mut reg, "s-lead", "em-leader", "/tmp/work/emma", now);
+        let worker_a = seed_slot(&mut reg, "s-wa", "worker-a", "/tmp/work/emma", now);
+        let worker_b = seed_slot(&mut reg, "s-wb", "worker-b", "/tmp/work/emma", now);
+        let peer_lead = seed_slot(&mut reg, "s-peer", "koo-lead", "/tmp/work/koo", now);
+        let orphan = seed_slot(&mut reg, "s-orph", "stray", "/tmp/work/emma", now);
+
+        // Unenrolled parent MUST be rejected by registry invariant.
+        assert!(
+            reg.team_enroll(&worker_a.slot_id, Some(&orphan.slot_id), Some("worker"), None, now)
+                .is_err(),
+            "enrolling under an unenrolled parent must be rejected"
+        );
+
+        reg.team_enroll(&leader.slot_id, Some(MOSS_ROOT_ID), Some("leader"), Some("emma"), now)
+            .unwrap();
+        reg.team_enroll(&peer_lead.slot_id, Some(MOSS_ROOT_ID), Some("leader"), Some("koo"), now)
+            .unwrap();
+        reg.team_enroll(&worker_a.slot_id, Some(&leader.slot_id), Some("worker"), Some("emma"), now)
+            .unwrap();
+        reg.team_enroll(&worker_b.slot_id, Some(&leader.slot_id), Some("worker"), Some("emma"), now)
+            .unwrap();
+
+        let lead_auth = CallerAuthority::Session {
+            slot_id: leader.slot_id.clone(),
+            name: "em-leader".into(),
+            enrolled: true,
+        };
+        let worker_auth = CallerAuthority::Session {
+            slot_id: worker_a.slot_id.clone(),
+            name: "worker-a".into(),
+            enrolled: true,
+        };
+
+        // 1. Only Owner (or Groot via moss act) may enroll/unenroll orphan sessions.
+        assert!(ensure_can_enroll_or_unenroll(&CallerAuthority::Owner, "enroll").is_ok());
+        assert!(ensure_can_enroll_or_unenroll(&CallerAuthority::Moss, "enroll").is_err());
+        assert!(ensure_can_enroll_or_unenroll(&lead_auth, "enroll").is_err());
+
+        // 2. Leader may manage its own subordinates, but NOT itself or peers.
+        assert!(ensure_can_manage_target(&lead_auth, &reg, &worker_a.slot_id, "worker-a", "team-role").is_ok());
+        assert!(ensure_can_manage_target(&lead_auth, &reg, &leader.slot_id, "em-leader", "team-role").is_err());
+        assert!(ensure_can_manage_target(&lead_auth, &reg, &peer_lead.slot_id, "koo-lead", "team-role").is_err());
+
+        // 3. Leader may reparent worker-a under worker-b (both in leader's subtree),
+        //    but MUST NOT reparent worker-a directly to peer-lead or moss (requires transfer).
+        assert!(ensure_can_reparent(&lead_auth, &reg, &worker_a.slot_id, "worker-a", &worker_b.slot_id, "worker-b").is_ok());
+        assert!(ensure_can_reparent(&lead_auth, &reg, &worker_a.slot_id, "worker-a", &peer_lead.slot_id, "koo-lead").is_err());
+        assert!(ensure_can_reparent(&lead_auth, &reg, &worker_a.slot_id, "worker-a", MOSS_ROOT_ID, "moss").is_err());
+
+        // 4. Leader may link worker-a <-> worker-b within its subtree, but NOT across branches.
+        assert!(ensure_can_manage_link(&lead_auth, &reg, &worker_a, &worker_b, "team-link").is_ok());
+        assert!(ensure_can_manage_link(&lead_auth, &reg, &leader, &worker_a, "team-link").is_ok());
+        assert!(ensure_can_manage_link(&lead_auth, &reg, &worker_a, &peer_lead, "team-link").is_err());
+
+        // 5. Leaf worker cannot modify peers or superiors.
+        assert!(ensure_can_manage_target(&worker_auth, &reg, &worker_b.slot_id, "worker-b", "team-role").is_err());
+        assert!(ensure_can_manage_target(&worker_auth, &reg, &leader.slot_id, "em-leader", "team-role").is_err());
     }
 }

@@ -13,6 +13,8 @@ import {
   RiLayoutGrid2Line,
   RiLock2Line,
   RiLogoutBoxRLine,
+  RiOrganizationChart,
+  RiRefreshLine,
   RiRobot2Line,
   RiSaveLine,
   RiShieldCheckLine,
@@ -29,9 +31,7 @@ import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import {
   DetailSheet,
-  SelectMenu,
   StatusPill,
-  type SelectMenuOption,
 } from '../../components/larry-ui'
 import type {
   TeamSessionNode,
@@ -40,6 +40,13 @@ import type {
   TeamTopologyResponse,
 } from '../../lib/types'
 import { sessionStatusMeta, sortSessionsByStatus } from './sessionStatus'
+import {
+  buildProjectGroupOptions,
+  GroupPicker,
+  RolePillSwitch,
+  SessionPicker,
+  type SessionPickerOption,
+} from './TeamPickers'
 import {
   channelNodeId,
   colleagueNodeId,
@@ -72,9 +79,9 @@ export interface NodeInspectorDrawerProps {
     note?: string | null
   }) => Promise<void>
   onRemoveLink: (fromSlotId: string, toSlotId: string) => Promise<void>
+  onSyncCharter: (slotId: string) => Promise<void>
 }
 
-const QUICK_ROLES = ['leader', 'worker', 'reviewer', 'watchdog'] as const
 const MOSS_PARENT_VALUE = 'moss'
 
 function formatIdleSecs(secs: number | null): string {
@@ -110,6 +117,7 @@ export function NodeInspectorDrawer({
   onUpdateMember,
   onAddLink,
   onRemoveLink,
+  onSyncCharter,
 }: Readonly<NodeInspectorDrawerProps>) {
   const sessionBySlot = useMemo(() => {
     const map = new Map<string, TeamSessionNode>()
@@ -177,26 +185,44 @@ export function NodeInspectorDrawer({
     selectedSession?.parent_slot_id,
   ])
 
-  const parentOptions = useMemo<SelectMenuOption[]>(() => {
+  const parentOptions = useMemo<SessionPickerOption[]>(() => {
     if (!selectedSession) return []
     const blocked = collectDescendantSlots(data.nodes, selectedSession.slot_id)
-    const opts: SelectMenuOption[] = [
+    const mossLabel = `${data.moss_kube.name} (moss-kube 直属)`
+    const opts: SessionPickerOption[] = [
       {
         value: MOSS_PARENT_VALUE,
-        label: `${data.moss_kube.name} (moss-kube 直属)`,
-        hint: 'L1',
+        label: mossLabel,
+        kind: 'moss',
+        mossBackend: data.moss_kube.backend,
+        mossRunning: data.moss_kube.running,
+        subtitle: '本机组织主脑 · 直属管理',
+        searchText: `${mossLabel} moss moss-kube groot 主脑 直属`,
       },
     ]
-    for (const n of data.nodes) {
-      if (!n.enrolled || blocked.has(n.slot_id)) continue
+    const candidates = sortSessionsByStatus(
+      data.nodes.filter((n) => n.enrolled && !blocked.has(n.slot_id)),
+    )
+    for (const n of candidates) {
+      const subParts = [n.org_role, n.team_group].filter(Boolean)
       opts.push({
         value: n.slot_id,
         label: n.name,
-        hint: n.org_role ?? n.team_group ?? undefined,
+        kind: 'session',
+        session: n,
+        subtitle: subParts.length > 0 ? subParts.join(' · ') : undefined,
+        searchText: [n.name, n.org_role, n.team_group, n.agent, agentDisplayName(n.agent), n.slot_id]
+          .filter(Boolean)
+          .join(' '),
       })
     }
     return opts
-  }, [data.nodes, data.moss_kube.name, selectedSession])
+  }, [data.nodes, data.moss_kube.name, data.moss_kube.backend, data.moss_kube.running, selectedSession])
+
+  const projectGroupOptions = useMemo(
+    () => buildProjectGroupOptions(data.nodes),
+    [data.nodes],
+  )
 
   const peerEntries = useMemo(() => {
     if (!selectedSession) return []
@@ -223,17 +249,25 @@ export function NodeInspectorDrawer({
     )
   }, [data.nodes, peerEntries, selectedSession])
 
-  const availablePeerOptions = useMemo<SelectMenuOption[]>(() => {
+  const availablePeerOptions = useMemo<SessionPickerOption[]>(() => {
     if (!selectedSession) return []
     const linked = new Set(peerEntries.map((e) => e.peerSlotId))
     linked.add(selectedSession.slot_id)
-    return data.nodes
-      .filter((n) => n.enrolled && !linked.has(n.slot_id))
-      .map((n) => ({
+    return sortSessionsByStatus(
+      data.nodes.filter((n) => n.enrolled && !linked.has(n.slot_id)),
+    ).map((n) => {
+      const subParts = [n.org_role, n.team_group].filter(Boolean)
+      return {
         value: n.slot_id,
         label: n.name,
-        hint: n.org_role ?? n.team_group ?? undefined,
-      }))
+        kind: 'session' as const,
+        session: n,
+        subtitle: subParts.length > 0 ? subParts.join(' · ') : undefined,
+        searchText: [n.name, n.org_role, n.team_group, n.agent, agentDisplayName(n.agent), n.slot_id]
+          .filter(Boolean)
+          .join(' '),
+      }
+    })
   }, [data.nodes, peerEntries, selectedSession])
 
   const directSubordinates = useMemo(() => {
@@ -293,7 +327,7 @@ export function NodeInspectorDrawer({
                 </StatusPill>
               ) : (
                 <StatusPill tone="amber" size="xs">
-                  待注入 · rev {selectedSession.org_rev} / {selectedSession.injected_rev}
+                  待同步 · rev {selectedSession.org_rev} / {selectedSession.injected_rev}
                 </StatusPill>
               )
             ) : (
@@ -362,6 +396,39 @@ export function NodeInspectorDrawer({
           </>
         }
       >
+        {/* Charter Pending Sync Callout */}
+        {selectedSession.enrolled && !selectedSession.prompt_synced && (
+          <div className="flex items-start justify-between gap-3 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 px-3.5 py-2.5 text-xs text-amber-ink">
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-semibold">
+                组织关系已生效 · 会话上下文待同步（rev {selectedSession.org_rev} / {selectedSession.injected_rev}）
+              </div>
+              <p className="m-0 text-[11px] opacity-90">
+                {selectedSession.status !== 'running'
+                  ? '当前会话未运行，恢复或下次对话时将自动注入最新任命书。'
+                  : selectedSession.busy
+                    ? '当前会话正在忙碌，待本轮结束后的下一轮对话将自动注入。'
+                    : selectedSession.attention
+                      ? '当前会话正在等待人工确认，避免打断；确认后下轮将自动注入。'
+                      : '当前会话空闲待命，点击右侧按钮可立即唤醒并同步最新组织任命书。'}
+              </p>
+            </div>
+            {selectedSession.status === 'running' &&
+              !selectedSession.busy &&
+              !selectedSession.attention && (
+                <button
+                  type="button"
+                  disabled={mutating}
+                  onClick={() => void onSyncCharter(selectedSession.slot_id)}
+                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card px-2.5 text-[11px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RiRefreshLine className="size-3" aria-hidden="true" />
+                  <span>立即同步</span>
+                </button>
+              )}
+          </div>
+        )}
+
         {/* Attention Callout */}
         {selectedSession.attention && (
           <div className="rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-3.5 py-2.5 text-xs text-amber-ink">
@@ -370,140 +437,141 @@ export function NodeInspectorDrawer({
           </div>
         )}
 
-        {/* Section 1: Reporting Parent */}
-        <section className="space-y-2.5 rounded-[var(--r-card)] border border-border bg-card p-3.5">
+        {/* Unified Organization Placement Card: Superior + Role Pill Switch + Project Group */}
+        <section className="space-y-3.5 rounded-[var(--r-card)] border border-border bg-card p-3.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="m-0 inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-              <RiArrowUpLine className="size-3.5 text-primary" aria-hidden="true" />
-              <span>直属上级</span>
+              <RiOrganizationChart className="size-3.5 text-primary" aria-hidden="true" />
+              <span>组织定位与归属</span>
             </h3>
-            {selectedSession.enrolled && (
-              <button
-                type="button"
-                onClick={() =>
-                  onSelectNode(parentSession ? sessionNodeId(parentSession.slot_id) : 'moss-kube')
-                }
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <span>{parentSession ? parentSession.name : `${data.moss_kube.name} (moss-kube)`}</span>
-                {parentStatus && (
-                  <StatusPill tone={parentStatus.tone} size="xs" dot pulse={parentStatus.pulse}>
-                    {parentStatus.label}
-                  </StatusPill>
-                )}
-                <RiArrowRightUpLine className="size-3" aria-hidden="true" />
-              </button>
-            )}
+            <div className="flex items-center gap-1.5">
+              {hasMetaChanges && selectedSession.enrolled && (
+                <StatusPill tone="amber" size="xs">
+                  未保存
+                </StatusPill>
+              )}
+              {selectedSession.enrolled && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSelectNode(parentSession ? sessionNodeId(parentSession.slot_id) : 'moss-kube')
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                >
+                  <RiArrowUpLine className="size-3 text-subtle" aria-hidden="true" />
+                  <span className="max-w-[120px] truncate">
+                    {parentSession ? parentSession.name : data.moss_kube.name}
+                  </span>
+                  {parentStatus && (
+                    <StatusPill tone={parentStatus.tone} size="xs" dot pulse={parentStatus.pulse}>
+                      {parentStatus.label}
+                    </StatusPill>
+                  )}
+                  <RiArrowRightUpLine className="size-3 opacity-70" aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </div>
 
           {selectedSession.enrolled ? (
-            <div className="space-y-2">
-              <label className="block text-[11px] font-medium text-muted-foreground">
-                调整上级（自动防护环路）
-              </label>
-              <SelectMenu
-                ariaLabel="选择直属上级"
-                value={parentDraft}
-                onValueChange={setParentDraft}
-                options={parentOptions}
-                disabled={mutating}
-              />
-            </div>
+            <>
+              {/* 1. Direct Superior (Searchable Session Picker with Agent Icon + Live Status) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-medium text-muted-foreground">
+                    直属上级
+                  </label>
+                  <span className="text-[10.5px] text-subtle">支持搜索 · 自动防环路</span>
+                </div>
+                <SessionPicker
+                  ariaLabel="选择直属上级"
+                  value={parentDraft}
+                  onValueChange={setParentDraft}
+                  options={parentOptions}
+                  disabled={mutating}
+                />
+              </div>
+
+              {/* 2. Role Positioning (Segmented Pill Switch) */}
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-muted-foreground">
+                  角色定位
+                </label>
+                <RolePillSwitch
+                  value={roleDraft}
+                  onValueChange={setRoleDraft}
+                  disabled={mutating}
+                />
+              </div>
+
+              {/* 3. Work Group / Project Squad (Searchable Dropdown with Session Counts, Excluding Worktrees) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-medium text-muted-foreground">
+                    工作小组 / 项目编队
+                  </label>
+                  <span className="text-[10.5px] text-subtle">自动排除 worktree</span>
+                </div>
+                <GroupPicker
+                  ariaLabel="选择工作小组"
+                  value={groupDraft}
+                  onValueChange={setGroupDraft}
+                  options={projectGroupOptions}
+                  disabled={mutating}
+                />
+              </div>
+
+              {/* Unified Save / Reset Footer */}
+              <div className="flex items-center justify-between gap-2 border-t border-border/75 pt-3">
+                <span className="text-[11px] text-muted-foreground">
+                  {hasMetaChanges
+                    ? '保存后组织关系即时生效，空闲会话将自动同步任命书'
+                    : '调整上级、角色或小组后点击保存生效'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {hasMetaChanges && (
+                    <button
+                      type="button"
+                      disabled={mutating}
+                      onClick={() => {
+                        setRoleDraft(selectedSession.org_role ?? '')
+                        setGroupDraft(selectedSession.team_group ?? '')
+                        setParentDraft(
+                          !selectedSession.parent_slot_id ||
+                            selectedSession.parent_slot_id === MOSS_PARENT_VALUE
+                            ? MOSS_PARENT_VALUE
+                            : selectedSession.parent_slot_id,
+                        )
+                      }}
+                      className="inline-flex h-8 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      重置
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!hasMetaChanges || mutating}
+                    onClick={() =>
+                      void onUpdateMember({
+                        slot_id: selectedSession.slot_id,
+                        parent_slot_id:
+                          parentDraft === MOSS_PARENT_VALUE ? MOSS_PARENT_VALUE : parentDraft,
+                        org_role: roleDraft.trim(),
+                        team_group: groupDraft.trim(),
+                      })
+                    }
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <RiSaveLine className="size-3.5" aria-hidden="true" />
+                    <span>保存配置</span>
+                  </button>
+                </div>
+              </div>
+            </>
           ) : (
             <p className="m-0 text-xs text-muted-foreground">
-              当前为游离会话，尚未纳入组织树。点击底部「收编入队」后将直属 {data.moss_kube.name} 并在下次触发 Hook 时注入组织任命书。
+              当前为游离会话，尚未纳入组织树。仅 Owner 或 {data.moss_kube.name} 可收编游离会话；点击底部「收编入队」后将直属 {data.moss_kube.name} 并实时同步组织任命书。
             </p>
-          )}
-        </section>
-
-        {/* Section 2: Role & Team Group */}
-        <section className="space-y-3 rounded-[var(--r-card)] border border-border bg-card p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="m-0 text-xs font-semibold text-foreground">角色定位与所属小组</h3>
-            {hasMetaChanges && selectedSession.enrolled && (
-              <StatusPill tone="amber" size="xs">
-                有未保存更改
-              </StatusPill>
-            )}
-          </div>
-
-          <div className="space-y-2">
-            <label
-              htmlFor="team-member-role-input"
-              className="block text-[11px] font-medium text-muted-foreground"
-            >
-              角色定位
-            </label>
-            <input
-              id="team-member-role-input"
-              type="text"
-              value={roleDraft}
-              disabled={!selectedSession.enrolled || mutating}
-              onChange={(e) => setRoleDraft(e.target.value)}
-              placeholder="如 leader / worker / reviewer / watchdog"
-              className="h-8 w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
-            />
-            <div className="flex flex-wrap gap-1.5">
-              {QUICK_ROLES.map((r) => {
-                const active = roleDraft.trim().toLowerCase() === r
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    disabled={!selectedSession.enrolled || mutating}
-                    onClick={() => setRoleDraft(r)}
-                    className={[
-                      'inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                      active
-                        ? 'border-primary-border bg-primary-soft text-primary-ink'
-                        : 'border-border bg-surface-stage text-muted-foreground hover:border-primary-border hover:text-foreground',
-                    ].join(' ')}
-                  >
-                    {active && <RiCheckLine className="size-3" aria-hidden="true" />}
-                    <span>{r}</span>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="team-member-group-input"
-              className="block text-[11px] font-medium text-muted-foreground"
-            >
-              所属小组 / 项目
-            </label>
-            <input
-              id="team-member-group-input"
-              type="text"
-              value={groupDraft}
-              disabled={!selectedSession.enrolled || mutating}
-              onChange={(e) => setGroupDraft(e.target.value)}
-              placeholder="默认工作区目录名"
-              className="h-8 w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
-            />
-          </div>
-
-          {selectedSession.enrolled && (
-            <div className="pt-0.5">
-              <button
-                type="button"
-                disabled={!hasMetaChanges || mutating}
-                onClick={() =>
-                  void onUpdateMember({
-                    slot_id: selectedSession.slot_id,
-                    parent_slot_id: parentDraft === MOSS_PARENT_VALUE ? MOSS_PARENT_VALUE : parentDraft,
-                    org_role: roleDraft.trim(),
-                    team_group: groupDraft.trim(),
-                  })
-                }
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <RiSaveLine className="size-3.5" aria-hidden="true" />
-                <span>保存组织配置</span>
-              </button>
-            </div>
           )}
         </section>
 
@@ -603,13 +671,13 @@ export function NodeInspectorDrawer({
           {selectedSession.enrolled && availablePeerOptions.length > 0 && (
             <div className="space-y-2 border-t border-border pt-2.5">
               <div className="text-[11px] font-medium text-muted-foreground">添加平级协作</div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <SelectMenu
+              <div className="space-y-2">
+                <SessionPicker
                   ariaLabel="选择平级协作会话"
                   value={newPeerSlot}
                   onValueChange={setNewPeerSlot}
                   options={availablePeerOptions}
-                  placeholder="选择目标会话…"
+                  placeholder="搜索并选择平级协作者…"
                   disabled={mutating}
                 />
                 <input
@@ -619,7 +687,7 @@ export function NodeInspectorDrawer({
                   disabled={mutating}
                   onChange={(e) => setNewPeerNote(e.target.value)}
                   placeholder="协作备注（可选）"
-                  className="h-8 rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                  className="h-8.5 w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-2.5 text-xs text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                 />
               </div>
               <button

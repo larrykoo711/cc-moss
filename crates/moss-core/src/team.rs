@@ -221,17 +221,18 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
     if zh {
         format!(
             "[moss-team 组织任命书 · rev {}]\n\
-             你已纳入本机主人模式主脑 {} (moss-kube) 的组织架构管理。\n\
+             你已纳入本机主人模式主脑 {} (moss-kube) 的金字塔组织架构管理。\n\
              - 你的身份：{}（角色：{} · 分组：{}）\n\
              - 直属上级：{}\n\
              - 平级协作者：{}\n\
              - 下级会话：{}\n\
              - 外部同事协作（Slack 真人/Agent 同事）：仅经主脑在已授权群组（{}）沟通，禁止绕过主脑或私信非 Owner 同事。\n\
-             协作规范：\n\
+             组织与协作规范：\n\
              1. 向上汇报：进展、阻塞或需决策事项向直属上级同步（`cc-moss send <上级>` 或按上级约定交付）。\n\
              2. 横向协作：仅允许与上述平级协作者通信，禁止擅自向未授权的无关会话发消息。\n\
-             3. 向下派活：通过 `cc-moss new <目录> --name <名> --role <角色>` 派出的子会话会自动归属到你名下，由你负责跟进与收尾。\n\
-             4. 动态查表：组织成员随时可能变动，需要最新上下平级名单时执行 `cc-moss team whoami --json`。",
+             3. 向下管理：在同工作区通过 `cc-moss new <目录> --name <名> --role <角色>` 派出的子会话自动归属到你名下（跨工作区默认直属主脑）；你可以调整自己名下下级的角色/分组/子树内层级，但严禁越权修改上级、平级或树外会话，也不可私自收编游离会话（游离会话统一由 Owner 或 {} 收编）。\n\
+             4. 跨支线转交下级：如需将你的下级转交给树外其他会话，执行 `cc-moss team transfer <下级> --to <目标上级> --reason \"...\"` 向你的直属上级发起转交申请。\n\
+             5. 动态查表：需要最新上下平级名单时执行 `cc-moss team whoami --json`。",
             ctx.org_rev,
             ctx.moss_name,
             ctx.session_name,
@@ -241,21 +242,23 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
             peers_str,
             subs_str,
             channels_str,
+            ctx.moss_name,
         )
     } else {
         format!(
             "[moss-team Org Charter · rev {}]\n\
-             You are enrolled under this device's Host orchestrator {} (moss-kube).\n\
+             You are enrolled under this device's Host orchestrator {} (moss-kube) pyramid hierarchy.\n\
              - Identity: {} (role: {} · group: {})\n\
              - Superior: {}\n\
              - Authorized peers: {}\n\
              - Subordinates: {}\n\
              - External colleagues (Slack humans/agents): collaborate only via {} in authorized Slack channels ({}); never DM non-owner colleagues.\n\
-             Rules:\n\
+             Governance & Collaboration Rules:\n\
              1. Upward: report progress, blockers, or escalations to your superior.\n\
              2. Lateral: communicate only with your listed peers; do not message unrelated sessions without authorization.\n\
-             3. Downward: sub-sessions spawned via `cc-moss new <dir> --name <n> --role <r>` automatically attach under you.\n\
-             4. Live lookup: run `cc-moss team whoami --json` whenever you need the latest org relations.",
+             3. Downward: same-workspace sub-sessions spawned via `cc-moss new <dir> --name <n> --role <r>` automatically attach under you (cross-workspace launches default to moss-kube). You may manage roles, groups, and in-subtree reporting for your own subordinates, but never modify yourself, superiors, peers, or outside sessions, and never enroll orphan sessions (only Owner or {} may enroll orphans).\n\
+             4. Cross-branch transfer: to hand off a subordinate to a manager outside your subtree, run `cc-moss team transfer <subordinate> --to <target-parent> --reason \"...\"` to request approval from your superior.\n\
+             5. Live lookup: run `cc-moss team whoami --json` whenever you need the latest org relations.",
             ctx.org_rev,
             ctx.moss_name,
             ctx.session_name,
@@ -266,6 +269,7 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
             subs_str,
             ctx.moss_name,
             channels_str,
+            ctx.moss_name,
         )
     }
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::registry::Registry;
-use moss_core::slot::{now_ms, rfc3339, Status};
+use moss_core::slot::{now_ms, rfc3339};
 use moss_core::team::{LinkKind, MOSS_ROOT_ID};
 use serde::Deserialize;
 use serde_json::json;
@@ -81,10 +81,7 @@ pub fn handle_team_enroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
             other.to_string()
         }
     };
-    let default_group = Path::new(&slot.cwd)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
+    let default_group = crate::cmd::team::default_group_from_cwd(&slot.cwd);
     let eff_group = input
         .team_group
         .as_deref()
@@ -111,21 +108,17 @@ pub fn handle_team_enroll(ctx: &WebContext, body: &[u8]) -> WebResponse {
         format!("已收编会话 {slot_id} 至上级 {parent_id}"),
     );
 
-    if input.notify == Some(true)
-        && crate::reconcile::slot_effective_status(slot) == Status::Running
-        && !slot.busy
-    {
-        let note = format!(
-            "[moss-team] 你已被纳入组织架构（上级：{} · 角色：{}）。执行 `cc-moss team whoami --json` 可查看最新上下平级关系。",
-            member.effective_parent(),
-            member.org_role.as_deref().unwrap_or("执行成员")
-        );
-        let _ = crate::cmd::send::send_to_slot(&ctx.state_dir, slot, &note);
-    }
+    let sync = if input.notify == Some(false) {
+        crate::cmd::team::SyncOutcome::SkippedNotRunning
+    } else {
+        crate::cmd::team::sync_charter_if_idle(&ctx.state_dir, &registry, slot, input.notify == Some(true))
+    };
 
     ctx.json_ok(json!({
         "ok": true,
         "member": member,
+        "sync_status": sync.as_code(),
+        "sync_message": sync.describe_zh(),
     }))
 }
 
@@ -207,9 +200,10 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
     };
     let slots = registry.slots().unwrap_or_default();
-    if !slots.iter().any(|s| s.slot_id == slot_id && !s.is_moss()) {
+    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id && !s.is_moss()) else {
         return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
-    }
+    };
+    let prev_member = registry.team_member(slot_id).ok().flatten();
 
     let validated_parent = match input.parent_slot_id {
         None => None,
@@ -247,6 +241,16 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
         Err(e) => return ctx.json_error(400, "update_failed", &format!("{e:#}")),
     };
 
+    let core_changed = prev_member
+        .as_ref()
+        .map(|p| p.parent_slot_id != member.parent_slot_id || p.org_role != member.org_role)
+        .unwrap_or(true);
+    let sync = if core_changed {
+        crate::cmd::team::sync_charter_if_idle(&ctx.state_dir, &registry, slot, false)
+    } else {
+        crate::cmd::team::SyncOutcome::AlreadySynced
+    };
+
     record_team_audit(
         &ctx.state_dir,
         "team.member_update",
@@ -261,6 +265,58 @@ pub fn handle_team_member_patch(ctx: &WebContext, body: &[u8]) -> WebResponse {
     ctx.json_ok(json!({
         "ok": true,
         "member": member,
+        "sync_status": sync.as_code(),
+        "sync_message": sync.describe_zh(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncInput {
+    slot_id: String,
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+/// `POST /api/v1/team/sync` — immediately deliver an org-charter sync cue to a running idle session.
+pub fn handle_team_sync(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: SyncInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ctx.json_error(400, "invalid_json", &format!("invalid request body: {e}"))
+        }
+    };
+    let slot_id = input.slot_id.trim();
+    if slot_id.is_empty() {
+        return ctx.json_error(400, "invalid_slot_id", "slot_id is required");
+    }
+    let db_path = ctx.state_dir.join("registry.db");
+    let registry = match Registry::open(&db_path) {
+        Ok(r) => r,
+        Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
+    };
+    let slots = registry.slots().unwrap_or_default();
+    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id && !s.is_moss()) else {
+        return ctx.json_error(404, "not_found", &format!("session `{slot_id}` not found"));
+    };
+    let outcome = crate::cmd::team::sync_charter_if_idle(
+        &ctx.state_dir,
+        &registry,
+        slot,
+        input.force == Some(true),
+    );
+    if outcome.is_synced() {
+        record_team_audit(
+            &ctx.state_dir,
+            "team.sync",
+            vec![slot_id.to_string()],
+            format!("已即时推送组织任命书同步至会话 {slot_id}"),
+        );
+    }
+    ctx.json_ok(json!({
+        "ok": true,
+        "synced": outcome.is_synced(),
+        "sync_status": outcome.as_code(),
+        "message": outcome.describe_zh(),
     }))
 }
 

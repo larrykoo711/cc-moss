@@ -220,7 +220,9 @@ export function TeamPage({
       try {
         const res = await api.teamEnroll({ slot_id: slotId })
         await syncAfterMutation(res)
-        toast.success('已收编入队，将在下次交互时注入组织上下文')
+        const syncMsg =
+          !isTeamTopologyResponse(res) && res.sync_message ? ` · ${res.sync_message}` : ''
+        toast.success(`已收编入队${syncMsg}`)
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '收编会话失败')
       } finally {
@@ -295,7 +297,11 @@ export function TeamPage({
       try {
         const res = await api.teamUpdateMember(payload)
         await syncAfterMutation(res)
-        toast.success('组织配置已更新，已递增 Prompt 同步版本')
+        const syncMsg =
+          !isTeamTopologyResponse(res) && res.sync_status && res.sync_status !== 'already_synced' && res.sync_message
+            ? ` · ${res.sync_message}`
+            : ''
+        toast.success(`组织配置已生效${syncMsg}`)
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '更新组织配置失败')
       } finally {
@@ -340,6 +346,27 @@ export function TeamPage({
       }
     },
     [syncAfterMutation],
+  )
+
+  const handleSyncCharter = useCallback(
+    async (slotId: string) => {
+      setMutating(true)
+      try {
+        const res = await api.teamSync(slotId, false)
+        await loadTopology({ silent: true })
+        if (res.synced) {
+          toast.success(res.message ?? '已推送组织同步至目标会话')
+          window.setTimeout(() => void loadTopology({ silent: true }), 1800)
+        } else {
+          toast.info(res.message ?? '当前无法立即同步，将在下次对话时自动加载')
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '同步组织任命书失败')
+      } finally {
+        if (mountedRef.current) setMutating(false)
+      }
+    },
+    [loadTopology],
   )
 
   const colleagues = useMemo(() => contacts?.colleagues ?? [], [contacts?.colleagues])
@@ -544,6 +571,7 @@ export function TeamPage({
         onUpdateMember={handleUpdateMember}
         onAddLink={handleAddLink}
         onRemoveLink={handleRemoveLink}
+        onSyncCharter={handleSyncCharter}
       />
     )
   }

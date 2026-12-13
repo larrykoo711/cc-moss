@@ -900,14 +900,22 @@ fn maybe_inject_team_charter_with_env(
 
     let existing = registry.team_member(&slot.slot_id).ok().flatten();
     if existing.is_none() && (env_enrolled == Some("1") || config.team.auto_enroll) {
-        let raw_parent = env_parent
+        let candidate_parent = env_parent
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != slot.slot_id)
             .unwrap_or(MOSS_ROOT_ID);
-        let fallback_group = std::path::Path::new(&slot.cwd)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string);
+        let raw_parent = if candidate_parent != MOSS_ROOT_ID
+            && !registry
+                .team_member(candidate_parent)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.enrolled)
+        {
+            MOSS_ROOT_ID
+        } else {
+            candidate_parent
+        };
+        let fallback_group = super::team::default_group_from_cwd(&slot.cwd);
         let eff_group = env_group
             .map(str::trim)
             .filter(|s| !s.is_empty())

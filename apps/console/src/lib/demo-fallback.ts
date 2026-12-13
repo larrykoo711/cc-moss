@@ -1084,6 +1084,18 @@ export const demoApi = {
     return recomputeDemoTeamTopology()
   },
 
+  teamSync(slotId: string): { ok: boolean; synced: boolean; sync_status: string; message: string } {
+    demoTeamNodes = demoTeamNodes.map((n) =>
+      n.slot_id === slotId ? { ...n, injected_rev: n.org_rev, prompt_synced: true } : n,
+    )
+    return {
+      ok: true,
+      synced: true,
+      sync_status: 'synced',
+      message: '已即时推送组织同步，目标会话将立即加载最新任命书',
+    }
+  },
+
   teamAddLink(payload: TeamAddLinkInput): TeamTopologyResponse {
     if (payload.from_slot_id === payload.to_slot_id) {
       throw new Error('不能与自身建立平级协作')
