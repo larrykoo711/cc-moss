@@ -496,6 +496,9 @@ struct HostModeSetupSheet: View {
                                 } else if let current = activeRequirement {
                                     activeStageCard(for: current)
                                         .transition(.opacity)
+                                    if current.id != .slackConnected, let connectedSlackIdentityStrip {
+                                        connectedSlackIdentityStrip
+                                    }
                                 } else {
                                     readyStageCard
                                         .transition(.opacity)
@@ -548,6 +551,9 @@ struct HostModeSetupSheet: View {
             } else if let current = activeRequirement {
                 activeStageCard(for: current)
                     .transition(.opacity)
+                if current.id != .slackConnected, let connectedSlackIdentityStrip {
+                    connectedSlackIdentityStrip
+                }
             } else {
                 readyStageCard
                     .transition(.opacity)
@@ -721,11 +727,27 @@ struct HostModeSetupSheet: View {
 
                     Spacer(minLength: 8)
 
-                    Text(hasLoaded ? req.statusText : L.t("Checking…", "检查中…"))
-                        .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
-                        .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if hasLoaded, req.id == .slackConnected, let status = slackStatus, status.connected {
+                        HStack(spacing: 5) {
+                            SlackAvatarImage(
+                                path: status.botAvatarPath,
+                                name: status.botDisplayName ?? status.botName ?? status.workspaceName ?? "Slack",
+                                size: 16,
+                                showSlackBadge: false
+                            )
+                            Text(req.statusText)
+                                .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                                .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    } else {
+                        Text(hasLoaded ? req.statusText : L.t("Checking…", "检查中…"))
+                            .font(.system(size: 11.5, weight: isCurrent ? .medium : .regular))
+                            .foregroundStyle(statusTextColor(for: req, isCurrent: isCurrent))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 36)
@@ -879,7 +901,16 @@ struct HostModeSetupSheet: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 12) {
-                BrandTile(.slack, size: 36)
+                if needsOwnerOnly, let status = slackStatus {
+                    SlackAvatarImage(
+                        path: status.botAvatarPath,
+                        name: status.botDisplayName ?? status.botName ?? status.workspaceName ?? "Slack",
+                        size: 36,
+                        showSlackBadge: true
+                    )
+                } else {
+                    BrandTile(.slack, size: 36)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(
                         locked
@@ -890,6 +921,13 @@ struct HostModeSetupSheet: View {
                     )
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
+
+                    if needsOwnerOnly, let status = slackStatus {
+                        Text(slackBotSummary(status))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.okText(scheme))
+                            .lineLimit(1)
+                    }
 
                     Text(req.reason ?? L.t(
                         "Host mode talks to you and asks for approvals in Slack.",
@@ -991,24 +1029,33 @@ struct HostModeSetupSheet: View {
     }
 
     private var readyStageCard: some View {
-        HStack(spacing: 11) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Theme.okText(scheme))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L.t("Ready for Host Mode", "这台 Mac 已就绪"))
-                    .font(.system(size: 13.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 11) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(Theme.okText(scheme))
-                Text(deferBackgroundService && readiness?.check("daemon_launchd")?.status != .ok
-                     ? L.t("All checks passed. The background service will start once onboarding finishes.",
-                           "检查全部通过，后台服务将在完成引导后自动启动。")
-                     : L.t("All four checks passed. Review always-on options below and turn it on.",
-                           "四项检查全部通过。确认下方常开建议后即可开启。"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L.t("Ready for Host Mode", "这台 Mac 已就绪"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Theme.okText(scheme))
+                    Text(deferBackgroundService && readiness?.check("daemon_launchd")?.status != .ok
+                         ? L.t("All checks passed. The background service will start once onboarding finishes.",
+                               "检查全部通过，后台服务将在完成引导后自动启动。")
+                         : L.t("All four checks passed. Review always-on options below and turn it on.",
+                               "四项检查全部通过。确认下方常开建议后即可开启。"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+
+            if let status = slackStatus, status.connected {
+                Rectangle()
+                    .fill(Color.green.opacity(scheme == .dark ? 0.22 : 0.16))
+                    .frame(height: 1)
+                slackIdentityRow(status)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1020,6 +1067,98 @@ struct HostModeSetupSheet: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.green.opacity(scheme == .dark ? 0.30 : 0.24), lineWidth: 1)
         )
+    }
+
+    private var connectedSlackIdentityStrip: AnyView? {
+        guard let status = slackStatus, status.connected else { return nil }
+        return AnyView(
+            slackIdentityRow(status)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(stageCardBackground)
+                .overlay(stageCardBorder)
+        )
+    }
+
+    private func slackIdentityRow(_ status: SlackStatus) -> some View {
+        let botName = status.botDisplayName ?? status.botName ?? "Moss"
+        let effectiveOwnerId = cleanedOwnerId(slackOwnerUserId) ?? status.ownerUserId
+        let ownerLabel = friendlyOwnerLabel(status, fallbackId: effectiveOwnerId)
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                SlackAvatarImage(
+                    path: status.botAvatarPath,
+                    name: botName,
+                    size: 22,
+                    showSlackBadge: true
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(slackBotSummary(status))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(L.t("Slack connected", "Slack 已连接"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.okText(scheme))
+                        .lineLimit(1)
+                }
+            }
+
+            if let ownerLabel {
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    SlackAvatarImage(
+                        path: status.ownerAvatarPath,
+                        name: status.ownerDisplayName ?? status.ownerUsername ?? ownerLabel,
+                        size: 18,
+                        showSlackBadge: false
+                    )
+                    Text(ownerLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05))
+                )
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func slackBotSummary(_ status: SlackStatus) -> String {
+        let ws = status.workspaceName
+        let bot = status.botDisplayName ?? status.botName.map { "@\($0)" }
+        if let ws, let bot, !ws.isEmpty, !bot.isEmpty {
+            return "\(ws) · \(bot)"
+        }
+        return ws ?? bot ?? "Slack"
+    }
+
+    private func cleanedOwnerId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func friendlyOwnerLabel(_ status: SlackStatus, fallbackId: String?) -> String? {
+        guard let effectiveId = fallbackId ?? status.ownerUserId else { return nil }
+        let matchesStatus = effectiveId == status.ownerUserId
+        if matchesStatus, let display = status.ownerDisplayName, !display.isEmpty {
+            return display
+        }
+        if matchesStatus, let user = status.ownerUsername, !user.isEmpty {
+            return user.hasPrefix("@") ? user : "@\(user)"
+        }
+        return effectiveId
     }
 
     // MARK: - 3. Optional Always-On Mac Section (Collapsed While Fixing Blockers)

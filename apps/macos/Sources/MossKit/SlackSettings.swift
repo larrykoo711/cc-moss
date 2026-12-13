@@ -6,9 +6,12 @@ public struct SlackStatus: Equatable, Sendable {
     public var workspaceName: String?
     public var botUserId: String?
     public var botName: String?
+    public var botDisplayName: String?
+    public var botAvatarPath: String?
     public var ownerUserId: String?
     public var ownerUsername: String?
     public var ownerDisplayName: String?
+    public var ownerAvatarPath: String?
     public var lastError: String?
     /// Explicitly distinguishes macOS Keychain locked state (exit 36 / errSecInteractionNotAllowed)
     /// from an unconfigured or disconnected Slack setup.
@@ -37,15 +40,21 @@ public struct SlackStatus: Equatable, Sendable {
         keychainLocked: Bool = false,
         fileScopesReady: Bool = false,
         pendingSkillProposals: Int = 0,
-        pendingStepUpCount: Int = 0
+        pendingStepUpCount: Int = 0,
+        botDisplayName: String? = nil,
+        botAvatarPath: String? = nil,
+        ownerAvatarPath: String? = nil
     ) {
         self.connected = connected
         self.workspaceName = Self.clean(workspaceName)
         self.botUserId = Self.clean(botUserId)
         self.botName = Self.clean(botName)
+        self.botDisplayName = Self.clean(botDisplayName)
+        self.botAvatarPath = Self.clean(botAvatarPath)
         self.ownerUserId = Self.clean(ownerUserId)
         self.ownerUsername = Self.clean(ownerUsername)
         self.ownerDisplayName = Self.clean(ownerDisplayName)
+        self.ownerAvatarPath = Self.clean(ownerAvatarPath)
         self.lastError = Self.clean(lastError)
         self.keychainLocked = keychainLocked
         self.fileScopesReady = fileScopesReady
@@ -59,9 +68,12 @@ public struct SlackStatus: Equatable, Sendable {
         var workspace_name: String?
         var bot_user_id: String?
         var bot_name: String?
+        var bot_display_name: String?
+        var bot_avatar_path: String?
         var owner_user_id: String?
         var owner_username: String?
         var owner_display_name: String?
+        var owner_avatar_path: String?
         var last_error: String?
         var keychain_locked: Bool?
         var keychain_status: String?
@@ -93,7 +105,10 @@ public struct SlackStatus: Equatable, Sendable {
             keychainLocked: locked,
             fileScopesReady: wire.file_scopes_ready ?? false,
             pendingSkillProposals: wire.pending_skill_proposals ?? 0,
-            pendingStepUpCount: wire.pending_step_up_count ?? 0
+            pendingStepUpCount: wire.pending_step_up_count ?? 0,
+            botDisplayName: wire.bot_display_name,
+            botAvatarPath: wire.bot_avatar_path,
+            ownerAvatarPath: wire.owner_avatar_path
         )
     }
 
@@ -133,8 +148,9 @@ public enum SlackCheck: Equatable, Sendable {
 /// Formatting for the `Owner` row in Settings › Slack.
 public enum SlackOwnerDisplay: Sendable {
     /// Formats a Slack Owner for display:
-    /// - Bound with username: `@alice · U0123456789` (always contains both username and user ID)
-    /// - Bound with display name only: `Alice · U0123456789`
+    /// - Bound with display name and a distinct username: `Alice Chen · @alice`
+    /// - Bound with display name only (or matching username): `Alice Chen`
+    /// - Bound with username only: `@alice · U0123456789`
     /// - Bound with ID only: `U0123456789`
     /// - Unbound: `Not set` / `未设置`
     public static func formatted(
@@ -146,16 +162,234 @@ public enum SlackOwnerDisplay: Sendable {
         guard let cleanId = userId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanId.isEmpty else {
             return lang == .zh ? "未设置" : "Not set"
         }
-        if let rawUser = username?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUser.isEmpty {
-            let handle = rawUser.hasPrefix("@") ? String(rawUser.dropFirst()) : rawUser
-            if !handle.isEmpty {
-                return "@\(handle) · \(cleanId)"
+        let cleanDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handle: String? = {
+            guard let rawUser = username?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUser.isEmpty else {
+                return nil
             }
+            let stripped = rawUser.hasPrefix("@") ? String(rawUser.dropFirst()) : rawUser
+            return stripped.isEmpty ? nil : stripped
+        }()
+
+        if let display = cleanDisplay, !display.isEmpty {
+            if let handle, handle.caseInsensitiveCompare(display) != .orderedSame {
+                return "\(display) · @\(handle)"
+            }
+            return display
         }
-        if let rawDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDisplay.isEmpty {
-            return "\(rawDisplay) · \(cleanId)"
+        if let handle {
+            return "@\(handle) · \(cleanId)"
         }
         return cleanId
+    }
+}
+
+/// One workspace member returned by `cc-moss slack directory [--refresh] --json`.
+public struct SlackDirectoryMember: Equatable, Identifiable, Sendable {
+    public var userId: String
+    public var displayName: String
+    public var username: String?
+    public var avatarPath: String?
+    public var isOwner: Bool
+    public var isBot: Bool
+    public var isWhitelisted: Bool
+
+    public var id: String { userId }
+
+    /// Normalized `@`-stripped handle when `username` is non-empty.
+    public var handle: String? {
+        guard let raw = username?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let stripped = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    public init(
+        userId: String,
+        displayName: String,
+        username: String? = nil,
+        avatarPath: String? = nil,
+        isOwner: Bool = false,
+        isBot: Bool = false,
+        isWhitelisted: Bool = false
+    ) {
+        let cleanId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = Self.clean(username)
+        let cleanDisplay = Self.clean(displayName) ?? cleanUser ?? cleanId
+        self.userId = cleanId
+        self.displayName = cleanDisplay
+        self.username = cleanUser
+        self.avatarPath = Self.clean(avatarPath)
+        self.isOwner = isOwner
+        self.isBot = isBot
+        self.isWhitelisted = isWhitelisted
+    }
+
+    private static func clean(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+/// One workspace channel returned by `cc-moss slack directory [--refresh] --json`.
+public struct SlackDirectoryChannel: Equatable, Identifiable, Sendable {
+    public var channelId: String
+    public var name: String
+    public var isPrivate: Bool
+    public var isWhitelisted: Bool
+
+    public var id: String { channelId }
+
+    public init(
+        channelId: String,
+        name: String,
+        isPrivate: Bool = false,
+        isWhitelisted: Bool = false
+    ) {
+        let cleanId = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.channelId = cleanId
+        self.name = cleanName.isEmpty ? cleanId : cleanName
+        self.isPrivate = isPrivate
+        self.isWhitelisted = isWhitelisted
+    }
+}
+
+/// The answer of `cc-moss slack directory [--refresh] --json` (schema 1).
+public struct SlackDirectory: Equatable, Sendable {
+    public var connected: Bool
+    public var refreshed: Bool
+    public var workspaceName: String?
+    public var botUserId: String?
+    public var botName: String?
+    public var botDisplayName: String?
+    public var botAvatarPath: String?
+    public var ownerUserId: String?
+    public var members: [SlackDirectoryMember]
+    public var channels: [SlackDirectoryChannel]
+
+    public init(
+        connected: Bool = false,
+        refreshed: Bool = false,
+        workspaceName: String? = nil,
+        botUserId: String? = nil,
+        botName: String? = nil,
+        botDisplayName: String? = nil,
+        botAvatarPath: String? = nil,
+        ownerUserId: String? = nil,
+        members: [SlackDirectoryMember] = [],
+        channels: [SlackDirectoryChannel] = []
+    ) {
+        self.connected = connected
+        self.refreshed = refreshed
+        self.workspaceName = Self.clean(workspaceName)
+        self.botUserId = Self.clean(botUserId)
+        self.botName = Self.clean(botName)
+        self.botDisplayName = Self.clean(botDisplayName)
+        self.botAvatarPath = Self.clean(botAvatarPath)
+        self.ownerUserId = Self.clean(ownerUserId)
+        self.members = members
+        self.channels = channels
+    }
+
+    public func member(for userId: String) -> SlackDirectoryMember? {
+        let cleanId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        return members.first { $0.userId == cleanId }
+    }
+
+    public func channel(for channelId: String) -> SlackDirectoryChannel? {
+        let cleanId = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        return channels.first { $0.channelId == cleanId }
+    }
+
+    private struct MemberWire: Decodable {
+        var user_id: String?
+        var display_name: String?
+        var username: String?
+        var avatar_path: String?
+        var is_owner: Bool?
+        var is_bot: Bool?
+        var is_whitelisted: Bool?
+    }
+
+    private struct ChannelWire: Decodable {
+        var channel_id: String?
+        var name: String?
+        var is_private: Bool?
+        var is_whitelisted: Bool?
+    }
+
+    private struct Wire: Decodable {
+        var schema: Int?
+        var connected: Bool?
+        var refreshed: Bool?
+        var workspace_name: String?
+        var bot_user_id: String?
+        var bot_name: String?
+        var bot_display_name: String?
+        var bot_avatar_path: String?
+        var owner_user_id: String?
+        var members: [MemberWire]?
+        var channels: [ChannelWire]?
+    }
+
+    public static func decode(_ data: Data) throws -> SlackDirectory {
+        let wire: Wire
+        do {
+            wire = try JSONDecoder().decode(Wire.self, from: data)
+        } catch {
+            throw MossClient.Failure.unreadable("\(error)")
+        }
+        if let schema = wire.schema, schema > 1 {
+            throw MossClient.Failure.newerSchema(schema)
+        }
+        let members: [SlackDirectoryMember] = (wire.members ?? []).compactMap { m in
+            guard let uid = Self.clean(m.user_id) else { return nil }
+            let resolvedDisplay = Self.clean(m.display_name) ?? Self.clean(m.username) ?? uid
+            return SlackDirectoryMember(
+                userId: uid,
+                displayName: resolvedDisplay,
+                username: m.username,
+                avatarPath: m.avatar_path,
+                isOwner: m.is_owner ?? false,
+                isBot: m.is_bot ?? false,
+                isWhitelisted: m.is_whitelisted ?? false
+            )
+        }
+        let channels: [SlackDirectoryChannel] = (wire.channels ?? []).compactMap { c in
+            guard let cid = Self.clean(c.channel_id) else { return nil }
+            let resolvedName = Self.clean(c.name) ?? cid
+            return SlackDirectoryChannel(
+                channelId: cid,
+                name: resolvedName,
+                isPrivate: c.is_private ?? false,
+                isWhitelisted: c.is_whitelisted ?? false
+            )
+        }
+        return SlackDirectory(
+            connected: wire.connected ?? false,
+            refreshed: wire.refreshed ?? false,
+            workspaceName: wire.workspace_name,
+            botUserId: wire.bot_user_id,
+            botName: wire.bot_name,
+            botDisplayName: wire.bot_display_name,
+            botAvatarPath: wire.bot_avatar_path,
+            ownerUserId: wire.owner_user_id,
+            members: members,
+            channels: channels
+        )
+    }
+
+    private static func clean(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 

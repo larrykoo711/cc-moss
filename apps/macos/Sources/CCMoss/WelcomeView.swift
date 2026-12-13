@@ -38,13 +38,14 @@ struct WelcomeView: View {
     }
     @State private var subflow: Subflow
     @State private var subflowForward = true
-    @State private var celebrationBurst = 0
     @State private var celebratedDone = false
     @State private var hostRefreshTick = 0
     /// Drives the staggered entrance; reset on every step change.
     @State private var shown = false
     @State private var appeared = false
     @State private var plan: InstallPlan?
+    @State private var slackStatus: SlackStatus?
+    @State private var slackOwnerId: String?
     @State private var connecting = false
     @State private var connectProblem: String?
     @State private var selectedAgent: AgentKind
@@ -60,10 +61,13 @@ struct WelcomeView: View {
     @State private var shortcutHits = 0
     @State private var shortcut: PanelShortcut
     @State private var asking = false
-    @State private var hostGateReady = false
+    /// Tri-state Host readiness: `nil` while loading so ready Host setups never flash an amber warning.
+    @State private var hostGateReady: Bool? = nil
     @State private var checkingLaunch = false
     @State private var launching = false
     @State private var launchProblem: String?
+    @AppStorage(PetController.enabledKey) private var moEnabled = false
+    @State private var moWasAlreadyEnabled = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -100,6 +104,12 @@ struct WelcomeView: View {
         _shortcut = State(initialValue: live ? PanelShortcut.load(.standard) : .default)
         _shown = State(initialValue: !live)
         _appeared = State(initialValue: !live)
+        _moWasAlreadyEnabled = State(initialValue: live && start == .mo && UserDefaults.standard.bool(forKey: PetController.enabledKey))
+    }
+
+    private var toolsReady: Bool {
+        guard let plan else { return false }
+        return isRestartRepair ? plan.coreToolsReady : plan.isReady
     }
 
     private var fdaPollKey: String {
@@ -217,9 +227,6 @@ struct WelcomeView: View {
             }
         }
         .clipped()
-        .overlay {
-            ConfettiCelebrationView(trigger: celebrationBurst)
-        }
         // A language switch redraws every word in place: the step and what
         // you chose stay (the window doesn't rebuild the whole view).
         .id(LanguageState.shared.lang)
@@ -234,19 +241,34 @@ struct WelcomeView: View {
             persistWelcomeCheckpoint(withHostSetup: subflow != .none)
             withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { appeared = true }
             enter()
+            // Phase 1: Eagerly refresh independent checks in parallel FIRST so
+            // Startup notifications/login, Slack identity, and `plan` are ready
+            // before Host readiness evaluates `installedAgents`.
             async let planTask: Void = refreshPlan()
-            async let defaultsTask: Void = loadAssistantDefaults()
+            async let slackTask: Void = refreshSlackState()
             async let fdaTask: Void = refreshFullDiskAccess()
-            _ = await (planTask, defaultsTask, fdaTask)
+            async let notifyTask: Void = NotificationStatus.shared.refresh()
+            async let loginTask: Bool = LoginItem.refresh()
+            _ = await (planTask, slackTask, fdaTask, notifyTask, loginTask)
+            tick()
+            // Phase 2: Load assistant/mode defaults & Host gate AFTER `plan`
+            // so `refreshHostGate()` always sees the real `plan`.
+            await loadAssistantDefaults()
+            tick()
         }
         .task(id: flow.step) {
             guard live else { return }
+            if flow.step == .mo {
+                moWasAlreadyEnabled = moEnabled
+            }
             if flow.step == .shortcut {
                 // Lazily enable global shortcut detection only when testing it.
                 HotKeyCenter.shared.start()
             } else if flow.step == .done {
                 if firstRunLocked {
                     await refreshLaunchReadiness()
+                } else if slackStatus == nil {
+                    await refreshSlackState()
                 }
                 maybeTriggerDoneCelebration()
             } else {
@@ -383,21 +405,21 @@ struct WelcomeView: View {
                 dark: scheme == .dark,
                 hits: shortcutHits,
                 shortcut: shortcut,
-                ready: plan?.isReady == true,
+                ready: toolsReady,
                 agent: selectedAgent,
                 mode: selectedMode,
                 still: live ? nil : 2.0
             )
             .id(flow.step)
             .frame(maxWidth: 680)
-            .frame(height: flow.step == .welcome ? 250 : 230)
+            .frame(height: flow.step == .welcome ? 254 : 244)
             .scaleEffect(shown ? 1 : 0.92)
             .opacity(shown ? 1 : 0)
             .contentShape(Rectangle())
             .onTapGesture {
-                if flow.step == .done, !primaryStepBlocked {
+                if live, flow.step == .done, !primaryStepBlocked {
                     WelcomeSound.finish()
-                    celebrationBurst += 1
+                    FullScreenCelebrationOverlay.fire(from: WelcomeWindow.currentWindow)
                 }
             }
 
@@ -579,6 +601,11 @@ struct WelcomeView: View {
                         body: L.t("When a session needs you or stops, you'll hear about it, even right after a restart.",
                                   "会话需要你、或者断了的时候，第一时间告诉你，重启之后也一样。"))
         case .mo:
+            if moWasAlreadyEnabled {
+                return Copy(eyebrow: n, title: L.t("Mo is already on your desktop", "小莫已在你的桌面上"),
+                            body: L.t("It stays quietly in a corner and perks up when something needs you. Adjust how it speaks up below.",
+                                      "它就在你屏幕一角，平时安安静静，有事才冒个泡。可以在下方调整提醒方式。"))
+            }
             return Copy(eyebrow: n, title: L.t("Shall Mo move in?", "请小莫搬到你桌面上？"),
                         body: L.t("It lives in a corner of your screen, stays quiet, and only perks up when something needs you.",
                                   "它住在屏幕一角，平时安安静静，有事才冒个泡。"))
@@ -605,7 +632,7 @@ struct WelcomeView: View {
             assistantControls
         case .workspace:
             VStack(spacing: 10) {
-                ChoiceCard { WorkspaceChoice() }
+                ChoiceCard { WorkspaceChoice(model: model, live: live) }
                 ChoiceCard { TerminalChoice(prefs: model.terminals) }
             }
         case .shortcut:
@@ -618,6 +645,7 @@ struct WelcomeView: View {
         case .startup:
             StartupChoice(
                 live: live,
+                autoEnableLoginOnAppear: firstRunLocked && !isRestartRepair,
                 isHostMode: selectedMode == .host,
                 fullDiskAccess: fullDiskAccess,
                 cliPath: model.cliPath ?? model.client?.executable,
@@ -628,7 +656,7 @@ struct WelcomeView: View {
                 onAutoRestore: { saveHostFlag(HostReadiness.autoRestoreOnBootKey, $0) }
             )
         case .mo:
-            MoChoice()
+            MoChoice(alreadyEnabledOnEntry: moWasAlreadyEnabled)
         case .done:
             doneSummary
         }
@@ -671,6 +699,36 @@ struct WelcomeView: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.6).delay(Double(i) * 0.08), value: ready)
                     Text(L.t(part.en, part.zh)).font(.system(size: 13))
                 }
+            }
+            if live, plan == nil {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text(L.t("Checking terminal setup…", "正在检查终端配置…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            } else if plan != nil, toolsReady, dependencyGuidance == nil {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.okText(scheme))
+                    Text(L.t("Connected & ready", "已连接并就绪"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.okText(scheme))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.green.opacity(scheme == .dark ? 0.14 : 0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.green.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1)
+                )
+                .padding(.top, 2)
             }
             if let guidance = dependencyGuidance {
                 dependencyBanner(
@@ -915,10 +973,23 @@ struct WelcomeView: View {
                             style: .compact
                         )
                     }
-                    Text(assistantCaption)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.caption)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(assistantCaption)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if selectedAssistantStatus?.isReady == true {
+                            Spacer(minLength: 4)
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(L.t("Ready", "已就绪"))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Theme.okText(scheme))
+                            .fixedSize()
+                        }
+                    }
                 }
             }
             ChoiceCard {
@@ -950,7 +1021,9 @@ struct WelcomeView: View {
                     command: guidance.command,
                     canOpenTerminal: guidance.canOpenTerminal
                 )
-            } else if live, firstRunLocked, selectedMode == .host, !hostGateReady {
+            } else if live, selectedMode == .host, hostGateReady == true {
+                hostModeReadyBanner
+            } else if live, selectedMode == .host, hostGateReady == false {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 12))
@@ -978,6 +1051,102 @@ struct WelcomeView: View {
                     .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
             }
         }
+    }
+
+    private var hostModeReadyBanner: some View {
+        let status = slackStatus
+        let botName = status?.botDisplayName ?? status?.botName ?? "Moss"
+        let wsLabel = connectedSlackTitle(status)
+        let ownerLabel = friendlySlackOwnerLabel(status)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.okText(scheme))
+                Text(L.t("Host mode is ready", "主人模式已就绪"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.okText(scheme))
+                Spacer(minLength: 4)
+                Button(L.t("Review", "查看/调整")) {
+                    openHostSetupWindow()
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Theme.okText(scheme))
+                .handCursor()
+            }
+
+            if let status, status.connected {
+                HStack(spacing: 8) {
+                    SlackAvatarImage(
+                        path: status.botAvatarPath,
+                        name: botName,
+                        size: 20,
+                        showSlackBadge: true
+                    )
+                    Text(wsLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let ownerLabel {
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                        SlackAvatarImage(
+                            path: status.ownerAvatarPath,
+                            name: status.ownerDisplayName ?? status.ownerUsername ?? ownerLabel,
+                            size: 16,
+                            showSlackBadge: false
+                        )
+                        Text(ownerLabel)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.green.opacity(scheme == .dark ? 0.14 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.green.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1)
+        )
+    }
+
+    private func connectedSlackTitle(_ status: SlackStatus?) -> String {
+        guard let status else { return "Slack" }
+        if let ws = status.workspaceName, !ws.isEmpty {
+            return "Slack · \(ws)"
+        }
+        if let bot = status.botDisplayName ?? status.botName, !bot.isEmpty {
+            return "Slack · \(bot)"
+        }
+        return "Slack"
+    }
+
+    private func friendlySlackOwnerLabel(_ status: SlackStatus?) -> String? {
+        let configured = slackOwnerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveId = (configured?.isEmpty == false) ? configured : status?.ownerUserId
+        guard let effectiveId, !effectiveId.isEmpty else { return nil }
+        let matchesStatus = effectiveId == status?.ownerUserId
+        if matchesStatus, let display = status?.ownerDisplayName, !display.isEmpty {
+            return display
+        }
+        if matchesStatus, let user = status?.ownerUsername, !user.isEmpty {
+            return user.hasPrefix("@") ? user : "@\(user)"
+        }
+        return effectiveId
     }
 
     private var selectedAssistantStatus: InstallPlan.AgentStatus? {
@@ -1035,7 +1204,7 @@ struct WelcomeView: View {
             plan: plan,
             selectedAgent: selectedAgent,
             mode: selectedMode,
-            hostGateReady: hostGateReady,
+            hostGateReady: hostGateReady == true,
             requireAllParts: !isRestartRepair
         )
     }
@@ -1055,6 +1224,9 @@ struct WelcomeView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.06), lineWidth: 0.5))
                 }
+            }
+            if let status = slackStatus, status.connected {
+                connectedSlackDonePill(status)
             }
             if live, firstRunLocked {
                 if checkingLaunch {
@@ -1105,6 +1277,54 @@ struct WelcomeView: View {
         }
     }
 
+    private func connectedSlackDonePill(_ status: SlackStatus) -> some View {
+        let dark = scheme == .dark
+        let botName = status.botDisplayName ?? status.botName ?? "Slack"
+        let ownerLabel = friendlySlackOwnerLabel(status)
+
+        return HStack(spacing: 7) {
+            SlackAvatarImage(
+                path: status.botAvatarPath,
+                name: botName,
+                size: 18,
+                showSlackBadge: true
+            )
+            Circle()
+                .fill(Theme.okText(scheme))
+                .frame(width: 6, height: 6)
+            Text(connectedSlackTitle(status))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if let ownerLabel {
+                Text("·")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                SlackAvatarImage(
+                    path: status.ownerAvatarPath,
+                    name: status.ownerDisplayName ?? status.ownerUsername ?? ownerLabel,
+                    size: 16,
+                    showSlackBadge: false
+                )
+                Text(ownerLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+        .background(Capsule().fill(.ultraThinMaterial))
+        .background(Capsule().fill(Color.green.opacity(dark ? 0.12 : 0.08)))
+        .overlay(
+            Capsule().strokeBorder(Color.green.opacity(dark ? 0.28 : 0.22), lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(dark ? 0.18 : 0.05), radius: 8, y: 2)
+    }
+
     private func chooseAgent(_ next: AgentKind) {
         userPickedAgent = true
         selectedAgent = next
@@ -1137,7 +1357,7 @@ struct WelcomeView: View {
         if firstRunLocked, !launchPrerequisites.isSatisfied { return }
         celebratedDone = true
         WelcomeSound.finish()
-        celebrationBurst += 1
+        FullScreenCelebrationOverlay.fire(from: WelcomeWindow.currentWindow)
     }
 
     private func openHostSetupWindow() {
@@ -1165,6 +1385,13 @@ struct WelcomeView: View {
     private func exitToWelcome() {
         enterSubflow(.none, forward: false)
         WelcomeWindow.bringForward()
+        guard live else { return }
+        Task {
+            await refreshSlackState()
+            if selectedMode == .host {
+                await refreshHostGate()
+            }
+        }
     }
 
     private func returnToHostFromSlack(refresh: Bool) {
@@ -1215,6 +1442,21 @@ struct WelcomeView: View {
         }
     }
 
+    private func refreshSlackState() async {
+        guard live, let client = model.client else { return }
+        async let slackStatusTask: SlackStatus? = try? client.slackStatus()
+        async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
+        let freshStatus = await slackStatusTask
+        let freshOwner = await slackOwnerTask
+        if let freshStatus {
+            slackStatus = freshStatus
+        }
+        if let freshOwner {
+            let trimmed = freshOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+            slackOwnerId = trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
     private func refreshHostGate() async {
         guard live, let client = model.client else { return }
         async let readinessTask: HostReadiness? = try? client.hostCheck()
@@ -1223,6 +1465,13 @@ struct WelcomeView: View {
         let freshReadiness = await readinessTask
         let freshSlackStatus = await slackStatusTask
         let freshSlackOwner = await slackOwnerTask
+        if let freshSlackStatus {
+            slackStatus = freshSlackStatus
+        }
+        if let freshSlackOwner {
+            let trimmed = freshSlackOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+            slackOwnerId = trimmed.isEmpty ? nil : trimmed
+        }
         let fda = await FullDiskAccess.probeEffective(readiness: freshReadiness)
         if let fda {
             fullDiskAccess = fda.grant
@@ -1235,8 +1484,8 @@ struct WelcomeView: View {
             readiness: freshReadiness,
             liveFullDiskAccess: fda?.grant ?? fullDiskAccess,
             installedAgents: installedAgents,
-            slackStatus: freshSlackStatus,
-            slackOwnerUserId: freshSlackOwner,
+            slackStatus: freshSlackStatus ?? slackStatus,
+            slackOwnerUserId: freshSlackOwner ?? slackOwnerId,
             deferBackgroundService: firstRunLocked
         )
         hostGateReady = gate.isReady
@@ -1271,7 +1520,7 @@ struct WelcomeView: View {
             }
             await refreshPlan()
             connecting = false
-            if plan?.isReady == true, !(firstRunLocked && (plan?.missingTmux == true || plan?.hasAnyReadyAgent == false)) {
+            if toolsReady, !(firstRunLocked && (plan?.missingTmux == true || plan?.hasAnyReadyAgent == false)) {
                 try? await Task.sleep(for: .milliseconds(650)) // let the ticks land
                 if flow.step == .tools { move(forward: true) { $0.next() } }
             }
@@ -1285,7 +1534,9 @@ struct WelcomeView: View {
         guard live else { return nil }
         switch flow.step {
         case .tools:
-            return plan?.isReady == true || model.client == nil ? nil : .connect
+            guard let plan, model.client != nil else { return nil }
+            let ready = isRestartRepair ? plan.coreToolsReady : plan.isReady
+            return ready ? nil : .connect
         case .startup:
             return [.allowed, .denied, .unavailable].contains(NotificationStatus.shared.auth) ? nil : .notify
         case .shortcut:
@@ -1319,10 +1570,10 @@ struct WelcomeView: View {
         guard live, firstRunLocked else { return false }
         switch flow.step {
         case .tools:
-            guard let plan else { return pending == nil }
+            guard let plan else { return true }
             return pending == nil && (plan.missingTmux || !plan.hasAnyReadyAgent)
         case .assistant:
-            return selectedAssistantBlocked || (selectedMode == .host && !hostGateReady)
+            return selectedAssistantBlocked || (selectedMode == .host && hostGateReady != true)
         case .done:
             return checkingLaunch || !launchPrerequisites.isSatisfied
         default:
@@ -1332,7 +1583,7 @@ struct WelcomeView: View {
 
     private func tick() {
         var done: Set<WelcomeFlow.Step> = []
-        if plan?.isReady == true { done.insert(.tools) }
+        if toolsReady { done.insert(.tools) }
         if LoginItem.isEnabled, NotificationStatus.shared.auth == .allowed { done.insert(.startup) }
         flow.satisfied(done)
     }
@@ -1370,8 +1621,10 @@ struct WelcomeView: View {
 
             if flow.step == .done, !primaryStepBlocked {
                 Button {
-                    WelcomeSound.finish()
-                    celebrationBurst += 1
+                    if live {
+                        WelcomeSound.finish()
+                        FullScreenCelebrationOverlay.fire(from: WelcomeWindow.currentWindow)
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "sparkles")
@@ -1390,7 +1643,7 @@ struct WelcomeView: View {
                 .handCursor()
             }
 
-            if flow.step == .done, selectedMode == .host, !firstRunLocked {
+            if flow.step == .done, selectedMode == .host, !firstRunLocked, slackStatus?.connected != true {
                 SoftButton(title: L.t("Connect Slack…", "连接 Slack…"),
                            icon: "bubble.left.and.bubble.right") {
                     WelcomeSound.finish()
@@ -1552,7 +1805,7 @@ struct WelcomeView: View {
                 dark: scheme == .dark,
                 hits: shortcutHits,
                 shortcut: shortcut,
-                ready: plan?.isReady == true,
+                ready: toolsReady,
                 agent: selectedAgent,
                 mode: selectedMode,
                 still: live ? nil : 2.0
@@ -1659,9 +1912,15 @@ private struct ChoiceCard<Content: View>: View {
     }
 }
 
-/// The workspace: a folder, or the last one used.
+/// The workspace: a folder, or the last one used, validated via `client.checkDirectories`.
 private struct WorkspaceChoice: View {
+    let model: AppModel
+    var live: Bool = true
     @AppStorage(NewSession.workspaceKey) private var workspace = ""
+    @State private var request = UUID()
+    @State private var checking = false
+    @State private var validationError: String?
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1673,28 +1932,104 @@ private struct WorkspaceChoice: View {
                 Text(workspace.isEmpty ? L.t("The folder I used last", "上次用的目录") : (workspace as NSString).lastPathComponent)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
+                if !workspace.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(L.t("Configured", "已配置"))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.okText(scheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.green.opacity(scheme == .dark ? 0.16 : 0.10)))
+                    .fixedSize()
+                }
                 Spacer(minLength: 6)
                 SoftButton(title: workspace.isEmpty ? L.t("Choose…", "选择…") : L.t("Change…", "换一个…"),
                            icon: Icons.chooseFolder) { choose() }
+                    .disabled(checking)
             }
-            // The whole path on its own line: long ones wrap once, then
-            // lose their middle, never their ends.
-            Text(workspace.isEmpty ? L.t("Or pick a workspace to always start in.", "也可以选一个固定的工作区。")
-                                   : Grouping.tilde(workspace, home: NSHomeDirectory()))
-                .font(.system(size: 11, design: workspace.isEmpty ? .default : .monospaced))
-                .foregroundStyle(Theme.caption)
-                .lineLimit(2)
-                .truncationMode(.middle)
-                .fixedSize(horizontal: false, vertical: true)
+            if checking {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(L.t("Checking working folder…", "正在检查工作目录…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
                 .padding(.leading, 36)
+            } else {
+                // The whole path on its own line: long ones wrap once, then
+                // lose their middle, never their ends.
+                Text(workspace.isEmpty ? L.t("Or pick a workspace to always start in.", "也可以选一个固定的工作区。")
+                                       : Grouping.tilde(workspace, home: NSHomeDirectory()))
+                    .font(.system(size: 11, design: workspace.isEmpty ? .default : .monospaced))
+                    .foregroundStyle(Theme.caption)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 36)
+            }
+
+            if let validationError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.amberText(scheme))
+                        .padding(.top, 1)
+                    Text(validationError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.amberText(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 36)
+                .transition(.opacity)
+            }
         }
+        .onDisappear { request = UUID() }
     }
 
     private func choose() {
+        let token = UUID()
+        request = token
         FilePicker.choose(.folder, from: NSApp.keyWindow, startingAt: workspace.isEmpty ? nil : workspace,
                           message: L.t("New sessions will start here.", "以后新会话都从这里开始。"),
                           prompt: L.t("Use This Folder", "用这个目录")) { path in
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { workspace = path }
+            guard request == token else { return }
+            guard live, let client = model.client else {
+                validationError = nil
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { workspace = path }
+                return
+            }
+            // During first-run onboarding before `model.refresh()` has populated
+            // snapshot capabilities, probe the CLI with `workingDirectory: 1`.
+            let hadKnownCap = model.cliCapabilities.checksWorkingDirectory
+            let capabilities = hadKnownCap ? model.cliCapabilities : CLICapabilities(workingDirectory: 1)
+            checking = true
+            validationError = nil
+            Task { @MainActor in
+                do {
+                    let checks = try await client.checkDirectories([path], capabilities: capabilities)
+                    guard request == token else { return }
+                    checking = false
+                    guard let check = checks.first, check.approvedForNewSession, let canonical = check.canonical else {
+                        validationError = checks.first?.explanation ?? WorkingDirectoryReason.unavailable.explanation
+                        return
+                    }
+                    validationError = nil
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { workspace = canonical }
+                } catch {
+                    guard request == token else { return }
+                    checking = false
+                    let desc = AppModel.describe(error)
+                    if !hadKnownCap && desc.localizedCaseInsensitiveContains("unrecognized") {
+                        validationError = nil
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { workspace = path }
+                    } else {
+                        validationError = desc
+                    }
+                }
+            }
         }
     }
 }
@@ -1769,25 +2104,51 @@ private struct ShortcutChoice: View {
     }
 }
 
-/// Open at login (suggested on: the one time we ask, A8), notifications,
-/// and compact Host Mac readiness when Host mode was chosen.
+/// Open at login (default-enabled only on brand-new first-run installs, A8),
+/// notifications, and compact Host Mac readiness when Host mode was chosen.
 private struct StartupChoice: View {
     let live: Bool
-    var isHostMode = false
-    var fullDiskAccess: Grant = .unknown
-    var cliPath: String? = nil
-    var fdaDragOverride: PermissionDragTarget? = nil
+    var autoEnableLoginOnAppear: Bool
+    var isHostMode: Bool
+    var fullDiskAccess: Grant
+    var cliPath: String?
+    var fdaDragOverride: PermissionDragTarget?
     @Binding var preventSleep: Bool
     @Binding var autoRestoreOnBoot: Bool
-    var onPreventSleep: (Bool) -> Void = { _ in }
-    var onAutoRestore: (Bool) -> Void = { _ in }
+    var onPreventSleep: (Bool) -> Void
+    var onAutoRestore: (Bool) -> Void
 
-    @State private var openAtLogin = true
+    @State private var openAtLogin: Bool
     /// A change is on its way to the system: the switch waits for it.
     @State private var loginBusy = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.demoPermissionDragTargets) private var demoDragTargets
     private var status: NotificationStatus { NotificationStatus.shared }
+
+    init(
+        live: Bool,
+        autoEnableLoginOnAppear: Bool = false,
+        isHostMode: Bool = false,
+        fullDiskAccess: Grant = .unknown,
+        cliPath: String? = nil,
+        fdaDragOverride: PermissionDragTarget? = nil,
+        preventSleep: Binding<Bool>,
+        autoRestoreOnBoot: Binding<Bool>,
+        onPreventSleep: @escaping (Bool) -> Void = { _ in },
+        onAutoRestore: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.live = live
+        self.autoEnableLoginOnAppear = autoEnableLoginOnAppear
+        self.isHostMode = isHostMode
+        self.fullDiskAccess = fullDiskAccess
+        self.cliPath = cliPath
+        self.fdaDragOverride = fdaDragOverride
+        self._preventSleep = preventSleep
+        self._autoRestoreOnBoot = autoRestoreOnBoot
+        self.onPreventSleep = onPreventSleep
+        self.onAutoRestore = onAutoRestore
+        self._openAtLogin = State(initialValue: live ? LoginItem.isEnabled : true)
+    }
 
     private var fdaDragTarget: PermissionDragTarget? {
         guard isHostMode, fullDiskAccess != .allowed else { return nil }
@@ -1828,8 +2189,15 @@ private struct StartupChoice: View {
                     Spacer()
                     switch status.auth {
                     case .allowed:
-                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(Theme.okText(scheme))
-                            .transition(.scale.combined(with: .opacity))
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.okText(scheme))
+                            Text(L.t("Allowed", "已允许"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Theme.okText(scheme))
+                        }
+                        .transition(.scale.combined(with: .opacity))
                     case .denied:
                         SoftButton(title: L.t("Settings", "去设置"), icon: "gearshape") { NotificationStatus.openSystemSettings() }
                     default:
@@ -1902,8 +2270,12 @@ private struct StartupChoice: View {
         }
         .onAppear {
             guard live else { return }
+            openAtLogin = LoginItem.isEnabled
             Task {
-                if !(await LoginItem.refresh()) { try? await LoginItem.set(true) }
+                let current = await LoginItem.refresh()
+                if !current && autoEnableLoginOnAppear {
+                    try? await LoginItem.set(true)
+                }
                 openAtLogin = LoginItem.isEnabled
             }
             Task { await status.refresh() }
@@ -1923,14 +2295,21 @@ private struct StartupChoice: View {
 
 /// Mo: in or not, and whether it speaks up.
 private struct MoChoice: View {
+    var alreadyEnabledOnEntry: Bool = false
     @AppStorage(PetController.enabledKey) private var enabled = false
     @AppStorage(VoiceMode.key) private var voice = VoiceMode.off.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                pill(L.t("Yes, invite it", "好呀，请它来"), on: enabled) { set(true) }
-                pill(L.t("Not now", "先不用"), on: !enabled) { set(false) }
+                pill(
+                    alreadyEnabledOnEntry ? L.t("Keep on", "保持开启") : L.t("Yes, invite it", "好呀，请它来"),
+                    on: enabled
+                ) { set(true) }
+                pill(
+                    alreadyEnabledOnEntry ? L.t("Turn off for now", "暂时关闭") : L.t("Not now", "先不用"),
+                    on: !enabled
+                ) { set(false) }
             }
             if enabled {
                 ChoiceCard {

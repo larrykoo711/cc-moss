@@ -40,35 +40,45 @@ private actor StdinRecordingRunner: CommandRunner {
 }
 
 @Suite struct SlackSettingsTests {
-    // MARK: - Mutation 1: Owner formatting shows both username and Slack user ID
+    // MARK: - Mutation 1: Owner formatting prefers friendly displayName over raw IDs
 
-    @Test func testSlackOwnerDisplayShowsUsernameAndId() {
-        let bound = SlackOwnerDisplay.formatted(
+    @Test func testSlackOwnerDisplayPrefersDisplayName() {
+        // Display name + distinct username -> "Alice Chen · @alice" (no raw ID).
+        let withDistinctHandle = SlackOwnerDisplay.formatted(
             userId: "U0123456789",
             username: "alice",
+            displayName: "Alice Chen",
+            lang: .en
+        )
+        #expect(withDistinctHandle == "Alice Chen · @alice")
+        #expect(!withDistinctHandle.contains("U0123456789"))
+
+        // Display name matching username (case-insensitively) -> display name only.
+        let matchingHandle = SlackOwnerDisplay.formatted(
+            userId: "U0123456789",
+            username: "@alice",
             displayName: "Alice",
             lang: .en
         )
-        #expect(bound == "@alice · U0123456789")
-        #expect(bound.contains("@alice"))
-        #expect(bound.contains("U0123456789"))
+        #expect(matchingHandle == "Alice")
 
-        // Leading '@' in username is normalized instead of producing '@@alice'.
-        let prefixed = SlackOwnerDisplay.formatted(
-            userId: "U0123456789",
-            username: "@alice",
-            lang: .zh
-        )
-        #expect(prefixed == "@alice · U0123456789")
-
-        // Falls back to displayName + ID when username is absent.
+        // Display name only -> display name without raw ID.
         let displayOnly = SlackOwnerDisplay.formatted(
             userId: "W0123456789",
             username: nil,
-            displayName: "Alice",
+            displayName: "Alice Chen",
             lang: .en
         )
-        #expect(displayOnly == "Alice · W0123456789")
+        #expect(displayOnly == "Alice Chen")
+
+        // Leading '@' in username is normalized when displayName is absent.
+        let usernameOnly = SlackOwnerDisplay.formatted(
+            userId: "U0123456789",
+            username: "@alice",
+            displayName: nil,
+            lang: .zh
+        )
+        #expect(usernameOnly == "@alice · U0123456789")
 
         // ID only when neither username nor display name is available.
         let idOnly = SlackOwnerDisplay.formatted(userId: "U0123456789", username: nil, displayName: nil, lang: .en)
@@ -78,16 +88,16 @@ private actor StdinRecordingRunner: CommandRunner {
         #expect(SlackOwnerDisplay.formatted(userId: nil, username: "alice", lang: .en) == "Not set")
         #expect(SlackOwnerDisplay.formatted(userId: "   ", username: "alice", lang: .zh) == "未设置")
 
-        // SlackStatus.ownerDisplay does not attach stale username when configured owner ID differs.
+        // SlackStatus.ownerDisplay does not attach stale identity when configured owner ID differs.
         let status = SlackStatus(
             connected: true,
             ownerUserId: "U0123456789",
             ownerUsername: "alice",
-            ownerDisplayName: "Alice"
+            ownerDisplayName: "Alice Chen"
         )
-        #expect(status.ownerDisplay(fallbackOwnerUserId: "U0123456789", lang: .en) == "@alice · U0123456789")
+        #expect(status.ownerDisplay(fallbackOwnerUserId: "U0123456789", lang: .en) == "Alice Chen · @alice")
         #expect(status.ownerDisplay(fallbackOwnerUserId: "U0987654321", lang: .en) == "U0987654321")
-        #expect(status.ownerDisplay(fallbackOwnerUserId: nil, lang: .en) == "@alice · U0123456789")
+        #expect(status.ownerDisplay(fallbackOwnerUserId: nil, lang: .en) == "Alice Chen · @alice")
     }
 
     // MARK: - Mutation 2: Remote Host kill switch requires valid Owner AND Host mode
@@ -263,7 +273,7 @@ private actor StdinRecordingRunner: CommandRunner {
         #expect(!connected.keychainLocked)
         #expect(connected.workspaceName == "demo-workspace")
         #expect(connected.botName == "moss")
-        #expect(connected.ownerDisplay(lang: .en) == "@alice · U0123456789")
+        #expect(connected.ownerDisplay(lang: .en) == "Alice")
 
         // Newer schema is rejected cleanly.
         #expect(throws: MossClient.Failure.newerSchema(2)) {
@@ -645,5 +655,144 @@ private actor StdinRecordingRunner: CommandRunner {
         } catch {
             Issue.record("Unexpected error type: \(error)")
         }
+    }
+
+    // MARK: - Bot/Owner Identity & Avatar Fields + Slack Directory Decoding
+
+    @Test func testSlackStatusDecodesIdentityAndAvatarFields() throws {
+        // Legacy payload omitting the 3 new identity/avatar fields decodes cleanly with nil defaults.
+        let legacy = try SlackStatus.decode(Data(#"{"schema":1,"connected":true,"workspace_name":"demo-ws"}"#.utf8))
+        #expect(legacy.botDisplayName == nil)
+        #expect(legacy.botAvatarPath == nil)
+        #expect(legacy.ownerAvatarPath == nil)
+
+        // Full payload with bot_display_name, bot_avatar_path, and owner_avatar_path.
+        let json = #"""
+        {
+          "schema": 1,
+          "connected": true,
+          "workspace_name": "demo-workspace",
+          "bot_user_id": "U0987654321",
+          "bot_name": "moss",
+          "bot_display_name": "  Moss Assistant  ",
+          "bot_avatar_path": "/tmp/cc-moss-test/bot-avatar.png",
+          "owner_user_id": "U0123456789",
+          "owner_username": "alice",
+          "owner_display_name": "Alice Chen",
+          "owner_avatar_path": "/tmp/cc-moss-test/owner-avatar.png"
+        }
+        """#
+        let status = try SlackStatus.decode(Data(json.utf8))
+        #expect(status.connected)
+        #expect(status.botDisplayName == "Moss Assistant")
+        #expect(status.botAvatarPath == "/tmp/cc-moss-test/bot-avatar.png")
+        #expect(status.ownerAvatarPath == "/tmp/cc-moss-test/owner-avatar.png")
+        #expect(status.ownerDisplay(lang: .en) == "Alice Chen · @alice")
+    }
+
+    @Test func testSlackDirectoryDecodesMembersAndChannelsAndClientInvokesCLI() async throws {
+        let directoryJSON = #"""
+        {
+          "schema": 1,
+          "connected": true,
+          "refreshed": true,
+          "workspace_name": "demo-workspace",
+          "bot_user_id": "U0987654321",
+          "bot_name": "moss",
+          "bot_display_name": "Moss",
+          "bot_avatar_path": "/tmp/cc-moss-test/bot.png",
+          "owner_user_id": "U0123456789",
+          "members": [
+            {
+              "user_id": "U0123456789",
+              "display_name": "Alice Chen",
+              "username": "alice",
+              "avatar_path": "/tmp/cc-moss-test/alice.png",
+              "is_owner": true,
+              "is_bot": false,
+              "is_whitelisted": true
+            },
+            {
+              "user_id": "U0987654321",
+              "username": "moss",
+              "is_owner": false,
+              "is_bot": true,
+              "is_whitelisted": false
+            }
+          ],
+          "channels": [
+            {
+              "channel_id": "C0123456789",
+              "name": "ops-alerts",
+              "is_private": false,
+              "is_whitelisted": true
+            },
+            {
+              "channel_id": "G0987654321",
+              "name": "core-team",
+              "is_private": true,
+              "is_whitelisted": false
+            }
+          ]
+        }
+        """#
+
+        let decoded = try SlackDirectory.decode(Data(directoryJSON.utf8))
+        #expect(decoded.connected)
+        #expect(decoded.refreshed)
+        #expect(decoded.workspaceName == "demo-workspace")
+        #expect(decoded.botUserId == "U0987654321")
+        #expect(decoded.botName == "moss")
+        #expect(decoded.botDisplayName == "Moss")
+        #expect(decoded.botAvatarPath == "/tmp/cc-moss-test/bot.png")
+        #expect(decoded.ownerUserId == "U0123456789")
+
+        #expect(decoded.members.count == 2)
+        let alice = try #require(decoded.member(for: "U0123456789"))
+        #expect(alice.id == "U0123456789")
+        #expect(alice.displayName == "Alice Chen")
+        #expect(alice.username == "alice")
+        #expect(alice.avatarPath == "/tmp/cc-moss-test/alice.png")
+        #expect(alice.isOwner)
+        #expect(!alice.isBot)
+        #expect(alice.isWhitelisted)
+
+        // Member with omitted display_name gracefully falls back to username.
+        let bot = try #require(decoded.member(for: "U0987654321"))
+        #expect(bot.displayName == "moss")
+        #expect(bot.isBot)
+        #expect(!bot.isOwner)
+
+        #expect(decoded.channels.count == 2)
+        let ops = try #require(decoded.channel(for: "C0123456789"))
+        #expect(ops.id == "C0123456789")
+        #expect(ops.name == "ops-alerts")
+        #expect(!ops.isPrivate)
+        #expect(ops.isWhitelisted)
+
+        let core = try #require(decoded.channel(for: "G0987654321"))
+        #expect(core.name == "core-team")
+        #expect(core.isPrivate)
+        #expect(!core.isWhitelisted)
+
+        // Newer schema is rejected cleanly.
+        #expect(throws: MossClient.Failure.newerSchema(2)) {
+            try SlackDirectory.decode(Data(#"{"schema":2,"connected":true}"#.utf8))
+        }
+
+        // Client passes exact argv for cached and refreshed directory reads.
+        let runner = StdinRecordingRunner([
+            CommandResult(status: 0, stdout: Data(directoryJSON.utf8), stderr: ""),
+            CommandResult(status: 0, stdout: Data(directoryJSON.utf8), stderr: ""),
+        ])
+        let client = MossClient(executable: "/demo/cc-moss", runner: runner)
+        _ = try await client.slackDirectory(refresh: false)
+        _ = try await client.slackDirectory(refresh: true)
+
+        let calls = await runner.calls.map(\.arguments)
+        #expect(calls == [
+            ["slack", "directory", "--json"],
+            ["slack", "directory", "--refresh", "--json"],
+        ])
     }
 }

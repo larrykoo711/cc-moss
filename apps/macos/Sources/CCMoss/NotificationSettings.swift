@@ -28,7 +28,7 @@ struct NotificationSettings: View {
         SettingsCard(title: L.t("What to Tell You", "提醒哪些事")) {
             KindRow(kind: .needsYou,
                     title: L.t("Waiting for you", "在等你"),
-                    detail: L.t("When Claude needs a yes or an answer.", "Claude 要你同意或回答问题时。"))
+                    detail: L.t("When a session needs a yes or an answer.", "会话要你同意或回答问题时。"))
             KindRow(kind: .interrupted,
                     title: L.t("Session stopped", "会话断了"),
                     detail: L.t("When one stops unexpectedly. Nothing's lost.", "意外停下时告诉你，进度都还在。"))

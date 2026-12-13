@@ -224,20 +224,35 @@ struct SettingsView: View {
             .cursor(.iBeam)
             .animation(.easeOut(duration: 0.15), value: searchFocused)
             .padding(.bottom, 10)
-            ForEach(tabs, id: \.self) { t in
-                if t.startsGroup, search.isEmpty {
-                    Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 1)
-                        .padding(.horizontal, 8).padding(.vertical, 6)
+            if tabs.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: Icons.search)
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(.tertiary)
+                    Text(L.t("No matching settings", "没有匹配的设置"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                SidebarItem(
-                    tab: t,
-                    selected: t == tab,
-                    badge: t == .permissions && PermissionCenter.shared.attention(
-                        terminals: model.terminals,
-                        mode: model.mossDesk.status?.mode ?? .steward,
-                        documentsAccess: model.mossDesk.status?.tccDocumentsAccess
-                    ) > 0
-                ) { go(t) }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 36)
+                .padding(.horizontal, 12)
+            } else {
+                ForEach(tabs, id: \.self) { t in
+                    if t.startsGroup, search.isEmpty {
+                        Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 1)
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                    }
+                    SidebarItem(
+                        tab: t,
+                        selected: t == tab,
+                        badge: t == .permissions && PermissionCenter.shared.attention(
+                            terminals: model.terminals,
+                            mode: model.mossDesk.status?.mode ?? .steward,
+                            documentsAccess: model.mossDesk.status?.tccDocumentsAccess
+                        ) > 0
+                    ) { go(t) }
+                }
             }
             Spacer()
         }
@@ -547,12 +562,12 @@ struct GeneralSettings: View {
             }
         }
         .task { openAtLogin = await LoginItem.refresh() }
-        SettingsCard(title: L.t("Language", "语言")) {
+        SettingsCard(title: L.t("Interface", "外观与语言")) {
             CardRow(
                 title: L.t("Language", "语言"),
                 detail: languageError ?? L.t("Follow your Mac, or pick one. The terminal follows too.",
                                              "跟随系统，也可以固定成中文或英文。"),
-                divider: false
+                divider: true
             ) {
                 SlidingPicker(selection: $language, options: [
                     (LangChoice.auto.rawValue, L.t("System", "跟随系统")),
@@ -561,8 +576,6 @@ struct GeneralSettings: View {
                 ])
                 .onChange(of: language) { _, new in setLanguage(new) }
             }
-        }
-        SettingsCard(title: L.t("Appearance", "外观")) {
             CardRow(
                 title: L.t("Appearance", "外观"),
                 detail: L.t("Follow your Mac, or keep it light or dark.",
@@ -830,9 +843,8 @@ struct ProgramRow: View {
     var body: some View {
         CardRow(
             title: L.t("cc-moss in Terminal", "终端里的 cc-moss"),
-            detail: model.cliPath == nil
-                ? L.t("Not found yet. Use Choose… to point to it.", "还没找到，点「选择…」指一下位置。")
-                : L.t("Type cc-moss in any terminal to use it there.", "在终端里输入 cc-moss 也能用。"),
+            detail: model.cliPath.map { Grouping.tilde($0, home: NSHomeDirectory()) }
+                ?? L.t("Not found yet. Use Choose… to point to it.", "还没找到，点「选择…」指一下位置。"),
             divider: false
         ) {
             HStack(spacing: 8) {
@@ -843,7 +855,7 @@ struct ProgramRow: View {
                 SoftButton(title: L.t("Choose…", "选择…"), icon: Icons.choose) { choose() }
             }
         }
-        .tip(model.cliPath.map { Grouping.tilde($0, home: NSHomeDirectory()) } ?? L.t("Not found", "没找到"))
+        .tip(model.cliPath ?? L.t("Not found", "没找到"))
     }
 
     private func set(_ path: String?) {
@@ -908,6 +920,9 @@ struct AboutSettings: View {
         VStack(spacing: 22) {
             hero
             SettingsCard(title: L.t("Software Update", "软件更新")) {
+                if let cli = cliVersion {
+                    versionAlignRow(cli: cli)
+                }
                 CardRow(title: updateTitle, detail: updateDetail) {
                     updateControl
                 }
@@ -949,7 +964,6 @@ struct AboutSettings: View {
                     VersionChip(label: "App", value: model.version)
                     VersionChip(label: L.t("CLI", "命令行"), value: cliVersion ?? "—")
                     LicenseChip()
-                    if let cli = cliVersion { alignButton(cli: cli) }
                 }
                 .padding(.top, 2)
                 HStack(spacing: 14) {
@@ -972,22 +986,30 @@ struct AboutSettings: View {
 
     // MARK: Versions
 
-    /// When the app and the command differ, one button brings the older one
-    /// up to date (A12): `cc-moss update` or, for the app, `cc-moss install`.
-    @ViewBuilder private func alignButton(cli: String) -> some View {
+    /// When the app and the command differ, a dedicated row inside Software Update
+    /// brings the older one up to date (A12): `cc-moss update` or `cc-moss install`.
+    @ViewBuilder private func versionAlignRow(cli: String) -> some View {
         switch VersionMatch.of(app: model.version, cli: cli) {
         case .cliOlder:
-            SoftButton(title: aligning ? L.t("Updating…", "正在升级…") : L.t("Update Command Line", "升级命令行"),
-                       icon: "exclamationmark.triangle.fill") { align(.cliOlder) }
-                .disabled(aligning)
-                .tip(L.t("The command line is older than the app. This runs cc-moss update.",
-                         "命令行比 App 旧，点一下运行 cc-moss update。"))
+            CardRow(
+                title: L.t("Command line is older than the app", "命令行版本比 App 旧"),
+                detail: L.t("App is \(model.version) while CLI is \(cli). Run cc-moss update to align them.",
+                            "App 为 \(model.version)，命令行为 \(cli)。点一下即可同步升级。")
+            ) {
+                SoftButton(title: aligning ? L.t("Updating…", "正在升级…") : L.t("Update Command Line", "升级命令行"),
+                           icon: "exclamationmark.triangle.fill", prominent: true) { align(.cliOlder) }
+                    .disabled(aligning)
+            }
         case .appOlder:
-            SoftButton(title: aligning ? L.t("Updating…", "正在更新…") : L.t("Update the App", "更新 App"),
-                       icon: "exclamationmark.triangle.fill") { align(.appOlder) }
-                .disabled(aligning)
-                .tip(L.t("The app is older than the command line. It updates itself and reopens.",
-                         "App 比命令行旧，点一下就换成新版，并自动重新打开。"))
+            CardRow(
+                title: L.t("App is older than the command line", "App 版本比命令行旧"),
+                detail: L.t("CLI is \(cli) while App is \(model.version). Updates the app and reopens.",
+                            "命令行为 \(cli)，App 为 \(model.version)。点一下换成新版并重新打开。")
+            ) {
+                SoftButton(title: aligning ? L.t("Updating…", "正在更新…") : L.t("Update the App", "更新 App"),
+                           icon: "exclamationmark.triangle.fill", prominent: true) { align(.appOlder) }
+                    .disabled(aligning)
+            }
         case .same, .unknown:
             EmptyView()
         }

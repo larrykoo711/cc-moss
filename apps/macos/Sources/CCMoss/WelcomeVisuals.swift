@@ -57,20 +57,20 @@ enum WelcomeArtwork: String, CaseIterable {
 /// and subtle levitation motion. Static under Reduce Motion or screenshot mode.
 struct WelcomeArtImage: View {
     let artwork: WelcomeArtwork
-    var maxWidth: CGFloat = 280
-    var maxHeight: CGFloat = 220
+    var maxWidth: CGFloat = 340
+    var maxHeight: CGFloat = 228
     var glowColor: Color = Theme.brand
     var glowRadius: CGFloat = 46
-    var floatAmplitude: CGFloat = 6
-    var floatSpeed: Double = 1.45
+    var floatAmplitude: CGFloat = 4
+    var floatSpeed: Double = 1.25
     var t: Double = 0
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let dark = scheme == .dark
         let dy = CGFloat(sin(t * floatSpeed)) * floatAmplitude
-        let bloomW = maxWidth * 1.55
-        let bloomH = maxHeight * 1.45
+        let bloomW = maxWidth * 1.48
+        let bloomH = maxHeight * 1.40
         Group {
             if let nsImage = artwork.image {
                 Image(nsImage: nsImage)
@@ -79,8 +79,8 @@ struct WelcomeArtImage: View {
                     .antialiased(true)
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                    .shadow(color: .black.opacity(dark ? 0.45 : 0.18), radius: 22, y: 12)
-                    .shadow(color: glowColor.opacity(dark ? 0.22 : 0.12), radius: 14, y: 4)
+                    .shadow(color: .black.opacity(dark ? 0.40 : 0.16), radius: 20, y: 10)
+                    .shadow(color: glowColor.opacity(dark ? 0.18 : 0.10), radius: 14, y: 4)
                     .offset(y: dy)
             } else {
                 Color.clear
@@ -94,18 +94,18 @@ struct WelcomeArtImage: View {
                 .fill(
                     RadialGradient(
                         colors: [
-                            glowColor.opacity(dark ? 0.30 : 0.19),
-                            glowColor.opacity(dark ? 0.12 : 0.07),
-                            glowColor.opacity(dark ? 0.03 : 0.015),
+                            glowColor.opacity(dark ? 0.28 : 0.18),
+                            glowColor.opacity(dark ? 0.11 : 0.065),
+                            glowColor.opacity(dark ? 0.025 : 0.012),
                             .clear,
                         ],
                         center: .center,
-                        startRadius: 4,
-                        endRadius: min(bloomW, bloomH) * 0.46
+                        startRadius: 6,
+                        endRadius: min(bloomW, bloomH) * 0.48
                     )
                 )
                 .frame(width: bloomW, height: bloomH)
-                .offset(y: 8 + dy * 0.35)
+                .offset(y: 10 + dy * 0.35)
                 .allowsHitTesting(false)
         }
     }
@@ -388,12 +388,12 @@ struct WelcomeTwinkleSparkles: View {
     var t: Double = 0
 
     private static let specs: [(x: CGFloat, y: CGFloat, size: CGFloat, phase: Double, speed: Double, gold: Bool)] = [
-        (-138, -86, 12, 0.0, 1.8, false),
-        (146, -68, 10, 1.3, 2.1, true),
-        (-112, 72, 8, 2.2, 1.6, true),
-        (124, 62, 11, 0.7, 1.9, false),
-        (24, -118, 9, 3.1, 2.3, true),
-        (-62, -104, 7, 1.8, 2.0, false),
+        (-178, -92, 11, 0.0, 1.8, false),
+        (184, -76, 10, 1.3, 2.1, true),
+        (-168, 78, 8, 2.2, 1.6, true),
+        (174, 72, 10, 0.7, 1.9, false),
+        (36, -118, 9, 3.1, 2.3, true),
+        (-84, -110, 7, 1.8, 2.0, false),
     ]
 
     var body: some View {
@@ -613,19 +613,19 @@ struct WelcomeEmbeddedShowcaseRail<BodyContent: View>: View {
                     let t = reduceMotion ? 0 : ctx.date.timeIntervalSince(start)
                     ZStack {
                         WelcomeTwinkleSparkles(tint: glowColor, t: t)
-                            .scaleEffect(0.75)
+                            .scaleEffect(0.72)
                         WelcomeArtImage(
                             artwork: artwork,
-                            maxWidth: 230,
-                            maxHeight: 162,
+                            maxWidth: 276,
+                            maxHeight: 184,
                             glowColor: glowColor,
-                            glowRadius: 38,
-                            floatAmplitude: 5,
+                            glowRadius: 42,
+                            floatAmplitude: 3.8,
                             t: t
                         )
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 184)
+                    .frame(height: 194)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {

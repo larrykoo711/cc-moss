@@ -16,6 +16,7 @@ struct MossSettings: View {
     @State private var liveMode: MossMode?
     @State private var appActive = NSApp.isActive
     @State private var lastRefreshAt = Date.distantPast
+    @Environment(\.colorScheme) private var scheme
 
     private var shown: DaemonCheck { demo ?? check }
     private var currentMode: MossMode {
@@ -77,7 +78,7 @@ struct MossSettings: View {
             ProgressView().controlSize(.small)
         } else if let status = shown.status, status.running {
             HStack(spacing: 4) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.okText(scheme))
                 Text(L.t("Running", "运行中")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .fixedSize()
@@ -145,6 +146,7 @@ private struct MossCard: View {
     @State private var switchingMode: MossMode?
     @State private var switchingModeUntil: Date?
     @State private var modeProblem: String?
+    @State private var slackStatus: SlackStatus?
     @State private var appActive = NSApp.isActive
     @State private var lastRefreshAt = Date.distantPast
 
@@ -236,23 +238,39 @@ private struct MossCard: View {
         )
     }
 
+    private var resolvedBotAvatarPath: String? {
+        shown.status?.kube?.botAvatarPath ?? slackStatus?.botAvatarPath
+    }
+
+    private var resolvedBotName: String {
+        slackStatus?.botDisplayName
+            ?? shown.status?.kube?.botName
+            ?? slackStatus?.botName
+            ?? "Moss"
+    }
+
+    private var isSlackConnected: Bool {
+        slackStatus?.connected == true || shown.status?.kube?.slackConnected == true
+    }
+
+    private var ownerSummary: (name: String, avatarPath: String?)? {
+        guard currentMode == .host, let slack = slackStatus, slack.connected,
+              let uid = slack.ownerUserId, !uid.isEmpty else {
+            return nil
+        }
+        let name = slack.ownerDisplay()
+        return (name, slack.ownerAvatarPath)
+    }
+
+    private var folderDetail: String {
+        let base = L.t("Its memory, skills and settings live here.", "它的记忆、技能和设置都在这里。")
+        guard let home = shown.status?.home, !home.isEmpty else { return base }
+        return Grouping.tilde(home, home: NSHomeDirectory())
+    }
+
     var body: some View {
         SettingsCard(title: "Moss") {
-            CardRow(title: shown.line(), detail: statusDetail) {
-                if busy {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Toggle("", isOn: $on)
-                        .toggleStyle(.switch)
-                        .cursor(.pointingHand)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .disabled(model.client == nil || shown.status == nil)
-                        .onChange(of: on) { _, value in
-                            if value != shown.status?.enabled { set(value) }
-                        }
-                }
-            }
+            mossHeaderRow
             CardRow(title: L.t("Moss assistant", "Moss 使用的助手"), detail: backendDetail) {
                 if switchingBackend || checkingBackend {
                     ProgressView().controlSize(.small)
@@ -268,14 +286,7 @@ private struct MossCard: View {
                     }
                 }
             }
-            CardRow(title: L.t("Permission mode", "权限模式"), detail: modeDetail) {
-                if savingMode {
-                    ProgressView().controlSize(.small)
-                } else {
-                    MossModeSlidingSwitch(selection: modeBinding)
-                        .disabled(model.client == nil && demo == nil)
-                }
-            }
+            permissionModeRow
             CardRow(title: L.t("Talk to Moss", "和 Moss 聊聊"),
                     detail: L.t("Ask it something, or try a quick action.", "问它点什么，或者试试快捷动作。")) {
                 SoftButton(title: L.t("Open", "打开"), icon: "bubble.left.and.text.bubble.right") {
@@ -283,7 +294,7 @@ private struct MossCard: View {
                 }
             }
             CardRow(title: L.t("Moss's folder", "Moss 的文件夹"),
-                    detail: L.t("Its memory, skills and settings live here.", "它的记忆、技能和设置都在这里。"),
+                    detail: folderDetail,
                     divider: false) {
                 SoftButton(title: L.t("Show in Finder", "在 Finder 中显示"), icon: "folder") {
                     if demo == nil, let home = shown.status?.home {
@@ -292,6 +303,7 @@ private struct MossCard: View {
                 }
                 .disabled(shown.status?.home == nil)
             }
+            .tip(shown.status?.home ?? L.t("Its memory, skills and settings live here.", "它的记忆、技能和设置都在这里。"))
         }
         Text(L.t("To give Moss a rest, turn it off here. It stays off until you turn it back on.",
                  "想让 Moss 休息就在这里关掉，它会一直关着，直到你再打开。"))
@@ -370,20 +382,101 @@ private struct MossCard: View {
         }
     }
 
+    private var mossHeaderRow: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Group {
+                    if resolvedBotAvatarPath != nil || isSlackConnected {
+                        SlackAvatarImage(
+                            path: resolvedBotAvatarPath,
+                            name: resolvedBotName,
+                            size: 32,
+                            showSlackBadge: isSlackConnected
+                        )
+                    } else {
+                        MossAvatar(size: 32, muted: shown.status?.enabled == false || shown.status?.running == false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(shown.line()).font(.system(size: 14, weight: .medium))
+                    Text(statusDetail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Toggle("", isOn: $on)
+                        .toggleStyle(.switch)
+                        .cursor(.pointingHand)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .disabled(model.client == nil || shown.status == nil)
+                        .onChange(of: on) { _, value in
+                            if value != shown.status?.enabled { set(value) }
+                        }
+                }
+            }
+            .padding(12)
+            .frame(minHeight: 54)
+            Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+        }
+    }
+
+    private var permissionModeRow: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L.t("Permission mode", "权限模式")).font(.system(size: 14))
+                    Text(modeDetail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let owner = ownerSummary {
+                        HStack(spacing: 5) {
+                            SlackAvatarImage(path: owner.avatarPath, name: owner.name, size: 15)
+                            Text(L.t("Slack Owner: \(owner.name)", "Slack Owner：\(owner.name)"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                Spacer(minLength: 12)
+                if savingMode {
+                    ProgressView().controlSize(.small)
+                } else {
+                    MossModeSlidingSwitch(selection: modeBinding)
+                        .disabled(model.client == nil && demo == nil)
+                }
+            }
+            .padding(12)
+            .frame(minHeight: 46)
+            Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+        }
+    }
+
     private func loadConfig() async {
         guard let client = model.client else { return }
         async let loadedBackend = client.mossBackend()
         async let loadedMode = client.mossMode()
         async let plan = try? client.installPlan()
+        async let slack = try? client.slackStatus()
         let b = await loadedBackend
         let m = await loadedMode
         let p = await plan
+        let s = await slack
         withTransaction(Transaction(animation: nil)) {
             if !switchingBackend { backend = b }
             if !savingMode && switchingMode == nil {
                 mode = m
                 onModeChange(m)
             }
+            if let s { slackStatus = s }
             if let p, p.agents != nil {
                 var map: [AgentKind: InstallPlan.AgentStatus] = [:]
                 for kind in AgentKind.allCases {
@@ -547,7 +640,7 @@ private struct MossSettingsBlockedBanner: View {
                     .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: "person.badge.key.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amber)
+                    .foregroundStyle(Theme.amberText(scheme))
             }
             .frame(width: 24, height: 24)
             .accessibilityHidden(true)
@@ -590,7 +683,7 @@ private struct MossTccBanner: View {
                     .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: "folder.badge.questionmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amber)
+                    .foregroundStyle(Theme.amberText(scheme))
             }
             .frame(width: 24, height: 24)
             .accessibilityHidden(true)

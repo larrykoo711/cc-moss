@@ -7,6 +7,7 @@ struct SlackSettingsDemo {
     var status: SlackCheck
     var config: SlackConfigSnapshot
     var mossMode: MossMode = .steward
+    var directory: SlackDirectory? = nil
 }
 
 /// Settings › Slack: Connection & OAuth, Identity & Access (`Owner`, DM, allowlists),
@@ -18,6 +19,8 @@ struct SlackSettingsView: View {
     @State private var check: SlackCheck = .checking
     @State private var config = SlackConfigSnapshot()
     @State private var mossMode: MossMode = .steward
+    @State private var directory: SlackDirectory?
+    @State private var refreshingDirectory = false
     @State private var loaded = false
 
     @State private var confirmingDisconnect = false
@@ -31,9 +34,13 @@ struct SlackSettingsView: View {
     @State private var savingKeys: Set<String> = []
     @State private var saveError: String?
 
-    @State private var editingField: EditableField?
-    @State private var draftText = ""
-    @State private var draftError: String?
+    @State private var showOwnerPicker = false
+    @State private var showAllowedMembersPicker = false
+    @State private var showAllowedChannelsPicker = false
+    @State private var showAlertTargetPicker = false
+    @State private var showHomeChannelPicker = false
+    @State private var showQuietHoursPicker = false
+
     @State private var appActive = NSApp.isActive
     @State private var lastStatusRefresh = Date.distantPast
 
@@ -49,31 +56,65 @@ struct SlackSettingsView: View {
         Color(red: 0.31, green: 0.29, blue: 0.82),
     ]
 
-    private enum EditableField: Equatable {
-        case owner
-        case allowedUsers
-        case allowedChannels
-        case homeChannel
-        case quietHours
-        case alertTarget
-    }
-
     private var shownCheck: SlackCheck { demo?.status ?? check }
     private var shownConfig: SlackConfigSnapshot { demo?.config ?? config }
     private var shownMossMode: MossMode { demo?.mossMode ?? mossMode }
+    private var shownDirectory: SlackDirectory? { demo?.directory ?? directory }
     private var isSlackConnected: Bool { shownCheck.status?.connected == true }
 
     private var effectiveOwnerId: String? {
         let configured = shownConfig.ownerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !configured.isEmpty { return configured }
-        return shownCheck.status?.ownerUserId
+        return shownCheck.status?.ownerUserId ?? shownDirectory?.ownerUserId
+    }
+
+    private var resolvedBotDisplayName: String? {
+        shownCheck.status?.botDisplayName ?? shownDirectory?.botDisplayName
+    }
+
+    private var resolvedBotName: String? {
+        shownCheck.status?.botName ?? shownDirectory?.botName
+    }
+
+    private var resolvedBotAvatarPath: String? {
+        shownCheck.status?.botAvatarPath ?? shownDirectory?.botAvatarPath
+    }
+
+    private struct ResolvedOwner {
+        let userId: String?
+        let displayName: String?
+        let username: String?
+        let avatarPath: String?
+
+        var chipName: String {
+            if let displayName, !displayName.isEmpty { return displayName }
+            if let username, !username.isEmpty {
+                let handle = username.hasPrefix("@") ? String(username.dropFirst()) : username
+                return "@\(handle)"
+            }
+            return userId ?? L.t("Not set", "未设置")
+        }
+    }
+
+    private var resolvedOwner: ResolvedOwner {
+        guard let uid = effectiveOwnerId, !uid.isEmpty else {
+            return ResolvedOwner(userId: nil, displayName: nil, username: nil, avatarPath: nil)
+        }
+        let dirMember = shownDirectory?.member(for: uid)
+        let status = shownCheck.status
+        let matchesStatus = status?.ownerUserId == uid
+        let displayName = dirMember?.displayName ?? (matchesStatus ? status?.ownerDisplayName : nil)
+        let username = dirMember?.username ?? (matchesStatus ? status?.ownerUsername : nil)
+        let avatarPath = dirMember?.avatarPath ?? (matchesStatus ? status?.ownerAvatarPath : nil)
+        return ResolvedOwner(userId: uid, displayName: displayName, username: username, avatarPath: avatarPath)
     }
 
     private var ownerDisplayText: String {
-        if let status = shownCheck.status {
-            return status.ownerDisplay(fallbackOwnerUserId: shownConfig.ownerUserId)
-        }
-        return SlackOwnerDisplay.formatted(userId: shownConfig.ownerUserId, username: nil)
+        SlackOwnerDisplay.formatted(
+            userId: resolvedOwner.userId,
+            username: resolvedOwner.username,
+            displayName: resolvedOwner.displayName
+        )
     }
 
     private var hasBoundOwner: Bool {
@@ -114,13 +155,13 @@ struct SlackSettingsView: View {
             if let demo {
                 config = demo.config
                 mossMode = demo.mossMode
+                directory = demo.directory
                 loaded = true
             }
         }
         .onChange(of: isSlackConnected) { _, connected in
             if !connected {
-                editingField = nil
-                draftError = nil
+                closeAllPopovers()
             }
         }
         .task(id: model.cliPath) {
@@ -183,7 +224,9 @@ struct SlackSettingsView: View {
                     filesPermissionsRow(status)
                     approvalsStatusRow(status)
                 }
-                CardRow(
+                iconCardRow(
+                    symbol: "doc.badge.gearshape.fill",
+                    colors: Self.connectionTileColors,
                     title: L.t("Setup template", "应用配置模板"),
                     detail: L.t(
                         "Paste this when creating a new Slack App.",
@@ -225,10 +268,21 @@ struct SlackSettingsView: View {
     private var connectionStatusRow: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                BrandTile(.slack, size: 22)
+                Group {
+                    if let status = shownCheck.status, status.connected {
+                        SlackAvatarImage(
+                            path: resolvedBotAvatarPath,
+                            name: resolvedBotDisplayName ?? resolvedBotName ?? "Slack",
+                            size: 32,
+                            showSlackBadge: true
+                        )
+                    } else {
+                        BrandTile(.slack, size: 28)
+                            .frame(width: 32, height: 32)
+                    }
+                }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(connectionTitle)
-                        .font(.system(size: 14, weight: .medium))
+                    connectionTitleView
                     Text(connectionDetail)
                         .font(.system(size: 12))
                         .foregroundStyle(connectionDetailColor)
@@ -238,8 +292,34 @@ struct SlackSettingsView: View {
                 connectionStatusControl
             }
             .padding(12)
-            .frame(minHeight: 50)
+            .frame(minHeight: 54)
             Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+        }
+    }
+
+    @ViewBuilder
+    private var connectionTitleView: some View {
+        if let status = shownCheck.status, status.connected, let botDisplay = resolvedBotDisplayName {
+            HStack(spacing: 6) {
+                Text(botDisplay)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                if let ws = status.workspaceName ?? shownDirectory?.workspaceName {
+                    Text(ws)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.055))
+                        )
+                }
+            }
+        } else {
+            Text(connectionTitle)
+                .font(.system(size: 14, weight: .medium))
         }
     }
 
@@ -253,7 +333,8 @@ struct SlackSettingsView: View {
             if status.keychainLocked {
                 L.t("Slack · Keychain locked", "Slack · 钥匙串已锁定")
             } else if status.connected {
-                status.workspaceName.map { "Slack · \($0)" } ?? L.t("Slack · Connected", "Slack · 已连接")
+                (status.workspaceName ?? shownDirectory?.workspaceName).map { "Slack · \($0)" }
+                    ?? L.t("Slack · Connected", "Slack · 已连接")
             } else {
                 L.t("Slack · Not connected", "Slack · 未连接")
             }
@@ -275,11 +356,18 @@ struct SlackSettingsView: View {
                 )
             }
             if status.connected {
-                let bot = status.botName.map { "@\($0)" } ?? status.botUserId
-                if let bot {
-                    return L.t("Connected · \(bot)", "已连上 · \(bot)")
+                let botHandle = resolvedBotName.map { "@\($0)" } ?? status.botUserId
+                let workspace = status.workspaceName ?? shownDirectory?.workspaceName
+                switch (botHandle, workspace) {
+                case let (bot?, ws?):
+                    return "\(bot) · \(ws)"
+                case let (bot?, nil):
+                    return bot
+                case let (nil, ws?):
+                    return ws
+                case (nil, nil):
+                    return L.t("Socket Mode active", "Socket Mode 运行中")
                 }
-                return L.t("Connected", "已连上")
             }
             if let err = status.lastError {
                 return err
@@ -318,7 +406,7 @@ struct SlackSettingsView: View {
                 statusPill(
                     text: L.t("Connected", "已连接"),
                     color: Theme.okText(scheme),
-                    dotColor: .green
+                    dotColor: Theme.okText(scheme)
                 )
             } else {
                 SoftButton(title: L.t("Connect…", "连接…"), icon: "link", prominent: true) {
@@ -343,7 +431,7 @@ struct SlackSettingsView: View {
                 statusPill(
                     text: L.t("Ready", "已就绪"),
                     color: Theme.okText(scheme),
-                    dotColor: .green
+                    dotColor: Theme.okText(scheme)
                 )
                 .tip(L.t(
                     "Slack can send long reports, previews, and read attachments.",
@@ -387,7 +475,7 @@ struct SlackSettingsView: View {
                 statusPill(
                     text: L.t("\(total) waiting for you", "\(total) 条待你确认"),
                     color: Theme.amberText(scheme),
-                    dotColor: Theme.amber
+                    dotColor: Theme.amberText(scheme)
                 )
                 .tip(approvalsTooltip(skills: status.pendingSkillProposals, safety: status.pendingStepUpCount))
             }
@@ -416,8 +504,10 @@ struct SlackSettingsView: View {
     }
 
     @ViewBuilder private var connectionActionsRow: some View {
-        CardRow(
-            title: L.t("Connection", "连接管理"),
+        iconCardRow(
+            symbol: "slider.horizontal.3",
+            colors: Self.connectionTileColors,
+            title: L.t("Actions", "连接管理"),
             detail: L.t(
                 "Check the connection or disconnect this Mac.",
                 "测试当前连接，或断开这台 Mac。"
@@ -488,28 +578,39 @@ struct SlackSettingsView: View {
                 detail: L.t(
                     "Primary member who can message and approve.",
                     "唯一主控成员，可私信对话与远程审批。"
-                ),
-                divider: editingField != .owner
+                )
             ) {
                 HStack(spacing: 8) {
-                    monoPill(ownerDisplayText, muted: !hasBoundOwner)
+                    if hasBoundOwner {
+                        SlackMemberChip(
+                            name: resolvedOwner.chipName,
+                            username: resolvedOwner.username,
+                            userId: resolvedOwner.userId,
+                            avatarPath: resolvedOwner.avatarPath,
+                            avatarSize: 18
+                        )
+                    } else {
+                        mutedPill(L.t("Not set", "未设置"))
+                    }
                     SoftButton(
-                        title: editingField == .owner ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Choose…", "选择…"),
+                        icon: "chevron.up.chevron.down"
                     ) {
-                        toggleEditor(.owner, initial: effectiveOwnerId ?? "")
+                        showOwnerPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .owner {
-                inlineEditor(
-                    placeholder: "U0123456789",
-                    hint: L.t("Slack Member ID starting with U or W (e.g. U0123456789).",
-                              "以 U 或 W 开头的 Slack 成员 ID（如 U0123456789）。"),
-                    divider: true
-                ) {
-                    saveOwner()
+                    .popover(isPresented: $showOwnerPicker, arrowEdge: .bottom) {
+                        SlackMemberPickerPopover(
+                            title: L.t("Choose Owner", "选择 Owner"),
+                            members: shownDirectory?.members ?? [],
+                            mode: .single(selectedId: effectiveOwnerId) { next in
+                                commitOwner(next ?? "")
+                            },
+                            isRefreshing: refreshingDirectory,
+                            onRefresh: { Task { await refreshDirectory() } },
+                            onDismiss: { showOwnerPicker = false }
+                        )
+                    }
                 }
             }
 
@@ -539,31 +640,29 @@ struct SlackSettingsView: View {
                 detail: L.t(
                     "Owner only when left empty.",
                     "留空时只响应 Owner。"
-                ),
-                divider: editingField != .allowedUsers
+                )
             ) {
                 HStack(spacing: 8) {
-                    monoPill(
-                        idListSummary(shownConfig.allowedUserIds, emptyLabel: L.t("Owner only", "仅 Owner")),
-                        muted: shownConfig.allowedUserIds.isEmpty
-                    )
+                    allowedMembersSummary
                     SoftButton(
-                        title: editingField == .allowedUsers ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Choose…", "选择…"),
+                        icon: "chevron.up.chevron.down"
                     ) {
-                        toggleEditor(.allowedUsers, initial: SlackConfigSnapshot.formatIdList(shownConfig.allowedUserIds))
+                        showAllowedMembersPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .allowedUsers {
-                inlineEditor(
-                    placeholder: "U0123456789, U0987654321",
-                    hint: L.t("Comma-separated Slack Member IDs (U… / W…). Leave empty for Owner only.",
-                              "逗号分隔成员 ID（U… / W…）；留空表示仅响应 Owner。"),
-                    divider: true
-                ) {
-                    saveAllowedUsers()
+                    .popover(isPresented: $showAllowedMembersPicker, arrowEdge: .bottom) {
+                        SlackMemberPickerPopover(
+                            title: L.t("Allowed members", "允许的成员"),
+                            members: shownDirectory?.members ?? [],
+                            mode: .multiple(selectedIds: shownConfig.allowedUserIds) { next in
+                                commitAllowedUsers(next)
+                            },
+                            isRefreshing: refreshingDirectory,
+                            onRefresh: { Task { await refreshDirectory() } },
+                            onDismiss: { showAllowedMembersPicker = false }
+                        )
+                    }
                 }
             }
 
@@ -573,40 +672,96 @@ struct SlackSettingsView: View {
                     "No channels when left empty.",
                     "留空时不响应任何频道。"
                 ),
-                divider: editingField == .allowedChannels
+                divider: false
             ) {
                 HStack(spacing: 8) {
-                    monoPill(
-                        idListSummary(shownConfig.allowedChannelIds, emptyLabel: L.t("None", "无")),
-                        muted: shownConfig.allowedChannelIds.isEmpty
-                    )
+                    if shownConfig.allowedChannelIds.isEmpty {
+                        mutedPill(L.t("None", "无"))
+                    } else {
+                        SlackChannelChipList(
+                            channelIds: shownConfig.allowedChannelIds,
+                            directory: shownDirectory
+                        )
+                    }
                     SoftButton(
-                        title: editingField == .allowedChannels ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Choose…", "选择…"),
+                        icon: "chevron.up.chevron.down"
                     ) {
-                        toggleEditor(.allowedChannels, initial: SlackConfigSnapshot.formatIdList(shownConfig.allowedChannelIds))
+                        showAllowedChannelsPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .allowedChannels {
-                inlineEditor(
-                    placeholder: "C0123456789, G0987654321",
-                    hint: L.t("Comma-separated Slack Channel IDs (C… / G…). Leave empty for no channels.",
-                              "逗号分隔频道 ID（C… / G…）；留空表示不响应任何频道。"),
-                    divider: false
-                ) {
-                    saveAllowedChannels()
+                    .popover(isPresented: $showAllowedChannelsPicker, arrowEdge: .bottom) {
+                        SlackChannelPickerPopover(
+                            title: L.t("Allowed channels", "允许的频道"),
+                            channels: shownDirectory?.channels ?? [],
+                            mode: .multiple(selectedIds: shownConfig.allowedChannelIds) { next in
+                                commitAllowedChannels(next)
+                            },
+                            isRefreshing: refreshingDirectory,
+                            onRefresh: { Task { await refreshDirectory() } },
+                            onDismiss: { showAllowedChannelsPicker = false }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var allowedMembersSummary: some View {
+        let ids = shownConfig.allowedUserIds
+        if ids.isEmpty {
+            ownerOnlyPill
+        } else if ids.count == 1 {
+            let item = resolveMember(id: ids[0])
+            SlackMemberChip(
+                name: item.name,
+                username: item.username,
+                userId: item.id,
+                avatarPath: item.avatarPath,
+                avatarSize: 18
+            )
+        } else {
+            SlackAvatarStack(items: ids.map(resolveMember(id:)))
+        }
+    }
+
+    private var ownerOnlyPill: some View {
+        HStack(spacing: 6) {
+            if hasBoundOwner {
+                SlackAvatarImage(
+                    path: resolvedOwner.avatarPath,
+                    name: resolvedOwner.chipName,
+                    size: 16
+                )
+            }
+            Text(L.t("Owner only", "仅 Owner"))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.leading, hasBoundOwner ? 5 : 9)
+        .padding(.trailing, 9)
+        .padding(.vertical, 4)
+        .background(
+            Capsule()
+                .fill(scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+        )
+        .fixedSize()
+        .tip(hasBoundOwner ? L.t("Owner only (\(ownerDisplayText))", "仅响应 Owner（\(ownerDisplayText)）") : L.t("Owner only", "仅响应 Owner"))
     }
 
     // MARK: 3. Alerts & Away
 
     private var presenceCard: some View {
         SettingsCard(title: L.t("Alerts & Away", "离开与提醒")) {
-            CardRow(
+            iconCardRow(
+                symbol: "figure.walk",
+                colors: Self.awayTileColors,
                 title: L.t("Forward when away", "离开时转到 Slack"),
                 detail: L.t(
                     "Send alerts to Slack after you step away.",
@@ -634,7 +789,9 @@ struct SlackSettingsView: View {
             }
 
             if shownConfig.presenceRoute {
-                CardRow(
+                iconCardRow(
+                    symbol: "timer",
+                    colors: Self.awayTileColors,
                     title: L.t("Away after", "离开判定时长"),
                     detail: L.t(
                         "How long before you're marked away.",
@@ -663,40 +820,49 @@ struct SlackSettingsView: View {
                 }
             }
 
-            CardRow(
+            iconCardRow(
+                symbol: "bell.badge.fill",
+                colors: Self.awayTileColors,
                 title: L.t("Send alerts to", "提醒发到哪里"),
                 detail: L.t(
                     "Owner by default, or pick a channel.",
                     "默认私信 Owner，也可改发到指定频道。"
-                ),
-                divider: editingField != .alertTarget
+                )
             ) {
                 HStack(spacing: 8) {
-                    monoPill(
-                        shownConfig.alertTarget.isEmpty ? L.t("Owner direct message", "Owner 私信") : shownConfig.alertTarget,
-                        muted: shownConfig.alertTarget.isEmpty
-                    )
+                    targetChannelChip(channelId: shownConfig.alertTarget)
                     SoftButton(
-                        title: editingField == .alertTarget ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Choose…", "选择…"),
+                        icon: "chevron.up.chevron.down"
                     ) {
-                        toggleEditor(.alertTarget, initial: shownConfig.alertTarget)
+                        showAlertTargetPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .alertTarget {
-                inlineEditor(
-                    placeholder: "C… / D… / G…",
-                    hint: L.t("Enter a channel or DM ID (C… / D… / G…), or leave blank for Owner direct message.",
-                              "填写频道或会话 ID（C… / D… / G…），留空则发到 Owner 私信。"),
-                    divider: true
-                ) {
-                    saveAlertTarget()
+                    .popover(isPresented: $showAlertTargetPicker, arrowEdge: .bottom) {
+                        SlackChannelPickerPopover(
+                            title: L.t("Send alerts to", "提醒发到哪里"),
+                            channels: shownDirectory?.channels ?? [],
+                            mode: .single(
+                                selectedId: shownConfig.alertTarget,
+                                emptyOptionTitle: L.t("Owner direct message", "Owner 私信"),
+                                emptyOptionSubtitle: hasBoundOwner ? ownerDisplayText : nil,
+                                ownerAvatarPath: resolvedOwner.avatarPath,
+                                ownerName: hasBoundOwner ? resolvedOwner.chipName : nil,
+                                allowDMIds: true
+                            ) { next in
+                                commitAlertTarget(next)
+                            },
+                            isRefreshing: refreshingDirectory,
+                            onRefresh: { Task { await refreshDirectory() } },
+                            onDismiss: { showAlertTargetPicker = false }
+                        )
+                    }
                 }
             }
 
-            CardRow(
+            iconCardRow(
+                symbol: "checkmark.bubble.fill",
+                colors: Self.awayTileColors,
                 title: L.t("Forward approvals", "等待确认转到 Slack"),
                 detail: L.t(
                     "Answer session prompts right from Slack.",
@@ -724,31 +890,36 @@ struct SlackSettingsView: View {
                 detail: L.t(
                     "Updates, daily briefs, and alerts go here.",
                     "上线、日报和提醒都会发到这里。"
-                ),
-                divider: editingField != .homeChannel
+                )
             ) {
                 HStack(spacing: 8) {
-                    monoPill(
-                        shownConfig.homeChannelId.isEmpty ? L.t("Owner direct message", "Owner 私信") : shownConfig.homeChannelId,
-                        muted: shownConfig.homeChannelId.isEmpty
-                    )
+                    targetChannelChip(channelId: shownConfig.homeChannelId)
                     SoftButton(
-                        title: editingField == .homeChannel ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Choose…", "选择…"),
+                        icon: "chevron.up.chevron.down"
                     ) {
-                        toggleEditor(.homeChannel, initial: shownConfig.homeChannelId)
+                        showHomeChannelPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .homeChannel {
-                inlineEditor(
-                    placeholder: L.t("Leave blank for Owner direct message", "留空则发到 Owner 私信"),
-                    hint: L.t("Channel ID starting with C or G (e.g. C0123456789). Leave blank for Owner direct message.",
-                              "填写以 C 或 G 开头的频道 ID（如 C0123456789），留空则发到 Owner 私信。"),
-                    divider: true
-                ) {
-                    saveHomeChannel()
+                    .popover(isPresented: $showHomeChannelPicker, arrowEdge: .bottom) {
+                        SlackChannelPickerPopover(
+                            title: L.t("Home channel", "专属汇报频道"),
+                            channels: shownDirectory?.channels ?? [],
+                            mode: .single(
+                                selectedId: shownConfig.homeChannelId,
+                                emptyOptionTitle: L.t("Owner direct message", "Owner 私信"),
+                                emptyOptionSubtitle: hasBoundOwner ? ownerDisplayText : nil,
+                                ownerAvatarPath: resolvedOwner.avatarPath,
+                                ownerName: hasBoundOwner ? resolvedOwner.chipName : nil,
+                                allowDMIds: false
+                            ) { next in
+                                commitHomeChannel(next)
+                            },
+                            isRefreshing: refreshingDirectory,
+                            onRefresh: { Task { await refreshDirectory() } },
+                            onDismiss: { showHomeChannelPicker = false }
+                        )
+                    }
                 }
             }
 
@@ -763,30 +934,92 @@ struct SlackSettingsView: View {
                 divider: false
             ) {
                 HStack(spacing: 8) {
-                    monoPill(
-                        shownConfig.quietHours.isEmpty ? L.t("Off", "未开启") : shownConfig.quietHours,
-                        muted: shownConfig.quietHours.isEmpty
-                    )
+                    if shownConfig.quietHours.isEmpty {
+                        mutedPill(L.t("Off", "未开启"))
+                    } else {
+                        quietHoursChip(shownConfig.quietHours)
+                    }
                     SoftButton(
-                        title: editingField == .quietHours ? L.t("Close", "收起") : L.t("Edit", "编辑"),
-                        icon: "pencil"
+                        title: L.t("Edit", "设置"),
+                        icon: "clock"
                     ) {
-                        toggleEditor(.quietHours, initial: shownConfig.quietHours)
+                        showQuietHoursPicker = true
                     }
                     .disabled(demo != nil)
-                }
-            }
-            if editingField == .quietHours {
-                inlineEditor(
-                    placeholder: "23:00-08:00",
-                    hint: L.t("24-hour range like 23:00-08:00. Leave blank to turn off.",
-                              "按 24 小时制填写，如 23:00-08:00；留空则关闭。"),
-                    divider: false
-                ) {
-                    saveQuietHours()
+                    .popover(isPresented: $showQuietHoursPicker, arrowEdge: .bottom) {
+                        SlackQuietHoursPopover(
+                            currentValue: shownConfig.quietHours,
+                            onSave: { next in commitQuietHours(next) },
+                            onDismiss: { showQuietHoursPicker = false }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func targetChannelChip(channelId: String) -> some View {
+        let trimmed = channelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            HStack(spacing: 6) {
+                if hasBoundOwner {
+                    SlackAvatarImage(
+                        path: resolvedOwner.avatarPath,
+                        name: resolvedOwner.chipName,
+                        size: 16
+                    )
+                } else {
+                    Image(systemName: "bubble.left.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(L.t("Owner DM", "Owner 私信"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.leading, hasBoundOwner ? 5 : 8)
+            .padding(.trailing, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+            )
+            .fixedSize()
+            .tip(hasBoundOwner
+                 ? L.t("Direct message to \(ownerDisplayText)", "发给 \(ownerDisplayText) 的私信")
+                 : L.t("Owner direct message", "Owner 私信"))
+        } else if let ch = shownDirectory?.channel(for: trimmed) {
+            SlackChannelChip(channelId: ch.channelId, name: ch.name, isPrivate: ch.isPrivate)
+        } else {
+            SlackChannelChip(channelId: trimmed, name: nil, isPrivate: trimmed.hasPrefix("G"))
+        }
+    }
+
+    private func quietHoursChip(_ raw: String) -> some View {
+        let formatted = SlackQuietHoursPopover.displayString(for: raw)
+        return Text(formatted)
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.09 : 0.07), lineWidth: 0.5)
+            )
+            .fixedSize()
+            .tip(formatted)
     }
 
     // MARK: 4. Remote Host Control
@@ -794,31 +1027,55 @@ struct SlackSettingsView: View {
     private var remoteHostCard: some View {
         let gate = hostGate
         return SettingsCard(title: L.t("Remote Host Control", "远程主人模式")) {
-            CardRow(
-                title: L.t("Remote Host control", "远程主人模式"),
-                detail: gate.reason ?? L.t(
-                    "Let your Owner control this Mac from Slack.",
-                    "允许 Owner 从 Slack 远程操作这台 Mac。"
-                ),
-                divider: false
-            ) {
-                Toggle("", isOn: Binding(
-                    get: { gate.allowed ? shownConfig.allowHostCommands : false },
-                    set: { next in
-                        guard demo == nil else { return }
-                        if next {
-                            guard hostGate.allowed else { return }
-                            confirmingRemoteHost = true
-                        } else {
-                            saveBool(SlackConfigSnapshot.allowHostCommandsKey, false) { config.allowHostCommands = false }
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L.t("Remote Host control", "远程主人模式"))
+                            .font(.system(size: 14))
+                        Text(gate.reason ?? L.t(
+                            "Let your Owner control this Mac from Slack.",
+                            "允许 Owner 从 Slack 远程操作这台 Mac。"
+                        ))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if hasBoundOwner {
+                            HStack(spacing: 5) {
+                                SlackAvatarImage(
+                                    path: resolvedOwner.avatarPath,
+                                    name: resolvedOwner.chipName,
+                                    size: 15
+                                )
+                                Text(L.t("Owner: \(ownerDisplayText)", "授权给：\(ownerDisplayText)"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .padding(.top, 2)
                         }
                     }
-                ))
-                .toggleStyle(.switch)
-                .cursor(.pointingHand)
-                .labelsHidden()
-                .controlSize(.small)
-                .disabled(!gate.allowed || (!loaded && demo == nil) || savingKeys.contains(SlackConfigSnapshot.allowHostCommandsKey))
+                    Spacer(minLength: 12)
+                    Toggle("", isOn: Binding(
+                        get: { gate.allowed ? shownConfig.allowHostCommands : false },
+                        set: { next in
+                            guard demo == nil else { return }
+                            if next {
+                                guard hostGate.allowed else { return }
+                                confirmingRemoteHost = true
+                            } else {
+                                saveBool(SlackConfigSnapshot.allowHostCommandsKey, false) { config.allowHostCommands = false }
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .cursor(.pointingHand)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled(!gate.allowed || (!loaded && demo == nil) || savingKeys.contains(SlackConfigSnapshot.allowHostCommandsKey))
+                }
+                .padding(12)
+                .frame(minHeight: 46)
             }
         }
     }
@@ -908,60 +1165,22 @@ struct SlackSettingsView: View {
         .fixedSize()
     }
 
-    private func monoPill(_ text: String, muted: Bool) -> some View {
+    private func mutedPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11.5, weight: .medium, design: muted ? .default : .monospaced))
-            .foregroundStyle(muted ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.tertiary)
             .lineLimit(1)
-            .truncationMode(.middle)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.045))
+                Capsule()
+                    .fill(scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05), lineWidth: 0.5)
             )
-            .frame(maxWidth: 210, alignment: .trailing)
-            .tip(text)
-    }
-
-    private func idListSummary(_ ids: [String], emptyLabel: String) -> String {
-        guard !ids.isEmpty else { return emptyLabel }
-        if ids.count == 1 { return ids[0] }
-        return L.t("\(ids.count) IDs", "\(ids.count) 项")
-    }
-
-    private func inlineEditor(placeholder: String, hint: String, divider: Bool, onSave: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                FilledField(
-                    placeholder: placeholder,
-                    text: $draftText,
-                    monospaced: true,
-                    tint: draftError != nil ? Theme.amber : nil,
-                    onSubmit: onSave
-                )
-                SoftButton(title: L.t("Save", "保存"), icon: "checkmark", prominent: true) {
-                    onSave()
-                }
-                SoftButton(title: L.t("Cancel", "取消"), icon: "xmark") {
-                    editingField = nil
-                    draftError = nil
-                }
-            }
-            Text(draftError ?? hint)
-                .font(.system(size: 11))
-                .foregroundStyle(draftError != nil ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(.tertiary))
-                .fixedSize(horizontal: false, vertical: true)
-            if divider {
-                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.top, 4)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 12)
+            .fixedSize()
     }
 
     private func footerNote(_ text: String) -> some View {
@@ -972,18 +1191,27 @@ struct SlackSettingsView: View {
             .padding(.horizontal, 12)
     }
 
-    // MARK: Actions & CLI Calls
-
-    private func toggleEditor(_ field: EditableField, initial: String) {
-        if editingField == field {
-            editingField = nil
-            draftError = nil
-        } else {
-            editingField = field
-            draftText = initial
-            draftError = nil
+    private func resolveMember(id: String) -> SlackAvatarStackItem {
+        if let m = shownDirectory?.member(for: id) {
+            return SlackAvatarStackItem(id: m.userId, name: m.displayName, username: m.username, avatarPath: m.avatarPath)
         }
+        if let status = shownCheck.status, status.ownerUserId == id {
+            let name = status.ownerDisplayName ?? status.ownerUsername.map { "@\($0)" } ?? id
+            return SlackAvatarStackItem(id: id, name: name, username: status.ownerUsername, avatarPath: status.ownerAvatarPath)
+        }
+        return SlackAvatarStackItem(id: id, name: id, username: nil, avatarPath: nil)
     }
+
+    private func closeAllPopovers() {
+        showOwnerPicker = false
+        showAllowedMembersPicker = false
+        showAllowedChannelsPicker = false
+        showAlertTargetPicker = false
+        showHomeChannelPicker = false
+        showQuietHoursPicker = false
+    }
+
+    // MARK: Actions & CLI Calls
 
     private func reloadAll() async {
         guard let client = model.client else {
@@ -992,14 +1220,28 @@ struct SlackSettingsView: View {
         }
         async let fetchedConfig = client.slackConfig()
         async let fetchedMode = client.mossMode()
+        async let fetchedDirectory = try? client.slackDirectory(refresh: false)
         await refreshStatus()
         config = await fetchedConfig
         mossMode = await fetchedMode
+        if let dir = await fetchedDirectory {
+            directory = dir
+        }
         loaded = true
         SlackPresenceMonitor.shared.update(
             enabled: config.enabled && config.presenceRoute,
             awayAfterMinutes: config.awayAfterMinutes
         )
+    }
+
+    private func refreshDirectory() async {
+        guard demo == nil, let client = model.client, !refreshingDirectory else { return }
+        refreshingDirectory = true
+        defer { refreshingDirectory = false }
+        if let fresh = try? await client.slackDirectory(refresh: true) {
+            directory = fresh
+            await refreshStatus()
+        }
     }
 
     private func refreshStatus() async {
@@ -1072,102 +1314,70 @@ struct SlackSettingsView: View {
         }
     }
 
-    private func saveOwner() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty && !SlackPolicyGuard.isValidUserId(trimmed) {
-            draftError = L.t(
+    private func commitOwner(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty || SlackPolicyGuard.isValidUserId(trimmed) else {
+            saveError = L.t(
                 "That doesn't look like a Slack Member ID. Start with U or W (8–16 uppercase letters or digits).",
                 "这不像 Slack 成员 ID，需要以 U 或 W 开头，共 8–16 位大写字母或数字。"
             )
             return
         }
-        draftError = nil
-        saveString(SlackConfigSnapshot.ownerUserIdKey, trimmed, forEditor: .owner) {
+        saveString(SlackConfigSnapshot.ownerUserIdKey, trimmed) {
             config.ownerUserId = trimmed
-            editingField = nil
             Task { await refreshStatus() }
         }
     }
 
-    private func saveAllowedUsers() {
-        let result = SlackPolicyGuard.validateUserIdList(draftText)
-        guard result.invalid.isEmpty else {
-            let bad = result.invalid.joined(separator: ", ")
-            draftError = L.t(
-                result.invalid.count == 1
-                    ? "That doesn't look like a Slack Member ID: \(bad). Start with U or W."
-                    : "These don't look like Slack Member IDs: \(bad). Start with U or W.",
-                "这不像 Slack 成员 ID（需以 U 或 W 开头）：\(bad)"
+    private func commitAllowedUsers(_ ids: [String]) {
+        let clean = ids.filter { SlackPolicyGuard.isValidUserId($0) }
+        let formatted = SlackConfigSnapshot.formatIdList(clean)
+        saveString(SlackConfigSnapshot.allowedUserIdsKey, formatted) {
+            config.allowedUserIds = SlackConfigSnapshot.parseIdList(formatted)
+        }
+    }
+
+    private func commitAllowedChannels(_ ids: [String]) {
+        let clean = ids.filter { SlackPolicyGuard.isValidChannelId($0) }
+        let formatted = SlackConfigSnapshot.formatIdList(clean)
+        saveString(SlackConfigSnapshot.allowedChannelIdsKey, formatted) {
+            config.allowedChannelIds = SlackConfigSnapshot.parseIdList(formatted)
+        }
+    }
+
+    private func commitAlertTarget(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty || SlackPolicyGuard.isValidChannelId(trimmed) else {
+            saveError = L.t(
+                "That doesn't look like a channel ID. Start with C, D, or G (8–16 uppercase letters or digits).",
+                "这不像频道 ID，需要以 C、D 或 G 开头（8–16 位大写字母或数字）。"
             )
             return
         }
-        draftError = nil
-        let formatted = SlackConfigSnapshot.formatIdList(result.valid)
-        saveString(SlackConfigSnapshot.allowedUserIdsKey, formatted, forEditor: .allowedUsers) {
-            config.allowedUserIds = result.valid
-            editingField = nil
-        }
-    }
-
-    private func saveAllowedChannels() {
-        let result = SlackPolicyGuard.validateChannelIdList(draftText)
-        guard result.invalid.isEmpty else {
-            let bad = result.invalid.joined(separator: ", ")
-            draftError = L.t(
-                result.invalid.count == 1
-                    ? "That doesn't look like a channel ID: \(bad). Start with C, D, or G."
-                    : "These don't look like channel IDs: \(bad). Start with C, D, or G.",
-                "这不像频道 ID（需以 C、D 或 G 开头）：\(bad)"
-            )
-            return
-        }
-        draftError = nil
-        let formatted = SlackConfigSnapshot.formatIdList(result.valid)
-        saveString(SlackConfigSnapshot.allowedChannelIdsKey, formatted, forEditor: .allowedChannels) {
-            config.allowedChannelIds = result.valid
-            editingField = nil
-        }
-    }
-
-    private func saveHomeChannel() {
-        let result = SlackPolicyGuard.validateHomeChannelId(draftText)
-        if let error = result.error {
-            draftError = error
-            return
-        }
-        draftError = nil
-        saveString(SlackConfigSnapshot.homeChannelIdKey, result.value, forEditor: .homeChannel) {
-            config.homeChannelId = result.value
-            editingField = nil
-        }
-    }
-
-    private func saveQuietHours() {
-        let result = SlackPolicyGuard.validateQuietHours(draftText)
-        if let error = result.error {
-            draftError = error
-            return
-        }
-        draftError = nil
-        saveString(SlackConfigSnapshot.quietHoursKey, result.value, forEditor: .quietHours) {
-            config.quietHours = result.value
-            editingField = nil
-        }
-    }
-
-    private func saveAlertTarget() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty && !SlackPolicyGuard.isValidChannelId(trimmed) {
-            draftError = L.t(
-                "That doesn't look like a channel ID. Start with C, D, or G (8–16 uppercase letters or digits), or leave blank for Owner direct message.",
-                "这不像频道 ID，需要以 C、D 或 G 开头（8–16 位大写字母或数字），留空则发到 Owner 私信。"
-            )
-            return
-        }
-        draftError = nil
-        saveString(SlackConfigSnapshot.alertTargetKey, trimmed, forEditor: .alertTarget) {
+        saveString(SlackConfigSnapshot.alertTargetKey, trimmed) {
             config.alertTarget = trimmed
-            editingField = nil
+        }
+    }
+
+    private func commitHomeChannel(_ raw: String) {
+        let result = SlackPolicyGuard.validateHomeChannelId(raw)
+        if let error = result.error {
+            saveError = error
+            return
+        }
+        saveString(SlackConfigSnapshot.homeChannelIdKey, result.value) {
+            config.homeChannelId = result.value
+        }
+    }
+
+    private func commitQuietHours(_ raw: String) {
+        let result = SlackPolicyGuard.validateQuietHours(raw)
+        if let error = result.error {
+            saveError = error
+            return
+        }
+        saveString(SlackConfigSnapshot.quietHoursKey, result.value) {
+            config.quietHours = result.value
         }
     }
 
@@ -1175,24 +1385,18 @@ struct SlackSettingsView: View {
         saveString(key, value ? "true" : "false", onSaved: onSaved)
     }
 
-    private func saveString(_ key: String, _ value: String, forEditor field: EditableField? = nil,
-                            onSaved: @escaping () -> Void) {
+    private func saveString(_ key: String, _ value: String, onSaved: @escaping () -> Void) {
         guard let client = model.client, demo == nil else { return }
         savingKeys.insert(key)
-        if field == nil { saveError = nil }
+        saveError = nil
         Task {
             defer { savingKeys.remove(key) }
             do {
                 try await client.setSlackSetting(key: key, value: value)
                 onSaved()
             } catch {
-                let message = L.t("Couldn't save: \(AppModel.describe(error))",
-                                  "没能保存：\(AppModel.describe(error))")
-                if let field, editingField == field {
-                    draftError = message
-                } else {
-                    saveError = message
-                }
+                saveError = L.t("Couldn't save: \(AppModel.describe(error))",
+                                "没能保存：\(AppModel.describe(error))")
             }
         }
     }
@@ -1212,7 +1416,7 @@ private struct SlackKeychainLockedBanner: View {
                     .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
                 Image(systemName: "lock.shield")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amber)
+                    .foregroundStyle(Theme.amberText(scheme))
             }
             .frame(width: 24, height: 24)
             .padding(.top, 1)

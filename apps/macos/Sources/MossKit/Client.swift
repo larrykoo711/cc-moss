@@ -79,6 +79,15 @@ extension MossClient {
         _ = try ConfigValue.decode(Data(try await plain(["config", "set", key, value, "--json"]).utf8))
     }
 
+    /// `cc-moss slack directory [--refresh] --json` (schema 1).
+    public func slackDirectory(refresh: Bool = false) async throws -> SlackDirectory {
+        var args = ["slack", "directory"]
+        if refresh { args.append("--refresh") }
+        args.append("--json")
+        let out = try await plain(args, timeout: refresh ? 30 : 15)
+        return try SlackDirectory.decode(Data(out.utf8))
+    }
+
     /// Ask `cc-moss moss web --print-url` for the authenticated loopback Web Console URL.
     /// Rejects any non-loopback or non-HTTP URL fail-closed.
     public func webConsoleURL() async throws -> URL {

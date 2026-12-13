@@ -10,20 +10,67 @@ struct WorkspaceRow: View {
     @State private var request = UUID()
     @State private var checking = false
     @State private var error: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private static let folderTileColors = [
+        Color(red: 0.30, green: 0.64, blue: 1.0),
+        Color(red: 0.14, green: 0.48, blue: 0.92),
+    ]
+
+    private var folderName: String {
+        let name = URL(fileURLWithPath: workspace).lastPathComponent
+        return name.isEmpty ? workspace : name
+    }
+
+    private var tildePath: String {
+        Grouping.tilde(workspace, home: NSHomeDirectory())
+    }
 
     var body: some View {
-        CardRow(title: L.t("Start new sessions in", "新会话从这里开始"), detail: detail, divider: divider) {
-            HStack(spacing: 8) {
-                if !workspace.isEmpty {
-                    SoftButton(title: L.t("Last Used", "用最近的"), icon: "clock.arrow.circlepath") {
-                        request = UUID(); workspace = ""; checking = false; error = nil
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                IconTile(symbol: "folder.fill", colors: Self.folderTileColors, size: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    if !workspace.isEmpty {
+                        Text(folderName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(L.t("Start new sessions in", "新会话从这里开始"))
+                            .font(.system(size: 14))
                     }
-                    .tip(L.t("Use the most recent approved folder", "使用最近通过检查的工作目录"))
+                    Text(detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(error != nil ? AnyShapeStyle(Theme.amberText(scheme)) : AnyShapeStyle(Theme.caption))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                SoftButton(title: L.t("Choose…", "选择…"), icon: Icons.chooseFolder) { choose() }
-                    .disabled(checking)
+                Spacer(minLength: 10)
+                HStack(spacing: 6) {
+                    if !workspace.isEmpty {
+                        SoftButton(title: L.t("Reveal", "显示"), icon: "folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: workspace)])
+                        }
+                        .tip(L.t("Reveal in Finder", "在 Finder 中显示"))
+                        SoftButton(title: L.t("Last Used", "用最近的"), icon: "clock.arrow.circlepath") {
+                            request = UUID(); workspace = ""; checking = false; error = nil
+                        }
+                        .tip(L.t("Use the most recent approved folder", "使用最近通过检查的工作目录"))
+                    }
+                    SoftButton(title: L.t("Choose…", "选择…"), icon: Icons.chooseFolder) { choose() }
+                        .disabled(checking)
+                }
+            }
+            .padding(12)
+            .frame(minHeight: 46)
+            if divider {
+                Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
             }
         }
+        .tip(workspace.isEmpty ? "" : tildePath)
         .onDisappear { request = UUID() }
     }
 
@@ -33,7 +80,7 @@ struct WorkspaceRow: View {
         guard !workspace.isEmpty else {
             return L.t("The most recent approved folder, or choose a project folder.", "使用最近通过检查的工作目录；没有合适目录时需要手动选择。")
         }
-        return Grouping.tilde(workspace, home: NSHomeDirectory())
+        return tildePath
     }
 
     private func choose() {

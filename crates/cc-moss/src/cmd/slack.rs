@@ -544,6 +544,7 @@ pub enum Action {
     Disconnect,
     Test { json: bool },
     History(HistoryArgs),
+    Directory { refresh: bool, json: bool },
 }
 
 /// Entry point for `cc-moss slack ...`.
@@ -555,6 +556,7 @@ pub fn run(action: Action) -> ExitCode {
         Action::Disconnect => wrap(cmd_disconnect()),
         Action::Test { json } => cmd_test(json),
         Action::History(args) => wrap(cmd_history(args)),
+        Action::Directory { refresh, json } => wrap(cmd_directory(refresh, json)),
     }
 }
 
@@ -1249,7 +1251,677 @@ fn enrich_slack_status_with_scopes(
             status.bot_avatar_file = Some(filename);
         }
     }
+    status.bot_avatar_path =
+        slack::resolve_bot_avatar_path(state, status.bot_avatar_file.as_deref())
+            .map(|p| p.to_string_lossy().into_owned());
+
+    if let Some(owner_uid) = status.owner_user_id.clone() {
+        if status.owner_display_name.is_none() || status.owner_username.is_none() {
+            if let Ok(contacts) = moss_core::brain::contacts::list_contacts(
+                &home,
+                &moss_core::brain::CallerScope::OwnerPrivate,
+            ) {
+                if let Some(card) = contacts.into_iter().find(|c| c.user_id == owner_uid) {
+                    if status.owner_display_name.is_none() {
+                        status.owner_display_name = card.display_name;
+                    }
+                    if status.owner_username.is_none() {
+                        status.owner_username = card.username;
+                    }
+                }
+            }
+        }
+        status.owner_avatar_path = slack::find_cached_user_avatar(state, &owner_uid)
+            .map(|(_, p)| p.to_string_lossy().into_owned());
+    } else {
+        status.owner_avatar_path = None;
+    }
+
     status.sanitized()
+}
+
+const DIRECTORY_MAX_USERS_PAGES: usize = 5;
+const DIRECTORY_MAX_CHANNELS_PAGES: usize = 5;
+const DIRECTORY_MAX_AVATAR_DOWNLOADS: usize = 32;
+const DIRECTORY_MAX_CONSECUTIVE_AVATAR_ERRORS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct DirectoryMember {
+    user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar_path: Option<String>,
+    is_owner: bool,
+    is_bot: bool,
+    is_whitelisted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct DirectoryChannel {
+    channel_id: String,
+    name: String,
+    is_private: bool,
+    is_whitelisted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct SlackDirectoryOutput {
+    schema: u32,
+    connected: bool,
+    refreshed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_avatar_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_user_id: Option<String>,
+    members: Vec<DirectoryMember>,
+    channels: Vec<DirectoryChannel>,
+}
+
+fn clean_directory_text(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let redacted = redact_text(s);
+    let stripped: String = redacted.chars().filter(|c| !c.is_ascii_control()).collect();
+    let cleaned = redact_text(&stripped);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn upsert_contact_lossless_direct(
+    moss_home: &Path,
+    user: &moss_core::slack::api::WorkspaceUser,
+) -> Result<bool> {
+    let existing = moss_core::brain::contacts::get_contact(
+        moss_home,
+        &user.id,
+        &moss_core::brain::CallerScope::OwnerPrivate,
+    )?;
+    let desired_username = clean_directory_text(user.username.as_deref())
+        .map(|u| u.trim_start_matches('@').trim().to_string())
+        .filter(|u| !u.is_empty());
+    let desired_display =
+        clean_directory_text(user.display_name.as_deref().or(user.real_name.as_deref()));
+    let desired_tz = clean_directory_text(user.timezone.as_deref());
+    let desired_role = if existing.as_ref().and_then(|c| c.role.as_ref()).is_some() {
+        None
+    } else {
+        clean_directory_text(user.title.as_deref())
+    };
+
+    if let Some(ref ex) = existing {
+        let username_same = desired_username.is_none() || ex.username == desired_username;
+        let display_same = desired_display.is_none() || ex.display_name == desired_display;
+        let tz_same = desired_tz.is_none() || ex.timezone == desired_tz;
+        if username_same && display_same && tz_same && desired_role.is_none() {
+            return Ok(false);
+        }
+    }
+
+    moss_core::brain::contacts::upsert_contact(
+        moss_home,
+        &moss_core::brain::ContactUpdate {
+            user_id: user.id.clone(),
+            username: desired_username,
+            display_name: desired_display,
+            role: desired_role,
+            timezone: desired_tz,
+            preferences: None,
+            last_seen_at: None,
+            notes: None,
+            private_notes: None,
+        },
+    )?;
+    Ok(true)
+}
+
+fn upsert_channel_meta_if_changed_direct(
+    moss_home: &Path,
+    meta: &moss_core::brain::ChannelMeta,
+) -> Result<bool> {
+    if let Ok(Some(existing)) = moss_core::brain::channels::get_channel_meta(
+        moss_home,
+        &meta.channel_id,
+        &moss_core::brain::CallerScope::OwnerPrivate,
+    ) {
+        if existing.name == meta.name
+            && existing.topic == meta.topic
+            && existing.purpose == meta.purpose
+            && existing.is_private == meta.is_private
+            && existing.num_members == meta.num_members
+        {
+            return Ok(false);
+        }
+    }
+    moss_core::brain::channels::upsert_channel_meta(moss_home, meta)?;
+    Ok(true)
+}
+
+struct DirectoryRefreshResult {
+    refreshed: bool,
+    live_bot_ids: HashSet<String>,
+}
+
+fn refresh_slack_directory_live(
+    state: &Path,
+    moss_home: &Path,
+    cfg: &Config,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    effective_owner_uid: Option<&str>,
+    bot_user_id: Option<&str>,
+) -> DirectoryRefreshResult {
+    let mut refreshed = false;
+    let mut brain_dirty = false;
+    let mut live_bot_ids = HashSet::new();
+    let mut avatar_candidates: Vec<(String, String)> = Vec::new();
+
+    if let Some(buid) = bot_user_id.filter(|s| !s.trim().is_empty()) {
+        if slack::resolve_bot_avatar_path(state, None).is_none() {
+            let _ = sync_bot_identity(state, api, bot_token, buid);
+        }
+    }
+
+    // Bounded live `users.list` refresh.
+    let mut user_cursor: Option<String> = None;
+    for _ in 0..DIRECTORY_MAX_USERS_PAGES {
+        let Ok(resp) = api.users_list(bot_token, user_cursor.as_deref()) else {
+            break;
+        };
+        refreshed = true;
+        for user in resp.members {
+            if user.deleted || user.id.eq_ignore_ascii_case("USLACKBOT") {
+                continue;
+            }
+            if moss_core::brain::validate_user_id(&user.id).is_err() {
+                continue;
+            }
+            if user.is_bot {
+                live_bot_ids.insert(user.id.clone());
+                continue;
+            }
+            if let Some(url) = user
+                .avatar_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                avatar_candidates.push((user.id.clone(), url.to_string()));
+            }
+            if upsert_contact_lossless_direct(moss_home, &user).unwrap_or(false) {
+                brain_dirty = true;
+            }
+        }
+        match resp.next_cursor {
+            Some(next) if user_cursor.as_deref() != Some(next.as_str()) => {
+                user_cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+
+    // Bounded live `conversations.list` refresh (public & private channels).
+    let mut chan_cursor: Option<String> = None;
+    let mut seen_channels = HashSet::new();
+    let updated_at = rfc3339(now_ms());
+    for _ in 0..DIRECTORY_MAX_CHANNELS_PAGES {
+        let Ok(resp) = api.conversations_list(bot_token, chan_cursor.as_deref()) else {
+            break;
+        };
+        refreshed = true;
+        for summary in resp.channels {
+            if !is_valid_slack_home_channel_id(&summary.id) {
+                continue;
+            }
+            let meta = moss_core::brain::ChannelMeta {
+                channel_id: summary.id.clone(),
+                name: summary.name.clone(),
+                topic: summary.topic.clone(),
+                purpose: summary.purpose.clone(),
+                is_private: summary.is_private,
+                num_members: summary.num_members,
+                updated_at: updated_at.clone(),
+            };
+            if upsert_channel_meta_if_changed_direct(moss_home, &meta).unwrap_or(false) {
+                brain_dirty = true;
+            }
+            seen_channels.insert(summary.id);
+        }
+        match resp.next_cursor {
+            Some(next) if chan_cursor.as_deref() != Some(next.as_str()) => {
+                chan_cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+
+    // Backfill whitelisted channels missing from `conversations.list` via `conversations.info`.
+    for cid in &cfg.slack.allowed_channel_ids {
+        if !seen_channels.contains(cid) && is_valid_slack_home_channel_id(cid) {
+            if let Ok(info) = api.conversations_info(bot_token, cid) {
+                refreshed = true;
+                let meta = moss_core::brain::ChannelMeta {
+                    channel_id: info.id,
+                    name: info.name,
+                    topic: info.topic,
+                    purpose: info.purpose,
+                    is_private: info.is_private,
+                    num_members: info.num_members,
+                    updated_at: updated_at.clone(),
+                };
+                if upsert_channel_meta_if_changed_direct(moss_home, &meta).unwrap_or(false) {
+                    brain_dirty = true;
+                }
+            }
+        }
+    }
+
+    if brain_dirty && moss_home.join("brain.db").is_file() {
+        if let Ok(brain) = moss_core::brain::Brain::open(moss_home) {
+            let _ = brain.reindex();
+        }
+    }
+
+    // Prioritize Owner and whitelisted members when downloading missing avatars.
+    avatar_candidates.sort_by(|(uid_a, _), (uid_b, _)| {
+        let a_owner = effective_owner_uid == Some(uid_a.as_str());
+        let b_owner = effective_owner_uid == Some(uid_b.as_str());
+        let a_wl = cfg.slack.allowed_user_ids.iter().any(|u| u == uid_a);
+        let b_wl = cfg.slack.allowed_user_ids.iter().any(|u| u == uid_b);
+        b_owner
+            .cmp(&a_owner)
+            .then_with(|| b_wl.cmp(&a_wl))
+            .then_with(|| uid_a.cmp(uid_b))
+    });
+    let mut seen_avatar_uids = HashSet::new();
+    let mut attempted = 0usize;
+    let mut consecutive_errors = 0usize;
+    for (uid, url) in avatar_candidates {
+        if attempted >= DIRECTORY_MAX_AVATAR_DOWNLOADS
+            || consecutive_errors >= DIRECTORY_MAX_CONSECUTIVE_AVATAR_ERRORS
+        {
+            break;
+        }
+        if !seen_avatar_uids.insert(uid.clone()) {
+            continue;
+        }
+        if !slack::user_avatar_needs_refresh(state, &uid, USER_AVATAR_REFRESH_TTL) {
+            continue;
+        }
+        attempted += 1;
+        match moss_core::slack::api::download_avatar_bytes(
+            &url,
+            moss_core::slack::api::BOT_AVATAR_MAX_BYTES,
+        ) {
+            Ok((bytes, ext)) => {
+                consecutive_errors = 0;
+                let _ = slack::save_user_avatar(state, &uid, ext, &bytes);
+            }
+            Err(_) => {
+                consecutive_errors += 1;
+            }
+        }
+    }
+
+    DirectoryRefreshResult {
+        refreshed,
+        live_bot_ids,
+    }
+}
+
+fn build_directory(
+    state: &Path,
+    cfg: &Config,
+    store: &dyn SecretStore,
+    api_override: Option<&dyn SlackApi>,
+    refresh: bool,
+) -> SlackDirectoryOutput {
+    let initial_status = compute_status(state, cfg, store);
+    let moss_home = moss::home_dir(state);
+    let cached_contacts = moss_core::brain::contacts::list_contacts(
+        &moss_home,
+        &moss_core::brain::CallerScope::OwnerPrivate,
+    )
+    .unwrap_or_default();
+    let cached_channels = super::web::api_knowledge_contacts::list_channel_metas(&moss_home);
+
+    let effective_owner_initial = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .or(initial_status.owner_user_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let should_refresh = refresh || (cached_contacts.is_empty() && cached_channels.is_empty());
+    let refresh_res = if should_refresh {
+        match keychain::load_tokens(store) {
+            Ok(tokens) => {
+                let default_api;
+                let api: &dyn SlackApi = match api_override {
+                    Some(a) => a,
+                    None => {
+                        default_api = HttpSlackApi::from_env();
+                        &default_api
+                    }
+                };
+                refresh_slack_directory_live(
+                    state,
+                    &moss_home,
+                    cfg,
+                    api,
+                    &tokens.bot_token,
+                    effective_owner_initial.as_deref(),
+                    initial_status.bot_user_id.as_deref(),
+                )
+            }
+            Err(_) => DirectoryRefreshResult {
+                refreshed: false,
+                live_bot_ids: HashSet::new(),
+            },
+        }
+    } else {
+        DirectoryRefreshResult {
+            refreshed: false,
+            live_bot_ids: HashSet::new(),
+        }
+    };
+
+    let status = if refresh_res.refreshed {
+        compute_status(state, cfg, store)
+    } else {
+        initial_status
+    };
+    let effective_owner_uid = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .or(status.owner_user_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let contacts = if refresh_res.refreshed {
+        moss_core::brain::contacts::list_contacts(
+            &moss_home,
+            &moss_core::brain::CallerScope::OwnerPrivate,
+        )
+        .unwrap_or_default()
+    } else {
+        cached_contacts
+    };
+    let channel_metas = if refresh_res.refreshed {
+        super::web::api_knowledge_contacts::list_channel_metas(&moss_home)
+    } else {
+        cached_channels
+    };
+
+    let mut members_by_id: HashMap<String, DirectoryMember> = HashMap::new();
+    for card in &contacts {
+        let is_owner = effective_owner_uid.as_deref() == Some(card.user_id.as_str());
+        let is_bot = !is_owner
+            && (refresh_res.live_bot_ids.contains(&card.user_id)
+                || status.bot_user_id.as_deref() == Some(card.user_id.as_str())
+                || super::web::api_knowledge_contacts::detect_member_kind(card, is_owner)
+                    == "agent");
+        let is_whitelisted = is_owner
+            || cfg
+                .slack
+                .allowed_user_ids
+                .iter()
+                .any(|u| u == &card.user_id);
+        let avatar_path = slack::find_cached_user_avatar(state, &card.user_id)
+            .map(|(_, p)| p.to_string_lossy().into_owned());
+        let display_name = clean_directory_text(card.display_name.as_deref());
+        let username = clean_directory_text(card.username.as_deref())
+            .map(|u| u.trim_start_matches('@').trim().to_string())
+            .filter(|u| !u.is_empty());
+
+        members_by_id.insert(
+            card.user_id.clone(),
+            DirectoryMember {
+                user_id: card.user_id.clone(),
+                display_name,
+                username,
+                avatar_path,
+                is_owner,
+                is_bot,
+                is_whitelisted,
+            },
+        );
+    }
+
+    if let Some(ref owner_uid) = effective_owner_uid {
+        if is_valid_slack_user_id(owner_uid) && !members_by_id.contains_key(owner_uid) {
+            members_by_id.insert(
+                owner_uid.clone(),
+                DirectoryMember {
+                    user_id: owner_uid.clone(),
+                    display_name: clean_directory_text(status.owner_display_name.as_deref()),
+                    username: clean_directory_text(status.owner_username.as_deref())
+                        .map(|u| u.trim_start_matches('@').trim().to_string())
+                        .filter(|u| !u.is_empty()),
+                    avatar_path: slack::find_cached_user_avatar(state, owner_uid)
+                        .map(|(_, p)| p.to_string_lossy().into_owned()),
+                    is_owner: true,
+                    is_bot: false,
+                    is_whitelisted: true,
+                },
+            );
+        }
+    }
+
+    for uid in &cfg.slack.allowed_user_ids {
+        if is_valid_slack_user_id(uid) && !members_by_id.contains_key(uid) {
+            let is_owner = effective_owner_uid.as_deref() == Some(uid.as_str());
+            let is_bot = !is_owner
+                && (refresh_res.live_bot_ids.contains(uid)
+                    || status.bot_user_id.as_deref() == Some(uid.as_str()));
+            members_by_id.insert(
+                uid.clone(),
+                DirectoryMember {
+                    user_id: uid.clone(),
+                    display_name: None,
+                    username: None,
+                    avatar_path: slack::find_cached_user_avatar(state, uid)
+                        .map(|(_, p)| p.to_string_lossy().into_owned()),
+                    is_owner,
+                    is_bot,
+                    is_whitelisted: true,
+                },
+            );
+        }
+    }
+
+    let mut members: Vec<DirectoryMember> = members_by_id.into_values().collect();
+    members.sort_by(|a, b| {
+        let label_a = a
+            .display_name
+            .as_deref()
+            .or(a.username.as_deref())
+            .unwrap_or(&a.user_id)
+            .to_ascii_lowercase();
+        let label_b = b
+            .display_name
+            .as_deref()
+            .or(b.username.as_deref())
+            .unwrap_or(&b.user_id)
+            .to_ascii_lowercase();
+        b.is_owner
+            .cmp(&a.is_owner)
+            .then_with(|| a.is_bot.cmp(&b.is_bot))
+            .then_with(|| b.is_whitelisted.cmp(&a.is_whitelisted))
+            .then_with(|| label_a.cmp(&label_b))
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+
+    let mut channels_by_id: HashMap<String, DirectoryChannel> = HashMap::new();
+    for meta in &channel_metas {
+        if !is_valid_slack_home_channel_id(&meta.channel_id) {
+            continue;
+        }
+        let name = clean_directory_text(Some(meta.name.trim().trim_start_matches('#')))
+            .unwrap_or_else(|| meta.channel_id.clone());
+        let is_whitelisted = cfg
+            .slack
+            .allowed_channel_ids
+            .iter()
+            .any(|c| c == &meta.channel_id);
+        channels_by_id.insert(
+            meta.channel_id.clone(),
+            DirectoryChannel {
+                channel_id: meta.channel_id.clone(),
+                name,
+                is_private: meta.is_private,
+                is_whitelisted,
+            },
+        );
+    }
+
+    for cid in &cfg.slack.allowed_channel_ids {
+        if is_valid_slack_home_channel_id(cid) && !channels_by_id.contains_key(cid) {
+            channels_by_id.insert(
+                cid.clone(),
+                DirectoryChannel {
+                    channel_id: cid.clone(),
+                    name: cid.clone(),
+                    is_private: cid.starts_with('G'),
+                    is_whitelisted: true,
+                },
+            );
+        }
+    }
+
+    if let Some(home_cid) = cfg.slack.home_channel_id.as_deref() {
+        if is_valid_slack_home_channel_id(home_cid) && !channels_by_id.contains_key(home_cid) {
+            channels_by_id.insert(
+                home_cid.to_string(),
+                DirectoryChannel {
+                    channel_id: home_cid.to_string(),
+                    name: home_cid.to_string(),
+                    is_private: home_cid.starts_with('G'),
+                    is_whitelisted: cfg.slack.allowed_channel_ids.iter().any(|c| c == home_cid),
+                },
+            );
+        }
+    }
+
+    let mut channels: Vec<DirectoryChannel> = channels_by_id.into_values().collect();
+    channels.sort_by(|a, b| {
+        b.is_whitelisted
+            .cmp(&a.is_whitelisted)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.channel_id.cmp(&b.channel_id))
+    });
+
+    SlackDirectoryOutput {
+        schema: STATUS_SCHEMA,
+        connected: status.connected,
+        refreshed: refresh_res.refreshed,
+        workspace_name: status.workspace_name,
+        bot_user_id: status.bot_user_id,
+        bot_name: status.bot_name,
+        bot_display_name: status.bot_display_name,
+        bot_avatar_path: status.bot_avatar_path,
+        owner_user_id: effective_owner_uid,
+        members,
+        channels,
+    }
+}
+
+fn cmd_directory(refresh: bool, as_json: bool) -> Result<()> {
+    let state = effective_state_dir();
+    let cfg_path = effective_config_path();
+    let cfg = Config::load_from(&cfg_path).unwrap_or_default();
+    let store = keychain::default_store();
+    let dir = build_directory(&state, &cfg, &*store, None, refresh);
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&dir)?);
+        return Ok(());
+    }
+
+    let ws = dir.workspace_name.as_deref().unwrap_or("-");
+    println!(
+        "{}",
+        tr!(
+            format!(
+                "Slack directory: {ws} ({} members, {} channels{})",
+                dir.members.len(),
+                dir.channels.len(),
+                if dir.refreshed { ", refreshed" } else { "" }
+            ),
+            format!(
+                "Slack 通讯录：{ws}（{} 名成员，{} 个频道{}）",
+                dir.members.len(),
+                dir.channels.len(),
+                if dir.refreshed {
+                    "，已实时刷新"
+                } else {
+                    ""
+                }
+            )
+        )
+    );
+    if !dir.members.is_empty() {
+        println!("{}", tr!("Members:", "成员："));
+        for m in &dir.members {
+            let label = match (m.display_name.as_deref(), m.username.as_deref()) {
+                (Some(d), Some(u)) => format!("{d} (@{u})"),
+                (Some(d), None) => d.to_string(),
+                (None, Some(u)) => format!("@{u}"),
+                (None, None) => m.user_id.clone(),
+            };
+            let mut tags = Vec::new();
+            if m.is_owner {
+                tags.push("owner");
+            } else if m.is_whitelisted {
+                tags.push("allowed");
+            }
+            if m.is_bot {
+                tags.push("bot");
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(", "))
+            };
+            println!("  - {label} · {}{tag_str}", m.user_id);
+        }
+    }
+    if !dir.channels.is_empty() {
+        println!("{}", tr!("Channels:", "频道："));
+        for c in &dir.channels {
+            let mut tags = Vec::new();
+            if c.is_private {
+                tags.push("private");
+            }
+            if c.is_whitelisted {
+                tags.push("allowed");
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(", "))
+            };
+            println!("  - #{} · {}{tag_str}", c.name, c.channel_id);
+        }
+    }
+    Ok(())
 }
 
 /// Best-effort fetch of the bot's own display name and avatar image via `users.info`.
@@ -17588,5 +18260,543 @@ mod tests {
                 "delivered ask must render AnsweredInSlack receipt: {blocks_json}"
             );
         }
+    }
+
+    #[test]
+    fn status_json_includes_avatar_paths_owner_contact_fallback_and_fails_closed_on_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let home = moss::home_dir(&state);
+        let brain = Brain::open(&home).unwrap();
+        brain.init().unwrap();
+
+        let owner_uid = "U0123456789";
+        brain
+            .upsert_contact(&ContactUpdate {
+                user_id: owner_uid.into(),
+                username: Some("alice".into()),
+                display_name: Some("Alice Chen".into()),
+                private_notes: Some("SECRET_OWNER_NOTE_DO_NOT_LEAK".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let bot_file = slack::save_bot_avatar(&state, "png", b"\x89PNG\r\n\x1a\nfakebot").unwrap();
+        let owner_file =
+            slack::save_user_avatar(&state, owner_uid, "png", b"\x89PNG\r\n\x1a\nfakeowner")
+                .unwrap();
+        assert_eq!(bot_file, "bot-avatar.png");
+        assert_eq!(owner_file, format!("{owner_uid}.png"));
+
+        // Persist a SlackStatus with missing owner display/username AND forged avatar paths.
+        let persisted = SlackStatus {
+            schema: STATUS_SCHEMA,
+            connected: true,
+            workspace_name: Some("Acme Corp".into()),
+            bot_user_id: Some("U0BOT12345".into()),
+            bot_name: Some("moss".into()),
+            bot_display_name: Some("Moss AI".into()),
+            bot_avatar_file: Some("bot-avatar.png".into()),
+            bot_avatar_path: Some("/etc/passwd".into()),
+            owner_user_id: Some(owner_uid.into()),
+            owner_username: None,
+            owner_display_name: None,
+            owner_avatar_path: Some("/etc/shadow".into()),
+            ..SlackStatus::default()
+        };
+        slack::write_status(&state, &persisted).unwrap();
+
+        let store = MemStore::default();
+        keychain::save_tokens(
+            &store,
+            &SlackTokens {
+                bot_token: concat!("xox", "b-1234567890-abcdef12345").into(),
+                app_token: concat!("xap", "p-1-A01234567-1234567890-abcdef").into(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.slack.enabled = true;
+        cfg.slack.owner_user_id = Some(owner_uid.into());
+
+        let computed = compute_status(&state, &cfg, &store);
+        let raw_json = serde_json::to_string_pretty(&computed).unwrap();
+        let val: Value = serde_json::from_str(&raw_json).unwrap();
+
+        assert_eq!(val["schema"], 1);
+        assert_eq!(val["bot_display_name"], "Moss AI");
+        assert_eq!(val["owner_display_name"], "Alice Chen");
+        assert_eq!(val["owner_username"], "alice");
+        assert_eq!(
+            val["bot_avatar_path"].as_str(),
+            Some(
+                state
+                    .join("daemon/bot-avatar.png")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            val["owner_avatar_path"].as_str(),
+            Some(
+                state
+                    .join(format!("daemon/avatars/{owner_uid}.png"))
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(!raw_json.contains("/etc/passwd"));
+        assert!(!raw_json.contains("/etc/shadow"));
+        assert!(!raw_json.contains("SECRET_OWNER_NOTE_DO_NOT_LEAK"));
+
+        // Replace bot & owner avatar files with symlinks -> MUST fail closed to None.
+        let decoy = dir.path().join("decoy.png");
+        std::fs::write(&decoy, b"\x89PNG\r\n\x1a\ndecoy").unwrap();
+        std::fs::remove_file(state.join("daemon/bot-avatar.png")).unwrap();
+        symlink(&decoy, state.join("daemon/bot-avatar.png")).unwrap();
+        std::fs::remove_file(state.join(format!("daemon/avatars/{owner_uid}.png"))).unwrap();
+        symlink(
+            &decoy,
+            state.join(format!("daemon/avatars/{owner_uid}.png")),
+        )
+        .unwrap();
+
+        let after_symlink = compute_status(&state, &cfg, &store);
+        assert_eq!(
+            after_symlink.bot_avatar_path, None,
+            "symlinked bot avatar file must fail closed"
+        );
+        assert_eq!(
+            after_symlink.owner_avatar_path, None,
+            "symlinked owner avatar file must fail closed"
+        );
+
+        // Symlinked `daemon/` directory must also fail closed for both avatar paths.
+        let sym_state = dir.path().join("sym-state");
+        let decoy_daemon = dir.path().join("decoy-daemon");
+        std::fs::create_dir_all(decoy_daemon.join("avatars")).unwrap();
+        std::fs::write(decoy_daemon.join("bot-avatar.png"), b"\x89PNG").unwrap();
+        std::fs::write(
+            decoy_daemon.join(format!("avatars/{owner_uid}.png")),
+            b"\x89PNG",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&sym_state).unwrap();
+        symlink(&decoy_daemon, sym_state.join("daemon")).unwrap();
+
+        let sym_computed = compute_status(&sym_state, &cfg, &store);
+        assert_eq!(sym_computed.bot_avatar_path, None);
+        assert_eq!(sym_computed.owner_avatar_path, None);
+    }
+
+    #[test]
+    fn directory_json_orders_members_and_channels_includes_avatars_and_never_leaks_private_notes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let home = moss::home_dir(&state);
+        let brain = Brain::open(&home).unwrap();
+        brain.init().unwrap();
+
+        let owner_uid = "U0OWNER1234";
+        let zoe_uid = "U0ZOE123456";
+        let bob_uid = "U0BOB123456";
+        let charlie_uid = "U0CHARLIE12";
+        let bot_colleague_uid = "U0BOTHELPER";
+
+        // Seed contacts in scrambled order, including sensitive private_notes.
+        for update in [
+            ContactUpdate {
+                user_id: bot_colleague_uid.into(),
+                username: Some("alpha_bot".into()),
+                display_name: Some("Alpha Bot".into()),
+                role: Some("CI Bot".into()),
+                private_notes: Some("BOT_PRIVATE_SECRET_111".into()),
+                ..Default::default()
+            },
+            ContactUpdate {
+                user_id: charlie_uid.into(),
+                username: Some("charlie".into()),
+                display_name: Some("Charlie".into()),
+                private_notes: Some("CHARLIE_PRIVATE_SECRET_222".into()),
+                ..Default::default()
+            },
+            ContactUpdate {
+                user_id: bob_uid.into(),
+                username: Some("bob".into()),
+                display_name: Some("Bob".into()),
+                private_notes: Some("BOB_PRIVATE_SECRET_333".into()),
+                ..Default::default()
+            },
+            ContactUpdate {
+                user_id: zoe_uid.into(),
+                username: Some("zoe".into()),
+                display_name: Some("Zoe".into()),
+                private_notes: Some("ZOE_PRIVATE_SECRET_444".into()),
+                ..Default::default()
+            },
+            ContactUpdate {
+                user_id: owner_uid.into(),
+                username: Some("alice".into()),
+                display_name: Some("Alice Chen".into()),
+                private_notes: Some("OWNER_PRIVATE_SECRET_555".into()),
+                ..Default::default()
+            },
+        ] {
+            brain.upsert_contact(&update).unwrap();
+        }
+
+        // Seed cached channels (including a DM that must be excluded from directory channels).
+        for meta in [
+            moss_core::brain::ChannelMeta {
+                channel_id: "C0GAMMA1234".into(),
+                name: "gamma-dev".into(),
+                is_private: false,
+                ..Default::default()
+            },
+            moss_core::brain::ChannelMeta {
+                channel_id: "C0ZETA12345".into(),
+                name: "zeta-ops".into(),
+                is_private: false,
+                ..Default::default()
+            },
+            moss_core::brain::ChannelMeta {
+                channel_id: "G0ALPHA1234".into(),
+                name: "alpha-sec".into(),
+                is_private: true,
+                ..Default::default()
+            },
+            moss_core::brain::ChannelMeta {
+                channel_id: "C0BETA12345".into(),
+                name: "beta-general".into(),
+                is_private: false,
+                ..Default::default()
+            },
+            moss_core::brain::ChannelMeta {
+                channel_id: "D0DIRECT123".into(),
+                name: "dm-alice".into(),
+                is_private: true,
+                ..Default::default()
+            },
+        ] {
+            brain.upsert_channel_meta(&meta).unwrap();
+        }
+
+        // Cache valid avatars for bot, Owner, and Bob; plant a symlink for Zoe (must fail closed).
+        slack::save_bot_avatar(&state, "png", b"\x89PNG\r\n\x1a\nbot").unwrap();
+        slack::save_user_avatar(&state, owner_uid, "png", b"\x89PNG\r\n\x1a\nowner").unwrap();
+        slack::save_user_avatar(&state, bob_uid, "jpg", b"\xff\xd8\xffbob").unwrap();
+        let decoy = dir.path().join("decoy-zoe.png");
+        std::fs::write(&decoy, b"\x89PNG").unwrap();
+        symlink(&decoy, state.join(format!("daemon/avatars/{zoe_uid}.png"))).unwrap();
+
+        slack::write_status(
+            &state,
+            &SlackStatus {
+                schema: STATUS_SCHEMA,
+                connected: true,
+                workspace_name: Some("Acme Workspace".into()),
+                bot_user_id: Some("U0MOSSBOT12".into()),
+                bot_name: Some("moss".into()),
+                bot_display_name: Some("Moss".into()),
+                bot_avatar_file: Some("bot-avatar.png".into()),
+                owner_user_id: Some(owner_uid.into()),
+                ..SlackStatus::default()
+            },
+        )
+        .unwrap();
+
+        let store = MemStore::default();
+        keychain::save_tokens(
+            &store,
+            &SlackTokens {
+                bot_token: concat!("xox", "b-1234567890-abcdef12345").into(),
+                app_token: concat!("xap", "p-1-A01234567-1234567890-abcdef").into(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.slack.enabled = true;
+        cfg.slack.owner_user_id = Some(owner_uid.into());
+        cfg.slack.allowed_user_ids = vec![zoe_uid.into()];
+        cfg.slack.allowed_channel_ids = vec!["C0ZETA12345".into(), "G0ALPHA1234".into()];
+
+        let out = build_directory(&state, &cfg, &store, None, false);
+        let raw_json = serde_json::to_string_pretty(&out).unwrap();
+        let val: Value = serde_json::from_str(&raw_json).unwrap();
+
+        assert_eq!(val["schema"], 1);
+        assert_eq!(val["connected"], true);
+        assert_eq!(val["refreshed"], false);
+        assert_eq!(val["workspace_name"], "Acme Workspace");
+        assert_eq!(val["bot_user_id"], "U0MOSSBOT12");
+        assert_eq!(val["bot_name"], "moss");
+        assert_eq!(val["bot_display_name"], "Moss");
+        assert_eq!(
+            val["bot_avatar_path"].as_str(),
+            Some(
+                state
+                    .join("daemon/bot-avatar.png")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(val["owner_user_id"], owner_uid);
+
+        // Verify member order: Owner -> whitelisted human -> remaining humans alphabetically -> bots last.
+        let member_ids: Vec<&str> = out.members.iter().map(|m| m.user_id.as_str()).collect();
+        assert_eq!(
+            member_ids,
+            vec![owner_uid, zoe_uid, bob_uid, charlie_uid, bot_colleague_uid]
+        );
+        assert!(out.members[0].is_owner && out.members[0].is_whitelisted && !out.members[0].is_bot);
+        assert!(out.members[0].avatar_path.is_some());
+        assert!(
+            !out.members[1].is_owner && out.members[1].is_whitelisted && !out.members[1].is_bot
+        );
+        assert_eq!(
+            out.members[1].avatar_path, None,
+            "symlinked member avatar must fail closed to None"
+        );
+        assert!(out.members[2].avatar_path.is_some());
+        assert!(out.members[4].is_bot);
+
+        // Verify channel order: whitelisted first alphabetically, then others alphabetically; DMs excluded.
+        let channel_ids: Vec<&str> = out.channels.iter().map(|c| c.channel_id.as_str()).collect();
+        assert_eq!(
+            channel_ids,
+            vec!["G0ALPHA1234", "C0ZETA12345", "C0BETA12345", "C0GAMMA1234"]
+        );
+        assert!(out.channels[0].is_whitelisted && out.channels[0].is_private);
+        assert!(out.channels[1].is_whitelisted && !out.channels[1].is_private);
+        assert!(!out.channels[2].is_whitelisted);
+
+        // SECURITY: zero private_notes or token leakage.
+        for forbidden in [
+            "private_notes",
+            "BOT_PRIVATE_SECRET_111",
+            "CHARLIE_PRIVATE_SECRET_222",
+            "BOB_PRIVATE_SECRET_333",
+            "ZOE_PRIVATE_SECRET_444",
+            "OWNER_PRIVATE_SECRET_555",
+            "xoxb-",
+            "xapp-",
+        ] {
+            assert!(
+                !raw_json.contains(forbidden),
+                "slack directory JSON leaked forbidden string `{forbidden}`: {raw_json}"
+            );
+        }
+    }
+
+    struct DirectoryMockSlackApi {
+        offline: bool,
+        users: Vec<moss_core::slack::api::WorkspaceUser>,
+        channels: Vec<moss_core::slack::api::ChannelSummary>,
+    }
+
+    impl SlackApi for DirectoryMockSlackApi {
+        fn auth_test(
+            &self,
+            _bot_token: &str,
+        ) -> Result<moss_core::slack::api::AuthTestResponse, SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn apps_connections_open(
+            &self,
+            _app_token: &str,
+        ) -> Result<moss_core::slack::api::ConnectionsOpenResponse, SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn conversations_open(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<moss_core::slack::api::ConversationOpenResponse, SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn users_info(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<moss_core::slack::api::UserInfoResponse, SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn users_list(
+            &self,
+            _bot_token: &str,
+            _cursor: Option<&str>,
+        ) -> Result<moss_core::slack::api::UsersListResponse, SlackApiError> {
+            if self.offline {
+                return Err(SlackApiError::Transport("offline".into()));
+            }
+            Ok(moss_core::slack::api::UsersListResponse {
+                members: self.users.clone(),
+                next_cursor: None,
+            })
+        }
+        fn conversations_list(
+            &self,
+            _bot_token: &str,
+            _cursor: Option<&str>,
+        ) -> Result<moss_core::slack::api::ConversationsListResponse, SlackApiError> {
+            if self.offline {
+                return Err(SlackApiError::Transport("offline".into()));
+            }
+            Ok(moss_core::slack::api::ConversationsListResponse {
+                channels: self.channels.clone(),
+                next_cursor: None,
+            })
+        }
+        fn chat_post_message(
+            &self,
+            _bot_token: &str,
+            _req: &PostMessageRequest,
+        ) -> Result<moss_core::slack::api::PostMessageResponse, SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn chat_update(
+            &self,
+            _bot_token: &str,
+            _req: &UpdateMessageRequest,
+        ) -> Result<(), SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+        fn views_open(
+            &self,
+            _bot_token: &str,
+            _trigger_id: &str,
+            _view: &Value,
+        ) -> Result<(), SlackApiError> {
+            Err(SlackApiError::Transport("unused".into()))
+        }
+    }
+
+    #[test]
+    fn directory_live_refresh_upserts_cache_and_falls_back_cleanly_when_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let store = MemStore::default();
+        keychain::save_tokens(
+            &store,
+            &SlackTokens {
+                bot_token: concat!("xox", "b-1234567890-abcdef12345").into(),
+                app_token: concat!("xap", "p-1-A01234567-1234567890-abcdef").into(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.slack.enabled = true;
+        cfg.slack.owner_user_id = Some("U0123456789".into());
+        cfg.slack.allowed_channel_ids = vec!["C0OPS123456".into()];
+
+        let online_api = DirectoryMockSlackApi {
+            offline: false,
+            users: vec![
+                moss_core::slack::api::WorkspaceUser {
+                    id: "U0123456789".into(),
+                    username: Some("alice".into()),
+                    display_name: Some("Alice Chen".into()),
+                    real_name: Some("Alice Chen".into()),
+                    title: Some("Founder".into()),
+                    timezone: Some("America/Los_Angeles".into()),
+                    avatar_url: None,
+                    is_bot: false,
+                    deleted: false,
+                },
+                moss_core::slack::api::WorkspaceUser {
+                    id: "U0222222222".into(),
+                    username: Some("bob".into()),
+                    display_name: Some("Bob Li".into()),
+                    real_name: None,
+                    title: None,
+                    timezone: None,
+                    avatar_url: None,
+                    is_bot: false,
+                    deleted: false,
+                },
+            ],
+            channels: vec![
+                moss_core::slack::api::ChannelSummary {
+                    id: "C0OPS123456".into(),
+                    name: "ops-team".into(),
+                    topic: Some("Operations".into()),
+                    purpose: None,
+                    is_private: false,
+                    num_members: Some(5),
+                },
+                moss_core::slack::api::ChannelSummary {
+                    id: "G0PRIV12345".into(),
+                    name: "secret-eng".into(),
+                    topic: None,
+                    purpose: None,
+                    is_private: true,
+                    num_members: Some(3),
+                },
+            ],
+        };
+
+        // 1. Both caches empty + tokens exist -> auto-refreshes even when `refresh == false`.
+        let first = build_directory(&state, &cfg, &store, Some(&online_api), false);
+        assert!(first.refreshed);
+        assert_eq!(first.members.len(), 2);
+        assert_eq!(first.members[0].user_id, "U0123456789");
+        assert_eq!(first.members[0].display_name.as_deref(), Some("Alice Chen"));
+        assert_eq!(first.channels.len(), 2);
+        assert_eq!(first.channels[0].channel_id, "C0OPS123456");
+        assert!(first.channels[0].is_whitelisted);
+
+        // 2. Add private notes to Alice's contact card, then run `--refresh` while offline:
+        //    must gracefully fall back to cache with `refreshed: false` and never leak private notes.
+        let home = moss::home_dir(&state);
+        moss_core::brain::contacts::upsert_contact(
+            &home,
+            &ContactUpdate {
+                user_id: "U0123456789".into(),
+                private_notes: Some("KEEP_OFFLINE_PRIVATE_777".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let offline_api = DirectoryMockSlackApi {
+            offline: true,
+            users: vec![],
+            channels: vec![],
+        };
+        let fallback = build_directory(&state, &cfg, &store, Some(&offline_api), true);
+        assert!(
+            !fallback.refreshed,
+            "offline refresh must report refreshed=false"
+        );
+        assert_eq!(fallback.members.len(), 2);
+        assert_eq!(fallback.channels.len(), 2);
+        let fallback_json = serde_json::to_string(&fallback).unwrap();
+        assert!(!fallback_json.contains("KEEP_OFFLINE_PRIVATE_777"));
+
+        // 3. Online `--refresh` must preserve curated private_notes on disk.
+        let refreshed_again = build_directory(&state, &cfg, &store, Some(&online_api), true);
+        assert!(refreshed_again.refreshed);
+        let alice = moss_core::brain::contacts::get_contact(
+            &home,
+            "U0123456789",
+            &CallerScope::OwnerPrivate,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            alice.private_notes.as_deref(),
+            Some("KEEP_OFFLINE_PRIVATE_777")
+        );
     }
 }

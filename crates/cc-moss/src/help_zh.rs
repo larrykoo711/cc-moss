@@ -829,6 +829,17 @@ const TEXT: &[(&str, &str, &str)] = &[
         "机器可读的 JSON 输出（含 untrusted、has_more、next_before_ts）",
     ),
     (
+        "slack directory",
+        "",
+        "列出本机缓存的 Slack 工作区成员、频道与头像路径",
+    ),
+    (
+        "slack directory",
+        "refresh",
+        "从 Slack 实时拉取最新的成员、频道与头像缓存（离线时自动回退到本地缓存）",
+    ),
+    ("slack directory", "json", "机器可读的输出（schema 1）"),
+    (
         "whoami",
         "",
         "识别当前进程所属的 cc-moss 托管会话（只读，不修改注册表）",

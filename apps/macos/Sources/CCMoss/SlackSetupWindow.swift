@@ -132,7 +132,6 @@ struct SlackSetupWizardView: View {
     @State private var verifyRunID = 0
     @State private var verifyNeedsSave = true
     @State private var recheckingScopes = false
-    @State private var celebrationBurst = 0
     @State private var celebratedReady = false
 
     @Environment(\.colorScheme) private var scheme
@@ -181,9 +180,6 @@ struct SlackSetupWizardView: View {
                 compactBody
             }
         }
-        .overlay {
-            ConfettiCelebrationView(trigger: celebrationBurst)
-        }
         .focusEffectDisabled()
         .tooltipLayer()
         .task(id: verifyRunID) {
@@ -194,7 +190,7 @@ struct SlackSetupWizardView: View {
             if ready, !isDemo, !celebratedReady {
                 celebratedReady = true
                 WelcomeSound.success()
-                celebrationBurst += 1
+                FullScreenCelebrationOverlay.fire(from: hostWindowProvider() ?? SlackSetupWindow.currentWindow)
                 let appModel = model
                 SlackPresenceMonitor.shared.refresh(using: appModel.client) { [weak appModel] in appModel?.stateDir }
             } else if !ready {
@@ -1071,8 +1067,14 @@ struct SlackSetupWizardView: View {
 
     private var readySummaryCard: some View {
         let workspace = verifiedStatus?.workspaceName ?? "Slack"
-        let bot = verifiedStatus?.botName.map { "@\($0)" } ?? verifiedStatus?.botUserId ?? "Moss"
+        let botLabel = verifiedStatus?.botDisplayName
+            ?? verifiedStatus?.botName.map { "@\($0)" }
+            ?? verifiedStatus?.botUserId
+            ?? "Moss"
         let owner = verifiedStatus?.ownerDisplay(fallbackOwnerUserId: submittedOwnerId) ?? submittedOwnerId
+        let ownerAvatarName = verifiedStatus?.ownerDisplayName
+            ?? verifiedStatus?.ownerUsername
+            ?? (submittedOwnerId.isEmpty ? "Owner" : submittedOwnerId)
         let files = verifiedStatus?.fileScopesReady == true
             ? L.t("Ready", "已就绪")
             : L.t("Reinstall optional", "可按需重装开启")
@@ -1087,10 +1089,42 @@ struct SlackSetupWizardView: View {
                     .foregroundStyle(Theme.okText(scheme))
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: 7) {
                 summaryPair(L.t("Workspace", "工作区"), value: workspace)
-                summaryPair(L.t("Bot", "机器人"), value: bot)
-                summaryPair("Owner", value: owner, monospaced: true)
+                HStack(spacing: 8) {
+                    Text(L.t("Bot", "机器人"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    SlackAvatarImage(
+                        path: verifiedStatus?.botAvatarPath,
+                        name: verifiedStatus?.botDisplayName ?? verifiedStatus?.botName ?? "Moss",
+                        size: 18,
+                        showSlackBadge: true
+                    )
+                    Text(botLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                HStack(spacing: 8) {
+                    Text("Owner")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    SlackAvatarImage(
+                        path: verifiedStatus?.ownerAvatarPath,
+                        name: ownerAvatarName,
+                        size: 18,
+                        showSlackBadge: false
+                    )
+                    Text(owner)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 summaryPair(L.t("File permissions", "文件权限"), value: files)
             }
         }

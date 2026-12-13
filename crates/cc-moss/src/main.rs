@@ -582,6 +582,15 @@ enum SlackCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List cached Slack workspace members, channels, and local avatar paths.
+    Directory {
+        /// Fetch a bounded live refresh of workspace members, channels, and avatars from Slack.
+        #[arg(long)]
+        refresh: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2304,6 +2313,9 @@ fn main() -> std::process::ExitCode {
                 query,
                 json,
             }),
+            SlackCommand::Directory { refresh, json } => {
+                cmd::slack::Action::Directory { refresh, json }
+            }
         }),
         Command::Whoami { json } => report(cmd::whoami::run(json)),
         Command::Team { action } => report(cmd::team::run(match action {

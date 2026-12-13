@@ -338,7 +338,7 @@ struct HotKeyRecorder: View {
                 Text(problem ?? (recording ? L.t("Esc cancels, Delete clears.", "Esc 取消，删除键清除。")
                                            : L.t("Click, then tap a key twice or press a combination.", "点一下，再连按两下某个键，或者按下组合键。")))
                     .font(.system(size: 11))
-                    .foregroundStyle(problem == nil ? Theme.caption : Theme.amber)
+                    .foregroundStyle(problem == nil ? Theme.caption : Theme.amberText(scheme))
                     .lineLimit(1)
             }
         }

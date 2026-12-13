@@ -49,11 +49,15 @@ pub struct SlackStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_avatar_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_avatar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_path: Option<String>,
     #[serde(default)]
     pub keychain_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,9 +84,11 @@ impl Default for SlackStatus {
             bot_name: None,
             bot_display_name: None,
             bot_avatar_file: None,
+            bot_avatar_path: None,
             owner_user_id: None,
             owner_username: None,
             owner_display_name: None,
+            owner_avatar_path: None,
             keychain_locked: false,
             last_error: None,
             file_scopes_ready: false,
@@ -105,9 +111,11 @@ impl SlackStatus {
             bot_name: clean_display_opt(self.bot_name.as_deref()),
             bot_display_name: clean_display_opt(self.bot_display_name.as_deref()),
             bot_avatar_file: clean_avatar_file(self.bot_avatar_file.as_deref()),
+            bot_avatar_path: clean_opt(self.bot_avatar_path.as_deref()),
             owner_user_id: clean_opt(self.owner_user_id.as_deref()),
             owner_username: clean_opt(self.owner_username.as_deref()),
             owner_display_name: clean_display_opt(self.owner_display_name.as_deref()),
+            owner_avatar_path: clean_opt(self.owner_avatar_path.as_deref()),
             keychain_locked: self.keychain_locked,
             last_error: clean_opt(self.last_error.as_deref()).map(|e| inspect::redact(&e)),
             file_scopes_ready: self.file_scopes_ready,
@@ -252,6 +260,19 @@ pub fn find_cached_bot_avatar(state: &Path) -> Option<(String, PathBuf)> {
         }
     }
     None
+}
+
+/// Resolve a cached bot avatar file under `<state>/daemon/` without following
+/// symlinks on `state`, `daemon`, or the avatar file itself.
+pub fn resolve_bot_avatar_path(state: &Path, preferred_file: Option<&str>) -> Option<PathBuf> {
+    if let Some(file) = preferred_file {
+        if let Some(path) = bot_avatar_path(state, file) {
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                return Some(path);
+            }
+        }
+    }
+    find_cached_bot_avatar(state).map(|(_, path)| path)
 }
 
 /// Remove any locally cached `bot-avatar.*` files under `<state>/daemon/`.

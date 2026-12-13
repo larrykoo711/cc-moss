@@ -18,6 +18,7 @@ struct ShortcutsSettings: View {
     @State private var customLine = ""
     @State private var customError: String?
     @State private var shortcut = PanelShortcut.load(.standard)
+    @Environment(\.colorScheme) private var scheme
 
     private var client: MossClient? { model.client }
 
@@ -68,7 +69,7 @@ struct ShortcutsSettings: View {
                         CardRow(title: L.t("Open a new terminal first", "先新开一个终端"),
                                 detail: L.t("Your current terminals don't see the names yet; a new one does. Still not? Run cc-moss install once.",
                                             "已经开着的终端还认不出这些名字，新开一个就行；还不行就在终端里运行一次 cc-moss install。")) {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amberText(scheme))
                         }
                     }
                     ForEach(Array(board.rows.enumerated()), id: \.element.task.id) { i, row in
@@ -122,7 +123,7 @@ struct ShortcutsSettings: View {
                         Text(customError ?? L.t("For people who know cc-moss's commands. Return adds it.",
                                                 "给熟悉 cc-moss 命令的人用，回车添加。"))
                             .font(.system(size: 11))
-                            .foregroundStyle(customError == nil ? Theme.caption : Theme.amber)
+                            .foregroundStyle(customError == nil ? Theme.caption : Theme.amberText(scheme))
                     }
                     .padding(12)
                 }
@@ -227,6 +228,7 @@ private struct TaskNameRow: View {
     @State private var hovering = false
     @State private var preview = false
     @State private var working = false
+    @Environment(\.colorScheme) private var scheme
 
     private var broken: Bool { alias.map { !$0.status.isFine } ?? false }
 
@@ -277,12 +279,12 @@ private struct TaskNameRow: View {
 
     @ViewBuilder private var caption: some View {
         if let problem {
-            Text(problem).font(.system(size: 12)).foregroundStyle(Theme.amber).lineLimit(1)
+            Text(problem).font(.system(size: 12)).foregroundStyle(Theme.amberText(scheme)).lineLimit(1)
         } else if editing {
             Text(L.t("Return saves · Esc cancels · empty removes it", "回车保存 · Esc 取消 · 清空即删除"))
                 .font(.system(size: 12)).foregroundStyle(Theme.caption).lineLimit(1)
         } else if broken, let detail = alias?.detail {
-            Text(detail).font(.system(size: 12)).foregroundStyle(Theme.amber).lineLimit(1)
+            Text(detail).font(.system(size: 12)).foregroundStyle(Theme.amberText(scheme)).lineLimit(1)
         } else {
             Text(task.result).font(.system(size: 12)).foregroundStyle(Theme.caption).lineLimit(1)
         }
@@ -350,7 +352,7 @@ private struct NameRecorder: View {
                             if saved {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(Theme.okText(scheme))
                                     .transition(.scale.combined(with: .opacity))
                             }
                         } else {
@@ -489,6 +491,7 @@ private struct CustomAliasRow: View {
     let alias: Alias
     let remove: () async -> Void
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 0) {
@@ -497,7 +500,7 @@ private struct CustomAliasRow: View {
                 Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
                 Text(alias.command).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 if !alias.status.isFine {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amberText(scheme))
                         .tip(alias.detail ?? "")
                 }
                 Spacer()
