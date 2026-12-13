@@ -11,13 +11,16 @@ use moss_core::config::Config;
 use moss_core::moss::act::{
     append_audit, audit_path, read_audit_entries, rotated_audit_path, AuditEntry,
 };
+use moss_core::moss::{chat, inbox};
 use moss_core::skills_user::{
     self, lint_skill, list_pending_proposals, list_skills, quarantine_dir, read_skill, scan_skill,
     scan_skill_with_mode, snapshots_dir, GuardVerdict, ScanMode, SkillProposal, SKILL_MAX_BYTES,
 };
 use moss_core::slack::step_up::StepUpStore;
 use moss_core::slot::{now_ms, rfc3339};
+use moss_core::store_dir;
 use moss_core::todos::TodoStore;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cmd::setup::SetupAgent;
@@ -1911,6 +1914,180 @@ pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
         "drift": drift_count,
         "message": message,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct DispatchSkillUpgradeBody {
+    #[serde(default)]
+    skills: Vec<String>,
+}
+
+/// `POST /api/v1/skills/dispatch-upgrade`: hand a `%skills-upgrade` command to `moss-kube`
+/// via its inbox so Moss audits diffs, maintains `~/.claude/skills` single-source consistency,
+/// and upgrades outdated or drifted skills safely.
+///
+/// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt` so Web Console dispatch
+/// can never forge `--because` destructive consent or bypass Slack Step-Up.
+pub fn handle_skills_dispatch_upgrade(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchSkillUpgradeBody = if body.is_empty() {
+        DispatchSkillUpgradeBody::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+
+    if input.skills.len() > 100 {
+        return ctx.json_error(400, "too_many_skills", "单次指定技能数量不能超过 100 项");
+    }
+    let mut requested: Vec<String> = Vec::new();
+    for raw in &input.skills {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 120 || trimmed.chars().any(|c| c.is_control()) {
+            return ctx.json_error(400, "invalid_skill_name", "技能名称包含非法字符或长度超限");
+        }
+        if !requested.iter().any(|s| s == trimmed) {
+            requested.push(trimmed.to_string());
+        }
+    }
+
+    let home = ctx.moss_home();
+    if let Err(e) = store_dir::ensure_private_dir(&home) {
+        return ctx.json_error(
+            500,
+            "home_unavailable",
+            &format!("无法访问 Moss 工作区：{e:#}"),
+        );
+    }
+
+    let all = scan_all_skills(ctx);
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut candidate_lines: Vec<String> = Vec::new();
+
+    for s in &all {
+        let is_selected = if !requested.is_empty() {
+            requested.iter().any(|r| r == &s.name || r == &s.id)
+        } else {
+            s.update_available || s.consistency_status.as_deref() == Some("version_drift")
+        };
+        if !is_selected || !seen_names.insert(s.name.clone()) {
+            continue;
+        }
+        let repo_part = s
+            .source_repo
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let ver_part = match (s.installed_commit.as_deref(), s.latest_commit.as_deref()) {
+            (Some(inst), Some(head)) if inst != head => format!(" @{inst} → @{head}"),
+            (Some(inst), _) => format!(" @{inst}"),
+            _ => match (
+                s.installed_version.as_deref(),
+                s.expected_version.as_deref(),
+            ) {
+                (Some(inst), Some(exp)) if inst != exp => format!(" v{inst} → v{exp}"),
+                _ => format!(" {}", s.version),
+            },
+        };
+        let status_tag = if s.consistency_status.as_deref() == Some("version_drift") {
+            " [版本不一致]"
+        } else if s.update_available {
+            " [有新版本]"
+        } else {
+            ""
+        };
+        candidate_lines.push(format!(
+            "- `{}`{}{}{}",
+            s.name, repo_part, ver_part, status_tag
+        ));
+    }
+
+    // If caller explicitly named skills not currently in `all` (e.g. repo filter), pass target text.
+    let target_filter = if requested.len() == 1 {
+        Some(requested[0].as_str())
+    } else {
+        None
+    };
+    let dispatch_text =
+        crate::cmd::slack::build_skills_upgrade_prompt("控制台", target_filter, &candidate_lines);
+
+    let now = now_ms();
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "web-console".to_string(),
+        text: dispatch_text.clone(),
+        ..inbox::Message::default()
+    };
+
+    if let Err(e) = chat::append(
+        &home,
+        &chat::Line::message(&message.id, &message.at, "web-console", &dispatch_text),
+    ) {
+        return ctx.json_error(
+            500,
+            "chat_write_failed",
+            &format!("记录升级派单失败：{e:#}"),
+        );
+    }
+    if let Err(e) = inbox::put(&home, &message) {
+        let err_str = format!("{e}");
+        let _ = chat::append(
+            &home,
+            &chat::Line::state(&message.id, &message.at, "failed", Some(&err_str)),
+        );
+        return ctx.json_error(
+            500,
+            "inbox_write_failed",
+            &format!("投递给 Moss 失败：{e:#}"),
+        );
+    }
+
+    let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, None);
+    let target_count = if !candidate_lines.is_empty() {
+        candidate_lines.len()
+    } else {
+        requested.len()
+    };
+    let summary_msg = if target_count > 0 {
+        format!(
+            "已向 {bot_name} 派发 `%skills-upgrade` 指令（共 {target_count} 项待处理），请在 Slack 私信查看安全预检与升级汇报。"
+        )
+    } else {
+        format!(
+            "已向 {bot_name} 派发 `%skills-upgrade` 巡检升级指令，请在 Slack 私信查看执行结果。"
+        )
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": message.at,
+        "by": "web-console",
+        "action": "dispatch_skills_upgrade",
+        "args": requested,
+        "outcome": "done",
+        "message": summary_msg,
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_status(
+        202,
+        json!({
+            "ok": true,
+            "queued": true,
+            "id": message.id,
+            "command": target_filter
+                .map(|t| format!("%skills-upgrade {t}"))
+                .unwrap_or_else(|| "%skills-upgrade".to_string()),
+            "target_count": target_count,
+            "message": summary_msg,
+        }),
+    )
 }
 
 fn fetch_remote_head_commit(git_url: &str) -> Option<String> {

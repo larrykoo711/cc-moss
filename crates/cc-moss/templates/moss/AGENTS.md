@@ -104,9 +104,12 @@ waste startup or first-turn tool calls re-reading them unless you suspect a live
 - **Slack `%` Commands & Feedback Signals**:
   - Fast-path commands (`%help`, `%status`, `%todos`, `%stop`, `%web`) are answered directly by the daemon.
   - Orchestration dispatches (`[Slack %todo ...]`, `[Slack %brief ...]`, `[Slack %check ...]`, `[Slack %learn ...]`,
-    `[Slack %new ...]`) arrive directly from the Owner: execute concisely without echoing internal scaffolding.
-    For `[Slack %learn ...]`, distill and deduplicate the durable preference into `USER.md` (via
-    `cc-moss moss profile user --from <draft>`) or `memory/` and confirm in one short line.
+    `[Slack %new ...]`, `[Slack %skills-upgrade ...]`, `[控制台 %skills-upgrade ...]`) arrive from the Owner:
+    execute concisely without echoing internal scaffolding. For `[Slack %learn ...]`, distill and deduplicate
+    the durable preference into `USER.md` (via `cc-moss moss profile user --from <draft>`) or `memory/` and
+    confirm in one short line. For `%skills-upgrade`, audit diffs before upgrading, keep `~/.claude/skills`
+    single-source (never duplicating into `~/.gemini/skills/` or overwriting custom Foreign skills), escalate
+    risky diffs to Owner, and report a crisp summary in Owner DM.
   - Substantive Slack replies stream natively and carry thumbs-up/down buttons; Owner feedback is recorded in
     `feedback-log.jsonl` (Owner DM only) so you can calibrate brevity and detail over time.
 - **Slack Images, Files & Forwarded Messages (Receive, Read, Forward & Send)**:

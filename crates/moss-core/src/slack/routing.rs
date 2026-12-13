@@ -583,6 +583,9 @@ pub enum PercentCommand {
     Learn(String),
     /// `%new <dir> [task]` / `%spawn <dir> [task]`: ask `moss-kube` to launch a team session.
     New(String),
+    /// `%skills-upgrade [skill|repo]` / `%skill-upgrade [skill|repo]`: ask `moss-kube` to
+    /// inspect updatable/drifted skills, security-audit diffs, and safely upgrade them.
+    SkillsUpgrade(String),
 }
 
 impl PercentCommand {
@@ -613,6 +616,9 @@ impl PercentCommand {
             "check" | "inspect" => Some(PercentCommand::Check(raw_rest.to_string())),
             "learn" | "mem" => Some(PercentCommand::Learn(raw_rest.to_string())),
             "new" | "spawn" => Some(PercentCommand::New(raw_rest.to_string())),
+            "skills-upgrade" | "skill-upgrade" | "upgrade-skills" => {
+                Some(PercentCommand::SkillsUpgrade(raw_rest.to_string()))
+            }
             _ => None,
         }
     }
@@ -644,6 +650,7 @@ impl PercentCommand {
                 | PercentCommand::Web
                 | PercentCommand::Brief
                 | PercentCommand::Check(_)
+                | PercentCommand::SkillsUpgrade(_)
         )
     }
 }
@@ -1051,6 +1058,21 @@ mod tests {
             PercentCommand::parse("％learn 回复一律结论先行"),
             Some(PercentCommand::Learn("回复一律结论先行".into()))
         );
+        assert_eq!(
+            PercentCommand::parse("%skills-upgrade"),
+            Some(PercentCommand::SkillsUpgrade(String::new()))
+        );
+        assert_eq!(
+            PercentCommand::parse("％skills-upgrade archify"),
+            Some(PercentCommand::SkillsUpgrade("archify".into()))
+        );
+        assert_eq!(
+            PercentCommand::parse("%skill-upgrade cloudflare"),
+            Some(PercentCommand::SkillsUpgrade("cloudflare".into()))
+        );
+        assert!(PercentCommand::SkillsUpgrade(String::new()).is_owner_only());
+        assert!(!PercentCommand::SkillsUpgrade(String::new()).is_fast_path());
+        assert!(PercentCommand::SkillsUpgrade(String::new()).has_sensitive_output());
         assert_eq!(
             PercentCommand::parse("%check api-gateway"),
             Some(PercentCommand::Check("api-gateway".into()))

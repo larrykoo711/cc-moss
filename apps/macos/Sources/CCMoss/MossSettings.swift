@@ -9,7 +9,7 @@ struct MossSettings: View {
     /// Screenshots pass a fixed check and nothing is asked of cc-moss.
     var demo: DaemonCheck?
     var mossDemo: MossCheck?
-    @State private var check: DaemonCheck = .checking
+    @State private var check: DaemonCheck
     @State private var refreshing = false
     @State private var starting = false
     @State private var problem: String?
@@ -17,6 +17,14 @@ struct MossSettings: View {
     @State private var appActive = NSApp.isActive
     @State private var lastRefreshAt = Date.distantPast
     @Environment(\.colorScheme) private var scheme
+
+    init(model: AppModel, demo: DaemonCheck? = nil, mossDemo: MossCheck? = nil) {
+        self.model = model
+        self.demo = demo
+        self.mossDemo = mossDemo
+        _check = State(initialValue: demo ?? model.settingsCache.daemonCheck ?? .checking)
+        _liveMode = State(initialValue: mossDemo?.status?.mode ?? model.settingsCache.mossMode ?? model.mossDesk.status?.mode)
+    }
 
     private var shown: DaemonCheck { demo ?? check }
     private var currentMode: MossMode {
@@ -100,10 +108,15 @@ struct MossSettings: View {
         }
         do {
             let status = try await client.daemonStatus()
-            check = .known(status)
-            if status.running { problem = nil }
+            withTransaction(Transaction(animation: nil)) {
+                check = .known(status)
+                model.settingsCache.daemonCheck = .known(status)
+                if status.running { problem = nil }
+            }
         } catch {
-            check = .failed(AppModel.describe(error))
+            withTransaction(Transaction(animation: nil)) {
+                check = .failed(AppModel.describe(error))
+            }
         }
     }
 
@@ -154,10 +167,13 @@ private struct MossCard: View {
         self.model = model
         self.demo = demo
         self.onModeChange = onModeChange
-        let initial = demo?.status ?? model.mossDesk.status
+        let cachedCheck = demo ?? model.settingsCache.mossCheck ?? model.mossDesk.status.map { .known($0) } ?? .checking
+        let initial = demo?.status ?? model.settingsCache.mossCheck?.status ?? model.mossDesk.status
+        _check = State(initialValue: cachedCheck)
         _on = State(initialValue: initial?.enabled ?? true)
         _backend = State(initialValue: initial?.backend ?? .claude)
-        _mode = State(initialValue: initial?.mode ?? .steward)
+        _mode = State(initialValue: initial?.mode ?? model.settingsCache.mossMode ?? .steward)
+        _slackStatus = State(initialValue: model.settingsCache.slackStatus)
     }
 
     private var shown: MossCheck { demo ?? check }
@@ -474,9 +490,14 @@ private struct MossCard: View {
             if !switchingBackend { backend = b }
             if !savingMode && switchingMode == nil {
                 mode = m
+                model.settingsCache.mossMode = m
                 onModeChange(m)
             }
-            if let s { slackStatus = s }
+            if let s {
+                slackStatus = s
+                model.settingsCache.slackStatus = s
+                model.settingsCache.slackCheck = .known(s)
+            }
             if let p, p.agents != nil {
                 var map: [AgentKind: InstallPlan.AgentStatus] = [:]
                 for kind in AgentKind.allCases {
@@ -510,18 +531,23 @@ private struct MossCard: View {
             return
         }
         if let status = model.mossDesk.status {
-            check = .known(status)
-            if !busy { on = status.enabled }
-            if !switchingBackend { backend = status.backend }
-            if !savingMode {
-                if let target = switchingMode {
-                    if status.mode == target || (switchingModeUntil.map { Date() >= $0 } ?? true) {
-                        switchingMode = nil
-                        switchingModeUntil = nil
+            withTransaction(Transaction(animation: nil)) {
+                check = .known(status)
+                model.settingsCache.mossCheck = .known(status)
+                if !busy { on = status.enabled }
+                if !switchingBackend { backend = status.backend }
+                if !savingMode {
+                    if let target = switchingMode {
+                        if status.mode == target || (switchingModeUntil.map { Date() >= $0 } ?? true) {
+                            switchingMode = nil
+                            switchingModeUntil = nil
+                            mode = status.mode
+                            model.settingsCache.mossMode = status.mode
+                        }
+                    } else {
                         mode = status.mode
+                        model.settingsCache.mossMode = status.mode
                     }
-                } else {
-                    mode = status.mode
                 }
             }
         }
@@ -728,9 +754,9 @@ private struct HostReadinessCard: View {
 
     @State private var expandedInSteward = false
     @State private var hoverDisclosure = false
-    @State private var preventSleep = false
-    @State private var autoRestoreOnBoot = false
-    @State private var loadedFlags = false
+    @State private var preventSleep: Bool
+    @State private var autoRestoreOnBoot: Bool
+    @State private var loadedFlags: Bool
     @State private var savingFlags: Set<String> = []
     @State private var flagProblem: String?
     @State private var readiness: HostReadiness?
@@ -740,6 +766,17 @@ private struct HostReadinessCard: View {
     @State private var copiedPower = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
+
+    init(model: AppModel, mode: MossMode, demo: Bool = false) {
+        self.model = model
+        self.mode = mode
+        self.demo = demo
+        let cached = model.settingsCache.hostReadiness
+        _readiness = State(initialValue: cached)
+        _preventSleep = State(initialValue: model.settingsCache.preventSleep ?? cached?.preventSleep ?? false)
+        _autoRestoreOnBoot = State(initialValue: model.settingsCache.autoRestoreOnBoot ?? cached?.autoRestoreOnBoot ?? false)
+        _loadedFlags = State(initialValue: cached != nil || model.settingsCache.preventSleep != nil)
+    }
 
     private var isVisible: Bool { mode == .host || expandedInSteward }
 
@@ -1020,15 +1057,20 @@ private struct HostReadinessCard: View {
         do {
             let fresh = try await client.hostCheck()
             guard !Task.isCancelled else { return }
-            readiness = fresh
-            checkError = nil
-            if !savingFlags.contains(HostReadiness.preventSleepKey) {
-                preventSleep = fresh.preventSleep
+            withTransaction(Transaction(animation: nil)) {
+                readiness = fresh
+                model.settingsCache.hostReadiness = fresh
+                checkError = nil
+                if !savingFlags.contains(HostReadiness.preventSleepKey) {
+                    preventSleep = fresh.preventSleep
+                    model.settingsCache.preventSleep = fresh.preventSleep
+                }
+                if !savingFlags.contains(HostReadiness.autoRestoreOnBootKey) {
+                    autoRestoreOnBoot = fresh.autoRestoreOnBoot
+                    model.settingsCache.autoRestoreOnBoot = fresh.autoRestoreOnBoot
+                }
+                loadedFlags = true
             }
-            if !savingFlags.contains(HostReadiness.autoRestoreOnBootKey) {
-                autoRestoreOnBoot = fresh.autoRestoreOnBoot
-            }
-            loadedFlags = true
             if let resolved = await FullDiskAccess.probeEffective(readiness: fresh), !Task.isCancelled {
                 PermissionCenter.shared.syncFullDiskAccess(resolved.grant)
             }
@@ -1060,6 +1102,8 @@ private struct HostReadinessCard: View {
             do {
                 try await client.setConfig(key, value ? "true" : "false")
                 onSaved()
+                if key == HostReadiness.preventSleepKey { model.settingsCache.preventSleep = value }
+                if key == HostReadiness.autoRestoreOnBootKey { model.settingsCache.autoRestoreOnBoot = value }
                 flagProblem = nil
             } catch {
                 flagProblem = L.t("Couldn't save: \(AppModel.describe(error))", "没能保存：\(AppModel.describe(error))")
@@ -1098,13 +1142,20 @@ private struct HostReadinessCard: View {
 private struct MossSearchCard: View {
     let model: AppModel
     var demo = false
-    @State private var on = false
-    @State private var known = false
+    @State private var on: Bool
+    @State private var known: Bool
     /// Writes the switch to the config, last value wins (nil until loaded).
     @State private var writer: SwitchWriter?
     /// A reload skipped while a write was under way, to run once it's done.
     @State private var reloadAfterWrite = false
     @State private var problem: String?
+
+    init(model: AppModel, demo: Bool = false) {
+        self.model = model
+        self.demo = demo
+        _on = State(initialValue: model.settingsCache.mossSearchOn ?? false)
+        _known = State(initialValue: model.settingsCache.mossSearchOn != nil)
+    }
 
     var body: some View {
         SettingsCard(title: L.t("Conversations", "对话内容")) {
@@ -1157,9 +1208,12 @@ private struct MossSearchCard: View {
             write: { try await client.setConfig(MossSearch.key, $0 ? "true" : "false") },
             read: { MossSearch.isOn(try await client.config(MossSearch.key)) },
             describe: { AppModel.describe($0) })
-        on = holds
-        known = true
-        problem = nil
+        withTransaction(Transaction(animation: nil)) {
+            on = holds
+            known = true
+            model.settingsCache.mossSearchOn = holds
+            problem = nil
+        }
     }
 
     private func save(_ value: Bool) {
@@ -1169,7 +1223,10 @@ private struct MossSearchCard: View {
             case .unchanged, .superseded:
                 return
             case .done(let holds, let failed):
-                if let holds { on = holds }
+                if let holds {
+                    on = holds
+                    model.settingsCache.mossSearchOn = holds
+                }
                 problem = failed.map { L.t("Didn't save: \($0)", "没能保存：\($0)") }
                 if reloadAfterWrite, !writer.isWriting {
                     reloadAfterWrite = false
@@ -1186,10 +1243,18 @@ private struct MossCheckupCard: View {
     let model: AppModel
     /// Screenshots: both on, nothing asked of cc-moss.
     var demo = false
-    @State private var checkup = true
-    @State private var brief = true
-    @State private var loaded = false
+    @State private var checkup: Bool
+    @State private var brief: Bool
+    @State private var loaded: Bool
     @State private var problem: String?
+
+    init(model: AppModel, demo: Bool = false) {
+        self.model = model
+        self.demo = demo
+        _checkup = State(initialValue: model.settingsCache.mossCheckupOn ?? true)
+        _brief = State(initialValue: model.settingsCache.mossBriefOn ?? true)
+        _loaded = State(initialValue: model.settingsCache.mossCheckupOn != nil)
+    }
 
     var body: some View {
         SettingsCard(title: L.t("Checkup", "体检")) {
@@ -1221,10 +1286,15 @@ private struct MossCheckupCard: View {
 
     private func load() async {
         guard !demo, let client = model.client else { return }
-        // A cc-moss without these keys answers with an error: that's "on".
-        checkup = MossDaily.isOn(try? await client.config(MossDaily.checkupKey))
-        brief = MossDaily.isOn(try? await client.config(MossDaily.briefKey))
-        loaded = true
+        let c = MossDaily.isOn(try? await client.config(MossDaily.checkupKey))
+        let b = MossDaily.isOn(try? await client.config(MossDaily.briefKey))
+        withTransaction(Transaction(animation: nil)) {
+            checkup = c
+            brief = b
+            model.settingsCache.mossCheckupOn = c
+            model.settingsCache.mossBriefOn = b
+            loaded = true
+        }
     }
 
     private func save(_ key: String, _ on: Bool) {
@@ -1232,6 +1302,8 @@ private struct MossCheckupCard: View {
         Task {
             do {
                 try await client.setConfig(key, MossDaily.value(on))
+                if key == MossDaily.checkupKey { model.settingsCache.mossCheckupOn = on }
+                if key == MossDaily.briefKey { model.settingsCache.mossBriefOn = on }
                 problem = nil
             } catch {
                 problem = L.t("Didn't save: \(AppModel.describe(error))", "没能保存：\(AppModel.describe(error))")

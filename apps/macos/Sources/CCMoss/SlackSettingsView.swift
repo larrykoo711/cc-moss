@@ -16,12 +16,26 @@ struct SlackSettingsView: View {
     let model: AppModel
     var demo: SlackSettingsDemo?
 
-    @State private var check: SlackCheck = .checking
-    @State private var config = SlackConfigSnapshot()
-    @State private var mossMode: MossMode = .steward
+    @State private var check: SlackCheck
+    @State private var config: SlackConfigSnapshot
+    @State private var mossMode: MossMode
     @State private var directory: SlackDirectory?
     @State private var refreshingDirectory = false
-    @State private var loaded = false
+    @State private var loaded: Bool
+
+    init(model: AppModel, demo: SlackSettingsDemo? = nil) {
+        self.model = model
+        self.demo = demo
+        let cachedCheck = demo?.status
+            ?? model.settingsCache.slackCheck
+            ?? model.settingsCache.slackStatus.map { .known($0) }
+            ?? .checking
+        _check = State(initialValue: cachedCheck)
+        _config = State(initialValue: demo?.config ?? model.settingsCache.slackConfig ?? SlackConfigSnapshot())
+        _mossMode = State(initialValue: demo?.mossMode ?? model.settingsCache.mossMode ?? model.mossDesk.status?.mode ?? .steward)
+        _directory = State(initialValue: demo?.directory ?? model.settingsCache.slackDirectory)
+        _loaded = State(initialValue: demo != nil || model.settingsCache.slackConfig != nil)
+    }
 
     @State private var confirmingDisconnect = false
     @State private var confirmingRemoteHost = false
@@ -60,6 +74,10 @@ struct SlackSettingsView: View {
     private var shownMossMode: MossMode { demo?.mossMode ?? mossMode }
     private var shownDirectory: SlackDirectory? { demo?.directory ?? directory }
     private var isSlackConnected: Bool { shownCheck.status?.connected == true }
+    private var isCheckingConnection: Bool {
+        if case .checking = shownCheck { return true }
+        return false
+    }
 
     private var effectiveOwnerId: String? {
         let configured = shownConfig.ownerUserId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,7 +153,7 @@ struct SlackSettingsView: View {
                 Task { await refreshStatus() }
             }
         }
-        if !isSlackConnected {
+        if !isSlackConnected && !isCheckingConnection {
             connectGuidanceStrip
         }
         VStack(alignment: .leading, spacing: 16) {
@@ -144,7 +162,7 @@ struct SlackSettingsView: View {
             remoteHostCard
         }
         .disabled(!isSlackConnected)
-        .opacity(isSlackConnected ? 1 : 0.45)
+        .opacity(isSlackConnected || isCheckingConnection ? 1 : 0.45)
         .allowsHitTesting(isSlackConnected)
         footerNote(L.t(
             "Off by default. Only your Owner can act, and destructive steps still ask.",
@@ -1175,22 +1193,51 @@ struct SlackSettingsView: View {
 
     private func reloadAll() async {
         guard let client = model.client else {
-            check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            withTransaction(Transaction(animation: nil)) {
+                check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            }
             return
         }
+        lastStatusRefresh = Date()
+        async let fetchedStatusResult: Result<SlackStatus, Error> = {
+            do {
+                return .success(try await client.slackStatus())
+            } catch {
+                return .failure(error)
+            }
+        }()
         async let fetchedConfig = client.slackConfig()
         async let fetchedMode = client.mossMode()
         async let fetchedDirectory = try? client.slackDirectory(refresh: false)
-        await refreshStatus()
-        config = await fetchedConfig
-        mossMode = await fetchedMode
-        if let dir = await fetchedDirectory {
-            directory = dir
+
+        let nextCheck: SlackCheck = switch await fetchedStatusResult {
+        case .success(let status): .known(status)
+        case .failure(let error): .failed(AppModel.describe(error))
         }
-        loaded = true
+        let nextConfig = await fetchedConfig
+        let nextMode = await fetchedMode
+        let nextDirectory = await fetchedDirectory
+        guard !Task.isCancelled else { return }
+
+        withTransaction(Transaction(animation: nil)) {
+            check = nextCheck
+            config = nextConfig
+            mossMode = nextMode
+            if let dir = nextDirectory {
+                directory = dir
+                model.settingsCache.slackDirectory = dir
+            }
+            model.settingsCache.slackCheck = nextCheck
+            if let status = nextCheck.status {
+                model.settingsCache.slackStatus = status
+            }
+            model.settingsCache.slackConfig = nextConfig
+            model.settingsCache.mossMode = nextMode
+            loaded = true
+        }
         SlackPresenceMonitor.shared.update(
-            enabled: config.enabled && config.presenceRoute,
-            awayAfterMinutes: config.awayAfterMinutes
+            enabled: nextConfig.enabled && nextConfig.presenceRoute,
+            awayAfterMinutes: nextConfig.awayAfterMinutes
         )
     }
 
@@ -1199,7 +1246,10 @@ struct SlackSettingsView: View {
         refreshingDirectory = true
         defer { refreshingDirectory = false }
         if let fresh = try? await client.slackDirectory(refresh: true) {
-            directory = fresh
+            withTransaction(Transaction(animation: nil)) {
+                directory = fresh
+                model.settingsCache.slackDirectory = fresh
+            }
             await refreshStatus()
         }
     }
@@ -1207,14 +1257,22 @@ struct SlackSettingsView: View {
     private func refreshStatus() async {
         lastStatusRefresh = Date()
         guard let client = model.client else {
-            check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            withTransaction(Transaction(animation: nil)) {
+                check = .failed(L.t("The app can't find the cc-moss command.", "App 找不到 cc-moss 命令。"))
+            }
             return
         }
         do {
             let status = try await client.slackStatus()
-            check = .known(status)
+            withTransaction(Transaction(animation: nil)) {
+                check = .known(status)
+                model.settingsCache.slackCheck = .known(status)
+                model.settingsCache.slackStatus = status
+            }
         } catch {
-            check = .failed(AppModel.describe(error))
+            withTransaction(Transaction(animation: nil)) {
+                check = .failed(AppModel.describe(error))
+            }
         }
     }
 
@@ -1346,6 +1404,7 @@ struct SlackSettingsView: View {
             do {
                 try await client.setSlackSetting(key: key, value: value)
                 onSaved()
+                model.settingsCache.slackConfig = config
             } catch {
                 saveError = L.t("Couldn't save: \(AppModel.describe(error))",
                                 "没能保存：\(AppModel.describe(error))")

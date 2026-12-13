@@ -1383,6 +1383,30 @@ fn web_skills_tracks_skills_json_single_source_third_party_updates_and_drift() {
     assert_eq!(div["consistency_status"], "version_drift");
     assert!(body["counts"]["updates_available"].as_u64().unwrap() >= 2);
     assert!(body["counts"]["drift"].as_u64().unwrap() >= 3);
+
+    // Dispatch `%skills-upgrade` from Web Console -> enqueues to Moss inbox with
+    // `from: "web-console"` (NEVER `FROM_YOU`) and embeds the updatable/drifted skills.
+    let disp = tc.authed_mutate(
+        "POST",
+        "/api/v1/skills/dispatch-upgrade",
+        &cookie,
+        &csrf,
+        Some(serde_json::json!({})),
+    );
+    assert_eq!(disp.status, 202, "dispatch-upgrade failed: {}", disp.text());
+    let dj = disp.json();
+    assert_eq!(dj["ok"], true);
+    assert_eq!(dj["queued"], true);
+    assert_eq!(dj["command"], "%skills-upgrade");
+    assert!(dj["target_count"].as_u64().unwrap() >= 3);
+
+    let waiting = moss_core::moss::inbox::waiting(&tc.moss_home());
+    assert_eq!(waiting.len(), 1, "expected 1 queued inbox message");
+    let msg = waiting[0].1.as_ref().expect("parsed inbox message");
+    assert_eq!(msg.from, "web-console");
+    assert!(msg.text.contains("[控制台 %skills-upgrade"));
+    assert!(msg.text.contains("solo-skill"));
+    assert!(msg.text.contains("diverged-skill"));
 }
 
 #[test]

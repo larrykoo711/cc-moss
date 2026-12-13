@@ -11,11 +11,13 @@ import {
   RiFileCopyLine,
   RiGitBranchLine,
   RiHistoryLine,
+  RiLoader4Line,
   RiLockLine,
   RiRefreshLine,
   RiShieldCheckLine,
   RiShieldFlashLine,
   RiSlackLine,
+  RiSparkling2Fill,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -155,6 +157,7 @@ export function SkillDetailSheet({
   const [copiedMarkdown, setCopiedMarkdown] = useState(false)
   const [markdownExpanded, setMarkdownExpanded] = useState(true)
   const [markdownViewMode, setMarkdownViewMode] = useState<'preview' | 'source'>('preview')
+  const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
   const [retryNonce, setRetryNonce] = useState(0)
   const pathCopyTimerRef = useRef<number | null>(null)
   const mdCopyTimerRef = useRef<number | null>(null)
@@ -243,6 +246,22 @@ export function SkillDetailSheet({
       toast.error('无法写入剪贴板，请手动选中正文复制')
     }
   }, [detail?.body_markdown])
+
+  const handleDispatchSingleUpgrade = useCallback(async () => {
+    const name = activeItem?.name
+    if (!name) return
+    setDispatchingUpgrade(true)
+    try {
+      const res = await api.dispatchSkillUpgrade([name])
+      toast.success(res.message || `已派发 %skills-upgrade ${name}`, {
+        description: `指令：${res.command}`,
+      })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '派发技能升级指令失败')
+    } finally {
+      setDispatchingUpgrade(false)
+    }
+  }, [activeItem?.name])
 
   if (!activeItem) {
     return (
@@ -526,6 +545,29 @@ export function SkillDetailSheet({
             <p className="m-0 text-xs leading-relaxed text-muted-foreground">
               {activeItem.consistency_detail}
             </p>
+          )}
+
+          {(activeItem.update_available || activeItem.consistency_status === 'version_drift') && (
+            <div className="pt-1">
+              <button
+                type="button"
+                data-slot="detail-dispatch-skill-upgrade-btn"
+                disabled={dispatchingUpgrade}
+                onClick={() => void handleDispatchSingleUpgrade()}
+                className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-xs transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {dispatchingUpgrade ? (
+                  <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {dispatchingUpgrade
+                    ? '正在派发升级指令…'
+                    : `一键派发 %skills-upgrade ${activeItem.name}`}
+                </span>
+              </button>
+            </div>
           )}
         </section>
       )}

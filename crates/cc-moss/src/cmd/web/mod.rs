@@ -830,6 +830,9 @@ fn route_api(
         (Method::Post, "/api/v1/skills/check-updates") => {
             api_audit_skills::handle_skills_check_updates(ctx)
         }
+        (Method::Post, "/api/v1/skills/dispatch-upgrade") => {
+            api_audit_skills::handle_skills_dispatch_upgrade(ctx, body)
+        }
 
         // Footer 3 Exclusive Runtime Switches
         (Method::Get, "/api/v1/switches") => api_switches_sse::handle_switches_get(ctx),

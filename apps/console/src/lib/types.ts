@@ -608,6 +608,15 @@ export interface SkillCheckUpdatesResponse {
   message: string
 }
 
+export interface SkillDispatchUpgradeResponse {
+  ok: boolean
+  queued: boolean
+  id: string
+  command: string
+  target_count: number
+  message: string
+}
+
 export interface SkillDetailResponse {
   item: SkillItem
   body_markdown: string

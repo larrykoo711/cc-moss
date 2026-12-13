@@ -18,6 +18,7 @@ import type {
   PatchTodoInput,
   SkillCheckUpdatesResponse,
   SkillDetailResponse,
+  SkillDispatchUpgradeResponse,
   SkillsResponse,
   SkillViewFilter,
   SwitchesResponse,
@@ -507,6 +508,24 @@ export const api = {
     }
     return requestJson<SkillCheckUpdatesResponse>('/api/v1/skills/check-updates', {
       method: 'POST',
+    })
+  },
+
+  async dispatchSkillUpgrade(skills?: string[]): Promise<SkillDispatchUpgradeResponse> {
+    if (isDemoMode()) {
+      const count = skills?.length ?? 1
+      return {
+        ok: true,
+        queued: true,
+        id: 'demo-upgrade-1',
+        command: skills?.length === 1 ? `%skills-upgrade ${skills[0]}` : '%skills-upgrade',
+        target_count: count,
+        message: `已向 Moss 派发 %skills-upgrade 指令（共 ${count} 项待处理）。`,
+      }
+    }
+    return requestJson<SkillDispatchUpgradeResponse>('/api/v1/skills/dispatch-upgrade', {
+      method: 'POST',
+      body: skills && skills.length > 0 ? { skills } : {},
     })
   },
 

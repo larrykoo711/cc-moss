@@ -700,9 +700,9 @@ fn render_owner_home_view_impl(snap: &OwnerHomeSnapshot, use_table: bool) -> Val
 
     // 6. Quiet single-line footer (plain_text — zero red backtick spam!)
     let footer_text = if zh {
-        format!("在私信或群聊 @{display} 发送 %help 查看全部快捷指令（%status · %todos · %todo · %brief · %check · %learn · %stop）")
+        format!("在私信或群聊 @{display} 发送 %help 查看全部快捷指令（%status · %todos · %todo · %brief · %check · %learn · %skills-upgrade · %stop）")
     } else {
-        format!("Send %help in DM or @{display} in a channel for quick commands (%status · %todos · %todo · %brief · %check · %learn · %stop)")
+        format!("Send %help in DM or @{display} in a channel for quick commands (%status · %todos · %todo · %brief · %check · %learn · %skills-upgrade · %stop)")
     };
     blocks.push(json!({
         "type": "context",

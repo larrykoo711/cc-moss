@@ -21,6 +21,7 @@ import {
   RiSparkling2Fill,
   RiTimeFill,
 } from '@remixicon/react'
+import { HoverCard as HoverCardPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { AgentIcon } from '../../components/AgentIcon'
@@ -310,6 +311,8 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
+  const [upgradeCardOpen, setUpgradeCardOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -425,7 +428,37 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     }
   }, [loadSkills])
 
+  const handleDispatchUpgrade = useCallback(async () => {
+    setDispatchingUpgrade(true)
+    try {
+      const res = await api.dispatchSkillUpgrade()
+      toast.success(res.message || '已派发 %skills-upgrade 升级指令给 Moss', {
+        description: `指令：${res.command}`,
+      })
+      setUpgradeCardOpen(false)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '派发技能升级指令失败')
+    } finally {
+      setDispatchingUpgrade(false)
+    }
+  }, [])
+
   const updatesAvailableCount = counts.updates_available ?? 0
+  const driftCount = counts.drift ?? 0
+  const actionableSkills = useMemo(() => {
+    const items = data?.items ?? []
+    const seen = new Set<string>()
+    const list: SkillItem[] = []
+    for (const item of items) {
+      if (item.update_available || item.consistency_status === 'version_drift') {
+        if (!seen.has(item.name)) {
+          seen.add(item.name)
+          list.push(item)
+        }
+      }
+    }
+    return list
+  }, [data?.items])
 
   const headerCenter = useMemo(
     () => (
@@ -505,37 +538,146 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           </MossTooltip>
         )}
 
-        <MossTooltip
-          side="bottom"
-          content={
-            checkingUpdates
-              ? '正在检查上游第三方仓库更新…'
-              : data?.updates_checked_at
-                ? `检查第三方技能上游新版本（上次检查：${data.updates_checked_at}）`
-                : '检查第三方技能上游仓库是否有新版本'
-          }
+        <HoverCardPrimitive.Root
+          open={upgradeCardOpen}
+          onOpenChange={setUpgradeCardOpen}
+          openDelay={160}
+          closeDelay={240}
         >
-          <button
-            type="button"
-            data-slot="check-skill-updates-btn"
-            aria-label="检查更新"
-            disabled={checkingUpdates}
-            onClick={() => void handleCheckUpdates()}
-            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
-          >
-            {checkingUpdates ? (
-              <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span className="hidden sm:inline">{checkingUpdates ? '检查中…' : '检查更新'}</span>
-            {updatesAvailableCount > 0 && !checkingUpdates && (
-              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber px-1 font-mono text-[10px] font-bold text-white tabular-nums">
-                {updatesAvailableCount}
-              </span>
-            )}
-          </button>
-        </MossTooltip>
+          <HoverCardPrimitive.Trigger asChild>
+            <button
+              type="button"
+              data-slot="check-skill-updates-btn"
+              aria-label="检查更新"
+              disabled={checkingUpdates}
+              onClick={() => void handleCheckUpdates()}
+              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {checkingUpdates ? (
+                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">{checkingUpdates ? '检查中…' : '检查更新'}</span>
+              {updatesAvailableCount > 0 && !checkingUpdates && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber px-1 font-mono text-[10px] font-bold text-white tabular-nums">
+                  {updatesAvailableCount}
+                </span>
+              )}
+            </button>
+          </HoverCardPrimitive.Trigger>
+
+          <HoverCardPrimitive.Portal>
+            <HoverCardPrimitive.Content
+              side="bottom"
+              align="end"
+              sideOffset={8}
+              data-slot="skill-upgrade-hover-card"
+              className="larry-popover-surface z-50 w-80 rounded-[var(--r-card)] border border-border-control bg-card p-3.5 text-xs text-foreground shadow-[var(--shadow-lg)]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold text-foreground">
+                    {updatesAvailableCount > 0 || driftCount > 0
+                      ? '发现可升级 / 待对齐技能'
+                      : '上游技能版本已同步'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    {data?.updates_checked_at
+                      ? `上次检查：${data.updates_checked_at.replace('T', ' ').slice(0, 19)}`
+                      : '点击「检查更新」拉取上游最新提交'}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {updatesAvailableCount > 0 && (
+                    <span className="inline-flex items-center rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-ink tabular-nums">
+                      {updatesAvailableCount} 新版
+                    </span>
+                  )}
+                  {driftCount > 0 && (
+                    <span className="inline-flex items-center rounded-full border border-crimson-border bg-crimson-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-crimson-ink tabular-nums">
+                      {driftCount} 漂移
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {actionableSkills.length > 0 && (
+                <ul className="mt-2.5 mb-0 max-h-40 space-y-1 overflow-auto rounded-[var(--r-control-sm)] border border-border bg-surface-stage/70 p-2 pl-2">
+                  {actionableSkills.slice(0, 6).map((item) => {
+                    const delta =
+                      item.installed_commit &&
+                      item.latest_commit &&
+                      item.installed_commit !== item.latest_commit
+                        ? `@${item.installed_commit} → @${item.latest_commit}`
+                        : item.consistency_status === 'version_drift'
+                          ? '版本不一致'
+                          : item.expected_version
+                            ? `→ v${item.expected_version}`
+                            : '有新版本'
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex list-none items-center justify-between gap-2 text-[11px]"
+                      >
+                        <span className="min-w-0 truncate font-mono font-medium text-foreground">
+                          {item.name}
+                        </span>
+                        <span
+                          className={[
+                            'shrink-0 font-mono text-[10.5px] tabular-nums',
+                            item.consistency_status === 'version_drift'
+                              ? 'text-crimson-ink'
+                              : 'text-amber-ink',
+                          ].join(' ')}
+                        >
+                          {delta}
+                        </span>
+                      </li>
+                    )
+                  })}
+                  {actionableSkills.length > 6 && (
+                    <li className="list-none pt-0.5 text-[10.5px] text-subtle">
+                      … 其余还有 {actionableSkills.length - 6} 项待处理
+                    </li>
+                  )}
+                </ul>
+              )}
+
+              <div className="mt-3 space-y-1.5 border-t border-border/80 pt-2.5">
+                <button
+                  type="button"
+                  data-slot="dispatch-skill-upgrade-btn"
+                  disabled={dispatchingUpgrade}
+                  onClick={() => void handleDispatchUpgrade()}
+                  className={[
+                    'inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                    updatesAvailableCount > 0 || driftCount > 0
+                      ? 'bg-primary text-primary-foreground shadow-xs hover:bg-primary/90'
+                      : 'border border-border bg-surface-stage text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                  ].join(' ')}
+                >
+                  {dispatchingUpgrade ? (
+                    <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {dispatchingUpgrade
+                      ? '正在派发升级指令…'
+                      : updatesAvailableCount > 0 || driftCount > 0
+                        ? `一键升级（派发 %skills-upgrade）`
+                        : '让 Moss 巡检并升级技能'}
+                  </span>
+                </button>
+                <p className="m-0 text-[10.5px] leading-snug text-muted-foreground">
+                  发送 <code className="font-mono text-foreground">%skills-upgrade</code> 给
+                  kube-agent 执行差异安全预检、单源收敛升级，并在 Slack 私信汇报结果。
+                </p>
+              </div>
+            </HoverCardPrimitive.Content>
+          </HoverCardPrimitive.Portal>
+        </HoverCardPrimitive.Root>
 
         <MossTooltip side="bottom" content={syncing ? '正在同步内置托管技能…' : '同步内置托管技能（对齐最新版本）'}>
           <button
@@ -563,10 +705,15 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       hasActiveFilters,
       syncing,
       checkingUpdates,
+      dispatchingUpgrade,
+      upgradeCardOpen,
       updatesAvailableCount,
+      driftCount,
+      actionableSkills,
       data?.updates_checked_at,
       handleResetFilters,
       handleCheckUpdates,
+      handleDispatchUpgrade,
       handleSyncBuiltin,
     ],
   )

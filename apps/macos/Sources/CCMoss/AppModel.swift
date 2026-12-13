@@ -2,9 +2,29 @@ import AppKit
 import MossKit
 import Observation
 
+/// Last-known snapshots for Settings › Moss and Settings › Slack so switching
+/// sidebar tabs paints the settled state on Frame 0 (SWR) with zero `.checking`
+/// or disconnected-banner flicker while background refreshes run.
+struct SettingsTabCache {
+    var daemonCheck: DaemonCheck?
+    var mossCheck: MossCheck?
+    var mossMode: MossMode?
+    var slackStatus: SlackStatus?
+    var slackCheck: SlackCheck?
+    var slackConfig: SlackConfigSnapshot?
+    var slackDirectory: SlackDirectory?
+    var hostReadiness: HostReadiness?
+    var preventSleep: Bool?
+    var autoRestoreOnBoot: Bool?
+    var mossSearchOn: Bool?
+    var mossCheckupOn: Bool?
+    var mossBriefOn: Bool?
+}
+
 /// What the panel shows, refreshed from `cc-moss ls --json`.
 @MainActor @Observable
 final class AppModel {
+    @ObservationIgnored var settingsCache = SettingsTabCache()
     enum Phase: Equatable {
         case loading
         case ready
