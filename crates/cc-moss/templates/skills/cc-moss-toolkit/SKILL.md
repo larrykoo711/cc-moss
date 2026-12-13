@@ -21,14 +21,15 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 |---|---|
 | Identify current managed session | `cc-moss whoami --json` |
 | List active & interrupted sessions | `cc-moss ls --json` (`--all` / `--archived`) |
-| Start a new worker session | `cc-moss new <name> -C <dir> --agent <claude\|agy> [--parent <moss\|slot>] [--role <r>] [--group <g>] [--peer <slot>] --detach --json` |
+| Start & brief a new worker (AGY registers `slot_id` immediately with `--prompt`/`--prompt-file`) | `cc-moss new <name> -C <dir> --agent <claude\|agy> [--parent <moss\|slot>] [--role <r>] [--prompt-file <path>] --wait-ready --detach --json` |
+| Atomic 1-command session handoff (inherits cwd, parent, role, group & active peers) | `cc-moss team handoff <old> <new-name> --agent <claude\|agy> --prompt-file <path> --archive-old --json` |
 | Inspect org chart & own team placement | `cc-moss team tree --json` · `cc-moss team whoami --json` |
-| Manage subordinates & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink}` |
+| Manage subordinates & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
 | Send text to a running session | `cc-moss send <name> -- "<text>"` |
 | Wait for idle / stopped / attention | `cc-moss wait <name> --until idle --timeout 5m --json` |
 | Stream live session events | `cc-moss events --follow --slot <name> --json` |
 | Read-only inspect & handoff note | `cc-moss moss inspect <name> --json` · `cc-moss note <name> --goal "..."` |
-| Safely end & recycle a session | `cc-moss end <name> --json` (add `--archive` to archive immediately) |
+| Safely end / archive (top-level `slot_id`, `archived`, `result`) | `cc-moss end <name> --archive --json` · `cc-moss archive <name> --end --json` |
 | Restore interrupted session(s) | `cc-moss restore --yes --json <name>` |
 | Check hooks, tools & skill health | `cc-moss doctor --json` · `cc-moss skill status --json` |
 

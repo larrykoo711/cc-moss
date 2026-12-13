@@ -17,21 +17,28 @@ use serde_json::{json, Value};
 use super::ls::JSON_SCHEMA;
 
 /// One session's result, for text and `--json`.
-struct Outcome {
-    name: String,
-    session_id: Option<String>,
-    result: &'static str,
-    reason: Option<&'static str>,
-    message: String,
+#[derive(Debug, Clone)]
+pub(crate) struct Outcome {
+    pub(crate) name: String,
+    pub(crate) slot_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) archived: bool,
+    pub(crate) result: &'static str,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) message: String,
     /// For `ambiguous`: the id prefixes of the sessions the name matches.
-    candidates: Vec<String>,
+    pub(crate) candidates: Vec<String>,
 }
 
 impl Outcome {
     fn to_json(&self) -> Value {
         let mut v = json!({
             "name": self.name,
+            "slot_id": self.slot_id,
             "session_id": self.session_id,
+            "status": self.status,
+            "archived": self.archived,
             "result": self.result,
         });
         if let Some(reason) = self.reason {
@@ -45,13 +52,30 @@ impl Outcome {
     }
 }
 
+fn format_json(outcomes: &[Outcome]) -> Value {
+    let results: Vec<Value> = outcomes.iter().map(Outcome::to_json).collect();
+    let mut payload = json!({ "schema": JSON_SCHEMA, "results": results });
+    if let [single] = outcomes {
+        payload["result"] = single.result.into();
+        payload["slot_id"] = single.slot_id.clone().into();
+        payload["session_id"] = single.session_id.clone().into();
+        payload["name"] = single.name.clone().into();
+        payload["status"] = single.status.clone().into();
+        payload["archived"] = single.archived.into();
+        if let Some(reason) = single.reason {
+            payload["reason"] = reason.into();
+            payload["message"] = single.message.clone().into();
+        }
+        if !single.candidates.is_empty() {
+            payload["candidates"] = single.candidates.clone().into();
+        }
+    }
+    payload
+}
+
 fn print(outcomes: &[Outcome], as_json: bool) -> Result<bool> {
     if as_json {
-        let results: Vec<Value> = outcomes.iter().map(Outcome::to_json).collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "schema": JSON_SCHEMA, "results": results }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&format_json(outcomes))?);
     } else {
         for o in outcomes {
             println!("{}", o.message);
@@ -63,7 +87,10 @@ fn print(outcomes: &[Outcome], as_json: bool) -> Result<bool> {
 fn refused(name: &str, slot: Option<&Slot>, reason: &'static str, message: String) -> Outcome {
     Outcome {
         name: name.to_string(),
+        slot_id: slot.map(|s| s.slot_id.clone()),
         session_id: slot.map(|s| s.session_id.clone()),
+        status: slot.map(|s| s.effective_status(proc::is_alive).as_str().to_string()),
+        archived: slot.is_some_and(Slot::is_archived),
         result: "refused",
         reason: Some(reason),
         message,
@@ -80,6 +107,76 @@ fn unresolved(name: &str, u: super::Unresolved) -> Outcome {
     }
 }
 
+fn archive_item(registry: &Registry, slots: &[Slot], name: &str, end: bool) -> Result<Outcome> {
+    let slot = match super::resolve_item(slots, name) {
+        Ok(s) => s,
+        Err(u) => return Ok(unresolved(name, u)),
+    };
+    if slot.is_moss() {
+        return Ok(refused(
+            name,
+            Some(slot),
+            "moss",
+            super::moss::protected_hint(),
+        ));
+    }
+    let eff_status = slot.effective_status(proc::is_alive);
+    let running = eff_status == Status::Running;
+    if running && end {
+        if let Some(no) = end_idle(registry, name, slot) {
+            return Ok(no);
+        }
+    } else if running {
+        return Ok(refused(
+            name,
+            Some(slot),
+            "running",
+            tr!(
+                format!("{name} is still running; end it first, then archive it."),
+                format!("{name} 还在运行；先结束它，再归档。")
+            ),
+        ));
+    }
+    registry.archive(
+        std::slice::from_ref(&slot.slot_id),
+        "you",
+        // Ended just now on purpose: its process is gone.
+        &|s| !(end && running) && s.effective_status(proc::is_alive) == Status::Running,
+        now_ms(),
+    )?;
+    let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
+        &store_dir::state_dir(),
+        &slot.slot_id,
+    );
+    let final_status = if running && end {
+        Status::Closed.as_str().to_string()
+    } else {
+        eff_status.as_str().to_string()
+    };
+    Ok(Outcome {
+        name: name.to_string(),
+        slot_id: Some(slot.slot_id.clone()),
+        session_id: Some(slot.session_id.clone()),
+        status: Some(final_status),
+        archived: true,
+        result: "archived",
+        reason: None,
+        candidates: Vec::new(),
+        message: tr!(
+            format!("Archived {name}. `cc-moss unarchive {name}` brings it back."),
+            format!("已归档 {name}。`cc-moss unarchive {name}` 可以拿回来。")
+        ),
+    })
+}
+
+/// Safely end (if idle & `end == true`) and archive a single session target.
+/// Reused by `cc-moss team handoff --archive-old`.
+pub(crate) fn archive_one(target: &str, end: bool) -> Result<Outcome> {
+    let registry = Registry::open(&store_dir::registry_path())?;
+    let slots = registry.slots()?;
+    archive_item(&registry, &slots, target, end)
+}
+
 /// `cc-moss archive <name>… [--end] [--json]`. False when one was refused.
 /// With `end`, a running session that is idle is ended first (asked to
 /// quit, recorded as closed) and then archived.
@@ -88,62 +185,7 @@ pub fn archive(names: &[String], end: bool, as_json: bool) -> Result<bool> {
     let slots = registry.slots()?;
     let mut outcomes = Vec::new();
     for name in names {
-        let slot = match super::resolve_item(&slots, name) {
-            Ok(s) => s,
-            Err(u) => {
-                outcomes.push(unresolved(name, u));
-                continue;
-            }
-        };
-        if slot.is_moss() {
-            outcomes.push(refused(
-                name,
-                Some(slot),
-                "moss",
-                super::moss::protected_hint(),
-            ));
-            continue;
-        }
-        let running = slot.effective_status(proc::is_alive) == Status::Running;
-        if running && end {
-            if let Some(no) = end_idle(&registry, name, slot) {
-                outcomes.push(no);
-                continue;
-            }
-        } else if running {
-            outcomes.push(refused(
-                name,
-                Some(slot),
-                "running",
-                tr!(
-                    format!("{name} is still running; end it first, then archive it."),
-                    format!("{name} 还在运行；先结束它，再归档。")
-                ),
-            ));
-            continue;
-        }
-        registry.archive(
-            std::slice::from_ref(&slot.slot_id),
-            "you",
-            // Ended just now on purpose: its process is gone.
-            &|s| !(end && running) && s.effective_status(proc::is_alive) == Status::Running,
-            now_ms(),
-        )?;
-        let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
-            &store_dir::state_dir(),
-            &slot.slot_id,
-        );
-        outcomes.push(Outcome {
-            name: name.clone(),
-            session_id: Some(slot.session_id.clone()),
-            result: "archived",
-            reason: None,
-            candidates: Vec::new(),
-            message: tr!(
-                format!("Archived {name}. `cc-moss unarchive {name}` brings it back."),
-                format!("已归档 {name}。`cc-moss unarchive {name}` 可以拿回来。")
-            ),
-        });
+        outcomes.push(archive_item(&registry, &slots, name, end)?);
     }
     print(&outcomes, as_json)
 }
@@ -268,9 +310,25 @@ pub fn unarchive(names: &[String], as_json: bool) -> Result<bool> {
             }
         };
         registry.unarchive(std::slice::from_ref(&slot.slot_id), "you", now_ms())?;
+        let post_status = registry
+            .slots()
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|s| s.slot_id == slot.slot_id))
+            .map(|s| s.effective_status(proc::is_alive).as_str().to_string())
+            .unwrap_or_else(|| {
+                let st = slot.effective_status(proc::is_alive);
+                if st == Status::Closed {
+                    Status::Interrupted.as_str().to_string()
+                } else {
+                    st.as_str().to_string()
+                }
+            });
         outcomes.push(Outcome {
             name: name.clone(),
+            slot_id: Some(slot.slot_id.clone()),
             session_id: Some(slot.session_id.clone()),
+            status: Some(post_status),
+            archived: false,
             result: "unarchived",
             reason: None,
             candidates: Vec::new(),
@@ -661,5 +719,61 @@ mod tests {
         assert_eq!(done.kept.len(), 1);
         assert!(odd.exists());
         assert_eq!(r.slots().unwrap().len(), 1, "its records stay");
+    }
+
+    #[test]
+    fn format_json_hoists_single_outcome_and_preserves_multi_array() {
+        let single_ok = Outcome {
+            name: "worker-a".into(),
+            slot_id: Some("01SLOT00000000000000000001".into()),
+            session_id: Some("sess-a".into()),
+            status: Some("closed".into()),
+            archived: true,
+            result: "archived",
+            reason: None,
+            message: "Archived worker-a.".into(),
+            candidates: Vec::new(),
+        };
+        let payload = format_json(std::slice::from_ref(&single_ok));
+        assert_eq!(payload["schema"], JSON_SCHEMA);
+        assert_eq!(payload["result"], "archived");
+        assert_eq!(payload["slot_id"], "01SLOT00000000000000000001");
+        assert_eq!(payload["session_id"], "sess-a");
+        assert_eq!(payload["name"], "worker-a");
+        assert_eq!(payload["status"], "closed");
+        assert_eq!(payload["archived"], true);
+        assert!(payload.get("reason").is_none());
+        assert_eq!(
+            payload["results"][0]["slot_id"],
+            "01SLOT00000000000000000001"
+        );
+        assert_eq!(payload["results"][0]["archived"], true);
+        assert_eq!(payload["results"][0]["status"], "closed");
+
+        let single_refused = Outcome {
+            name: "worker-b".into(),
+            slot_id: Some("01SLOT00000000000000000002".into()),
+            session_id: Some("sess-b".into()),
+            status: Some("running".into()),
+            archived: false,
+            result: "refused",
+            reason: Some("busy"),
+            message: "worker-b is working".into(),
+            candidates: Vec::new(),
+        };
+        let refused_payload = format_json(std::slice::from_ref(&single_refused));
+        assert_eq!(refused_payload["result"], "refused");
+        assert_eq!(refused_payload["reason"], "busy");
+        assert_eq!(refused_payload["message"], "worker-b is working");
+        assert_eq!(refused_payload["archived"], false);
+        assert_eq!(refused_payload["slot_id"], "01SLOT00000000000000000002");
+
+        // Multi-target keeps only `schema` + `results[]` without hoisting ambiguous top-level fields.
+        let multi_payload = format_json(&[single_ok, single_refused]);
+        assert_eq!(multi_payload["schema"], JSON_SCHEMA);
+        assert_eq!(multi_payload["results"].as_array().unwrap().len(), 2);
+        assert!(multi_payload.get("result").is_none());
+        assert!(multi_payload.get("slot_id").is_none());
+        assert!(multi_payload.get("archived").is_none());
     }
 }

@@ -1,21 +1,30 @@
 //! `cc-moss new`: a fresh named Claude Code session in its own tmux session.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use moss_core::agent::AgentKind;
 use moss_core::config::{Config, PermissionMode};
-use moss_core::host::{BackendKind, HostBackend, SpawnSpec, TmuxBackend};
+use moss_core::host::{
+    BackendKind, HostBackend, HostCaptureOptions, HostHandle, SendTextMode, SendTextOptions,
+    SpawnSpec, TmuxBackend,
+};
 use moss_core::host_rex::RexBackend;
 use moss_core::launch_args::{sets_permissions, without_permissions};
 use moss_core::registry::Registry;
 use moss_core::slot::{now_ms, Slot, Status};
-use moss_core::team::{sanitize_label, ENV_TEAM_LAUNCH_TOKEN, MAX_LABEL_CHARS, MOSS_ROOT_ID};
+use moss_core::team::{
+    sanitize_label, TeamMember, ENV_TEAM_LAUNCH_TOKEN, MAX_LABEL_CHARS, MOSS_ROOT_ID,
+};
 use moss_core::tmux::{NewSessionFailure, Pane, Socket};
 use moss_core::{naming, proc, store_dir};
-use serde_json::json;
+use serde::Serialize;
+
+pub(crate) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+pub(crate) const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(45);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct NewArgs {
     pub name: Option<String>,
@@ -33,12 +42,198 @@ pub struct NewArgs {
     pub claude_args: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct NewReadyArgs {
+    pub(crate) prompt: Option<String>,
+    pub(crate) prompt_file: Option<PathBuf>,
+    pub(crate) wait_ready: bool,
+    pub(crate) ready_timeout: Option<String>,
+    /// Pre-validated org placement override (used by `cc-moss team handoff`
+    /// to preserve authorized cross-squad peers from the handed-off subordinate).
+    pub(crate) team_plan_override: Option<TeamLaunchPlan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TeamLaunchPlan {
-    parent_id: String,
-    role: Option<String>,
-    group: Option<String>,
-    peers: Vec<String>,
+pub(crate) struct TeamLaunchPlan {
+    pub(crate) parent_id: String,
+    pub(crate) role: Option<String>,
+    pub(crate) group: Option<String>,
+    pub(crate) peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NewReceiptTmux {
+    pub(crate) session_id: String,
+    pub(crate) pane_id: String,
+    pub(crate) socket: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NewReceiptTeam {
+    pub(crate) enrolled: bool,
+    pub(crate) parent_slot_id: Option<String>,
+    pub(crate) org_role: Option<String>,
+    pub(crate) team_group: Option<String>,
+    pub(crate) org_rev: i64,
+    pub(crate) injected_rev: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NewReceipt {
+    pub(crate) schema: u32,
+    pub(crate) result: &'static str,
+    pub(crate) agent: String,
+    pub(crate) backend: String,
+    pub(crate) session_id: String,
+    pub(crate) name: String,
+    pub(crate) cwd: PathBuf,
+    pub(crate) slot_id: Option<String>,
+    pub(crate) id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<String>,
+    pub(crate) tmux: Option<NewReceiptTmux>,
+    pub(crate) host_handle: Option<HostHandle>,
+    pub(crate) prompt_delivered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) team: Option<NewReceiptTeam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+impl NewReceipt {
+    fn from_team_member(m: &TeamMember) -> Option<NewReceiptTeam> {
+        m.enrolled.then(|| NewReceiptTeam {
+            enrolled: m.enrolled,
+            parent_slot_id: m.parent_slot_id.clone(),
+            org_role: m.org_role.clone(),
+            team_group: m.team_group.clone(),
+            org_rev: m.org_rev,
+            injected_rev: m.injected_rev,
+        })
+    }
+
+    fn apply_registered_slot(&mut self, slot: &Slot, member: Option<&TeamMember>) {
+        self.result = "ready";
+        self.slot_id = Some(slot.slot_id.clone());
+        self.id = Some(slot.slot_id.clone());
+        self.session_id = slot.session_id.clone();
+        self.status = Some(
+            crate::reconcile::slot_effective_status(slot)
+                .as_str()
+                .to_string(),
+        );
+        self.team = member.and_then(Self::from_team_member);
+    }
+}
+
+enum AttachTarget {
+    Tmux {
+        socket: Socket,
+        session_id: String,
+        tmux_name: String,
+    },
+    Rex {
+        handle: HostHandle,
+        rex_name: String,
+    },
+}
+
+/// Validate `--prompt` or `--prompt-file` BEFORE spawning any session.
+/// Rejects missing/unreadable/non-file/empty inputs, files > 64 KiB, and control
+/// characters other than `\n` and `\t`.
+pub(crate) fn load_and_validate_prompt(
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+) -> Result<Option<String>> {
+    if prompt.is_some() && prompt_file.is_some() {
+        bail!(tr!(
+            "`--prompt` and `--prompt-file` cannot be used together",
+            "`--prompt` 和 `--prompt-file` 不能同时传入"
+        ));
+    }
+    let raw = match (prompt, prompt_file) {
+        (Some(inline), None) => {
+            if inline.len() > MAX_PROMPT_BYTES {
+                bail!(tr!(
+                    format!(
+                        "prompt is too large ({} bytes; max {} bytes)",
+                        inline.len(),
+                        MAX_PROMPT_BYTES
+                    ),
+                    format!(
+                        "提示词内容过大（{} 字节，上限 {} 字节）",
+                        inline.len(),
+                        MAX_PROMPT_BYTES
+                    )
+                ));
+            }
+            inline.to_string()
+        }
+        (None, Some(path)) => {
+            let meta = std::fs::metadata(path).with_context(|| {
+                tr!(
+                    format!("cannot read prompt file `{}`", path.display()),
+                    format!("无法读取提示词文件 `{}`", path.display())
+                )
+            })?;
+            if !meta.is_file() {
+                bail!(tr!(
+                    format!("prompt file `{}` is not a regular file", path.display()),
+                    format!("提示词路径 `{}` 不是普通文件", path.display())
+                ));
+            }
+            if meta.len() > MAX_PROMPT_BYTES as u64 {
+                bail!(tr!(
+                    format!(
+                        "prompt file `{}` is too large ({} bytes; max {} bytes)",
+                        path.display(),
+                        meta.len(),
+                        MAX_PROMPT_BYTES
+                    ),
+                    format!(
+                        "提示词文件 `{}` 过大（{} 字节，上限 {} 字节）",
+                        path.display(),
+                        meta.len(),
+                        MAX_PROMPT_BYTES
+                    )
+                ));
+            }
+            let content = std::fs::read_to_string(path).with_context(|| {
+                tr!(
+                    format!("cannot read UTF-8 prompt file `{}`", path.display()),
+                    format!("无法以 UTF-8 读取提示词文件 `{}`", path.display())
+                )
+            })?;
+            if content.len() > MAX_PROMPT_BYTES {
+                bail!(tr!(
+                    format!(
+                        "prompt file `{}` is too large ({} bytes; max {} bytes)",
+                        path.display(),
+                        content.len(),
+                        MAX_PROMPT_BYTES
+                    ),
+                    format!(
+                        "提示词文件 `{}` 过大（{} 字节，上限 {} 字节）",
+                        path.display(),
+                        content.len(),
+                        MAX_PROMPT_BYTES
+                    )
+                ));
+            }
+            content
+        }
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+    let validated = super::send::validate_text(&raw)?;
+    Ok(Some(validated.to_string()))
+}
+
+pub(crate) fn parse_ready_timeout(raw: Option<&str>) -> Result<Duration> {
+    match raw {
+        Some(value) => super::wait::parse_duration(value),
+        None => Ok(DEFAULT_READY_TIMEOUT),
+    }
 }
 
 fn resolve_team_launch_plan(
@@ -324,14 +519,105 @@ fn push_team_launch_env(argv: &mut Vec<String>, token: Option<&str>) {
 }
 
 pub fn run(args: NewArgs) -> Result<()> {
-    create(args, false)
+    run_cli(args, NewReadyArgs::default(), false)
 }
 
+#[allow(dead_code)]
 pub fn run_json(args: NewArgs) -> Result<()> {
-    if !args.detach {
+    run_cli(args, NewReadyArgs::default(), true)
+}
+
+/// CLI entrypoint for `cc-moss new` supporting `--prompt`, `--prompt-file`,
+/// `--wait-ready`, and `--ready-timeout`.
+pub(crate) fn run_cli(mut args: NewArgs, ready: NewReadyArgs, json_out: bool) -> Result<()> {
+    let has_prompt = ready.prompt.is_some() || ready.prompt_file.is_some();
+    if json_out && has_prompt {
+        // `--prompt` / `--prompt-file` + `--json` implies `--detach`.
+        args.detach = true;
+    }
+    if json_out && !args.detach {
         bail!("new --json requires --detach");
     }
-    create(args, true)
+    let detach = args.detach;
+    let (receipt, target) = spawn_session_inner(args, ready, json_out)?;
+    if json_out {
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
+    match target {
+        Some(AttachTarget::Rex { handle, rex_name }) => {
+            print_human_started(&receipt, "rex", &rex_name);
+            if detach {
+                return Ok(());
+            }
+            super::attach::attach_handle(&handle)
+        }
+        Some(AttachTarget::Tmux {
+            socket,
+            session_id,
+            tmux_name,
+        }) => {
+            print_human_started(&receipt, "tmux", &tmux_name);
+            if detach {
+                return Ok(());
+            }
+            if let Some(current) = std::env::var_os("TMUX") {
+                let backend = TmuxBackend::with_socket(socket.clone());
+                if !backend.tmux().matches_client(&current.to_string_lossy()) {
+                    bail!(
+                        "created session {}, but the current terminal uses another tmux server; attach to the new session explicitly",
+                        receipt.session_id
+                    );
+                }
+            }
+            super::attach::attach_tmux(&socket, &session_id)
+        }
+        None => Ok(()),
+    }
+}
+
+fn print_human_started(receipt: &NewReceipt, kind: &str, host_name: &str) {
+    let mut details = Vec::new();
+    if let Some(slot_id) = receipt.slot_id.as_deref() {
+        details.push(format!("slot {slot_id}"));
+    }
+    if receipt.prompt_delivered {
+        details.push(tr!("prompt delivered", "已投递初始提示词").to_string());
+    }
+    if details.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                format!("Started {} in {kind} session {host_name}.", receipt.name),
+                format!("已启动 {}（{kind} 会话 {host_name}）。", receipt.name)
+            )
+        );
+    } else {
+        let joined = details.join(" · ");
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Started {} in {kind} session {host_name} ({joined}).",
+                    receipt.name
+                ),
+                format!(
+                    "已启动 {}（{kind} 会话 {host_name} · {joined}）。",
+                    receipt.name
+                )
+            )
+        );
+    }
+    if let Some(note) = receipt.note.as_deref() {
+        eprintln!("{note}");
+    }
+}
+
+/// Reusable detached session spawner shared by `cc-moss new` and `cc-moss team handoff`.
+pub(crate) fn spawn_session(mut args: NewArgs, ready: NewReadyArgs) -> Result<NewReceipt> {
+    args.detach = true;
+    let (receipt, _) = spawn_session_inner(args, ready, false)?;
+    Ok(receipt)
 }
 
 fn occupied_names() -> Result<HashSet<String>> {
@@ -350,7 +636,281 @@ fn occupied_names() -> Result<HashSet<String>> {
         .collect())
 }
 
-fn create(args: NewArgs, json_out: bool) -> Result<()> {
+fn find_registered_slot(
+    slots: &[Slot],
+    expected_slot_id: &str,
+    expected_session_id: &str,
+    handle: &HostHandle,
+) -> Option<Slot> {
+    let is_live_candidate = |s: &Slot| !s.is_archived() && s.status != Status::Closed;
+    if let Some(s) = slots
+        .iter()
+        .find(|s| s.slot_id == expected_slot_id && is_live_candidate(s))
+    {
+        return Some(s.clone());
+    }
+    if let Some(s) = slots
+        .iter()
+        .find(|s| s.session_id == expected_session_id && is_live_candidate(s))
+    {
+        return Some(s.clone());
+    }
+    match handle.backend {
+        BackendKind::Tmux => {
+            let pane_id = handle.pane_id.as_deref()?;
+            slots
+                .iter()
+                .find(|s| {
+                    is_live_candidate(s)
+                        && s.tmux.as_ref().is_some_and(|t| {
+                            t.pane_id == pane_id
+                                && (handle.session_id.is_none()
+                                    || t.session_id == handle.session_id)
+                        })
+                })
+                .cloned()
+        }
+        BackendKind::Rex => {
+            let pane_id = handle.pane_id.as_deref()?;
+            slots
+                .iter()
+                .find(|s| {
+                    is_live_candidate(s)
+                        && s.resolved_host_handle().is_some_and(|h| {
+                            h.backend == BackendKind::Rex
+                                && h.pane_id.as_deref() == Some(pane_id)
+                                && (handle.session_id.is_none()
+                                    || h.session_id == handle.session_id)
+                        })
+                })
+                .cloned()
+        }
+    }
+}
+
+fn lookup_slot_and_team(
+    expected_slot_id: &str,
+    expected_session_id: &str,
+    handle: &HostHandle,
+) -> Option<(Slot, Option<TeamMember>)> {
+    let db_path = store_dir::registry_path();
+    if !db_path.exists() {
+        return None;
+    }
+    let registry = Registry::open_read_only(&db_path).ok()?;
+    let slots = registry.slots().ok()?;
+    let slot = find_registered_slot(&slots, expected_slot_id, expected_session_id, handle)?;
+    let member = registry.team_member(&slot.slot_id).ok().flatten();
+    Some((slot, member))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_ready_and_deliver<B: HostBackend>(
+    backend: &B,
+    handle: &HostHandle,
+    is_dead: &dyn Fn() -> bool,
+    agent: AgentKind,
+    bin: &str,
+    cwd_str: &str,
+    expected_slot_id: &str,
+    expected_session_id: &str,
+    initial_prompt: Option<&str>,
+    ready_timeout: Duration,
+    receipt: &mut NewReceipt,
+) -> Result<()> {
+    let deadline = Instant::now() + ready_timeout;
+    let capture_opts = HostCaptureOptions {
+        escape_sequences: true,
+        tail_lines: None,
+    };
+
+    if let Some(prompt_text) = initial_prompt {
+        // Phase 1: wait until the TUI input box is drawn and empty.
+        loop {
+            if is_dead() {
+                bail!(super::launch::exited_message_for(
+                    agent,
+                    &receipt.name,
+                    bin,
+                    cwd_str
+                ));
+            }
+            if let Ok(screen) = backend.capture(handle, capture_opts) {
+                if moss_core::moss::reply::trust_question(&screen) {
+                    bail!(tr!(
+                        format!(
+                            "`{}` is blocked on a folder-trust prompt; attach with `cc-moss attach {}` to answer it",
+                            receipt.name, receipt.name
+                        ),
+                        format!(
+                            "`{}` 停在目录信任确认弹窗上；请先执行 `cc-moss attach {}` 确认后再继续",
+                            receipt.name, receipt.name
+                        )
+                    ));
+                }
+                if moss_core::moss::inbox::input_empty(&screen) {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(tr!(
+                    format!(
+                        "timed out after {}s waiting for `{}` TUI to become ready before delivering prompt",
+                        ready_timeout.as_secs(),
+                        receipt.name
+                    ),
+                    format!(
+                        "等待 `{}` TUI 就绪超时（{} 秒），未能投递初始提示词",
+                        receipt.name,
+                        ready_timeout.as_secs()
+                    )
+                ));
+            }
+            std::thread::sleep(READY_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        }
+
+        // Phase 2: deliver initial prompt via bracketed paste + Enter.
+        let state_dir = store_dir::state_dir();
+        let _ = std::fs::create_dir_all(&state_dir);
+        let buffer = format!("cc-moss-new-{}", std::process::id());
+        let opts = SendTextOptions {
+            mode: SendTextMode::BracketedPaste,
+            scratch_dir: Some(&state_dir),
+            buffer_name: Some(&buffer),
+        };
+        backend
+            .send_text(handle, prompt_text, &opts)
+            .context("deliver initial prompt to new session")?;
+        let settle_ms = match agent {
+            AgentKind::Agy => 150,
+            AgentKind::Claude => 80,
+        };
+        std::thread::sleep(Duration::from_millis(settle_ms));
+        backend
+            .send_key(handle, "Enter")
+            .context("submit initial prompt to new session")?;
+        receipt.prompt_delivered = true;
+
+        // Phase 3: wait for `registry.db` to register the slot (resolves AGY's real
+        // conversation UUID + slot_id on first prompt and fetches team_members row).
+        loop {
+            if let Some((slot, member)) =
+                lookup_slot_and_team(expected_slot_id, expected_session_id, handle)
+            {
+                receipt.apply_registered_slot(&slot, member.as_ref());
+                return Ok(());
+            }
+            if is_dead() {
+                bail!(super::launch::exited_message_for(
+                    agent,
+                    &receipt.name,
+                    bin,
+                    cwd_str
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                receipt.result = "ready";
+                receipt.note = Some(
+                    tr!(
+                        "Initial prompt delivered to ready TUI, but no slot registered in registry.db before --ready-timeout (check hooks with `cc-moss doctor`).",
+                        "初始提示词已投递到就绪的 TUI，但在超时前未在 registry.db 见到注册记录（可运行 `cc-moss doctor` 检查钩子）。"
+                    )
+                    .to_string(),
+                );
+                return Ok(());
+            }
+            std::thread::sleep(READY_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+        }
+    }
+
+    // `--wait-ready` without an initial prompt.
+    let mut saw_tui_ready = false;
+    loop {
+        if is_dead() {
+            bail!(super::launch::exited_message_for(
+                agent,
+                &receipt.name,
+                bin,
+                cwd_str
+            ));
+        }
+        if let Some((slot, member)) =
+            lookup_slot_and_team(expected_slot_id, expected_session_id, handle)
+        {
+            receipt.apply_registered_slot(&slot, member.as_ref());
+            return Ok(());
+        }
+        if let Ok(screen) = backend.capture(handle, capture_opts) {
+            if moss_core::moss::reply::trust_question(&screen) {
+                bail!(tr!(
+                    format!(
+                        "`{}` is blocked on a folder-trust prompt; attach with `cc-moss attach {}` to answer it",
+                        receipt.name, receipt.name
+                    ),
+                    format!(
+                        "`{}` 停在目录信任确认弹窗上；请先执行 `cc-moss attach {}` 确认后再继续",
+                        receipt.name, receipt.name
+                    )
+                ));
+            }
+            if moss_core::moss::inbox::input_empty(&screen) {
+                saw_tui_ready = true;
+                if agent == AgentKind::Agy {
+                    receipt.result = "ready";
+                    receipt.note = Some(
+                        tr!(
+                            "Antigravity TUI is ready; AGY registers its slot_id on the first prompt (pass --prompt or --prompt-file for immediate registration).",
+                            "Antigravity TUI 已就绪；AGY 会在首条提示词触发时才注册 slot_id（传入 --prompt 或 --prompt-file 可立即完成注册）。"
+                        )
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if saw_tui_ready {
+                receipt.result = "ready";
+                receipt.note = Some(
+                    tr!(
+                        "TUI is ready, but no slot registered in registry.db before --ready-timeout (check hooks with `cc-moss doctor`).",
+                        "TUI 已就绪，但在超时前未在 registry.db 见到注册记录（可运行 `cc-moss doctor` 检查钩子）。"
+                    )
+                    .to_string(),
+                );
+                return Ok(());
+            }
+            bail!(tr!(
+                format!(
+                    "timed out after {}s waiting for `{}` to become ready",
+                    ready_timeout.as_secs(),
+                    receipt.name
+                ),
+                format!(
+                    "等待 `{}` 就绪超时（{} 秒）",
+                    receipt.name,
+                    ready_timeout.as_secs()
+                )
+            ));
+        }
+        std::thread::sleep(READY_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn spawn_session_inner(
+    args: NewArgs,
+    ready: NewReadyArgs,
+    allow_unconfirmed_receipt: bool,
+) -> Result<(NewReceipt, Option<AttachTarget>)> {
+    // Pre-validate prompt & ready_timeout BEFORE touching config/tmux/registry.
+    let initial_prompt =
+        load_and_validate_prompt(ready.prompt.as_deref(), ready.prompt_file.as_deref())?;
+    let ready_timeout = parse_ready_timeout(ready.ready_timeout.as_deref())?;
+    let wants_wait = ready.wait_ready || initial_prompt.is_some();
+
     let config = Config::load()?;
     let agent = args.agent.unwrap_or(config.sessions.default_agent);
     match agent {
@@ -382,7 +942,11 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
     };
     let validated = moss_core::working_directory::check(&requested, &wd_context)?;
     let cwd = validated.canonical().to_path_buf();
-    let team_plan = resolve_team_launch_plan(&config, &args, &cwd)?;
+    let team_plan = if let Some(override_plan) = ready.team_plan_override {
+        config.is_moss_kube_enabled().then_some(override_plan)
+    } else {
+        resolve_team_launch_plan(&config, &args, &cwd)?
+    };
     let launch_env = match agent {
         AgentKind::Claude => {
             let launch_source =
@@ -507,58 +1071,85 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
                     if error.downcast_ref::<NewSessionFailure>()
                         == Some(&NewSessionFailure::Unconfirmed) =>
                 {
-                    if json_out {
-                        println!(
-                            "{}",
-                            json!({
-                                "schema": 1,
-                                "result": "unconfirmed",
-                                "agent": agent.as_str(),
-                                "backend": BackendKind::Rex.as_str(),
-                                "session_id": session_id,
-                                "name": name,
-                                "cwd": cwd,
-                                "slot_id": null,
-                                "tmux": null,
-                                "host_handle": null,
-                            })
-                        );
-                        return Ok(());
+                    if allow_unconfirmed_receipt {
+                        return Ok((
+                            NewReceipt {
+                                schema: 1,
+                                result: "unconfirmed",
+                                agent: agent.as_str().to_string(),
+                                backend: BackendKind::Rex.as_str().to_string(),
+                                session_id,
+                                name,
+                                cwd,
+                                slot_id: None,
+                                id: None,
+                                status: None,
+                                tmux: None,
+                                host_handle: None,
+                                prompt_delivered: false,
+                                team: None,
+                                note: None,
+                            },
+                            None,
+                        ));
                     }
                     bail!("new session {session_id} ({name}) has an unconfirmed launch result; check that UUID before trying again");
                 }
                 Err(error) => return Err(error).context("start rex session"),
             };
             launch_intent.disarm();
-            if json_out {
-                println!(
-                    "{}",
-                    json!({
-                        "schema": 1,
-                        "result": "starting",
-                        "agent": agent.as_str(),
-                        "backend": BackendKind::Rex.as_str(),
-                        "session_id": session_id,
-                        "name": name,
-                        "cwd": cwd,
-                        "slot_id": null,
-                        "tmux": null,
-                        "host_handle": spawned.handle,
-                    })
-                );
-            } else {
-                println!(
-                    "{}",
-                    tr!(
-                        format!("Started {name} in rex session {rex_name}."),
-                        format!("已启动 {name}（rex 会话 {rex_name}）。")
-                    )
-                );
+            let mut receipt = NewReceipt {
+                schema: 1,
+                result: "starting",
+                agent: agent.as_str().to_string(),
+                backend: BackendKind::Rex.as_str().to_string(),
+                session_id: session_id.clone(),
+                name,
+                cwd: cwd.clone(),
+                slot_id: None,
+                id: None,
+                status: None,
+                tmux: None,
+                host_handle: Some(spawned.handle.clone()),
+                prompt_delivered: false,
+                team: None,
+                note: None,
+            };
+            if wants_wait {
+                let spawned_pid = spawned.pid;
+                let rex_sid = spawned.handle.session_id.clone();
+                let is_dead = || {
+                    if spawned_pid > 1 && !proc::is_alive(spawned_pid, None) {
+                        return true;
+                    }
+                    if let (Some(sid), Ok(list)) = (rex_sid.as_deref(), rex_backend.list()) {
+                        return !list
+                            .iter()
+                            .any(|s| s.handle.session_id.as_deref() == Some(sid));
+                    }
+                    false
+                };
+                wait_ready_and_deliver(
+                    &rex_backend,
+                    &spawned.handle,
+                    &is_dead,
+                    agent,
+                    &bin,
+                    &cwd_str,
+                    &slot_id,
+                    &session_id,
+                    initial_prompt.as_deref(),
+                    ready_timeout,
+                    &mut receipt,
+                )?;
             }
-            if args.detach {
-                return Ok(());
-            }
-            return super::attach::attach_handle(&spawned.handle);
+            return Ok((
+                receipt,
+                Some(AttachTarget::Rex {
+                    handle: spawned.handle,
+                    rex_name,
+                }),
+            ));
         }
         bail!("could not reserve a new session name after 32 confirmed collisions; no existing session was opened");
     }
@@ -617,12 +1208,27 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
                 if error.downcast_ref::<NewSessionFailure>()
                     == Some(&NewSessionFailure::Unconfirmed) =>
             {
-                if json_out {
-                    println!(
-                        "{}",
-                        json!({"schema":1,"result":"unconfirmed","agent":agent.as_str(),"session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,"tmux":null})
-                    );
-                    return Ok(());
+                if allow_unconfirmed_receipt {
+                    return Ok((
+                        NewReceipt {
+                            schema: 1,
+                            result: "unconfirmed",
+                            agent: agent.as_str().to_string(),
+                            backend: BackendKind::Tmux.as_str().to_string(),
+                            session_id,
+                            name,
+                            cwd,
+                            slot_id: None,
+                            id: None,
+                            status: None,
+                            tmux: None,
+                            host_handle: None,
+                            prompt_delivered: false,
+                            team: None,
+                            note: None,
+                        },
+                        None,
+                    ));
                 }
                 bail!("new session {session_id} ({name}) has an unconfirmed launch result; check that UUID before trying again");
             }
@@ -650,30 +1256,52 @@ fn create(args: NewArgs, json_out: bool) -> Result<()> {
         let _ = backend.tmux().set_display_name(&pane.session_id, &name);
         let _ = backend.tmux().mark_managed(&pane.session_id);
         launch_intent.disarm();
-        if json_out {
-            println!(
-                "{}",
-                json!({"schema":1,"result":"starting","agent":agent.as_str(),"session_id":session_id,"name":name,"cwd":cwd,"slot_id":null,
-                "tmux":{"session_id":pane.session_id,"pane_id":pane.pane_id,"socket":backend.tmux().socket_path()}})
-            );
-        } else {
-            println!(
-                "{}",
-                tr!(
-                    format!("Started {name} in tmux session {tmux_name}."),
-                    format!("已启动 {name}（tmux 会话 {tmux_name}）。")
-                )
-            );
+        let socket_path = backend.tmux().socket_path();
+        let mut receipt = NewReceipt {
+            schema: 1,
+            result: "starting",
+            agent: agent.as_str().to_string(),
+            backend: BackendKind::Tmux.as_str().to_string(),
+            session_id: session_id.clone(),
+            name,
+            cwd: cwd.clone(),
+            slot_id: None,
+            id: None,
+            status: None,
+            tmux: Some(NewReceiptTmux {
+                session_id: pane.session_id.clone(),
+                pane_id: pane.pane_id.clone(),
+                socket: socket_path,
+            }),
+            host_handle: Some(spawned.handle.clone()),
+            prompt_delivered: false,
+            team: None,
+            note: None,
+        };
+        if wants_wait {
+            let is_dead = || backend.tmux().pane_dead_or_gone(&pane.pane_id);
+            wait_ready_and_deliver(
+                &backend,
+                &spawned.handle,
+                &is_dead,
+                agent,
+                &bin,
+                &cwd_str,
+                &slot_id,
+                &session_id,
+                initial_prompt.as_deref(),
+                ready_timeout,
+                &mut receipt,
+            )?;
         }
-        if args.detach {
-            return Ok(());
-        }
-        if let Some(current) = std::env::var_os("TMUX") {
-            if !backend.tmux().matches_client(&current.to_string_lossy()) {
-                bail!("created session {session_id}, but the current terminal uses another tmux server; attach to the new session explicitly");
-            }
-        }
-        return super::attach::attach_tmux(&socket, &pane.session_id);
+        return Ok((
+            receipt,
+            Some(AttachTarget::Tmux {
+                socket,
+                session_id: pane.session_id,
+                tmux_name,
+            }),
+        ));
     }
     bail!("could not reserve a new session name after 32 confirmed collisions; no existing session was opened")
 }
@@ -970,5 +1598,154 @@ mod tests {
             .unwrap();
         assert_eq!(consumed.expected_slot_id, None);
         assert_eq!(consumed.org_role.as_deref(), Some("worker"));
+    }
+
+    #[test]
+    fn prompt_and_prompt_file_validation_rejects_bad_inputs_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // None -> Ok(None)
+        assert_eq!(load_and_validate_prompt(None, None).unwrap(), None);
+
+        // Valid inline prompt (newlines & tabs allowed; trailing newline stripped).
+        assert_eq!(
+            load_and_validate_prompt(Some("line 1\n\tline 2\n"), None).unwrap(),
+            Some("line 1\n\tline 2".into())
+        );
+
+        // Empty / whitespace-only rejected.
+        assert!(load_and_validate_prompt(Some(""), None).is_err());
+        assert!(load_and_validate_prompt(Some("   \n\t "), None).is_err());
+
+        // Control chars (Ctrl-C, ESC, NUL) rejected.
+        assert!(load_and_validate_prompt(Some("hello\x03world"), None).is_err());
+        assert!(load_and_validate_prompt(Some("hello\x1b[31mred"), None).is_err());
+        assert!(load_and_validate_prompt(Some("hello\0world"), None).is_err());
+
+        // Oversized inline prompt (> 64 KiB) rejected.
+        let huge = "a".repeat(MAX_PROMPT_BYTES + 1);
+        assert!(load_and_validate_prompt(Some(&huge), None).is_err());
+
+        // Both inline & file rejected.
+        let ok_file = dir.path().join("brief.md");
+        std::fs::write(&ok_file, "# Brief\nImplement feature X.\n").unwrap();
+        assert!(load_and_validate_prompt(Some("inline"), Some(&ok_file)).is_err());
+
+        // Valid prompt file.
+        assert_eq!(
+            load_and_validate_prompt(None, Some(&ok_file)).unwrap(),
+            Some("# Brief\nImplement feature X.".into())
+        );
+
+        // Missing file rejected.
+        assert!(load_and_validate_prompt(None, Some(&dir.path().join("nope.md"))).is_err());
+
+        // Directory rejected.
+        assert!(load_and_validate_prompt(None, Some(dir.path())).is_err());
+
+        // Empty file rejected.
+        let empty_file = dir.path().join("empty.md");
+        std::fs::write(&empty_file, "   \n").unwrap();
+        assert!(load_and_validate_prompt(None, Some(&empty_file)).is_err());
+
+        // Oversized file (> 64 KiB) rejected.
+        let big_file = dir.path().join("big.md");
+        std::fs::write(&big_file, "x".repeat(MAX_PROMPT_BYTES + 1)).unwrap();
+        assert!(load_and_validate_prompt(None, Some(&big_file)).is_err());
+
+        // Control char in file rejected.
+        let ctrl_file = dir.path().join("ctrl.md");
+        std::fs::write(&ctrl_file, "run\x07now").unwrap();
+        assert!(load_and_validate_prompt(None, Some(&ctrl_file)).is_err());
+    }
+
+    #[test]
+    fn ready_timeout_parsing_defaults_and_rejects_invalid() {
+        assert_eq!(parse_ready_timeout(None).unwrap(), DEFAULT_READY_TIMEOUT);
+        assert_eq!(
+            parse_ready_timeout(Some("30s")).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_ready_timeout(Some("1500ms")).unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_ready_timeout(Some("2m")).unwrap(),
+            Duration::from_secs(120)
+        );
+        assert!(parse_ready_timeout(Some("")).is_err());
+        assert!(parse_ready_timeout(Some("-5s")).is_err());
+        assert!(parse_ready_timeout(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn new_receipt_json_shape_for_starting_and_ready_registered_slot() {
+        let mut receipt = NewReceipt {
+            schema: 1,
+            result: "starting",
+            agent: "agy".into(),
+            backend: "tmux".into(),
+            session_id: "pre-uuid".into(),
+            name: "guard-agy".into(),
+            cwd: PathBuf::from("/tmp/work"),
+            slot_id: None,
+            id: None,
+            status: None,
+            tmux: Some(NewReceiptTmux {
+                session_id: "$1".into(),
+                pane_id: "%2".into(),
+                socket: Some("/tmp/sock".into()),
+            }),
+            host_handle: None,
+            prompt_delivered: false,
+            team: None,
+            note: None,
+        };
+        let v_start = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v_start["schema"], 1);
+        assert_eq!(v_start["result"], "starting");
+        assert!(v_start["slot_id"].is_null());
+        assert!(v_start["id"].is_null());
+        assert!(v_start.get("status").is_none());
+        assert!(v_start.get("team").is_none());
+        assert_eq!(v_start["prompt_delivered"], false);
+
+        // Apply registered AGY slot + enrolled team member.
+        let mut slot = test_slot(
+            "01AGYREALSLOT0000000000000",
+            "guard-agy",
+            "/tmp/work",
+            Status::Running,
+        );
+        slot.agent = "agy".into();
+        slot.session_id = "agy-real-conv-uuid".into();
+        let member = TeamMember {
+            slot_id: slot.slot_id.clone(),
+            parent_slot_id: Some("01LEAD00000000000000000000".into()),
+            org_role: Some("worker".into()),
+            team_group: Some("em".into()),
+            enrolled: true,
+            org_rev: 3,
+            injected_rev: 3,
+            updated_at_ms: 2000,
+        };
+        receipt.prompt_delivered = true;
+        receipt.apply_registered_slot(&slot, Some(&member));
+        let v_ready = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v_ready["result"], "ready");
+        assert_eq!(v_ready["slot_id"], "01AGYREALSLOT0000000000000");
+        assert_eq!(v_ready["id"], "01AGYREALSLOT0000000000000");
+        assert_eq!(v_ready["session_id"], "agy-real-conv-uuid");
+        assert_eq!(v_ready["prompt_delivered"], true);
+        assert_eq!(v_ready["team"]["enrolled"], true);
+        assert_eq!(
+            v_ready["team"]["parent_slot_id"],
+            "01LEAD00000000000000000000"
+        );
+        assert_eq!(v_ready["team"]["org_role"], "worker");
+        assert_eq!(v_ready["team"]["team_group"], "em");
+        assert_eq!(v_ready["team"]["org_rev"], 3);
+        assert_eq!(v_ready["team"]["injected_rev"], 3);
     }
 }

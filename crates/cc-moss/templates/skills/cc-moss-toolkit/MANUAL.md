@@ -21,15 +21,16 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 | Recent session events (one-shot) | `cc-moss events --json` (`--since <seq> --limit <n> --slot <name>`) |
 | Stream live session events (NDJSON) | `cc-moss events --follow --slot <name> --json` |
 | Block until a session changes state | `cc-moss wait <name> --until <idle\|stopped\|attention\|any> --timeout <dur> --json` |
-| Start a new managed worker session | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--backend <tmux\|rex>] [--parent <moss\|slot>] [--role <role>] [--group <group>] [--peer <slot>] --detach --json` |
+| Start a new managed worker session (optional wait + initial prompt) | `cc-moss new <name> -C <workdir> --agent <claude\|agy> [--backend <tmux\|rex>] [--parent <moss\|slot>] [--role <role>] [--group <group>] [--peer <slot>] [--prompt <text>\|--prompt-file <path>] [--wait-ready] [--ready-timeout 45s] --detach --json` |
+| Atomic 1-command session replacement & handoff | `cc-moss team handoff <old> <new-name> [--agent <claude\|agy>] [-C <dir>] [--prompt <text>\|--prompt-file <path>] [--parent <slot\|moss>] [--role <r>] [--group <g>] [--no-copy-peers] [--archive-old] [--ready-timeout 45s] --json` |
 | Inspect org chart & own org relations | `cc-moss team tree [--json]` · `cc-moss team whoami [--json]` |
-| Manage org hierarchy & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink}` |
+| Manage org hierarchy & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
 | Send text to a running session | `cc-moss send <name> -- "<text>"` |
 | Read-only sanitized screen & hook check | `cc-moss moss inspect <name> --json` |
 | Record progress / handoff note | `cc-moss note <name> --goal "<goal>" --state "<state>"` |
 | **Safely end & recycle a running session** | `cc-moss end <name> --json` (add `--archive` to archive immediately) |
 | Dismiss an already-interrupted session | `cc-moss close <name>` |
-| Archive / unarchive a stopped session | `cc-moss archive <name> --json` · `cc-moss unarchive <name> --json` |
+| Archive / unarchive (single-target `--json` hoists top-level `slot_id`, `archived`, `result`, `status`) | `cc-moss archive <name> [--end] --json` · `cc-moss unarchive <name> --json` |
 | Restore interrupted session(s) | `cc-moss restore --yes --json <name>` |
 | Restart a session in place | `cc-moss restart <name> --json` |
 | Attach interactively (for humans) | `cc-moss attach <name>` or `cc-moss` (`t`) |
@@ -40,8 +41,17 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
 ## Safe Worker Lifecycle (Leader Best Practice)
 
 1. **Identify yourself**: run `cc-moss whoami --json` to confirm your own `slot_id`, `session_id`, `name`, and `agent` before coordinating sibling sessions.
-2. **Spawn**: run `cc-moss new <name> -C <workdir> --agent <claude|agy> --detach --json` and record the returned `name`, `session_id`, and `tmux` receipt.
-3. **Wait & brief**: wait until the target pane shows a ready prompt (never type into a folder-trust or permission dialog), then hand off a self-contained brief with explicit verification criteria and deliverable paths.
+2. **Spawn & brief atomically**:
+   ```bash
+   cc-moss new <name> -C <workdir> --agent <claude|agy> --parent <me> --role worker --prompt-file /path/to/brief.md --wait-ready --detach --json
+   ```
+   - `--prompt` / `--prompt-file` (UTF-8, max 64 KiB, validated before spawning) automatically implies `--wait-ready` (and `--detach` when `--json` is passed), waits for a ready empty input prompt (failing fast on crashed launches or folder-trust dialogs), delivers the prompt via bracketed paste + Enter, and returns the registered `slot_id`, actual `session_id`, `status`, `prompt_delivered`, and `team` metadata in one JSON receipt.
+   - **AGY registration tip**: Antigravity (`agy`) only fires `SessionStart` on its first prompt. Passing `--prompt` or `--prompt-file` causes AGY to register its `slot_id` and conversation `session_id` immediately in the same `cc-moss new` call (avoiding `slot_id: null`).
+3. **Replace / hand off an existing session in one command**:
+   ```bash
+   cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file /path/to/handoff.md --archive-old --json
+   ```
+   - Inherits `<old>`'s `cwd`, active enrolled `parent`, `org_role`, `team_group`, and active enrolled peer links (including authorized cross-squad peers; pass `--no-copy-peers` to skip), spawns & briefs `<new-name>` via `--wait-ready`, and (with `--archive-old`) safely ends & archives `<old>` only if it is idle (if `<old>` is busy, `<new-name>` stays running and `old.archive_reason: "busy"` is reported without force-killing).
 4. **Wait & observe without busy-polling**:
    - Prefer `cc-moss wait <name> --until idle --timeout 5m --json` (exits `0` on match, `124` on timeout, `1` on invalid arguments, missing slot, signal interruption, or when invoked from a worker/subtask) or `cc-moss events --follow --slot <name> --json` over tight polling loops.
    - Use `cc-moss ls --json` and `cc-moss moss inspect <name> --json` instead of scraping raw state files.
@@ -51,6 +61,8 @@ Zero-drift operational manual embedded directly in `cc-moss` v{{VERSION}}. Use `
    cc-moss end <name> --json
    # or end and archive in one step:
    cc-moss end --archive <name> --json
+   # or archive an idle/stopped session (single-target --json includes top-level slot_id, archived, result, status + results[]):
+   cc-moss archive <name> --end --json
    ```
    `cc-moss end` is idempotent: if the session is running it stops and closes it cleanly; if it already stopped or was interrupted it marks it closed without error.
 
@@ -74,6 +86,7 @@ In Host mode (`moss-kube`), sessions form a strict pyramid rooted at `moss`:
   - **Enroll / unenroll orphans** (`team enroll`, `team unenroll`): restricted to Owner or `moss-kube` (via `cc-moss moss act team-enroll|team-unenroll`).
   - **Downward management** (`team role`, `team group`, `team parent`, `team sync`, `team link`, `team unlink`): an enrolled session may manage only its own strict descendants (and in-subtree links/reparenting) — never itself, superiors, peers, or outside branches.
   - **Cross-branch transfer**: `cc-moss team transfer <subordinate> --to <target-parent> [--reason "..."]` moves directly if `<target-parent>` is in your subtree, or escalates to your direct superior / `moss-kube` when crossing branches.
+  - **Atomic session handoff**: `cc-moss team handoff <old> <new-name> --agent <claude|agy> --prompt-file <path> --archive-old --json` enforces the same pyramid authority (Owner or managing Leader of `<old>`, never Moss directly or leaf workers), inherits org placement and active enrolled peers (cannot promote above caller's subtree), and safely archives `<old>` only when idle.
   - **Live charter sync**: `cc-moss team sync <session> [--force]` pushes an updated org charter into an idle running session with an empty prompt (and `/clear` / `/compact` automatically reset `injected_rev` so the charter re-injects on the next turn).
 
 ## Protocol-First Activity, Active Subtasks & Restore Policy
@@ -92,7 +105,7 @@ In Host mode (`moss-kube`), sessions form a strict pyramid rooted at `moss`:
 
 - `cc-moss end <name>`: **stops a running session** and marks it cleanly closed (works for both `claude` and `agy`, no false interrupted alert).
 - `cc-moss close <name>`: dismisses an **already-interrupted** session from the restore list (refuses running sessions).
-- `cc-moss archive <name>`: hides a stopped session from the main list while keeping it recoverable via `cc-moss unarchive <name>`. Add `--end` only when you want it to stop an *idle* session before archiving.
+- `cc-moss archive <name>`: hides a stopped session from the main list while keeping it recoverable via `cc-moss unarchive <name>`. Add `--end` only when you want it to stop an *idle* session before archiving. With `--json`, single-target calls expose top-level `slot_id`, `session_id`, `name`, `status`, `archived`, and `result` (plus `reason`/`message` when refused) alongside the `results[]` array.
 
 ## `cc-moss skill` vs `cc-moss moss skill`
 

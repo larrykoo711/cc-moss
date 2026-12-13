@@ -2,10 +2,11 @@
 //! lateral peer collaboration links, and shared topology builder for both CLI and Web Console.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use moss_core::agent::AgentKind;
 use moss_core::brain::contacts::list_contacts;
 use moss_core::brain::scope::CallerScope;
 use moss_core::config::Config;
@@ -16,8 +17,8 @@ use moss_core::registry::Registry;
 use moss_core::slack::untrusted::{wrap_untrusted_content, UntrustedSource};
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
 use moss_core::team::{
-    sanitize_label, LinkKind, OrgCharterContext, OrgRelationSummary, TeamMember, MAX_NOTE_CHARS,
-    MOSS_ROOT_ID,
+    sanitize_label, LinkKind, OrgCharterContext, OrgRelationSummary, TeamLink, TeamMember,
+    MAX_LABEL_CHARS, MAX_NOTE_CHARS, MOSS_ROOT_ID,
 };
 use moss_core::{moss, proc, store_dir};
 use serde::Serialize;
@@ -812,6 +813,23 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
 
 // ---------------------------------------------------------------- CLI Entry Point
 
+pub struct HandoffArgs {
+    pub old: String,
+    pub new_name: String,
+    pub agent: Option<AgentKind>,
+    pub dir: Option<PathBuf>,
+    pub prompt: Option<String>,
+    pub prompt_file: Option<PathBuf>,
+    pub parent: Option<String>,
+    pub role: Option<String>,
+    pub group: Option<String>,
+    pub no_copy_peers: bool,
+    pub archive_old: bool,
+    pub ready_timeout: Option<String>,
+    pub safe: bool,
+    pub json: bool,
+}
+
 pub enum Action {
     Tree {
         json: bool,
@@ -859,6 +877,7 @@ pub enum Action {
         session_a: String,
         session_b: String,
     },
+    Handoff(HandoffArgs),
 }
 
 pub fn run(action: Action) -> Result<()> {
@@ -897,6 +916,7 @@ pub fn run(action: Action) -> Result<()> {
             session_a,
             session_b,
         } => run_unlink(&session_a, &session_b),
+        Action::Handoff(args) => run_handoff(args),
     }
 }
 
@@ -2189,6 +2209,396 @@ fn run_unlink(session_a: &str, session_b: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- Atomic Session Handoff
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandoffPlan {
+    old_slot_id: String,
+    old_name: String,
+    new_name: String,
+    agent: AgentKind,
+    cwd: PathBuf,
+    team_plan: super::new::TeamLaunchPlan,
+}
+
+fn is_descendant_in_members(
+    member_map: &HashMap<&str, &TeamMember>,
+    ancestor: &str,
+    candidate: &str,
+) -> bool {
+    let mut cursor = candidate;
+    for _ in 0..64 {
+        let Some(m) = member_map.get(cursor) else {
+            return false;
+        };
+        if !m.enrolled {
+            return false;
+        }
+        let parent = m.effective_parent();
+        if parent == ancestor {
+            return true;
+        }
+        if parent == MOSS_ROOT_ID {
+            return false;
+        }
+        cursor = parent;
+    }
+    false
+}
+
+fn parse_agent_or_default(raw: &str, default_agent: AgentKind) -> AgentKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => AgentKind::Claude,
+        "agy" => AgentKind::Agy,
+        _ => default_agent,
+    }
+}
+
+/// Pure planning and pyramid-governance validation for `cc-moss team handoff`.
+#[allow(clippy::too_many_arguments)]
+fn plan_handoff(
+    auth: &CallerAuthority,
+    slots: &[Slot],
+    members: &[TeamMember],
+    links: &[TeamLink],
+    old_ref: &str,
+    new_name: &str,
+    agent_override: Option<AgentKind>,
+    default_agent: AgentKind,
+    dir_override: Option<&Path>,
+    parent_override: Option<&str>,
+    role_override: Option<&str>,
+    group_override: Option<&str>,
+    no_copy_peers: bool,
+    is_active: &dyn Fn(&Slot) -> bool,
+) -> Result<HandoffPlan> {
+    let clean_new_name = new_name.trim();
+    if clean_new_name.is_empty() {
+        bail!(tr!(
+            "new session name cannot be empty",
+            "新会话名称不能为空"
+        ));
+    }
+
+    let old_slot = resolve_slot_by_ref(slots, old_ref)?;
+    if old_slot.is_moss() {
+        bail!(tr!(
+            "cannot hand off moss-kube itself",
+            "不能对 moss-kube 主脑本身执行交接替换"
+        ));
+    }
+    let old_name = slot_display_name(old_slot);
+    let member_map: HashMap<&str, &TeamMember> =
+        members.iter().map(|m| (m.slot_id.as_str(), m)).collect();
+
+    // Enforce pyramid authority on the target session being replaced.
+    match auth {
+        CallerAuthority::Owner => {}
+        CallerAuthority::Moss => bail!(tr!(
+            "Moss cannot run `team handoff` directly; act via Owner or `cc-moss moss act`",
+            "Moss 不能直接执行 `team handoff`，请由 Owner 或通过 `cc-moss moss act` 操作"
+        )),
+        CallerAuthority::Session {
+            slot_id: caller_id,
+            name: caller_name,
+            enrolled,
+        } => {
+            if !enrolled {
+                bail!(tr!(
+                    format!("session `{caller_name}` is not enrolled and cannot hand off sessions"),
+                    format!("会话 `{caller_name}` 尚未入编，无权执行会话交接")
+                ));
+            }
+            if caller_id == &old_slot.slot_id {
+                bail!(tr!(
+                    format!("pyramid org policy: `{caller_name}` cannot hand off itself; ask your superior"),
+                    format!("金字塔组织权限限制：`{caller_name}` 不能交接替换自身，请向直属上级申请")
+                ));
+            }
+            if !is_descendant_in_members(&member_map, caller_id, &old_slot.slot_id) {
+                bail!(tr!(
+                    format!(
+                        "pyramid org policy: `{caller_name}` can only hand off its own subordinates (not `{old_name}`)"
+                    ),
+                    format!(
+                        "金字塔组织权限限制：`{caller_name}` 仅可交接替换自己的下级会话，无权操作 `{old_name}`"
+                    )
+                ));
+            }
+        }
+    }
+
+    let slot_map: HashMap<&str, &Slot> = slots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    let is_active_enrolled_non_moss = |sid: &str| -> bool {
+        slot_map.get(sid).is_some_and(|s| {
+            !s.is_moss()
+                && !s.is_archived()
+                && is_active(s)
+                && member_map.get(sid).is_some_and(|m| m.enrolled)
+        })
+    };
+
+    let old_member = member_map.get(old_slot.slot_id.as_str()).copied();
+
+    // Resolve superior (`--parent` override > old member's active enrolled parent > caller/moss).
+    let parent_id = match parent_override {
+        Some(raw_parent) => {
+            let resolved = resolve_parent_id(slots, raw_parent)?;
+            if resolved != MOSS_ROOT_ID && !is_active_enrolled_non_moss(&resolved) {
+                bail!(tr!(
+                    format!(
+                        "parent session `{raw_parent}` must be active and enrolled in moss-team"
+                    ),
+                    format!("上级会话 `{raw_parent}` 必须处于活跃且已入编状态")
+                ));
+            }
+            if let CallerAuthority::Session {
+                slot_id: caller_id,
+                name: caller_name,
+                ..
+            } = auth
+            {
+                let inside_subtree = resolved != MOSS_ROOT_ID
+                    && (resolved == *caller_id
+                        || is_descendant_in_members(&member_map, caller_id, &resolved));
+                if !inside_subtree {
+                    bail!(tr!(
+                        format!(
+                            "pyramid org policy: `{caller_name}` cannot place handoff above or outside its own subtree (`{raw_parent}`)"
+                        ),
+                        format!(
+                            "金字塔组织权限限制：`{caller_name}` 不能将交接会话挂到自己子树之外或更高级别（`{raw_parent}`）"
+                        )
+                    ));
+                }
+            }
+            resolved
+        }
+        None => {
+            let inherited = old_member
+                .filter(|m| m.enrolled)
+                .map(TeamMember::effective_parent)
+                .filter(|pid| *pid == MOSS_ROOT_ID || is_active_enrolled_non_moss(pid));
+            match (auth, inherited) {
+                (CallerAuthority::Session { slot_id, .. }, Some(pid))
+                    if pid != MOSS_ROOT_ID
+                        && (pid == slot_id
+                            || is_descendant_in_members(&member_map, slot_id, pid)) =>
+                {
+                    pid.to_string()
+                }
+                (CallerAuthority::Session { slot_id, .. }, _) => slot_id.clone(),
+                (_, Some(pid)) => pid.to_string(),
+                (_, None) => MOSS_ROOT_ID.to_string(),
+            }
+        }
+    };
+
+    let cwd = match dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            if old_slot.cwd.trim().is_empty() {
+                bail!(tr!(
+                    format!("old session `{old_name}` has no recorded working directory; pass `-C <dir>`"),
+                    format!("旧会话 `{old_name}` 没有记录工作目录，请通过 `-C <dir>` 显式指定")
+                ));
+            }
+            PathBuf::from(&old_slot.cwd)
+        }
+    };
+
+    let agent =
+        agent_override.unwrap_or_else(|| parse_agent_or_default(&old_slot.agent, default_agent));
+
+    let role = match role_override {
+        Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
+        None => old_member.and_then(|m| m.org_role.clone()),
+    };
+
+    let group = match group_override {
+        Some(raw) => sanitize_label(raw, MAX_LABEL_CHARS),
+        None => old_member.and_then(|m| m.team_group.clone()).or_else(|| {
+            default_group_from_cwd(&cwd.to_string_lossy())
+                .and_then(|g| sanitize_label(&g, MAX_LABEL_CHARS))
+        }),
+    };
+
+    // Inherit active, enrolled, non-Moss peer links from `old_slot` (preserving
+    // already-authorized cross-squad peers unless `--no-copy-peers` is set).
+    let mut peers = Vec::new();
+    if !no_copy_peers {
+        for link in links {
+            let other_id = if link.from_slot_id == old_slot.slot_id {
+                Some(link.to_slot_id.as_str())
+            } else if link.to_slot_id == old_slot.slot_id {
+                Some(link.from_slot_id.as_str())
+            } else {
+                None
+            };
+            if let Some(pid) = other_id {
+                if pid != old_slot.slot_id
+                    && is_active_enrolled_non_moss(pid)
+                    && !peers.iter().any(|existing| existing == pid)
+                {
+                    peers.push(pid.to_string());
+                }
+            }
+        }
+        peers.sort();
+    }
+
+    Ok(HandoffPlan {
+        old_slot_id: old_slot.slot_id.clone(),
+        old_name,
+        new_name: clean_new_name.to_string(),
+        agent,
+        cwd,
+        team_plan: super::new::TeamLaunchPlan {
+            parent_id,
+            role,
+            group,
+            peers,
+        },
+    })
+}
+
+fn run_handoff(args: HandoffArgs) -> Result<()> {
+    // Pre-validate prompt & ready_timeout BEFORE spawning anything.
+    super::new::load_and_validate_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?;
+    super::new::parse_ready_timeout(args.ready_timeout.as_deref())?;
+
+    let config = Config::load()?;
+    let db_path = store_dir::registry_path();
+    if !db_path.exists() {
+        bail!(tr!(
+            format!("no session registry yet; cannot find `{}`", args.old),
+            format!("还没有会话记录，找不到 `{}`", args.old)
+        ));
+    }
+    let registry = Registry::open(&db_path)?;
+    let slots = registry.slots()?;
+    let members = registry.team_members()?;
+    let links = registry.team_links()?;
+    let auth = detect_caller_authority(&registry, &slots);
+
+    let plan = plan_handoff(
+        &auth,
+        &slots,
+        &members,
+        &links,
+        &args.old,
+        &args.new_name,
+        args.agent,
+        config.sessions.default_agent,
+        args.dir.as_deref(),
+        args.parent.as_deref(),
+        args.role.as_deref(),
+        args.group.as_deref(),
+        args.no_copy_peers,
+        &|s| crate::reconcile::slot_effective_status(s) != Status::Closed,
+    )?;
+
+    let copied_peer_count = plan.team_plan.peers.len();
+    let new_args = super::new::NewArgs {
+        name: Some(plan.new_name.clone()),
+        dir: Some(plan.cwd.clone()),
+        agent: Some(plan.agent),
+        backend: None,
+        parent: None,
+        role: None,
+        group: None,
+        peers: Vec::new(),
+        detach: true,
+        yes: false,
+        safe: args.safe,
+        claude_args: Vec::new(),
+    };
+    let ready_args = super::new::NewReadyArgs {
+        prompt: args.prompt,
+        prompt_file: args.prompt_file,
+        wait_ready: true,
+        ready_timeout: args.ready_timeout,
+        team_plan_override: Some(plan.team_plan),
+    };
+
+    let receipt = super::new::spawn_session(new_args, ready_args)?;
+
+    let (old_archived, archive_result, archive_reason, archive_message) = if args.archive_old {
+        let out = super::archive::archive_one(&plan.old_slot_id, true)?;
+        (
+            out.archived,
+            Some(out.result),
+            out.reason,
+            Some(out.message),
+        )
+    } else {
+        (false, None, None, None)
+    };
+
+    if args.json {
+        let payload = json!({
+            "schema": 1,
+            "result": "handed_off",
+            "old": {
+                "slot_id": plan.old_slot_id,
+                "name": plan.old_name,
+                "archived": old_archived,
+                "archive_result": archive_result,
+                "archive_reason": archive_reason,
+            },
+            "new": {
+                "slot_id": receipt.slot_id,
+                "id": receipt.id,
+                "session_id": receipt.session_id,
+                "name": receipt.name,
+                "agent": receipt.agent,
+                "backend": receipt.backend,
+                "cwd": receipt.cwd,
+                "status": receipt.status,
+                "prompt_delivered": receipt.prompt_delivered,
+                "tmux": receipt.tmux,
+                "host_handle": receipt.host_handle,
+                "team": receipt.team,
+                "note": receipt.note,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let new_slot_label = receipt.slot_id.as_deref().unwrap_or("pending");
+    println!(
+        "{}",
+        tr!(
+            format!(
+                "Handed off `{}` -> `{}` [{} · slot {} · prompt_delivered={} · peers_copied={}].",
+                plan.old_name,
+                receipt.name,
+                receipt.agent,
+                new_slot_label,
+                receipt.prompt_delivered,
+                copied_peer_count
+            ),
+            format!(
+                "已完成交接 `{}` -> `{}` [{} · slot {} · 提示词已投递={} · 继承协作者={}]。",
+                plan.old_name,
+                receipt.name,
+                receipt.agent,
+                new_slot_label,
+                receipt.prompt_delivered,
+                copied_peer_count
+            )
+        )
+    );
+    if let Some(msg) = archive_message {
+        println!("  {msg}");
+    }
+    if let Some(note) = receipt.note.as_deref() {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2823,5 +3233,254 @@ mod tests {
         let ctx = build_org_charter_context(&reg, &worker, &worker_member, state, &cfg);
         assert_eq!(ctx.superior.id, MOSS_ROOT_ID);
         assert_ne!(ctx.superior.name, lead.slot_id);
+    }
+
+    #[test]
+    fn plan_handoff_enforces_pyramid_authority_and_inherits_org_metadata_and_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut reg = Registry::open(&dir.path().join("registry.db")).unwrap();
+
+        let lead = seed_slot(&mut reg, "s-lead", "em-leader", "/tmp/work/em", now);
+        let old_guard = seed_slot(
+            &mut reg,
+            "s-guard",
+            "em-mail-guard-claude",
+            "/tmp/work/em/guard",
+            now,
+        );
+        let sub_peer = seed_slot(&mut reg, "s-sub", "em-sub-worker", "/tmp/work/em", now);
+        let cross_peer = seed_slot(
+            &mut reg,
+            "s-watch",
+            "em-sprint-watchdog",
+            "/tmp/work/watchdog",
+            now,
+        );
+        let closed_peer = seed_slot(&mut reg, "s-dead", "em-dead-peer", "/tmp/work/em", now);
+        let orphan_peer = seed_slot(&mut reg, "s-orph", "stray-peer", "/tmp/work/em", now);
+        let other_lead = seed_slot(&mut reg, "s-beta", "beta-lead", "/tmp/work/beta", now);
+
+        reg.team_enroll(
+            &lead.slot_id,
+            Some(MOSS_ROOT_ID),
+            Some("leader"),
+            Some("em"),
+            now,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &other_lead.slot_id,
+            Some(MOSS_ROOT_ID),
+            Some("leader"),
+            Some("beta"),
+            now,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &old_guard.slot_id,
+            Some(&lead.slot_id),
+            Some("guard"),
+            Some("em-mail"),
+            now,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &sub_peer.slot_id,
+            Some(&lead.slot_id),
+            Some("worker"),
+            Some("em"),
+            now,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &cross_peer.slot_id,
+            Some(&other_lead.slot_id),
+            Some("watchdog"),
+            Some("ops"),
+            now,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &closed_peer.slot_id,
+            Some(&lead.slot_id),
+            Some("worker"),
+            Some("em"),
+            now,
+        )
+        .unwrap();
+
+        // Links on old_guard: in-subtree active peer, cross-squad active enrolled peer,
+        // closed peer (should skip), and unenrolled orphan peer (should skip).
+        reg.team_add_link(
+            &old_guard.slot_id,
+            &sub_peer.slot_id,
+            LinkKind::Peer,
+            None,
+            now,
+        )
+        .unwrap();
+        reg.team_add_link(
+            &old_guard.slot_id,
+            &cross_peer.slot_id,
+            LinkKind::Peer,
+            Some("cross-squad alert"),
+            now,
+        )
+        .unwrap();
+        reg.team_add_link(
+            &old_guard.slot_id,
+            &closed_peer.slot_id,
+            LinkKind::Peer,
+            None,
+            now,
+        )
+        .unwrap();
+        reg.close_by_user(&closed_peer.slot_id, now + 10).unwrap();
+
+        let slots = reg.slots().unwrap();
+        let members = reg.team_members().unwrap();
+        let mut links = reg.team_links().unwrap();
+        // Inject a synthetic link to an unenrolled orphan slot to verify filtering.
+        links.push(TeamLink {
+            from_slot_id: old_guard.slot_id.clone(),
+            to_slot_id: orphan_peer.slot_id.clone(),
+            kind: LinkKind::Peer,
+            note: None,
+            created_at_ms: now,
+        });
+        let active = |s: &Slot| s.status != Status::Closed;
+
+        let lead_auth = CallerAuthority::Session {
+            slot_id: lead.slot_id.clone(),
+            name: "em-leader".into(),
+            enrolled: true,
+        };
+        let worker_auth = CallerAuthority::Session {
+            slot_id: old_guard.slot_id.clone(),
+            name: "em-mail-guard-claude".into(),
+            enrolled: true,
+        };
+        let outsider_auth = CallerAuthority::Session {
+            slot_id: other_lead.slot_id.clone(),
+            name: "beta-lead".into(),
+            enrolled: true,
+        };
+        let unenrolled_auth = CallerAuthority::Session {
+            slot_id: orphan_peer.slot_id.clone(),
+            name: "stray-peer".into(),
+            enrolled: false,
+        };
+
+        // 1. Moss, leaf worker (self or sibling), outsider, and unenrolled caller are ALL refused.
+        for (label, auth, target) in [
+            ("moss", &CallerAuthority::Moss, "em-mail-guard-claude"),
+            ("self", &worker_auth, "em-mail-guard-claude"),
+            ("sibling", &worker_auth, "em-sub-worker"),
+            ("outsider", &outsider_auth, "em-mail-guard-claude"),
+            ("unenrolled", &unenrolled_auth, "em-mail-guard-claude"),
+        ] {
+            assert!(
+                plan_handoff(
+                    auth,
+                    &slots,
+                    &members,
+                    &links,
+                    target,
+                    "em-mail-guard-agy",
+                    Some(AgentKind::Agy),
+                    AgentKind::Claude,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &active,
+                )
+                .is_err(),
+                "{label} must be refused handoff"
+            );
+        }
+
+        // 2. Managing Leader handing off subordinate inherits cwd, parent, role, group, AND
+        //    active enrolled peers (including authorized cross-squad peer), while skipping
+        //    closed & unenrolled peers.
+        let plan = plan_handoff(
+            &lead_auth,
+            &slots,
+            &members,
+            &links,
+            "em-mail-guard-claude",
+            "em-mail-guard-agy",
+            Some(AgentKind::Agy),
+            AgentKind::Claude,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &active,
+        )
+        .unwrap();
+        assert_eq!(plan.old_slot_id, old_guard.slot_id);
+        assert_eq!(plan.new_name, "em-mail-guard-agy");
+        assert_eq!(plan.agent, AgentKind::Agy);
+        assert_eq!(plan.cwd, PathBuf::from("/tmp/work/em/guard"));
+        assert_eq!(plan.team_plan.parent_id, lead.slot_id);
+        assert_eq!(plan.team_plan.role.as_deref(), Some("guard"));
+        assert_eq!(plan.team_plan.group.as_deref(), Some("em-mail"));
+        let mut expected_peers = vec![sub_peer.slot_id.clone(), cross_peer.slot_id.clone()];
+        expected_peers.sort();
+        assert_eq!(plan.team_plan.peers, expected_peers);
+
+        // 3. Leader CANNOT promote handoff above/outside its own subtree (`--parent moss` or `--parent beta-lead`).
+        for forbidden_parent in ["moss", "beta-lead"] {
+            assert!(
+                plan_handoff(
+                    &lead_auth,
+                    &slots,
+                    &members,
+                    &links,
+                    "em-mail-guard-claude",
+                    "em-mail-guard-agy",
+                    None,
+                    AgentKind::Claude,
+                    None,
+                    Some(forbidden_parent),
+                    None,
+                    None,
+                    false,
+                    &active,
+                )
+                .is_err(),
+                "Leader must not promote handoff to {forbidden_parent}"
+            );
+        }
+
+        // 4. `--no-copy-peers` clears peers; `--parent`/`--role`/`--group`/`--dir` overrides work;
+        //    Owner may reparent to `moss` or any active enrolled session.
+        let owner_plan = plan_handoff(
+            &CallerAuthority::Owner,
+            &slots,
+            &members,
+            &links,
+            "em-mail-guard-claude",
+            "em-mail-guard-v2",
+            None,
+            AgentKind::Agy,
+            Some(Path::new("/tmp/work/new-dir")),
+            Some("moss"),
+            Some("lead-guard"),
+            Some("platform"),
+            true,
+            &active,
+        )
+        .unwrap();
+        assert_eq!(owner_plan.agent, AgentKind::Claude); // inherited from old_slot.agent
+        assert_eq!(owner_plan.cwd, PathBuf::from("/tmp/work/new-dir"));
+        assert_eq!(owner_plan.team_plan.parent_id, MOSS_ROOT_ID);
+        assert_eq!(owner_plan.team_plan.role.as_deref(), Some("lead-guard"));
+        assert_eq!(owner_plan.team_plan.group.as_deref(), Some("platform"));
+        assert!(owner_plan.team_plan.peers.is_empty());
     }
 }

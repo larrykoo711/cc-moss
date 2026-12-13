@@ -116,11 +116,32 @@ enum Command {
         /// Establish a lateral peer collaboration link with an existing session (repeatable).
         #[arg(long = "peer", value_name = "SESSION")]
         peer: Vec<String>,
+        /// Initial prompt delivered once the new session's TUI is ready (implies --wait-ready).
+        #[arg(
+            long = "prompt",
+            conflicts_with = "prompt_file",
+            allow_hyphen_values = true,
+            value_name = "TEXT"
+        )]
+        prompt: Option<String>,
+        /// Read initial UTF-8 prompt from a file (max 64 KiB; implies --wait-ready).
+        #[arg(long = "prompt-file", conflicts_with = "prompt", value_name = "PATH")]
+        prompt_file: Option<std::path::PathBuf>,
+        /// Wait until the new session's TUI is ready (and registered in registry.db).
+        #[arg(long = "wait-ready")]
+        wait_ready: bool,
+        /// Maximum time to wait for readiness/registration (e.g. 30s, 2m; default: 45s).
+        #[arg(
+            long = "ready-timeout",
+            value_name = "DURATION",
+            allow_hyphen_values = true
+        )]
+        ready_timeout: Option<String>,
         /// Do not attach to the new session.
         #[arg(long)]
         detach: bool,
-        /// Machine-readable receipt for this fresh session; requires --detach.
-        #[arg(long, requires = "detach")]
+        /// Machine-readable receipt for this fresh session (requires --detach unless --prompt/--prompt-file is given).
+        #[arg(long)]
         json: bool,
         /// Accepted for compatibility; new sessions never restore an existing name.
         #[arg(long)]
@@ -1535,6 +1556,61 @@ enum TeamCommand {
         /// Second session (name, slot_id, or session_id).
         session_b: String,
     },
+    /// Atomically replace an existing session with a new one, inheriting cwd, org placement, and peers.
+    Handoff(Box<HandoffCliArgs>),
+}
+
+#[derive(clap::Args)]
+struct HandoffCliArgs {
+    /// Existing session to hand off from (name, tmux name, slot_id, or session_id).
+    old: String,
+    /// Name for the new replacement session.
+    new_name: String,
+    /// Target agent (`claude` or `agy`; defaults to the old session's agent).
+    #[arg(short = 'a', long = "agent", value_enum)]
+    agent: Option<AgentArg>,
+    /// Working directory (defaults to the old session's cwd).
+    #[arg(short = 'C', long = "dir")]
+    dir: Option<std::path::PathBuf>,
+    /// Initial handoff prompt text delivered once the new session is ready.
+    #[arg(
+        long = "prompt",
+        conflicts_with = "prompt_file",
+        allow_hyphen_values = true,
+        value_name = "TEXT"
+    )]
+    prompt: Option<String>,
+    /// Read initial handoff prompt from a UTF-8 file (max 64 KiB).
+    #[arg(long = "prompt-file", conflicts_with = "prompt", value_name = "PATH")]
+    prompt_file: Option<std::path::PathBuf>,
+    /// Override direct superior (defaults to old session's active enrolled superior).
+    #[arg(long = "parent", value_name = "SLOT|MOSS")]
+    parent: Option<String>,
+    /// Override organization role label (defaults to old session's role).
+    #[arg(long = "role", value_name = "ROLE")]
+    role: Option<String>,
+    /// Override squad/project group label (defaults to old session's group).
+    #[arg(long = "group", value_name = "GROUP")]
+    group: Option<String>,
+    /// Do not inherit active enrolled lateral peer links from the old session.
+    #[arg(long = "no-copy-peers")]
+    no_copy_peers: bool,
+    /// After the new session is ready, safely end (if idle) and archive the old session.
+    #[arg(long = "archive-old")]
+    archive_old: bool,
+    /// Maximum time to wait for the new session to become ready (default: 45s).
+    #[arg(
+        long = "ready-timeout",
+        value_name = "DURATION",
+        allow_hyphen_values = true
+    )]
+    ready_timeout: Option<String>,
+    /// Disable bypass permission mode for the new session.
+    #[arg(long)]
+    safe: bool,
+    /// Machine-readable JSON receipt (schema 1).
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -1612,11 +1688,7 @@ fn main() -> std::process::ExitCode {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         argv.truncate(2);
-        argv.extend(
-            moss_core::launch_args::normalize_new(&rest)
-                .into_iter()
-                .map(Into::into),
-        );
+        argv.extend(normalize_new_argv(&rest).into_iter().map(Into::into));
     }
     // Hooks never go through clap: a usage error exits 2, which Claude Code
     // treats as a blocking error on UserPromptSubmit. Arguments a newer
@@ -1665,6 +1737,10 @@ fn main() -> std::process::ExitCode {
             role,
             group,
             peer,
+            prompt,
+            prompt_file,
+            wait_ready,
+            ready_timeout,
             detach,
             json,
             yes,
@@ -1685,11 +1761,14 @@ fn main() -> std::process::ExitCode {
                 safe,
                 claude_args,
             };
-            report(if json {
-                cmd::new::run_json(args)
-            } else {
-                cmd::new::run(args)
-            })
+            let ready = cmd::new::NewReadyArgs {
+                prompt,
+                prompt_file,
+                wait_ready,
+                ready_timeout,
+                team_plan_override: None,
+            };
+            report(cmd::new::run_cli(args, ready, json))
         }
         Command::Ls {
             all,
@@ -2366,6 +2445,22 @@ fn main() -> std::process::ExitCode {
                 session_a,
                 session_b,
             },
+            TeamCommand::Handoff(args) => cmd::team::Action::Handoff(cmd::team::HandoffArgs {
+                old: args.old,
+                new_name: args.new_name,
+                agent: args.agent.map(Into::into),
+                dir: args.dir,
+                prompt: args.prompt,
+                prompt_file: args.prompt_file,
+                parent: args.parent,
+                role: args.role,
+                group: args.group,
+                no_copy_peers: args.no_copy_peers,
+                archive_old: args.archive_old,
+                ready_timeout: args.ready_timeout,
+                safe: args.safe,
+                json: args.json,
+            }),
         })),
         Command::Skill { action } => report(cmd::skills::run_cli(match action {
             ToolkitSkillCommand::Setup {
@@ -2456,6 +2551,61 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Keep `cc-moss new`'s orchestration flags (`--prompt`, `--prompt-file`,
+/// `--wait-ready`, `--ready-timeout`) out of `claude_args` before running
+/// `moss_core::launch_args::normalize_new`, while leaving anything after `--`
+/// untouched.
+fn normalize_new_argv(rest: &[String]) -> Vec<String> {
+    const READY_WITH_VALUE: [&str; 3] = ["--prompt", "--prompt-file", "--ready-timeout"];
+    const READY_BOOLEAN: [&str; 1] = ["--wait-ready"];
+    const PASS_THROUGH_WITH_VALUE: [&str; 11] = [
+        "-C",
+        "--dir",
+        "-a",
+        "--agent",
+        "--backend",
+        "--parent",
+        "--role",
+        "--group",
+        "--peer",
+        "-n",
+        "--name",
+    ];
+    let mut extracted = Vec::new();
+    let mut remaining = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        i += 1;
+        if arg == "--" {
+            remaining.push(arg.clone());
+            remaining.extend(rest[i..].iter().cloned());
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+        if READY_BOOLEAN.contains(&arg.as_str()) {
+            extracted.push(arg.clone());
+        } else if READY_WITH_VALUE.contains(&flag) {
+            extracted.push(arg.clone());
+            if !arg.contains('=') && i < rest.len() {
+                extracted.push(rest[i].clone());
+                i += 1;
+            }
+        } else if PASS_THROUGH_WITH_VALUE.contains(&flag) {
+            remaining.push(arg.clone());
+            if !arg.contains('=') && i < rest.len() {
+                remaining.push(rest[i].clone());
+                i += 1;
+            }
+        } else {
+            remaining.push(arg.clone());
+        }
+    }
+    let normalized = moss_core::launch_args::normalize_new(&remaining);
+    extracted.extend(normalized);
+    extracted
+}
+
 /// Pre-clap argument parser for `cc-moss hook [--agent <claude|agy>] <event>`.
 /// Accepts `--agent` before or after `<event>`, in `--agent <v>` or
 /// `--agent=<v>` form, and ignores unknown flags so hooks never exit 2.
@@ -2521,5 +2671,86 @@ fn report(result: anyhow::Result<()>) -> std::process::ExitCode {
             }
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_new_argv_preserves_ready_and_prompt_flags_and_forwards_agent_flags() {
+        // Run with an 8 MiB stack (matching main thread) because debug `Cli::try_parse_from`
+        // materializes all 25+ subcommand enums on the stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let raw: Vec<String> = [
+                    "worker-a",
+                    "-C",
+                    "/tmp/work",
+                    "--prompt",
+                    "-hyphen prompt",
+                    "--wait-ready",
+                    "--ready-timeout",
+                    "30s",
+                    "--model",
+                    "opus",
+                    "--detach",
+                    "--json",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect();
+                let mut argv = vec!["cc-moss".to_string(), "new".to_string()];
+                argv.extend(normalize_new_argv(&raw));
+                let cli = Cli::try_parse_from(&argv).expect("normalized argv should parse cleanly");
+                match cli.command {
+                    Some(Command::New {
+                        name,
+                        prompt,
+                        wait_ready,
+                        ready_timeout,
+                        detach,
+                        json,
+                        claude_args,
+                        ..
+                    }) => {
+                        assert_eq!(name.as_deref(), Some("worker-a"));
+                        assert_eq!(prompt.as_deref(), Some("-hyphen prompt"));
+                        assert!(wait_ready);
+                        assert_eq!(ready_timeout.as_deref(), Some("30s"));
+                        assert!(detach);
+                        assert!(json);
+                        assert_eq!(claude_args, vec!["--model", "opus"]);
+                    }
+                    _ => panic!("expected Command::New"),
+                }
+
+                // Everything after `--` stays forwarded to the agent unchanged.
+                let raw_dash: Vec<String> = ["worker-b", "--", "--prompt", "agent-flag"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+                let mut argv_dash = vec!["cc-moss".to_string(), "new".to_string()];
+                argv_dash.extend(normalize_new_argv(&raw_dash));
+                let cli_dash = Cli::try_parse_from(&argv_dash).unwrap();
+                match cli_dash.command {
+                    Some(Command::New {
+                        name,
+                        prompt,
+                        claude_args,
+                        ..
+                    }) => {
+                        assert_eq!(name.as_deref(), Some("worker-b"));
+                        assert!(prompt.is_none());
+                        assert_eq!(claude_args, vec!["--prompt", "agent-flag"]);
+                    }
+                    _ => panic!("expected Command::New"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
