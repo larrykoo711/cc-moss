@@ -54,6 +54,7 @@ import {
   type LightboxItem,
 } from '../../components/larry-ui/MediaLightbox'
 import { api } from '../../lib/api'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { InboxMediaItem, InboxResponse } from '../../lib/types'
 import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
@@ -524,12 +525,15 @@ export function InboxPanel({
     }
   }, [])
 
+  const cleanupCooldown = useActionCooldown('inbox:cleanup-cache', 60)
+
   const handleCleanupCache = useCallback(async () => {
     const toastHandle = notify.loading(`正在通知 ${botName} 清理旧缓存…`, {
       id: 'inbox-cleanup-dispatch',
     })
     try {
       const ack = await api.dispatchInboxAction('cleanup')
+      cleanupCooldown.trigger()
       toastHandle.settle.success(`已派发缓存清理指令给 ${ack.bot_name ?? botName}`, {
         description: ack.message || '旧入站缓存将按 LRU 策略安全回收',
       })
@@ -539,7 +543,7 @@ export function InboxPanel({
       })
       throw err
     }
-  }, [botName])
+  }, [botName, cleanupCooldown])
 
   const handleInspectItems = useCallback(
     async (itemsToInspect: readonly InboxMediaItem[]) => {
@@ -807,10 +811,15 @@ export function InboxPanel({
               trigger={
                 <button
                   type="button"
-                  className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                  disabled={cleanupCooldown.active}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
-                  <span>让分身清理旧缓存</span>
+                  <span className="font-mono tabular-nums">
+                    {cleanupCooldown.active
+                      ? `已派发 ${cleanupCooldown.remainingSec}s`
+                      : '让分身清理旧缓存'}
+                  </span>
                 </button>
               }
             />

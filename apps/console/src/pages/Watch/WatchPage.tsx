@@ -7,6 +7,7 @@ import {
   RiErrorWarningFill,
   RiFileCopyLine,
   RiHardDrive2Line,
+  RiLoader4Line,
   RiPulseLine,
   RiRadarLine,
   RiRefreshLine,
@@ -23,14 +24,18 @@ import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   DetailSheet,
+  DonutChart,
   MossTooltip,
+  PopConfirm,
   StatusPill,
   useDashboardRefresh,
+  type ShareSlice,
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { notify } from '../../lib/notify'
 import type { RuntimeItem, RuntimeWatchResponse, WatchModuleStatus } from '../../lib/types'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 
 interface WatchPageProps {
   botName: string
@@ -87,18 +92,27 @@ function watchStatusLabel(status: string): string {
   return '待机'
 }
 
+function watchShortLabel(mod: WatchModuleStatus): string {
+  switch (mod.id) {
+    case 'session_lifecycle':
+      return '会话生命周期'
+    case 'runtime_binary':
+      return '运行时与版本'
+    case 'env_hygiene':
+      return '环境卫生权限'
+    case 'disk_resource':
+      return '根卷与资源'
+    case 'quota_skills':
+      return '配额与技能'
+    default:
+      return mod.label
+  }
+}
+
 function policyShortLabel(mode: string): string {
   if (mode === 'window') return '维护窗半自动'
   if (mode === 'off') return '仅手动'
   return '主动通知'
-}
-
-function policyDetailLabel(mode: string, windowStr?: string | null): string {
-  if (mode === 'window') {
-    return `维护窗 ${windowStr ?? '03:00-05:00'} · 0 忙碌 & 0 内存 cron`
-  }
-  if (mode === 'off') return '仅按需手动触发升级'
-  return `维护窗 ${windowStr ?? '03:00-05:00'} · Slack 确认后执行`
 }
 
 function formatLocalClock(iso?: string | null): string {
@@ -129,19 +143,83 @@ function shortenPath(raw?: string | null): string {
   return raw.replace(/^\/Users\/[^/]+/, '~')
 }
 
+function formatGibValue(v: number): string {
+  return `${v.toFixed(1)} GiB`
+}
+
+/** Extract a concise visual headline figure for each Watch module tile. */
+function deriveWatchHeadline(
+  mod: WatchModuleStatus,
+  data: RuntimeWatchResponse,
+): { value: string; unit: string; caption: string } {
+  if (mod.id === 'session_lifecycle') {
+    const trackedMatch = mod.summary.match(/跟踪\s*(\d+)/)
+    if (trackedMatch) {
+      return {
+        value: trackedMatch[1]!,
+        unit: '会话',
+        caption: mod.summary.replace(/^跟踪\s*\d+\s*个会话\s*[·•]?\s*/, '') || '生命周期监测中',
+      }
+    }
+    return { value: watchStatusLabel(mod.status), unit: '', caption: mod.summary }
+  }
+
+  if (mod.id === 'runtime_binary') {
+    const installed = data.runtimes.filter((r) => r.installed).length
+    const unlinked = data.runtimes.reduce((acc, r) => acc + r.unlinked_sessions, 0)
+    const updates = data.runtimes.filter((r) => r.update_available).length
+    if (unlinked > 0) {
+      return { value: String(unlinked), unit: '失效进程', caption: '存在已删除旧版二进制' }
+    }
+    if (updates > 0) {
+      return { value: String(updates), unit: '项可升', caption: `${installed}/${data.runtimes.length} 工具已就绪` }
+    }
+    return { value: `${installed}/${data.runtimes.length}`, unit: '一致', caption: '零二进制漂移' }
+  }
+
+  if (mod.id === 'env_hygiene') {
+    const issueCount = data.hygiene.issues.length
+    const passed = Math.max(0, 5 - issueCount)
+    return {
+      value: `${passed}/5`,
+      unit: issueCount === 0 ? '对齐' : '待修',
+      caption: issueCount === 0 ? 'Hooks / 软链 / TCC 正常' : `${issueCount} 项配置待对账`,
+    }
+  }
+
+  if (mod.id === 'disk_resource') {
+    return {
+      value: data.disk.avail_gib.toFixed(1),
+      unit: 'GiB',
+      caption: `根卷已用 ${data.disk.used_pct}%`,
+    }
+  }
+
+  if (mod.id === 'quota_skills') {
+    const clockMatch = mod.summary.match(/(\d{2}:\d{2})/)
+    return {
+      value: mod.status === 'ok' ? '平稳' : watchStatusLabel(mod.status),
+      unit: '',
+      caption: clockMatch ? `技能核查 ${clockMatch[1]}` : '限流与技能监听中',
+    }
+  }
+
+  return { value: watchStatusLabel(mod.status), unit: '', caption: mod.summary }
+}
+
 function RuntimeBrandTile({ id }: Readonly<{ id: string }>) {
   if (id === 'claude') return <AgentIcon agent="claude" size="sm" showTooltip={false} />
   if (id === 'agy') return <AgentIcon agent="agy" size="sm" showTooltip={false} />
   if (id === 'cc-moss') {
     return (
-      <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[7px] border border-primary-border/50 bg-primary-soft/65">
+      <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-primary-border/50 bg-primary-soft/65">
         <CcMossIcon className="block size-4 shrink-0" />
       </span>
     )
   }
   return (
-    <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[7px] border border-border bg-surface-stage text-muted-foreground">
-      <RiTerminalBoxLine className="size-3.5" aria-hidden="true" />
+    <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-border bg-surface-stage text-muted-foreground">
+      <RiTerminalBoxLine className="size-4" aria-hidden="true" />
     </span>
   )
 }
@@ -171,48 +249,63 @@ function WatchStationIcon({ id, status }: Readonly<{ id: string; status: string 
   return (
     <span
       className={[
-        'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
+        'inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border',
         boxTone,
       ].join(' ')}
     >
-      <Icon className="size-4" aria-hidden="true" />
+      <Icon className="size-3.5" aria-hidden="true" />
     </span>
   )
 }
 
-function HygieneCheckRow({
+function HygieneTile({
   label,
   value,
   ok,
   alert = false,
+  fullWidth = false,
 }: Readonly<{
   label: string
   value: string
   ok: boolean
   alert?: boolean
+  fullWidth?: boolean
 }>) {
   return (
-    <div className="flex items-center justify-between gap-2.5 rounded-[var(--r-control)] border border-border/75 bg-surface-stage/70 px-3 py-2">
-      <div className="flex shrink-0 items-center gap-2">
-        {alert ? (
-          <RiCloseCircleFill className="size-4 shrink-0 text-crimson" aria-hidden="true" />
-        ) : ok ? (
-          <RiCheckboxCircleFill className="size-4 shrink-0 text-moss" aria-hidden="true" />
-        ) : (
-          <RiErrorWarningFill className="size-4 shrink-0 text-amber" aria-hidden="true" />
-        )}
-        <span className="whitespace-nowrap text-[12.5px] font-medium text-foreground">{label}</span>
-      </div>
-      <span
-        title={value}
+    <MossTooltip content={`${label}：${value}`}>
+      <div
         className={[
-          'min-w-0 truncate text-right text-[11.5px] font-medium',
-          alert ? 'text-crimson-ink' : ok ? 'text-muted-foreground' : 'text-amber-ink',
-        ].join(' ')}
+          'flex items-center justify-between gap-2 rounded-[var(--r-control)] border px-3 py-2.5 transition-colors',
+          alert
+            ? 'border-crimson-border/80 bg-crimson-soft/45'
+            : ok
+              ? 'border-border/75 bg-surface-stage/65'
+              : 'border-amber-border/80 bg-amber-soft/45',
+          fullWidth ? 'sm:col-span-2' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
       >
-        {value}
-      </span>
-    </div>
+        <div className="flex min-w-0 items-center gap-2">
+          {alert ? (
+            <RiCloseCircleFill className="size-4 shrink-0 text-crimson" aria-hidden="true" />
+          ) : ok ? (
+            <RiCheckboxCircleFill className="size-4 shrink-0 text-moss" aria-hidden="true" />
+          ) : (
+            <RiErrorWarningFill className="size-4 shrink-0 text-amber" aria-hidden="true" />
+          )}
+          <span className="truncate text-[12.5px] font-medium text-foreground">{label}</span>
+        </div>
+        <span
+          className={[
+            'shrink-0 text-[11.5px] font-medium',
+            alert ? 'text-crimson-ink' : ok ? 'text-muted-foreground' : 'text-amber-ink',
+          ].join(' ')}
+        >
+          {value}
+        </span>
+      </div>
+    </MossTooltip>
   )
 }
 
@@ -225,6 +318,12 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   const [selectedWatch, setSelectedWatch] = useState<WatchModuleStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+
+  const checkCooldown = useActionCooldown('watch:check-updates', 30)
+  const reconcileCooldown = useActionCooldown('watch:reconcile', 30)
+  const upgradeAllCooldown = useActionCooldown('watch:upgrade:all', 60)
+  const upgradeClaudeCooldown = useActionCooldown('watch:upgrade:claude', 60)
+  const upgradeAgyCooldown = useActionCooldown('watch:upgrade:agy', 60)
 
   const loadWatch = useCallback(
     async (silent = false) => {
@@ -288,6 +387,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
       const res = await api.checkRuntimeWatch()
       setData(res)
       onAlertCountChange?.(res.alert_count)
+      checkCooldown.trigger()
       pending.settle.success('已完成上游版本复检', {
         description: res.message,
       })
@@ -298,23 +398,25 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     } finally {
       setChecking(false)
     }
-  }, [onAlertCountChange])
+  }, [onAlertCountChange, checkCooldown])
 
   const handleReconcile = useCallback(async () => {
     setReconciling(true)
     const pending = notify.loading('正在执行环境对账…')
     try {
       const res = await api.reconcileRuntimeEnv()
+      reconcileCooldown.trigger()
       pending.settle.success('环境对账完成', { description: res.message })
       await loadWatch(true)
     } catch (err) {
       pending.settle.error('环境对账失败', {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     } finally {
       setReconciling(false)
     }
-  }, [loadWatch])
+  }, [loadWatch, reconcileCooldown])
 
   const handleDispatchUpgrade = useCallback(
     async (target: 'all' | 'claude' | 'agy' = 'all') => {
@@ -322,6 +424,15 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
       const pending = notify.loading(`正在向 ${botName} 派发升级指令…`)
       try {
         const res = await api.dispatchRuntimeUpgrade(target)
+        if (target === 'all') {
+          upgradeAllCooldown.trigger()
+          upgradeClaudeCooldown.trigger()
+          upgradeAgyCooldown.trigger()
+        } else if (target === 'claude') {
+          upgradeClaudeCooldown.trigger()
+        } else {
+          upgradeAgyCooldown.trigger()
+        }
         pending.settle.success(`已派发 ${res.command}`, {
           description: res.message || `已交给 ${botName} 执行安全升级与空闲会话重启`,
         })
@@ -329,11 +440,12 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         pending.settle.error('派发升级指令失败', {
           description: err instanceof Error ? err.message : undefined,
         })
+        throw err
       } finally {
         setDispatchingTarget(null)
       }
     },
-    [botName],
+    [botName, upgradeAllCooldown, upgradeClaudeCooldown, upgradeAgyCooldown],
   )
 
   const handleCopyPath = useCallback((path: string, label: string) => {
@@ -342,18 +454,26 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   }, [])
 
   const hygieneNeedsAction = (data?.hygiene.issues.length ?? 0) > 0
-  const anyUpgradeable = (data?.runtimes.some((r) => r.update_available || r.unlinked_sessions > 0) ?? false)
+  const anyUpgradeable =
+    data?.runtimes.some((r) => r.update_available || r.unlinked_sessions > 0) ?? false
 
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        <MossTooltip content="实时核查上游 Claude / AGY 版本与本机巡检快照">
+        <MossTooltip
+          content={
+            checkCooldown.active
+              ? `复检冷却中，请 ${checkCooldown.remainingSec} 秒后再试`
+              : '实时核查上游 Claude / AGY 版本与本机巡检快照'
+          }
+        >
           <button
             type="button"
+            data-slot="watch-check-updates-btn"
             aria-label="检查更新"
-            disabled={checking}
+            disabled={checking || checkCooldown.active}
             onClick={() => void handleCheckUpdates()}
-            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-border-control hover:bg-surface-stage disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
+            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control hover:bg-surface-stage disabled:cursor-not-allowed disabled:opacity-55"
           >
             <RiRefreshLine
               className={['size-3.5 text-muted-foreground', checking && 'animate-spin']
@@ -361,51 +481,101 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                 .join(' ')}
               aria-hidden="true"
             />
-            <span className="hidden sm:inline">检查更新</span>
+            <span className="hidden font-mono tabular-nums sm:inline">
+              {checking
+                ? '检查中…'
+                : checkCooldown.active
+                  ? `已检查 ${checkCooldown.remainingSec}s`
+                  : '检查更新'}
+            </span>
           </button>
         </MossTooltip>
 
-        <MossTooltip content="幂等修复 Claude/AGY Hooks、t 别名软链与单源 cc-moss-toolkit">
-          <button
-            type="button"
-            aria-label="一键对账"
-            disabled={reconciling}
-            onClick={() => void handleReconcile()}
-            className={[
-              'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5',
-              hygieneNeedsAction
-                ? 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground'
-                : 'border-border bg-card text-foreground hover:border-border-control hover:bg-surface-stage',
-            ].join(' ')}
-          >
-            <RiToolsLine className="size-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">一键对账</span>
-          </button>
-        </MossTooltip>
+        <PopConfirm
+          side="bottom"
+          align="end"
+          title="执行环境一键对账？"
+          description="将幂等修复 Claude/AGY Hooks、t 别名软链与单源 cc-moss-toolkit，不会中断运行中会话。"
+          confirmLabel="开始对账"
+          confirmingLabel="对账中…"
+          onConfirm={handleReconcile}
+          trigger={
+            <button
+              type="button"
+              data-slot="watch-reconcile-btn"
+              aria-label="一键对账"
+              disabled={reconciling || reconcileCooldown.active}
+              className={[
+                'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                hygieneNeedsAction
+                  ? 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:border-border-control hover:bg-surface-stage',
+              ].join(' ')}
+            >
+              {reconciling ? (
+                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RiToolsLine className="size-3.5" aria-hidden="true" />
+              )}
+              <span className="hidden font-mono tabular-nums sm:inline">
+                {reconciling
+                  ? '对账中…'
+                  : reconcileCooldown.active
+                    ? `已对账 ${reconcileCooldown.remainingSec}s`
+                    : '一键对账'}
+              </span>
+            </button>
+          }
+        />
 
-        <MossTooltip content={`向 ${botName} 派发 %runtime-upgrade，验签并平滑升级空闲会话`}>
-          <button
-            type="button"
-            aria-label="派发升级"
-            disabled={dispatchingTarget !== null}
-            onClick={() => void handleDispatchUpgrade('all')}
-            className={[
-              'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5',
-              anyUpgradeable
-                ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:opacity-92'
-                : 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground',
-            ].join(' ')}
-          >
-            <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">派发升级</span>
-          </button>
-        </MossTooltip>
+        <PopConfirm
+          side="bottom"
+          align="end"
+          title={`向 ${botName} 派发全量运行时升级？`}
+          description="将派发 %runtime-upgrade，验签新版二进制并仅在空闲且无内存 cron 的会话上平滑重启。"
+          confirmLabel="确认派发"
+          confirmingLabel="派发中…"
+          onConfirm={() => handleDispatchUpgrade('all')}
+          trigger={
+            <button
+              type="button"
+              data-slot="watch-dispatch-upgrade-btn"
+              aria-label="派发升级"
+              disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
+              className={[
+                'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                anyUpgradeable
+                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+                  : 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground',
+              ].join(' ')}
+            >
+              {dispatchingTarget === 'all' ? (
+                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
+              )}
+              <span className="hidden font-mono tabular-nums sm:inline">
+                {dispatchingTarget === 'all'
+                  ? '派发中…'
+                  : upgradeAllCooldown.active
+                    ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                    : '派发升级'}
+              </span>
+            </button>
+          }
+        />
       </div>
     ),
     [
       checking,
       reconciling,
       dispatchingTarget,
+      checkCooldown.active,
+      checkCooldown.remainingSec,
+      reconcileCooldown.active,
+      reconcileCooldown.remainingSec,
+      upgradeAllCooldown.active,
+      upgradeAllCooldown.remainingSec,
       hygieneNeedsAction,
       anyUpgradeable,
       botName,
@@ -427,17 +597,34 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     ),
   )
 
+  const diskSlices = useMemo<ShareSlice[]>(() => {
+    if (!data) return []
+    const total = Math.max(data.disk.total_gib, data.disk.avail_gib, 1)
+    const avail = Math.max(0, data.disk.avail_gib)
+    const used = Math.max(0, total - avail)
+    const usedColor =
+      data.disk.level === 'alert' || data.disk.level === 'urgent'
+        ? 'var(--crimson)'
+        : data.disk.level === 'warn'
+          ? 'var(--amber)'
+          : 'var(--indigo)'
+    return [
+      { key: 'used', label: '已用空间', value: Number(used.toFixed(1)), color: usedColor },
+      { key: 'avail', label: '剩余可用', value: Number(avail.toFixed(1)), color: 'var(--moss)' },
+    ]
+  }, [data])
+
   if (loading && !data) {
     return (
       <div className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <div key={i} className="larry-shimmer h-28 rounded-[var(--r-card)]" />
           ))}
         </div>
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-          <div className="larry-shimmer h-80 rounded-[var(--r-card)] xl:col-span-7" />
-          <div className="larry-shimmer h-80 rounded-[var(--r-card)] xl:col-span-5" />
+          <div className="larry-shimmer h-96 rounded-[var(--r-card)] xl:col-span-7" />
+          <div className="larry-shimmer h-96 rounded-[var(--r-card)] xl:col-span-5" />
         </div>
       </div>
     )
@@ -451,7 +638,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         <button
           type="button"
           onClick={() => void loadWatch()}
-          className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-card px-3 py-1.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+          className="mt-4 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-card px-3 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
         >
           <RiRefreshLine className="size-3.5" aria-hidden="true" />
           <span>重试</span>
@@ -464,159 +651,129 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
 
   const healthyWatches = data.watches.filter((w) => w.status === 'ok').length
   const installedRuntimes = data.runtimes.filter((r) => r.installed).length
-  const updateCount = data.runtimes.filter((r) => r.update_available).length
-  const unlinkedCount = data.runtimes.reduce((acc, r) => acc + r.unlinked_sessions, 0)
-  const staleCount = data.runtimes.reduce((acc, r) => acc + r.stale_sessions, 0)
   const diskTone = statusToTone(data.disk.level)
-  const diskBarColor =
-    diskTone === 'crimson' ? 'bg-crimson' : diskTone === 'amber' ? 'bg-amber' : 'bg-moss'
+  const diskAvailPct = Math.max(0, 100 - data.disk.used_pct)
 
   return (
     <div className="space-y-4 pb-6">
-      {/* Row 1: 4 Compact Executive KPI Summary Cards */}
-      <section aria-label="巡检核心指标" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {/* KPI 1: Overall Patrol Health */}
-        <div className="flex flex-col justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <RiRadarLine className="size-3.5 text-moss" aria-hidden="true" />
-              <span>巡检总览</span>
-            </span>
-            <StatusPill
-              tone={data.alert_count > 0 ? 'amber' : 'moss'}
-              size="xs"
-              dot
-              pulse={data.alert_count > 0}
-            >
-              {data.alert_count > 0 ? `${data.alert_count} 项待关注` : '全绿'}
+      {/* Row 1: 5-Watch 0-Token Interactive Telemetry Rail (replaces duplicated KPI + bottom list) */}
+      <section aria-label="5-Watch 0-Token 巡检态势" className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-2">
+            <RiRadarLine className="size-4 text-moss" aria-hidden="true" />
+            <h2 className="m-0 text-[13.5px] font-semibold text-foreground">
+              0-Token 巡检态势
+            </h2>
+            <StatusPill tone={data.alert_count > 0 ? 'amber' : 'moss'} size="xs" dot>
+              {healthyWatches}/{data.watches.length} 绿灯
             </StatusPill>
           </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="font-mono text-[24px] font-bold leading-none tracking-tight text-foreground tabular-nums">
-              {healthyWatches}/{data.watches.length}
+          <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
+            <span>最近采样</span>
+            <span className="font-mono text-foreground tabular-nums">
+              {formatLocalClock(data.updated_at)}
             </span>
-            <span className="text-xs text-muted-foreground">路巡检正常</span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>0-Token 确定性总线</span>
-            <span className="font-mono tabular-nums">{formatLocalClock(data.updated_at)}</span>
           </div>
         </div>
 
-        {/* KPI 2: Local Runtime Fleet */}
-        <div className="flex flex-col justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <RiTerminalBoxLine className="size-3.5 text-primary" aria-hidden="true" />
-              <span>运行时环境</span>
-            </span>
-            {unlinkedCount > 0 ? (
-              <StatusPill tone="crimson" size="xs" dot pulse>
-                {unlinkedCount} 已删除
-              </StatusPill>
-            ) : updateCount > 0 ? (
-              <StatusPill tone="amber" size="xs" dot>
-                {updateCount} 可升级
-              </StatusPill>
-            ) : (
-              <StatusPill tone="moss" size="xs" dot>
-                一致
-              </StatusPill>
-            )}
-          </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="font-mono text-[24px] font-bold leading-none tracking-tight text-foreground tabular-nums">
-              {installedRuntimes}/{data.runtimes.length}
-            </span>
-            <span className="text-xs text-muted-foreground">项工具就绪</span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>{staleCount > 0 ? `${staleCount} 个旧版会话` : '零二进制漂移'}</span>
-            <span>核查于 {formatRelativeTime(data.checked_at)}</span>
-          </div>
-        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {data.watches.map((mod) => {
+            const tone = statusToTone(mod.status)
+            const headline = deriveWatchHeadline(mod, data)
+            return (
+              <button
+                key={mod.id}
+                type="button"
+                data-slot={`watch-station-${mod.id}`}
+                onClick={() => setSelectedWatch(mod)}
+                className={[
+                  'group flex min-h-[116px] cursor-pointer flex-col justify-between rounded-[var(--r-card)] border bg-card p-3.5 text-left shadow-[var(--shadow-card)] transition-colors',
+                  tone === 'crimson'
+                    ? 'border-crimson-border/80 hover:border-crimson'
+                    : tone === 'amber'
+                      ? 'border-amber-border/80 hover:border-amber'
+                      : 'border-border hover:border-primary-border',
+                ].join(' ')}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <WatchStationIcon id={mod.id} status={mod.status} />
+                    <span className="rounded-md border border-border/80 bg-surface-stage px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+                      {mod.cadence}
+                    </span>
+                  </div>
+                  <StatusPill tone={tone} size="xs" dot pulse={tone === 'crimson'}>
+                    {watchStatusLabel(mod.status)}
+                  </StatusPill>
+                </div>
 
-        {/* KPI 3: Root Disk Headroom */}
-        <div className="flex flex-col justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <RiHardDrive2Line className="size-3.5 text-indigo" aria-hidden="true" />
-              <span>根卷余量</span>
-            </span>
-            <StatusPill tone={diskTone} size="xs" mono>
-              已用 {data.disk.used_pct}%
-            </StatusPill>
-          </div>
-          <div className="flex items-baseline gap-1.5">
-            <span className="font-mono text-[24px] font-bold leading-none tracking-tight text-foreground tabular-nums">
-              {data.disk.avail_gib.toFixed(1)}
-            </span>
-            <span className="text-xs text-muted-foreground">
-              GiB / {Math.round(data.disk.total_gib)} GiB
-            </span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-stage">
-            <div
-              className={['h-full w-full origin-left rounded-full transition-transform duration-300', diskBarColor].join(' ')}
-              style={{ transform: `scaleX(${Math.min(100, Math.max(4, data.disk.used_pct)) / 100})` }}
-            />
-          </div>
-        </div>
+                <div className="mt-2.5">
+                  <div className="text-[11.5px] font-medium text-muted-foreground">
+                    {watchShortLabel(mod)}
+                  </div>
+                  <div className="mt-0.5 flex items-baseline gap-1">
+                    <span className="font-mono text-[20px] font-bold leading-none tracking-tight text-foreground tabular-nums">
+                      {headline.value}
+                    </span>
+                    {headline.unit && (
+                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                        {headline.unit}
+                      </span>
+                    )}
+                  </div>
+                </div>
 
-        {/* KPI 4: Upgrade Governance Policy */}
-        <div className="flex flex-col justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <RiTimeLine className="size-3.5 text-amber" aria-hidden="true" />
-              <span>升级治理策略</span>
-            </span>
-            <StatusPill
-              tone={data.auto_upgrade === 'window' ? 'primary' : 'neutral'}
-              size="xs"
-            >
-              {data.auto_upgrade === 'window' ? '半自动' : data.auto_upgrade === 'off' ? '手动' : '仅提醒'}
-            </StatusPill>
-          </div>
-          <div className="truncate text-[17px] font-bold leading-snug tracking-tight text-foreground">
-            {policyShortLabel(data.auto_upgrade)}
-          </div>
-          <div className="truncate text-[11px] text-muted-foreground">
-            {policyDetailLabel(data.auto_upgrade, data.maintenance_window)}
-          </div>
+                <div className="mt-2 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground">
+                  <span className="truncate">{headline.caption}</span>
+                  <RiArrowRightSLine
+                    className="size-3.5 shrink-0 opacity-60 transition-[transform,opacity,color] delay-0 group-hover:translate-x-0.5 group-hover:delay-[120ms] group-hover:text-foreground group-hover:opacity-100"
+                    aria-hidden="true"
+                  />
+                </div>
+              </button>
+            )
+          })}
         </div>
       </section>
 
-      {/* Row 2: Asymmetric 7:5 Main Stage — Runtime Inventory (Left) + Hygiene & Disk (Right) */}
-      <section className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
-        {/* Left 7/12: Compact Dense Runtime Inventory List (ZERO hollow cards!) */}
-        <div className="overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)] xl:col-span-7">
+      {/* Row 2: Balanced 7:5 Main Visual Stage — Runtime Fleet Matrix (Left) + Disk Donut & Hygiene Grid (Right) */}
+      <section className="grid grid-cols-1 items-stretch gap-4 xl:grid-cols-12">
+        {/* Left 7/12: Fleet Runtime & Binary Consistency Matrix */}
+        <div className="flex flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)] xl:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-4 py-3">
             <div className="flex items-center gap-2">
-              <h2 className="m-0 text-[14px] font-semibold text-foreground">本机运行时清单</h2>
-              <span className="rounded-full bg-surface-stage px-2 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
-                {data.runtimes.length}
-              </span>
+              <RiTerminalBoxLine className="size-4 text-primary" aria-hidden="true" />
+              <h2 className="m-0 text-[14px] font-semibold text-foreground">本机运行时与一致性</h2>
+              <StatusPill tone="neutral" size="xs" mono>
+                {installedRuntimes}/{data.runtimes.length}
+              </StatusPill>
             </div>
-            <span className="text-[11.5px] text-muted-foreground">
-              CLI <code className="font-mono text-foreground">cc-moss runtime</code> · Slack{' '}
-              <code className="font-mono text-foreground">%runtime-upgrade</code>
-            </span>
+            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
+              <span>上游核查</span>
+              <span className="font-mono text-foreground">{formatRelativeTime(data.checked_at)}</span>
+            </div>
           </div>
 
-          <div className="divide-y divide-border/65">
+          <div className="flex-1">
             {data.runtimes.map((item: RuntimeItem) => {
               const tone = statusToTone(item.status)
               const canUpgrade = item.id === 'claude' || item.id === 'agy'
+              const itemCooldown =
+                item.id === 'claude'
+                  ? upgradeClaudeCooldown
+                  : item.id === 'agy'
+                    ? upgradeAgyCooldown
+                    : null
               const isDispatching = dispatchingTarget === item.id || dispatchingTarget === 'all'
               const shortPath = shortenPath(item.path)
 
               return (
                 <div
                   key={item.id}
-                  className="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-stage/55"
+                  className="border-b border-border/65 px-4 py-3 last:border-b-0 transition-colors hover:bg-surface-stage/45"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    {/* Left: Brand Icon + Title + Version + Codesign + Hover-copy Path */}
+                    {/* Brand Tile + Version + Codesign + Click-to-Copy Path */}
                     <div className="flex min-w-0 flex-1 items-center gap-3">
                       <RuntimeBrandTile id={item.id} />
                       <div className="min-w-0 flex-1">
@@ -624,7 +781,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                           <span className="text-[13.5px] font-semibold text-foreground">
                             {item.label}
                           </span>
-                          <span className="font-mono text-[12px] font-medium text-foreground tabular-nums">
+                          <span className="rounded-md bg-surface-stage px-1.5 py-0.5 font-mono text-[11.5px] font-semibold text-foreground tabular-nums">
                             {item.version ?? '未安装'}
                           </span>
                           {item.update_available && item.latest_version && (
@@ -633,7 +790,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                             </StatusPill>
                           )}
                           {item.codesign_ok === true && (
-                            <MossTooltip content="macOS codesign --verify --strict 通过">
+                            <MossTooltip content="macOS codesign --verify --strict 校验通过">
                               <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-moss-ink">
                                 <RiCheckLine className="size-3.5" aria-hidden="true" />
                                 <span>已签名</span>
@@ -648,18 +805,18 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                         </div>
 
                         {item.path && (
-                          <div className="mt-0.5 flex items-center gap-1.5">
-                            <MossTooltip content={`点击复制完整路径：${item.path}`}>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <span className="truncate font-mono text-[11px] text-muted-foreground">
+                              {shortPath}
+                            </span>
+                            <MossTooltip content={`复制完整路径：${item.path}`}>
                               <button
                                 type="button"
+                                aria-label={`复制 ${item.label} 路径`}
                                 onClick={() => handleCopyPath(item.path!, item.label)}
-                                className="group inline-flex max-w-full cursor-pointer items-center gap-1 truncate font-mono text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                                className="inline-flex size-8 -my-1.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
                               >
-                                <span className="truncate">{shortPath}</span>
-                                <RiFileCopyLine
-                                  className="size-3 shrink-0 opacity-0 transition-opacity delay-0 group-hover:opacity-100 group-hover:delay-[120ms]"
-                                  aria-hidden="true"
-                                />
+                                <RiFileCopyLine className="size-3.5" aria-hidden="true" />
                               </button>
                             </MossTooltip>
                           </div>
@@ -667,7 +824,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                       </div>
                     </div>
 
-                    {/* Right: Drift signals + Status Pill + Action */}
+                    {/* Right: Session Drift Signals + Status Pill + PopConfirm Upgrade */}
                     <div className="flex shrink-0 items-center gap-2">
                       {item.unlinked_sessions > 0 && (
                         <StatusPill tone="crimson" size="xs" mono>
@@ -680,46 +837,56 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                         </StatusPill>
                       )}
                       {item.cron_protected_sessions > 0 && (
-                        <MossTooltip content="含会话内存 cron，自动重启会默认跳过保护">
+                        <MossTooltip content="含会话内存 cron，自动重启默认跳过保护">
                           <StatusPill tone="neutral" size="xs" mono>
-                            cron 保护 {item.cron_protected_sessions}
+                            cron {item.cron_protected_sessions}
                           </StatusPill>
                         </MossTooltip>
                       )}
 
-                      <StatusPill
-                        tone={tone}
-                        size="sm"
-                        dot
-                        pulse={tone === 'crimson'}
-                      >
+                      <StatusPill tone={tone} size="sm" dot pulse={tone === 'crimson'}>
                         {item.status_label}
                       </StatusPill>
 
-                      {canUpgrade && (
-                        <MossTooltip content={`向 ${botName} 派发 %runtime-upgrade ${item.id}`}>
-                          <button
-                            type="button"
-                            disabled={isDispatching}
-                            onClick={() => void handleDispatchUpgrade(item.id as 'claude' | 'agy')}
-                            className={[
-                              'inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                              item.update_available || item.unlinked_sessions > 0
-                                ? 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground'
-                                : 'border-border bg-surface-stage text-muted-foreground hover:border-border-control hover:text-foreground',
-                            ].join(' ')}
-                          >
-                            <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
-                            <span>升级</span>
-                          </button>
-                        </MossTooltip>
+                      {canUpgrade && itemCooldown && (
+                        <PopConfirm
+                          side="bottom"
+                          align="end"
+                          title={`派发升级 ${item.label}？`}
+                          description={`将向 ${botName} 发送 %runtime-upgrade ${item.id}，执行签名校验与安全平滑升级。`}
+                          confirmLabel="确认派发"
+                          confirmingLabel="派发中…"
+                          onConfirm={() => handleDispatchUpgrade(item.id as 'claude' | 'agy')}
+                          trigger={
+                            <button
+                              type="button"
+                              data-slot={`watch-upgrade-${item.id}-btn`}
+                              aria-label={`升级 ${item.label}`}
+                              disabled={isDispatching || itemCooldown.active}
+                              className={[
+                                'inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                                item.update_available || item.unlinked_sessions > 0
+                                  ? 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground'
+                                  : 'border-border bg-surface-stage text-muted-foreground hover:border-border-control hover:text-foreground',
+                              ].join(' ')}
+                            >
+                              {isDispatching ? (
+                                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
+                              )}
+                              <span className="font-mono tabular-nums">
+                                {itemCooldown.active ? `${itemCooldown.remainingSec}s` : '升级'}
+                              </span>
+                            </button>
+                          }
+                        />
                       )}
                     </div>
                   </div>
 
-                  {/* Inline Repair Callout ONLY when actionable */}
                   {item.repair_hint && (
-                    <div className="ml-9 rounded-[var(--r-control-sm)] border border-amber-border/60 bg-amber-soft/55 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-amber-ink">
+                    <div className="mt-2 ml-10 rounded-[var(--r-control-sm)] border border-amber-border/60 bg-amber-soft/55 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-amber-ink">
                       {item.repair_hint}
                     </div>
                   )}
@@ -727,160 +894,127 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               )
             })}
           </div>
+
+          {/* Compact Upgrade Governance & Guardrails Footer Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-surface-stage/45 px-4 py-2.5 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                <RiTimeLine className="size-3.5 text-amber" aria-hidden="true" />
+                <span>{policyShortLabel(data.auto_upgrade)}</span>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">
+                维护窗 {data.maintenance_window ?? '03:00-05:00'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-md border border-border/75 bg-card px-2 py-0.5">
+                自升门禁：0 忙 &amp; 0 cron
+              </span>
+              <span className="rounded-md border border-border/75 bg-card px-2 py-0.5">
+                Claude 自升抑制：{data.disable_claude_autoupdater ? '已开启' : '默认'}
+              </span>
+            </div>
+          </div>
         </div>
 
-        {/* Right 5/12: Environment Hygiene Matrix + Storage Thresholds */}
-        <div className="space-y-4 xl:col-span-5">
+        {/* Right 5/12: Visual Disk Capacity Donut + 5-Tile Environment Hygiene Grid */}
+        <div className="flex flex-col gap-4 xl:col-span-5">
+          {/* Card A: Visual Root Disk Capacity Donut */}
           <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
-                <h2 className="m-0 text-[14px] font-semibold text-foreground">环境卫生与权限对账</h2>
-              </div>
-              <StatusPill tone={statusToTone(data.hygiene.status)} size="xs" dot>
-                {data.hygiene.issues.length === 0
-                  ? '全部对齐'
-                  : `${data.hygiene.issues.length} 项待修复`}
-              </StatusPill>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <HygieneCheckRow
-                label="Claude Hooks"
-                value={hookLabel(data.hygiene.claude_hooks)}
-                ok={data.hygiene.claude_hooks === 'current' || data.hygiene.claude_hooks === 'ok'}
-                alert={data.hygiene.claude_hooks === 'broken'}
-              />
-              <HygieneCheckRow
-                label="AGY Hooks"
-                value={hookLabel(data.hygiene.agy_hooks)}
-                ok={
-                  data.hygiene.agy_hooks === 'current' ||
-                  data.hygiene.agy_hooks === 'ok' ||
-                  data.hygiene.agy_hooks === 'not_installed'
-                }
-                alert={data.hygiene.agy_hooks === 'broken'}
-              />
-              <HygieneCheckRow
-                label="单源 Toolkit"
-                value={data.hygiene.toolkit_healthy ? '单源已同步' : data.hygiene.toolkit_detail}
-                ok={data.hygiene.toolkit_healthy}
-              />
-              <HygieneCheckRow
-                label="t 别名软链"
-                value={data.hygiene.t_alias_detail}
-                ok={data.hygiene.t_alias_ok}
-              />
-            </div>
-
-            <div className="mt-2">
-              <HygieneCheckRow
-                label="macOS ~/Documents TCC 权限"
-                value={data.hygiene.tcc_detail}
-                ok={data.hygiene.tcc_documents_ok}
-                alert={!data.hygiene.tcc_documents_ok}
-              />
-            </div>
-
-            {data.hygiene.issues.length > 0 && (
-              <div className="mt-3 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/70 p-2.5">
-                <ul className="m-0 list-disc space-y-1 pl-4 text-[11.5px] text-amber-ink">
-                  {data.hygiene.issues.map((issue) => (
-                    <li key={issue}>{issue}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-
-          {/* Storage Details & Safeguards (compact, zero repetition with Watch row) */}
-          <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
-            <div className="mb-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
                 <RiHardDrive2Line className="size-4 text-indigo" aria-hidden="true" />
-                <h2 className="m-0 text-[14px] font-semibold text-foreground">存储阈值与自升护栏</h2>
+                <h2 className="m-0 text-[14px] font-semibold text-foreground">根卷容量态势</h2>
               </div>
               <StatusPill tone={diskTone} size="xs" mono>
-                剩 {data.disk.avail_gib.toFixed(1)} GiB
+                已用 {data.disk.used_pct}% · 总 {Math.round(data.disk.total_gib)} GiB
               </StatusPill>
             </div>
-            <p className="m-0 text-[12px] text-muted-foreground">{data.disk.summary}</p>
+
+            <DonutChart
+              data={diskSlices}
+              centerLabel="可用余量"
+              centerValue={`${data.disk.avail_gib.toFixed(1)}G`}
+              centerSub={`剩余 ${diskAvailPct}%`}
+              formatValue={formatGibValue}
+              height={146}
+              className="border-0 bg-transparent p-0 shadow-none hover:border-transparent"
+            />
+
             {data.disk.hint && (
-              <p className="mt-1.5 m-0 text-[11.5px] text-amber-ink">{data.disk.hint}</p>
+              <div className="mt-2.5 rounded-[var(--r-control-sm)] border border-amber-border/70 bg-amber-soft/55 px-2.5 py-1.5 text-[11.5px] text-amber-ink">
+                {data.disk.hint}
+              </div>
             )}
-            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
-              <span className="rounded-md bg-surface-stage px-2 py-0.5">
-                Claude 自升抑制：{data.disable_claude_autoupdater ? '已开启' : '默认'}
-              </span>
-              <span className="rounded-md bg-surface-stage px-2 py-0.5">
-                自动升级门禁：0 忙碌 &amp; 0 会话内存 cron
-              </span>
+          </div>
+
+          {/* Card B: 5-Item Environment Hygiene & TCC Visual Matrix */}
+          <div className="flex flex-1 flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
+            <div>
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <RiShieldCheckLine className="size-4 text-moss" aria-hidden="true" />
+                  <h2 className="m-0 text-[14px] font-semibold text-foreground">环境卫生与权限对账</h2>
+                </div>
+                <StatusPill tone={statusToTone(data.hygiene.status)} size="xs" dot>
+                  {data.hygiene.issues.length === 0
+                    ? '5/5 已对齐'
+                    : `${data.hygiene.issues.length} 项待修复`}
+                </StatusPill>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <HygieneTile
+                  label="Claude Hooks"
+                  value={hookLabel(data.hygiene.claude_hooks)}
+                  ok={data.hygiene.claude_hooks === 'current' || data.hygiene.claude_hooks === 'ok'}
+                  alert={data.hygiene.claude_hooks === 'broken'}
+                />
+                <HygieneTile
+                  label="AGY Hooks"
+                  value={hookLabel(data.hygiene.agy_hooks)}
+                  ok={
+                    data.hygiene.agy_hooks === 'current' ||
+                    data.hygiene.agy_hooks === 'ok' ||
+                    data.hygiene.agy_hooks === 'not_installed'
+                  }
+                  alert={data.hygiene.agy_hooks === 'broken'}
+                />
+                <HygieneTile
+                  label="单源 Toolkit"
+                  value={data.hygiene.toolkit_healthy ? '已同步' : data.hygiene.toolkit_detail}
+                  ok={data.hygiene.toolkit_healthy}
+                />
+                <HygieneTile
+                  label="t 别名软链"
+                  value={data.hygiene.t_alias_ok ? '正常' : data.hygiene.t_alias_detail}
+                  ok={data.hygiene.t_alias_ok}
+                />
+                <HygieneTile
+                  label="macOS ~/Documents TCC"
+                  value={data.hygiene.tcc_documents_ok ? '允许访问' : data.hygiene.tcc_detail}
+                  ok={data.hygiene.tcc_documents_ok}
+                  alert={!data.hygiene.tcc_documents_ok}
+                  fullWidth
+                />
+              </div>
+
+              {data.hygiene.issues.length > 0 && (
+                <div className="mt-3 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/70 p-2.5">
+                  <ul className="m-0 list-disc space-y-1 pl-4 text-[11.5px] text-amber-ink">
+                    {data.hygiene.issues.map((issue) => (
+                      <li key={issue}>{issue}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           </div>
         </div>
       </section>
 
-      {/* Row 3: Unified 5-Watch 0-Token Patrol Bus Rail (ZERO 3+2 orphan gap!) */}
-      <section className="overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <RiRadarLine className="size-4 text-moss" aria-hidden="true" />
-            <h2 className="m-0 text-[14px] font-semibold text-foreground">
-              Moss 5-Watch 0-Token 巡检总线
-            </h2>
-            <span className="hidden text-[11.5px] text-muted-foreground sm:inline">
-              · 本地确定性轮询，零 LLM Token 消耗
-            </span>
-          </div>
-          <StatusPill tone={data.alert_count > 0 ? 'amber' : 'moss'} size="xs" dot>
-            {healthyWatches}/{data.watches.length} 绿灯
-          </StatusPill>
-        </div>
-
-        <div className="divide-y divide-border/60">
-          {data.watches.map((mod) => {
-            const tone = statusToTone(mod.status)
-            return (
-              <button
-                key={mod.id}
-                type="button"
-                onClick={() => setSelectedWatch(mod)}
-                className="group flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-surface-stage/60"
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <WatchStationIcon id={mod.id} status={mod.status} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-semibold text-foreground">{mod.label}</span>
-                      <span className="rounded-md border border-border bg-surface-stage px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground tabular-nums">
-                        {mod.cadence}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 m-0 truncate text-[12px] text-muted-foreground">
-                      {mod.summary}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-3">
-                  <span className="hidden font-mono text-[11px] text-muted-foreground tabular-nums md:inline">
-                    {formatLocalClock(mod.last_run_at)}
-                  </span>
-                  <StatusPill tone={tone} size="xs" dot pulse={tone === 'crimson'}>
-                    {watchStatusLabel(mod.status)}
-                  </StatusPill>
-                  <RiArrowRightSLine
-                    className="size-4 text-muted-foreground/60 transition-transform delay-0 group-hover:translate-x-0.5 group-hover:delay-[90ms] group-hover:text-foreground"
-                    aria-hidden="true"
-                  />
-                </div>
-              </button>
-            )
-          })}
-        </div>
-      </section>
-
-      {/* Detail Sheet when clicking any Watch Bus Station */}
+      {/* Upgraded Visual Watch Station DetailSheet */}
       <DetailSheet
         open={selectedWatch !== null}
         onOpenChange={(open) => {
@@ -900,36 +1034,101 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             </StatusPill>
           ) : undefined
         }
+        footer={
+          selectedWatch &&
+          (selectedWatch.id === 'env_hygiene' ? (
+            <PopConfirm
+              mask
+              side="top"
+              align="end"
+              title="立即执行环境一键对账？"
+              description="幂等修复 Claude/AGY Hooks、t 别名软链与单源 Toolkit。"
+              confirmLabel="开始对账"
+              confirmingLabel="对账中…"
+              onConfirm={handleReconcile}
+              trigger={
+                <button
+                  type="button"
+                  disabled={reconciling || reconcileCooldown.active}
+                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RiToolsLine className="size-3.5" aria-hidden="true" />
+                  <span className="font-mono tabular-nums">
+                    {reconcileCooldown.active
+                      ? `已对账 ${reconcileCooldown.remainingSec}s`
+                      : '一键对账'}
+                  </span>
+                </button>
+              }
+            />
+          ) : selectedWatch.id === 'runtime_binary' ? (
+            <PopConfirm
+              mask
+              side="top"
+              align="end"
+              title={`向 ${botName} 派发运行时升级？`}
+              description="将验签最新二进制并仅对空闲且无内存 cron 会话平滑重启。"
+              confirmLabel="确认派发"
+              confirmingLabel="派发中…"
+              onConfirm={() => handleDispatchUpgrade('all')}
+              trigger={
+                <button
+                  type="button"
+                  disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
+                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
+                  <span className="font-mono tabular-nums">
+                    {upgradeAllCooldown.active
+                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                      : '派发升级'}
+                  </span>
+                </button>
+              }
+            />
+          ) : null)
+        }
         size="form"
       >
         {selectedWatch && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between rounded-[var(--r-control)] border border-border bg-surface-stage p-3">
-              <span className="text-xs font-medium text-muted-foreground">当前状态</span>
-              <StatusPill tone={statusToTone(selectedWatch.status)} size="sm" dot>
-                {watchStatusLabel(selectedWatch.status)}
-              </StatusPill>
+            {/* Compact 3-Tile Telemetry Strip */}
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/75 p-2.5">
+                <div className="text-[10.5px] font-medium text-muted-foreground">巡检周期</div>
+                <div className="mt-1 font-mono text-sm font-bold text-foreground tabular-nums">
+                  {selectedWatch.cadence}
+                </div>
+              </div>
+              <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/75 p-2.5">
+                <div className="text-[10.5px] font-medium text-muted-foreground">最近采样</div>
+                <div className="mt-1 font-mono text-sm font-bold text-foreground tabular-nums">
+                  {formatLocalClock(selectedWatch.last_run_at)}
+                </div>
+              </div>
+              <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/75 p-2.5">
+                <div className="text-[10.5px] font-medium text-muted-foreground">推理消耗</div>
+                <div className="mt-1 font-mono text-sm font-bold text-moss-ink tabular-nums">
+                  0 Token
+                </div>
+              </div>
             </div>
+
             <div className="space-y-1.5">
               <div className="text-xs font-semibold text-muted-foreground">巡检摘要</div>
-              <p className="m-0 rounded-[var(--r-control)] border border-border bg-card p-3 text-[13px] leading-relaxed text-foreground">
+              <div className="rounded-[var(--r-control)] border border-border bg-card p-3 text-[13px] leading-relaxed text-foreground">
                 {selectedWatch.summary}
-              </p>
+              </div>
             </div>
+
             {selectedWatch.detail && (
               <div className="space-y-1.5">
                 <div className="text-xs font-semibold text-muted-foreground">策略与明细</div>
-                <p className="m-0 rounded-[var(--r-control)] border border-border bg-card p-3 text-[12.5px] leading-relaxed text-muted-foreground">
+                <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/55 p-3 text-[12.5px] leading-relaxed text-muted-foreground">
                   {selectedWatch.detail}
-                </p>
+                </div>
               </div>
             )}
-            <div className="flex items-center justify-between border-t border-border pt-3 text-xs text-muted-foreground">
-              <span>最近采样（本地时间）</span>
-              <span className="font-mono text-foreground tabular-nums">
-                {formatLocalClock(selectedWatch.last_run_at)}
-              </span>
-            </div>
           </div>
         )}
       </DetailSheet>

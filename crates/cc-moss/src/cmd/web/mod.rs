@@ -946,6 +946,17 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
         }
     }
 
+    // `/api/v1/audit/:id` (GET only — single sanitized audit row lookup for in-place drawer)
+    if let Some(raw_id) = path.strip_prefix("/api/v1/audit/") {
+        if !raw_id.contains('/') && !raw_id.is_empty() {
+            if *method == Method::Get {
+                let id = percent_decode_path(raw_id);
+                return api_audit_skills::handle_audit_detail(ctx, &id);
+            }
+            return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+        }
+    }
+
     // `/api/v1/skills/:id` (GET only — strictly NO proposal approve/deny/reject endpoints!)
     if let Some(raw_id) = path.strip_prefix("/api/v1/skills/") {
         if !raw_id.contains('/') && !raw_id.is_empty() {

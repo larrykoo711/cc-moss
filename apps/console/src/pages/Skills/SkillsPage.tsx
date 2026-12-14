@@ -45,6 +45,7 @@ import {
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import type { SkillItem, SkillsResponse, SkillViewFilter } from '../../lib/types'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { SkillDetailSheet } from './SkillDetailSheet'
 
@@ -338,6 +339,9 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const [syncing, setSyncing] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
+  const checkCooldown = useActionCooldown('skills:check-updates', 30)
+  const upgradeCooldown = useActionCooldown('skills:dispatch-upgrade', 60)
+  const syncCooldown = useActionCooldown('skills:sync-builtin', 30)
   const [error, setError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -486,6 +490,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     })
     try {
       const res = await api.syncBuiltinSkills()
+      syncCooldown.trigger()
       const description =
         res.updated_paths.length > 0
           ? `已更新 ${res.updated_paths.length} 处路径`
@@ -500,7 +505,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setSyncing(false)
     }
-  }, [loadSkills])
+  }, [loadSkills, syncCooldown])
 
   const handleCheckUpdates = useCallback(async () => {
     setCheckingUpdates(true)
@@ -510,6 +515,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     })
     try {
       const res = await api.checkSkillUpdates()
+      checkCooldown.trigger()
       if (res.updates_available > 0 || res.drift > 0) {
         pending.settle.warning('检测到技能可更新或版本漂移', { description: res.message })
       } else {
@@ -523,7 +529,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setCheckingUpdates(false)
     }
-  }, [loadSkills])
+  }, [loadSkills, checkCooldown])
 
   const handleDispatchUpgrade = useCallback(async () => {
     setDispatchingUpgrade(true)
@@ -532,6 +538,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     })
     try {
       const res = await api.dispatchSkillUpgrade()
+      upgradeCooldown.trigger()
       pending.settle.success(res.message || '已派发技能升级指令给 Moss', {
         description: `指令：${res.command}`,
       })
@@ -543,7 +550,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setDispatchingUpgrade(false)
     }
-  }, [])
+  }, [upgradeCooldown])
 
   const updatesAvailableCount = counts.updates_available ?? 0
   const driftCount = counts.drift ?? 0
@@ -665,7 +672,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           type="button"
           data-slot="check-skill-updates-btn"
           aria-label="检查更新"
-          disabled={checkingUpdates}
+          disabled={checkingUpdates || checkCooldown.active}
           onClick={() => void handleCheckUpdates()}
           className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
         >
@@ -674,13 +681,19 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           ) : (
             <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
           )}
-          <span className="hidden sm:inline">{checkingUpdates ? '检查中…' : '检查更新'}</span>
+          <span className="hidden sm:inline font-mono tabular-nums">
+            {checkingUpdates
+              ? '检查中…'
+              : checkCooldown.active
+                ? `已检查 ${checkCooldown.remainingSec}s`
+                : '检查更新'}
+          </span>
         </button>
 
         <PopConfirm
           side="bottom"
           align="end"
-          className="w-[min(320px,calc(100%-2rem))]"
+          className="w-[320px] max-w-[calc(100vw-2rem)]"
           title={
             actionableTotal > 0
               ? `派发 %skills-upgrade 升级 ${actionableTotal} 项技能？`
@@ -747,7 +760,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
               type="button"
               data-slot="dispatch-skill-upgrade-btn"
               aria-label="一键升级技能"
-              disabled={dispatchingUpgrade}
+              disabled={dispatchingUpgrade || upgradeCooldown.active}
               className={[
                 'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
                 actionableTotal > 0
@@ -760,10 +773,14 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
               ) : (
                 <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span className="hidden sm:inline">
-                {dispatchingUpgrade ? '派发中…' : '一键升级'}
+              <span className="hidden sm:inline font-mono tabular-nums">
+                {dispatchingUpgrade
+                  ? '派发中…'
+                  : upgradeCooldown.active
+                    ? `已派发 ${upgradeCooldown.remainingSec}s`
+                    : '一键升级'}
               </span>
-              {actionableTotal > 0 && !dispatchingUpgrade && (
+              {actionableTotal > 0 && !dispatchingUpgrade && !upgradeCooldown.active && (
                 <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-amber-border bg-amber-soft px-1 font-mono text-[10px] font-bold text-amber-ink tabular-nums">
                   {actionableTotal}
                 </span>
@@ -785,7 +802,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
               type="button"
               data-slot="sync-builtin-skills-btn"
               aria-label="同步内置技能"
-              disabled={syncing}
+              disabled={syncing || syncCooldown.active}
               className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
             >
               {syncing ? (
@@ -793,7 +810,13 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
               ) : (
                 <RiDownloadCloud2Line className="size-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span className="hidden sm:inline">{syncing ? '同步中…' : '同步内置'}</span>
+              <span className="hidden sm:inline font-mono tabular-nums">
+                {syncing
+                  ? '同步中…'
+                  : syncCooldown.active
+                    ? `已同步 ${syncCooldown.remainingSec}s`
+                    : '同步内置'}
+              </span>
             </button>
           }
         />
@@ -806,6 +829,12 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       syncing,
       checkingUpdates,
       dispatchingUpgrade,
+      checkCooldown.active,
+      checkCooldown.remainingSec,
+      upgradeCooldown.active,
+      upgradeCooldown.remainingSec,
+      syncCooldown.active,
+      syncCooldown.remainingSec,
       actionableTotal,
       actionableSkills,
       data?.updates_checked_at,

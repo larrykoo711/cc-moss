@@ -29,6 +29,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { SkillDetailResponse, SkillItem } from '../../lib/types'
 
@@ -282,6 +283,11 @@ export function SkillDetailSheet({
     }
   }, [])
 
+  const skillUpgradeCooldown = useActionCooldown(
+    `skills:single-upgrade:${activeItem?.name ?? 'none'}`,
+    60,
+  )
+
   const handleDispatchSingleUpgrade = useCallback(async () => {
     const name = activeItem?.name
     if (!name) return
@@ -291,6 +297,7 @@ export function SkillDetailSheet({
     })
     try {
       const res = await api.dispatchSkillUpgrade([name])
+      skillUpgradeCooldown.trigger()
       pending.settle.success(res.message || `已派发 ${name} 升级指令`, {
         description: `指令：${res.command}`,
       })
@@ -302,7 +309,7 @@ export function SkillDetailSheet({
     } finally {
       setDispatchingUpgrade(false)
     }
-  }, [activeItem?.name])
+  }, [activeItem?.name, skillUpgradeCooldown])
 
   const markdownBody = detail?.body_markdown ?? ''
   const parsedMarkdown = useMemo(() => splitSkillFrontmatter(markdownBody), [markdownBody])
@@ -419,7 +426,7 @@ export function SkillDetailSheet({
                   type="button"
                   aria-label="派发升级"
                   data-slot="detail-dispatch-skill-upgrade-btn"
-                  disabled={dispatchingUpgrade}
+                  disabled={dispatchingUpgrade || skillUpgradeCooldown.active}
                   className={[
                     'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
                     needsUpgrade
@@ -432,8 +439,12 @@ export function SkillDetailSheet({
                   ) : (
                     <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
                   )}
-                  <span className="hidden sm:inline">
-                    {dispatchingUpgrade ? '派发中…' : '派发升级'}
+                  <span className="hidden sm:inline font-mono tabular-nums">
+                    {dispatchingUpgrade
+                      ? '派发中…'
+                      : skillUpgradeCooldown.active
+                        ? `已派发 ${skillUpgradeCooldown.remainingSec}s`
+                        : '派发升级'}
                   </span>
                 </button>
               }

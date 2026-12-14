@@ -19,36 +19,6 @@ import {
 import { StateFallback } from './display-feedback-kit'
 import { fmtCompactCount } from './format-smart-units'
 
-function DonutTooltipContent({
-  active,
-  payload,
-  total,
-  formatValue,
-}: Readonly<{
-  active?: boolean
-  payload?: readonly { payload?: { key: string; label: string; value: number; fill: string } }[]
-  total: number
-  formatValue: (v: number) => string
-}>) {
-  if (!active || !payload?.length) return null
-  const raw = payload[0]?.payload
-  if (!raw) return null
-  const pct = total > 0 ? `${((raw.value / total) * 100).toFixed(1)}%` : undefined
-  return (
-    <ChartTooltipCard
-      rows={[
-        {
-          key: raw.key,
-          label: raw.label,
-          value: formatValue(raw.value),
-          color: raw.fill,
-          meta: pct,
-        },
-      ]}
-    />
-  )
-}
-
 function TreemapTooltipContent({
   active,
   payload,
@@ -92,13 +62,15 @@ export interface ShareSlice {
  * - Automatic top-N folding into neutral-tinted "Other" (`--chart-neutral`) when > maxSlices
  * - Hovering any arc OR legend row spotlights the active slice, dims siblings to 0.28,
  *   and dynamically updates the center readout to the focused slice's value & share %
- * - Unified frosted `ChartTooltipCard` matching all LarryUI charts
+ * - No floating Recharts Tooltip overlay (prevents double-readout overlap with center & legend)
  */
 export function DonutChart({
   data,
   maxSlices = 6,
   otherLabel = '其他',
   centerLabel = '总计',
+  centerValue,
+  centerSub,
   formatValue = (v: number) => fmtCompactCount(v),
   height = 220,
   className,
@@ -107,6 +79,8 @@ export function DonutChart({
   maxSlices?: number
   otherLabel?: string
   centerLabel?: string
+  centerValue?: string
+  centerSub?: string
   formatValue?: (v: number) => string
   height?: number
   className?: string
@@ -192,24 +166,24 @@ export function DonutChart({
                   )
                 })}
               </Pie>
-              <Tooltip
-                {...CHART_TOOLTIP_MOTION}
-                content={<DonutTooltipContent total={total} formatValue={formatValue} />}
-              />
             </PieChart>
           </ResponsiveContainer>
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center">
-            <span className="max-w-full truncate text-[11px] text-muted-foreground">
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+            <span className="max-w-full truncate text-[11px] leading-tight text-muted-foreground">
               {activeSlice ? activeSlice.label : centerLabel}
             </span>
-            <span className="font-mono text-base font-semibold tabular-nums text-foreground">
-              {formatValue(activeSlice ? activeSlice.value : total)}
+            <span className="mt-0.5 font-mono text-base font-semibold leading-tight tabular-nums text-foreground">
+              {activeSlice ? formatValue(activeSlice.value) : (centerValue ?? formatValue(total))}
             </span>
-            {activePct && (
-              <span className="font-mono text-[10.5px] font-medium tabular-nums text-muted-foreground">
+            {activePct ? (
+              <span className="mt-0.5 font-mono text-[10.5px] font-medium leading-tight tabular-nums text-muted-foreground">
                 {activePct}%
               </span>
-            )}
+            ) : centerSub ? (
+              <span className="mt-0.5 font-mono text-[10.5px] font-medium leading-tight tabular-nums text-muted-foreground">
+                {centerSub}
+              </span>
+            ) : null}
           </div>
         </div>
 

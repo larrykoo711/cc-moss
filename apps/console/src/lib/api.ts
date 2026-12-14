@@ -3,6 +3,7 @@ import type {
   AgentDispatchAck,
   AuditBoardResponse,
   AuditResponse,
+  AuditRow,
   AuditViewFilter,
   AuthSession,
   ChannelRolesInput,
@@ -537,6 +538,19 @@ export const api = {
     if (params.page_size !== undefined) sp.set('page_size', String(params.page_size))
     const qs = sp.toString()
     return requestJson<AuditResponse>(`/api/v1/audit${qs ? `?${qs}` : ''}`, { signal })
+  },
+
+  async getAuditById(id: string, signal?: AbortSignal): Promise<AuditRow | null> {
+    if (isDemoMode()) {
+      const res = await demoApi.getAudit()
+      return res.rows.find((row) => row.id === id) ?? null
+    }
+    try {
+      return await requestJson<AuditRow>(`/api/v1/audit/${encodeURIComponent(id)}`, { signal })
+    } catch {
+      const res = await this.getAudit({ scope: '30d', page_size: 200 }, signal)
+      return res.rows.find((row) => row.id === id) ?? null
+    }
   },
 
   async getAuditBoard(

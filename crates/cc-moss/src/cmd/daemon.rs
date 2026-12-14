@@ -1292,6 +1292,108 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+/// `cc-moss daemon restart`: cleanly restart the daemon under launchd
+/// without stopping Moss or companion tmux sessions.
+pub fn restart() -> Result<()> {
+    need_launchd()?;
+    let launchd = Launchd::detect()?;
+    let ctl = launchd.ctl.as_ref().context(NOT_OWN_HOME)?;
+    let state = moss_core::store_dir::state_dir();
+    let changed = match pinned_state().filter(|p| !same_dir(p, &state)) {
+        Some(pinned) => {
+            println!(
+                "{}",
+                tr!(
+                    format!(
+                        "The daemon uses {}, not {} as this terminal would. Kept it that way; to switch, run `cc-moss install` here.",
+                        pinned.display(),
+                        state.display()
+                    ),
+                    format!(
+                        "守护进程用的是 {}，不是这个终端会用的 {}。先保持不变；要换过来，在这里运行 `cc-moss install`。",
+                        pinned.display(),
+                        state.display()
+                    )
+                )
+            );
+            false
+        }
+        None => place_plist(&launchd, &agent_plist()?)?,
+    };
+    moss_core::store_dir::ensure_private_dir(&daemon_paths().dir)?;
+    if ctl.is_disabled() {
+        ctl.enable()?;
+    }
+    let prev_pid = if ctl.is_real() {
+        let r = report();
+        if r.running {
+            r.pid
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !ctl.is_loaded() {
+        ctl.bootstrap(&launchd.plist)?;
+    } else if changed {
+        ctl.bootout()?;
+        if ctl.is_real() {
+            let _ = wait_for(false);
+        }
+        ctl.bootstrap(&launchd.plist)?;
+    } else if let Err(err) = ctl.kickstart(true) {
+        if !ctl.is_real() {
+            return Err(err);
+        }
+        ctl.bootout()?;
+        let _ = wait_for(false);
+        ctl.bootstrap(&launchd.plist)?;
+    }
+
+    if !ctl.is_real() {
+        println!(
+            "{}",
+            tr!(
+                "Asked launchd to restart the daemon.",
+                "已请 launchd 重启守护进程。"
+            )
+        );
+        return Ok(());
+    }
+
+    let r = wait_for_restarted(prev_pid);
+    if r.running {
+        println!("{}", describe(&r));
+        return Ok(());
+    }
+    let log = daemon_paths().log;
+    bail!(tr!(
+        format!(
+            "launchd did not bring the daemon back up; see {}",
+            log.display()
+        ),
+        format!("launchd 没能把守护进程重新拉起来；看看 {}", log.display())
+    ))
+}
+
+/// Wait until the daemon is running with a new PID (if one was running before)
+/// or until the timeout elapses.
+fn wait_for_restarted(prev_pid: Option<u32>) -> status::Report {
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let r = report();
+        if r.running && (prev_pid.is_none() || r.pid != prev_pid) {
+            return r;
+        }
+        if Instant::now() >= until {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// The report once it says `running`, or after five seconds.
 fn wait_for(running: bool) -> status::Report {
     let until = Instant::now() + Duration::from_secs(5);

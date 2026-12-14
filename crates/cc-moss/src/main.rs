@@ -711,6 +711,8 @@ enum DaemonCommand {
     Start,
     /// Stop the daemon; it stays off, across logins too, until `start`.
     Stop,
+    /// Restart the daemon under launchd without stopping Moss sessions.
+    Restart,
     /// Whether the daemon is running, since when, and which version.
     Status {
         /// Machine-readable output (schema 1).
@@ -2062,6 +2064,7 @@ fn main() -> std::process::ExitCode {
             },
             DaemonCommand::Start => report(cmd::daemon::start()),
             DaemonCommand::Stop => report(cmd::daemon::stop()),
+            DaemonCommand::Restart => report(cmd::daemon::restart()),
             DaemonCommand::Status { json } => report(cmd::daemon::print_status(json)),
         },
         Command::Moss {

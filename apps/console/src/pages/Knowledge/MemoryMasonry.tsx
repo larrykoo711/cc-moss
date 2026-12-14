@@ -48,6 +48,7 @@ import {
 import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
 import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
 import { api } from '../../lib/api'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type {
   BrainPillarsSummary,
@@ -370,9 +371,12 @@ export function MemoryMasonry({
     }
   }, [visibleCards])
 
+  const compactCooldown = useActionCooldown('knowledge:compact-memory', 60)
+
   const handleCompactMemory = useCallback(async () => {
     try {
       const res = await api.dispatchKnowledgeTidy('compact-memory')
+      compactCooldown.trigger()
       notify.success('已派发记忆压缩整理', {
         description:
           res.message || `已交由 ${res.bot_name || botName} 清理冗余条目并精简 MEMORY.md / USER.md`,
@@ -383,7 +387,7 @@ export function MemoryMasonry({
       })
       throw err
     }
-  }, [botName])
+  }, [botName, compactCooldown])
 
   const openCard = (card: KnowledgeMemoryCard) => {
     setSelectedCard(card)
@@ -715,15 +719,20 @@ export function MemoryMasonry({
                       <button
                         type="button"
                         data-slot="compact-memory-btn"
+                        disabled={compactCooldown.active}
                         className={[
-                          'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-[11.5px] font-semibold transition-colors',
+                          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-[11.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
                           quotaAlert
                             ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
                             : 'border border-border bg-surface-stage text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
                         ].join(' ')}
                       >
                         <RiSparkling2Line className="size-3.5 shrink-0" aria-hidden="true" />
-                        <span>让分身压缩整理</span>
+                        <span className="font-mono tabular-nums">
+                          {compactCooldown.active
+                            ? `已派发 ${compactCooldown.remainingSec}s`
+                            : '让分身压缩整理'}
+                        </span>
                       </button>
                     }
                   />

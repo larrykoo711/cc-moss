@@ -970,46 +970,50 @@ export function AuditBoard({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-border">
+            <div>
               {derived.recentAlerts.map((row) => (
-                <button
+                <div
                   key={row.id}
-                  type="button"
-                  onClick={() => onSelectRow(row)}
-                  className="group flex w-full cursor-pointer items-center gap-3 rounded-[var(--r-control-sm)] px-2 py-2.5 text-left transition-colors hover:bg-primary-soft/70"
+                  className="border-b border-border/70 py-1 first:pt-0 last:border-b-0 last:pb-0"
                 >
-                  <AlertRowGlyph row={row} />
+                  <button
+                    type="button"
+                    onClick={() => onSelectRow(row)}
+                    className="group flex w-full cursor-pointer items-center gap-3 rounded-[var(--r-control-sm)] px-2 py-2 text-left transition-colors hover:bg-primary-soft/70"
+                  >
+                    <AlertRowGlyph row={row} />
 
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-semibold text-foreground group-hover:text-primary-ink">
-                        {row.action}
-                      </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13px] font-semibold text-foreground group-hover:text-primary-ink">
+                          {row.action}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
+                        <span className="font-medium text-foreground/80">
+                          {cleanActorName(row.actor)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{planeDisplayLabel(row.plane)}</span>
+                        {row.target && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate font-mono text-[11px] text-subtle">
+                              {row.target}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
-                      <span className="font-medium text-foreground/80">
-                        {cleanActorName(row.actor)}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{planeDisplayLabel(row.plane)}</span>
-                      {row.target && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="truncate font-mono text-[11px] text-subtle">
-                            {row.target}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
 
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    <span className="hidden font-mono text-[11px] text-subtle tabular-nums sm:inline">
-                      {formatCompactTime(row.at)}
-                    </span>
-                    <AlertResultIcon result={row.result} label={row.result_label} />
-                  </div>
-                </button>
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      <span className="hidden font-mono text-[11px] text-subtle tabular-nums sm:inline">
+                        {formatCompactTime(row.at)}
+                      </span>
+                      <AlertResultIcon result={row.result} label={row.result_label} />
+                    </div>
+                  </button>
+                </div>
               ))}
             </div>
           )}

@@ -31,6 +31,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { IdentityDriftInfo, IdentityInfo, KnowledgePersonaCard } from '../../lib/types'
 
@@ -209,9 +210,13 @@ export function PersonaMasonry({
     [openingFinder],
   )
 
+  const syncIdentityCooldown = useActionCooldown('knowledge:sync-identity', 30)
+  const polishPersonaCooldown = useActionCooldown('knowledge:polish-persona', 60)
+
   const handleSyncIdentity = useCallback(async () => {
     try {
       const res = await api.syncPersonaIdentity(true)
+      syncIdentityCooldown.trigger()
       const filesText =
         res.updated_files.length > 0
           ? `已更新 ${res.updated_files.join('、')} 并刷新渲染配置`
@@ -227,11 +232,12 @@ export function PersonaMasonry({
       })
       throw err
     }
-  }, [onPersonaSynced, onDocSaved])
+  }, [onPersonaSynced, onDocSaved, syncIdentityCooldown])
 
   const handlePolishPersona = useCallback(async () => {
     try {
       const res = await api.dispatchKnowledgeTidy('polish-persona')
+      polishPersonaCooldown.trigger()
       notify.success('已派发人设润色请求', {
         description: res.message || `已交由 ${res.bot_name || botName} 审阅并润色 IDENTITY.md 与 SOUL.md`,
       })
@@ -241,7 +247,7 @@ export function PersonaMasonry({
       })
       throw err
     }
-  }, [botName])
+  }, [botName, polishPersonaCooldown])
 
   const selectedEditable = selectedCard ? isEditablePersonaCard(selectedCard) : false
   const isDirty = selectedCard !== null && selectedEditable && draft !== (selectedCard.body ?? '')
@@ -363,10 +369,15 @@ export function PersonaMasonry({
                 <button
                   type="button"
                   data-slot="persona-sync-identity-btn"
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover"
+                  disabled={syncIdentityCooldown.active}
+                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[var(--shadow-sm)] transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <RiRefreshLine className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span>一键同步为 {targetSyncName}</span>
+                  <span className="font-mono tabular-nums">
+                    {syncIdentityCooldown.active
+                      ? `已同步 ${syncIdentityCooldown.remainingSec}s`
+                      : `一键同步为 ${targetSyncName}`}
+                  </span>
                 </button>
               }
             />
@@ -383,10 +394,15 @@ export function PersonaMasonry({
               <button
                 type="button"
                 data-slot="persona-polish-btn"
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                disabled={polishPersonaCooldown.active}
+                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
               >
                 <RiSparkling2Line className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <span>让分身润色人设</span>
+                <span className="font-mono tabular-nums">
+                  {polishPersonaCooldown.active
+                    ? `已派发 ${polishPersonaCooldown.remainingSec}s`
+                    : '让分身润色人设'}
+                </span>
               </button>
             }
           />

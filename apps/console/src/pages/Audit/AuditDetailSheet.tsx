@@ -21,6 +21,7 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { notify } from '../../lib/notify'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import type { AuditRow } from '../../lib/types'
 
 export interface AuditDetailSheetProps {
@@ -29,6 +30,8 @@ export interface AuditDetailSheetProps {
   onOpenChange: (open: boolean) => void
   /** Live countdown seconds synced with table row when result === 'slack_pending'. */
   liveRemainingSec?: number | null
+  /** Optional navigation shortcut when opened in-place from OverviewPage. */
+  onOpenFullAudit?: () => void
 }
 
 function severityMeta(severity: string): { label: string; tone: StatusPillTone } {
@@ -129,11 +132,13 @@ export function AuditDetailSheet({
   open,
   onOpenChange,
   liveRemainingSec,
+  onOpenFullAudit,
 }: Readonly<AuditDetailSheetProps>) {
   const [rawExpanded, setRawExpanded] = useState(false)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [copiedJson, setCopiedJson] = useState(false)
   const [triaging, setTriaging] = useState(false)
+  const triageCooldown = useActionCooldown(`audit-triage:${row?.id ?? 'none'}`, 45)
   const promptTimerRef = useRef<number | null>(null)
   const jsonTimerRef = useRef<number | null>(null)
   const activeRowIdRef = useRef<string | null>(row?.id ?? null)
@@ -245,6 +250,7 @@ export function AuditDetailSheet({
     })
     try {
       const res = await api.dispatchAuditTriage(row.id)
+      triageCooldown.trigger()
       const botLabel = res.bot_name || '分身'
       pending.settle.success(res.message || `已派发给 ${botLabel} 排查此事件`, {
         description: `任务已入队 (${res.id})，仅传递已脱敏只读上下文`,
@@ -324,7 +330,7 @@ export function AuditDetailSheet({
                 type="button"
                 aria-label="让分身排查此事件"
                 data-slot="audit-dispatch-triage-btn"
-                disabled={triaging}
+                disabled={triaging || triageCooldown.active}
                 className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
               >
                 {triaging ? (
@@ -332,8 +338,12 @@ export function AuditDetailSheet({
                 ) : (
                   <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
                 )}
-                <span className="hidden sm:inline">
-                  {triaging ? '派发中…' : '让分身排查此事件'}
+                <span className="hidden sm:inline font-mono tabular-nums">
+                  {triaging
+                    ? '派发中…'
+                    : triageCooldown.active
+                      ? `已派发 ${triageCooldown.remainingSec}s`
+                      : '让分身排查此事件'}
                 </span>
               </button>
             }
@@ -364,13 +374,25 @@ export function AuditDetailSheet({
       }
       footer={
         <>
-          <button
-            type="button"
-            onClick={() => onOpenChange(false)}
-            className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] border border-border bg-card px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
-          >
-            关闭
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] border border-border bg-card px-3.5 text-xs font-semibold text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
+            >
+              关闭
+            </button>
+            {onOpenFullAudit && (
+              <button
+                type="button"
+                onClick={onOpenFullAudit}
+                className="inline-flex h-8.5 cursor-pointer items-center gap-1 rounded-[var(--r-control)] border border-border bg-card-soft px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-control hover:bg-surface-stage hover:text-foreground"
+              >
+                <span>查看完整审计</span>
+                <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
             <RiShieldCheckLine className="size-3.5 text-moss" aria-hidden="true" />
             <span>纯只读审计视图 · 所有审批仅在 Slack Owner 生效</span>

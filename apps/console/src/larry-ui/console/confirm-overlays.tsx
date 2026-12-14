@@ -442,7 +442,8 @@ export function PopConfirm({
         <Popover.Content
           side={side}
           align={align}
-          sideOffset={6}
+          sideOffset={8}
+          collisionPadding={12}
           tabIndex={-1}
           onOpenAutoFocus={(event) => {
             event.preventDefault()
@@ -459,10 +460,21 @@ export function PopConfirm({
             if (pending || isComposingKey(e)) e.preventDefault()
           }}
           className={joinClass(
-            'console-popover-surface z-[55] w-[min(268px,calc(100%-2rem))] rounded-xl border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none',
+            'console-popover-surface z-[55] w-[268px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-popover-foreground shadow-lg outline-none',
             className,
           )}
         >
+          <Popover.Arrow asChild width={14} height={7}>
+            <svg viewBox="0 0 14 7" width="14" height="7" className="-mt-px block" aria-hidden="true">
+              <path d="M0 0 L7 6.5 L14 0 Z" className="fill-popover" />
+              <path
+                d="M0.6 0 L7 6.1 L13.4 0"
+                fill="none"
+                className="stroke-border"
+                strokeWidth="1"
+              />
+            </svg>
+          </Popover.Arrow>
           <PopConfirmPanel
             {...copy}
             pending={pending}

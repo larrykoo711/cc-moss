@@ -2,11 +2,12 @@ import {
   RiAddLine,
   RiCloseLine,
   RiDownload2Line,
-  RiEyeLine,
   RiFileCodeLine,
   RiFileTextLine,
   RiGalleryView2,
+  RiGridLine,
   RiImageLine,
+  RiLayoutGridLine,
   RiLayoutMasonryLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -26,6 +27,7 @@ export interface OutboxGalleryProps {
 }
 
 type KindFilter = 'ALL' | 'html' | 'md' | 'canvas' | 'image'
+type GalleryDensity = 'comfortable' | 'compact'
 
 const PAGE_SIZE = 24
 
@@ -45,7 +47,7 @@ const KIND_META: Record<
   html: { label: 'HTML', tone: 'primary', lightboxKind: 'html' },
   md: { label: 'Markdown', tone: 'neutral', lightboxKind: 'markdown' },
   canvas: { label: 'Canvas', tone: 'indigo', lightboxKind: 'markdown' },
-  image: { label: 'Image', tone: 'moss', lightboxKind: 'image' },
+  image: { label: '图片', tone: 'moss', lightboxKind: 'image' },
 }
 
 function formatBytes(bytes: number): string {
@@ -65,10 +67,17 @@ function formatStamp(iso: string): string {
   return `${mm}-${dd} ${hh}:${min}`
 }
 
-function resolveColumnCount(width: number): number {
-  if (width >= 1400) return 4
-  if (width >= 1000) return 3
-  if (width >= 620) return 2
+function resolveColumnCount(width: number, density: GalleryDensity): number {
+  if (density === 'compact') {
+    if (width >= 1360) return 5
+    if (width >= 1020) return 4
+    if (width >= 680) return 3
+    if (width >= 420) return 2
+    return 1
+  }
+  if (width >= 1360) return 4
+  if (width >= 960) return 3
+  if (width >= 580) return 2
   return 1
 }
 
@@ -78,19 +87,19 @@ function estimateNormalizedHeight(
   measuredRatio?: number,
 ): number {
   if (kind === 'image') {
-    if (measuredRatio && measuredRatio > 0.25 && measuredRatio < 4) {
-      return 1 / measuredRatio + 0.14
+    if (measuredRatio && measuredRatio > 0.2 && measuredRatio < 5) {
+      return 1 / measuredRatio
     }
     if (item.width && item.height && item.width > 0 && item.height > 0) {
-      const ratio = Math.min(3.5, Math.max(0.35, item.width / item.height))
-      return 1 / ratio + 0.14
+      const ratio = Math.min(4, Math.max(0.25, item.width / item.height))
+      return 1 / ratio
     }
-    return 0.88
+    return 0.78
   }
   const summaryLen = (item.summary ?? '').length
-  if (summaryLen > 120) return 0.92
-  if (summaryLen > 60) return 0.8
-  return 0.68
+  if (summaryLen > 120) return 0.9
+  if (summaryLen > 60) return 0.76
+  return 0.64
 }
 
 interface MasonryImageCardProps {
@@ -115,16 +124,14 @@ function MasonryImageCard({
       : undefined)
 
   if (imgFailed) {
-    return (
-      <MasonryDocumentCard item={item} kind="image" onOpen={onOpen} />
-    )
+    return <MasonryDocumentCard item={item} kind="image" onOpen={onOpen} />
   }
 
   return (
-    <article
+    <figure
       data-slot="deliverable-card"
       data-kind="image"
-      className="group relative overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)] transition-[border-color,box-shadow] duration-150 hover:border-border-control hover:shadow-[var(--shadow-hover)]"
+      className="group relative m-0 overflow-hidden rounded-[14px] bg-surface-stage ring-1 ring-border/75 shadow-[var(--shadow-card)] transition-[box-shadow,ring-color] duration-200 hover:ring-foreground/20 hover:shadow-[var(--shadow-hover)]"
     >
       <button
         type="button"
@@ -148,58 +155,38 @@ function MasonryImageCard({
             }
           }}
           onError={() => setImgFailed(true)}
-          className="larry-media-frame block h-auto w-full object-cover transition-transform duration-200 delay-0 group-hover:scale-[1.02] group-hover:delay-[90ms]"
+          className="larry-media-frame block h-auto w-full object-cover transition-transform duration-300 ease-out delay-0 group-hover:scale-[1.025] group-hover:delay-[90ms]"
         />
       </button>
 
-      {/* Top Subtle Status Pill (visible on hover / touch) */}
-      <div className="pointer-events-none absolute inset-x-2.5 top-2.5 flex items-center justify-between gap-2 opacity-0 transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] group-focus-within:opacity-100 group-focus-within:delay-0 [@media(hover:none)]:opacity-100">
-        <StatusPill tone="moss" size="xs">
-          Image
-        </StatusPill>
-        <span className="rounded-full bg-[oklch(0.12_0_0_/_0.66)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[oklch(0.98_0_0)] backdrop-blur-sm tabular-nums">
-          {formatBytes(item.size_bytes)}
-        </span>
-      </div>
-
-      {/* Bottom Frosted Editorial Overlay */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col justify-end bg-gradient-to-t from-[oklch(0.1_0_0_/_0.84)] via-[oklch(0.1_0_0_/_0.46)] to-transparent px-3 pt-10 pb-2.5 opacity-0 transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] group-focus-within:opacity-100 group-focus-within:delay-0 [@media(hover:none)]:opacity-100">
-        <div className="truncate font-mono text-xs font-semibold text-[oklch(0.98_0_0)]">
-          {item.filename}
-        </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[oklch(0.9_0_0_/_0.85)]">
-            <span className="truncate rounded-[var(--r-micro)] bg-[oklch(1_0_0_/_0.14)] px-1.5 py-0.5 font-medium backdrop-blur-xs">
-              {item.channel}
-            </span>
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums">
-              {formatStamp(item.created_at)}
-            </span>
+      {/* Apple Photos-style minimal frosted hover scrim */}
+      <figcaption className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 bg-gradient-to-t from-[oklch(0.1_0_0_/_0.82)] via-[oklch(0.1_0_0_/_0.38)] to-transparent px-3 pt-10 pb-2.5 opacity-0 transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] group-focus-within:opacity-100 group-focus-within:delay-0 [@media(hover:none)]:opacity-100">
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-mono text-[12px] font-semibold text-[oklch(0.98_0_0)]">
+            {item.filename}
           </div>
-
-          <div className="flex shrink-0 items-center gap-1">
-            <span
-              aria-hidden="true"
-              className="inline-flex h-6.5 items-center gap-1 rounded-[var(--r-micro)] bg-primary px-2 text-[11px] font-semibold text-primary-foreground shadow-xs"
-            >
-              <RiEyeLine className="size-3" aria-hidden="true" />
-              <span>预览</span>
-            </span>
-            <MossTooltip content={`下载 ${item.filename}`}>
-              <a
-                href={item.download_url}
-                download={item.filename}
-                onClick={(e) => e.stopPropagation()}
-                aria-label={`下载 ${item.filename}`}
-                className="pointer-events-auto inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-[oklch(1_0_0_/_0.22)] bg-[oklch(0.15_0_0_/_0.65)] text-[oklch(0.98_0_0)] backdrop-blur-xs transition-colors hover:bg-[oklch(0.22_0_0_/_0.85)]"
-              >
-                <RiDownload2Line className="size-3.5" aria-hidden="true" />
-              </a>
-            </MossTooltip>
+          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-[oklch(0.9_0_0_/_0.84)] tabular-nums">
+            <span className="truncate font-sans">{item.channel}</span>
+            <span aria-hidden="true">·</span>
+            <span className="shrink-0">{formatBytes(item.size_bytes)}</span>
+            <span aria-hidden="true">·</span>
+            <span className="shrink-0">{formatStamp(item.created_at)}</span>
           </div>
         </div>
-      </div>
-    </article>
+
+        <MossTooltip content={`下载 ${item.filename}`}>
+          <a
+            href={item.download_url}
+            download={item.filename}
+            onClick={(e) => e.stopPropagation()}
+            aria-label={`下载 ${item.filename}`}
+            className="pointer-events-auto inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[oklch(1_0_0_/_0.22)] bg-[oklch(0.14_0_0_/_0.68)] text-[oklch(0.98_0_0)] backdrop-blur-md transition-colors hover:bg-[oklch(0.24_0_0_/_0.9)]"
+          >
+            <RiDownload2Line className="size-3.5" aria-hidden="true" />
+          </a>
+        </MossTooltip>
+      </figcaption>
+    </figure>
   )
 }
 
@@ -227,14 +214,13 @@ function MasonryDocumentCard({
     <article
       data-slot="deliverable-card"
       data-kind={kind}
-      className="group relative flex flex-col overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)] transition-[border-color,box-shadow] duration-150 hover:border-border-control hover:shadow-[var(--shadow-hover)]"
+      className="group relative flex flex-col overflow-hidden rounded-[14px] border border-border bg-card shadow-[var(--shadow-card)] transition-[border-color,box-shadow] duration-150 hover:border-border-control hover:shadow-[var(--shadow-hover)]"
     >
       <button
         type="button"
         onClick={onOpen}
         className="flex flex-1 cursor-pointer flex-col text-left after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40"
       >
-        {/* Type-Tinted Editorial Header */}
         <div
           className={[
             'flex items-center justify-between gap-2 border-b px-3.5 py-2.5',
@@ -257,17 +243,11 @@ function MasonryDocumentCard({
               {meta.label}
             </StatusPill>
           </div>
-          <div className="flex items-center gap-1.5">
-            <StatusPill tone="moss" size="xs">
-              已送达
-            </StatusPill>
-            <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-              {formatBytes(item.size_bytes)}
-            </span>
-          </div>
+          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+            {formatBytes(item.size_bytes)}
+          </span>
         </div>
 
-        {/* Clean Editorial Body */}
         <div className="space-y-2 p-3.5">
           <div className="break-words font-mono text-[13px] font-semibold leading-snug text-foreground">
             {item.filename}
@@ -275,13 +255,9 @@ function MasonryDocumentCard({
           <p className="m-0 line-clamp-5 text-xs leading-relaxed text-muted-foreground">
             {item.summary || '已完成交付并归档于本地 outbox/，点击打开全屏阅读与预览。'}
           </p>
-          {item.rel_path && (
-            <div className="truncate font-mono text-[10.5px] text-subtle">{item.rel_path}</div>
-          )}
         </div>
       </button>
 
-      {/* Footer Metadata & Actions */}
       <div className="flex items-center justify-between gap-2 border-t border-border bg-surface-stage/40 px-3.5 py-2 text-[11px] text-muted-foreground">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate font-medium text-foreground">{item.channel}</span>
@@ -291,31 +267,31 @@ function MasonryDocumentCard({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] group-focus-within:opacity-100 group-focus-within:delay-0 [@media(hover:none)]:opacity-100">
-          <span
-            aria-hidden="true"
-            className="pointer-events-none inline-flex h-6.5 items-center gap-1 rounded-[var(--r-micro)] border border-primary-border bg-primary-soft px-2 text-[11px] font-semibold text-primary-ink"
+        <MossTooltip content={`下载 ${item.filename}`}>
+          <a
+            href={item.download_url}
+            download={item.filename}
+            aria-label={`下载 ${item.filename}`}
+            className="relative z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-border-control hover:text-foreground"
           >
-            <RiEyeLine className="size-3" aria-hidden="true" />
-            <span>预览</span>
-          </span>
-          <MossTooltip content={`下载 ${item.filename}`}>
-            <a
-              href={item.download_url}
-              download={item.filename}
-              aria-label={`下载 ${item.filename}`}
-              className="relative z-10 inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card text-muted-foreground transition-colors hover:border-border-control hover:text-foreground"
-            >
-              <RiDownload2Line className="size-3.5" aria-hidden="true" />
-            </a>
-          </MossTooltip>
-        </div>
+            <RiDownload2Line className="size-3.5" aria-hidden="true" />
+          </a>
+        </MossTooltip>
       </div>
     </article>
   )
 }
 
 const isOutboxKindFilter = isOneOf<KindFilter>(['ALL', 'html', 'md', 'canvas', 'image'])
+const isGalleryDensity = isOneOf<GalleryDensity>(['comfortable', 'compact'])
+
+const FILTER_ORDER: ReadonlyArray<readonly [KindFilter, string]> = [
+  ['ALL', '全部'],
+  ['image', '图片'],
+  ['html', 'HTML'],
+  ['md', 'Markdown'],
+  ['canvas', 'Canvas'],
+]
 
 export function OutboxGallery({
   botName = 'Moss',
@@ -325,6 +301,11 @@ export function OutboxGallery({
   const [kindFilter, setKindFilter] = usePersistedState<KindFilter>('todos.gallery.kind', 'ALL', {
     validate: isOutboxKindFilter,
   })
+  const [density, setDensity] = usePersistedState<GalleryDensity>(
+    'todos.gallery.density',
+    'comfortable',
+    { validate: isGalleryDensity },
+  )
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
   const [columnCount, setColumnCount] = useState(3)
   const [aspectMap, setAspectMap] = useState<Record<string, number>>({})
@@ -342,12 +323,20 @@ export function OutboxGallery({
     return c
   }, [items])
 
+  // Only display non-empty type tabs (plus ALL and any actively selected filter) to avoid zero-count noise.
+  const visibleFilterTabs = useMemo(
+    () =>
+      FILTER_ORDER.filter(
+        ([val]) => val === 'ALL' || val === kindFilter || counts[val] > 0,
+      ),
+    [counts, kindFilter],
+  )
+
   const filtered = useMemo(() => {
     if (kindFilter === 'ALL') return items
     return items.filter((item) => normalizeKind(item.kind, item.filename) === kindFilter)
   }, [items, kindFilter])
 
-  // Reset pagination window whenever the active filter changes.
   useEffect(() => {
     setVisibleCount(PAGE_SIZE)
   }, [kindFilter])
@@ -358,12 +347,11 @@ export function OutboxGallery({
   )
   const remainingCount = Math.max(0, filtered.length - visibleItems.length)
 
-  // Track responsive column count via ResizeObserver.
   useEffect(() => {
     const el = gridRef.current
     if (!el) return
     const update = () => {
-      const nextCols = resolveColumnCount(el.getBoundingClientRect().width)
+      const nextCols = resolveColumnCount(el.getBoundingClientRect().width, density)
       setColumnCount((prev) => (prev === nextCols ? prev : nextCols))
     }
     update()
@@ -371,9 +359,8 @@ export function OutboxGallery({
     const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [filtered.length])
+  }, [filtered.length, density])
 
-  // Progressive infinite reveal via IntersectionObserver sentinel.
   useEffect(() => {
     if (remainingCount <= 0) return
     const sentinel = sentinelRef.current
@@ -398,17 +385,18 @@ export function OutboxGallery({
     })
   }, [])
 
-  // Shortest-column masonry bucketing preserving exact global index for Lightbox navigation.
+  // Shortest-column masonry waterfall preserving exact global index for Lightbox navigation.
+  const effectiveCols = Math.max(1, Math.min(columnCount, Math.max(2, visibleItems.length)))
   const masonryColumns = useMemo(() => {
     const cols: Array<
       Array<{ item: DeliverableItem; kind: Exclude<KindFilter, 'ALL'>; globalIndex: number }>
-    > = Array.from({ length: columnCount }, () => [])
-    const heights = new Array<number>(columnCount).fill(0)
+    > = Array.from({ length: effectiveCols }, () => [])
+    const heights = new Array<number>(effectiveCols).fill(0)
 
     visibleItems.forEach((item, idx) => {
       const kind = normalizeKind(item.kind, item.filename)
       let shortest = 0
-      for (let c = 1; c < columnCount; c++) {
+      for (let c = 1; c < effectiveCols; c++) {
         if (heights[c]! < heights[shortest]!) {
           shortest = c
         }
@@ -418,7 +406,7 @@ export function OutboxGallery({
     })
 
     return cols
-  }, [visibleItems, columnCount, aspectMap])
+  }, [visibleItems, effectiveCols, aspectMap])
 
   const lightboxItems: readonly LightboxItem[] = useMemo(
     () =>
@@ -451,12 +439,12 @@ export function OutboxGallery({
 
   if (loading && items.length === 0) {
     return (
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+      <div className="columns-1 gap-3 sm:columns-2 lg:columns-3 xl:columns-4">
         {Array.from({ length: 8 }).map((_, i) => (
           <div
             key={i}
             className={[
-              'larry-shimmer rounded-[var(--r-card)]',
+              'larry-shimmer mb-3 break-inside-avoid rounded-[14px]',
               i % 3 === 0 ? 'h-64' : i % 3 === 1 ? 'h-48' : 'h-56',
             ].join(' ')}
           />
@@ -466,38 +454,38 @@ export function OutboxGallery({
   }
 
   return (
-    <section className="space-y-4">
-      {/* Compact Filter Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--r-card)] border border-border bg-card px-3.5 py-2.5 shadow-[var(--shadow-card)]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              ['ALL', '全部成品'],
-              ['image', '图片'],
-              ['html', 'HTML'],
-              ['md', 'Markdown'],
-              ['canvas', 'Canvas'],
-            ] as const
-          ).map(([val, label]) => {
-            const active = kindFilter === val
-            const count = counts[val]
-            return (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setKindFilter(val)}
-                className={[
-                  'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
-                  active
-                    ? 'border-primary-border bg-primary-soft font-semibold text-primary-ink'
-                    : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary hover:text-foreground',
-                ].join(' ')}
-              >
-                <span>{label}</span>
-                <span className="font-mono text-[10.5px] opacity-80 tabular-nums">{count}</span>
-              </button>
-            )
-          })}
+    <section className="space-y-3.5">
+      {/* Minimal Borderless Photo-Album Control Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="成品类型筛选"
+            className="inline-flex items-center gap-0.5 rounded-full border border-border/80 bg-surface-stage/85 p-0.5"
+          >
+            {visibleFilterTabs.map(([val, label]) => {
+              const active = kindFilter === val
+              const count = counts[val]
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setKindFilter(val)}
+                  className={[
+                    'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs transition-colors',
+                    active
+                      ? 'bg-card font-semibold text-foreground shadow-[var(--shadow-sm)]'
+                      : 'font-medium text-muted-foreground hover:text-foreground',
+                  ].join(' ')}
+                >
+                  <span>{label}</span>
+                  <span className="font-mono text-[10.5px] text-subtle tabular-nums">{count}</span>
+                </button>
+              )
+            })}
+          </div>
 
           {kindFilter !== 'ALL' && (
             <MossTooltip content="重置筛选">
@@ -505,7 +493,7 @@ export function OutboxGallery({
                 type="button"
                 aria-label="重置筛选"
                 onClick={() => setKindFilter('ALL')}
-                className="inline-flex size-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
               >
                 <RiCloseLine className="size-3.5" aria-hidden="true" />
               </button>
@@ -513,12 +501,53 @@ export function OutboxGallery({
           )}
         </div>
 
-        <span className="font-mono text-xs text-muted-foreground tabular-nums">
-          已展示 {visibleItems.length} / {filtered.length} 份成品
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
+            {filtered.length} 份成品
+          </span>
+
+          <div
+            role="group"
+            aria-label="瀑布流密度"
+            className="inline-flex items-center rounded-full border border-border/80 bg-surface-stage/85 p-0.5"
+          >
+            <MossTooltip content="舒适视图">
+              <button
+                type="button"
+                aria-label="舒适视图"
+                aria-pressed={density === 'comfortable'}
+                onClick={() => setDensity('comfortable')}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-full transition-colors',
+                  density === 'comfortable'
+                    ? 'bg-card text-foreground shadow-[var(--shadow-sm)]'
+                    : 'text-muted-foreground hover:text-foreground',
+                ].join(' ')}
+              >
+                <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+            <MossTooltip content="紧凑瀑布流">
+              <button
+                type="button"
+                aria-label="紧凑瀑布流"
+                aria-pressed={density === 'compact'}
+                onClick={() => setDensity('compact')}
+                className={[
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-full transition-colors',
+                  density === 'compact'
+                    ? 'bg-card text-foreground shadow-[var(--shadow-sm)]'
+                    : 'text-muted-foreground hover:text-foreground',
+                ].join(' ')}
+              >
+                <RiGridLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+          </div>
+        </div>
       </div>
 
-      {/* Empty State or Masonry Waterfall */}
+      {/* Empty State or True Photo-Album Masonry Waterfall */}
       {filtered.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
           <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
@@ -530,7 +559,7 @@ export function OutboxGallery({
           <p className="mt-1.5 mb-0 max-w-md text-xs leading-relaxed text-muted-foreground">
             {items.length === 0
               ? `${botName} 在私聊或频道交付的高清图表、HTML 报告、Markdown 附件与 Canvas 会自动归档在 outbox/ 目录并按瀑布流呈现于此。`
-              : '可以切换其他类型筛选，或回到全部成品列表查看。'}
+              : '可以切换其他类型筛选，或回到全部成品查看。'}
           </p>
           {kindFilter !== 'ALL' && (
             <button
@@ -548,10 +577,20 @@ export function OutboxGallery({
           <div
             ref={gridRef}
             data-slot="outbox-masonry"
-            className="flex items-start gap-3.5"
+            className={
+              density === 'compact'
+                ? 'flex items-start gap-2.5'
+                : 'flex items-start gap-3.5'
+            }
           >
             {masonryColumns.map((col, colIdx) => (
-              <div key={colIdx} className="flex min-w-0 flex-1 flex-col gap-3.5">
+              <div
+                key={colIdx}
+                className={[
+                  'flex min-w-0 flex-1 flex-col',
+                  density === 'compact' ? 'gap-2.5' : 'gap-3.5',
+                ].join(' ')}
+              >
                 {col.map(({ item, kind, globalIndex }) =>
                   kind === 'image' ? (
                     <MasonryImageCard
@@ -574,28 +613,21 @@ export function OutboxGallery({
             ))}
           </div>
 
-          {/* Progressive Lazy Pagination Sentinel + Fallback Trigger */}
-          <div className="flex flex-col items-center gap-2 pt-2">
-            {remainingCount > 0 ? (
-              <>
-                <div ref={sentinelRef} aria-hidden="true" className="h-2 w-full" />
-                <button
-                  type="button"
-                  onClick={() =>
-                    setVisibleCount((prev) => Math.min(filtered.length, prev + PAGE_SIZE))
-                  }
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-4 text-xs font-semibold text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-                >
-                  <RiAddLine className="size-3.5" aria-hidden="true" />
-                  <span>加载更多（剩余 {remainingCount} 项）</span>
-                </button>
-              </>
-            ) : (
-              <span className="font-mono text-[11px] text-subtle tabular-nums">
-                已展示全部 {filtered.length} 份成品
-              </span>
-            )}
-          </div>
+          {remainingCount > 0 && (
+            <div className="flex flex-col items-center gap-2 pt-2">
+              <div ref={sentinelRef} aria-hidden="true" className="h-2 w-full" />
+              <button
+                type="button"
+                onClick={() =>
+                  setVisibleCount((prev) => Math.min(filtered.length, prev + PAGE_SIZE))
+                }
+                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card px-4 text-xs font-semibold text-foreground shadow-[var(--shadow-sm)] transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiAddLine className="size-3.5" aria-hidden="true" />
+                <span>加载更多（剩余 {remainingCount} 项）</span>
+              </button>
+            </div>
+          )}
         </>
       )}
 

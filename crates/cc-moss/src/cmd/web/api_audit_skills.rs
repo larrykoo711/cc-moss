@@ -431,6 +431,19 @@ pub fn handle_audit(ctx: &WebContext, query: &str) -> WebResponse {
     }))
 }
 
+/// `GET /api/v1/audit/:id` — fetch a single sanitized audit row by ID for in-place detail drawers.
+pub fn handle_audit_detail(ctx: &WebContext, id: &str) -> WebResponse {
+    let event_id = id.trim();
+    if event_id.is_empty() || event_id.len() > 128 || event_id.chars().any(char::is_control) {
+        return ctx.json_error(400, "invalid_event_id", "审计事件 ID 无效");
+    }
+    let (rows, _) = collect_audit_rows(ctx);
+    match rows.into_iter().find(|r| r.id == event_id) {
+        Some(row) => ctx.json_ok(row.to_json()),
+        None => ctx.json_error(404, "not_found", &format!("未找到审计事件 `{event_id}`")),
+    }
+}
+
 /// `GET /api/v1/audit/board?range=24h|7d|30d`
 pub fn handle_audit_board(ctx: &WebContext, query: &str) -> WebResponse {
     let range = match url_query_param(query, "range").as_deref() {

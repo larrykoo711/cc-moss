@@ -18,7 +18,7 @@ import {
   RiTimeFill,
   RiTimeLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bar,
   BarChart,
@@ -48,14 +48,16 @@ import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
 import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
 import { api } from '../../lib/api'
 import { notify } from '../../lib/notify'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import type {
+  AuditRow,
   OverviewClone,
   OverviewRecentAudit,
   OverviewResponse,
   OverviewSignal,
   SignalHealth,
 } from '../../lib/types'
-import { planeDisplayLabel } from '../Audit/AuditDetailSheet'
+import { AuditDetailSheet, planeDisplayLabel } from '../Audit/AuditDetailSheet'
 import { MossSignalMap } from './MossSignalMap'
 
 export interface OverviewPageProps {
@@ -226,6 +228,29 @@ function AuditStatusGlyph({ result, label }: Readonly<{ result: string; label: s
   )
 }
 
+function buildOptimisticAuditRow(item: OverviewRecentAudit): AuditRow {
+  return {
+    id: item.id,
+    at: item.at,
+    actor: planeDisplayLabel(item.plane),
+    actor_type: '',
+    plane: item.plane,
+    severity:
+      item.result === 'denied' ? 'high' : item.result === 'slack_pending' ? 'warn' : 'info',
+    category: 'security',
+    category_label: '安全动态',
+    action: item.title,
+    target: '—',
+    result: item.result,
+    result_label: item.result_label,
+    channel: planeDisplayLabel(item.plane),
+    slot: '—',
+    explanation: '正在加载完整审计上下文…',
+    kv: [],
+    raw: { id: item.id, at: item.at, plane: item.plane, title: item.title, result: item.result },
+  }
+}
+
 export function OverviewPage({
   data,
   loading,
@@ -239,6 +264,13 @@ export function OverviewPage({
   useDashboardRefresh(() => onRefresh(), { mode: 'auto', label: '刷新运行概览' })
 
   const [selectedStation, setSelectedStation] = useState<OverviewSignal | null>(null)
+  const [selectedAuditRow, setSelectedAuditRow] = useState<AuditRow | null>(null)
+  const auditRowCacheRef = useRef<Map<string, AuditRow>>(new Map())
+  const auditFetchAbortRef = useRef<AbortController | null>(null)
+  const diagnoseCooldown = useActionCooldown(
+    `overview-diagnose:${selectedStation?.id ?? 'none'}`,
+    45,
+  )
   const [trendHoveredIndex, setTrendHoveredIndex] = useState<number | null>(null)
   const [hoveredSeries, setHoveredSeries] = useState<TrendSeriesKey | null>(null)
   const [pinnedSeries, setPinnedSeries] = useState<TrendSeriesKey | null>(null)
@@ -277,9 +309,38 @@ export function OverviewPage({
     }))
   }, [data?.rhythm_24h])
 
+  useEffect(() => {
+    return () => {
+      auditFetchAbortRef.current?.abort()
+    }
+  }, [])
+
+  const handleOpenAuditInline = useCallback((item: OverviewRecentAudit) => {
+    const cached = auditRowCacheRef.current.get(item.id)
+    if (cached) {
+      setSelectedAuditRow(cached)
+      return
+    }
+    setSelectedAuditRow(buildOptimisticAuditRow(item))
+    auditFetchAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    auditFetchAbortRef.current = ctrl
+    void api
+      .getAuditById(item.id, ctrl.signal)
+      .then((full) => {
+        if (ctrl.signal.aborted || !full) return
+        auditRowCacheRef.current.set(item.id, full)
+        setSelectedAuditRow((curr) => (curr && curr.id === item.id ? full : curr))
+      })
+      .catch(() => {
+        // Keep optimistic summary row if full fetch is unavailable.
+      })
+  }, [])
+
   const handleDiagnoseStation = useCallback(async (station: OverviewSignal) => {
     try {
       const res = await api.dispatchOverviewDiagnose(station.id, station.name)
+      diagnoseCooldown.trigger()
       notify.success(`已派发「${station.name}」诊断任务`, {
         description: res.message || `已交由 ${res.bot_name || '分身'} 检查节点状态并回报结论`,
       })
@@ -289,7 +350,7 @@ export function OverviewPage({
       })
       throw err
     }
-  }, [])
+  }, [diagnoseCooldown])
 
   if (error && !data) {
     return (
@@ -694,33 +755,37 @@ export function OverviewPage({
                 </StatusPill>
               </div>
 
-              <div className="divide-y divide-border">
+              <div>
                 {data.clones.map((clone) => (
-                  <button
+                  <div
                     key={clone.slot}
-                    type="button"
-                    onClick={() => {
-                      const target =
-                        data.signals.find((s) =>
-                          clone.agent === 'channel' ? s.id === 'plane-b' : s.id === 'plane-c',
-                        ) ?? data.signals[0]
-                      if (target) setSelectedStation(target)
-                    }}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-1.5 py-2.5 text-left transition-colors hover:bg-primary-soft/70"
+                    className="border-b border-border/70 py-1 first:pt-0 last:border-b-0 last:pb-0"
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <AgentIcon agent={clone.agent} size="sm" />
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-[13px] font-semibold text-foreground">
-                          {clone.slot}
-                        </div>
-                        <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
-                          {clone.subtitle}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target =
+                          data.signals.find((s) =>
+                            clone.agent === 'channel' ? s.id === 'plane-b' : s.id === 'plane-c',
+                          ) ?? data.signals[0]
+                        if (target) setSelectedStation(target)
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-2 py-2 text-left transition-colors hover:bg-primary-soft/70"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <AgentIcon agent={clone.agent} size="sm" />
+                        <div className="min-w-0">
+                          <div className="truncate font-mono text-[13px] font-semibold text-foreground">
+                            {clone.slot}
+                          </div>
+                          <div className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                            {clone.subtitle}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <CloneStatusGlyph status={clone.status} label={clone.status_label} />
-                  </button>
+                      <CloneStatusGlyph status={clone.status} label={clone.status_label} />
+                    </button>
+                  </div>
                 ))}
               </div>
             </div>
@@ -866,29 +931,34 @@ export function OverviewPage({
               </button>
             </div>
 
-            <div className="divide-y divide-border">
+            <div>
               {data.recent_audit.length === 0 ? (
                 <div className="py-5 text-center text-xs text-muted-foreground">
                   近期无安全事件
                 </div>
               ) : (
                 data.recent_audit.map((item) => (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
-                    onClick={() => onNavigate(`/audit?id=${encodeURIComponent(item.id)}`)}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-1.5 py-2.5 text-left transition-colors hover:bg-primary-soft/70"
+                    className="border-b border-border/70 py-1 first:pt-0 last:border-b-0 last:pb-0"
                   >
-                    <div className="min-w-0">
-                      <div className="truncate text-[12.5px] font-semibold text-foreground">
-                        {item.title}
+                    <button
+                      type="button"
+                      data-slot="overview-audit-row"
+                      onClick={() => handleOpenAuditInline(item)}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-2 py-2 text-left transition-colors hover:bg-primary-soft/70"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-semibold text-foreground">
+                          {item.title}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {item.at} · {planeDisplayLabel(item.plane)}
+                        </div>
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {item.at} · {planeDisplayLabel(item.plane)}
-                      </div>
-                    </div>
-                    <AuditStatusGlyph result={item.result} label={item.result_label} />
-                  </button>
+                      <AuditStatusGlyph result={item.result} label={item.result_label} />
+                    </button>
+                  </div>
                 ))
               )}
             </div>
@@ -911,33 +981,37 @@ export function OverviewPage({
               </button>
             </div>
 
-            <div className="divide-y divide-border">
+            <div>
               {data.recent_deliverables.length === 0 ? (
                 <div className="py-5 text-center text-xs text-muted-foreground">
                   今日尚无新交付成品
                 </div>
               ) : (
                 data.recent_deliverables.map((del) => (
-                  <button
+                  <div
                     key={del.id}
-                    type="button"
-                    onClick={() => onNavigate('/todos?view=gallery')}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-1.5 py-2.5 text-left transition-colors hover:bg-primary-soft/70"
+                    className="border-b border-border/70 py-1 first:pt-0 last:border-b-0 last:pb-0"
                   >
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-[12.5px] font-semibold text-foreground">
-                        {del.name}
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('/todos?view=gallery')}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-2 py-2 text-left transition-colors hover:bg-primary-soft/70"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[12.5px] font-semibold text-foreground">
+                          {del.name}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          {del.at} · {del.summary}
+                        </div>
                       </div>
-                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                        {del.at} · {del.summary}
-                      </div>
-                    </div>
-                    <MossTooltip content="已送达">
-                      <span aria-label="已送达" className="inline-flex shrink-0 text-moss">
-                        <RiCheckboxCircleFill className="size-4" aria-hidden="true" />
-                      </span>
-                    </MossTooltip>
-                  </button>
+                      <MossTooltip content="已送达">
+                        <span aria-label="已送达" className="inline-flex shrink-0 text-moss">
+                          <RiCheckboxCircleFill className="size-4" aria-hidden="true" />
+                        </span>
+                      </MossTooltip>
+                    </button>
+                  </div>
                 ))
               )}
             </div>
@@ -984,15 +1058,20 @@ export function OverviewPage({
                   <button
                     type="button"
                     data-slot="station-diagnose-btn"
+                    disabled={diagnoseCooldown.active}
                     className={[
-                      'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors',
+                      'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
                       stationIsAlert
                         ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
                         : 'border border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
                     ].join(' ')}
                   >
                     <RiStethoscopeLine className="size-3.5" aria-hidden="true" />
-                    <span>让分身诊断此节点</span>
+                    <span className="font-mono tabular-nums">
+                      {diagnoseCooldown.active
+                        ? `已派发 ${diagnoseCooldown.remainingSec}s`
+                        : '让分身诊断此节点'}
+                    </span>
                   </button>
                 }
               />
@@ -1135,7 +1214,7 @@ export function OverviewPage({
                         type="button"
                         onClick={() => {
                           setSelectedStation(null)
-                          onNavigate(`/audit?id=${encodeURIComponent(item.id)}`)
+                          handleOpenAuditInline(item)
                         }}
                         className="flex w-full cursor-pointer items-center justify-between gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-primary-soft/60"
                       >
@@ -1157,6 +1236,22 @@ export function OverviewPage({
           </div>
         )}
       </DetailSheet>
+      {/* In-place AuditDetailSheet opened directly from Overview with zero route flash */}
+      <AuditDetailSheet
+        row={selectedAuditRow}
+        open={selectedAuditRow !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedAuditRow(null)
+        }}
+        liveRemainingSec={
+          selectedAuditRow?.result === 'slack_pending' ? stepUpSec : undefined
+        }
+        onOpenFullAudit={() => {
+          const targetId = selectedAuditRow?.id
+          setSelectedAuditRow(null)
+          onNavigate(targetId ? `/audit?id=${encodeURIComponent(targetId)}` : '/audit')
+        }}
+      />
     </div>
   )
 }

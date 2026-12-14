@@ -8,10 +8,6 @@ import {
 } from '@remixicon/react'
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import Lightbox, { type GenericSlide, type Slide, type SlideImage } from 'yet-another-react-lightbox'
-import Captions from 'yet-another-react-lightbox/plugins/captions'
-import 'yet-another-react-lightbox/plugins/captions.css'
-import Counter from 'yet-another-react-lightbox/plugins/counter'
-import 'yet-another-react-lightbox/plugins/counter.css'
 import Fullscreen from 'yet-another-react-lightbox/plugins/fullscreen'
 import Thumbnails from 'yet-another-react-lightbox/plugins/thumbnails'
 import 'yet-another-react-lightbox/plugins/thumbnails.css'
@@ -407,41 +403,35 @@ function DocumentThumbnailTile({
 
 const LIGHTBOX_ROOT_VARS = {
   '--yarl__portal_zindex': 60,
-  '--yarl__color_backdrop': 'oklch(0.14 0.008 260 / 0.88)',
-  '--yarl__container_background_color': 'oklch(0.14 0.008 260 / 0.88)',
-  '--yarl__color_button': 'oklch(0.95 0 0 / 0.84)',
+  '--yarl__color_backdrop': 'oklch(0.11 0.006 260 / 0.92)',
+  '--yarl__container_background_color': 'oklch(0.11 0.006 260 / 0.92)',
+  '--yarl__color_button': 'oklch(0.95 0 0 / 0.86)',
   '--yarl__color_button_active': 'oklch(1 0 0)',
-  '--yarl__color_button_disabled': 'oklch(0.95 0 0 / 0.35)',
-  '--yarl__thumbnails_container_background_color': 'oklch(0.11 0.008 260 / 0.92)',
-  '--yarl__thumbnails_thumbnail_background': 'var(--card)',
-  '--yarl__thumbnails_thumbnail_border_color': 'oklch(1 0 0 / 0.16)',
+  '--yarl__color_button_disabled': 'oklch(0.95 0 0 / 0.28)',
+  '--yarl__thumbnails_container_background_color': 'oklch(0.09 0.006 260 / 0.92)',
+  '--yarl__thumbnails_thumbnail_background': 'oklch(0.18 0.006 260)',
+  '--yarl__thumbnails_thumbnail_border_color': 'oklch(1 0 0 / 0.14)',
   '--yarl__thumbnails_thumbnail_active_border_color': 'var(--primary)',
-  '--yarl__captions_title_color': 'oklch(0.98 0 0)',
-  '--yarl__captions_description_color': 'oklch(0.86 0 0 / 0.88)',
-  '--yarl__captions_container_background':
-    'linear-gradient(180deg, transparent 0%, oklch(0.11 0.008 260 / 0.78) 100%)',
+  '--yarl__thumbnails_vignette_size': '0px',
 } as CSSProperties & Record<`--yarl__${string}`, string | number>
 
 const LIGHTBOX_LABELS = {
   Previous: '上一项',
   Next: '下一项',
-  Close: '关闭灯箱预览',
+  Close: '关闭预览',
   Lightbox: '媒体灯箱预览',
   'Photo gallery': '媒体画廊',
   'Zoom in': '放大',
   'Zoom out': '缩小',
   'Enter Fullscreen': '全屏',
   'Exit Fullscreen': '退出全屏',
-  'Show thumbnails': '显示缩略图条',
-  'Hide thumbnails': '隐藏缩略图条',
-  'Show captions': '显示说明',
-  'Hide captions': '隐藏说明',
 }
 
 /**
  * Full-featured media lightbox powered by `yet-another-react-lightbox`:
+ * - Strictly finite carousel (`finite: true`): zero infinite wraparound and exact 1:1 thumbnail count
  * - Smooth focal wheel / pinch / double-click zoom (`maxZoomPixelRatio: 4`, `scrollToZoom: true`)
- * - Bottom thumbnail strip, fullscreen toggle, slide counter, captions, and toolbar download button
+ * - Non-overlapping top-left frosted filename + counter pill and bottom metadata strip
  * - Custom `render.slide` for strictly sandboxed HTML (`sandbox=""`), Markdown paper reader (`MarkdownView`),
  *   monospace text/log reader, and downloadable binary metadata card
  */
@@ -465,7 +455,6 @@ export function MediaLightbox({
     () =>
       items.map((item) => {
         const kind = detectLightboxKind(item)
-        const description = buildDescriptionLine(item)
         if (kind === 'image') {
           const imgSlide: SlideImage = {
             type: 'image',
@@ -473,8 +462,6 @@ export function MediaLightbox({
             alt: item.filename,
             ...(item.width && item.width > 0 ? { width: item.width } : {}),
             ...(item.height && item.height > 0 ? { height: item.height } : {}),
-            title: item.filename,
-            description,
           }
           return imgSlide
         }
@@ -482,8 +469,6 @@ export function MediaLightbox({
           type: 'document',
           mossItem: item,
           mossKind: kind,
-          title: item.filename,
-          description,
         }
         return docSlide
       }),
@@ -495,6 +480,8 @@ export function MediaLightbox({
   }
 
   const downloadHref = current.downloadUrl ?? current.url
+  const currentMeta = buildDescriptionLine(current)
+  const showThumbs = items.length > 1
 
   return (
     <Lightbox
@@ -502,7 +489,7 @@ export function MediaLightbox({
       close={() => onOpenChange(false)}
       index={safeIndex}
       slides={slides}
-      plugins={[Zoom, Thumbnails, Fullscreen, Counter, Captions]}
+      plugins={[Zoom, Thumbnails, Fullscreen]}
       labels={LIGHTBOX_LABELS}
       styles={{ root: LIGHTBOX_ROOT_VARS }}
       controller={{
@@ -510,8 +497,8 @@ export function MediaLightbox({
         closeOnEscape: true,
       }}
       carousel={{
-        finite: items.length <= 1,
-        padding: '28px',
+        finite: true,
+        padding: '52px',
       }}
       zoom={{
         maxZoomPixelRatio: 4,
@@ -521,24 +508,14 @@ export function MediaLightbox({
       }}
       thumbnails={{
         position: 'bottom',
-        width: 88,
-        height: 58,
-        border: 1,
-        borderRadius: 8,
-        padding: 2,
+        width: 76,
+        height: 50,
+        border: 2,
+        borderRadius: 10,
+        padding: 0,
         gap: 10,
-        showToggle: true,
-        hidden: items.length <= 1,
-      }}
-      counter={{
-        container: {
-          style: { top: 12, left: 16, bottom: 'unset' },
-        },
-      }}
-      captions={{
-        showToggle: true,
-        descriptionTextAlign: 'start',
-        descriptionMaxLines: 2,
+        showToggle: false,
+        hidden: !showThumbs,
       }}
       toolbar={{
         buttons: [
@@ -562,6 +539,35 @@ export function MediaLightbox({
         },
       }}
       render={{
+        controls: () => (
+          <>
+            {/* Top-left frosted header pill: crisp counter + filename (zero overlap) */}
+            <div
+              data-slot="lightbox-header-pill"
+              className="pointer-events-none fixed top-3.5 left-4 z-10 flex max-w-[min(56vw,440px)] items-center gap-2 rounded-full border border-[oklch(1_0_0_/_0.14)] bg-[oklch(0.14_0.008_260_/_0.78)] px-3 py-1.5 text-xs text-[oklch(0.98_0_0)] shadow-md backdrop-blur-md"
+            >
+              <span className="shrink-0 rounded-full bg-[oklch(1_0_0_/_0.14)] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
+                {safeIndex + 1} / {items.length}
+              </span>
+              <span className="truncate font-mono text-[12px] font-medium">
+                {current.filename}
+              </span>
+            </div>
+
+            {/* Bottom floating frosted caption pill (clears thumbnail dock cleanly) */}
+            {currentMeta && (
+              <div
+                data-slot="lightbox-caption-pill"
+                className={[
+                  'pointer-events-none fixed left-1/2 z-10 max-w-[min(90vw,680px)] -translate-x-1/2 truncate rounded-full border border-[oklch(1_0_0_/_0.12)] bg-[oklch(0.13_0.008_260_/_0.78)] px-3.5 py-1.5 font-mono text-[11.5px] text-[oklch(0.92_0_0_/_0.9)] shadow-md backdrop-blur-md',
+                  showThumbs ? 'bottom-[82px]' : 'bottom-5',
+                ].join(' ')}
+              >
+                {currentMeta}
+              </div>
+            )}
+          </>
+        ),
         slide: ({ slide }) => {
           if (slide.type === 'document') {
             return <DocumentSlideStage item={slide.mossItem} kind={slide.mossKind} />

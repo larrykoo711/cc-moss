@@ -62,6 +62,8 @@ export const CHART_TOOLTIP_MOTION = {
   animationDuration: 180,
   animationEasing: 'ease-out',
   useTranslate3d: true,
+  allowEscapeViewBox: { x: false, y: true },
+  wrapperStyle: { zIndex: 40, pointerEvents: 'none' },
 } as const
 
 /** Stable empty tooltip element for sparklines that render hover readouts in the card header/footer. */
@@ -152,7 +154,7 @@ export function ChartTooltipCard({
   return (
     <div
       data-slot="chart-tooltip"
-      className={`larry-chart-tooltip pointer-events-none min-w-[152px] rounded-[var(--r-popover,12px)] border border-border/85 bg-popover/94 px-3 py-2 text-xs text-popover-foreground shadow-lg backdrop-blur-md ${className ?? ''}`}
+      className={`larry-chart-tooltip pointer-events-none min-w-[164px] max-w-[260px] rounded-[var(--r-popover,12px)] border border-border/85 bg-popover/94 px-3 py-2 text-xs text-popover-foreground shadow-lg backdrop-blur-md ${className ?? ''}`}
     >
       {title !== undefined && title !== '' && (
         <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-border/60 pb-1">
@@ -169,7 +171,7 @@ export function ChartTooltipCard({
             className="flex items-center justify-between gap-4 transition-opacity duration-150"
             style={{ opacity: row.dimmed ? 0.42 : 1 }}
           >
-            <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
               {row.color && (
                 <span
                   aria-hidden

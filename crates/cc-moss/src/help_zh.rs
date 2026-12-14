@@ -308,6 +308,11 @@ const TEXT: &[(&str, &str, &str)] = &[
         "",
         "停掉守护进程；在你再次 start 之前一直不启动，重新登录也不会",
     ),
+    (
+        "daemon restart",
+        "",
+        "由 launchd 平滑重启守护进程（不中断正在运行的 Moss 与伴随会话）",
+    ),
     ("daemon status", "", "守护进程在不在运行、跑了多久、是哪个版本"),
     ("daemon status", "json", "机器可读的输出（schema 1）"),
     ("moss", "", "Moss：cc-moss 替你一直开着的那个会话，在这里打开或关掉"),
