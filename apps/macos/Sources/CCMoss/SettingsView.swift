@@ -70,8 +70,8 @@ struct SettingsView: View {
         /// Words that find this section from the search field.
         var keywords: [String] {
             switch self {
-            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session agent default claude antigravity agy bypass permission skill skills assistant workspace folder directory terminal ghostty rex iterm wezterm kitty alacritty",
-                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 助手 默认 claude antigravity agy bypass 权限 放手 技能 内置技能 助手技能 工作区 目录 文件夹 终端 ghostty rex iterm wezterm kitty alacritty")]
+            case .general: [title, L.t("login startup language english chinese appearance theme light dark mode new session agent default effort reasoning claude antigravity agy bypass permission skill skills assistant workspace folder directory terminal ghostty rex iterm wezterm kitty alacritty",
+                                       "开机 登录 启动 语言 中文 英文 english 外观 主题 浅色 深色 暗色 theme 新会话 助手 默认 推理 强度 effort claude antigravity agy bypass 权限 放手 技能 内置技能 助手技能 工作区 目录 文件夹 终端 ghostty rex iterm wezterm kitty alacritty")]
             case .menuBar: [title, L.t("icon number count motion animation cpu", "图标 数字 数量 动态 动画 cpu 状态栏")]
             case .mo: [title, "Mo", L.t("pet desktop companion size interaction quiet everyday active voice speech speak sound chime read aloud",
                                        "宠物 桌面 小伙伴 大小 互动 安静 日常 积极 声音 语音 说话 朗读 播报 提示音 voice")]
@@ -408,7 +408,7 @@ struct CardRow<Control: View>: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14))
-                    if let detail {
+                    if let detail, !detail.isEmpty {
                         Text(detail)
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.caption)
@@ -549,8 +549,7 @@ struct GeneralSettings: View {
         SettingsCard(title: L.t("Startup", "启动")) {
             CardRow(
                 title: L.t("Open at login", "开机自动打开"),
-                detail: loginError ?? L.t("Starts with your Mac, so you don't have to remember.",
-                                         "开机后自己出来，不用你记着。"),
+                detail: loginError,
                 divider: false
             ) {
                 Toggle("", isOn: $openAtLogin)
@@ -566,8 +565,7 @@ struct GeneralSettings: View {
         SettingsCard(title: L.t("Interface", "外观与语言")) {
             CardRow(
                 title: L.t("Language", "语言"),
-                detail: languageError ?? L.t("Follow your Mac, or pick one. The terminal follows too.",
-                                             "跟随系统，也可以固定成中文或英文。"),
+                detail: languageError,
                 divider: true
             ) {
                 SlidingPicker(selection: $language, options: [
@@ -579,8 +577,7 @@ struct GeneralSettings: View {
             }
             CardRow(
                 title: L.t("Appearance", "外观"),
-                detail: L.t("Follow your Mac, or keep it light or dark.",
-                            "跟随系统，也可以固定成浅色或深色。"),
+                detail: nil,
                 divider: false
             ) {
                 SlidingPicker(selection: $appearance, options: [
@@ -596,8 +593,7 @@ struct GeneralSettings: View {
         SettingsCard(title: L.t("New Sessions", "新会话")) {
             CardRow(
                 title: L.t("Default agent", "新会话默认用"),
-                detail: defaultAgentError ?? L.t("Which assistant new sessions start with.",
-                                                 "新建会话时默认启动的助手。"),
+                detail: defaultAgentError,
                 divider: true
             ) {
                 AgentSlidingSwitch(
@@ -609,23 +605,22 @@ struct GeneralSettings: View {
                 )
             }
             CardRow(
-                title: L.t("Reasoning effort", "默认推理强度 (Effort)"),
-                detail: defaultEffortError ?? L.t("Default --effort level passed to Claude / AGY new sessions.",
-                                                  "新建 Claude / AGY 会话时默认传入的 --effort 档位。"),
+                title: L.t("Reasoning effort", "默认推理强度"),
+                detail: defaultEffortError,
                 divider: true
             ) {
                 SlidingPicker(
                     selection: Binding(
                         get: { model.defaultEffort.rawValue },
-                        set: { setDefaultEffort(SessionEffort(rawValue: $0) ?? .auto) }
+                        set: { setDefaultEffort(SessionEffort(rawValue: $0) ?? .medium) }
                     ),
                     options: SessionEffort.allCases.map { ($0.rawValue, $0.label()) }
                 )
             }
             CardRow(
                 title: L.t("Let it work on its own", "直接放手干"),
-                detail: bypassError ?? L.t("New sessions don't stop to ask for permission (bypass).",
-                                           "新会话不再逐条问你权限（bypass）。"),
+                detail: bypassError ?? L.t("Skips per-action permission prompts.",
+                                           "免逐条确认权限。"),
                 divider: true
             ) {
                 Toggle("", isOn: $bypass)
@@ -751,7 +746,7 @@ private struct ToolkitSkillRow: View {
     var body: some View {
         CardRow(
             title: ToolkitSkillStatus.rowTitle(),
-            detail: updateError ?? ToolkitSkillStatus.rowDetail(),
+            detail: updateError,
             divider: false
         ) {
             control
@@ -875,7 +870,7 @@ struct ProgramRow: View {
         CardRow(
             title: L.t("cc-moss in Terminal", "终端里的 cc-moss"),
             detail: model.cliPath.map { Grouping.tilde($0, home: NSHomeDirectory()) }
-                ?? L.t("Not found yet. Use Choose… to point to it.", "还没找到，点「选择…」指一下位置。"),
+                ?? L.t("Not found. Choose its location.", "还没找到，点击「选择…」指定。"),
             divider: false
         ) {
             HStack(spacing: 8) {
@@ -987,8 +982,8 @@ struct AboutSettings: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("cc-moss")
                     .font(.system(size: 26, weight: .semibold))
-                Text(L.t("Recoverable Claude Code and Antigravity sessions in tmux.",
-                         "崩溃也不怕：可恢复的 Claude Code 与 Antigravity 会话，住在 tmux 里。"))
+                Text(L.t("Recoverable Claude Code and Antigravity sessions.",
+                         "崩溃也不怕，可恢复的 Claude Code 与 Antigravity 会话。"))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -1023,21 +1018,21 @@ struct AboutSettings: View {
         switch VersionMatch.of(app: model.version, cli: cli) {
         case .cliOlder:
             CardRow(
-                title: L.t("Command line is older than the app", "命令行版本比 App 旧"),
-                detail: L.t("App is \(model.version) while CLI is \(cli). Run cc-moss update to align them.",
-                            "App 为 \(model.version)，命令行为 \(cli)。点一下即可同步升级。")
+                title: L.t("Terminal tool is older than the app", "终端组件比 App 旧"),
+                detail: L.t("App \(model.version) · Terminal \(cli)",
+                            "App \(model.version) · 终端组件 \(cli)")
             ) {
-                SoftButton(title: aligning ? L.t("Updating…", "正在升级…") : L.t("Update Command Line", "升级命令行"),
+                SoftButton(title: aligning ? L.t("Updating…", "正在升级…") : L.t("Update Terminal Tool", "升级终端组件"),
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.cliOlder) }
                     .disabled(aligning)
             }
         case .appOlder:
             CardRow(
-                title: L.t("App is older than the command line", "App 版本比命令行旧"),
-                detail: L.t("CLI is \(cli) while App is \(model.version). Updates the app and reopens.",
-                            "命令行为 \(cli)，App 为 \(model.version)。点一下换成新版并重新打开。")
+                title: L.t("App is older than the terminal tool", "App 比终端组件旧"),
+                detail: L.t("Terminal \(cli) · App \(model.version)",
+                            "终端组件 \(cli) · App \(model.version)")
             ) {
-                SoftButton(title: aligning ? L.t("Updating…", "正在更新…") : L.t("Update the App", "更新 App"),
+                SoftButton(title: aligning ? L.t("Updating…", "正在更新…") : L.t("Update App", "更新 App"),
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.appOlder) }
                     .disabled(aligning)
             }
@@ -1065,23 +1060,23 @@ struct AboutSettings: View {
 
     private var updateTitle: String {
         switch update {
-        case .idle: L.t("Check for a new version", "看看有没有新版本")
+        case .idle: L.t("Software updates", "检查更新")
         case .checking: L.t("Checking…", "正在检查…")
-        case .current: L.t("You're up to date", "已经是最新版本")
-        case .available(let info): L.t("cc-moss \(info.latest) is out", "cc-moss \(info.latest) 发布了")
-        case .failed: L.t("Couldn't check", "这次没查成")
+        case .current: L.t("Up to date", "已是最新版本")
+        case .available(let info): L.t("cc-moss \(info.latest) is available", "新版本 \(info.latest) 可用")
+        case .failed: L.t("Couldn't check", "检查失败")
         }
     }
 
     private var updateDetail: String? {
         if let problem { return problem }
         switch update {
-        case .idle: return L.t("It also checks once a day on its own.", "它每天也会自己查一次。")
+        case .idle: return L.t("Checks automatically once a day.", "每天自动检查一次。")
         case .checking: return nil
-        case .current(let v): return L.t("\(v) is the latest release.", "\(v) 就是最新的。")
+        case .current(let v): return L.t("Version \(v)", "当前版本 \(v)")
         case .available(let info):
-            return L.t("You have \(info.current). It updates in your terminal, so you can watch it.",
-                       "你现在是 \(info.current)。会在终端里升级，过程看得见。")
+            return L.t("Current: \(info.current). Updates in Terminal.",
+                       "当前 \(info.current)，将在终端里更新。")
         case .failed(let why): return why
         }
     }

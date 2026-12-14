@@ -172,8 +172,8 @@ struct PermissionsSettings: View {
             let targets = center.targets(model.terminals)
             if targets.isEmpty {
                 let name = model.terminals.current?.terminal.displayName ?? L.t("Your terminal", "你的终端")
-                CardRow(title: L.t("\(name) needs none", "\(zhPad(name, leading: false))不需要这一项"),
-                        detail: L.t("cc-moss starts it from the command line.", "cc-moss 从命令行启动它，不用自动化权限。"),
+                CardRow(title: L.t("\(name) needs no permission", "\(zhPad(name, leading: false))无需自动化权限"),
+                        detail: nil,
                         divider: false) { EmptyView() }
             } else {
                 ForEach(Array(targets.enumerated()), id: \.element) { i, target in
@@ -181,8 +181,8 @@ struct PermissionsSettings: View {
                 }
             }
         }
-        Text(L.t("If a permission stops responding after an update, click Allow to open System Settings and toggle cc-moss off and on once.",
-                 "如果升级后某项权限没有生效，点「去允许」打开系统设置，把 cc-moss 关一次再打开就好。"))
+        Text(L.t("If a permission stops working after an update, toggle cc-moss off and on in System Settings.",
+                 "升级后权限若失效，在系统设置里重新开关一次即可。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -355,24 +355,26 @@ struct PermissionRow: View {
         switch kind {
         case .accessibility:
             let k = HotKeyCenter.shared.shortcut.tapKey?.glyph ?? "⌃"
-            return L.t("Lets a double \(k) work in any app, and opens sessions as tabs in Terminal.",
-                       "在任何 App 里连按 \(k) 都能唤出面板；在「终端」里用标签页打开会话。")
-                + (needed ? "" : L.t(" Your settings don't use it now.", "现在的设置用不到它。"))
+            return needed
+                ? L.t("For double-\(k) shortcut and Terminal tabs.",
+                      "用于连按 \(k) 快捷键与终端标签页。")
+                : L.t("Not needed by your current settings.",
+                      "当前设置用不到。")
         case .notifications:
             if unavailable {
-                return L.t("Move cc-moss into Applications to use them.", "把 cc-moss 放进「应用程序」文件夹才能用。")
+                return L.t("Move cc-moss to Applications first.", "移至「应用程序」后可用。")
             }
-            return L.t("Banners when a session needs you or stops.", "会话等你或断了时，用系统横幅告诉你。")
+            return L.t("Alerts when a session needs you or stops.", "会话等你或断了时弹窗提醒。")
         case .fullDiskAccess:
-            return L.t("Lets Moss reach Documents and Desktop in Host mode.",
-                       "主人模式下顺畅访问文稿和桌面文件夹。")
+            return L.t("Lets Moss access Documents and Desktop.",
+                       "主人模式下访问文稿与桌面。")
         case .filesAndFolders:
-            return L.t("Lets sessions open and recover inside Documents.",
-                       "允许在文稿文件夹里打开和恢复会话。")
+            return L.t("Open and restore sessions in Documents.",
+                       "在文稿里打开和恢复会话。")
         case .automation(.systemEvents):
-            return L.t("Presses ⌘T in Terminal for a new tab.", "在「终端」里按 ⌘T 开新标签页。")
+            return L.t("Opens new tabs in Terminal.", "在「终端」里打开新标签页。")
         case .automation(.terminal):
-            return L.t("Opens your sessions in it.", "在它里面打开会话。")
+            return L.t("Opens sessions here.", "在这里打开会话。")
         }
     }
 

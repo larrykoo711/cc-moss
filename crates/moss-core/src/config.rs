@@ -425,8 +425,8 @@ pub struct RestoreConfig {
 pub struct SessionsConfig {
     /// Default agent for `cc-moss new` when `--agent` is omitted.
     pub default_agent: AgentKind,
-    /// Optional default reasoning effort for new sessions (`auto` | `low` | `medium` | `high` | `xhigh` | `max`).
-    /// `"auto"` / `None` omits `--effort` and inherits the agent's own default.
+    /// Default reasoning effort for new sessions (`low` | `medium` | `high` | `xhigh` | `max`).
+    /// Unset, empty, or legacy `"auto"` resolves to `"medium"`.
     #[serde(deserialize_with = "opt_non_empty_string")]
     pub default_effort: Option<String>,
     /// Archive sessions that are not running and were last active this
@@ -435,13 +435,25 @@ pub struct SessionsConfig {
 }
 
 impl SessionsConfig {
-    /// Resolved `--effort` CLI value for `cc-moss new`, or `None` when set to `"auto"` / unset.
+    /// Resolved `--effort` CLI value for `cc-moss new`.
+    /// Unset, empty, or legacy `"auto"` defaults to `"medium"`.
     pub fn resolved_default_effort(&self) -> Option<&str> {
-        let raw = self.default_effort.as_deref()?.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-            None
-        } else {
-            Some(raw)
+        match self
+            .default_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => Some("medium"),
+            Some(v) if v.eq_ignore_ascii_case("auto") => Some("medium"),
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" => Some("xhigh"),
+                "max" => Some("max"),
+                _ => Some("medium"),
+            },
         }
     }
 }
@@ -879,7 +891,7 @@ pub const PERMISSION_MODES: &[&str] = &["bypass", "default"];
 pub const AGENTS: &[&str] = &["claude", "agy"];
 
 /// What `sessions.default_effort` may be set to.
-pub const SESSION_EFFORTS: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
+pub const SESSION_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// What `moss.mode` may be set to.
 pub const MOSS_MODES: &[&str] = &["steward", "host"];
@@ -1147,13 +1159,22 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
             }
             return Err(SettingError::BadValue(MOSS_MODEL_HINT));
         }
+        "sessions.default_effort" => {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if trimmed.is_empty() || trimmed == "auto" {
+                return Ok("medium".into());
+            }
+            if SESSION_EFFORTS.contains(&trimmed.as_str()) {
+                return Ok(trimmed);
+            }
+            return Err(SettingError::BadValue(SESSION_EFFORTS));
+        }
         _ => {}
     }
     let allowed = match key {
         "ui.language" => LANGUAGES,
         "claude.permission_mode" | "agy.permission_mode" => PERMISSION_MODES,
         "sessions.default_agent" | "moss.backend" => AGENTS,
-        "sessions.default_effort" => SESSION_EFFORTS,
         "moss.mode" => MOSS_MODES,
         "moss.effort" => MOSS_EFFORTS,
         "restore.bypass_policy" => BYPASS_POLICIES,
@@ -1221,11 +1242,9 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "sessions.default_agent" => Ok(config.sessions.default_agent.as_str().into()),
         "sessions.default_effort" => Ok(config
             .sessions
-            .default_effort
-            .as_deref()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "auto".into())),
+            .resolved_default_effort()
+            .unwrap_or("medium")
+            .into()),
         "sessions.archive_after_days" => Ok(config.sessions.archive_after_days.to_string()),
         "slack.enabled" => Ok(config.slack.enabled.to_string()),
         "slack.owner_user_id" => Ok(config.slack.owner_user_id.clone().unwrap_or_default()),
@@ -1653,15 +1672,43 @@ mod tests {
         let def = Config::default();
         assert_eq!(
             get_setting(&def, "sessions.default_effort"),
-            Ok("auto".into())
+            Ok("medium".into())
         );
-        assert_eq!(def.sessions.resolved_default_effort(), None);
+        assert_eq!(def.sessions.resolved_default_effort(), Some("medium"));
+
+        // Legacy "auto" and empty values resolve and normalize gracefully to "medium".
+        let legacy_auto: Config =
+            toml::from_str("[sessions]\ndefault_effort = \"auto\"\n").unwrap();
+        assert_eq!(
+            legacy_auto.sessions.resolved_default_effort(),
+            Some("medium")
+        );
+        assert_eq!(
+            get_setting(&legacy_auto, "sessions.default_effort"),
+            Ok("medium".into())
+        );
+        let legacy_empty: Config = toml::from_str("[sessions]\ndefault_effort = \"\"\n").unwrap();
+        assert_eq!(
+            legacy_empty.sessions.resolved_default_effort(),
+            Some("medium")
+        );
+        assert_eq!(
+            check_setting("sessions.default_effort", "auto"),
+            Ok("medium".into())
+        );
+        assert_eq!(
+            check_setting("sessions.default_effort", ""),
+            Ok("medium".into())
+        );
 
         assert_eq!(
             check_setting("sessions.default_effort", "HIGH"),
             Ok("high".into())
         );
-        assert!(check_setting("sessions.default_effort", "turbo").is_err());
+        assert_eq!(
+            check_setting("sessions.default_effort", "turbo"),
+            Err(SettingError::BadValue(SESSION_EFFORTS))
+        );
 
         let text = set_in_text("", "sessions.default_effort", "xhigh").unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();

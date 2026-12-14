@@ -1580,6 +1580,64 @@ fn plan_runtime_upgrade(
     }
 }
 
+/// Minimum interval between repeated routine `claude`/`agy` upstream version notices
+/// for the same version fingerprint (24 hours, persisted across daemon restarts).
+const RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct RuntimeUpdateNotifiedState {
+    fingerprint: String,
+    notified_at_ms: i64,
+}
+
+fn runtime_update_notified_path(state: &Path) -> PathBuf {
+    state.join("daemon").join("runtime-update-notified.json")
+}
+
+/// Returns `true` and persists `(fingerprint, now_ms)` when a routine runtime update
+/// reminder should fire; suppresses identical version reminders for 24 hours even
+/// across daemon restarts.
+fn should_notify_runtime_update(state: &Path, fingerprint: &str, now_ms: i64) -> bool {
+    let path = runtime_update_notified_path(state);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(prev) = serde_json::from_str::<RuntimeUpdateNotifiedState>(&raw) {
+            if prev.fingerprint == fingerprint
+                && now_ms.saturating_sub(prev.notified_at_ms) < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
+            {
+                return false;
+            }
+        }
+    }
+    let next = RuntimeUpdateNotifiedState {
+        fingerprint: fingerprint.to_string(),
+        notified_at_ms: now_ms,
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let tmp = parent.join(format!(
+            ".runtime-update-notified.{}.tmp",
+            std::process::id()
+        ));
+        if let Ok(bytes) = serde_json::to_vec(&next) {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
+                use std::io::Write;
+                if f.write_all(&bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_runtime_upgrade_watch(
     state: &Path,
@@ -1648,7 +1706,9 @@ fn run_runtime_upgrade_watch(
                 })
                 .collect();
             let fingerprint = summary_lines.join("|");
-            if dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms) {
+            if should_notify_runtime_update(state, &fingerprint, now_ms)
+                && dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms)
+            {
                 let extra = defer_reason.map(|r| format!("（{r}）")).unwrap_or_default();
                 let reply_hint = if targets.len() == 1 {
                     match targets[0].as_str() {
@@ -4581,5 +4641,39 @@ mod tests {
                 defer_reason: None,
             }
         );
+    }
+
+    #[test]
+    fn runtime_update_notify_is_rate_limited_to_once_per_24h_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t0 = 1_760_000_000_000i64;
+        let fp1 = "• Claude Code：`v2.1.340 → v2.1.346`";
+        let fp2 = "• Claude Code：`v2.1.340 → v2.1.350`";
+
+        // First notice fires and persists to disk.
+        assert!(should_notify_runtime_update(tmp.path(), fp1, t0));
+        // Repeated check 1 hour or 23h59m later (even after daemon restart) is suppressed.
+        assert!(!should_notify_runtime_update(
+            tmp.path(),
+            fp1,
+            t0 + 60 * 60 * 1000
+        ));
+        assert!(!should_notify_runtime_update(
+            tmp.path(),
+            fp1,
+            t0 + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS - 1_000
+        ));
+        // After full 24h, same pending version reminds once again.
+        assert!(should_notify_runtime_update(
+            tmp.path(),
+            fp1,
+            t0 + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
+        ));
+        // A newer upstream version immediately breaks cooldown once.
+        assert!(should_notify_runtime_update(
+            tmp.path(),
+            fp2,
+            t0 + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS + 60_000
+        ));
     }
 }

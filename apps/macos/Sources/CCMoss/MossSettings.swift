@@ -34,8 +34,8 @@ struct MossSettings: View {
     private var detail: String {
         if let problem { return problem }
         if case .failed(let why) = shown { return why }
-        return L.t("Starts at login and keeps Moss running.",
-                   "登录时自动启动，在后台替你守着 Moss。")
+        return L.t("Starts at login and restarts automatically.",
+                   "登录自启，停止后自动拉起。")
     }
 
     var body: some View {
@@ -50,13 +50,7 @@ struct MossSettings: View {
                 control
             }
         }
-        Text(L.t("You rarely need to touch this. It restarts on its own if it stops.",
-                 "平时不用管它，意外停了也会自己重新跑起来。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .task(id: model.cliPath) {
+        .task(id: model.cliPath) {
                 guard demo == nil else { return }
                 await refresh()
                 while !Task.isCancelled {
@@ -185,11 +179,11 @@ private struct MossCard: View {
         if let statusProblem = shown.status?.problem() { return statusProblem }
         return switch currentBackend {
         case .claude:
-            L.t("Watches your sessions using your Claude Code account; idle time costs nothing.",
-                "一直在线的小助手，用你的 Claude Code 账号照看会话，闲着不花额度。")
+            L.t("Uses your Claude Code account; idle is free.",
+                "使用 Claude Code 账号，空闲不占额度。")
         case .agy:
-            L.t("Watches your sessions using your Antigravity account; idle time costs nothing.",
-                "一直在线的小助手，用你的 Antigravity 账号照看会话，闲着不花额度。")
+            L.t("Uses your Antigravity account; idle is free.",
+                "使用 Antigravity 账号，空闲不占额度。")
         }
     }
 
@@ -198,11 +192,11 @@ private struct MossCard: View {
             return L.t("Checking assistant status…", "正在检查助手状态…")
         }
         if switchingBackend {
-            return L.t("Switching assistant and restarting Moss…", "正在切换助手并重启 Moss…")
+            return L.t("Switching assistant and restarting Moss…", "正在切换并重启 Moss…")
         }
         if let backendProblem { return backendProblem }
-        return L.t("Switching restarts Moss automatically. Memory stays intact.",
-                   "切换会自动重启 Moss，记忆都会保留。")
+        return L.t("Switching restarts Moss; memory is kept.",
+                   "切换将重启 Moss，记忆保留。")
     }
 
     private var modeDetail: String {
@@ -211,7 +205,7 @@ private struct MossCard: View {
         }
         if let modeProblem { return modeProblem }
         return L.t("Steward watches sessions; Host allows remote control.",
-                   "管家只管会话；主人可远程管理这台 Mac。")
+                   "管家管会话；主人可远程管本机。")
     }
 
     private var backendBinding: Binding<AgentKind> {
@@ -279,7 +273,7 @@ private struct MossCard: View {
     }
 
     private var folderDetail: String {
-        let base = L.t("Its memory, skills and settings live here.", "它的记忆、技能和设置都在这里。")
+        let base = L.t("Memory, skills, and settings.", "存放记忆、技能与设置。")
         guard let home = shown.status?.home, !home.isEmpty else { return base }
         return Grouping.tilde(home, home: NSHomeDirectory())
     }
@@ -313,15 +307,9 @@ private struct MossCard: View {
                 }
                 .disabled(shown.status?.home == nil)
             }
-            .tip(shown.status?.home ?? L.t("Its memory, skills and settings live here.", "它的记忆、技能和设置都在这里。"))
+            .tip(shown.status?.home ?? L.t("Memory, skills, and settings.", "存放记忆、技能与设置。"))
         }
-        Text(L.t("To give Moss a rest, turn it off here. It stays off until you turn it back on.",
-                 "想让 Moss 休息就在这里关掉，它会一直关着，直到你再打开。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .onAppear {
+        .onAppear {
                 if let s = demo?.status {
                     withTransaction(Transaction(animation: nil)) {
                         on = s.enabled
@@ -790,8 +778,7 @@ private struct HostReadinessCard: View {
                 }
                 CardRow(
                     title: L.t("Keep Mac awake", "防止 Mac 休眠"),
-                    detail: L.t("Keeps this Mac awake while cc-moss runs.",
-                                "运行时不让电脑自动休眠。")
+                    detail: nil
                 ) {
                     Toggle("", isOn: Binding(
                         get: { preventSleep },
@@ -808,8 +795,8 @@ private struct HostReadinessCard: View {
                 }
                 CardRow(
                     title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
-                    detail: L.t("Brings interrupted sessions back after you restart and sign in.",
-                                "重启登录后自动找回中断的会话。")
+                    detail: L.t("Restores after you sign back in.",
+                                "重新登录后自动恢复。")
                 ) {
                     Toggle("", isOn: Binding(
                         get: { autoRestoreOnBoot },
@@ -856,8 +843,8 @@ private struct HostReadinessCard: View {
                     Text(L.t("Always-on Mac options", "常开设备选项"))
                         .font(.system(size: 14))
                         .foregroundStyle(.primary)
-                    Text(L.t("Keep awake, restart recovery, and readiness.",
-                             "防休眠、重启恢复与本机就绪检查。"))
+                    Text(L.t("Keep awake, auto-restore, and checks.",
+                             "防休眠、重启恢复与状态检查。"))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.caption)
                 }
@@ -1154,8 +1141,7 @@ private struct MossSearchCard: View {
     var body: some View {
         SettingsCard(title: L.t("Conversations", "对话内容")) {
             CardRow(title: L.t("Let Moss search conversations", "允许 Moss 搜索对话内容"),
-                    detail: L.t("So it can find a session by what you said in it.",
-                                "让它能按你说过的话帮你找会话。"),
+                    detail: nil,
                     divider: false) {
                 Toggle("", isOn: $on)
                     .toggleStyle(.switch)
@@ -1166,8 +1152,8 @@ private struct MossSearchCard: View {
                     .onChange(of: on) { _, value in save(value) }
             }
         }
-        Text(problem ?? L.t("What it finds, a few words from each match, goes to the model with your question. Searching from the panel stays on this Mac and needs no switch.",
-                            "它找到的内容（每个结果的一小段原话）会随你的问题发给模型。在面板里自己搜索只在本机进行，不需要打开这个开关。"))
+        Text(problem ?? L.t("Matched snippets are sent to the model. Panel search stays local.",
+                            "匹配片段会发给模型；面板搜索仅在本机进行。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1260,8 +1246,8 @@ private struct MossCheckupCard: View {
                     .disabled(!checkup)
             }
         }
-        Text(problem ?? L.t("Moss checks up once a day when you first open the panel. With the brief off, it speaks up only when you need to decide.",
-                            "每天第一次打开面板时，Moss 自动体检一次；简报关掉后它只在需要你拿主意时开口。"))
+        Text(problem ?? L.t("Runs on your first panel open each day.",
+                            "每天首次打开面板时自动体检。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)

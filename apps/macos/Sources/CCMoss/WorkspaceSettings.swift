@@ -76,9 +76,9 @@ struct WorkspaceRow: View {
 
     private var detail: String {
         if let error { return error }
-        if checking { return L.t("Checking working folder…", "正在检查工作目录…") }
+        if checking { return L.t("Checking folder…", "正在检查目录…") }
         guard !workspace.isEmpty else {
-            return L.t("The most recent approved folder, or choose a project folder.", "使用最近通过检查的工作目录；没有合适目录时需要手动选择。")
+            return L.t("Defaults to the last used folder.", "默认沿用上次的工作目录。")
         }
         return tildePath
     }

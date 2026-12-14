@@ -114,12 +114,12 @@ struct OpenProblemCard: View {
 struct TerminalSettings: View {
     let prefs: TerminalPrefs
 
-    private var detail: String {
+    private var detail: String? {
         if let gone = prefs.notice {
-            return L.t("\(gone.displayName) isn't installed anymore, so sessions open in Terminal.",
-                       "\(zhPad(gone.displayName, leading: false))已经不在这台 Mac 上了，会话改在终端里打开。")
+            return L.t("\(gone.displayName) was removed; using Terminal.",
+                       "\(zhPad(gone.displayName, leading: false))已卸载，改用终端。")
         }
-        return L.t("Where a session opens when you click it.", "点开会话时，会在这里打开。")
+        return nil
     }
 
     /// Tabs in Terminal are ⌘T, which cc-moss may only press with Accessibility.
@@ -128,16 +128,14 @@ struct TerminalSettings: View {
     }
 
     /// Says what will actually happen when the pick and the terminal disagree.
-    private var styleDetail: String {
-        guard let current = prefs.current else { return "" }
+    private var styleDetail: String? {
+        guard let current = prefs.current else { return nil }
         let name = current.terminal.displayName
         if prefs.openStyle == .tab, !current.terminal.supportsTabs(version: current.version) {
-            return L.t("\(name) has no tabs to open into, so sessions get a new window.",
-                       "\(zhPad(name, leading: false))没有标签页，会话会在新窗口里打开。")
+            return L.t("\(name) doesn't support tabs; opens a window.",
+                       "\(zhPad(name, leading: false))不支持标签页，将用新窗口。")
         }
-        return prefs.openStyle == .tab
-            ? L.t("Sessions open side by side as tabs in one window.", "会话以标签页排在同一个窗口里。")
-            : L.t("Each session gets a window of its own.", "每个会话单独一个窗口。")
+        return nil
     }
 
     var body: some View {
@@ -154,15 +152,15 @@ struct TerminalSettings: View {
             if tabsNeedAccess {
                 PermissionRow(kind: .accessibility,
                               title: L.t("Let Terminal open tabs", "让「终端」开标签页"),
-                              detail: L.t("Terminal opens a tab with ⌘T, which needs Accessibility (the same as the shortcut). Until then, a new window.",
-                                          "终端要按 ⌘T 才能开标签页，需要辅助功能权限（和快捷键是同一个）；没开之前会用新窗口。"),
+                              detail: L.t("Needs Accessibility for tabs; uses windows until then.",
+                                          "需辅助功能权限，未开前用新窗口。"),
                               divider: prefs.ghosttyMissing)
                     .transition(.opacity)
             }
             if prefs.ghosttyMissing, let url = Terminal.ghostty.downloadURL {
                 CardRow(
                     title: L.t("Try Ghostty", "试试 Ghostty"),
-                    detail: L.t("A free, good-looking terminal, if you fancy a change.", "一个免费又好看的终端，想换可以试试。"),
+                    detail: L.t("Fast, native, and free terminal.", "免费、顺手的原生终端。"),
                     divider: false
                 ) {
                     HStack(spacing: 8) {

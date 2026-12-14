@@ -185,4 +185,38 @@ import Testing
         #expect(!snapLegacy.capabilities.supportsAgy)
         #expect(snapLegacy.capabilities.allowsAgy)
     }
+
+    @Test func testSessionEffortHasFiveConcreteLevelsAndDefaultsToMedium() async throws {
+        #expect(SessionEffort.configKey == "sessions.default_effort")
+        #expect(SessionEffort.allCases == [.low, .medium, .high, .xhigh, .max])
+        #expect(SessionEffort.allCases.map { $0.label(lang: .zh) } == ["低", "中", "高", "极高", "最大"])
+        #expect(SessionEffort.allCases.map { $0.label(lang: .en) } == ["Low", "Med", "High", "XHigh", "Max"])
+
+        // Unset, empty, legacy "auto", and unknown values all resolve to `.medium`.
+        #expect(SessionEffort(config: nil) == .medium)
+        #expect(SessionEffort(config: "") == .medium)
+        #expect(SessionEffort(config: "auto") == .medium)
+        #expect(SessionEffort(config: " AUTO ") == .medium)
+        #expect(SessionEffort(config: "turbo") == .medium)
+        #expect(SessionEffort(config: " HIGH\n") == .high)
+        #expect(SessionEffort(config: "xhigh") == .xhigh)
+
+        // Reads through `config get sessions.default_effort --json`, falling back to `.medium`.
+        let getRunner = RecordingRunner([configReply(key: "sessions.default_effort", value: "high")])
+        let getClient = MossClient(executable: "/demo/cc-moss", runner: getRunner)
+        #expect(await getClient.defaultEffort() == .high)
+
+        let legacyRunner = RecordingRunner([configReply(key: "sessions.default_effort", value: "auto")])
+        let legacyClient = MossClient(executable: "/demo/cc-moss", runner: legacyRunner)
+        #expect(await legacyClient.defaultEffort() == .medium)
+
+        let oldRunner = RecordingRunner([CommandResult(status: 1, stdout: Data(), stderr: "unknown key\n")])
+        let oldClient = MossClient(executable: "/demo/cc-moss", runner: oldRunner)
+        #expect(await oldClient.defaultEffort() == .medium)
+
+        let setRunner = RecordingRunner([configReply(key: "sessions.default_effort", value: "xhigh")])
+        let setClient = MossClient(executable: "/demo/cc-moss", runner: setRunner)
+        try await setClient.setDefaultEffort(.xhigh)
+        #expect(await setRunner.calls == [["config", "set", "sessions.default_effort", "xhigh", "--json"]])
+    }
 }

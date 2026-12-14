@@ -1782,4 +1782,104 @@ mod tests {
         assert!(wants_agy_bypass(&cfg, false, true, &[]));
         assert!(!wants_agy_bypass(&cfg, true, true, &[]));
     }
+
+    #[test]
+    fn append_agent_args_defaults_effort_to_medium_and_respects_overrides() {
+        let cfg = Config::default();
+        let args = base_args();
+
+        // Default config passes `--effort medium` for both Claude and AGY.
+        let mut claude_argv = Vec::new();
+        append_agent_args(
+            &mut claude_argv,
+            AgentKind::Claude,
+            "claude",
+            "demo",
+            "sess-1",
+            true,
+            &cfg,
+            &args,
+        );
+        assert!(
+            claude_argv.windows(2).any(|w| w == ["--effort", "medium"]),
+            "{claude_argv:?}"
+        );
+
+        let mut agy_argv = Vec::new();
+        append_agent_args(
+            &mut agy_argv,
+            AgentKind::Agy,
+            "agy",
+            "demo",
+            "sess-1",
+            true,
+            &cfg,
+            &args,
+        );
+        assert!(
+            agy_argv.windows(2).any(|w| w == ["--effort", "medium"]),
+            "{agy_argv:?}"
+        );
+
+        // Explicit `--effort` in CLI args overrides default without duplicating.
+        let mut explicit_args = base_args();
+        explicit_args.claude_args = vec!["--effort".into(), "high".into()];
+        let mut override_argv = Vec::new();
+        append_agent_args(
+            &mut override_argv,
+            AgentKind::Claude,
+            "claude",
+            "demo",
+            "sess-1",
+            false,
+            &cfg,
+            &explicit_args,
+        );
+        assert_eq!(
+            override_argv.iter().filter(|a| *a == "--effort").count(),
+            1,
+            "{override_argv:?}"
+        );
+        assert!(
+            override_argv.windows(2).any(|w| w == ["--effort", "high"]),
+            "{override_argv:?}"
+        );
+
+        // Configured custom effort is passed; legacy `"auto"` resolves to `"medium"`.
+        let mut custom_cfg = Config::default();
+        custom_cfg.sessions.default_effort = Some("xhigh".into());
+        let mut custom_argv = Vec::new();
+        append_agent_args(
+            &mut custom_argv,
+            AgentKind::Agy,
+            "agy",
+            "demo",
+            "sess-1",
+            false,
+            &custom_cfg,
+            &args,
+        );
+        assert!(
+            custom_argv.windows(2).any(|w| w == ["--effort", "xhigh"]),
+            "{custom_argv:?}"
+        );
+
+        let mut legacy_cfg = Config::default();
+        legacy_cfg.sessions.default_effort = Some("auto".into());
+        let mut legacy_argv = Vec::new();
+        append_agent_args(
+            &mut legacy_argv,
+            AgentKind::Claude,
+            "claude",
+            "demo",
+            "sess-1",
+            false,
+            &legacy_cfg,
+            &args,
+        );
+        assert!(
+            legacy_argv.windows(2).any(|w| w == ["--effort", "medium"]),
+            "{legacy_argv:?}"
+        );
+    }
 }

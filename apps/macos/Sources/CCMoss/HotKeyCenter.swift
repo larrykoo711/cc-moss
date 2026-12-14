@@ -470,8 +470,8 @@ struct AccessibilityRow: View {
         let k = shortcut.tapKey?.glyph ?? "⌃"
         PermissionRow(kind: .accessibility,
                       title: L.t("Let cc-moss hear \(k)\(k)", "让 cc-moss 听见连按 \(k)"),
-                      detail: L.t("Turn it on once in System Settings. Until then, use ⌃⌥M.",
-                                  "在系统设置里打开一次就好，之前先用 ⌃⌥M。"),
+                      detail: L.t("Allow once in System Settings, or use ⌃⌥M.",
+                                  "在系统设置允许一次，之前先用 ⌃⌥M。"),
                       divider: false)
     }
 }

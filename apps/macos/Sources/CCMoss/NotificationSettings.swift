@@ -28,43 +28,41 @@ struct NotificationSettings: View {
         SettingsCard(title: L.t("What to Tell You", "提醒哪些事")) {
             KindRow(kind: .needsYou,
                     title: L.t("Waiting for you", "在等你"),
-                    detail: L.t("When a session needs a yes or an answer.", "会话要你同意或回答问题时。"))
+                    detail: L.t("Needs your approval or answer.", "需要确认或回答问题时。"))
             KindRow(kind: .interrupted,
                     title: L.t("Session stopped", "会话断了"),
-                    detail: L.t("When one stops unexpectedly. Nothing's lost.", "意外停下时告诉你，进度都还在。"))
+                    detail: L.t("Stopped unexpectedly; progress is safe.", "意外停下时提醒，进度都在。"))
             KindRow(kind: .finished,
                     title: L.t("Turn finished", "这一轮做完了"),
-                    detail: L.t("Comes after every reply, so it's off by default.", "每轮都会响，有点吵，所以默认关着。"))
+                    detail: L.t("Fires after every reply; off by default.", "每轮都响，默认关闭。"))
             KindRow(kind: .restored,
                     title: L.t("Back again", "找回来了"),
-                    detail: L.t("When a stopped session is running again.", "断了的会话重新跑起来时。"),
+                    detail: nil,
                     divider: false)
         }
-        Text(L.t("One session's same alert counts once in 30 seconds, and nothing pops up while the panel is open.",
-                 "同一个会话 30 秒内只提醒一次；面板开着时不再另外提醒。"))
+        Text(L.t("Repeats within 30s count once. Quiet while the panel is open.",
+                 "同会话 30 秒内只提醒一次；面板开着时不打扰。"))
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
     }
 
-    private var modeDetail: String {
+    private var modeDetail: String? {
         switch AlertMode(rawValue: mode) ?? .auto {
         case .auto:
             petEnabled
-                ? L.t("Mo while it's on screen, otherwise Notification Center.",
-                      "小莫在桌面时由它提醒，否则走通知中心。")
-                : L.t("Mo is off, so Notification Center tells you.",
-                      "小莫没开，由通知中心提醒。")
+                ? L.t("Uses Mo when visible, else Notification Center.",
+                      "小莫在时由它提醒，否则发通知。")
+                : L.t("Mo is off; uses Notification Center.",
+                      "小莫未开，改发系统通知。")
         case .notificationsOnly:
-            L.t("Always Notification Center; Mo just shows it on its face.",
-                "一律走通知中心，小莫只用表情示意。")
+            nil
         case .petOnly:
             petEnabled
-                ? L.t("Only Mo, even when it's tucked away.",
-                      "只让小莫说，收在边上也一样。")
-                : L.t("Mo is off; Notification Center fills in.",
-                      "小莫没开，先由通知中心代班。")
+                ? nil
+                : L.t("Mo is off; falls back to Notification Center.",
+                      "小莫未开，先由系统通知代班。")
         }
     }
 }
@@ -73,11 +71,11 @@ struct NotificationSettings: View {
 private struct KindRow: View {
     let kind: AlertKind
     let title: String
-    let detail: String
+    let detail: String?
     var divider = true
     @AppStorage private var on: Bool
 
-    init(kind: AlertKind, title: String, detail: String, divider: Bool = true) {
+    init(kind: AlertKind, title: String, detail: String?, divider: Bool = true) {
         self.kind = kind
         self.title = title
         self.detail = detail
@@ -108,8 +106,8 @@ private struct AnswerHereCard: View {
     var body: some View {
         SettingsCard(title: L.t("Answering", "回答问题")) {
             CardRow(title: L.t("Answer questions here", "替会话接住问题"),
-                    detail: problem ?? L.t("When a session asks, answer it from the panel or Mo.",
-                                           "会话问你时，在面板或小莫这里直接答。"),
+                    detail: problem ?? L.t("Reply to session prompts from the panel or Mo.",
+                                           "在面板或小莫里直接回答。"),
                     divider: false) {
                 if busy {
                     ProgressView().controlSize(.small)

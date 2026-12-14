@@ -50,7 +50,7 @@ struct WelcomeView: View {
     @State private var connectProblem: String?
     @State private var selectedAgent: AgentKind
     @State private var userPickedAgent = false
-    @State private var selectedEffort: SessionEffort = .auto
+    @State private var selectedEffort: SessionEffort = .medium
     @State private var userPickedEffort = false
     @State private var selectedMode: MossMode
     @State private var userPickedMode = false
@@ -1005,7 +1005,7 @@ struct WelcomeView: View {
                         SlidingPicker(
                             selection: Binding(
                                 get: { selectedEffort.rawValue },
-                                set: { chooseEffort(SessionEffort(rawValue: $0) ?? .auto) }
+                                set: { chooseEffort(SessionEffort(rawValue: $0) ?? .medium) }
                             ),
                             options: SessionEffort.allCases.map { ($0.rawValue, $0.label()) }
                         )
@@ -1027,9 +1027,9 @@ struct WelcomeView: View {
                     }
                     Text(selectedMode == .steward
                          ? L.t("Watches sessions and asks before acting.",
-                               "只管会话，动手前先征求你同意。")
-                         : L.t("Allows remote control for this Mac; ideal for always-on Macs.",
-                               "可远程管理这台 Mac，适合常开设备。"))
+                               "照看会话，动手前先问你。")
+                         : L.t("Remote control for always-on Macs.",
+                               "可远程管理，适合常开 Mac。"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(selectedMode == .host ? AnyShapeStyle(MossModeTone.hostInk(scheme)) : AnyShapeStyle(Theme.caption))
                         .fixedSize(horizontal: false, vertical: true)
@@ -1215,7 +1215,7 @@ struct WelcomeView: View {
                            "已检测到 Claude Code，默认用于新会话和 Moss。")
             }
         }
-        return L.t("Used for new sessions and Moss.", "新建会话与 Moss 都默认用它。")
+        return L.t("Used for new sessions and Moss.", "用于新会话和 Moss。")
     }
 
     private var launchPrerequisites: FirstRunLaunchGate.Prerequisites {
@@ -2231,8 +2231,8 @@ private struct StartupChoice: View {
                 HStack(spacing: 10) {
                     Image(systemName: "power").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(L.t("Start with my Mac", "开机就在")).font(.system(size: 13, weight: .semibold))
-                        Text(L.t("Waits quietly in the menu bar", "安安静静待在菜单栏里")).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                        Text(L.t("Open at login", "开机自动打开")).font(.system(size: 13, weight: .semibold))
+                        Text(L.t("Waits quietly in the menu bar", "静静待在菜单栏里")).font(.system(size: 11)).foregroundStyle(Theme.caption)
                     }
                     Spacer()
                     Toggle("", isOn: $openAtLogin)
@@ -2245,8 +2245,8 @@ private struct StartupChoice: View {
                 HStack(spacing: 10) {
                     Image(systemName: "bell.badge").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(L.t("Let us tell you", "允许提醒你")).font(.system(size: 13, weight: .semibold))
-                        Text(L.t("When a session needs you or stops", "会话需要你、或者断了的时候")).font(.system(size: 11)).foregroundStyle(Theme.caption)
+                        Text(L.t("Allow notifications", "允许系统通知")).font(.system(size: 13, weight: .semibold))
+                        Text(L.t("When a session needs you or stops", "会话等你或断了时提醒")).font(.system(size: 11)).foregroundStyle(Theme.caption)
                     }
                     Spacer()
                     switch status.auth {

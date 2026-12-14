@@ -46,7 +46,7 @@ struct ShortcutsSettings: View {
         return SettingsCard(title: L.t("Anywhere", "随时唤出")) {
             CardRow(
                 title: L.t("Show the panel", "唤出面板"),
-                detail: L.t("See every session from any app.", "在哪儿按一下，都能看到所有会话。"),
+                detail: nil,
                 divider: needsTrust
             ) {
                 HotKeyRecorder(onSave: { shortcut = $0 })
@@ -67,8 +67,8 @@ struct ShortcutsSettings: View {
                 } else {
                     if let list, !list.dirOnPath {
                         CardRow(title: L.t("Open a new terminal first", "先新开一个终端"),
-                                detail: L.t("Your current terminals don't see the names yet; a new one does. Still not? Run cc-moss install once.",
-                                            "已经开着的终端还认不出这些名字，新开一个就行；还不行就在终端里运行一次 cc-moss install。")) {
+                                detail: L.t("Reopen Terminal so new shortcuts take effect.",
+                                            "新开一个终端窗口即可生效。")) {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amberText(scheme))
                         }
                     }
@@ -79,7 +79,7 @@ struct ShortcutsSettings: View {
                     }
                 }
             }
-            Text(L.t("Type the name in any terminal and press Return.", "在任何终端里敲这个名字，回车就行。"))
+            Text(L.t("Type the shortcut in any terminal.", "在终端里输入短名并回车。"))
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.caption)
                 .padding(.horizontal, 12)
@@ -120,8 +120,8 @@ struct ShortcutsSettings: View {
                     VStack(alignment: .leading, spacing: 6) {
                         FilledField(placeholder: L.t("name = command, e.g. tl = pick --all", "名字 = 命令，比如 tl = pick --all"),
                                     text: $customLine, monospaced: true) { addCustom() }
-                        Text(customError ?? L.t("For people who know cc-moss's commands. Return adds it.",
-                                                "给熟悉 cc-moss 命令的人用，回车添加。"))
+                        Text(customError ?? L.t("Press Return to add.",
+                                                "按回车添加。"))
                             .font(.system(size: 11))
                             .foregroundStyle(customError == nil ? Theme.caption : Theme.amberText(scheme))
                     }

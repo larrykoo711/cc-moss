@@ -165,8 +165,8 @@ struct SlackSettingsView: View {
         .opacity(isSlackConnected || isCheckingConnection ? 1 : 0.45)
         .allowsHitTesting(isSlackConnected)
         footerNote(L.t(
-            "Off by default. Only your Owner can act, and destructive steps still ask.",
-            "默认关闭。仅 Owner 可操作，不可逆动作仍会先问你。"
+            "Off by default. Risky actions still ask first.",
+            "默认关闭，敏感操作仍需确认。"
         ))
         .onAppear {
             if let demo {
@@ -246,8 +246,8 @@ struct SlackSettingsView: View {
                     colors: Self.connectionTileColors,
                     title: L.t("Setup template", "应用配置模板"),
                     detail: L.t(
-                        "Paste this when creating a new Slack App.",
-                        "在 Slack 后台新建应用时直接粘贴。"
+                        "Paste when creating a Slack App.",
+                        "新建 Slack 应用时粘贴。"
                     ),
                     divider: showConnectionActionsRow
                 ) {
@@ -272,8 +272,8 @@ struct SlackSettingsView: View {
                 }
             }
             footerNote(L.t(
-                "Credentials stay in macOS Keychain. Use one Slack App per Mac.",
-                "凭据只存在系统钥匙串里。每台 Mac 建议单独配一个应用。"
+                "Credentials stay in Keychain. One Slack App per Mac.",
+                "凭据存于钥匙串，建议每台 Mac 单独建应用。"
             ))
         }
     }
@@ -383,15 +383,15 @@ struct SlackSettingsView: View {
                 case let (nil, ws?):
                     return ws
                 case (nil, nil):
-                    return L.t("Socket Mode active", "Socket Mode 运行中")
+                    return L.t("Connected and listening", "已连接，等待消息")
                 }
             }
             if let err = status.lastError {
                 return err
             }
             return L.t(
-                "Connect Slack to check on sessions while away.",
-                "连上 Slack，离开电脑也能照看会话。"
+                "Check on sessions while away.",
+                "离开电脑也能照看会话。"
             )
         }
     }
@@ -439,10 +439,9 @@ struct SlackSettingsView: View {
             symbol: "doc.richtext.fill",
             colors: Self.connectionTileColors,
             title: L.t("Files and documents", "文件与文档权限"),
-            detail: L.t(
-                "Used for reports, previews, and attachments.",
-                "发长报告、预览图和读附件时需要。"
-            )
+            detail: status.fileScopesReady
+                ? nil
+                : L.t("Update app manifest and reinstall in Slack.", "更新模板并在 Slack 重装应用。")
         ) {
             if status.fileScopesReady {
                 statusPill(
@@ -475,8 +474,8 @@ struct SlackSettingsView: View {
             colors: Self.connectionTileColors,
             title: L.t("Skill and safety checks", "技能与安全确认"),
             detail: L.t(
-                "New habits and risky actions wait for your yes.",
-                "新习惯和敏感操作会发到 Slack 确认。"
+                "Asks in Slack before risky actions.",
+                "新习惯与敏感操作先在此确认。"
             )
         ) {
             if total == 0 {
@@ -525,10 +524,7 @@ struct SlackSettingsView: View {
             symbol: "slider.horizontal.3",
             colors: Self.connectionTileColors,
             title: L.t("Actions", "连接管理"),
-            detail: L.t(
-                "Check the connection or disconnect this Mac.",
-                "测试当前连接，或断开这台 Mac。"
-            ),
+            detail: nil,
             divider: false
         ) {
             if testing || disconnecting {
@@ -593,8 +589,8 @@ struct SlackSettingsView: View {
             CardRow(
                 title: "Owner",
                 detail: L.t(
-                    "Primary member who can message and approve.",
-                    "唯一主控成员，可私信对话与远程审批。"
+                    "Primary member for messages and approvals.",
+                    "唯一主控，可对话与远程审批。"
                 )
             ) {
                 HStack(spacing: 8) {
@@ -633,10 +629,7 @@ struct SlackSettingsView: View {
 
             CardRow(
                 title: L.t("Direct messages", "允许私信"),
-                detail: L.t(
-                    "Chat with Moss in a 1:1 Slack message.",
-                    "在 Slack 私信里直接和 Moss 对话。"
-                )
+                detail: nil
             ) {
                 Toggle("", isOn: Binding(
                     get: { shownConfig.allowDm },
@@ -654,10 +647,7 @@ struct SlackSettingsView: View {
 
             CardRow(
                 title: L.t("Allowed DM members", "允许私信的成员"),
-                detail: L.t(
-                    "Only Owner can DM when left empty.",
-                    "留空时仅 Owner 可私信。"
-                ),
+                detail: nil,
                 divider: false
             ) {
                 HStack(spacing: 8) {
@@ -743,8 +733,8 @@ struct SlackSettingsView: View {
                 colors: Self.awayTileColors,
                 title: L.t("Forward when away", "离开时转到 Slack"),
                 detail: L.t(
-                    "Send alerts to Slack after you step away.",
-                    "锁屏或离开后，提醒自动转到 Slack。"
+                    "Routes alerts when locked or away.",
+                    "锁屏或离开电脑时自动转推。"
                 )
             ) {
                 Toggle("", isOn: Binding(
@@ -772,10 +762,7 @@ struct SlackSettingsView: View {
                     symbol: "timer",
                     colors: Self.awayTileColors,
                     title: L.t("Away after", "离开判定时长"),
-                    detail: L.t(
-                        "How long before you're marked away.",
-                        "多久没操作算作离开电脑。"
-                    )
+                    detail: nil
                 ) {
                     SlidingPicker(
                         selection: Binding(
@@ -803,10 +790,7 @@ struct SlackSettingsView: View {
                 symbol: "bell.badge.fill",
                 colors: Self.awayTileColors,
                 title: L.t("Send alerts to", "提醒发到哪里"),
-                detail: L.t(
-                    "Owner by default, or pick a channel.",
-                    "默认私信 Owner，也可改发到指定频道。"
-                )
+                detail: nil
             ) {
                 HStack(spacing: 8) {
                     targetChannelChip(channelId: shownConfig.alertTarget)
@@ -844,8 +828,8 @@ struct SlackSettingsView: View {
                 colors: Self.awayTileColors,
                 title: L.t("Forward approvals", "等待确认转到 Slack"),
                 detail: L.t(
-                    "Answer session prompts right from Slack.",
-                    "需要确认时发到 Slack，点一下就能答。"
+                    "Answer prompts right from Slack.",
+                    "可在 Slack 一键确认。"
                 )
             ) {
                 Toggle("", isOn: Binding(
@@ -867,8 +851,8 @@ struct SlackSettingsView: View {
                 colors: Self.awayTileColors,
                 title: L.t("Home channel", "专属汇报频道"),
                 detail: L.t(
-                    "Updates, daily briefs, and alerts go here.",
-                    "上线、日报和提醒都会发到这里。"
+                    "Daily briefs and status updates.",
+                    "接收日报与状态通知。"
                 )
             ) {
                 HStack(spacing: 8) {
@@ -907,8 +891,8 @@ struct SlackSettingsView: View {
                 colors: Self.awayTileColors,
                 title: L.t("Quiet hours", "夜间安静时段"),
                 detail: L.t(
-                    "Holds routine check-ins overnight.",
-                    "这段时间不主动打扰，紧急告警除外。"
+                    "Pauses routine check-ins; urgent alerts still send.",
+                    "静默常规打扰，紧急告警除外。"
                 ),
                 divider: false
             ) {
@@ -1012,8 +996,8 @@ struct SlackSettingsView: View {
                         Text(L.t("Remote Host control", "远程主人模式"))
                             .font(.system(size: 14))
                         Text(gate.reason ?? L.t(
-                            "Let your Owner control this Mac from Slack.",
-                            "允许 Owner 从 Slack 远程操作这台 Mac。"
+                            "Let Owner control this Mac from Slack.",
+                            "允许 Owner 远程操作本机。"
                         ))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.caption)
@@ -1065,7 +1049,7 @@ struct SlackSettingsView: View {
         symbol: String,
         colors: [Color],
         title: String,
-        detail: String,
+        detail: String? = nil,
         divider: Bool = true,
         @ViewBuilder control: () -> Control
     ) -> some View {
@@ -1075,10 +1059,12 @@ struct SlackSettingsView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14))
-                    Text(detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.caption)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 12)
                 control()

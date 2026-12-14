@@ -11,8 +11,9 @@ struct MenuBarSettings: View {
         SettingsCard(title: L.t("Icon", "图标")) {
             CardRow(
                 title: L.t("Show in menu bar", "菜单栏里显示"),
-                detail: L.t("Counts what's waiting on you first, then the rest.",
-                            "数字先数在等你的，再数断了和在忙的。")
+                detail: showCount
+                    ? L.t("Prioritizes sessions waiting on you.", "优先计数在等你的会话。")
+                    : nil
             ) {
                 SlidingPicker(selection: $showCount, options: [
                     (false, L.t("Icon only", "只显示图标")),
@@ -22,11 +23,7 @@ struct MenuBarSettings: View {
             }
             CardRow(
                 title: L.t("Animation", "动态效果"),
-                detail: motion
-                    ? L.t("The icon moves gently while sessions work. Costs a little battery.",
-                          "会话在忙时，图标会轻轻动，稍微费一点电。")
-                    : L.t("The icon stays still and costs nothing.",
-                          "图标保持不动，不占资源。"),
+                detail: L.t("Subtle motion while sessions work.", "会话在忙时图标轻轻动。"),
                 divider: false
             ) {
                 Toggle("", isOn: $motion)

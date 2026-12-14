@@ -366,7 +366,7 @@ final class AppModel {
     /// Settings › General: default assistant for new sessions (`sessions.default_agent`).
     var defaultAgent: AgentKind = .claude
     /// Settings › General: default reasoning effort for new sessions (`sessions.default_effort`).
-    var defaultEffort: SessionEffort = .auto
+    var defaultEffort: SessionEffort = .medium
     /// "Stop reminding" waits for a second, deliberate click.
     var closeGate = Confirmation<[Session]>()
     /// Actions that didn't work, newest shown at the bottom of the panel (F25).
@@ -698,7 +698,7 @@ final class AppModel {
         defaultAgent = agent
     }
 
-    /// Reads `sessions.default_effort` from the CLI; falls back cleanly to `.auto`.
+    /// Reads `sessions.default_effort` from the CLI; falls back cleanly to `.medium`.
     func loadDefaultEffort() async {
         guard let client else { return }
         defaultEffort = await client.defaultEffort()

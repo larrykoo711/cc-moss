@@ -52,7 +52,6 @@ public enum AgentKind: String, Codable, CaseIterable, Equatable, Hashable, Senda
 
 /// Default reasoning effort passed via `--effort` when creating new sessions (`sessions.default_effort`).
 public enum SessionEffort: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
-    case auto
     case low
     case medium
     case high
@@ -63,12 +62,11 @@ public enum SessionEffort: String, Codable, CaseIterable, Equatable, Hashable, S
 
     public init(config: String?) {
         let value = config?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        self = SessionEffort(rawValue: value) ?? .auto
+        self = SessionEffort(rawValue: value) ?? .medium
     }
 
     public func label(lang: Lang = L.lang) -> String {
         switch self {
-        case .auto: lang == .zh ? "默认" : "Auto"
         case .low: lang == .zh ? "低" : "Low"
         case .medium: lang == .zh ? "中" : "Med"
         case .high: lang == .zh ? "高" : "High"
@@ -90,9 +88,9 @@ extension MossClient {
         try await setConfig(AgentKind.defaultAgentConfigKey, agent.rawValue)
     }
 
-    /// `cc-moss config get sessions.default_effort` — falls back to `.auto` on older CLIs.
+    /// `cc-moss config get sessions.default_effort` — falls back to `.medium` on older CLIs or legacy `"auto"`.
     public func defaultEffort() async -> SessionEffort {
-        guard let raw = try? await config(SessionEffort.configKey) else { return .auto }
+        guard let raw = try? await config(SessionEffort.configKey) else { return .medium }
         return SessionEffort(config: raw)
     }
 

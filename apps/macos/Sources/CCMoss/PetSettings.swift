@@ -50,7 +50,7 @@ struct PetSettings: View {
             case .off:
                 EmptyView()
             case .chime:
-                CardRow(title: L.t("Chime", "提示音"), detail: L.t("A soft sound built into macOS.", "macOS 自带的一声轻响。"),
+                CardRow(title: L.t("Chime", "提示音"), detail: nil,
                         divider: false) {
                     SoftButton(title: L.t("Preview", "试听"), icon: "play.fill") { Speaker.shared.chime() }
                 }
@@ -84,21 +84,19 @@ struct PetSettings: View {
                 url: Speaker.downloadVoicesURL, divider: false)
     }
 
-    private var voiceDetail: String {
+    private var voiceDetail: String? {
         switch mode {
-        case .off: L.t("Mo stays silent and only makes faces.", "小莫不出声，只用表情示意。")
-        case .chime: L.t("A soft chime, at most every 30 s.", "有事时轻响一声，30 秒最多一次。")
-        case .speak: L.t("Mo reads the title aloud, at most every 30 s.", "小莫念出消息标题，30 秒最多一句。")
+        case .off: nil
+        case .chime: L.t("Plays a soft chime, at most every 30s.", "轻响一声，30 秒最多一次。")
+        case .speak: L.t("Reads titles aloud, at most every 30s.", "念出标题，30 秒最多一句。")
         }
     }
 
-    private func voiceCaption(_ voices: [VoiceInfo]) -> String {
+    private func voiceCaption(_ voices: [VoiceInfo]) -> String? {
         if voices.isEmpty {
-            return L.t("No English voice yet. Download one in System Settings.", "还没有中文声音，先去系统设置下载一个。")
+            return L.t("No voice installed yet.", "还没有可用声音，先去下载。")
         }
-        return voices.contains { $0.quality > .standard }
-            ? L.t("Premium and Enhanced voices sound the most natural.", "「高级」「增强」声音听起来最自然。")
-            : L.t("Downloaded voices sound far more natural.", "下载一个「高级」声音，听起来自然得多。")
+        return nil
     }
 
     /// Automatic first (the best one, named), then every installed voice, best first.
@@ -121,14 +119,14 @@ struct PetSettings: View {
     private var detail: String {
         switch PetInteraction(rawValue: interaction) ?? .everyday {
         case .quiet:
-            L.t("Mo only makes a face. Click it to see what's up.",
-                "小莫只用表情和动作示意，点它才说是什么事。")
+            L.t("Expressions only; click Mo for details.",
+                "只做表情，点小莫才看详情。")
         case .everyday:
-            L.t("Mo makes a face and murmurs a word or two. Hover over it to read more.",
-                "小莫用表情示意，再嘀咕一两个字。鼠标移过去就展开说。")
+            L.t("Short murmur; hover to read more.",
+                "轻声提示，悬停看详情。")
         case .active:
-            L.t("Mo pops up the message right away, buttons and all.",
-                "小莫直接弹出消息框，按钮一并给你。")
+            L.t("Pops up the full card with actions.",
+                "直接弹出完整消息和按钮。")
         }
     }
 
