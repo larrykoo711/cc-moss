@@ -316,30 +316,173 @@ function resolveNodeDim(node: TopologyNode): { width: number; height: number } {
   const fallback =
     node.type === 'subTeamGroup'
       ? NODE_DIMENSIONS.subTeamGroup
-      : NODE_DIMENSIONS.session
+      : node.type === 'directFleet'
+        ? NODE_DIMENSIONS.directFleet
+        : node.type === 'orphanPool'
+          ? NODE_DIMENSIONS.orphanPool
+          : node.type === 'slackGroup'
+            ? NODE_DIMENSIONS.slackGroup
+            : node.type === 'slackChannel'
+              ? NODE_DIMENSIONS.slackChannel
+              : node.type === 'slackColleague'
+                ? NODE_DIMENSIONS.slackColleague
+                : node.type === 'owner'
+                  ? NODE_DIMENSIONS.owner
+                  : node.type === 'moss'
+                    ? NODE_DIMENSIONS.moss
+                    : NODE_DIMENSIONS.session
+  const styleW = typeof node.style?.width === 'number' ? node.style.width : undefined
+  const styleH = typeof node.style?.height === 'number' ? node.style.height : undefined
   return {
-    width: node.width ?? node.initialWidth ?? fallback.width,
-    height: node.height ?? node.initialHeight ?? fallback.height,
+    width: node.width ?? styleW ?? node.initialWidth ?? fallback.width,
+    height: node.height ?? styleH ?? node.initialHeight ?? fallback.height,
   }
 }
 
 /**
+ * Resolves bounding-box overlaps among a subset of peer nodes (either siblings sharing a
+ * container `parentId`, or top-level workspace containers) using minimum-penetration axis
+ * separation while keeping `anchorId` (the node the user explicitly moved) pinned in place.
+ */
+function resolvePeerBoxOverlaps(
+  nodes: TopologyNode[],
+  peerIds: ReadonlySet<string>,
+  anchorId: string,
+  gapX: number,
+  gapY: number,
+  minTopY?: number,
+): TopologyNode[] {
+  if (peerIds.size < 2) return nodes
+
+  const working = new Map<string, { x: number; y: number; w: number; h: number }>()
+  const orderedIds: string[] = []
+  for (const n of nodes) {
+    if (!peerIds.has(n.id)) continue
+    const { width, height } = resolveNodeDim(n)
+    working.set(n.id, { x: n.position.x, y: n.position.y, w: width, h: height })
+    orderedIds.push(n.id)
+  }
+
+  let movedAny = false
+  const MAX_PASSES = 18
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    let passMoved = false
+    for (let i = 0; i < orderedIds.length; i++) {
+      const idA = orderedIds[i]!
+      const a = working.get(idA)!
+      for (let j = i + 1; j < orderedIds.length; j++) {
+        const idB = orderedIds[j]!
+        const b = working.get(idB)!
+
+        const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) + gapX
+        const overlapY = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) + gapY
+        if (overlapX <= 0 || overlapY <= 0) continue
+
+        passMoved = true
+        movedAny = true
+
+        const aIsAnchor = idA === anchorId
+        const bIsAnchor = idB === anchorId
+        const aCx = a.x + a.w / 2
+        const aCy = a.y + a.h / 2
+        const bCx = b.x + b.w / 2
+        const bCy = b.y + b.h / 2
+
+        if (overlapX <= overlapY) {
+          const dir = bCx >= aCx ? 1 : -1
+          if (aIsAnchor) {
+            b.x = Math.round(b.x + dir * overlapX)
+          } else if (bIsAnchor) {
+            a.x = Math.round(a.x - dir * overlapX)
+          } else {
+            const half = Math.ceil(overlapX / 2)
+            a.x = Math.round(a.x - dir * half)
+            b.x = Math.round(b.x + dir * (overlapX - half))
+          }
+        } else {
+          const dir = bCy >= aCy ? 1 : -1
+          if (aIsAnchor) {
+            b.y = Math.round(b.y + dir * overlapY)
+          } else if (bIsAnchor) {
+            a.y = Math.round(a.y - dir * overlapY)
+          } else {
+            const half = Math.ceil(overlapY / 2)
+            a.y = Math.round(a.y - dir * half)
+            b.y = Math.round(b.y + dir * (overlapY - half))
+          }
+        }
+
+        if (minTopY !== undefined) {
+          if (a.y < minTopY && !aIsAnchor) a.y = minTopY
+          if (b.y < minTopY && !bIsAnchor) b.y = minTopY
+        }
+      }
+    }
+    if (!passMoved) break
+  }
+
+  if (!movedAny) return nodes
+  return nodes.map((n) => {
+    const pos = working.get(n.id)
+    if (!pos) return n
+    if (pos.x === n.position.x && pos.y === n.position.y) return n
+    return {
+      ...n,
+      position: { x: pos.x, y: pos.y },
+    }
+  })
+}
+
+const TOP_LEVEL_WORKSPACE_TYPES = new Set([
+  'directFleet',
+  'session',
+  'orphanPool',
+  'slackGroup',
+])
+
+const TOP_LEVEL_GAP_X = 56
+const TOP_LEVEL_GAP_Y = 48
+
+/**
  * Recalculates a `directFleet` (or nested `subTeamGroup` + its enclosing `directFleet`)
- * position & dimensions after a child session card is dragged inside it, shifting child
- * relative offsets cleanly so containers always wrap all members with zero clipping.
+ * position & dimensions after a child session card is dragged inside it, resolving any
+ * sibling overlaps inside the container and pushing apart overlapping sibling top-level
+ * workspaces so expanding a squad never collides with neighboring squads.
  */
 export function fitFleetContainerToChildren(
   nodes: TopologyNode[],
   containerId: string,
+  draggedChildId?: string,
 ): TopologyNode[] {
   const container = nodes.find(
     (n) => n.id === containerId && (n.type === 'directFleet' || n.type === 'subTeamGroup'),
   )
   if (!container) return nodes
-  const children = nodes.filter((n) => n.parentId === containerId)
-  if (children.length === 0) return nodes
 
   const isSubTeam = container.type === 'subTeamGroup'
+  let workingNodes = nodes
+
+  // 1. Resolve sibling overlaps inside this container before measuring bounds.
+  if (draggedChildId) {
+    const siblingIds = new Set(
+      workingNodes.filter((n) => n.parentId === containerId).map((n) => n.id),
+    )
+    if (siblingIds.has(draggedChildId) && siblingIds.size > 1) {
+      workingNodes = resolvePeerBoxOverlaps(
+        workingNodes,
+        siblingIds,
+        draggedChildId,
+        GRID_GAP_X,
+        isSubTeam ? SUB_TEAM_ROW_GAP_Y : GRID_GAP_Y,
+      )
+    }
+  }
+
+  const freshContainer = workingNodes.find((n) => n.id === containerId)
+  if (!freshContainer) return workingNodes
+  const children = workingNodes.filter((n) => n.parentId === containerId)
+  if (children.length === 0) return workingNodes
+
   const padX = isSubTeam ? SUB_TEAM_PAD_X : FLEET_CONTAINER_PAD_X
   const padBottom = isSubTeam ? SUB_TEAM_PAD_BOTTOM : FLEET_CONTAINER_PAD_BOTTOM
   const minChildTop = isSubTeam
@@ -364,18 +507,18 @@ export function fitFleetContainerToChildren(
   const innerW = maxX - minX
   const nextW = Math.max(minW, Math.round(innerW + padX * 2))
   const nextH = Math.round(minChildTop + (maxY - minY) + padBottom)
-  const nextContainerX = Math.round(container.position.x + shiftX)
-  const nextContainerY = Math.round(container.position.y + shiftY)
+  const nextContainerX = Math.round(freshContainer.position.x + shiftX)
+  const nextContainerY = Math.round(freshContainer.position.y + shiftY)
 
   const unchanged =
     shiftX === 0 &&
     shiftY === 0 &&
-    container.width === nextW &&
-    container.height === nextH
+    freshContainer.width === nextW &&
+    freshContainer.height === nextH
 
-  const nextNodes = unchanged
-    ? nodes
-    : nodes.map((n) => {
+  let nextNodes = unchanged
+    ? workingNodes
+    : workingNodes.map((n) => {
         if (n.id === containerId) {
           return {
             ...n,
@@ -399,10 +542,81 @@ export function fitFleetContainerToChildren(
         return n
       })
 
-  if (isSubTeam && container.parentId) {
-    return fitFleetContainerToChildren(nextNodes, container.parentId)
+  // 2. If we resized a nested subTeamGroup, propagate upward to its enclosing directFleet
+  //    (treating the subTeamGroup as the moved anchor so siblings inside the fleet stay clear).
+  if (isSubTeam && freshContainer.parentId) {
+    return fitFleetContainerToChildren(nextNodes, freshContainer.parentId, containerId)
   }
+
+  // 3. After resizing a top-level directFleet, resolve any overlap with neighboring top-level
+  //    workspaces (sibling squads, standalone sessions, orphan pool, Slack groups).
+  const topPeers = new Set(
+    nextNodes
+      .filter((n) => !n.parentId && n.type !== undefined && TOP_LEVEL_WORKSPACE_TYPES.has(n.type))
+      .map((n) => n.id),
+  )
+  if (topPeers.has(containerId) && topPeers.size > 1) {
+    const moss = nextNodes.find((n) => n.id === 'moss-kube')
+    const minTopY = moss
+      ? Math.round(moss.position.y + resolveNodeDim(moss).height + 48)
+      : undefined
+    nextNodes = resolvePeerBoxOverlaps(
+      nextNodes,
+      topPeers,
+      containerId,
+      TOP_LEVEL_GAP_X,
+      TOP_LEVEL_GAP_Y,
+      minTopY,
+    )
+  }
+
   return nextNodes
+}
+
+/**
+ * Unified post-drag settlement entrypoint called from React Flow's `onNodeDragStop`:
+ * - Dragging a card or sub-team inside a container resolves sibling overlaps, refits all
+ *   ancestor containers, and pushes apart any overlapping top-level sibling workspaces.
+ * - Dragging a top-level squad container or standalone card pushes apart overlapping
+ *   top-level sibling workspaces with clean clearance.
+ */
+export function settleTopologyAfterDrag(
+  nodes: TopologyNode[],
+  draggedNodeId: string,
+): TopologyNode[] {
+  const dragged = nodes.find((n) => n.id === draggedNodeId)
+  if (!dragged) return nodes
+
+  if (
+    dragged.parentId &&
+    (dragged.parentId.startsWith('direct-fleet:') || dragged.parentId.startsWith('sub-team:'))
+  ) {
+    return fitFleetContainerToChildren(nodes, dragged.parentId, dragged.id)
+  }
+
+  if (!dragged.parentId && dragged.type && TOP_LEVEL_WORKSPACE_TYPES.has(dragged.type)) {
+    const topPeers = new Set(
+      nodes
+        .filter((n) => !n.parentId && n.type !== undefined && TOP_LEVEL_WORKSPACE_TYPES.has(n.type))
+        .map((n) => n.id),
+    )
+    if (topPeers.size > 1) {
+      const moss = nodes.find((n) => n.id === 'moss-kube')
+      const minTopY = moss
+        ? Math.round(moss.position.y + resolveNodeDim(moss).height + 48)
+        : undefined
+      return resolvePeerBoxOverlaps(
+        nodes,
+        topPeers,
+        dragged.id,
+        TOP_LEVEL_GAP_X,
+        TOP_LEVEL_GAP_Y,
+        minTopY,
+      )
+    }
+  }
+
+  return nodes
 }
 
 export interface BuiltTopologyGraph {
@@ -1454,7 +1668,7 @@ export function buildTopologyGraph({
                 initialHeight: stg.height,
                 style: { width: stg.width, height: stg.height },
                 zIndex: 4,
-                draggable: false,
+                draggable: true,
                 selectable: false,
                 data: {
                   kind: 'subTeamGroup',
@@ -1491,7 +1705,6 @@ export function buildTopologyGraph({
               style: { width: sq.boxW, height: sq.boxH },
               zIndex: 0,
               draggable: true,
-              dragHandle: '.moss-fleet-drag-handle',
               selectable: true,
               data: {
                 kind: 'directFleet',
@@ -2256,7 +2469,7 @@ export function computeStructuralSignature(nodes: readonly TopologyNode[]): stri
         `s|${n.id}|${n.parentId ?? ''}|${s.enrolled ? 1 : 0}|${s.parent_slot_id ?? ''}|${normalizeSquadKey(s.team_group ?? '')}|${(s.org_role ?? '').trim().toLowerCase()}`,
       )
     } else {
-      parts.push(`c|${n.id}|${n.parentId ?? ''}|${n.width ?? ''}|${n.height ?? ''}`)
+      parts.push(`c|${n.id}|${n.parentId ?? ''}`)
     }
   }
   parts.sort()

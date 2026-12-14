@@ -754,8 +754,9 @@ export const DirectFleetNode = memo(function DirectFleetNode({
       data-slot="topology-direct-fleet-node"
       data-squad-theme={squadTheme?.id ?? 'moss'}
       style={trayStyle}
+      title="拖动编队边框或空白区域可整组移动"
       className={[
-        'relative h-full w-full overflow-hidden rounded-[var(--r-panel)] border-[1.5px] transition-opacity duration-150',
+        'relative h-full w-full cursor-grab overflow-hidden rounded-[var(--r-panel)] border-[1.5px] transition-opacity duration-150 active:cursor-grabbing',
         dimmed && 'opacity-30',
       ]
         .filter(Boolean)
@@ -870,8 +871,9 @@ export const SubTeamGroupNode = memo(function SubTeamGroupNode({
       data-slot="topology-sub-team-group-node"
       data-squad-theme={squadTheme?.id ?? 'moss'}
       style={containerStyle}
+      title="拖动可整体移动直属执行组"
       className={[
-        'relative h-full w-full overflow-hidden rounded-xl border border-dashed transition-opacity duration-150',
+        'relative h-full w-full cursor-grab overflow-hidden rounded-xl border border-dashed transition-opacity duration-150 active:cursor-grabbing',
         dimmed && 'opacity-30',
       ]
         .filter(Boolean)

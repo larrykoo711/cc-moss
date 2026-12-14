@@ -40,11 +40,11 @@ import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedSta
 import { NodeInspectorDrawer } from './NodeInspectorDrawer'
 import {
   buildTopologyGraph,
-  fitFleetContainerToChildren,
   isSessionRecentlyActive,
   normalizeSquadKey,
   reconcileEdgesIncremental,
   reconcileNodesIncremental,
+  settleTopologyAfterDrag,
   type TopologyNode,
   type TopologyScope,
 } from './topologyLayout'
@@ -742,12 +742,7 @@ function OrgTopologyCanvasInner({
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeDragStop={(_event, node) => {
-              if (
-                node.parentId &&
-                (node.parentId.startsWith('direct-fleet:') || node.parentId.startsWith('sub-team:'))
-              ) {
-                setNodes((prev) => fitFleetContainerToChildren(prev, node.parentId!))
-              }
+              setNodes((prev) => settleTopologyAfterDrag(prev, node.id))
             }}
             onNodeClick={(_event, node) => setSelectedNodeId(node.id)}
             onPaneClick={() => setSelectedNodeId(null)}

@@ -13,6 +13,7 @@ import {
   pickAdaptiveGridCols,
   reconcileNodesIncremental,
   sessionNodeId,
+  settleTopologyAfterDrag,
   SLACK_AGENTS_GROUP_ID,
   SLACK_CHANNELS_GROUP_ID,
   SLACK_HUMANS_GROUP_ID,
@@ -595,8 +596,8 @@ test('wrapped org-tree caps fan-out to 2-4 columns with zero overlaps and dragga
   const fleetId = makeSquadFleetId(normalizeSquadKey('alpha-squad'))
   const fleet = built.nodes.find((n) => n.id === fleetId)
   assert.ok(fleet, 'alpha-squad >= 2 gets a squad frame')
-  assert.equal(fleet.draggable, true, 'squad frame must be draggable')
-  assert.equal(fleet.dragHandle, '.moss-fleet-drag-handle')
+  assert.equal(fleet.draggable, true, 'squad frame must be draggable anywhere on the container')
+  assert.equal(fleet.dragHandle, undefined, 'squad frame must not restrict dragging to header-only dragHandle')
 
   // 5 subordinates wrap 3+2 inside a subTeamGroup (compact width < 1050px, NOT ~1570px 1x5 line)
   assert.ok(fleet.width < 1050, `expected wrapped width < 1050, got ${fleet.width}`)
@@ -611,7 +612,7 @@ test('wrapped org-tree caps fan-out to 2-4 columns with zero overlaps and dragga
   assert.ok(subTeam, '5 wrapped subordinates in multi-squad mode must create a subTeamGroup')
   assert.equal(subTeam.parentId, fleetId)
   assert.equal(subTeam.zIndex, 4)
-  assert.equal(subTeam.draggable, false)
+  assert.equal(subTeam.draggable, true)
   assert.equal(subTeam.selectable, false)
 
   // Zero overlap across all 6 session cards inside alpha-squad (resolved in absolute coordinates)
@@ -990,4 +991,112 @@ test('multi-row direct subordinates wrap into subTeamGroup with 1 clean edge, pa
 
   // Case 2: 7 workers in solo-squad mode (4+3 -> subTeamGroup)
   buildAndAssert(7, [], ['alpha-studio'])
+})
+
+test('settleTopologyAfterDrag resolves in-group card overlaps, expands containers, pushes sibling squads apart, and preserves drag across status ticks', () => {
+  const alphaNodes = [
+    makeSession({ slot_id: 'al-lead', name: 'alpha-lead', org_role: 'leader', team_group: 'alpha-studio' }),
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeSession({
+        slot_id: `al-w${i + 1}`,
+        name: `alpha-w${i + 1}`,
+        org_role: 'worker',
+        team_group: 'alpha-studio',
+        parent_slot_id: 'al-lead',
+      }),
+    ),
+  ]
+  const betaNodes = Array.from({ length: 4 }, (_, i) =>
+    makeSession({ slot_id: `bt-${i + 1}`, name: `beta-${i + 1}`, org_role: 'worker', team_group: 'beta-studio' }),
+  )
+
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [...alphaNodes, ...betaNodes] }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const alphaFleetId = makeSquadFleetId('alpha-studio')
+  const betaFleetId = makeSquadFleetId('beta-studio')
+  const subTeamId = makeSubTeamGroupId('al-lead')
+  const alphaFleet = built.nodes.find((n) => n.id === alphaFleetId)
+  assert.ok(alphaFleet)
+  assert.equal(alphaFleet.draggable, true, 'directFleet must be draggable anywhere on the frame')
+  assert.equal(alphaFleet.dragHandle, undefined, 'directFleet must not restrict dragging to header-only dragHandle')
+
+  // Simulate dragging al-w5 right on top of al-w3 AND extending past alpha-studio into beta-studio
+  const w3 = built.nodes.find((n) => n.id === sessionNodeId('al-w3'))
+  const w5Id = sessionNodeId('al-w5')
+  assert.ok(w3)
+  const dragged = built.nodes.map((n) =>
+    n.id === w5Id
+      ? { ...n, position: { x: w3.position.x + 120, y: w3.position.y } }
+      : n,
+  )
+
+  const settled = settleTopologyAfterDrag(dragged, w5Id)
+  const nodeById = new Map(settled.map((n) => [n.id, n]))
+
+  // 1. Zero overlap among sibling cards inside subTeamGroup
+  const subMembers = settled.filter((n) => n.parentId === subTeamId)
+  for (let i = 0; i < subMembers.length; i++) {
+    for (let j = i + 1; j < subMembers.length; j++) {
+      assert.equal(
+        boxesOverlap(nodeBox(subMembers[i]), nodeBox(subMembers[j])),
+        false,
+        `in-group cards ${subMembers[i].id} and ${subMembers[j].id} must not overlap after drag`,
+      )
+    }
+  }
+
+  // 2. Zero overlap between expanded alpha-studio and neighboring beta-studio
+  const settledAlpha = nodeById.get(alphaFleetId)
+  const settledBeta = nodeById.get(betaFleetId)
+  assert.ok(settledAlpha && settledBeta)
+  assert.equal(
+    boxesOverlap(nodeBox(settledAlpha), nodeBox(settledBeta)),
+    false,
+    'expanding alpha-studio must push beta-studio clear with zero overlap',
+  )
+  assert.ok(
+    settledBeta.position.x >= settledAlpha.position.x + settledAlpha.width + 56,
+    'beta-studio must keep >= 56px horizontal breathing room from expanded alpha-studio',
+  )
+
+  // 3. Subsequent SSE status tick must preserve resized container & dragged card positions
+  const tickBuilt = buildTopologyGraph({
+    data: makeTopology({
+      nodes: [...alphaNodes.map((n, i) => (i === 1 ? { ...n, busy: true } : n)), ...betaNodes],
+    }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  const afterTick = reconcileNodesIncremental(settled, tickBuilt.nodes, false)
+  const alphaAfterTick = afterTick.find((n) => n.id === alphaFleetId)
+  const betaAfterTick = afterTick.find((n) => n.id === betaFleetId)
+  assert.equal(alphaAfterTick.width, settledAlpha.width, 'status tick must keep resized fleet width')
+  assert.deepEqual(betaAfterTick.position, settledBeta.position, 'status tick must keep pushed sibling fleet position')
+
+  // 4. Dragging beta-studio directly onto alpha-studio pushes them cleanly apart with zero overlap
+  const draggedFleet = settled.map((n) =>
+    n.id === betaFleetId
+      ? { ...n, position: { x: settledAlpha.position.x + 80, y: settledAlpha.position.y + 40 } }
+      : n,
+  )
+  const settledFleet = settleTopologyAfterDrag(draggedFleet, betaFleetId)
+  const a2 = settledFleet.find((n) => n.id === alphaFleetId)
+  const b2 = settledFleet.find((n) => n.id === betaFleetId)
+  assert.equal(
+    boxesOverlap(nodeBox(a2), nodeBox(b2)),
+    false,
+    'dragging beta-studio onto alpha-studio must settle with zero overlap',
+  )
 })
