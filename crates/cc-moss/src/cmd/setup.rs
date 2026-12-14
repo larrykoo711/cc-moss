@@ -238,6 +238,16 @@ pub fn reconcile_quiet() -> Result<Vec<String>> {
     };
     let mut changes = Vec::new();
     let mut updated = Vec::new();
+    // Self-heal any dangling `*.app/Contents/MacOS/cc-moss-cli` symlinks on PATH first
+    // so downstream hook / alias probes resolve a live binary instead of deadlocking.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(app_bundle) = super::app::app_for_cli(&exe) {
+            let fixed = super::app::refresh_cli_symlinks(&app_bundle);
+            if fixed > 0 {
+                updated.push(format!("CLI 软链已自动修复 ({fixed})"));
+            }
+        }
+    }
     if let Ok(path) = settings_path(None) {
         if path.exists() {
             if let Some(c) = settings_change(&opts)? {

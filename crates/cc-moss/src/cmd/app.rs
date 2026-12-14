@@ -605,17 +605,53 @@ pub fn replace_from_update(source: &Path, dest: &Path, want: &str) -> Result<Pla
     Ok(done)
 }
 
+/// Returns true when `path` lives inside an ephemeral temporary directory
+/// (such as macOS `/var/folders/...`, `/tmp`, or `std::env::temp_dir()`).
+/// Test harnesses install fake bundles under temp dirs; system/PATH CLI
+/// symlinks must NEVER be repointed to an ephemeral target that will dangle
+/// as soon as the temp dir is cleaned up.
+fn is_ephemeral_temp_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("/tmp/")
+        || raw.starts_with("/private/tmp/")
+        || raw.starts_with("/var/folders/")
+        || raw.starts_with("/private/var/folders/")
+    {
+        return true;
+    }
+    let tmp = std::env::temp_dir();
+    if !tmp.as_os_str().is_empty() && path.starts_with(&tmp) {
+        return true;
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(&tmp) {
+        if path.starts_with(&canon_tmp) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Repoint existing CLI symlinks (such as `~/.local/bin/cc-moss`) that point
 /// at any `*.app/Contents/MacOS/cc-moss-cli` so they follow `dest`'s bundled
 /// CLI and never dangle after an install, upgrade, or duplicate cleanup.
-/// Never creates new files, and never touches regular files or non-app links.
-pub fn refresh_cli_symlinks(dest: &Path) {
+/// Never creates new files, never touches regular files or non-app links,
+/// never points symlinks into ephemeral temp dirs, and when installing a
+/// per-user app under `$HOME`, never mutates system-wide symlinks outside `$HOME`.
+pub fn refresh_cli_symlinks(dest: &Path) -> usize {
+    if std::env::var_os("CC_MOSS_SKIP_CLI_SYMLINK_REFRESH").is_some() {
+        return 0;
+    }
     let Some(cli) = executable_bundled_cli(dest) else {
-        return;
+        return 0;
     };
+    if is_ephemeral_temp_path(&cli) || is_ephemeral_temp_path(dest) {
+        return 0;
+    }
+    let home_dir = home();
+    let per_user_dest = home_dir.as_ref().is_some_and(|h| dest.starts_with(h));
     let mut candidates = Vec::new();
-    if let Some(h) = home() {
-        candidates.push(moss_core::aliases::link_dir(&h).join(moss_core::aliases::PROGRAM));
+    if let Some(ref h) = home_dir {
+        candidates.push(moss_core::aliases::link_dir(h).join(moss_core::aliases::PROGRAM));
     }
     if let Some(arg0) = std::env::args_os().next().map(PathBuf::from) {
         if arg0.is_absolute() && !candidates.contains(&arg0) {
@@ -630,9 +666,16 @@ pub fn refresh_cli_symlinks(dest: &Path) {
             }
         }
     }
+    let mut updated = 0usize;
     for link in candidates {
-        let _ = refresh_cli_symlink_at(&link, &cli);
+        if per_user_dest && !home_dir.as_ref().is_some_and(|h| link.starts_with(h)) {
+            continue;
+        }
+        if matches!(refresh_cli_symlink_at(&link, &cli), Ok(true)) {
+            updated += 1;
+        }
     }
+    updated
 }
 
 /// Atomically repoint `link` to `target_cli` if `link` is already a symlink
@@ -1345,5 +1388,25 @@ mod tests {
         assert!(!refresh_cli_symlink_at(&regular, &new_cli).unwrap());
         assert!(!std::fs::symlink_metadata(&regular).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&regular).unwrap(), "standalone");
+    }
+
+    #[test]
+    fn refresh_cli_symlinks_never_points_into_ephemeral_temp_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let temp_app = dir.path().join("Applications/cc-moss.app");
+        let temp_cli = bundled_cli(&temp_app);
+        std::fs::create_dir_all(temp_cli.parent().unwrap()).unwrap();
+        std::fs::write(&temp_cli, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&temp_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(is_ephemeral_temp_path(&temp_cli));
+        assert!(is_ephemeral_temp_path(Path::new(
+            "/private/var/folders/7v/abc/T/.tmp123/cc-moss.app/Contents/MacOS/cc-moss-cli"
+        )));
+        assert!(!is_ephemeral_temp_path(Path::new(
+            "/Applications/cc-moss.app/Contents/MacOS/cc-moss-cli"
+        )));
+        assert_eq!(refresh_cli_symlinks(&temp_app), 0);
     }
 }

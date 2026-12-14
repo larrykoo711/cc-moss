@@ -552,7 +552,29 @@ impl ProactiveRunner {
                     .is_none_or(|last| now.duration_since(last) >= ENV_HYGIENE_EVERY)
             {
                 self.last_env_hygiene_tick = Some(now);
-                let hygiene = super::runtime::probe_env_hygiene();
+                let mut hygiene = super::runtime::probe_env_hygiene();
+                let auto_healable = hygiene.claude_hooks == "broken"
+                    || hygiene.agy_hooks == "broken"
+                    || hygiene.claude_hooks == "outdated"
+                    || hygiene.agy_hooks == "outdated"
+                    || !hygiene.t_alias_ok
+                    || !hygiene.toolkit_healthy;
+                if auto_healable {
+                    match super::setup::reconcile_quiet() {
+                        Ok(fixed) if !fixed.is_empty() => {
+                            say(&format!(
+                                "proactive: env hygiene auto-healed {} item(s): {}",
+                                fixed.len(),
+                                fixed.join(", ")
+                            ));
+                            hygiene = super::runtime::probe_env_hygiene();
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            say(&format!("proactive: env hygiene auto-heal failed: {e:#}"));
+                        }
+                    }
+                }
                 handle_env_hygiene_observation(
                     &self.state,
                     &mut self.dedup,
@@ -1351,14 +1373,41 @@ fn handle_env_hygiene_observation(
         .map(|i| format!("• {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = sanitize_outbound(&format!(
-        "{bullets}\n回「帮我环境对账」或在控制台「巡检」页点一键对账即可修复。"
-    ));
+    let guard_locked = hygiene.claude_hooks == "broken" || hygiene.agy_hooks == "broken";
+    let body = sanitize_outbound(&if guard_locked {
+        format!(
+            "{bullets}\n前置守卫路径已失效（分身暂时无法代执行），请在控制台「巡检」页点一键对账，或本机运行 `cc-moss setup --reconcile --yes` 修复。"
+        )
+    } else {
+        format!("{bullets}\n回「帮我环境对账」或在控制台「巡检」页点一键对账即可修复。")
+    });
     say(&format!(
-        "proactive: env hygiene status={} ({} issues); alerting Owner",
+        "proactive: env hygiene status={} ({} issues, guard_locked={}); alerting Owner",
         hygiene.status,
-        hygiene.issues.len()
+        hygiene.issues.len(),
+        guard_locked
     ));
+    if guard_locked {
+        // Guard hook is broken so Moss cannot execute tools; deliver direct notice instead of
+        // asking Owner to reply to a deadlocked Moss session.
+        let notice = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(now_ms),
+            kind: ProactiveNoticeKind::EnvHygiene,
+            title,
+            body,
+            target_channel: home_channel_id.map(str::to_string),
+            target_thread_ts: None,
+            dedup_key: Some(dedup_key),
+            created_at_ms: now_ms,
+        };
+        if let Err(e) = enqueue_notice(state, &notice) {
+            say(&format!(
+                "proactive: error enqueueing guard-locked env hygiene notice: {e:#}"
+            ));
+        }
+        return;
+    }
     let fact = format!(
         "本机运行环境巡检发现以下异常（级别 {}）：\n{bullets}\n主人回复让你帮忙对账，或在控制台「巡检」页点一键对账即可自动修复。",
         hygiene.status
