@@ -2446,11 +2446,16 @@ pub struct SlackSupervisor {
     daemon_stop: Arc<AtomicBool>,
     worker_stop: Option<Arc<AtomicBool>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    spawned_at: Option<Instant>,
+    respawn_backoff: Duration,
     next_check: Instant,
     was_enabled: Option<bool>,
 }
 
 const SLACK_SUPERVISOR_CHECK_EVERY: Duration = Duration::from_secs(2);
+const SLACK_RESPAWN_BACKOFF_MIN: Duration = Duration::from_secs(2);
+const SLACK_RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const SLACK_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
 
 impl SlackSupervisor {
     pub fn new(state: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
@@ -2460,6 +2465,8 @@ impl SlackSupervisor {
             daemon_stop,
             worker_stop: None,
             handle: None,
+            spawned_at: None,
+            respawn_backoff: SLACK_RESPAWN_BACKOFF_MIN,
             next_check: Instant::now(),
             was_enabled: None,
         }
@@ -2484,11 +2491,37 @@ impl SlackSupervisor {
                 log_fn("slack bridge not started (slack.enabled = false)");
             }
             self.was_enabled = Some(false);
+            self.respawn_backoff = SLACK_RESPAWN_BACKOFF_MIN;
             return;
         }
 
         self.was_enabled = Some(true);
-        if self.handle.is_some() {
+        if let Some(handle) = self.handle.as_ref() {
+            if !handle.is_finished() {
+                if self
+                    .spawned_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= SLACK_HEALTHY_RESET_AFTER)
+                {
+                    self.respawn_backoff = SLACK_RESPAWN_BACKOFF_MIN;
+                }
+                return;
+            }
+            // Worker thread died unexpectedly (e.g. panic or premature exit): reap and respawn.
+            let dead = self.handle.take().unwrap();
+            if let Some(ws) = self.worker_stop.take() {
+                ws.store(true, Ordering::SeqCst);
+            }
+            match dead.join() {
+                Ok(()) => {
+                    log_fn("error: slack bridge worker exited unexpectedly; scheduling restart")
+                }
+                Err(_) => {
+                    log_fn("error: slack bridge worker panicked; scheduling automatic restart")
+                }
+            }
+            let wait = self.respawn_backoff;
+            self.respawn_backoff = (self.respawn_backoff * 2).min(SLACK_RESPAWN_BACKOFF_MAX);
+            self.next_check = now + wait;
             return;
         }
         let worker_stop = Arc::new(AtomicBool::new(false));
@@ -2518,12 +2551,21 @@ impl SlackSupervisor {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     });
-                run_bridge(&state, &cfg_path, &paths, &api, &*store, &combined_stop);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_bridge(&state, &cfg_path, &paths, &api, &*store, &combined_stop);
+                }));
                 combined_stop.store(true, Ordering::SeqCst);
+                if result.is_err() {
+                    let _ = moss_core::daemon::append_log(
+                        &paths.log,
+                        "error: slack bridge caught panic; supervisor will respawn worker",
+                    );
+                }
             })
             .expect("spawn cc-moss-slack worker");
         self.worker_stop = Some(worker_stop);
         self.handle = Some(handle);
+        self.spawned_at = Some(now);
         log_fn("slack bridge started (slack.enabled = true)");
     }
 
@@ -2537,11 +2579,12 @@ impl SlackSupervisor {
                 log_fn("error: slack bridge worker stopped unexpectedly");
             }
         }
+        self.spawned_at = None;
     }
 
     #[cfg(test)]
     pub fn is_running(&self) -> bool {
-        self.handle.is_some()
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 }
 

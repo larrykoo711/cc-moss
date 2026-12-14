@@ -63,7 +63,7 @@ export function MossToaster({ theme }: Readonly<MossToasterProps>) {
       theme={theme}
       richColors={false}
       closeButton
-      visibleToasts={4}
+      visibleToasts={3}
       gap={10}
       offset={{ top: 14 }}
       mobileOffset={{ top: 12, left: 12, right: 12 }}

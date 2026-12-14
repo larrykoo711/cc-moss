@@ -424,14 +424,14 @@ export function PopConfirm({
   const isControlled = openProp !== undefined
   const open = isControlled ? openProp : uncontrolledOpen
 
-  function setOpen(next: boolean) {
-    if (pending) return
+  function setOpen(next: boolean, force = false) {
+    if (pending && !force) return
     if (!isControlled) setUncontrolledOpen(next)
     onOpenChange?.(next)
   }
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root open={open} onOpenChange={(next) => setOpen(next)}>
       <span ref={triggerWrapRef} className={joinClass('inline-flex', triggerWrapperClassName)}>
         <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       </span>
@@ -482,7 +482,7 @@ export function PopConfirm({
             onConfirm={() =>
               void runConfirm(onConfirm, {
                 setPending,
-                close: () => setOpen(false),
+                close: () => setOpen(false, true),
               })
             }
           >

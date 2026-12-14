@@ -7,7 +7,6 @@ import {
   RiCheckboxCircleFill,
   RiCheckDoubleLine,
   RiCloseLine,
-  RiDownloadCloud2Line,
   RiErrorWarningFill,
   RiFolder3Line,
   RiForbid2Fill,
@@ -336,20 +335,18 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const [data, setData] = useState<SkillsResponse | null>(null)
   const [fleetItems, setFleetItems] = useState<SkillItem[] | null>(null)
   const [loading, setLoading] = useState(true)
-  const [syncing, setSyncing] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
   const checkCooldown = useActionCooldown('skills:check-updates', 30)
   const upgradeCooldown = useActionCooldown('skills:dispatch-upgrade', 60)
-  const syncCooldown = useActionCooldown('skills:sync-builtin', 30)
   const [error, setError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
   const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null)
 
   const loadSkills = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true)
+    async (signal?: AbortSignal, silent = false) => {
+      if (!silent) setLoading(true)
       setError(null)
       try {
         const res = await api.getSkills(
@@ -373,7 +370,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         if (signal?.aborted) return
         setError(err instanceof Error ? err.message : '加载技能列表失败')
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !silent) {
           setLoading(false)
         }
       }
@@ -479,35 +476,11 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   })
 
   const handleRefresh = useCallback(() => {
-    void loadSkills()
+    void loadSkills(undefined, true)
   }, [loadSkills])
 
-  const handleSyncBuiltin = useCallback(async () => {
-    setSyncing(true)
-    const pending = notify.loading('正在同步内置与全局技能…', {
-      id: 'moss-skills-sync',
-      description: '对账 ~/.claude/skills 与 skills.json 单源索引',
-    })
-    try {
-      const res = await api.syncBuiltinSkills()
-      syncCooldown.trigger()
-      const description =
-        res.updated_paths.length > 0
-          ? `已更新 ${res.updated_paths.length} 处路径`
-          : '全部路径均已是最新单源状态'
-      pending.settle.success(res.message || '内置与全局技能已同步对齐', { description })
-      await loadSkills()
-    } catch (err) {
-      pending.settle.error('同步内置技能失败', {
-        description: err instanceof Error ? err.message : '请检查本机目录权限',
-      })
-      throw err
-    } finally {
-      setSyncing(false)
-    }
-  }, [loadSkills, syncCooldown])
-
   const handleCheckUpdates = useCallback(async () => {
+    if (checkingUpdates || checkCooldown.active) return
     setCheckingUpdates(true)
     const pending = notify.loading('正在核查第三方技能上游版本…', {
       id: 'moss-skills-check',
@@ -515,13 +488,14 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     })
     try {
       const res = await api.checkSkillUpdates()
-      checkCooldown.trigger()
-      if (res.updates_available > 0 || res.drift > 0) {
+      const foundActionable = res.updates_available > 0 || res.drift > 0
+      if (foundActionable) {
         pending.settle.warning('检测到技能可更新或版本漂移', { description: res.message })
       } else {
+        checkCooldown.trigger()
         pending.settle.success('第三方技能版本均已对齐', { description: res.message })
       }
-      await loadSkills()
+      await loadSkills(undefined, true)
     } catch (err) {
       pending.settle.error('检查第三方技能更新失败', {
         description: err instanceof Error ? err.message : '请检查网络连接后重试',
@@ -529,9 +503,10 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setCheckingUpdates(false)
     }
-  }, [loadSkills, checkCooldown])
+  }, [checkingUpdates, checkCooldown, loadSkills])
 
   const handleDispatchUpgrade = useCallback(async () => {
+    if (dispatchingUpgrade || upgradeCooldown.active) return
     setDispatchingUpgrade(true)
     const pending = notify.loading('正在派发技能升级指令…', {
       id: 'moss-skills-upgrade',
@@ -550,7 +525,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setDispatchingUpgrade(false)
     }
-  }, [upgradeCooldown])
+  }, [dispatchingUpgrade, upgradeCooldown])
 
   const updatesAvailableCount = counts.updates_available ?? 0
   const driftCount = counts.drift ?? 0
@@ -668,180 +643,165 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
           </MossTooltip>
         )}
 
-        <button
-          type="button"
-          data-slot="check-skill-updates-btn"
-          aria-label="检查更新"
-          disabled={checkingUpdates || checkCooldown.active}
-          onClick={() => void handleCheckUpdates()}
-          className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
-        >
-          {checkingUpdates ? (
-            <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-          ) : (
-            <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-          )}
-          <span className="hidden sm:inline font-mono tabular-nums">
-            {checkingUpdates
-              ? '检查中…'
-              : checkCooldown.active
-                ? `已检查 ${checkCooldown.remainingSec}s`
-                : '检查更新'}
-          </span>
-        </button>
-
-        <PopConfirm
-          side="bottom"
-          align="end"
-          className="w-[320px] max-w-[calc(100vw-2rem)]"
-          title={
-            actionableTotal > 0
-              ? `派发 %skills-upgrade 升级 ${actionableTotal} 项技能？`
-              : '派发 %skills-upgrade 巡检技能？'
-          }
-          description={
-            <div className="space-y-2">
-              <p className="m-0">
-                将向 Agent 派发 <code className="font-mono text-foreground">%skills-upgrade</code>
-                ，执行差异安全预检、单源收敛升级并在 Slack 私信汇报结果。
-              </p>
-              {data?.updates_checked_at && (
-                <div className="font-mono text-[10.5px] text-subtle">
-                  上次检查：{data.updates_checked_at.replace('T', ' ').slice(0, 19)}
-                </div>
-              )}
-              {actionableSkills.length > 0 && (
-                <ul className="m-0 max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
-                  {actionableSkills.slice(0, 5).map((item) => {
-                    const delta =
-                      item.installed_commit &&
-                      item.latest_commit &&
-                      item.installed_commit !== item.latest_commit
-                        ? `@${item.installed_commit} → @${item.latest_commit}`
-                        : item.consistency_status === 'version_drift'
-                          ? '版本不一致'
-                          : item.expected_version
-                            ? `→ v${item.expected_version}`
-                            : '有新版本'
-                    return (
-                      <li
-                        key={item.id}
-                        className="flex list-none items-center justify-between gap-2 text-[11px]"
-                      >
-                        <span className="min-w-0 truncate font-mono font-medium text-foreground">
-                          {item.name}
-                        </span>
-                        <span
-                          className={
-                            item.consistency_status === 'version_drift'
-                              ? 'shrink-0 font-mono text-[10.5px] text-crimson-ink tabular-nums'
-                              : 'shrink-0 font-mono text-[10.5px] text-amber-ink tabular-nums'
-                          }
+        {/* Unified fixed-width stateful action: Check Updates when clean -> Upgrade N when actionable */}
+        {actionableTotal > 0 ? (
+          <PopConfirm
+            side="bottom"
+            align="end"
+            className="w-[320px] max-w-[calc(100vw-2rem)]"
+            title={`派发 %skills-upgrade 升级 ${actionableTotal} 项技能？`}
+            description={
+              <div className="space-y-2">
+                <p className="m-0">
+                  将向 Agent 派发 <code className="font-mono text-foreground">%skills-upgrade</code>
+                  ，执行差异安全预检、单源收敛升级并在 Slack 私信汇报结果（内置技能随重启自动对齐）。
+                </p>
+                {actionableSkills.length > 0 && (
+                  <ul className="m-0 max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
+                    {actionableSkills.slice(0, 5).map((item) => {
+                      const delta =
+                        item.installed_commit &&
+                        item.latest_commit &&
+                        item.installed_commit !== item.latest_commit
+                          ? `@${item.installed_commit} → @${item.latest_commit}`
+                          : item.consistency_status === 'version_drift'
+                            ? '版本不一致'
+                            : item.expected_version
+                              ? `→ v${item.expected_version}`
+                              : '有新版本'
+                      return (
+                        <li
+                          key={item.id}
+                          className="flex list-none items-center justify-between gap-2 text-[11px]"
                         >
-                          {delta}
-                        </span>
+                          <span className="min-w-0 truncate font-mono font-medium text-foreground">
+                            {item.name}
+                          </span>
+                          <span
+                            className={
+                              item.consistency_status === 'version_drift'
+                                ? 'shrink-0 font-mono text-[10.5px] text-crimson-ink tabular-nums'
+                                : 'shrink-0 font-mono text-[10.5px] text-amber-ink tabular-nums'
+                            }
+                          >
+                            {delta}
+                          </span>
+                        </li>
+                      )
+                    })}
+                    {actionableSkills.length > 5 && (
+                      <li className="list-none pt-0.5 text-[10.5px] text-subtle">
+                        … 其余还有 {actionableSkills.length - 5} 项待处理
                       </li>
-                    )
-                  })}
-                  {actionableSkills.length > 5 && (
-                    <li className="list-none pt-0.5 text-[10.5px] text-subtle">
-                      … 其余还有 {actionableSkills.length - 5} 项待处理
-                    </li>
-                  )}
-                </ul>
-              )}
-            </div>
-          }
-          confirmLabel="确认派发"
-          confirmingLabel="派发中…"
-          onConfirm={handleDispatchUpgrade}
-          trigger={
+                    )}
+                  </ul>
+                )}
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-subtle">
+                  <span className="font-mono tabular-nums">
+                    {data?.updates_checked_at
+                      ? `上次核查 ${data.updates_checked_at.replace('T', ' ').slice(5, 16)}`
+                      : '尚未核查上游'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={checkingUpdates || checkCooldown.active}
+                    onClick={() => void handleCheckUpdates()}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiRefreshLine
+                      className={['size-3', checkingUpdates && 'animate-spin']
+                        .filter(Boolean)
+                        .join(' ')}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {checkingUpdates
+                        ? '核查中…'
+                        : checkCooldown.active
+                          ? `已核查 ${checkCooldown.remainingSec}s`
+                          : '重新核查'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            }
+            confirmLabel="确认派发"
+            confirmingLabel="派发中…"
+            onConfirm={handleDispatchUpgrade}
+            trigger={
+              <button
+                type="button"
+                data-slot="skills-primary-action-btn"
+                aria-label={`升级 ${actionableTotal} 项技能`}
+                disabled={dispatchingUpgrade || upgradeCooldown.active}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+              >
+                {dispatchingUpgrade ? (
+                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                  {dispatchingUpgrade
+                    ? '派发中…'
+                    : upgradeCooldown.active
+                      ? `已派发 ${upgradeCooldown.remainingSec}s`
+                      : `升级 ${actionableTotal} 项`}
+                </span>
+              </button>
+            }
+          />
+        ) : (
+          <MossTooltip
+            content={
+              checkCooldown.active
+                ? `上游版本已核查，请 ${checkCooldown.remainingSec} 秒后再试`
+                : '核查第三方技能上游更新（内置托管技能随重启自动对齐）'
+            }
+          >
             <button
               type="button"
-              data-slot="dispatch-skill-upgrade-btn"
-              aria-label="一键升级技能"
-              disabled={dispatchingUpgrade || upgradeCooldown.active}
-              className={[
-                'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                actionableTotal > 0
-                  ? 'border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary-hover'
-                  : 'border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-              ].join(' ')}
+              data-slot="skills-primary-action-btn"
+              aria-label="检查技能更新"
+              disabled={checkingUpdates || checkCooldown.active || upgradeCooldown.active}
+              onClick={() => void handleCheckUpdates()}
+              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
             >
-              {dispatchingUpgrade ? (
-                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+              {checkingUpdates ? (
+                <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
               ) : (
-                <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
               )}
-              <span className="hidden sm:inline font-mono tabular-nums">
-                {dispatchingUpgrade
-                  ? '派发中…'
+              <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                {checkingUpdates
+                  ? '检查中…'
                   : upgradeCooldown.active
                     ? `已派发 ${upgradeCooldown.remainingSec}s`
-                    : '一键升级'}
-              </span>
-              {actionableTotal > 0 && !dispatchingUpgrade && !upgradeCooldown.active && (
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full border border-amber-border bg-amber-soft px-1 font-mono text-[10px] font-bold text-amber-ink tabular-nums">
-                  {actionableTotal}
-                </span>
-              )}
-            </button>
-          }
-        />
-
-        <PopConfirm
-          side="bottom"
-          align="end"
-          title="同步内置托管技能？"
-          description="将对账 ~/.claude/skills、~/.gemini/config/skills.json 与托管内置技能目录，对齐最新单源索引。"
-          confirmLabel="开始同步"
-          confirmingLabel="同步中…"
-          onConfirm={handleSyncBuiltin}
-          trigger={
-            <button
-              type="button"
-              data-slot="sync-builtin-skills-btn"
-              aria-label="同步内置技能"
-              disabled={syncing || syncCooldown.active}
-              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {syncing ? (
-                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <RiDownloadCloud2Line className="size-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <span className="hidden sm:inline font-mono tabular-nums">
-                {syncing
-                  ? '同步中…'
-                  : syncCooldown.active
-                    ? `已同步 ${syncCooldown.remainingSec}s`
-                    : '同步内置'}
+                    : checkCooldown.active
+                      ? `已检查 ${checkCooldown.remainingSec}s`
+                      : '检查更新'}
               </span>
             </button>
-          }
-        />
+          </MossTooltip>
+        )}
       </div>
     ),
     [
       guard,
       setGuard,
       hasActiveFilters,
-      syncing,
       checkingUpdates,
       dispatchingUpgrade,
       checkCooldown.active,
       checkCooldown.remainingSec,
       upgradeCooldown.active,
       upgradeCooldown.remainingSec,
-      syncCooldown.active,
-      syncCooldown.remainingSec,
       actionableTotal,
       actionableSkills,
       data?.updates_checked_at,
       handleResetFilters,
       handleCheckUpdates,
       handleDispatchUpgrade,
-      handleSyncBuiltin,
     ],
   )
 

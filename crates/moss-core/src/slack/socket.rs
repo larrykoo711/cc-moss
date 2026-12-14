@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Connector, Error as WsError, Message, WebSocket};
+use tungstenite::{Error as WsError, Message, WebSocket};
 
 /// Idle watchdog timeout (macOS sleep/wake half-open connection detector).
 pub const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(120);
@@ -375,17 +375,33 @@ fn connect_socket_with_timeouts(
         ..WebSocketConfig::default()
     };
 
-    let connector = if is_tls {
+    let stream = if is_tls {
         let tls = native_tls::TlsConnector::new()
             .map_err(|e| format!("TLS connector init failed: {e}"))?;
-        Connector::NativeTls(tls)
+        // Perform the native-tls handshake explicitly instead of letting
+        // tungstenite::client_tls_with_config panic on HandshakeError::WouldBlock
+        // when SO_RCVTIMEO/SO_SNDTIMEO triggers during a slow macOS handshake.
+        let tls_stream = match tls.connect(&host, tcp) {
+            Ok(s) => s,
+            Err(native_tls::HandshakeError::WouldBlock(_)) => {
+                return Err("websocket TLS handshake timed out".into());
+            }
+            Err(native_tls::HandshakeError::Failure(e)) => {
+                return Err(strip_ws_query_strings(&format!(
+                    "websocket TLS handshake failed: {e}"
+                )));
+            }
+        };
+        MaybeTlsStream::NativeTls(tls_stream)
     } else {
-        Connector::Plain
+        MaybeTlsStream::Plain(tcp)
     };
 
-    let (socket, _resp) =
-        tungstenite::client_tls_with_config(url, tcp, Some(ws_config), Some(connector))
-            .map_err(|e| strip_ws_query_strings(&format!("websocket handshake failed: {e}")))?;
+    let (socket, _resp) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tungstenite::client::client_with_config(url, stream, Some(ws_config))
+            .map_err(|e| strip_ws_query_strings(&format!("websocket handshake failed: {e}")))
+    }))
+    .map_err(|_| "websocket handshake panicked unexpectedly".to_string())??;
     Ok(socket)
 }
 

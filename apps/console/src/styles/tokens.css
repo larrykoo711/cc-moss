@@ -311,54 +311,45 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
   }
 }
 
-/* Unified larry-ui Top-Center Sonner Toast styling (semantic tokens only) */
+/* Unified larry-ui Top-Center Sonner Toast styling (semantic tokens only).
+ * CRITICAL: Never override Sonner's `position: absolute` or set `overflow: hidden`
+ * on `[data-sonner-toast]`, or Sonner's stacking `--offset` math and hover gap bridge break. */
 [data-sonner-toaster] {
   --width: 396px;
   font-family: var(--dl-font-sans);
 }
 
 [data-sonner-toast].moss-sonner-toast {
-  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  overflow: hidden;
   border-radius: 12px !important;
   border: 1px solid var(--border) !important;
   background: color-mix(in oklab, var(--popover) 96%, transparent) !important;
   color: var(--popover-foreground) !important;
   padding: 11px 34px 11px 16px !important;
-  box-shadow: var(--shadow-md) !important;
+  box-shadow: inset 3px 0 0 var(--border-control), var(--shadow-md) !important;
   backdrop-filter: blur(12px);
 }
 
-[data-sonner-toast].moss-sonner-toast::before {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  left: 0;
-  width: 3px;
-  background: var(--border-control);
+[data-sonner-toast][data-type="success"].moss-sonner-toast {
+  box-shadow: inset 3px 0 0 var(--moss), var(--shadow-md) !important;
 }
 
-[data-sonner-toast][data-type="success"].moss-sonner-toast::before {
-  background: var(--moss);
+[data-sonner-toast][data-type="error"].moss-sonner-toast {
+  box-shadow: inset 3px 0 0 var(--crimson), var(--shadow-md) !important;
 }
 
-[data-sonner-toast][data-type="error"].moss-sonner-toast::before {
-  background: var(--crimson);
+[data-sonner-toast][data-type="warning"].moss-sonner-toast {
+  box-shadow: inset 3px 0 0 var(--amber), var(--shadow-md) !important;
 }
 
-[data-sonner-toast][data-type="warning"].moss-sonner-toast::before {
-  background: var(--amber);
+[data-sonner-toast][data-type="info"].moss-sonner-toast {
+  box-shadow: inset 3px 0 0 var(--indigo), var(--shadow-md) !important;
 }
 
-[data-sonner-toast][data-type="info"].moss-sonner-toast::before {
-  background: var(--indigo);
-}
-
-[data-sonner-toast][data-type="loading"].moss-sonner-toast::before {
-  background: var(--primary);
+[data-sonner-toast][data-type="loading"].moss-sonner-toast {
+  box-shadow: inset 3px 0 0 var(--primary), var(--shadow-md) !important;
 }
 
 [data-sonner-toast].moss-sonner-toast [data-icon] {

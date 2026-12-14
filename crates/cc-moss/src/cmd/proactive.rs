@@ -210,8 +210,18 @@ impl ProactiveSupervisor {
         }
 
         self.was_enabled = Some(true);
-        if self.handle.is_some() {
-            return;
+        if let Some(handle) = self.handle.as_ref() {
+            if !handle.is_finished() {
+                return;
+            }
+            let dead = self.handle.take().unwrap();
+            if let Some(ws) = self.worker_stop.take() {
+                ws.store(true, Ordering::SeqCst);
+            }
+            match dead.join() {
+                Ok(()) => log_fn("error: proactive patrol exited unexpectedly; respawning"),
+                Err(_) => log_fn("error: proactive patrol panicked; respawning"),
+            }
         }
         let worker_stop = Arc::new(AtomicBool::new(false));
         let handle = worker_with_config(

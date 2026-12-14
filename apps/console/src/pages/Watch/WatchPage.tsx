@@ -381,13 +381,19 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   })
 
   const handleCheckUpdates = useCallback(async () => {
+    if (checking || checkCooldown.active) return
     setChecking(true)
-    const pending = notify.loading('正在核查上游版本与巡检状态…')
+    const pending = notify.loading('正在核查上游版本与巡检状态…', { id: 'moss-watch-check' })
     try {
       const res = await api.checkRuntimeWatch()
       setData(res)
       onAlertCountChange?.(res.alert_count)
-      checkCooldown.trigger()
+      const foundUpgradeable = res.runtimes.some(
+        (r) => r.update_available || r.unlinked_sessions > 0,
+      )
+      if (!foundUpgradeable) {
+        checkCooldown.trigger()
+      }
       pending.settle.success('已完成上游版本复检', {
         description: res.message,
       })
@@ -398,11 +404,12 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     } finally {
       setChecking(false)
     }
-  }, [onAlertCountChange, checkCooldown])
+  }, [checking, checkCooldown, onAlertCountChange])
 
   const handleReconcile = useCallback(async () => {
+    if (reconciling || reconcileCooldown.active) return
     setReconciling(true)
-    const pending = notify.loading('正在执行环境对账…')
+    const pending = notify.loading('正在执行环境对账…', { id: 'moss-watch-reconcile' })
     try {
       const res = await api.reconcileRuntimeEnv()
       reconcileCooldown.trigger()
@@ -416,12 +423,15 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     } finally {
       setReconciling(false)
     }
-  }, [loadWatch, reconcileCooldown])
+  }, [reconciling, reconcileCooldown, loadWatch])
 
   const handleDispatchUpgrade = useCallback(
     async (target: 'all' | 'claude' | 'agy' = 'all') => {
+      if (dispatchingTarget !== null) return
       setDispatchingTarget(target)
-      const pending = notify.loading(`正在向 ${botName} 派发升级指令…`)
+      const pending = notify.loading(`正在向 ${botName} 派发升级指令…`, {
+        id: `moss-watch-upgrade-${target}`,
+      })
       try {
         const res = await api.dispatchRuntimeUpgrade(target)
         if (target === 'all') {
@@ -445,7 +455,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         setDispatchingTarget(null)
       }
     },
-    [botName, upgradeAllCooldown, upgradeClaudeCooldown, upgradeAgyCooldown],
+    [dispatchingTarget, botName, upgradeAllCooldown, upgradeClaudeCooldown, upgradeAgyCooldown],
   )
 
   const handleCopyPath = useCallback((path: string, label: string) => {
@@ -453,117 +463,165 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     notify.copied(`${label} 路径`, shortenPath(path))
   }, [])
 
-  const hygieneNeedsAction = (data?.hygiene.issues.length ?? 0) > 0
-  const anyUpgradeable =
-    data?.runtimes.some((r) => r.update_available || r.unlinked_sessions > 0) ?? false
+  const hygieneIssueCount = data?.hygiene.issues.length ?? 0
+  const hygieneNeedsAction = hygieneIssueCount > 0
+  const upgradeableRuntimes = useMemo(
+    () => (data?.runtimes ?? []).filter((r) => r.update_available || r.unlinked_sessions > 0),
+    [data?.runtimes],
+  )
+  const anyUpgradeable = upgradeableRuntimes.length > 0
 
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        <MossTooltip
-          content={
-            checkCooldown.active
-              ? `复检冷却中，请 ${checkCooldown.remainingSec} 秒后再试`
-              : '实时核查上游 Claude / AGY 版本与本机巡检快照'
-          }
-        >
-          <button
-            type="button"
-            data-slot="watch-check-updates-btn"
-            aria-label="检查更新"
-            disabled={checking || checkCooldown.active}
-            onClick={() => void handleCheckUpdates()}
-            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control hover:bg-surface-stage disabled:cursor-not-allowed disabled:opacity-55"
+        {/* Contextual environment repair button: ONLY shown when hygiene issues actually exist (daemon auto-heals on boot & patrol) */}
+        {hygieneNeedsAction && (
+          <PopConfirm
+            side="bottom"
+            align="end"
+            title={`立即修复 ${hygieneIssueCount} 项环境配置？`}
+            description="将幂等修复 Claude/AGY Hooks、t 别名软链与单源 cc-moss-toolkit，不会中断运行中会话。"
+            confirmLabel="开始修复"
+            confirmingLabel="修复中…"
+            onConfirm={handleReconcile}
+            trigger={
+              <button
+                type="button"
+                data-slot="watch-reconcile-btn"
+                aria-label="修复环境配置"
+                disabled={reconciling || reconcileCooldown.active}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:bg-amber hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[104px]"
+              >
+                {reconciling ? (
+                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiToolsLine className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                  {reconciling
+                    ? '修复中…'
+                    : reconcileCooldown.active
+                      ? `已修复 ${reconcileCooldown.remainingSec}s`
+                      : `修复 ${hygieneIssueCount} 项`}
+                </span>
+              </button>
+            }
+          />
+        )}
+
+        {/* Unified fixed-width stateful runtime button: Check Updates when clean -> Upgrade Runtimes when actionable */}
+        {anyUpgradeable ? (
+          <PopConfirm
+            side="bottom"
+            align="end"
+            className="w-[300px] max-w-[calc(100vw-2rem)]"
+            title={`向 ${botName} 派发运行时升级？`}
+            description={
+              <div className="space-y-2">
+                <p className="m-0">
+                  将派发 <code className="font-mono text-foreground">%runtime-upgrade</code>
+                  ，验签新版二进制并仅在空闲且无内存 cron 的会话上平滑重启。
+                </p>
+                <ul className="m-0 space-y-1 rounded-[var(--r-micro)] border border-border bg-surface-stage/80 p-2 pl-2">
+                  {upgradeableRuntimes.map((rt) => (
+                    <li
+                      key={rt.id}
+                      className="flex list-none items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="font-medium text-foreground">{rt.label}</span>
+                      <span className="font-mono text-[10.5px] text-amber-ink tabular-nums">
+                        {rt.unlinked_sessions > 0
+                          ? `${rt.unlinked_sessions} 个失效进程`
+                          : rt.latest_version
+                            ? `→ ${rt.latest_version}`
+                            : '可升级'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-subtle">
+                  <span>核查于 {formatRelativeTime(data?.checked_at)}</span>
+                  <button
+                    type="button"
+                    disabled={checking || checkCooldown.active}
+                    onClick={() => void handleCheckUpdates()}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiRefreshLine
+                      className={['size-3', checking && 'animate-spin'].filter(Boolean).join(' ')}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {checking
+                        ? '核查中…'
+                        : checkCooldown.active
+                          ? `已核查 ${checkCooldown.remainingSec}s`
+                          : '重新核查'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            }
+            confirmLabel="确认派发"
+            confirmingLabel="派发中…"
+            onConfirm={() => handleDispatchUpgrade('all')}
+            trigger={
+              <button
+                type="button"
+                data-slot="watch-primary-action-btn"
+                aria-label="升级运行时"
+                disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+              >
+                {dispatchingTarget === 'all' ? (
+                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                  {dispatchingTarget === 'all'
+                    ? '派发中…'
+                    : upgradeAllCooldown.active
+                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                      : '升级运行时'}
+                </span>
+              </button>
+            }
+          />
+        ) : (
+          <MossTooltip
+            content={
+              checkCooldown.active
+                ? `复检冷却中，请 ${checkCooldown.remainingSec} 秒后再试`
+                : '实时核查上游 Claude / AGY 版本与本机巡检快照'
+            }
           >
-            <RiRefreshLine
-              className={['size-3.5 text-muted-foreground', checking && 'animate-spin']
-                .filter(Boolean)
-                .join(' ')}
-              aria-hidden="true"
-            />
-            <span className="hidden font-mono tabular-nums sm:inline">
-              {checking
-                ? '检查中…'
-                : checkCooldown.active
-                  ? `已检查 ${checkCooldown.remainingSec}s`
-                  : '检查更新'}
-            </span>
-          </button>
-        </MossTooltip>
-
-        <PopConfirm
-          side="bottom"
-          align="end"
-          title="执行环境一键对账？"
-          description="将幂等修复 Claude/AGY Hooks、t 别名软链与单源 cc-moss-toolkit，不会中断运行中会话。"
-          confirmLabel="开始对账"
-          confirmingLabel="对账中…"
-          onConfirm={handleReconcile}
-          trigger={
             <button
               type="button"
-              data-slot="watch-reconcile-btn"
-              aria-label="一键对账"
-              disabled={reconciling || reconcileCooldown.active}
-              className={[
-                'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                hygieneNeedsAction
-                  ? 'border-amber-border bg-amber-soft text-amber-ink hover:bg-amber hover:text-primary-foreground'
-                  : 'border-border bg-card text-foreground hover:border-border-control hover:bg-surface-stage',
-              ].join(' ')}
+              data-slot="watch-primary-action-btn"
+              aria-label="检查更新"
+              disabled={checking || checkCooldown.active || upgradeAllCooldown.active}
+              onClick={() => void handleCheckUpdates()}
+              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
             >
-              {reconciling ? (
-                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <RiToolsLine className="size-3.5" aria-hidden="true" />
-              )}
-              <span className="hidden font-mono tabular-nums sm:inline">
-                {reconciling
-                  ? '对账中…'
-                  : reconcileCooldown.active
-                    ? `已对账 ${reconcileCooldown.remainingSec}s`
-                    : '一键对账'}
-              </span>
-            </button>
-          }
-        />
-
-        <PopConfirm
-          side="bottom"
-          align="end"
-          title={`向 ${botName} 派发全量运行时升级？`}
-          description="将派发 %runtime-upgrade，验签新版二进制并仅在空闲且无内存 cron 的会话上平滑重启。"
-          confirmLabel="确认派发"
-          confirmingLabel="派发中…"
-          onConfirm={() => handleDispatchUpgrade('all')}
-          trigger={
-            <button
-              type="button"
-              data-slot="watch-dispatch-upgrade-btn"
-              aria-label="派发升级"
-              disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
-              className={[
-                'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                anyUpgradeable
-                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
-                  : 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground',
-              ].join(' ')}
-            >
-              {dispatchingTarget === 'all' ? (
-                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
-              )}
-              <span className="hidden font-mono tabular-nums sm:inline">
-                {dispatchingTarget === 'all'
-                  ? '派发中…'
+              <RiRefreshLine
+                className={['size-3.5 shrink-0 text-muted-foreground', checking && 'animate-spin']
+                  .filter(Boolean)
+                  .join(' ')}
+                aria-hidden="true"
+              />
+              <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                {checking
+                  ? '检查中…'
                   : upgradeAllCooldown.active
                     ? `已派发 ${upgradeAllCooldown.remainingSec}s`
-                    : '派发升级'}
+                    : checkCooldown.active
+                      ? `已检查 ${checkCooldown.remainingSec}s`
+                      : '检查更新'}
               </span>
             </button>
-          }
-        />
+          </MossTooltip>
+        )}
       </div>
     ),
     [
@@ -577,7 +635,10 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
       upgradeAllCooldown.active,
       upgradeAllCooldown.remainingSec,
       hygieneNeedsAction,
+      hygieneIssueCount,
       anyUpgradeable,
+      upgradeableRuntimes,
+      data?.checked_at,
       botName,
       handleCheckUpdates,
       handleReconcile,
@@ -864,19 +925,23 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                               aria-label={`升级 ${item.label}`}
                               disabled={isDispatching || itemCooldown.active}
                               className={[
-                                'inline-flex h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                                'inline-flex h-8 min-w-[94px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
                                 item.update_available || item.unlinked_sessions > 0
                                   ? 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground'
                                   : 'border-border bg-surface-stage text-muted-foreground hover:border-border-control hover:text-foreground',
                               ].join(' ')}
                             >
                               {isDispatching ? (
-                                <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                                <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
                               ) : (
-                                <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
+                                <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
                               )}
-                              <span className="font-mono tabular-nums">
-                                {itemCooldown.active ? `${itemCooldown.remainingSec}s` : '升级'}
+                              <span className="whitespace-nowrap font-mono tabular-nums">
+                                {isDispatching
+                                  ? '派发中'
+                                  : itemCooldown.active
+                                    ? `已派 ${itemCooldown.remainingSec}s`
+                                    : '升级'}
                               </span>
                             </button>
                           }

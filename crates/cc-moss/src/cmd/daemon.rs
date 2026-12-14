@@ -99,6 +99,36 @@ pub fn run() -> Result<bool> {
     super::host::write_last_heartbeat_ms(&paths.dir, started_ms);
     log(&paths, &format!("started: pid {pid}, version {VERSION}"));
 
+    // Non-blocking startup auto-reconcile: whenever the daemon boots after an upgrade
+    // or restart, silently align built-in skills, hooks, CLI symlinks, and `t` alias
+    // so users never have to click manual "sync built-in" buttons.
+    if std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_none()
+        && !moss_core::store_dir::state_dir().starts_with(std::env::temp_dir())
+    {
+        let log_path = paths.log.clone();
+        let _ = std::thread::Builder::new()
+            .name("daemon-boot-reconcile".to_string())
+            .spawn(move || match setup::reconcile_quiet() {
+                Ok(updated) if !updated.is_empty() => {
+                    let _ = daemon::append_log(
+                        &log_path,
+                        &stamp(&format!(
+                            "boot reconcile updated {} item(s): {}",
+                            updated.len(),
+                            updated.join(", ")
+                        )),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = daemon::append_log(
+                        &log_path,
+                        &stamp(&format!("boot reconcile skipped/error: {err:#}")),
+                    );
+                }
+            });
+    }
+
     let state_dir = moss_core::store_dir::state_dir();
     let cfg_path = moss_core::config::config_path();
     let request_worker = super::api_failure::worker(Arc::clone(&stop));
