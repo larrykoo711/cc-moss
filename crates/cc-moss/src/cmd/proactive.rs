@@ -1134,9 +1134,9 @@ fn handle_binary_drift_observations(
             BinaryDriftDecision::UrgentAlert { reason } => {
                 let dedup_key = format!("binary-unlinked:{}:{}", obs.slot_id, obs.pid);
                 let body = sanitize_outbound(&format!(
-                    "会话 `{display_name}`（{} · PID {}）正在运行磁盘上已删除的旧版二进制（`unlinked`），可能触发 macOS `tccd` 路径校验失败并连带毒化同 tmux 服务的 `~/Documents` 权限缓存。\n\
-                     • 暂未自动重启原因：{reason}\n\
-                     • 建议操作：核对并记录该会话内存定时任务/在途工作后，执行 `cc-moss restart {display_name}` 完成热重启（重启后会自动提示重挂 cron）。",
+                    "刚才巡检发现「{display_name}」（{} · PID {}）跑的还是磁盘上已经被删掉的旧版二进制，拖久了可能会触发 macOS 的 ~/Documents 权限缓存异常。\n\
+                     • 我先没擅自重启它，因为：{reason}\n\
+                     • 你方便核对一下它手头的事或定时任务后，直接告诉我「重启 {display_name}」，我来帮你热重启（重启后会自动提醒把定时任务挂回来）。",
                     obs.agent, obs.pid
                 ));
                 if dedup.check_and_record(&dedup_key, &body, now_ms) {
@@ -1149,7 +1149,7 @@ fn handle_binary_drift_observations(
                             schema: PROACTIVE_NOTICE_SCHEMA,
                             id: new_notice_id(now_ms),
                             kind: ProactiveNoticeKind::StaleBinary,
-                            title: format!("高危：会话运行已删除二进制（{display_name}）"),
+                            title: format!("需要留意：{display_name} 还在跑已删除的旧版本"),
                             body,
                             target_channel: home_channel_id.map(str::to_string),
                             target_thread_ts: None,
@@ -1196,8 +1196,8 @@ fn handle_binary_drift_observations(
         }
         let fingerprint = outdated_names.join(",");
         let body = sanitize_outbound(&format!(
-            "检测到 {outdated_total} 个会话仍在运行旧版 `.old` 二进制（{}）：{preview}。\n\
-             当前尚未触发 `unlinked` 风险，但下次原地更新清理 `.old` 时可能失效；可在空闲窗口执行 `cc-moss restart --stale-binary`（默认自动跳过含内存 cron 的会话）。",
+            "目前有 {outdated_total} 个会话还停留在升级前的旧版本（{}）：{preview}。\n\
+             暂时没有权限风险，不过下次更新清旧文件前最好切一下。空的时候跟我说一声「平滑重启旧版会话」，我会只动空闲的、避开带定时任务的会话。",
             breakdown.join("、")
         ));
         if dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms) {
@@ -1205,7 +1205,7 @@ fn handle_binary_drift_observations(
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
                 kind: ProactiveNoticeKind::StaleBinary,
-                title: format!("提示：{outdated_total} 个会话仍在运行旧版二进制"),
+                title: format!("有 {outdated_total} 个会话还在跑旧版本"),
                 body,
                 target_channel: home_channel_id.map(str::to_string),
                 target_thread_ts: None,
@@ -1245,14 +1245,14 @@ fn handle_stale_tmux_servers(
             "提示：tmux 服务端运行旧版二进制"
         };
         let fda_note = if srv.macos_tcc_regrant_needed {
-            "\n• 注意：当前 tmux 来自 Homebrew Cellar，重启切到新版本路径后，macOS 隐私设置中的“完全磁盘访问权限”可能需重新勾选新路径。"
+            "\n• 顺带提醒：这个 tmux 来自 Homebrew Cellar，重启切到新路径后，macOS 隐私设置里的「完全磁盘访问权限」可能需要重新勾选一次。"
         } else {
             ""
         };
         let body = sanitize_outbound(&format!(
-            "`{}`（PID {}）正在运行 {:?} 状态的旧版 `tmux` 二进制。{fda_note}\n\
-             • 建议操作：在全部会话空闲后重启该 tmux 服务端（避免中途强杀在途会话）。",
-            srv.label, srv.pid, srv.state
+            "后台的 tmux 服务「{}」（PID {}）还在跑旧版二进制。{fda_note}\n\
+             等手头会话都空下来的时候，抽空重启一下 tmux 就好，别在中途强关以免打断在途任务。",
+            srv.label, srv.pid
         ));
         if dedup.check_and_record(&dedup_key, &body, now_ms) {
             say(&format!(
@@ -1298,11 +1298,11 @@ fn handle_env_hygiene_observation(
         return;
     }
     let title = if !hygiene.tcc_documents_ok {
-        "高危：macOS ~/Documents 访问权限异常".to_string()
+        "需要处理：macOS ~/Documents 访问权限被拒".to_string()
     } else if hygiene.status == "alert" {
-        "环境异常：Hook 或关键运行配置损坏".to_string()
+        "运行环境有几处配置异常".to_string()
     } else {
-        "环境漂移提醒：建议执行一键对账".to_string()
+        "环境小提醒：有几项配置需要对齐".to_string()
     };
     let bullets = hygiene
         .issues
@@ -1312,7 +1312,7 @@ fn handle_env_hygiene_observation(
         .collect::<Vec<_>>()
         .join("\n");
     let body = sanitize_outbound(&format!(
-        "{bullets}\n• 建议修复：运行 `cc-moss setup --reconcile --yes` 或在 Web 控制台「巡检」页点击一键对账。"
+        "{bullets}\n直接回我一句「帮我环境对账」，或者去控制台「巡检」页点一下「一键对账」，我马上帮你全修好。"
     ));
     say(&format!(
         "proactive: env hygiene status={} ({} issues); alerting Owner",
@@ -1357,15 +1357,18 @@ fn handle_disk_health_observation(
         return;
     }
     let title = if disk.level == "urgent" {
-        format!("紧急：磁盘空间告急（仅余 {:.1} GiB）", disk.avail_gib)
+        format!("磁盘快满了（只剩 {:.1} GiB）", disk.avail_gib)
     } else {
-        format!("预警：磁盘剩余空间偏低（{:.1} GiB）", disk.avail_gib)
+        format!("磁盘余量偏低（还剩 {:.1} GiB）", disk.avail_gib)
     };
     let hint = disk
         .hint
         .as_deref()
-        .unwrap_or("建议清理 Rust target/ 缓存、旧构建产物或无用容器镜像。");
-    let body = sanitize_outbound(&format!("{}\n• {hint}", disk.summary));
+        .unwrap_or("可以清理一下 Rust target 缓存、旧构建产物或闲置镜像。");
+    let body = sanitize_outbound(&format!(
+        "{}\n• {hint}\n需要的话直接告诉我「清一下缓存」，我先帮你看下占空间的大头再安全释放。",
+        disk.summary
+    ));
     say(&format!(
         "proactive: disk level={} avail={:.1}GiB; alerting Owner",
         disk.level, disk.avail_gib
@@ -1440,7 +1443,7 @@ fn plan_runtime_upgrade(
                 return RuntimeUpgradePlan::NotifyOnly {
                     targets,
                     defer_reason: Some(format!(
-                        "当前不在维护窗（{}），将在维护窗且 0 忙碌 & 0 内存 cron 时自动升级",
+                        "现在还没到维护窗（{}），等进维护窗且都空着的时候我会自动帮你升好",
                         cfg.maintenance_window.as_deref().unwrap_or("未配置")
                     )),
                 };
@@ -1479,7 +1482,7 @@ fn plan_runtime_upgrade(
                 RuntimeUpgradePlan::NotifyOnly {
                     targets,
                     defer_reason: Some(format!(
-                        "维护窗自动升级已顺延（{}）；也可手动执行 `%runtime-upgrade`",
+                        "刚才维护窗里还有{}，我先顺延了，没敢打断",
                         reasons.join("、")
                     )),
                 }
@@ -1535,12 +1538,20 @@ fn run_runtime_upgrade_watch(
             if !cfg.slack.enabled {
                 return;
             }
+            let display_names: Vec<&str> = targets
+                .iter()
+                .map(|id| match id.as_str() {
+                    "claude" => "Claude Code",
+                    "agy" => "Antigravity",
+                    other => other,
+                })
+                .collect();
             let summary_lines: Vec<String> = targets
                 .iter()
                 .filter_map(|id| runtimes.iter().find(|r| &r.id == id))
                 .map(|r| {
                     format!(
-                        "• `{}`：{} → {}",
+                        "• {}：{} → {}",
                         r.label,
                         r.version.as_deref().unwrap_or("?"),
                         r.latest_version.as_deref().unwrap_or("?")
@@ -1549,23 +1560,25 @@ fn run_runtime_upgrade_watch(
                 .collect();
             let fingerprint = summary_lines.join("|");
             if dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms) {
-                let extra = defer_reason
-                    .map(|r| format!("\n• 状态：{r}"))
-                    .unwrap_or_default();
-                let target_arg = if targets.len() == 1 {
-                    targets[0].as_str()
+                let extra = defer_reason.map(|r| format!("\n{r}。")).unwrap_or_default();
+                let reply_hint = if targets.len() == 1 {
+                    match targets[0].as_str() {
+                        "claude" => "「升一下 claude」",
+                        "agy" => "「升一下 agy」",
+                        _ => "「帮我升级」",
+                    }
                 } else {
-                    "all"
+                    "「帮我升级」"
                 };
                 let body = sanitize_outbound(&format!(
-                    "检测到以下运行时有上游新版本：\n{}{extra}\n• 一键升级：回复 `%runtime-upgrade {target_arg}`，或本机运行 `cc-moss runtime upgrade {target_arg} --restart-idle`。",
+                    "刚看到上游发了新版本：\n{}{extra}\n要我现在顺手帮你升一下吗？直接回我一句{reply_hint}就行，我会避开正在干活和带定时任务的会话，其余空闲的自动平滑切过去。",
                     summary_lines.join("\n")
                 ));
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::StaleBinary,
-                    title: format!("运行时新版本可用（{}）", targets.join(" / ")),
+                    title: format!("有新版本了（{}）", display_names.join(" / ")),
                     body,
                     target_channel: cfg.slack.home_channel_id.clone(),
                     target_thread_ts: None,
@@ -1618,14 +1631,14 @@ fn run_runtime_upgrade_watch(
             let _ = append_audit(&audit_path(state), &audit_line.to_string());
             if cfg.slack.enabled {
                 let body = sanitize_outbound(&format!(
-                    "维护窗自动升级已执行（满足 0 忙碌 & 0 内存 cron 门禁）：\n{}\n• 涉及的空闲会话已自动排队安全平滑重启。",
+                    "趁刚才维护窗所有会话都空着，已经帮你把新版本升好了：\n{}\n涉及的空闲会话也已经排队平滑重启，不用操心。",
                     lines.join("\n")
                 ));
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::StaleBinary,
-                    title: "维护窗运行时自动升级回执".to_string(),
+                    title: "维护窗自动升级完成".to_string(),
                     body,
                     target_channel: cfg.slack.home_channel_id.clone(),
                     target_thread_ts: None,
@@ -4209,7 +4222,7 @@ mod tests {
             .any(|n| n.body.contains("watchdog-cron") && n.body.contains("3 个内存 cron")));
         assert!(notices
             .iter()
-            .any(|n| n.body.contains("claude-old") && n.body.contains("--stale-binary")));
+            .any(|n| n.body.contains("claude-old") && n.body.contains("平滑重启旧版会话")));
 
         // 3. Re-running with identical state produces ZERO duplicate notices or queue entries.
         handle_binary_drift_observations(
