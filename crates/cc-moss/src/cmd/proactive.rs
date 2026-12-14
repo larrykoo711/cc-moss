@@ -1036,6 +1036,52 @@ fn run_binary_drift_patrol(
     );
 }
 
+/// Deliver a high-priority patrol alert via Moss's inbox when Moss is online so Moss
+/// speaks to Owner in its own natural persona (`SOUL.md`) and retains conversation context;
+/// falls back to a concise direct Slack notice when Moss is offline.
+#[allow(clippy::too_many_arguments)]
+fn deliver_important_patrol_alert(
+    state: &Path,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    kind: ProactiveNoticeKind,
+    dedup_key: String,
+    fallback_title: String,
+    fallback_body: String,
+    moss_fact_summary: String,
+    say: &dyn Fn(&str),
+) {
+    if moss_online_for_delegation_handoff(state) {
+        let moss_home = moss::home_dir(state);
+        let prompt = format!(
+            "[后台巡检提醒]\n{moss_fact_summary}\n\n\
+             请用你自己的人设，用 1–2 句简短、自然的话提醒主人（结论放第一句，不啰嗦，不出现系统术语或终端命令）。"
+        );
+        let msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), prompt)
+            .with_proactive_target(home_channel_id.map(str::to_string), None);
+        if inbox::put(&moss_home, &msg).is_ok() {
+            say(&format!(
+                "proactive: routed important alert `{dedup_key}` to Moss inbox for persona delivery"
+            ));
+            return;
+        }
+    }
+    let notice = ProactiveNotice {
+        schema: PROACTIVE_NOTICE_SCHEMA,
+        id: new_notice_id(now_ms),
+        kind,
+        title: fallback_title,
+        body: fallback_body,
+        target_channel: home_channel_id.map(str::to_string),
+        target_thread_ts: None,
+        dedup_key: Some(dedup_key),
+        created_at_ms: now_ms,
+    };
+    if let Err(e) = enqueue_notice(state, &notice) {
+        say(&format!("proactive: error enqueueing patrol notice: {e:#}"));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_binary_drift_observations(
     state: &Path,
@@ -1134,9 +1180,7 @@ fn handle_binary_drift_observations(
             BinaryDriftDecision::UrgentAlert { reason } => {
                 let dedup_key = format!("binary-unlinked:{}:{}", obs.slot_id, obs.pid);
                 let body = sanitize_outbound(&format!(
-                    "刚才巡检发现「{display_name}」（{} · PID {}）跑的还是磁盘上已经被删掉的旧版二进制，拖久了可能会触发 macOS 的 ~/Documents 权限缓存异常。\n\
-                     • 我先没擅自重启它，因为：{reason}\n\
-                     • 你方便核对一下它手头的事或定时任务后，直接告诉我「重启 {display_name}」，我来帮你热重启（重启后会自动提醒把定时任务挂回来）。",
+                    "「{display_name}」（{} · PID {}）仍在跑磁盘已删除的旧版本，可能影响 ~/Documents 权限。\n暂未自动重启（{reason}），确认后回「重启 {display_name}」即可热重启。",
                     obs.agent, obs.pid
                 ));
                 if dedup.check_and_record(&dedup_key, &body, now_ms) {
@@ -1145,22 +1189,21 @@ fn handle_binary_drift_observations(
                         obs.pid
                     ));
                     if slack_enabled {
-                        let notice = ProactiveNotice {
-                            schema: PROACTIVE_NOTICE_SCHEMA,
-                            id: new_notice_id(now_ms),
-                            kind: ProactiveNoticeKind::StaleBinary,
-                            title: format!("需要留意：{display_name} 还在跑已删除的旧版本"),
+                        let fact = format!(
+                            "会话 `{display_name}`（{} · PID {}）正在运行磁盘已删除的旧版二进制（unlinked），拖久可能触发 macOS ~/Documents 权限缓存异常。因「{reason}」暂未自动重启；主人确认手头工作或定时任务后，直接回复让你重启即可（重启后会自动提示重挂 cron）。",
+                            obs.agent, obs.pid
+                        );
+                        deliver_important_patrol_alert(
+                            state,
+                            now_ms,
+                            home_channel_id,
+                            ProactiveNoticeKind::StaleBinary,
+                            dedup_key,
+                            format!("需要留意：{display_name} 运行已删除旧版本"),
                             body,
-                            target_channel: home_channel_id.map(str::to_string),
-                            target_thread_ts: None,
-                            dedup_key: Some(dedup_key),
-                            created_at_ms: now_ms,
-                        };
-                        if let Err(e) = enqueue_notice(state, &notice) {
-                            say(&format!(
-                                "proactive: error enqueueing stale-binary notice: {e:#}"
-                            ));
-                        }
+                            fact,
+                            say,
+                        );
                     }
                 }
             }
@@ -1196,8 +1239,7 @@ fn handle_binary_drift_observations(
         }
         let fingerprint = outdated_names.join(",");
         let body = sanitize_outbound(&format!(
-            "目前有 {outdated_total} 个会话还停留在升级前的旧版本（{}）：{preview}。\n\
-             暂时没有权限风险，不过下次更新清旧文件前最好切一下。空的时候跟我说一声「平滑重启旧版会话」，我会只动空闲的、避开带定时任务的会话。",
+            "{}（{preview}），空时回「平滑重启旧版会话」即可安全切换。",
             breakdown.join("、")
         ));
         if dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms) {
@@ -1205,7 +1247,7 @@ fn handle_binary_drift_observations(
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
                 kind: ProactiveNoticeKind::StaleBinary,
-                title: format!("有 {outdated_total} 个会话还在跑旧版本"),
+                title: format!("{outdated_total} 个会话还在旧版本"),
                 body,
                 target_channel: home_channel_id.map(str::to_string),
                 target_thread_ts: None,
@@ -1245,13 +1287,12 @@ fn handle_stale_tmux_servers(
             "提示：tmux 服务端运行旧版二进制"
         };
         let fda_note = if srv.macos_tcc_regrant_needed {
-            "\n• 顺带提醒：这个 tmux 来自 Homebrew Cellar，重启切到新路径后，macOS 隐私设置里的「完全磁盘访问权限」可能需要重新勾选一次。"
+            "（Homebrew Cellar 路径切换后，macOS 完全磁盘访问权限可能需重勾）"
         } else {
             ""
         };
         let body = sanitize_outbound(&format!(
-            "后台的 tmux 服务「{}」（PID {}）还在跑旧版二进制。{fda_note}\n\
-             等手头会话都空下来的时候，抽空重启一下 tmux 就好，别在中途强关以免打断在途任务。",
+            "tmux 服务「{}」（PID {}）还在跑旧版本{fda_note}，等全部会话空闲时抽空重启即可。",
             srv.label, srv.pid
         ));
         if dedup.check_and_record(&dedup_key, &body, now_ms) {
@@ -1259,22 +1300,21 @@ fn handle_stale_tmux_servers(
                 "proactive: stale tmux server `{}` (PID {}, state={:?}); alerting Owner",
                 srv.label, srv.pid, srv.state
             ));
-            let notice = ProactiveNotice {
-                schema: PROACTIVE_NOTICE_SCHEMA,
-                id: new_notice_id(now_ms),
-                kind: ProactiveNoticeKind::StaleBinary,
-                title: format!("{severity}（{}）", srv.label),
+            let fact = format!(
+                "后台 tmux 服务 `{}`（PID {}，状态 {:?}）正在运行旧版二进制{fda_note}。提醒主人在全部会话空闲后再重启 tmux，避免打断在途会话。",
+                srv.label, srv.pid, srv.state
+            );
+            deliver_important_patrol_alert(
+                state,
+                now_ms,
+                home_channel_id,
+                ProactiveNoticeKind::StaleBinary,
+                dedup_key,
+                format!("{severity}（{}）", srv.label),
                 body,
-                target_channel: home_channel_id.map(str::to_string),
-                target_thread_ts: None,
-                dedup_key: Some(dedup_key),
-                created_at_ms: now_ms,
-            };
-            if let Err(e) = enqueue_notice(state, &notice) {
-                say(&format!(
-                    "proactive: error enqueueing stale-tmux notice: {e:#}"
-                ));
-            }
+                fact,
+                say,
+            );
         }
     }
 }
@@ -1312,29 +1352,28 @@ fn handle_env_hygiene_observation(
         .collect::<Vec<_>>()
         .join("\n");
     let body = sanitize_outbound(&format!(
-        "{bullets}\n直接回我一句「帮我环境对账」，或者去控制台「巡检」页点一下「一键对账」，我马上帮你全修好。"
+        "{bullets}\n回「帮我环境对账」或在控制台「巡检」页点一键对账即可修复。"
     ));
     say(&format!(
         "proactive: env hygiene status={} ({} issues); alerting Owner",
         hygiene.status,
         hygiene.issues.len()
     ));
-    let notice = ProactiveNotice {
-        schema: PROACTIVE_NOTICE_SCHEMA,
-        id: new_notice_id(now_ms),
-        kind: ProactiveNoticeKind::EnvHygiene,
+    let fact = format!(
+        "本机运行环境巡检发现以下异常（级别 {}）：\n{bullets}\n主人回复让你帮忙对账，或在控制台「巡检」页点一键对账即可自动修复。",
+        hygiene.status
+    );
+    deliver_important_patrol_alert(
+        state,
+        now_ms,
+        home_channel_id,
+        ProactiveNoticeKind::EnvHygiene,
+        dedup_key,
         title,
         body,
-        target_channel: home_channel_id.map(str::to_string),
-        target_thread_ts: None,
-        dedup_key: Some(dedup_key),
-        created_at_ms: now_ms,
-    };
-    if let Err(e) = enqueue_notice(state, &notice) {
-        say(&format!(
-            "proactive: error enqueueing env-hygiene notice: {e:#}"
-        ));
-    }
+        fact,
+        say,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1366,27 +1405,28 @@ fn handle_disk_health_observation(
         .as_deref()
         .unwrap_or("可以清理一下 Rust target 缓存、旧构建产物或闲置镜像。");
     let body = sanitize_outbound(&format!(
-        "{}\n• {hint}\n需要的话直接告诉我「清一下缓存」，我先帮你看下占空间的大头再安全释放。",
+        "{}，回「清一下缓存」可帮你释放空间。",
         disk.summary
     ));
     say(&format!(
         "proactive: disk level={} avail={:.1}GiB; alerting Owner",
         disk.level, disk.avail_gib
     ));
-    let notice = ProactiveNotice {
-        schema: PROACTIVE_NOTICE_SCHEMA,
-        id: new_notice_id(now_ms),
-        kind: ProactiveNoticeKind::DiskWarning,
+    let fact = format!(
+        "本机磁盘空间预警（级别 {}）：{}。{hint} 主人同意后可帮他排查并安全清理构建缓存。",
+        disk.level, disk.summary
+    );
+    deliver_important_patrol_alert(
+        state,
+        now_ms,
+        home_channel_id,
+        ProactiveNoticeKind::DiskWarning,
+        dedup_key,
         title,
         body,
-        target_channel: home_channel_id.map(str::to_string),
-        target_thread_ts: None,
-        dedup_key: Some(dedup_key),
-        created_at_ms: now_ms,
-    };
-    if let Err(e) = enqueue_notice(state, &notice) {
-        say(&format!("proactive: error enqueueing disk notice: {e:#}"));
-    }
+        fact,
+        say,
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1551,7 +1591,7 @@ fn run_runtime_upgrade_watch(
                 .filter_map(|id| runtimes.iter().find(|r| &r.id == id))
                 .map(|r| {
                     format!(
-                        "• {}：{} → {}",
+                        "• {}：`{} → {}`",
                         r.label,
                         r.version.as_deref().unwrap_or("?"),
                         r.latest_version.as_deref().unwrap_or("?")
@@ -1560,25 +1600,25 @@ fn run_runtime_upgrade_watch(
                 .collect();
             let fingerprint = summary_lines.join("|");
             if dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms) {
-                let extra = defer_reason.map(|r| format!("\n{r}。")).unwrap_or_default();
+                let extra = defer_reason.map(|r| format!("（{r}）")).unwrap_or_default();
                 let reply_hint = if targets.len() == 1 {
                     match targets[0].as_str() {
-                        "claude" => "「升一下 claude」",
-                        "agy" => "「升一下 agy」",
-                        _ => "「帮我升级」",
+                        "claude" => "「升 claude」",
+                        "agy" => "「升 agy」",
+                        _ => "「升级」",
                     }
                 } else {
-                    "「帮我升级」"
+                    "「升级」"
                 };
                 let body = sanitize_outbound(&format!(
-                    "刚看到上游发了新版本：\n{}{extra}\n要我现在顺手帮你升一下吗？直接回我一句{reply_hint}就行，我会避开正在干活和带定时任务的会话，其余空闲的自动平滑切过去。",
+                    "{}\n回{reply_hint}即可平滑升级{extra}。",
                     summary_lines.join("\n")
                 ));
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::StaleBinary,
-                    title: format!("有新版本了（{}）", display_names.join(" / ")),
+                    title: format!("新版本：{}", display_names.join(" / ")),
                     body,
                     target_channel: cfg.slack.home_channel_id.clone(),
                     target_thread_ts: None,
@@ -1630,15 +1670,13 @@ fn run_runtime_upgrade_watch(
             });
             let _ = append_audit(&audit_path(state), &audit_line.to_string());
             if cfg.slack.enabled {
-                let body = sanitize_outbound(&format!(
-                    "趁刚才维护窗所有会话都空着，已经帮你把新版本升好了：\n{}\n涉及的空闲会话也已经排队平滑重启，不用操心。",
-                    lines.join("\n")
-                ));
+                let body =
+                    sanitize_outbound(&format!("{}\n空闲会话已排队平滑重启。", lines.join("\n")));
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::StaleBinary,
-                    title: "维护窗自动升级完成".to_string(),
+                    title: "维护窗已自动升级".to_string(),
                     body,
                     target_channel: cfg.slack.home_channel_id.clone(),
                     target_thread_ts: None,

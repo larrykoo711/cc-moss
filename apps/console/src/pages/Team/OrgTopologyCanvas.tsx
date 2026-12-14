@@ -79,6 +79,18 @@ const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
   { value: 'slack', label: '含 Slack 协作网' },
 ]
 
+const TOPOLOGY_FIT_PADDING = {
+  top: '44px',
+  right: '60px',
+  bottom: '120px',
+  left: '60px',
+} as const
+
+const TOPOLOGY_FIT_OPTIONS = {
+  padding: TOPOLOGY_FIT_PADDING,
+  maxZoom: 1.06,
+} as const
+
 const isTopologyScope = isOneOf<TopologyScope>(['all', 'local', 'slack'])
 
 function miniMapNodeColor(node: Node): string {
@@ -329,7 +341,7 @@ function OrgTopologyCanvasInner({
     let innerRaf: number | null = null
     const outerRaf = window.requestAnimationFrame(() => {
       didInitialFitRef.current = true
-      void fitView({ padding: 0.14, duration: 0, maxZoom: 1.08 })
+      void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 0 })
       innerRaf = window.requestAnimationFrame(() => {
         setViewportReady(true)
       })
@@ -365,7 +377,7 @@ function OrgTopologyCanvasInner({
     const outerRaf = window.requestAnimationFrame(() => {
       innerRaf = window.requestAnimationFrame(() => {
         pendingFilterFitRef.current = false
-        void fitView({ padding: 0.14, duration: 220, maxZoom: 1.08 })
+        void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 220 })
       })
     })
     return () => {
@@ -373,6 +385,39 @@ function OrgTopologyCanvasInner({
       if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
     }
   }, [filterKey, viewportReady, nodesInitialized, nodes.length, fitView])
+
+  // Debounced auto-refit when browser window or sidebar resizes (never fires mid-resize).
+  const canvasFrameRef = useRef<HTMLDivElement | null>(null)
+  const lastCanvasSizeRef = useRef<{ w: number; h: number } | null>(null)
+  useEffect(() => {
+    const el = canvasFrameRef.current
+    if (!viewportReady || !el || typeof ResizeObserver === 'undefined') return
+    let timer: number | null = null
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      if (!rect) return
+      const nextW = Math.round(rect.width)
+      const nextH = Math.round(rect.height)
+      if (nextW < 100 || nextH < 100) return
+      const prev = lastCanvasSizeRef.current
+      if (!prev) {
+        lastCanvasSizeRef.current = { w: nextW, h: nextH }
+        return
+      }
+      if (Math.abs(nextW - prev.w) < 16 && Math.abs(nextH - prev.h) < 16) return
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
+        lastCanvasSizeRef.current = { w: nextW, h: nextH }
+        void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 260 })
+      }, 320)
+    })
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [viewportReady, fitView])
 
   // Center on first search match when query changes
   const firstMatchId = built.matchedNodeIds[0] ?? null
@@ -394,13 +439,15 @@ function OrgTopologyCanvasInner({
     setEdges(built.edges)
     setLayoutVersion((v) => v + 1)
     window.requestAnimationFrame(() => {
-      void fitView({ padding: 0.16, duration: 280, maxZoom: 1.1 })
+      window.requestAnimationFrame(() => {
+        void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 280 })
+      })
     })
     notify.success('已重新整理拓扑布局')
   }, [built.nodes, built.edges, setNodes, setEdges, fitView])
 
   const handleFitView = useCallback(() => {
-    void fitView({ padding: 0.16, duration: 280, maxZoom: 1.15 })
+    void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 280 })
   }, [fitView])
 
   const handleSelectNode = useCallback(
@@ -709,6 +756,7 @@ function OrgTopologyCanvasInner({
 
       {/* Full-bleed Interactive React Flow Canvas */}
       <div
+        ref={canvasFrameRef}
         data-slot="team-topology-canvas-frame"
         className="moss-team-flow relative min-h-[260px] flex-1 overflow-hidden rounded-[var(--r-panel)] border border-border bg-surface-stage shadow-[var(--shadow-card)]"
       >
@@ -749,7 +797,8 @@ function OrgTopologyCanvasInner({
             nodesDraggable
             nodesConnectable={false}
             elementsSelectable
-            minZoom={0.32}
+            fitViewOptions={TOPOLOGY_FIT_OPTIONS}
+            minZoom={0.22}
             maxZoom={1.65}
             proOptions={{ hideAttribution: true }}
           >

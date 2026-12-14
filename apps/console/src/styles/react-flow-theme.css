@@ -117,6 +117,7 @@
 }
 
 .moss-team-flow .react-flow__controls {
+  margin: 22px;
   overflow: hidden;
   border-radius: var(--r-control);
   border: 1px solid var(--border);
@@ -149,6 +150,7 @@
 }
 
 .moss-team-flow .react-flow__minimap {
+  margin: 22px;
   overflow: hidden;
   border-radius: var(--r-panel);
   border: 1px solid var(--border-control);
