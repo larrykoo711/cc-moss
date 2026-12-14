@@ -29,15 +29,26 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts'
-import { MetricSparkCard, MossTooltip, StatusPill } from '../../components/larry-ui'
+import {
+  BoardRechartsTooltip,
+  CHART_PALETTE_SEQUENCE,
+  CHART_TOOLTIP_MOTION,
+  DonutChart,
+  MetricSparkCard,
+  MossTooltip,
+  RankingBarTable,
+  SpotlightBarShape,
+  StatusPill,
+  type RankingBarRow,
+} from '../../components/larry-ui'
+import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
+import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
+import type { RankingBarColumn } from '../../larry-ui/console/ranking-bar-table'
 import { api } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditBoardResponse, AuditRow, AuditViewFilter } from '../../lib/types'
@@ -71,6 +82,7 @@ export async function prefetchAuditBoard(range: AuditBoardRange): Promise<void> 
 export interface AuditDrillOptions {
   plane?: 'ALL' | 'Plane A' | 'Plane B' | 'Plane C' | 'Daemon'
   result?: 'ALL' | 'allowed' | 'denied' | 'slack_pending'
+  actor?: string
 }
 
 export interface AuditBoardProps {
@@ -82,87 +94,41 @@ export interface AuditBoardProps {
   onSelectRow: (row: AuditRow) => void
 }
 
-interface TooltipPayloadEntry {
-  name?: string
-  value?: number
-  color?: string
-  dataKey?: string
-}
-
-interface AuditChartTooltipProps {
-  active?: boolean
-  label?: string
-  payload?: readonly TooltipPayloadEntry[]
-}
-
-const TREND_SERIES_LABEL: Record<string, string> = {
-  channel: '正常放行',
-  done: '任务交付',
-  blocked: '拦截阻断',
-}
-
-/** Module-level Recharts BarChart Tooltip (NEVER inline arrow function). */
-function AuditTrendTooltip({ active, label, payload }: Readonly<AuditChartTooltipProps>) {
-  if (!active || !payload || payload.length === 0) return null
-  return (
-    <div className="rounded-[var(--r-popover)] border border-border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-[var(--shadow-md)]">
-      <div className="mb-1.5 font-mono text-[11px] font-semibold text-foreground">{label}</div>
-      <div className="space-y-1">
-        {payload.map((entry) => {
-          const key = String(entry.dataKey ?? entry.name ?? '')
-          return (
-            <div key={key} className="flex items-center justify-between gap-4">
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span
-                  aria-hidden="true"
-                  className="size-2 rounded-[2px]"
-                  style={{ backgroundColor: entry.color }}
-                />
-                <span>{TREND_SERIES_LABEL[key] ?? entry.name}</span>
-              </span>
-              <span className="font-mono font-semibold text-foreground tabular-nums">
-                {entry.value ?? 0}
-              </span>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-interface DonutTooltipProps {
-  active?: boolean
-  payload?: readonly { name?: string; value?: number; payload?: { color?: string } }[]
-}
-
-/** Module-level Recharts Donut Tooltip (NEVER inline arrow function). */
-function OutcomeDonutTooltip({ active, payload }: Readonly<DonutTooltipProps>) {
-  if (!active || !payload || payload.length === 0) return null
-  const first = payload[0]
-  if (!first) return null
-  return (
-    <div className="rounded-[var(--r-control)] border border-border bg-popover px-2.5 py-1.5 text-xs text-popover-foreground shadow-[var(--shadow-md)]">
-      <div className="flex items-center gap-2">
-        <span
-          aria-hidden="true"
-          className="size-2 rounded-full"
-          style={{ backgroundColor: first.payload?.color ?? 'var(--primary)' }}
-        />
-        <span className="text-muted-foreground">{first.name}</span>
-        <span className="font-mono font-semibold text-foreground tabular-nums">
-          {first.value ?? 0}
-        </span>
-      </div>
-    </div>
-  )
-}
+const TREND_SERIES = [
+  { key: 'done', label: '任务交付', color: CHART_PALETTE_SEQUENCE[1] },
+  { key: 'channel', label: '正常放行', color: CHART_PALETTE_SEQUENCE[0] },
+  { key: 'blocked', label: '拦截阻断', color: CHART_PALETTE_SEQUENCE[2] },
+] as const
 
 const RANGE_LABELS: Record<AuditBoardRange, string> = {
   '24h': '近 24h',
   '7d': '近 7 天',
   '30d': '近 30 天',
 }
+
+const ACTIVITY_TITLES: Record<AuditBoardRange, string> = {
+  '24h': '近 24 小时审计活动',
+  '7d': '近 7 天审计活动',
+  '30d': '近 30 天审计活动',
+}
+
+const formatAuditCount = (v: number | string) => `${Number(v).toLocaleString()} 条`
+const formatDonutCount = (v: number) => `${Math.round(v).toLocaleString()}`
+
+const ACTOR_RANKING_COLUMNS: readonly RankingBarColumn[] = [
+  {
+    key: 'count',
+    label: '事件',
+    width: 'w-16',
+    format: (v) => (v === null ? '—' : v.toLocaleString()),
+  },
+  {
+    key: 'pct',
+    label: '占比',
+    width: 'w-14',
+    format: (v) => (v === null ? '—' : `${v}%`),
+  },
+]
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -308,6 +274,10 @@ export function AuditBoard({
   const [loading, setLoading] = useState(() => readCachedAuditBoard(range) === null)
   const [error, setError] = useState<string | null>(null)
   const [localReload, setLocalReload] = useState(0)
+  const [hoveredBarIndex, setHoveredBarIndex] = useState<number | null>(null)
+  const [hoveredSeries, setHoveredSeries] = useState<string | null>(null)
+  const [pinnedSeries, setPinnedSeries] = useState<string | null>(null)
+  const focusedSeries = hoveredSeries ?? pinnedSeries
 
   const silentAbortRef = useRef<AbortController | null>(null)
   const prevRefreshSeqRef = useRef(refreshSeq)
@@ -397,17 +367,23 @@ export function AuditBoard({
       data?.outcomes?.allowed ?? Math.max(0, allCount - securityCount - slackPending)
     const denied = data?.outcomes?.denied ?? securityCount
     const pending = data?.outcomes?.slack_pending ?? slackPending
-    const passRatePct =
-      data?.outcomes?.pass_rate_pct ??
-      (allCount > 0 ? Math.round((allowed / allCount) * 1000) / 10 : 100)
+    const totalOutcomes = allCount > 0 ? allCount : allowed + denied + pending
+    const passRatePct: number | null =
+      totalOutcomes === 0
+        ? null
+        : (data?.outcomes?.pass_rate_pct ?? Math.round((allowed / totalOutcomes) * 1000) / 10)
 
-    const trend = data?.trend ?? []
-    const totalSpark = trend.map((p) => p.channel + p.done + p.blocked)
-    const allowedSpark = trend.map((p) => p.channel + p.done)
-    const blockedSpark = trend.map((p) => p.blocked)
+    const rawTrend = data?.trend ?? []
+    const trend = rawTrend.map((p) => ({
+      ...p,
+      __top: p.blocked > 0 ? 'blocked' : p.channel > 0 ? 'channel' : 'done',
+    }))
+    const totalSpark = rawTrend.map((p) => p.channel + p.done + p.blocked)
+    const allowedSpark = rawTrend.map((p) => p.channel + p.done)
+    const blockedSpark = rawTrend.map((p) => p.blocked)
 
     const trendSum = totalSpark.reduce((a, b) => a + b, 0)
-    const peakPoint = trend.reduce<{ day: string; total: number }>(
+    const peakPoint = rawTrend.reduce<{ day: string; total: number }>(
       (best, p) => {
         const t = p.channel + p.done + p.blocked
         return t > best.total ? { day: p.day, total: t } : best
@@ -434,19 +410,11 @@ export function AuditBoard({
       pct: actorSum > 0 ? Math.round((a.count / actorSum) * 100) : a.pct,
     }))
 
-    const outcomeSlices =
-      allowed + denied + pending > 0
-        ? [
-            { key: 'allowed' as const, name: '已放行', value: allowed, color: 'var(--moss)' },
-            { key: 'denied' as const, name: '已拦截', value: denied, color: 'var(--crimson)' },
-            {
-              key: 'slack_pending' as const,
-              name: 'Slack 待批',
-              value: pending,
-              color: 'var(--amber)',
-            },
-          ].filter((s) => s.value > 0)
-        : [{ key: 'allowed' as const, name: '无异常事件', value: 1, color: 'var(--border)' }]
+    const outcomeSlices = [
+      { key: 'allowed', label: '已放行', value: allowed, color: CHART_PALETTE_SEQUENCE[1] },
+      { key: 'denied', label: '已拦截', value: denied, color: CHART_PALETTE_SEQUENCE[2] },
+      { key: 'slack_pending', label: 'Slack 待批', value: pending, color: CHART_PALETTE_SEQUENCE[5] },
+    ]
 
     return {
       allCount,
@@ -510,9 +478,12 @@ export function AuditBoard({
   if (!data) return null
 
   const totalBlockedAndIso = derived.securityCount + derived.isolationCount
-  const passRateDisplay = Number.isInteger(derived.passRatePct)
-    ? `${derived.passRatePct}%`
-    : `${derived.passRatePct.toFixed(1)}%`
+  const passRateDisplay =
+    derived.passRatePct === null
+      ? '—'
+      : Number.isInteger(derived.passRatePct)
+        ? `${derived.passRatePct}%`
+        : `${derived.passRatePct.toFixed(1)}%`
 
   return (
     <div data-slot="audit-overview-board" className="space-y-4">
@@ -599,7 +570,9 @@ export function AuditBoard({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <RiBarChartBoxLine className="size-4 text-primary" aria-hidden="true" />
-              <h3 className="m-0 text-[14px] font-semibold text-foreground">近 7 天审计活动</h3>
+              <h3 className="m-0 text-[14px] font-semibold text-foreground">
+                {ACTIVITY_TITLES[range]}
+              </h3>
               {derived.peakPoint.total > 0 && (
                 <span className="hidden rounded-[var(--r-micro)] bg-primary-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-primary-ink tabular-nums sm:inline-flex">
                   峰值 {derived.peakPoint.day} · {derived.peakPoint.total}
@@ -607,34 +580,59 @@ export function AuditBoard({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-[2px] bg-primary" aria-hidden="true" />
-                <span>正常放行</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-[2px] bg-moss" aria-hidden="true" />
-                <span>任务交付</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-[2px] bg-crimson" aria-hidden="true" />
-                <span>拦截阻断</span>
-              </span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+              {TREND_SERIES.map((series) => {
+                const isPinned = pinnedSeries === series.key
+                const isFocused = focusedSeries === series.key
+                const isDimmed = focusedSeries !== null && !isFocused
+                return (
+                  <button
+                    key={series.key}
+                    type="button"
+                    aria-pressed={isPinned}
+                    onMouseEnter={() => setHoveredSeries(series.key)}
+                    onMouseLeave={() => setHoveredSeries(null)}
+                    onFocus={() => setHoveredSeries(series.key)}
+                    onBlur={() => setHoveredSeries(null)}
+                    onClick={() =>
+                      setPinnedSeries((prev) => (prev === series.key ? null : series.key))
+                    }
+                    style={{ opacity: isDimmed ? 0.45 : 1 }}
+                    className={[
+                      'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1.5 py-0.5 transition-[opacity,background-color,color] duration-150',
+                      isFocused
+                        ? 'bg-muted font-medium text-foreground'
+                        : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                    ].join(' ')}
+                  >
+                    <span
+                      className="size-2 rounded-[2px]"
+                      style={{ backgroundColor: series.color }}
+                      aria-hidden="true"
+                    />
+                    <span>{series.label}</span>
+                  </button>
+                )
+              })}
             </div>
           </div>
 
-          <div className="h-[212px] w-full flex-1">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className={`h-[220px] min-h-[220px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
+            <ResponsiveContainer width="100%" height={220}>
               <BarChart
                 data={derived.trend}
                 margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
-                barCategoryGap="28%"
+                barCategoryGap="26%"
+                onMouseMove={(state) => {
+                  const idx = parseChartTooltipIndex(
+                    state?.activeTooltipIndex,
+                    derived.trend.length,
+                  )
+                  setHoveredBarIndex(idx)
+                }}
+                onMouseLeave={() => setHoveredBarIndex(null)}
               >
-                <CartesianGrid
-                  vertical={false}
-                  stroke="var(--border)"
-                  strokeDasharray="3 3"
-                />
+                <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="3 3" />
                 <XAxis
                   dataKey="day"
                   axisLine={false}
@@ -649,36 +647,75 @@ export function AuditBoard({
                 />
                 <Tooltip
                   cursor={false}
-                  content={<AuditTrendTooltip />}
+                  offset={14}
+                  {...CHART_TOOLTIP_MOTION}
+                  content={
+                    <BoardRechartsTooltip
+                      formatValue={formatAuditCount}
+                      showTotal
+                      totalLabel="总计"
+                      focusedKey={focusedSeries}
+                    />
+                  }
                 />
                 <Bar
                   dataKey="done"
+                  name="任务交付"
                   stackId="audit-trend"
-                  fill="var(--moss)"
-                  radius={[0, 0, 3, 3]}
-                  maxBarSize={28}
+                  fill={CHART_PALETTE_SEQUENCE[1]}
+                  maxBarSize={32}
+                  isAnimationActive={false}
+                  shape={
+                    <SpotlightBarShape
+                      color={CHART_PALETTE_SEQUENCE[1]}
+                      hoveredIndex={hoveredBarIndex}
+                      stacked
+                      seriesKey="done"
+                      seriesDimmed={focusedSeries !== null && focusedSeries !== 'done'}
+                    />
+                  }
                 />
                 <Bar
                   dataKey="channel"
+                  name="正常放行"
                   stackId="audit-trend"
-                  fill="var(--primary)"
-                  fillOpacity={0.86}
-                  maxBarSize={28}
+                  fill={CHART_PALETTE_SEQUENCE[0]}
+                  maxBarSize={32}
+                  isAnimationActive={false}
+                  shape={
+                    <SpotlightBarShape
+                      color={CHART_PALETTE_SEQUENCE[0]}
+                      hoveredIndex={hoveredBarIndex}
+                      stacked
+                      seriesKey="channel"
+                      seriesDimmed={focusedSeries !== null && focusedSeries !== 'channel'}
+                    />
+                  }
                 />
                 <Bar
                   dataKey="blocked"
+                  name="拦截阻断"
                   stackId="audit-trend"
-                  fill="var(--crimson)"
-                  radius={[4, 4, 0, 0]}
-                  maxBarSize={28}
+                  fill={CHART_PALETTE_SEQUENCE[2]}
+                  maxBarSize={32}
+                  isAnimationActive={false}
+                  shape={
+                    <SpotlightBarShape
+                      color={CHART_PALETTE_SEQUENCE[2]}
+                      hoveredIndex={hoveredBarIndex}
+                      stacked
+                      seriesKey="blocked"
+                      seriesDimmed={focusedSeries !== null && focusedSeries !== 'blocked'}
+                    />
+                  }
                 />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </div>
 
-        {/* Right 4 cols: Outcome Donut + Compact Health Footer */}
-        <div className="flex flex-col justify-between rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5 xl:col-span-4">
+        {/* Right 4 cols: Outcome Donut + Quick Drill + Compact Health Footer */}
+        <div className="flex flex-col justify-between gap-3 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5 xl:col-span-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
               <RiPieChart2Line className="size-4 text-moss" aria-hidden="true" />
@@ -692,80 +729,45 @@ export function AuditBoard({
             </MossTooltip>
           </div>
 
-          {/* Donut + 3 Clickable Outcome Rows */}
-          <div className="my-3 flex items-center gap-4">
-            <div className="relative size-[124px] shrink-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={derived.outcomeSlices}
-                    dataKey="value"
-                    nameKey="name"
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={40}
-                    outerRadius={56}
-                    paddingAngle={derived.outcomeSlices.length > 1 ? 3 : 0}
-                    stroke="none"
-                  >
-                    {derived.outcomeSlices.map((slice) => (
-                      <Cell key={slice.key} fill={slice.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip content={<OutcomeDonutTooltip />} />
-                </PieChart>
-              </ResponsiveContainer>
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                <span className="font-mono text-[17px] font-bold leading-none text-foreground tabular-nums">
-                  {passRateDisplay}
-                </span>
-                <span className="mt-1 text-[10px] text-muted-foreground">放行率</span>
-              </div>
-            </div>
+          <DonutChart
+            data={derived.outcomeSlices}
+            centerLabel={`放行率 ${passRateDisplay}`}
+            formatValue={formatDonutCount}
+            height={148}
+            className="border-0 bg-transparent p-0 shadow-none hover:border-transparent"
+          />
 
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <button
-                type="button"
-                onClick={() => onDrillDown('all', { result: 'allowed' })}
-                className="flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] px-2 py-1.5 text-xs transition-colors hover:bg-primary-soft/75"
-              >
-                <span className="inline-flex items-center gap-2 text-muted-foreground">
-                  <span className="size-2 rounded-full bg-moss" aria-hidden="true" />
-                  <span>已放行</span>
-                </span>
-                <span className="font-mono font-semibold text-foreground tabular-nums">
-                  {derived.allowed}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onDrillDown('all', { result: 'denied' })}
-                className="flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] px-2 py-1.5 text-xs transition-colors hover:bg-primary-soft/75"
-              >
-                <span className="inline-flex items-center gap-2 text-muted-foreground">
-                  <span className="size-2 rounded-full bg-crimson" aria-hidden="true" />
-                  <span>已拦截</span>
-                </span>
-                <span className="font-mono font-semibold text-crimson-ink tabular-nums">
-                  {derived.denied}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onDrillDown('slack_pending', { result: 'slack_pending' })}
-                className="flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] px-2 py-1.5 text-xs transition-colors hover:bg-primary-soft/75"
-              >
-                <span className="inline-flex items-center gap-2 text-muted-foreground">
-                  <span className="size-2 rounded-full bg-amber" aria-hidden="true" />
-                  <span>待批复</span>
-                </span>
-                <span className="font-mono font-semibold text-amber-ink tabular-nums">
-                  {derived.pending}
-                </span>
-              </button>
-            </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => onDrillDown('all', { result: 'allowed' })}
+              className="flex cursor-pointer items-center justify-between gap-1 rounded-[var(--r-control-sm)] border border-border/80 bg-surface-stage/70 px-2 py-1 text-[11px] transition-colors hover:border-moss-border hover:bg-moss-soft/60"
+            >
+              <span className="truncate text-muted-foreground">已放行</span>
+              <span className="font-mono font-semibold text-foreground tabular-nums">
+                {derived.allowed}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onDrillDown('all', { result: 'denied' })}
+              className="flex cursor-pointer items-center justify-between gap-1 rounded-[var(--r-control-sm)] border border-border/80 bg-surface-stage/70 px-2 py-1 text-[11px] transition-colors hover:border-crimson-border hover:bg-crimson-soft/60"
+            >
+              <span className="truncate text-muted-foreground">已拦截</span>
+              <span className="font-mono font-semibold text-crimson-ink tabular-nums">
+                {derived.denied}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onDrillDown('slack_pending', { result: 'slack_pending' })}
+              className="flex cursor-pointer items-center justify-between gap-1 rounded-[var(--r-control-sm)] border border-border/80 bg-surface-stage/70 px-2 py-1 text-[11px] transition-colors hover:border-amber-border hover:bg-amber-soft/60"
+            >
+              <span className="truncate text-muted-foreground">待批复</span>
+              <span className="font-mono font-semibold text-amber-ink tabular-nums">
+                {derived.pending}
+              </span>
+            </button>
           </div>
 
           {/* Compact 3-Metric Audit Log Health Strip */}
@@ -877,52 +879,55 @@ export function AuditBoard({
             </div>
           </div>
 
-          {/* Top Actors (Real 100%-summed Share Bars) */}
+          {/* Top Actors (larry-ui RankingBarTable with row-click drilldown) */}
           <div className="border-t border-border pt-3.5">
-            <div className="mb-2.5 flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">活跃操作者</span>
-              <span className="text-[11px] text-subtle">占比</span>
-            </div>
-
             {derived.topActors.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground">
                 当前窗口暂无操作记录
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {derived.topActors.map((item) => {
+              <RankingBarTable
+                title="活跃操作者"
+                subtitle={`${RANGE_LABELS[range]}内审计事件排行，点击行下钻对应操作记录`}
+                labelHeader="操作者"
+                shareKey="count"
+                podium
+                totals={false}
+                initialVisibleCount={6}
+                columns={ACTOR_RANKING_COLUMNS}
+                rows={derived.topActors.map((item): RankingBarRow => {
                   const st = planeStyle(item.plane ?? 'Plane A')
                   const Icon = st.icon
-                  const pct = Math.max(4, Math.min(100, item.pct))
-                  return (
-                    <div key={item.actor} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
-                          <span
-                            className={[
-                              'inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] border',
-                              st.bgClass,
-                            ].join(' ')}
-                          >
-                            <Icon className="size-3" aria-hidden="true" />
-                          </span>
-                          <span className="truncate">{item.actor}</span>
-                        </span>
-                        <span className="inline-flex shrink-0 items-center gap-2 font-mono tabular-nums">
-                          <span className="font-semibold text-foreground">{item.count}</span>
-                          <span className="w-8 text-right text-[11px] text-subtle">{item.pct}%</span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
-                        <div
-                          className="h-full w-full origin-left rounded-full bg-primary transition-transform duration-300"
-                          style={{ transform: `scaleX(${pct / 100})` }}
-                        />
-                      </div>
-                    </div>
-                  )
+                  return {
+                    key: item.actor,
+                    label: item.actor,
+                    count: item.count,
+                    pct: item.pct,
+                    plane: item.plane,
+                    icon: (
+                      <span
+                        className={[
+                          'inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] border',
+                          st.bgClass,
+                        ].join(' ')}
+                      >
+                        <Icon className="size-3" aria-hidden="true" />
+                      </span>
+                    ),
+                  }
                 })}
-              </div>
+                onRowClick={(row) => {
+                  const rowPlane =
+                    typeof row.plane === 'string'
+                      ? (row.plane as AuditDrillOptions['plane'])
+                      : undefined
+                  onDrillDown('all', {
+                    plane: rowPlane,
+                    actor: row.label,
+                  })
+                }}
+                className="border-0 bg-transparent p-0 shadow-none hover:border-transparent"
+              />
             )}
           </div>
         </div>

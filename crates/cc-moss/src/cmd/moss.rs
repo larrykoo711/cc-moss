@@ -131,9 +131,13 @@ fn files_in_for_mode(
         text: text.to_string(),
         kind: Kind::User,
     };
+    let home = moss::home_dir(state);
+    let persona_name = resolve_persona_name(state, &home);
+    let default_identity = render_default_identity_md(&persona_name);
+    let rendered_claude = render_claude_md(state, &home);
     match backend {
         AgentKind::Claude => vec![
-            managed("CLAUDE.md", CLAUDE_MD),
+            managed("CLAUDE.md", &rendered_claude),
             managed("SECURITY.md", SECURITY_MD),
             managed(
                 ".claude/settings.json",
@@ -144,13 +148,13 @@ fn files_in_for_mode(
             managed(".claude/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
             managed(".claude/skills/moss-brain/SKILL.md", BRAIN_SKILL),
             managed(".claude/skills/moss-voice/SKILL.md", VOICE_SKILL),
-            user("IDENTITY.md", IDENTITY_MD),
+            user("IDENTITY.md", &default_identity),
             user("SOUL.md", SOUL_MD),
             user("USER.md", USER_MD),
             user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
         ],
         AgentKind::Agy => {
-            let rendered_agents = render_agy_agents_md(&moss::home_dir(state));
+            let rendered_agents = render_agy_agents_md_for(state, &home);
             vec![
                 managed("AGENTS.md", &rendered_agents),
                 managed("SECURITY.md", SECURITY_MD),
@@ -167,7 +171,7 @@ fn files_in_for_mode(
                 managed(".agents/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
                 managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
                 managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
-                user("IDENTITY.md", IDENTITY_MD),
+                user("IDENTITY.md", &default_identity),
                 user("SOUL.md", SOUL_MD),
                 user("USER.md", USER_MD),
                 user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
@@ -683,17 +687,116 @@ fn read_plain_bootstrap_file(home: &Path, name: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Render AGY's `AGENTS.md` with `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and
-/// `USER.md` embedded directly in precedence order (matching Claude Code's
-/// zero-latency `@file` includes and eliminating Turn-1 sequential file reads).
-pub(crate) fn render_agy_agents_md(home: &Path) -> String {
+/// Legacy stock `SOUL.md` line replaced by persona-neutral wording.
+pub(crate) const LEGACY_MOSS_SOUL_LINE: &str =
+    "Named after MOSS in *The Wandering Earth*: calm, steady, there when needed.";
+/// Persona-neutral default `SOUL.md` opening line.
+pub(crate) const NEUTRAL_SOUL_LINE: &str = "Calm, steady, and there when needed.";
+
+const LEGACY_IDENTITY_DESC_WRAPPED: &str =
+    "I look after the user's Claude Code\n  sessions and keep track of what is going on.";
+const UPDATED_IDENTITY_DESC_WRAPPED: &str =
+    "I look after the user's local coding\n  fleet (Claude Code & Antigravity sessions) and keep track of what is going on.";
+const LEGACY_IDENTITY_DESC_SINGLE: &str =
+    "I look after the user's Claude Code sessions and keep track of what is going on.";
+const UPDATED_IDENTITY_DESC_SINGLE: &str =
+    "I look after the user's local coding fleet (Claude Code & Antigravity sessions) and keep track of what is going on.";
+const PERSONA_SYNC_STATE_FILE: &str = ".persona-sync.json";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersonaSyncState {
+    #[serde(default)]
+    last_synced_slack_name: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+/// Result of syncing `IDENTITY.md` / `SOUL.md` against the bound Slack bot display name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PersonaSyncResult {
+    pub name: String,
+    pub updated_files: Vec<String>,
+}
+
+/// Sanitize a persona display name so prompt/template substitution never injects
+/// newlines, control characters, or oversized payloads.
+pub(crate) fn sanitize_persona_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(40).collect();
+    let final_name = truncated.trim();
+    (!final_name.is_empty()).then(|| final_name.to_string())
+}
+
+/// Parse the persona name from `IDENTITY.md` text (`- Name: ...` / `名字: ...` / `# <Name>`).
+pub(crate) fn parse_identity_name_from_text(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let candidate = rest.split(['·', '—', '-', '|']).next().unwrap_or("").trim();
+            if !candidate.is_empty() && !candidate.eq_ignore_ascii_case("identity") {
+                if let Some(name) = sanitize_persona_name(candidate) {
+                    return Some(name);
+                }
+            }
+        }
+        if let Some((k, v)) = trimmed.trim_start_matches(['-', '*', ' ']).split_once(':') {
+            if k.trim().eq_ignore_ascii_case("name") || k.trim() == "名字" {
+                if let Some(name) = sanitize_persona_name(v) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read the persona name from `<home>/IDENTITY.md` without following symlinks.
+pub(crate) fn parse_identity_name(home: &Path) -> Option<String> {
+    let raw = read_plain_bootstrap_file(home, "IDENTITY.md")?;
+    parse_identity_name_from_text(&raw)
+}
+
+/// Resolve the active persona display name using single-source precedence:
+/// Slack display name -> `IDENTITY.md` Name -> `"Moss"`.
+pub(crate) fn resolve_persona_name(state: &Path, home: &Path) -> String {
+    moss_core::slack::read_status(state)
+        .and_then(|s| s.bot_display_name.or(s.bot_name))
+        .and_then(|n| sanitize_persona_name(&n))
+        .or_else(|| parse_identity_name(home))
+        .unwrap_or_else(|| "Moss".to_string())
+}
+
+/// Render the default `IDENTITY.md` template with `persona_name` substituted.
+pub(crate) fn render_default_identity_md(persona_name: &str) -> String {
+    let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
+    IDENTITY_MD.replacen("- Name: Moss", &format!("- Name: {name}"), 1)
+}
+
+/// Render `CLAUDE.md` with `{{PERSONA_NAME}}` substituted using resolved persona name.
+pub(crate) fn render_claude_md(state: &Path, home: &Path) -> String {
+    let name = resolve_persona_name(state, home);
+    CLAUDE_MD.replace("{{PERSONA_NAME}}", &name)
+}
+
+fn render_agy_agents_md_with_name(home: &Path, persona_name: &str) -> String {
+    let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
     let identity = read_plain_bootstrap_file(home, "IDENTITY.md")
-        .unwrap_or_else(|| IDENTITY_MD.trim().to_string());
+        .unwrap_or_else(|| render_default_identity_md(&name).trim().to_string());
     let soul =
         read_plain_bootstrap_file(home, "SOUL.md").unwrap_or_else(|| SOUL_MD.trim().to_string());
     let user =
         read_plain_bootstrap_file(home, "USER.md").unwrap_or_else(|| USER_MD.trim().to_string());
-    let mut out = String::from(AGENTS_MD.trim_end());
+    let mut out = AGENTS_MD.trim_end().replace("{{PERSONA_NAME}}", &name);
     out.push_str("\n\n---\n\n## Embedded Bootstrap Context (Precedence Order)\n\n");
     out.push_str("### 1. SECURITY.md\n\n");
     out.push_str(SECURITY_MD.trim());
@@ -707,11 +810,282 @@ pub(crate) fn render_agy_agents_md(home: &Path) -> String {
     out
 }
 
+/// Render AGY's `AGENTS.md` with resolved persona name (Slack -> `IDENTITY.md` -> `"Moss"`)
+/// and embedded bootstrap context.
+pub(crate) fn render_agy_agents_md_for(state: &Path, home: &Path) -> String {
+    let name = resolve_persona_name(state, home);
+    render_agy_agents_md_with_name(home, &name)
+}
+
+/// Render AGY's `AGENTS.md` with `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and
+/// `USER.md` embedded directly in precedence order (matching Claude Code's
+/// zero-latency `@file` includes and eliminating Turn-1 sequential file reads).
+#[cfg(test)]
+pub(crate) fn render_agy_agents_md(home: &Path) -> String {
+    let name = parse_identity_name(home).unwrap_or_else(|| "Moss".to_string());
+    render_agy_agents_md_with_name(home, &name)
+}
+
+/// Save a timestamped backup of `file` inside `<home>/.snapshots/` without following symlinks.
+pub(crate) fn snapshot_profile_file(home: &Path, file: &str, old_content: &str) -> Result<()> {
+    home::ensure_real_dir(home, ".snapshots")?;
+    let dir = Dir::home(home).with_context(|| format!("{}", home.display()))?;
+    let stamp = rfc3339(now_ms()).replace(':', "-");
+    let stem = file.trim_end_matches(".md");
+    dir.sub(".snapshots")?
+        .write(&format!("{stem}-{stamp}.md"), old_content)?;
+    Ok(())
+}
+
+/// Sync updated `IDENTITY.md`, `SOUL.md`, `CLAUDE.md`, and `AGENTS.md` into every existing
+/// Plane B channel worker home (`<state>/moss/workers/<cid>/`). Strictly NEVER touches `USER.md`.
+pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
+    let workers_root = home::workers_root_dir(state);
+    let Ok(root_meta) = std::fs::symlink_metadata(&workers_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&workers_root) else {
+        return;
+    };
+
+    let persona_name = resolve_persona_name(state, main_home);
+    let identity_text = read_plain_bootstrap_file(main_home, "IDENTITY.md")
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|| render_default_identity_md(&persona_name));
+    let soul_text = read_plain_bootstrap_file(main_home, "SOUL.md")
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|| SOUL_MD.to_string());
+
+    for entry in rd.flatten() {
+        let cid = entry.file_name().to_string_lossy().into_owned();
+        if moss_core::brain::validate_channel_id(&cid).is_err() {
+            continue;
+        }
+        let worker_home = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&worker_home) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(worker_dir) = Dir::home(&worker_home) else {
+            continue;
+        };
+        let _ = worker_dir.write("IDENTITY.md", &identity_text);
+        let _ = worker_dir.write("SOUL.md", &soul_text);
+        if std::fs::symlink_metadata(worker_home.join("CLAUDE.md"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            let rendered = super::moss_worker::worker_instruction_for(&cid, &persona_name);
+            let _ = worker_dir.write("CLAUDE.md", &rendered);
+        }
+        if std::fs::symlink_metadata(worker_home.join("AGENTS.md"))
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            let rendered = super::moss_worker::worker_agy_instruction_for(
+                &cid,
+                &persona_name,
+                SECURITY_MD,
+                &identity_text,
+                &soul_text,
+            );
+            let _ = worker_dir.write("AGENTS.md", &rendered);
+        }
+    }
+}
+
+/// Re-render managed `CLAUDE.md` & `AGENTS.md`, propagate persona files to active Plane B
+/// channel workers, and trigger `Brain::reindex()`.
+pub(crate) fn propagate_persona_changes(state: &Path, home: &Path) {
+    if let Ok(dir) = Dir::home(home) {
+        if std::fs::symlink_metadata(home.join("CLAUDE.md")).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = dir.write("CLAUDE.md", &render_claude_md(state, home));
+        }
+        if std::fs::symlink_metadata(home.join("AGENTS.md")).is_ok_and(|m| m.file_type().is_file())
+        {
+            let _ = dir.write("AGENTS.md", &render_agy_agents_md_for(state, home));
+        }
+    }
+    sync_persona_to_active_workers(state, home);
+    if let Ok(brain) = moss_core::brain::Brain::open(home) {
+        let _ = brain.reindex();
+    }
+}
+
+fn rewrite_identity_name_line(raw: &str, new_name: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in raw.lines() {
+        if !replaced {
+            let trimmed = line.trim();
+            let stripped = trimmed.trim_start_matches(['-', '*', ' ']);
+            if let Some((k, _)) = stripped.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("name") || k.trim() == "名字" {
+                    let indent_end = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_end];
+                    let bullet = if trimmed.starts_with("- ") {
+                        "- "
+                    } else if trimmed.starts_with("* ") {
+                        "* "
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("{indent}{bullet}{}: {new_name}", k.trim()));
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if !replaced {
+        if let Some(pos) = lines.iter().position(|l| l.trim().starts_with("# ")) {
+            lines.insert(pos + 1, format!("- Name: {new_name}"));
+        } else {
+            lines.insert(0, format!("- Name: {new_name}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Non-destructively sync `IDENTITY.md` and `SOUL.md` with the bound Slack bot display name.
+///
+/// Safe rules when `force == false`:
+/// - Only rewrites `- Name: <cur>` in `IDENTITY.md` if `<cur>` is `"Moss"` (case-insensitive)
+///   OR matches `last_synced_slack_name` recorded in `<moss_home>/.persona-sync.json`. Never
+///   clobbers a custom manual user name!
+/// - Updates verbatim stock description phrasing to cover both Claude Code & Antigravity.
+/// - In `SOUL.md`, only replaces the exact stock legacy `Named after MOSS...` line.
+///
+/// When `force == true` (explicit Web Console action), rewrites `- Name: ...` unconditionally
+/// and replaces the legacy `SOUL.md` line if present.
+pub(crate) fn sync_persona_identity_with_slack(
+    state_dir: &Path,
+    moss_home: &Path,
+    slack_display_name: &str,
+    force: bool,
+) -> Result<PersonaSyncResult> {
+    let Some(clean_name) = sanitize_persona_name(slack_display_name) else {
+        return Ok(PersonaSyncResult::default());
+    };
+
+    match std::fs::symlink_metadata(moss_home) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!("refusing symlinked or non-directory moss home");
+            }
+        }
+        Err(_) => {
+            if !force {
+                return Ok(PersonaSyncResult {
+                    name: clean_name,
+                    updated_files: Vec::new(),
+                });
+            }
+            store_dir::ensure_private_dir(moss_home)?;
+        }
+    }
+
+    let dir = Dir::home(moss_home).with_context(|| format!("{}", moss_home.display()))?;
+    let sync_state: PersonaSyncState = dir
+        .read(PERSONA_SYNC_STATE_FILE)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let mut updated_files: Vec<String> = Vec::new();
+    let mut identity_tracks_slack = false;
+
+    if let Ok(old_identity) = dir.read("IDENTITY.md") {
+        let cur_name = parse_identity_name_from_text(&old_identity);
+        let can_rewrite_name = force
+            || cur_name.as_deref().is_some_and(|cur| {
+                cur.eq_ignore_ascii_case("Moss")
+                    || sync_state
+                        .last_synced_slack_name
+                        .as_deref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(cur))
+            });
+        let mut next_identity = old_identity.clone();
+        if can_rewrite_name {
+            next_identity = rewrite_identity_name_line(&next_identity, &clean_name);
+            identity_tracks_slack = true;
+        } else if cur_name
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&clean_name))
+        {
+            identity_tracks_slack = true;
+        }
+        if next_identity.contains(LEGACY_IDENTITY_DESC_WRAPPED) {
+            next_identity =
+                next_identity.replace(LEGACY_IDENTITY_DESC_WRAPPED, UPDATED_IDENTITY_DESC_WRAPPED);
+        }
+        if next_identity.contains(LEGACY_IDENTITY_DESC_SINGLE) {
+            next_identity =
+                next_identity.replace(LEGACY_IDENTITY_DESC_SINGLE, UPDATED_IDENTITY_DESC_SINGLE);
+        }
+        if next_identity != old_identity {
+            snapshot_profile_file(moss_home, "IDENTITY.md", &old_identity)?;
+            dir.write("IDENTITY.md", &next_identity)?;
+            updated_files.push("IDENTITY.md".to_string());
+        }
+    } else if force {
+        dir.write("IDENTITY.md", &render_default_identity_md(&clean_name))?;
+        updated_files.push("IDENTITY.md".to_string());
+        identity_tracks_slack = true;
+    }
+
+    if let Ok(old_soul) = dir.read("SOUL.md") {
+        if old_soul.contains(LEGACY_MOSS_SOUL_LINE) {
+            let next_soul = old_soul.replace(LEGACY_MOSS_SOUL_LINE, NEUTRAL_SOUL_LINE);
+            if next_soul != old_soul {
+                snapshot_profile_file(moss_home, "SOUL.md", &old_soul)?;
+                dir.write("SOUL.md", &next_soul)?;
+                updated_files.push("SOUL.md".to_string());
+            }
+        }
+    }
+
+    if identity_tracks_slack
+        && sync_state.last_synced_slack_name.as_deref() != Some(clean_name.as_str())
+    {
+        let next_state = PersonaSyncState {
+            last_synced_slack_name: Some(clean_name.clone()),
+            updated_at: Some(rfc3339(now_ms())),
+        };
+        if let Ok(payload) = serde_json::to_string_pretty(&next_state) {
+            let _ = dir.write(PERSONA_SYNC_STATE_FILE, &format!("{payload}\n"));
+        }
+    }
+
+    if !updated_files.is_empty() || force {
+        propagate_persona_changes(state_dir, moss_home);
+    }
+
+    Ok(PersonaSyncResult {
+        name: clean_name,
+        updated_files,
+    })
+}
+
 /// What Moss is asked first after every start.
-fn boot_prompt() -> &'static str {
+fn boot_prompt(persona_name: &str) -> String {
+    let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
     tr!(
-        "You are Moss. Read SESSIONS.md and today's journal first, then carry on with what was left unfinished; if there is nothing, wait quietly.",
-        "你是 Moss。先读 SESSIONS.md 和今天的 journal，接着上次没做完的事；没有就安静待命。"
+        format!(
+            "You are {name}. Read SESSIONS.md and today's journal first, then carry on with what was left unfinished; if there is nothing, wait quietly."
+        ),
+        format!(
+            "你是 {name}。先读 SESSIONS.md 和今天的 journal，接着上次没做完的事；没有就安静待命。"
+        )
     )
 }
 
@@ -719,10 +1093,15 @@ fn boot_prompt() -> &'static str {
 /// `SESSIONS.md` and today's journal in a single command, warms the prompt
 /// cache and registers `transcriptPath` via Stop hook before any user message
 /// arrives, and exits quietly with `[[silent]]` when nothing is pending.
-fn agy_boot_prompt() -> &'static str {
+fn agy_boot_prompt(persona_name: &str) -> String {
+    let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
     tr!(
-        "You are Moss. Read SESSIONS.md and today's journal in one single command (skip if missing); carry on with unfinished work, otherwise reply only [[silent]] and wait quietly.",
-        "你是 Moss。用一条命令读 SESSIONS.md 和今天的 journal（没有就跳过）；有未完成事项就接着做，没有就只回复 [[silent]] 安静待命。"
+        format!(
+            "You are {name}. Read SESSIONS.md and today's journal in one single command (skip if missing); carry on with unfinished work, otherwise reply only [[silent]] and wait quietly."
+        ),
+        format!(
+            "你是 {name}。用一条命令读 SESSIONS.md 和今天的 journal（没有就跳过）；有未完成事项就接着做，没有就只回复 [[silent]] 安静待命。"
+        )
     )
 }
 
@@ -839,6 +1218,11 @@ pub fn restart() -> Result<()> {
     let context = super::working_directory::current_context()?;
     let working = moss_core::working_directory::prepare_runtime(&requested_home, &context)?;
     let home = working.canonical().to_path_buf();
+    if let Some(slack_name) =
+        moss_core::slack::read_status(&state).and_then(|s| s.bot_display_name.or(s.bot_name))
+    {
+        let _ = sync_persona_identity_with_slack(&state, &home, &slack_name, false);
+    }
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, &exe, &state))
         .with_context(|| format!("cannot lay out {}", home.display()))?;
 
@@ -1927,23 +2311,15 @@ pub fn profile(name: &str, from: Option<&Path>) -> Result<()> {
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    let home = moss::home_dir(&state());
-    home::ensure_real_dir(&home, ".snapshots")?;
+    let state_dir = state();
+    let home = moss::home_dir(&state_dir);
     let dir = Dir::home(&home).with_context(|| format!("{}", home.display()))?;
     if let Ok(old) = dir.read(file) {
-        // Never through a link: `.snapshots` is opened as a real folder
-        // and written through that, and the file is replaced, not followed.
-        let stamp = rfc3339(now_ms()).replace(':', "-");
-        let stem = file.trim_end_matches(".md");
-        dir.sub(".snapshots")?
-            .write(&format!("{stem}-{stamp}.md"), &old)?;
+        snapshot_profile_file(&home, file, &old)?;
     }
     dir.write(file, &text)?;
-    // Keep AGY's embedded bootstrap snapshot in `AGENTS.md` in sync immediately
-    // whenever `IDENTITY.md`, `SOUL.md`, or `USER.md` changes.
-    if std::fs::symlink_metadata(home.join("AGENTS.md")).is_ok_and(|m| m.file_type().is_file()) {
-        let _ = dir.write("AGENTS.md", &render_agy_agents_md(&home));
-    }
+    // Keep CLAUDE.md, AGY's AGENTS.md, Plane B workers, and Brain index in sync immediately.
+    propagate_persona_changes(&state_dir, &home);
     println!(
         "{}",
         tr!(format!("Saved {file}."), format!("已保存 {file}。"))
@@ -3443,6 +3819,11 @@ fn launch_moss(
         return Err(Launch::Failed(anyhow::anyhow!("tmux is not on the PATH")));
     }
     let home = working.canonical().to_path_buf();
+    if let Some(slack_name) =
+        moss_core::slack::read_status(state).and_then(|s| s.bot_display_name.or(s.bot_name))
+    {
+        let _ = sync_persona_identity_with_slack(state, &home, &slack_name, false);
+    }
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, exe, state))
         .with_context(|| format!("cannot lay out {}", home.display()))
         .map_err(Launch::Failed)?;
@@ -3452,11 +3833,12 @@ fn launch_moss(
             .context("cannot give it the API provider")
             .map_err(Launch::Failed)?;
     }
+    let persona_name = resolve_persona_name(state, &home);
     let (session_id, env, args, launch_env) = match backend {
         AgentKind::Claude => {
             let sid = uuid::Uuid::new_v4().to_string();
             let env = session_env(&sid);
-            let args = claude_args(&sid);
+            let args = claude_args_for(&sid, &persona_name);
             let source =
                 moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
             let mut lenv = source
@@ -3469,12 +3851,13 @@ fn launch_moss(
             let settings_path = home.join(".agents/settings.json");
             let env = agy_session_env();
             let moss_cfg = switches().unwrap_or_default();
+            let boot = agy_boot_prompt(&persona_name);
             let args = agy_args_for_launch(
                 mode,
                 &settings_path,
                 moss_cfg.resolved_agy_effort(),
                 moss_cfg.resolved_model(),
-                Some(agy_boot_prompt()),
+                Some(&boot),
             );
             let lenv = vec![
                 "env".to_string(),
@@ -3757,7 +4140,13 @@ const AUTO_COMPACT_WINDOW: u32 = 500_000;
 /// the guard refuses their tools anyway. The user's settings don't load:
 /// cc-moss's hooks that record Moss are in its project settings, the bypass
 /// answer and the provider in its local ones.
+#[cfg(test)]
 fn claude_args(session_id: &str) -> Vec<String> {
+    claude_args_for(session_id, "Moss")
+}
+
+fn claude_args_for(session_id: &str, persona_name: &str) -> Vec<String> {
+    let prompt = boot_prompt(persona_name);
     [
         "--dangerously-skip-permissions",
         "--strict-mcp-config",
@@ -3769,7 +4158,7 @@ fn claude_args(session_id: &str) -> Vec<String> {
         "project,local",
         "--session-id",
         session_id,
-        boot_prompt(),
+        prompt.as_str(),
     ]
     .iter()
     .map(|a| a.to_string())
@@ -4323,7 +4712,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
         let at = args.iter().position(|a| a == "--session-id").unwrap();
         assert_eq!(args[at + 1], "abc");
-        assert_eq!(args.last().map(String::as_str), Some(boot_prompt()));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(boot_prompt("Moss").as_str())
+        );
     }
 
     #[test]
@@ -4848,7 +5240,8 @@ mod tests {
         assert!(CLAUDE_MD.contains("moss-voice"));
 
         // 4. SOUL.md and moss-voice/SKILL.md structure, rules, and hygiene.
-        assert!(SOUL_MD.contains("MOSS"));
+        assert!(!SOUL_MD.contains(LEGACY_MOSS_SOUL_LINE));
+        assert!(SOUL_MD.contains(NEUTRAL_SOUL_LINE));
         assert!(SOUL_MD.contains("[[silent]]"));
         assert!(SOUL_MD.ends_with(
             "<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->\n"
@@ -5203,5 +5596,124 @@ mod tests {
             steward,
             vec!["--sandbox", "--settings", "/tmp/moss/.agents/settings.json"]
         );
+    }
+
+    #[test]
+    fn persona_sync_updates_default_moss_preserves_custom_and_supports_force_and_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Seed stock legacy IDENTITY.md, legacy SOUL.md, AGENTS.md, CLAUDE.md, and an active Plane B worker.
+        let legacy_identity = "# Identity\n\n- Name: Moss\n- What I am: the resident assistant cc-moss keeps running on this Mac. I look after the user's Claude Code\n  sessions and keep track of what is going on.\n";
+        let legacy_soul = format!("# Soul\n\n{LEGACY_MOSS_SOUL_LINE}\nI speak like a colleague.\n");
+        std::fs::write(home.join("IDENTITY.md"), legacy_identity).unwrap();
+        std::fs::write(home.join("SOUL.md"), &legacy_soul).unwrap();
+        std::fs::write(home.join("USER.md"), "# User\nPrivate preference.\n").unwrap();
+        std::fs::write(home.join("CLAUDE.md"), CLAUDE_MD).unwrap();
+        std::fs::write(home.join("AGENTS.md"), AGENTS_MD).unwrap();
+
+        let worker_home = home::workers_root_dir(&state).join("C0123456789");
+        std::fs::create_dir_all(&worker_home).unwrap();
+        std::fs::write(worker_home.join("IDENTITY.md"), legacy_identity).unwrap();
+        std::fs::write(worker_home.join("SOUL.md"), &legacy_soul).unwrap();
+        std::fs::write(worker_home.join("AGENTS.md"), "old worker agents\n").unwrap();
+
+        // Write Slack status with bot display name "Atlas".
+        let status = moss_core::slack::SlackStatus {
+            connected: true,
+            bot_user_id: Some("U0BOT000001".into()),
+            bot_name: Some("atlas".into()),
+            bot_display_name: Some("Atlas".into()),
+            ..moss_core::slack::SlackStatus::default()
+        };
+        moss_core::slack::write_status(&state, &status).unwrap();
+
+        // 1. Non-destructive sync: default Moss -> Atlas, legacy SOUL line cleaned, workers & AGENTS.md updated.
+        let res = sync_persona_identity_with_slack(&state, &home, "Atlas", false).unwrap();
+        assert_eq!(res.name, "Atlas");
+        assert!(res.updated_files.contains(&"IDENTITY.md".to_string()));
+        assert!(res.updated_files.contains(&"SOUL.md".to_string()));
+
+        let id_after = std::fs::read_to_string(home.join("IDENTITY.md")).unwrap();
+        assert!(id_after.contains("- Name: Atlas"), "{id_after}");
+        assert!(
+            id_after.contains("Claude Code & Antigravity sessions"),
+            "{id_after}"
+        );
+        let soul_after = std::fs::read_to_string(home.join("SOUL.md")).unwrap();
+        assert!(!soul_after.contains(LEGACY_MOSS_SOUL_LINE), "{soul_after}");
+        assert!(soul_after.contains(NEUTRAL_SOUL_LINE), "{soul_after}");
+
+        // Snapshots directory contains backups of both changed files.
+        let snaps: Vec<String> = std::fs::read_dir(home.join(".snapshots"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            snaps.iter().any(|s| s.starts_with("IDENTITY-")),
+            "{snaps:?}"
+        );
+        assert!(snaps.iter().any(|s| s.starts_with("SOUL-")), "{snaps:?}");
+
+        // CLAUDE.md and AGENTS.md re-rendered with "Atlas" (zero {{PERSONA_NAME}} residue).
+        let claude_after = std::fs::read_to_string(home.join("CLAUDE.md")).unwrap();
+        assert!(claude_after.contains("# Atlas\n"), "{claude_after}");
+        assert!(claude_after.contains("You are Atlas,"), "{claude_after}");
+        assert!(!claude_after.contains("{{PERSONA_NAME}}"));
+
+        let agents_after = std::fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(agents_after.contains("# Atlas\n"), "{agents_after}");
+        assert!(agents_after.contains("You are Atlas,"), "{agents_after}");
+        assert!(agents_after.contains("- Name: Atlas"), "{agents_after}");
+
+        // Active Plane B worker received updated IDENTITY.md, SOUL.md, AGENTS.md, and NEVER USER.md.
+        assert!(std::fs::read_to_string(worker_home.join("IDENTITY.md"))
+            .unwrap()
+            .contains("- Name: Atlas"));
+        assert!(!std::fs::read_to_string(worker_home.join("SOUL.md"))
+            .unwrap()
+            .contains(LEGACY_MOSS_SOUL_LINE));
+        let worker_agents = std::fs::read_to_string(worker_home.join("AGENTS.md")).unwrap();
+        assert!(
+            worker_agents.contains("# Atlas Channel Worker"),
+            "{worker_agents}"
+        );
+        assert!(!worker_home.join("USER.md").exists());
+
+        // 2. Follow-up Slack bot rename Atlas -> Orion updates cleanly when force == false (matches .persona-sync.json).
+        let status_orion = moss_core::slack::SlackStatus {
+            bot_display_name: Some("Orion".into()),
+            ..status.clone()
+        };
+        moss_core::slack::write_status(&state, &status_orion).unwrap();
+        let res2 = sync_persona_identity_with_slack(&state, &home, "Orion", false).unwrap();
+        assert!(res2.updated_files.contains(&"IDENTITY.md".to_string()));
+        assert!(std::fs::read_to_string(home.join("IDENTITY.md"))
+            .unwrap()
+            .contains("- Name: Orion"));
+
+        // 3. Custom manual user name "Nova" is preserved when force == false.
+        std::fs::write(home.join("IDENTITY.md"), "# Identity\n\n- Name: Nova\n").unwrap();
+        let res3 = sync_persona_identity_with_slack(&state, &home, "Atlas", false).unwrap();
+        assert!(res3.updated_files.is_empty(), "{res3:?}");
+        assert!(std::fs::read_to_string(home.join("IDENTITY.md"))
+            .unwrap()
+            .contains("- Name: Nova"));
+
+        // 4. Explicit force == true rewrites custom manual name to Slack name.
+        moss_core::slack::write_status(&state, &status).unwrap();
+        let res4 = sync_persona_identity_with_slack(&state, &home, "Atlas", true).unwrap();
+        assert!(res4.updated_files.contains(&"IDENTITY.md".to_string()));
+        assert!(std::fs::read_to_string(home.join("IDENTITY.md"))
+            .unwrap()
+            .contains("- Name: Atlas"));
+
+        // 5. Boot prompts inject resolved persona name dynamically.
+        assert!(boot_prompt("Atlas").contains("Atlas"));
+        assert!(agy_boot_prompt("Atlas").contains("Atlas"));
+        assert!(!boot_prompt("Atlas").contains("You are Moss"));
     }
 }

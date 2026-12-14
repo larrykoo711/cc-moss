@@ -16,7 +16,7 @@ import { api } from '../lib/api'
 import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
-import { DetailSheet, MossTooltip, StatusPill } from './larry-ui'
+import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
 
 export interface RuntimeSwitchesSheetProps {
   botName?: string
@@ -214,6 +214,7 @@ export function RuntimeSwitchesSheet({
       pending.settle.error('轮换本地访问令牌失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
+      throw err
     } finally {
       savingRef.current = false
       setRotating(false)
@@ -246,9 +247,9 @@ export function RuntimeSwitchesSheet({
         </MossTooltip>
       }
       footer={
-        <div className="flex w-full items-center gap-2 text-[11.5px] text-muted-foreground">
-          <RiMacbookLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
-          <span className="min-w-0 truncate">
+        <div className="flex w-full items-start gap-2 text-[11.5px] leading-snug text-muted-foreground">
+          <RiMacbookLine className="mt-0.5 size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+          <span className="min-w-0 leading-snug">
             引擎、权限与 Slack 连接项请在桌面端 <strong className="font-medium text-foreground">cc-moss › 设置</strong> 中管理
           </span>
         </div>
@@ -442,15 +443,27 @@ export function RuntimeSwitchesSheet({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={rotating || saving || loading}
-                  onClick={() => void handleRotateToken()}
-                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <RiKey2Line className="size-3.5" aria-hidden="true" />
-                  <span>{rotating ? '轮换中…' : '轮换'}</span>
-                </button>
+                <PopConfirm
+                  mask
+                  destructive
+                  side="top"
+                  align="end"
+                  title="轮换本地访问令牌？"
+                  description="轮换 web-token 后，旧的本地控制台链接与书签将立即作废；当前标签页与实时连接会自动无感续期。"
+                  confirmLabel="确认轮换"
+                  confirmingLabel="轮换中…"
+                  onConfirm={handleRotateToken}
+                  trigger={
+                    <button
+                      type="button"
+                      disabled={rotating || saving || loading}
+                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RiKey2Line className="size-3.5" aria-hidden="true" />
+                      <span>{rotating ? '轮换中…' : '轮换'}</span>
+                    </button>
+                  }
+                />
               </div>
 
               {rotatedAtLabel && (

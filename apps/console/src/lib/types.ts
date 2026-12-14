@@ -115,6 +115,7 @@ export interface OverviewResponse {
     audit_total: number
     slack_pending_total: number
   }
+  todo_counts?: TodosCounts
   trend_7d: OverviewTrendPoint[]
   rhythm_24h: number[]
   clones: OverviewClone[]
@@ -197,10 +198,16 @@ export interface DeliverableItem {
   created_at: string
   preview_url: string
   download_url: string
+  width?: number | null
+  height?: number | null
 }
 
 export interface DeliverablesResponse {
   items: DeliverableItem[]
+  total?: number
+  has_more?: boolean
+  offset?: number
+  limit?: number
 }
 
 export interface InboxMediaItem {
@@ -212,12 +219,26 @@ export interface InboxMediaItem {
   received_at: string
   scope: string
   preview_url: string
+  width?: number | null
+  height?: number | null
 }
 
 export interface InboxResponse {
   used_bytes: number
   quota_bytes: number
   items: InboxMediaItem[]
+  total?: number
+  has_more?: boolean
+  offset?: number
+  limit?: number
+}
+
+export interface AgentDispatchAck {
+  ok?: boolean
+  queued: boolean
+  id: string
+  bot_name?: string
+  message?: string
 }
 
 /* ── 03 Knowledge ─────────────────────────────────────────────────────── */
@@ -236,6 +257,19 @@ export interface KnowledgeMemoryCard {
   updated_at: string
 }
 
+export interface BrainPillarsSummary {
+  persona: number
+  roles: number
+  decisions: number
+  journal: number
+  threads: number
+  memory: number
+  knowledge: number
+  contacts: number
+  channels: number
+  db_size_bytes: number
+}
+
 export interface KnowledgeMemoryResponse {
   scope: string
   available_channels: { id: string; name: string }[]
@@ -248,6 +282,7 @@ export interface KnowledgeMemoryResponse {
     indexed_docs: number
     half_life_days: number
   }
+  brain_pillars?: BrainPillarsSummary
   categories: string[]
   cards: KnowledgeMemoryCard[]
 }
@@ -269,8 +304,24 @@ export interface KnowledgePersonaCard {
   entries?: { dir?: string; name: string; count: number; note: string }[]
 }
 
+export interface IdentityDriftInfo {
+  detected: boolean
+  slack_name: string
+  identity_file_name: string
+  identity_name_mismatch: boolean
+  has_legacy_moss_soul: boolean
+  synced_from_slack: boolean
+}
+
 export interface KnowledgePersonaResponse {
   cards: KnowledgePersonaCard[]
+  identity_drift?: IdentityDriftInfo
+}
+
+export interface SyncPersonaIdentityResponse {
+  synced: boolean
+  name: string
+  updated_files: string[]
 }
 
 /* ── 04 Contacts ──────────────────────────────────────────────────────── */

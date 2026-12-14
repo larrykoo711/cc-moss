@@ -1,3 +1,4 @@
+// @larry-ui-source: components/hooks/use-scroll-fade.ts
 import { useCallback, useRef, type Ref, type RefCallback } from 'react'
 import {
   FADE_PX,

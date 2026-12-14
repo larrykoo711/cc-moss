@@ -206,7 +206,7 @@ export function MetricSparkCard({
         onClick={onClick}
         className={[
           baseClass,
-          'cursor-pointer hover:-translate-y-0.5 hover:border-primary-border hover:shadow-[var(--shadow-hover)]',
+          'cursor-pointer delay-0 hover:delay-[90ms] hover:-translate-y-0.5 hover:border-primary-border hover:shadow-[var(--shadow-hover)]',
         ].join(' ')}
       >
         {content}

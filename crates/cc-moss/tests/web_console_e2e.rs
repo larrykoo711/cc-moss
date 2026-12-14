@@ -2542,3 +2542,359 @@ fn web_runtime_watch_snapshot_and_dispatch_upgrade_e2e() {
         "expected runtime-upgrade inbox entry"
     );
 }
+
+#[test]
+fn persona_drift_sync_doc_put_propagation_and_knowledge_telemetry() {
+    let mut tc = TestConsole::new_unstarted();
+    let home = tc.moss_home();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Seed stock Moss identity + legacy MOSS soul + AGENTS.md + an active Plane B worker.
+    std::fs::write(
+        home.join("IDENTITY.md"),
+        "# Identity\n\n- Name: Moss\n- What I am: the resident assistant.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("SOUL.md"),
+        "# Soul\n\nNamed after MOSS in *The Wandering Earth*: calm, steady, there when needed.\n",
+    )
+    .unwrap();
+    std::fs::write(home.join("USER.md"), "# User\n- Concise updates.\n").unwrap();
+    std::fs::write(home.join("AGENTS.md"), "# Moss\n\nYou are Moss.\n").unwrap();
+
+    let worker_home = home.join("workers/C0123456789");
+    std::fs::create_dir_all(&worker_home).unwrap();
+    std::fs::write(worker_home.join("IDENTITY.md"), "- Name: Moss\n").unwrap();
+    std::fs::write(
+        worker_home.join("SOUL.md"),
+        "Named after MOSS in *The Wandering Earth*: calm, steady, there when needed.\n",
+    )
+    .unwrap();
+    std::fs::write(worker_home.join("AGENTS.md"), "# Moss Channel Worker\n").unwrap();
+
+    // Slack bot is bound as "Atlas" while IDENTITY.md still says "Moss".
+    let slack_status = moss_core::slack::SlackStatus {
+        connected: true,
+        workspace_name: Some("workspace-alpha".into()),
+        bot_user_id: Some("U0ATLAS0001".into()),
+        bot_name: Some("atlas".into()),
+        bot_display_name: Some("Atlas".into()),
+        ..moss_core::slack::SlackStatus::default()
+    };
+    moss_core::slack::write_status(&tc.state(), &slack_status).unwrap();
+
+    // Index brain so we can verify real brain_pillars & real index coverage % (not hardcoded 91.4).
+    let brain = moss_core::brain::Brain::open(&home).unwrap();
+    brain.reindex().unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. GET /api/v1/knowledge/persona reports drift (mismatch + legacy SOUL).
+    let p1 = tc.authed_get("/api/v1/knowledge/persona", &cookie);
+    assert_eq!(p1.status, 200, "persona failed: {}", p1.text());
+    let p1j = p1.json();
+    assert_eq!(p1j["identity_drift"]["detected"], true);
+    assert_eq!(p1j["identity_drift"]["slack_name"], "Atlas");
+    assert_eq!(p1j["identity_drift"]["identity_file_name"], "Moss");
+    assert_eq!(p1j["identity_drift"]["identity_name_mismatch"], true);
+    assert_eq!(p1j["identity_drift"]["has_legacy_moss_soul"], true);
+    assert_eq!(p1j["identity_drift"]["synced_from_slack"], true);
+
+    // 2. POST /api/v1/knowledge/sync-identity resolves drift, updates worker & AGENTS.md.
+    let sync = tc.authed_mutate(
+        "POST",
+        "/api/v1/knowledge/sync-identity",
+        &cookie,
+        &csrf,
+        None,
+    );
+    assert_eq!(sync.status, 200, "sync-identity failed: {}", sync.text());
+    let sj = sync.json();
+    assert_eq!(sj["synced"], true);
+    assert_eq!(sj["name"], "Atlas");
+
+    let p2 = tc.authed_get("/api/v1/knowledge/persona", &cookie);
+    assert_eq!(p2.json()["identity_drift"]["detected"], false);
+    assert_eq!(p2.json()["identity_drift"]["identity_file_name"], "Atlas");
+    assert!(std::fs::read_to_string(home.join("AGENTS.md"))
+        .unwrap()
+        .contains("# Atlas\n"));
+    assert!(std::fs::read_to_string(worker_home.join("AGENTS.md"))
+        .unwrap()
+        .contains("# Atlas Channel Worker"));
+    assert!(!worker_home.join("USER.md").exists());
+
+    // 3. PUT /api/v1/knowledge/doc editing IDENTITY.md snapshots, re-renders AGENTS.md, updates worker.
+    let put = tc.authed_mutate(
+        "PUT",
+        "/api/v1/knowledge/doc",
+        &cookie,
+        &csrf,
+        Some(json!({
+            "rel_path": "IDENTITY.md",
+            "body": "# Identity\n\n- Name: Atlas\n- Role: Engineering partner.\n"
+        })),
+    );
+    assert_eq!(put.status, 200, "doc put failed: {}", put.text());
+    assert!(std::fs::read_to_string(home.join("AGENTS.md"))
+        .unwrap()
+        .contains("Engineering partner."));
+    assert!(std::fs::read_to_string(worker_home.join("IDENTITY.md"))
+        .unwrap()
+        .contains("Engineering partner."));
+
+    // 4. GET /api/v1/knowledge/memory returns real brain_pillars and 100.0 coverage (not 91.4).
+    let mem = tc.authed_get("/api/v1/knowledge/memory?scope=owner", &cookie);
+    assert_eq!(mem.status, 200);
+    let mj = mem.json();
+    assert_eq!(mj["brain_pillars"]["persona"], 3);
+    assert!(mj["brain_pillars"]["db_size_bytes"].as_u64().unwrap_or(0) > 0);
+    let cov = mj["budgets"]["cache_hit_pct"].as_f64().unwrap();
+    assert!(
+        (cov - 100.0).abs() < 0.01,
+        "expected 100.0 coverage, got {cov}"
+    );
+
+    // 5. POST /api/v1/knowledge/dispatch-tidy enqueues safe web-console message.
+    let tidy = tc.authed_mutate(
+        "POST",
+        "/api/v1/knowledge/dispatch-tidy",
+        &cookie,
+        &csrf,
+        Some(json!({ "action": "compact-memory", "target": "MEMORY.md" })),
+    );
+    assert_eq!(tidy.status, 202, "dispatch-tidy failed: {}", tidy.text());
+    assert_eq!(tidy.json()["queued"], true);
+    assert_eq!(tidy.json()["bot_name"], "Atlas");
+    assert!(!home.join("user-say.txt").exists());
+}
+
+#[test]
+fn overview_audit_todos_deliverables_and_inbox_upgrades_and_safe_dispatches() {
+    let mut tc = TestConsole::new_unstarted();
+    let home = tc.moss_home();
+    std::fs::create_dir_all(home.join("outbox/files")).unwrap();
+    std::fs::create_dir_all(home.join("media-inbox")).unwrap();
+
+    // Seed a valid 64x32 PNG in outbox and 3 files (including a 120x80 GIF) in media-inbox.
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    std::fs::write(home.join("outbox/files/chart.png"), &png).unwrap();
+    std::fs::write(home.join("outbox/files/report.md"), "# Report\n").unwrap();
+
+    let mut gif = Vec::new();
+    gif.extend_from_slice(b"GIF89a");
+    gif.extend_from_slice(&120u16.to_le_bytes());
+    gif.extend_from_slice(&80u16.to_le_bytes());
+    std::fs::write(home.join("media-inbox/shot.gif"), &gif).unwrap();
+    std::fs::write(home.join("media-inbox/note1.txt"), "hello").unwrap();
+    std::fs::write(home.join("media-inbox/note2.txt"), "world").unwrap();
+
+    // Seed an audit entry and a Todo item.
+    let now_iso = moss_core::slot::rfc3339(now_ms());
+    let aud_line = json!({
+        "schema": 1,
+        "id": "evt-triage-1",
+        "at": now_iso,
+        "by": "moss",
+        "action": "inspect",
+        "args": ["slot-alpha"],
+        "outcome": "denied",
+        "message": "blocked test action",
+    });
+    std::fs::write(tc.state().join("audit.jsonl"), format!("{aud_line}\n")).unwrap();
+
+    let todo_store = moss_core::todos::TodoStore::new(home.clone());
+    let created_todo = todo_store
+        .create(moss_core::todos::NewTodo {
+            id: None,
+            title: "Ship telemetry fixes".into(),
+            description: "Verify overview and audit endpoints".into(),
+            priority: moss_core::todos::TodoPriority::P1,
+            column: moss_core::todos::TodoColumn::Doing,
+            source: Some("test".into()),
+            tags: vec!["backend".into()],
+            steps: vec![],
+            agent: None,
+            session_slot: None,
+            artifact_paths: vec![],
+        })
+        .unwrap();
+
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. Overview includes todo_counts and non-synthetic 0.0 cache_hit_pct when unindexed.
+    let ov = tc.authed_get("/api/v1/overview", &cookie);
+    assert_eq!(ov.status, 200);
+    let ovj = ov.json();
+    assert_eq!(ovj["todo_counts"]["doing"], 1);
+    assert_eq!(ovj["todo_counts"]["total"], 1);
+    assert_eq!(ovj["kpis"]["memory_health"]["cache_hit_pct"], 0.0);
+    assert_eq!(
+        ovj["kpis"]["active_clones"]["spark"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+
+    // 2. POST /api/v1/overview/dispatch-diagnose validates station_id and enqueues safely.
+    let bad_st = tc.authed_mutate(
+        "POST",
+        "/api/v1/overview/dispatch-diagnose",
+        &cookie,
+        &csrf,
+        Some(json!({ "station_id": "unknown-station" })),
+    );
+    assert_eq!(bad_st.status, 400);
+    let ok_st = tc.authed_mutate(
+        "POST",
+        "/api/v1/overview/dispatch-diagnose",
+        &cookie,
+        &csrf,
+        Some(json!({ "station_id": "plane-c", "station_name": "工作会话" })),
+    );
+    assert_eq!(ok_st.status, 202, "diagnose failed: {}", ok_st.text());
+    assert_eq!(ok_st.json()["queued"], true);
+
+    // 3. GET /api/v1/audit/board?range=24h|7d|30d returns 24, 7, 30 buckets respectively.
+    for (range, expected_len) in [("24h", 24usize), ("7d", 7), ("30d", 30)] {
+        let r = tc.authed_get(&format!("/api/v1/audit/board?range={range}"), &cookie);
+        assert_eq!(r.status, 200);
+        let j = r.json();
+        assert_eq!(j["range"], range);
+        assert_eq!(j["trend"].as_array().unwrap().len(), expected_len);
+    }
+
+    // 4. POST /api/v1/audit/dispatch-triage resolves server-side ID only (404 on unknown, 202 on valid).
+    let miss_aud = tc.authed_mutate(
+        "POST",
+        "/api/v1/audit/dispatch-triage",
+        &cookie,
+        &csrf,
+        Some(json!({ "id": "nonexistent-evt" })),
+    );
+    assert_eq!(miss_aud.status, 404);
+    let ok_aud = tc.authed_mutate(
+        "POST",
+        "/api/v1/audit/dispatch-triage",
+        &cookie,
+        &csrf,
+        Some(json!({ "id": "evt-triage-1" })),
+    );
+    assert_eq!(ok_aud.status, 202, "triage failed: {}", ok_aud.text());
+    assert_eq!(ok_aud.json()["queued"], true);
+
+    // 5. POST /api/v1/todos/:id/dispatch resolves Todo server-side.
+    let miss_todo = tc.authed_mutate(
+        "POST",
+        "/api/v1/todos/td-missing/dispatch",
+        &cookie,
+        &csrf,
+        Some(json!({ "mode": "advance" })),
+    );
+    assert_eq!(miss_todo.status, 404);
+    let ok_todo = tc.authed_mutate(
+        "POST",
+        &format!("/api/v1/todos/{}/dispatch", created_todo.id),
+        &cookie,
+        &csrf,
+        Some(json!({ "mode": "decompose" })),
+    );
+    assert_eq!(
+        ok_todo.status,
+        202,
+        "todo dispatch failed: {}",
+        ok_todo.text()
+    );
+    assert_eq!(ok_todo.json()["queued"], true);
+    assert_eq!(ok_todo.json()["mode"], "decompose");
+
+    // 6. Deliverables & Inbox pagination + image width/height probing.
+    let del_all = tc.authed_get("/api/v1/deliverables", &cookie);
+    assert_eq!(del_all.status, 200);
+    let dj = del_all.json();
+    assert_eq!(dj["total"], 2);
+    assert_eq!(dj["has_more"], false);
+    let png_item = dj["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["filename"] == "chart.png")
+        .expect("chart.png present");
+    assert_eq!(png_item["width"], 64);
+    assert_eq!(png_item["height"], 32);
+
+    let del_page = tc.authed_get("/api/v1/deliverables?offset=0&limit=1", &cookie);
+    assert_eq!(del_page.json()["items"].as_array().unwrap().len(), 1);
+    assert_eq!(del_page.json()["total"], 2);
+    assert_eq!(del_page.json()["has_more"], true);
+
+    let inb_page = tc.authed_get("/api/v1/inbox?offset=0&limit=2", &cookie);
+    assert_eq!(inb_page.status, 200);
+    let ij = inb_page.json();
+    assert_eq!(ij["total"], 3);
+    assert_eq!(ij["has_more"], true);
+    assert_eq!(ij["items"].as_array().unwrap().len(), 2);
+    let inb_all = tc.authed_get("/api/v1/inbox", &cookie).json();
+    let gif_item = inb_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["filename"] == "shot.gif")
+        .expect("shot.gif present");
+    assert_eq!(gif_item["width"], 120);
+    assert_eq!(gif_item["height"], 80);
+
+    // 7. POST /api/v1/inbox/dispatch-action blocks traversal and dispatches safely for valid path.
+    let bad_path = tc.authed_mutate(
+        "POST",
+        "/api/v1/inbox/dispatch-action",
+        &cookie,
+        &csrf,
+        Some(json!({ "action": "inspect", "rel_path": "../USER.md" })),
+    );
+    assert_eq!(bad_path.status, 400);
+    let ok_inb = tc.authed_mutate(
+        "POST",
+        "/api/v1/inbox/dispatch-action",
+        &cookie,
+        &csrf,
+        Some(json!({ "action": "inspect", "rel_path": "shot.gif" })),
+    );
+    assert_eq!(
+        ok_inb.status,
+        202,
+        "inbox dispatch failed: {}",
+        ok_inb.text()
+    );
+    assert_eq!(ok_inb.json()["queued"], true);
+
+    // Verify ALL enqueued inbox messages use from="web-console" and never create user-say.txt.
+    assert!(!home.join("user-say.txt").exists());
+    let inbox_dir = home.join("inbox");
+    let count = std::fs::read_dir(&inbox_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            assert!(
+                text.contains("\"from\": \"web-console\"")
+                    || text.contains("\"from\":\"web-console\""),
+                "unexpected inbox sender: {text}"
+            );
+            true
+        })
+        .count();
+    assert!(
+        count >= 4,
+        "expected at least 4 queued dispatches, got {count}"
+    );
+}

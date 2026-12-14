@@ -879,11 +879,16 @@ export function AuditPage({
       setView(targetView)
       setPlane((opts?.plane as AuditPlaneFilter) ?? 'ALL')
       setResultFilter((opts?.result as AuditResultFilter) ?? 'ALL')
-      setQuery('')
+      if (opts?.actor) {
+        setScope('actor')
+        setQuery(opts.actor)
+      } else {
+        setQuery('')
+      }
       setPage(0)
       setSubView('records')
     },
-    [setView, setPlane, setResultFilter, setSubView],
+    [setView, setPlane, setResultFilter, setScope, setSubView],
   )
 
   const selectedLiveRemainingSec = useMemo(() => {
@@ -1023,7 +1028,7 @@ export function AuditPage({
                   sideOffset={6}
                   onOpenAutoFocus={(e) => e.preventDefault()}
                   onCloseAutoFocus={(e) => e.preventDefault()}
-                  className="console-popover-surface z-50 w-64 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+                  className="console-popover-surface z-50 max-h-[70dvh] w-64 space-y-3 overflow-y-auto overscroll-contain rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">

@@ -1504,7 +1504,10 @@ fn install_updates_managed_moss_files() {
     );
     h.write(&format!("{home}/SOUL.md"), "my own soul\n");
     install_mac(&h, &["install", "--yes", "--skip", "app"]);
-    assert_eq!(h.read(&format!("{home}/CLAUDE.md")), template("CLAUDE.md"));
+    assert_eq!(
+        h.read(&format!("{home}/CLAUDE.md")),
+        template("CLAUDE.md").replace("{{PERSONA_NAME}}", "Moss")
+    );
     assert_eq!(
         h.read(&format!("{home}/SECURITY.md")),
         template("SECURITY.md")

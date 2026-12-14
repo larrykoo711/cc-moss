@@ -214,7 +214,7 @@ export interface GroupPickerProps {
 
 /**
  * Searchable work-group selector displaying non-worktree squad names + live session counts,
- * with inline "+ 新建工作小组" creation for custom groups.
+ * with inline custom group creation.
  */
 export function GroupPicker({
   value,
@@ -502,7 +502,7 @@ export function RolePillSwitch({
           disabled={disabled}
           onClick={() => onValueChange(trimmed)}
           onKeyDown={(e) => handleRadioKeyDown(e, PRESET_ROLE_OPTIONS.length)}
-          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <span>{trimmed}</span>
         </button>

@@ -2020,6 +2020,14 @@ fn sync_bot_identity(
         return (None, existing_avatar);
     };
     let display_name = info.display_name.or(info.real_name).or(info.username);
+    if let Some(ref name) = display_name {
+        let _ = super::moss::sync_persona_identity_with_slack(
+            state,
+            &moss::home_dir(state),
+            name,
+            false,
+        );
+    }
     let avatar_file = match info.avatar_url.as_deref() {
         Some(url) => {
             match moss_core::slack::api::download_avatar_bytes(
@@ -2216,6 +2224,18 @@ fn cmd_connect(stdin_json: bool) -> Result<()> {
         auth_file_scopes_hint(&auth),
     );
     slack::write_status(&state, &status).context("cannot write slack-status.json")?;
+    if let Some(name) = status
+        .bot_display_name
+        .as_deref()
+        .or(status.bot_name.as_deref())
+    {
+        let _ = super::moss::sync_persona_identity_with_slack(
+            &state,
+            &moss::home_dir(&state),
+            name,
+            false,
+        );
+    }
 
     println!(
         "{}",
@@ -2349,6 +2369,18 @@ fn cmd_test(as_json: bool) -> ExitCode {
         auth_file_scopes_hint(&auth),
     );
     let _ = slack::write_status(&state, &status);
+    if let Some(name) = status
+        .bot_display_name
+        .as_deref()
+        .or(status.bot_name.as_deref())
+    {
+        let _ = super::moss::sync_persona_identity_with_slack(
+            &state,
+            &moss::home_dir(&state),
+            name,
+            false,
+        );
+    }
 
     let msg = tr!(
         format!("Connected to {} (@{})", auth.team, auth.user),
@@ -3067,6 +3099,18 @@ fn run_bridge(
             auth_file_scopes_hint(&auth),
         );
         let _ = slack::write_status(state, &live_status);
+        if let Some(name) = live_status
+            .bot_display_name
+            .as_deref()
+            .or(live_status.bot_name.as_deref())
+        {
+            let _ = super::moss::sync_persona_identity_with_slack(
+                state,
+                &moss::home_dir(state),
+                name,
+                false,
+            );
+        }
         log_daemon(
             paths,
             &format!("connected to {} (@{})", auth.team, auth.user),

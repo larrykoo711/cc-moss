@@ -36,6 +36,7 @@ import { notify } from '../../lib/notify'
 import {
   DetailSheet,
   MossTooltip,
+  PopConfirm,
   StatusPill,
 } from '../../components/larry-ui'
 import type {
@@ -352,7 +353,7 @@ export function NodeInspectorDrawer({
             </span>
             {roleVisual && roleVisual.emblemBg && (
               <span
-                title={`角色：${roleVisual.label}`}
+                aria-label={`角色：${roleVisual.label}`}
                 style={{ backgroundColor: roleVisual.emblemBg, color: roleVisual.emblemFg }}
                 className="absolute -top-1 -right-1 inline-flex size-4.5 items-center justify-center rounded-full border-[1.5px] border-card shadow-xs"
               >
@@ -374,7 +375,7 @@ export function NodeInspectorDrawer({
                 <span>忙碌</span>
               </span>
             ) : isAttention ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-border bg-amber px-2 py-0.5 text-[10.5px] font-semibold text-primary-foreground shadow-xs">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-2 py-0.5 text-[10.5px] font-semibold text-amber-ink shadow-xs">
                 <RiAlertLine className="size-3" aria-hidden="true" />
                 <span>待确认</span>
               </span>
@@ -452,38 +453,32 @@ export function NodeInspectorDrawer({
                 游离会话 · 未入编
               </StatusPill>
             )}
-            {selectedSession.active_tasks && selectedSession.active_tasks.background > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-primary-ink tabular-nums">
-                <RiFlashlightFill className="size-3 shrink-0" aria-hidden="true" />
-                <span>后台 {selectedSession.active_tasks.background}</span>
-              </span>
-            )}
-            {selectedSession.active_tasks && selectedSession.active_tasks.cron > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-moss-border bg-moss-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-moss-ink tabular-nums">
-                <RiTimerFlashLine className="size-3 shrink-0" aria-hidden="true" />
-                <span>定时 {selectedSession.active_tasks.cron}</span>
-              </span>
-            )}
-            {selectedSession.active_tasks && selectedSession.active_tasks.subagent > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-indigo-border bg-indigo-soft px-2 py-0.5 font-mono text-[10.5px] font-semibold text-indigo-ink tabular-nums">
-                <RiGitBranchLine className="size-3 shrink-0" aria-hidden="true" />
-                <span>子任务 {selectedSession.active_tasks.subagent}</span>
-              </span>
-            )}
           </>
         }
         footer={
           <>
             {selectedSession.enrolled ? (
-              <button
-                type="button"
-                disabled={mutating}
-                onClick={() => void onUnenroll(selectedSession.slot_id)}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson hover:text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                <RiLogoutBoxRLine className="size-3.5" aria-hidden="true" />
-                <span>移出编队</span>
-              </button>
+              <PopConfirm
+                mask
+                destructive
+                side="top"
+                align="start"
+                title={`移出「${selectedSession.name}」？`}
+                description="移出编队后该会话将恢复为游离态，断开组织上下级关系与自动任命书同步，后续可随时重新收编。"
+                confirmLabel="确认移出"
+                confirmingLabel="移出中…"
+                onConfirm={() => onUnenroll(selectedSession.slot_id)}
+                trigger={
+                  <button
+                    type="button"
+                    disabled={mutating}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson hover:text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <RiLogoutBoxRLine className="size-3.5" aria-hidden="true" />
+                    <span>移出编队</span>
+                  </button>
+                }
+              />
             ) : (
               <button
                 type="button"
@@ -508,6 +503,93 @@ export function NodeInspectorDrawer({
           </>
         }
       >
+        {/* Visual Runtime & Active Tasks Strip */}
+        <section
+          aria-label="运行态与活跃任务"
+          data-slot="session-runtime-tasks-strip"
+          className="space-y-2.5 rounded-[var(--r-card)] border border-border bg-card p-3 shadow-[var(--shadow-sm)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex min-w-0 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className={[
+                  'size-2 shrink-0 rounded-full',
+                  isBusy
+                    ? 'dot-live bg-primary'
+                    : isAttention
+                      ? 'dot-live bg-amber'
+                      : isInterrupted
+                        ? 'bg-crimson'
+                        : 'dot-live bg-moss',
+                ].join(' ')}
+              />
+              <AgentIcon agent={selectedSession.agent} size="xs" showTooltip={false} />
+              <span className="truncate text-xs font-semibold text-foreground">
+                {agentDisplayName(selectedSession.agent)} · {statusInfo.label}
+              </span>
+            </div>
+
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-surface-stage px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+              <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
+              <span>空闲 {formatIdleSecs(selectedSession.idle_for_secs)}</span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div
+              className={[
+                'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2.5 py-1.5',
+                (selectedSession.active_tasks?.background ?? 0) > 0
+                  ? 'border-primary-border/70 bg-primary-soft/65 text-primary-ink'
+                  : 'border-border/80 bg-surface-stage text-muted-foreground',
+              ].join(' ')}
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+                <RiFlashlightFill className="size-3 shrink-0" aria-hidden="true" />
+                <span>后台</span>
+              </span>
+              <span className="font-mono text-xs font-bold tabular-nums">
+                {selectedSession.active_tasks?.background ?? 0}
+              </span>
+            </div>
+
+            <div
+              className={[
+                'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2.5 py-1.5',
+                (selectedSession.active_tasks?.subagent ?? 0) > 0
+                  ? 'border-indigo-border/70 bg-indigo-soft/65 text-indigo-ink'
+                  : 'border-border/80 bg-surface-stage text-muted-foreground',
+              ].join(' ')}
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+                <RiGitBranchLine className="size-3 shrink-0" aria-hidden="true" />
+                <span>子代理</span>
+              </span>
+              <span className="font-mono text-xs font-bold tabular-nums">
+                {selectedSession.active_tasks?.subagent ?? 0}
+              </span>
+            </div>
+
+            <div
+              className={[
+                'flex items-center justify-between gap-2 rounded-[var(--r-control-sm)] border px-2.5 py-1.5',
+                (selectedSession.active_tasks?.cron ?? 0) > 0
+                  ? 'border-moss-border/70 bg-moss-soft/65 text-moss-ink'
+                  : 'border-border/80 bg-surface-stage text-muted-foreground',
+              ].join(' ')}
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+                <RiTimerFlashLine className="size-3 shrink-0" aria-hidden="true" />
+                <span>定时</span>
+              </span>
+              <span className="font-mono text-xs font-bold tabular-nums">
+                {selectedSession.active_tasks?.cron ?? 0}
+              </span>
+            </div>
+          </div>
+        </section>
+
         {/* Charter Pending Sync Callout */}
         {selectedSession.enrolled && !selectedSession.prompt_synced && (
           <div className="flex items-start justify-between gap-3 rounded-[var(--r-control)] border border-amber-border bg-amber-soft/75 px-3.5 py-2.5 text-xs text-amber-ink">
@@ -732,15 +814,27 @@ export function NodeInspectorDrawer({
                     <StatusPill tone={peerStatus.tone} size="xs" dot pulse={peerStatus.pulse}>
                       {peerStatus.label}
                     </StatusPill>
-                    <button
-                      type="button"
-                      aria-label={`移除与 ${peer!.name} 的平级协作`}
-                      disabled={mutating}
-                      onClick={() => void onRemoveLink(link.from_slot_id, link.to_slot_id)}
-                      className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
-                    </button>
+                    <PopConfirm
+                      mask
+                      destructive
+                      side="left"
+                      align="end"
+                      title={`移除与「${peer!.name}」的平级协作？`}
+                      description="移除后双方将断开显式平级协作连线（同上级自动平级互通不受影响）。"
+                      confirmLabel="确认移除"
+                      confirmingLabel="移除中…"
+                      onConfirm={() => onRemoveLink(link.from_slot_id, link.to_slot_id)}
+                      trigger={
+                        <button
+                          type="button"
+                          aria-label={`移除与 ${peer!.name} 的平级协作`}
+                          disabled={mutating}
+                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
+                        </button>
+                      }
+                    />
                   </div>
                 )
               })}
@@ -876,19 +970,10 @@ export function NodeInspectorDrawer({
         {/* Section 5: Prompt Sync & Runtime Metadata */}
         <section className="space-y-2 rounded-[var(--r-card)] border border-border bg-card p-3.5 text-xs">
           <h3 className="m-0 text-xs font-semibold text-foreground">运行上下文与 Prompt 注入</h3>
-          <div className="grid grid-cols-2 gap-2 text-[11.5px]">
-            <div className="rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2">
-              <div className="text-[10.5px] text-muted-foreground">Prompt 注入版本</div>
-              <div className="mt-0.5 font-mono font-semibold text-foreground tabular-nums">
-                rev {selectedSession.org_rev} / injected {selectedSession.injected_rev}
-              </div>
-            </div>
-            <div className="rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2">
-              <div className="text-[10.5px] text-muted-foreground">当前空闲</div>
-              <div className="mt-0.5 inline-flex items-center gap-1 font-mono font-semibold text-foreground tabular-nums">
-                <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
-                <span>{formatIdleSecs(selectedSession.idle_for_secs)}</span>
-              </div>
+          <div className="rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 text-[11.5px]">
+            <div className="text-[10.5px] text-muted-foreground">Prompt 注入版本</div>
+            <div className="mt-0.5 font-mono font-semibold text-foreground tabular-nums">
+              rev {selectedSession.org_rev} / injected {selectedSession.injected_rev}
             </div>
           </div>
           <div className="flex items-start gap-1.5 rounded-[var(--r-control-sm)] bg-surface-stage px-2.5 py-2 font-mono text-[11px] text-muted-foreground">

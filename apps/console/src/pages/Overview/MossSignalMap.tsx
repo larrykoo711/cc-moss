@@ -9,7 +9,7 @@ import {
   RiSparkling2Line,
   RiTerminalBoxLine,
 } from '@remixicon/react'
-import type { ReactNode } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { StatusPill } from '../../components/larry-ui'
 import type { OverviewResponse, OverviewSignal, SignalHealth } from '../../lib/types'
 
@@ -63,12 +63,13 @@ export function MossSignalMap({
   const count = Math.max(signals.length, 1)
   const svgHeight = topOffset * 2 + rowHeight * count
   const trunkY = topOffset + ((count - 1) * rowHeight) / 2 + rowHeight / 2
-  const bendX = 34
+  const bendX = 24
   const maxDy = Math.max(
     ...signals.map((_, idx) => Math.abs(trunkY - (topOffset + idx * rowHeight + rowHeight / 2))),
     0,
   )
   const mergeX = bendX + maxDy + 18
+  const svgWidth = mergeX + 24
   const activeSignals = signals.filter((s) => s.health !== 'off')
   const hasWarn = activeSignals.some((s) => s.health === 'warn' || s.health === 'err')
   const okCount = activeSignals.filter((s) => s.health === 'ok').length
@@ -138,49 +139,56 @@ export function MossSignalMap({
 
         {/* Right: 45° SVG Routing Trunk + Dual Hubs */}
         <div
-          className="relative flex flex-1 items-center justify-end md:min-w-[260px]"
-          style={{ minHeight: `${svgHeight}px` }}
+          className="flex flex-1 items-center md:min-h-[var(--signal-h)]"
+          style={{ '--signal-h': `${svgHeight}px` } as CSSProperties}
         >
-          <svg
-            className="pointer-events-none absolute inset-0 hidden h-full w-full md:block"
-            viewBox={`0 0 420 ${svgHeight}`}
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            {signals.map((station, idx) => {
-              const y = topOffset + idx * rowHeight + rowHeight / 2
-              const dy = trunkY - y
-              const d = `M 0 ${y} H ${bendX} l ${Math.abs(dy)} ${dy} H ${mergeX}`
-              const isAlert = station.health === 'warn' || station.health === 'err'
-              const isOff = station.health === 'off'
-              return (
-                <path
-                  key={station.id}
-                  d={d}
-                  fill="none"
-                  stroke={strokeForHealth(station.health)}
-                  strokeWidth={isAlert ? 2.5 : isOff ? 1.25 : 1.75}
-                  strokeDasharray={isOff ? '4 4' : undefined}
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )
-            })}
-            <path
-              d={`M ${mergeX} ${trunkY} H 420`}
-              fill="none"
-              stroke={hasWarn ? 'var(--amber)' : 'var(--moss)'}
-              strokeWidth="2.6"
-              vectorEffect="non-scaling-stroke"
-            />
-            <circle cx={mergeX} cy={trunkY} r="3.5" fill={hasWarn ? 'var(--amber)' : 'var(--moss)'} />
-          </svg>
+          <div className="hidden h-[var(--signal-h)] min-w-[64px] flex-1 md:block">
+            <svg
+              className="pointer-events-none block h-full w-full"
+              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              {signals.map((station, idx) => {
+                const y = topOffset + idx * rowHeight + rowHeight / 2
+                const dy = trunkY - y
+                const d = `M 0 ${y} H ${bendX} l ${Math.abs(dy)} ${dy} H ${mergeX}`
+                const isAlert = station.health === 'warn' || station.health === 'err'
+                const isOff = station.health === 'off'
+                return (
+                  <path
+                    key={station.id}
+                    d={d}
+                    fill="none"
+                    stroke={strokeForHealth(station.health)}
+                    strokeWidth={isAlert ? 2.5 : isOff ? 1.25 : 1.75}
+                    strokeDasharray={isOff ? '4 4' : undefined}
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )
+              })}
+              <path
+                d={`M ${mergeX} ${trunkY} H ${svgWidth}`}
+                fill="none"
+                stroke={hasWarn ? 'var(--amber)' : 'var(--moss)'}
+                strokeWidth="2.6"
+                vectorEffect="non-scaling-stroke"
+              />
+              <circle
+                cx={mergeX}
+                cy={trunkY}
+                r="3.5"
+                fill={hasWarn ? 'var(--amber)' : 'var(--moss)'}
+              />
+            </svg>
+          </div>
 
-          <div className="relative z-10 grid w-full grid-cols-2 gap-3 md:flex md:w-auto md:items-center md:gap-3.5 md:pr-1">
+          <div className="grid w-full shrink-0 grid-cols-2 gap-3 md:flex md:w-auto md:items-center md:gap-3.5 md:pr-1">
             <button
               type="button"
               onClick={() => onNavigateHub('tasks')}
-              className="group flex min-w-[122px] cursor-pointer flex-col items-center gap-1 rounded-[12px] border border-border-control bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 hover:-translate-y-0.5 hover:border-primary hover:shadow-[var(--shadow-hover)]"
+              className="group flex min-w-[122px] cursor-pointer flex-col items-center gap-1 rounded-[12px] border border-border-control bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 delay-0 hover:-translate-y-0.5 hover:delay-[90ms] hover:border-primary hover:shadow-[var(--shadow-hover)]"
             >
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-foreground">
                 <RiKanbanView2 className="size-3.5 text-primary" aria-hidden="true" />
@@ -202,7 +210,7 @@ export function MossSignalMap({
               type="button"
               onClick={() => onNavigateHub('audit')}
               className={[
-                'group flex min-w-[122px] cursor-pointer flex-col items-center gap-1 rounded-[12px] border bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 hover:-translate-y-0.5 hover:border-primary hover:shadow-[var(--shadow-hover)]',
+                'group flex min-w-[122px] cursor-pointer flex-col items-center gap-1 rounded-[12px] border bg-card px-4 py-3 text-center shadow-[var(--shadow-card)] transition-[transform,border-color,box-shadow] duration-150 delay-0 hover:-translate-y-0.5 hover:delay-[90ms] hover:border-primary hover:shadow-[var(--shadow-hover)]',
                 hubs.slack_pending_total > 0 ? 'border-amber' : 'border-border-control',
               ].join(' ')}
             >

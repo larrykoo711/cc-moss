@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use crate::cmd::setup::SetupAgent;
 use crate::cmd::skills::{self as global_skills, SkillState};
 
-use super::api_overview_todos::{build_trend_7d, resolve_bot_display_name};
+use super::api_overview_todos::{enqueue_web_console_dispatch, resolve_bot_display_name};
 use super::auth::{scrub_json_value, scrub_secrets};
 use super::{read_regular_text_no_follow, url_query_param, WebContext, WebResponse};
 
@@ -576,8 +576,8 @@ pub fn handle_audit_board(ctx: &WebContext, query: &str) -> WebResponse {
     let todos = TodoStore::new(ctx.moss_home())
         .list(None)
         .unwrap_or_default();
-    let raw_audits = read_audit_entries(&ctx.state_dir, 200);
-    let trend = build_trend_7d(now, &todos, &raw_audits);
+    let raw_audits = read_audit_entries(&ctx.state_dir, 2000);
+    let trend = build_audit_trend(range, now, &todos, &raw_audits);
 
     let verdict = if slack_pending_count > 0 {
         format!("只读审计完整无断档 · {slack_pending_count} 项动作等待 Slack Owner 批复")
@@ -612,6 +612,162 @@ pub fn handle_audit_board(ctx: &WebContext, query: &str) -> WebResponse {
             "step_up_pending": step_up_pending,
         },
     }))
+}
+
+/// Build range-aligned audit trend buckets:
+/// - `24h`: 24 hourly buckets (`"HH:00"`)
+/// - `7d`: 7 daily buckets (`"MM-DD"`)
+/// - `30d`: 30 daily buckets (`"MM-DD"`)
+pub(crate) fn build_audit_trend(
+    range: &str,
+    now: i64,
+    todos: &[moss_core::todos::TodoItem],
+    audits: &[AuditEntry],
+) -> Vec<Value> {
+    let is_blocked = |outcome: &str| {
+        matches!(
+            outcome.to_ascii_lowercase().as_str(),
+            "refused" | "denied" | "blocked" | "failed"
+        )
+    };
+
+    if range == "24h" {
+        let hour_ms: i64 = 3_600_000;
+        let mut out = Vec::with_capacity(24);
+        for offset in (0..24).rev() {
+            let ts = now - offset * hour_ms;
+            let iso = rfc3339(ts);
+            let hour_key = iso.get(..13).unwrap_or("");
+            let label = iso
+                .get(11..13)
+                .map(|hh| format!("{hh}:00"))
+                .unwrap_or_else(|| "00:00".to_string());
+            let done = todos
+                .iter()
+                .filter(|t| {
+                    t.completed_at
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(hour_key))
+                })
+                .count();
+            let blocked = audits
+                .iter()
+                .filter(|a| a.at.starts_with(hour_key) && is_blocked(&a.outcome))
+                .count();
+            let channel = audits
+                .iter()
+                .filter(|a| a.at.starts_with(hour_key) && !is_blocked(&a.outcome))
+                .count();
+            out.push(json!({
+                "day": label,
+                "done": done,
+                "channel": channel,
+                "blocked": blocked,
+            }));
+        }
+        return out;
+    }
+
+    let days: i64 = if range == "30d" { 30 } else { 7 };
+    let day_ms: i64 = 86_400_000;
+    let mut out = Vec::with_capacity(days as usize);
+    for offset in (0..days).rev() {
+        let ts = now - offset * day_ms;
+        let iso = rfc3339(ts);
+        let date_key = iso.get(..10).unwrap_or("");
+        let label = iso.get(5..10).unwrap_or(date_key).to_string();
+        let done = todos
+            .iter()
+            .filter(|t| {
+                t.completed_at
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(date_key))
+            })
+            .count();
+        let blocked = audits
+            .iter()
+            .filter(|a| a.at.starts_with(date_key) && is_blocked(&a.outcome))
+            .count();
+        let channel = audits
+            .iter()
+            .filter(|a| a.at.starts_with(date_key) && !is_blocked(&a.outcome))
+            .count();
+        out.push(json!({
+            "day": label,
+            "done": done,
+            "channel": channel,
+            "blocked": blocked,
+        }));
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchAuditTriageBody {
+    id: String,
+}
+
+/// `POST /api/v1/audit/dispatch-triage`: look up a sanitized audit event server-side by `id`
+/// (clients can NEVER pass free-form prompt text) and enqueue a read-only triage request to
+/// `moss-kube` with `from: "web-console"`.
+pub fn handle_audit_dispatch_triage(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchAuditTriageBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    let event_id = input.id.trim();
+    if event_id.is_empty() || event_id.len() > 128 || event_id.chars().any(char::is_control) {
+        return ctx.json_error(400, "invalid_event_id", "审计事件 ID 无效");
+    }
+
+    let (rows, _) = collect_audit_rows(ctx);
+    let Some(row) = rows.into_iter().find(|r| r.id == event_id) else {
+        return ctx.json_error(404, "not_found", &format!("未找到审计事件 `{event_id}`"));
+    };
+
+    let dispatch_text = format!(
+        "[控制台审计事件只读研判请求]\n\
+         Owner 从 Web 控制台请求对以下审计记录做只读根因研判（切勿执行任何修改、放行或审批操作）：\n\
+         - 事件 ID：`{}`\n\
+         - 时间：{}\n\
+         - 平面 / 执行者：{} · {}\n\
+         - 分类 / 结果：{} · {}\n\
+         - 动作摘要：{}\n\
+         - 目标：{}\n\
+         - 详情说明：{}\n\n\
+         请核查相关上下文并在 Slack 私信给出 3 行以内的研判结论：是否符合预期、潜在风险与建议处置。",
+        row.id,
+        row.at,
+        row.plane,
+        row.actor,
+        row.category_label,
+        row.result_label,
+        row.action,
+        row.target,
+        row.explanation
+    );
+    let summary_msg = format!("已派发审计事件只读研判：{}", row.id);
+
+    match enqueue_web_console_dispatch(
+        ctx,
+        dispatch_text,
+        "dispatch_audit_triage",
+        std::slice::from_ref(&row.id),
+        &summary_msg,
+    ) {
+        Ok((msg_id, bot_name)) => ctx.json_status(
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "id": msg_id,
+                "event_id": row.id,
+                "bot_name": bot_name,
+                "message": format!("已向 {bot_name} 派发事件 `{}` 的只读研判任务，请在 Slack 私信查看结论。", row.id),
+            }),
+        ),
+        Err(resp) => resp,
+    }
 }
 
 /// `GET /api/v1/audit/export` — sanitized JSONL export (zero tokens/secrets).
@@ -2326,5 +2482,57 @@ mod tests {
                 "~/.claude/skills/cc-moss-toolkit/SKILL.md"
             );
         }
+    }
+
+    #[test]
+    fn build_audit_trend_buckets_24h_7d_and_30d() {
+        let now = now_ms();
+        let mk_audit = |ts_ms: i64, outcome: &str| AuditEntry {
+            schema: 1,
+            at: rfc3339(ts_ms),
+            by: "moss".into(),
+            action: Some("inspect".into()),
+            args: vec![],
+            outcome: outcome.into(),
+            message: String::new(),
+            id: None,
+            mode: None,
+            because: None,
+            extra: serde_json::Map::new(),
+        };
+        let audits = vec![
+            mk_audit(now, "done"),
+            mk_audit(now, "blocked"),
+            mk_audit(now - 2 * 3_600_000, "allowed"),
+            mk_audit(now - 3 * 86_400_000, "denied"),
+            mk_audit(now - 15 * 86_400_000, "done"),
+        ];
+
+        // 24h -> 24 hourly buckets ("HH:00")
+        let t24 = build_audit_trend("24h", now, &[], &audits);
+        assert_eq!(t24.len(), 24);
+        assert!(t24.iter().all(|b| b["day"]
+            .as_str()
+            .is_some_and(|s| s.len() == 5 && s.ends_with(":00"))));
+        let last24 = t24.last().unwrap();
+        assert_eq!(last24["channel"], 1);
+        assert_eq!(last24["blocked"], 1);
+        let two_hours_ago = &t24[21];
+        assert_eq!(two_hours_ago["channel"], 1);
+
+        // 7d -> 7 daily buckets ("MM-DD")
+        let t7 = build_audit_trend("7d", now, &[], &audits);
+        assert_eq!(t7.len(), 7);
+        assert!(t7.iter().all(|b| b["day"]
+            .as_str()
+            .is_some_and(|s| s.len() == 5 && s.contains('-'))));
+        let total_blocked_7d: u64 = t7.iter().filter_map(|b| b["blocked"].as_u64()).sum();
+        assert_eq!(total_blocked_7d, 2);
+
+        // 30d -> 30 daily buckets ("MM-DD")
+        let t30 = build_audit_trend("30d", now, &[], &audits);
+        assert_eq!(t30.len(), 30);
+        let total_channel_30d: u64 = t30.iter().filter_map(|b| b["channel"].as_u64()).sum();
+        assert_eq!(total_channel_30d, 3);
     }
 }

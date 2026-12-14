@@ -26,7 +26,9 @@ use moss_core::slot::{now_ms, rfc3339};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::api_overview_todos::resolve_bot_display_name;
+use super::api_overview_todos::{
+    compute_index_coverage_pct, enqueue_web_console_dispatch, resolve_bot_display_name,
+};
 use super::auth::scrub_secrets;
 use super::{read_regular_text_no_follow, url_query_param, WebContext, WebResponse};
 
@@ -73,10 +75,21 @@ pub fn handle_knowledge_memory(ctx: &WebContext, query: &str) -> WebResponse {
     let user_chars = read_regular_text_no_follow(&home.join("USER.md"), MAX_DOC_BYTES)
         .map(|s| s.chars().count())
         .unwrap_or(0);
-    let indexed_docs = Brain::open(&home)
-        .and_then(|b| b.status())
-        .map(|s| s.indexed_docs)
-        .unwrap_or(0);
+    let brain_status = Brain::open(&home).and_then(|b| b.status()).ok();
+    let indexed_docs = brain_status.as_ref().map(|s| s.indexed_docs).unwrap_or(0);
+    let cache_hit_pct = compute_index_coverage_pct(&home, brain_status.as_ref());
+    let brain_pillars = json!({
+        "persona": brain_status.as_ref().map(|s| s.persona_count).unwrap_or(0),
+        "roles": brain_status.as_ref().map(|s| s.role_count).unwrap_or(0),
+        "decisions": brain_status.as_ref().map(|s| s.decision_count).unwrap_or(0),
+        "journal": brain_status.as_ref().map(|s| s.journal_count).unwrap_or(0),
+        "threads": brain_status.as_ref().map(|s| s.thread_count).unwrap_or(0),
+        "memory": brain_status.as_ref().map(|s| s.memory_count).unwrap_or(0),
+        "knowledge": brain_status.as_ref().map(|s| s.kb_count).unwrap_or(0),
+        "contacts": brain_status.as_ref().map(|s| s.contact_count).unwrap_or(0),
+        "channels": brain_status.as_ref().map(|s| s.channel_count).unwrap_or(0),
+        "db_size_bytes": brain_status.as_ref().map(|s| s.db_size_bytes).unwrap_or(0),
+    });
 
     let sources = collect_memory_files(&home);
     let mut cards = Vec::new();
@@ -174,10 +187,11 @@ pub fn handle_knowledge_memory(ctx: &WebContext, query: &str) -> WebResponse {
             "memory_max": MEMORY_MD_MAX_CHARS,
             "user_chars": user_chars,
             "user_max": USER_MD_MAX_CHARS,
-            "cache_hit_pct": if indexed_docs > 0 { 91.4 } else { 0.0 },
+            "cache_hit_pct": cache_hit_pct,
             "indexed_docs": indexed_docs,
             "half_life_days": DECAY_HALF_LIFE_DAYS as u32,
         },
+        "brain_pillars": brain_pillars,
         "categories": ["全部", "长期记忆", "主人偏好", "团队决策", "知识库", "工作日志"],
         "cards": cards,
     }))
@@ -232,7 +246,8 @@ fn collect_memory_files(home: &Path) -> Vec<(&'static str, String, PathBuf)> {
 pub fn handle_knowledge_persona(ctx: &WebContext) -> WebResponse {
     let home = ctx.moss_home();
     let tok = ctx.current_token_snapshot();
-    let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, None);
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, slack_status.as_ref());
     let mut cards = Vec::new();
 
     // 1. Top-1 Card: Workspace directory index + One-click Open in Finder
@@ -378,7 +393,177 @@ pub fn handle_knowledge_persona(ctx: &WebContext) -> WebResponse {
         "meta": "受守卫保护 · 仅只读",
     }));
 
-    ctx.json_ok(json!({ "cards": cards }))
+    let synced_from_slack = slack_status
+        .as_ref()
+        .is_some_and(|s| s.connected || s.bot_user_id.is_some());
+    let slack_name = slack_status
+        .as_ref()
+        .and_then(|s| s.bot_display_name.clone().or_else(|| s.bot_name.clone()))
+        .and_then(|n| crate::cmd::moss::sanitize_persona_name(&n))
+        .unwrap_or_default();
+    let identity_file_name =
+        crate::cmd::moss::parse_identity_name_from_text(&identity_raw).unwrap_or_default();
+    let identity_name_mismatch = !slack_name.is_empty()
+        && !identity_file_name.is_empty()
+        && !slack_name.eq_ignore_ascii_case(&identity_file_name);
+    let has_legacy_moss_soul = soul_raw.contains(crate::cmd::moss::LEGACY_MOSS_SOUL_LINE);
+    let detected = identity_name_mismatch || has_legacy_moss_soul;
+
+    ctx.json_ok(json!({
+        "cards": cards,
+        "identity_drift": {
+            "detected": detected,
+            "slack_name": slack_name,
+            "identity_file_name": identity_file_name,
+            "identity_name_mismatch": identity_name_mismatch,
+            "has_legacy_moss_soul": has_legacy_moss_soul,
+            "synced_from_slack": synced_from_slack,
+        },
+    }))
+}
+
+/// `POST /api/v1/knowledge/sync-identity`
+///
+/// Force-syncs `IDENTITY.md` (and cleans any legacy `SOUL.md` line) to match the active
+/// Slack bot display name, backs up previous files in `.snapshots/`, re-renders `CLAUDE.md`
+/// and `AGENTS.md`, propagates to active Plane B channel workers, and reindexes `brain.db`.
+pub fn handle_knowledge_sync_identity(ctx: &WebContext) -> WebResponse {
+    let home = ctx.moss_home();
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let target_name = slack_status
+        .as_ref()
+        .and_then(|s| s.bot_display_name.clone().or_else(|| s.bot_name.clone()))
+        .and_then(|n| crate::cmd::moss::sanitize_persona_name(&n))
+        .or_else(|| crate::cmd::moss::parse_identity_name(&home))
+        .unwrap_or_else(|| "Moss".to_string());
+
+    let result = match crate::cmd::moss::sync_persona_identity_with_slack(
+        &ctx.state_dir,
+        &home,
+        &target_name,
+        true,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return ctx.json_error(500, "sync_failed", &format!("同步人设身份失败：{e:#}"));
+        }
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "sync_persona_identity",
+        "args": [&result.name],
+        "outcome": "done",
+        "message": format!(
+            "在控制台同步人设身份为 {}（更新 {} 个文件）",
+            result.name,
+            result.updated_files.len()
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "synced": true,
+        "name": result.name,
+        "updated_files": result.updated_files,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchTidyInput {
+    action: String,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+/// `POST /api/v1/knowledge/dispatch-tidy`
+///
+/// Enqueues a safe `"web-console"` memory compaction or persona polish request to `moss-kube`.
+/// Security: NEVER writes `chat::FROM_YOU` or `user-say.txt`.
+pub fn handle_knowledge_dispatch_tidy(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchTidyInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    let action = input.action.trim();
+    if !matches!(action, "compact-memory" | "polish-persona") {
+        return ctx.json_error(
+            400,
+            "invalid_action",
+            "action 仅支持 `compact-memory` 或 `polish-persona`",
+        );
+    }
+    let target = match input
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if raw.len() > 120
+                || raw.contains("..")
+                || raw.contains('\\')
+                || raw.chars().any(char::is_control)
+            {
+                return ctx.json_error(400, "invalid_target", "target 参数包含非法字符或路径越界");
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+
+    let target_clause = target
+        .as_deref()
+        .map(|t| format!("（重点范围：`{t}`）"))
+        .unwrap_or_default();
+    let (dispatch_text, summary_prefix) = match action {
+        "compact-memory" => (
+            format!(
+                "[控制台记忆整理请求]{target_clause}\nOwner 从 Web 控制台发起了一次记忆去重与精简请求：\n\
+                 1. 检视 `MEMORY.md`（上限 {MEMORY_MD_MAX_CHARS} 字）、`USER.md`（上限 {USER_MD_MAX_CHARS} 字）及 `memory/` 目录下的重复或过期条目。\n\
+                 2. 合并冗余记录，将低频细节下沉到主题文件，保持核心记忆高信噪比，绝不删除仍有价值的长期决策或偏好。\n\
+                 3. 完成后执行 `cc-moss moss brain reindex`，并在 Slack 私信简洁汇报整理前后的字数变化与主要归并项。"
+            ),
+            "记忆精简整理",
+        ),
+        _ => (
+            format!(
+                "[控制台人设润色请求]{target_clause}\nOwner 从 Web 控制台发起了一次人设与沟通风格检查请求：\n\
+                 1. 检视 `IDENTITY.md` 与 `SOUL.md` 是否与当前 Slack 身份一致、表达是否自然精炼、有无遗留模板矛盾。\n\
+                 2. 如需修改，请先准备简洁草稿并通过 `cc-moss moss profile <identity|soul> --from drafts/...`（或先在 Slack 私信征求 Owner 确认）落地。\n\
+                 3. 在 Slack 私信简洁汇报检查结论与建议改动。"
+            ),
+            "人设润色检查",
+        ),
+    };
+
+    let mut audit_args = vec![action.to_string()];
+    if let Some(ref t) = target {
+        audit_args.push(t.clone());
+    }
+    let summary_msg = format!("已派发{summary_prefix}指令{target_clause}");
+    match enqueue_web_console_dispatch(
+        ctx,
+        dispatch_text,
+        "dispatch_knowledge_tidy",
+        &audit_args,
+        &summary_msg,
+    ) {
+        Ok((id, bot_name)) => ctx.json_status(
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "id": id,
+                "bot_name": bot_name,
+                "action": action,
+                "message": format!("已向 {bot_name} 派发{summary_prefix}任务，请在 Slack 私信查看汇报。"),
+            }),
+        ),
+        Err(resp) => resp,
+    }
 }
 
 fn abbreviate_home_display(path: &Path) -> String {
@@ -728,11 +913,18 @@ pub fn handle_knowledge_doc_put(ctx: &WebContext, body: &[u8]) -> WebResponse {
         );
     }
 
+    let is_persona_core = matches!(rel_path.as_str(), "IDENTITY.md" | "SOUL.md" | "USER.md");
+    if is_persona_core && !existing_raw.is_empty() {
+        let _ = crate::cmd::moss::snapshot_profile_file(&home, &rel_path, &existing_raw);
+    }
+
     if let Err(e) = write_file_atomic_no_follow(&target, final_text.as_bytes()) {
         return ctx.json_error(500, "write_failed", &format!("保存文档失败：{e}"));
     }
 
-    if let Ok(brain) = Brain::open(&home) {
+    if is_persona_core {
+        crate::cmd::moss::propagate_persona_changes(&ctx.state_dir, &home);
+    } else if let Ok(brain) = Brain::open(&home) {
         let _ = brain.reindex();
     }
 

@@ -1,4 +1,5 @@
 import {
+  RiAlertLine,
   RiArrowRightSLine,
   RiCheckboxCircleFill,
   RiCloseCircleFill,
@@ -6,19 +7,24 @@ import {
   RiFireFill,
   RiKanbanView2,
   RiMoonClearLine,
+  RiPauseCircleLine,
+  RiPulseLine,
   RiRefreshLine,
   RiShieldCheckLine,
   RiShieldLine,
   RiSparkling2Line,
+  RiStethoscopeLine,
   RiTerminalBoxLine,
   RiTimeFill,
   RiTimeLine,
 } from '@remixicon/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Bar,
   BarChart,
   CartesianGrid,
+  ReferenceArea,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -27,13 +33,28 @@ import {
 import { AgentIcon } from '../../components/AgentIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import {
+  BoardRechartsTooltip,
+  CHART_PALETTE_SEQUENCE,
+  CHART_TOOLTIP_MOTION,
   DetailSheet,
   MetricSparkCard,
   MossTooltip,
+  PopConfirm,
+  SpotlightBarShape,
   StatusPill,
   useDashboardRefresh,
 } from '../../components/larry-ui'
-import type { OverviewResponse, OverviewSignal } from '../../lib/types'
+import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
+import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
+import { api } from '../../lib/api'
+import { notify } from '../../lib/notify'
+import type {
+  OverviewClone,
+  OverviewRecentAudit,
+  OverviewResponse,
+  OverviewSignal,
+  SignalHealth,
+} from '../../lib/types'
 import { planeDisplayLabel } from '../Audit/AuditDetailSheet'
 import { MossSignalMap } from './MossSignalMap'
 
@@ -47,55 +68,102 @@ export interface OverviewPageProps {
   onNavigate: (href: string) => void
 }
 
-interface TooltipPayloadEntry {
-  name?: string
-  value?: number
-  color?: string
-  dataKey?: string
+const TREND_SERIES = [
+  { key: 'done', label: '任务交差', color: CHART_PALETTE_SEQUENCE[1] },
+  { key: 'channel', label: '群聊隔离', color: CHART_PALETTE_SEQUENCE[0] },
+  { key: 'blocked', label: '安全拦截', color: CHART_PALETTE_SEQUENCE[2] },
+] as const
+
+type TrendSeriesKey = (typeof TREND_SERIES)[number]['key']
+
+const RHYTHM_TICKS = ['00:00', '06:00', '12:00', '18:00', '23:00']
+
+function formatTrendCountValue(val: number | string): string {
+  return `${val} 次`
 }
 
-interface MossChartTooltipProps {
-  active?: boolean
-  label?: string
-  payload?: readonly TooltipPayloadEntry[]
+function formatRhythmHourLabel(label: string | number): string {
+  const raw = String(label)
+  const hourNum = Number.parseInt(raw.slice(0, 2), 10)
+  if (Number.isNaN(hourNum)) return raw
+  const hh = String(hourNum).padStart(2, '0')
+  const isQuiet = hourNum < 8 || hourNum >= 23
+  return isQuiet ? `${hh}:00–${hh}:59 · 夜间静默` : `${hh}:00–${hh}:59`
 }
 
-const SERIES_LABEL: Record<string, string> = {
-  done: '任务交差',
-  channel: '群聊隔离',
-  blocked: '安全拦截',
+function formatRhythmCountValue(val: number | string): string {
+  return `${val} 次活跃`
 }
 
-/**
- * Module-level Recharts Tooltip component (NEVER inline arrow function).
- */
-function MossChartTooltip({ active, label, payload }: Readonly<MossChartTooltipProps>) {
-  if (!active || !payload || payload.length === 0) return null
-  return (
-    <div className="rounded-[10px] border border-border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-[var(--shadow-md)]">
-      <div className="mb-1.5 font-mono text-[11px] font-semibold text-foreground">{label}</div>
-      <div className="space-y-1">
-        {payload.map((entry) => {
-          const key = String(entry.dataKey ?? entry.name ?? '')
-          return (
-            <div key={key} className="flex items-center justify-between gap-4">
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span
-                  aria-hidden="true"
-                  className="size-2 rounded-[2px]"
-                  style={{ backgroundColor: entry.color }}
-                />
-                <span>{SERIES_LABEL[key] ?? entry.name}</span>
-              </span>
-              <span className="font-mono font-semibold text-foreground tabular-nums">
-                {entry.value ?? 0}
-              </span>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
+function healthBannerMeta(health: SignalHealth): {
+  title: string
+  tone: 'moss' | 'amber' | 'crimson' | 'neutral'
+  boxClass: string
+  iconClass: string
+} {
+  if (health === 'err') {
+    return {
+      title: '节点运行异常',
+      tone: 'crimson',
+      boxClass: 'border-crimson-border bg-crimson-soft text-crimson-ink',
+      iconClass: 'text-crimson',
+    }
+  }
+  if (health === 'warn') {
+    return {
+      title: '节点待关注',
+      tone: 'amber',
+      boxClass: 'border-amber-border bg-amber-soft text-amber-ink',
+      iconClass: 'text-amber',
+    }
+  }
+  if (health === 'off') {
+    return {
+      title: '节点未启用',
+      tone: 'neutral',
+      boxClass: 'border-border bg-surface-stage text-muted-foreground',
+      iconClass: 'text-subtle',
+    }
+  }
+  return {
+    title: '节点在线健康',
+    tone: 'moss',
+    boxClass: 'border-moss-border bg-moss-soft text-moss-ink',
+    iconClass: 'text-moss',
+  }
+}
+
+function HealthToneIcon({ health, className }: Readonly<{ health: SignalHealth; className?: string }>) {
+  if (health === 'err') return <RiCloseCircleFill className={className} aria-hidden="true" />
+  if (health === 'warn') return <RiAlertLine className={className} aria-hidden="true" />
+  if (health === 'off') return <RiPauseCircleLine className={className} aria-hidden="true" />
+  return <RiCheckboxCircleFill className={className} aria-hidden="true" />
+}
+
+function matchStationClones(station: OverviewSignal, clones: readonly OverviewClone[]): OverviewClone[] {
+  if (station.id === 'plane-b') {
+    return clones.filter((c) => c.agent === 'channel' || c.status === 'warm_pool')
+  }
+  if (station.id === 'plane-c') {
+    return clones.filter((c) => c.agent !== 'channel' && c.status !== 'warm_pool')
+  }
+  return []
+}
+
+function matchStationAudits(
+  station: OverviewSignal,
+  audits: readonly OverviewRecentAudit[],
+): OverviewRecentAudit[] {
+  const id = station.id.toLowerCase()
+  const filtered = audits.filter((item) => {
+    const plane = item.plane.toLowerCase()
+    if (id === 'slack') return item.result === 'slack_pending' || plane.includes('slack') || plane.includes('a')
+    if (id === 'plane-a') return plane.includes('a') || item.result === 'slack_pending'
+    if (id === 'patrol') return plane.includes('patrol') || plane.includes('daemon')
+    if (id === 'audit') return true
+    return plane.includes(id)
+  })
+  return (filtered.length > 0 ? filtered : audits).slice(0, 4)
 }
 
 function CloneStatusGlyph({ status, label }: Readonly<{ status: string; label: string }>) {
@@ -171,23 +239,57 @@ export function OverviewPage({
   useDashboardRefresh(() => onRefresh(), { mode: 'auto', label: '刷新运行概览' })
 
   const [selectedStation, setSelectedStation] = useState<OverviewSignal | null>(null)
-  const [nowPct, setNowPct] = useState<number>(() => {
-    const d = new Date()
-    return ((d.getHours() * 60 + d.getMinutes()) / 1440) * 100
-  })
+  const [trendHoveredIndex, setTrendHoveredIndex] = useState<number | null>(null)
+  const [hoveredSeries, setHoveredSeries] = useState<TrendSeriesKey | null>(null)
+  const [pinnedSeries, setPinnedSeries] = useState<TrendSeriesKey | null>(null)
+  const focusedSeries = hoveredSeries ?? pinnedSeries
+  const [rhythmHoveredIndex, setRhythmHoveredIndex] = useState<number | null>(null)
+  const [currentHourTick, setCurrentHourTick] = useState<string>(
+    () => `${String(new Date().getHours()).padStart(2, '0')}:00`,
+  )
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const d = new Date()
-      setNowPct(((d.getHours() * 60 + d.getMinutes()) / 1440) * 100)
+      setCurrentHourTick(`${String(new Date().getHours()).padStart(2, '0')}:00`)
     }, 60_000)
     return () => window.clearInterval(timer)
   }, [])
 
-  const rhythmMax = useMemo(() => {
-    if (!data?.rhythm_24h?.length) return 1
-    return Math.max(...data.rhythm_24h, 1)
+  // Pre-compute top visible stacked segment per day for SpotlightBarShape adaptive top corners
+  const trendChartData = useMemo(() => {
+    const raw = data?.trend_7d ?? []
+    return raw.map((pt) => {
+      const top: TrendSeriesKey =
+        pt.blocked > 0 ? 'blocked' : pt.channel > 0 ? 'channel' : 'done'
+      return {
+        ...pt,
+        __top: top,
+      }
+    })
+  }, [data?.trend_7d])
+
+  const rhythmChartData = useMemo(() => {
+    const arr = data?.rhythm_24h ?? []
+    return Array.from({ length: 24 }, (_, hour) => ({
+      hour: `${String(hour).padStart(2, '0')}:00`,
+      count: arr[hour] ?? 0,
+      isQuiet: hour < 8 || hour >= 23,
+    }))
   }, [data?.rhythm_24h])
+
+  const handleDiagnoseStation = useCallback(async (station: OverviewSignal) => {
+    try {
+      const res = await api.dispatchOverviewDiagnose(station.id, station.name)
+      notify.success(`已派发「${station.name}」诊断任务`, {
+        description: res.message || `已交由 ${res.bot_name || '分身'} 检查节点状态并回报结论`,
+      })
+    } catch (err) {
+      notify.error('派发节点诊断失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
+      throw err
+    }
+  }, [])
 
   if (error && !data) {
     return (
@@ -234,9 +336,28 @@ export function OverviewPage({
   const memoryAlertBadge =
     data.kpis.memory_health.badge === '配额告警' ? '配额告警' : undefined
 
+  const todoCounts = data.todo_counts
+  const todoTotal = todoCounts ? Math.max(0, todoCounts.total) : 0
+  const todoDonePct =
+    todoCounts && todoTotal > 0 ? Math.round((todoCounts.done / todoTotal) * 100) : 0
+
+  const stationBanner = selectedStation ? healthBannerMeta(selectedStation.health) : null
+  const stationIsAlert =
+    selectedStation !== null &&
+    (selectedStation.health === 'warn' || selectedStation.health === 'err')
+  const stationIsPlaneClones =
+    selectedStation !== null &&
+    (selectedStation.id === 'plane-b' || selectedStation.id === 'plane-c')
+  const stationClones =
+    selectedStation && stationIsPlaneClones ? matchStationClones(selectedStation, data.clones) : []
+  const stationAudits =
+    selectedStation && !stationIsPlaneClones
+      ? matchStationAudits(selectedStation, data.recent_audit)
+      : []
+
   return (
     <div className="space-y-4">
-      {/* 4 MetricSparkCards with crisp semantic icons (zero filler status badges) */}
+      {/* 4 MetricSparkCards with crisp semantic icons */}
       <section aria-label="核心运行指标" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <MetricSparkCard
           label="在忙会话"
@@ -295,7 +416,7 @@ export function OverviewPage({
         />
 
         <MetricSparkCard
-          label="记忆缓存"
+          label="索引覆盖率"
           icon={<RiSparkling2Line className="size-3.5" />}
           iconTone="moss"
           value={`${data.kpis.memory_health.cache_hit_pct.toFixed(1)}%`}
@@ -321,35 +442,62 @@ export function OverviewPage({
             onNavigateHub={(hub) => onNavigate(hub === 'tasks' ? '/todos' : '/audit')}
           />
 
-          {/* 7-Day Activity Stacked BarChart + 24h Rhythm Rail */}
+          {/* 7-Day Activity Stacked BarChart + Interactive 24h Rhythm BarChart */}
           <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
                 <RiTimeLine className="size-4 text-primary" aria-hidden="true" />
                 <span>近 7 天活跃</span>
               </h3>
-              <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-moss" aria-hidden="true" />
-                  <span>任务交差</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-primary" aria-hidden="true" />
-                  <span>群聊隔离</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-[2px] bg-crimson" aria-hidden="true" />
-                  <span>安全拦截</span>
-                </span>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                {TREND_SERIES.map((series) => {
+                  const isPinned = pinnedSeries === series.key
+                  const isActive = focusedSeries === series.key
+                  const isDimmed = focusedSeries !== null && !isActive
+                  return (
+                    <button
+                      key={series.key}
+                      type="button"
+                      aria-pressed={isPinned}
+                      onMouseEnter={() => setHoveredSeries(series.key)}
+                      onMouseLeave={() => setHoveredSeries(null)}
+                      onFocus={() => setHoveredSeries(series.key)}
+                      onBlur={() => setHoveredSeries(null)}
+                      onClick={() =>
+                        setPinnedSeries((prev) => (prev === series.key ? null : series.key))
+                      }
+                      style={{ opacity: isDimmed ? 0.42 : 1 }}
+                      className={[
+                        'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1.5 py-0.5 transition-[background-color,opacity,color] duration-150',
+                        isActive ? 'bg-muted text-foreground font-medium' : 'hover:bg-muted/60',
+                      ].join(' ')}
+                    >
+                      <span
+                        className="size-2 rounded-[2px]"
+                        style={{ backgroundColor: series.color }}
+                        aria-hidden="true"
+                      />
+                      <span>{series.label}</span>
+                    </button>
+                  )
+                })}
               </div>
             </div>
 
-            <div className="h-[192px] w-full">
+            <div className={`h-[196px] w-full ${CHART_OUTLINE_RESET_CLASS}`}>
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
-                  data={data.trend_7d}
+                  data={trendChartData}
                   margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
                   barCategoryGap="26%"
+                  onMouseMove={(state) => {
+                    const idx = parseChartTooltipIndex(
+                      state?.activeTooltipIndex,
+                      trendChartData.length,
+                    )
+                    setTrendHoveredIndex(idx)
+                  }}
+                  onMouseLeave={() => setTrendHoveredIndex(null)}
                 >
                   <CartesianGrid
                     vertical={false}
@@ -370,34 +518,73 @@ export function OverviewPage({
                   />
                   <Tooltip
                     cursor={false}
-                    content={<MossChartTooltip />}
+                    offset={14}
+                    {...CHART_TOOLTIP_MOTION}
+                    content={
+                      <BoardRechartsTooltip
+                        formatValue={formatTrendCountValue}
+                        showTotal
+                        totalLabel="当日合计"
+                        focusedKey={focusedSeries}
+                      />
+                    }
                   />
                   <Bar
                     dataKey="done"
+                    name="任务交差"
                     stackId="activity"
-                    fill="var(--moss)"
-                    radius={[0, 0, 4, 4]}
+                    fill={CHART_PALETTE_SEQUENCE[1]}
                     maxBarSize={32}
+                    isAnimationActive={false}
+                    shape={
+                      <SpotlightBarShape
+                        color={CHART_PALETTE_SEQUENCE[1]}
+                        hoveredIndex={trendHoveredIndex}
+                        stacked
+                        seriesKey="done"
+                        seriesDimmed={focusedSeries !== null && focusedSeries !== 'done'}
+                      />
+                    }
                   />
                   <Bar
                     dataKey="channel"
+                    name="群聊隔离"
                     stackId="activity"
-                    fill="var(--primary)"
-                    fillOpacity={0.88}
+                    fill={CHART_PALETTE_SEQUENCE[0]}
                     maxBarSize={32}
+                    isAnimationActive={false}
+                    shape={
+                      <SpotlightBarShape
+                        color={CHART_PALETTE_SEQUENCE[0]}
+                        hoveredIndex={trendHoveredIndex}
+                        stacked
+                        seriesKey="channel"
+                        seriesDimmed={focusedSeries !== null && focusedSeries !== 'channel'}
+                      />
+                    }
                   />
                   <Bar
                     dataKey="blocked"
+                    name="安全拦截"
                     stackId="activity"
-                    fill="var(--crimson)"
-                    radius={[4, 4, 0, 0]}
+                    fill={CHART_PALETTE_SEQUENCE[2]}
                     maxBarSize={32}
+                    isAnimationActive={false}
+                    shape={
+                      <SpotlightBarShape
+                        color={CHART_PALETTE_SEQUENCE[2]}
+                        hoveredIndex={trendHoveredIndex}
+                        stacked
+                        seriesKey="blocked"
+                        seriesDimmed={focusedSeries !== null && focusedSeries !== 'blocked'}
+                      />
+                    }
                   />
                 </BarChart>
               </ResponsiveContainer>
             </div>
 
-            {/* 24h Circadian Rhythm Rail */}
+            {/* Interactive 24h Circadian Rhythm Recharts BarChart */}
             <div className="mt-4 space-y-2 border-t border-border pt-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
                 <span className="inline-flex items-center gap-1.5">
@@ -407,56 +594,78 @@ export function OverviewPage({
                 <span className="font-mono text-[11px] text-foreground">09:00 晨报 · 18:30 晚报</span>
               </div>
 
-              <div className="relative overflow-hidden rounded-[8px] border border-border bg-surface-stage px-1.5 py-2">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-y-0 left-0 w-[33.33%] bg-foreground/10"
-                />
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-y-0 right-0 w-[4.17%] bg-foreground/10"
-                />
-
-                <div className="relative z-10 grid h-7 grid-cols-24 items-end gap-1">
-                  {Array.from({ length: 24 }).map((_, hour) => {
-                    const count = data.rhythm_24h[hour] ?? 0
-                    const heightPct = count > 0 ? Math.max(18, Math.round((count / rhythmMax) * 100)) : 8
-                    const isQuiet = hour < 8 || hour >= 23
-                    return (
-                      <div
-                        key={hour}
-                        className="flex h-full items-end"
-                        aria-label={`${String(hour).padStart(2, '0')}:00 活跃 ${count}`}
-                      >
-                        <span
-                          className={[
-                            'block w-full rounded-[2px]',
-                            count === 0
-                              ? 'bg-border-control/45'
-                              : isQuiet
-                                ? 'bg-amber/80'
-                                : 'bg-primary/85',
-                          ].join(' ')}
-                          style={{ height: `${heightPct}%` }}
+              <div
+                className={`h-[88px] w-full rounded-[8px] border border-border bg-surface-stage px-1.5 pt-2 pb-0.5 ${CHART_OUTLINE_RESET_CLASS}`}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={rhythmChartData}
+                    margin={{ top: 4, right: 6, left: 6, bottom: 0 }}
+                    barCategoryGap="22%"
+                    onMouseMove={(state) => {
+                      const idx = parseChartTooltipIndex(
+                        state?.activeTooltipIndex,
+                        rhythmChartData.length,
+                      )
+                      setRhythmHoveredIndex(idx)
+                    }}
+                    onMouseLeave={() => setRhythmHoveredIndex(null)}
+                  >
+                    <ReferenceArea
+                      x1="00:00"
+                      x2="07:00"
+                      fill="var(--foreground)"
+                      fillOpacity={0.05}
+                      ifOverflow="extendDomain"
+                    />
+                    <ReferenceArea
+                      x1="23:00"
+                      x2="23:00"
+                      fill="var(--foreground)"
+                      fillOpacity={0.05}
+                      ifOverflow="extendDomain"
+                    />
+                    <ReferenceLine
+                      x={currentHourTick}
+                      stroke="var(--primary)"
+                      strokeWidth={1.5}
+                      strokeDasharray="2 2"
+                    />
+                    <XAxis
+                      dataKey="hour"
+                      ticks={RHYTHM_TICKS}
+                      axisLine={false}
+                      tickLine={false}
+                      interval={0}
+                      tick={{ fill: 'var(--subtle)', fontSize: 10 }}
+                    />
+                    <Tooltip
+                      cursor={false}
+                      offset={12}
+                      {...CHART_TOOLTIP_MOTION}
+                      content={
+                        <BoardRechartsTooltip
+                          formatLabel={formatRhythmHourLabel}
+                          formatValue={formatRhythmCountValue}
                         />
-                      </div>
-                    )
-                  })}
-                </div>
-
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-y-0 z-20 w-[2px] bg-primary"
-                  style={{ left: `${Math.min(99, Math.max(1, nowPct))}%` }}
-                />
-              </div>
-
-              <div className="flex items-center justify-between font-mono text-[10.5px] text-subtle tabular-nums">
-                <span>00:00</span>
-                <span>06:00</span>
-                <span>12:00</span>
-                <span>18:00</span>
-                <span>24:00</span>
+                      }
+                    />
+                    <Bar
+                      dataKey="count"
+                      name="节律活跃"
+                      fill={CHART_PALETTE_SEQUENCE[5]}
+                      maxBarSize={14}
+                      isAnimationActive={false}
+                      shape={
+                        <SpotlightBarShape
+                          color={CHART_PALETTE_SEQUENCE[5]}
+                          hoveredIndex={rhythmHoveredIndex}
+                          maxRadius={4}
+                        />
+                      }
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
               </div>
             </div>
           </div>
@@ -464,7 +673,7 @@ export function OverviewPage({
 
         {/* Right 1/3 Rail */}
         <div className="space-y-4">
-          {/* Busy-Only Working Sessions (compact 1-line strip when all sessions are idle) */}
+          {/* Busy-Only Working Sessions */}
           {data.clones.length === 0 ? (
             <div className="flex items-center justify-between gap-2 rounded-[var(--r-card)] border border-border bg-card px-4 py-3 shadow-[var(--shadow-card)]">
               <div className="flex items-center gap-2 text-[13px] font-semibold text-foreground">
@@ -514,6 +723,129 @@ export function OverviewPage({
                   </button>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* Compact Fleet Task Distribution Visual Bar */}
+          {todoCounts && (
+            <div
+              data-slot="fleet-task-distribution"
+              className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]"
+            >
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <h3 className="m-0 flex items-center gap-1.5 text-[14px] font-semibold text-foreground">
+                  <RiKanbanView2 className="size-4 text-primary" aria-hidden="true" />
+                  <span>任务分布</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/todos')}
+                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] px-1.5 py-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                >
+                  <span>看板</span>
+                  <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                aria-label={`任务分布共 ${todoTotal} 项，已完成 ${todoDonePct}%，点击前往任务看板`}
+                onClick={() => onNavigate('/todos')}
+                className="group block w-full cursor-pointer space-y-2.5 rounded-[var(--r-control-sm)] p-1 text-left transition-colors hover:bg-surface-stage/80"
+              >
+                <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-secondary">
+                  {todoTotal > 0 ? (
+                    <>
+                      {todoCounts.done > 0 && (
+                        <div
+                          className="h-full"
+                          style={{
+                            flexGrow: todoCounts.done,
+                            backgroundColor: CHART_PALETTE_SEQUENCE[1],
+                          }}
+                        />
+                      )}
+                      {todoCounts.review > 0 && (
+                        <div
+                          className="h-full"
+                          style={{
+                            flexGrow: todoCounts.review,
+                            backgroundColor: CHART_PALETTE_SEQUENCE[5],
+                          }}
+                        />
+                      )}
+                      {todoCounts.doing > 0 && (
+                        <div
+                          className="h-full"
+                          style={{
+                            flexGrow: todoCounts.doing,
+                            backgroundColor: CHART_PALETTE_SEQUENCE[0],
+                          }}
+                        />
+                      )}
+                      {todoCounts.backlog > 0 && (
+                        <div
+                          className="h-full bg-border-control/75"
+                          style={{ flexGrow: todoCounts.backlog }}
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <div className="h-full w-full bg-secondary" />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 text-[11px]">
+                  <div className="flex flex-col rounded-[var(--r-micro)] bg-surface-stage px-2 py-1">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <span className="size-1.5 rounded-full bg-border-control" aria-hidden="true" />
+                      <span>待办</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
+                      {todoCounts.backlog}
+                    </span>
+                  </div>
+                  <div className="flex flex-col rounded-[var(--r-micro)] bg-surface-stage px-2 py-1">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <span
+                        className="size-1.5 rounded-full"
+                        style={{ backgroundColor: CHART_PALETTE_SEQUENCE[0] }}
+                        aria-hidden="true"
+                      />
+                      <span>正在追</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
+                      {todoCounts.doing}
+                    </span>
+                  </div>
+                  <div className="flex flex-col rounded-[var(--r-micro)] bg-surface-stage px-2 py-1">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <span
+                        className="size-1.5 rounded-full"
+                        style={{ backgroundColor: CHART_PALETTE_SEQUENCE[5] }}
+                        aria-hidden="true"
+                      />
+                      <span>待过目</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
+                      {todoCounts.review}
+                    </span>
+                  </div>
+                  <div className="flex flex-col rounded-[var(--r-micro)] bg-surface-stage px-2 py-1">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <span
+                        className="size-1.5 rounded-full"
+                        style={{ backgroundColor: CHART_PALETTE_SEQUENCE[1] }}
+                        aria-hidden="true"
+                      />
+                      <span>已交差</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold text-foreground tabular-nums">
+                      {todoCounts.done}
+                    </span>
+                  </div>
+                </div>
+              </button>
             </div>
           )}
 
@@ -613,7 +945,7 @@ export function OverviewPage({
         </div>
       </section>
 
-      {/* Station DetailSheet */}
+      {/* Upgraded Visual Station DetailSheet */}
       <DetailSheet
         open={selectedStation !== null}
         onOpenChange={(open) => {
@@ -622,26 +954,16 @@ export function OverviewPage({
         title={selectedStation?.name ?? ''}
         description={selectedStation ? `最近心跳：${selectedStation.time}` : undefined}
         badges={
-          selectedStation && (
+          selectedStation &&
+          stationBanner && (
             <>
-              <StatusPill
-                tone={
-                  selectedStation.health === 'err'
-                    ? 'crimson'
-                    : selectedStation.health === 'warn'
-                      ? 'amber'
-                      : 'moss'
-                }
-                dot
-              >
-                {selectedStation.health === 'err'
-                  ? '异常'
-                  : selectedStation.health === 'warn'
-                    ? '待关注'
-                    : '在线健康'}
+              <StatusPill tone={stationBanner.tone} dot>
+                {stationBanner.title}
               </StatusPill>
               {selectedStation.badge && (
-                <StatusPill tone="amber">{selectedStation.badge}</StatusPill>
+                <StatusPill tone={selectedStation.health === 'err' ? 'crimson' : 'amber'}>
+                  {selectedStation.badge}
+                </StatusPill>
               )}
             </>
           )
@@ -649,6 +971,32 @@ export function OverviewPage({
         footer={
           selectedStation && (
             <>
+              <PopConfirm
+                mask
+                align="start"
+                side="top"
+                title={`让分身诊断「${selectedStation.name}」？`}
+                description="将向分身派发只读状态巡检任务，收集节点最近心跳、错误日志与会话上下文并汇总排查建议。"
+                confirmLabel="立即诊断"
+                confirmingLabel="派发中…"
+                onConfirm={() => handleDiagnoseStation(selectedStation)}
+                trigger={
+                  <button
+                    type="button"
+                    data-slot="station-diagnose-btn"
+                    className={[
+                      'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors',
+                      stationIsAlert
+                        ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
+                        : 'border border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                    ].join(' ')}
+                  >
+                    <RiStethoscopeLine className="size-3.5" aria-hidden="true" />
+                    <span>让分身诊断此节点</span>
+                  </button>
+                }
+              />
+
               <button
                 type="button"
                 onClick={() => {
@@ -656,13 +1004,19 @@ export function OverviewPage({
                   setSelectedStation(null)
                   onNavigate(target)
                 }}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+                className={[
+                  'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors',
+                  stationIsAlert
+                    ? 'border border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink'
+                    : 'bg-primary text-primary-foreground hover:bg-primary-hover',
+                ].join(' ')}
               >
                 <span>
                   {selectedStation.target_hub === 'audit' ? '前往安全审计' : '前往任务看板'}
                 </span>
                 <RiArrowRightSLine className="size-4" aria-hidden="true" />
               </button>
+
               <button
                 type="button"
                 onClick={() => setSelectedStation(null)}
@@ -674,28 +1028,133 @@ export function OverviewPage({
           )
         }
       >
-        {selectedStation && (
-          <>
-            <div className="rounded-[var(--r-control)] border border-border bg-surface-stage/70 p-3.5 text-[13px] leading-relaxed text-foreground">
-              {selectedStation.summary}
-            </div>
-            <div className="overflow-hidden rounded-[var(--r-control)] border border-border text-xs">
-              <div className="grid grid-cols-[108px_minmax(0,1fr)] gap-3 border-b border-border px-3.5 py-2.5">
-                <span className="text-muted-foreground">站点标识</span>
-                <span className="font-mono text-foreground">{selectedStation.id}</span>
-              </div>
-              <div className="grid grid-cols-[108px_minmax(0,1fr)] gap-3 border-b border-border px-3.5 py-2.5">
-                <span className="text-muted-foreground">汇入枢纽</span>
-                <span className="text-foreground">
-                  {selectedStation.target_hub === 'audit' ? '安全审计（只读）' : '任务与成品'}
+        {selectedStation && stationBanner && (
+          <div className="space-y-4">
+            {/* Visual Health Status Banner */}
+            <div
+              data-slot="station-health-banner"
+              className={['rounded-[var(--r-card)] border p-4', stationBanner.boxClass].join(' ')}
+            >
+              <div className="flex items-start gap-3">
+                <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--r-control)] bg-card/85 shadow-2xs">
+                  <HealthToneIcon
+                    health={selectedStation.health}
+                    className={`size-4.5 ${stationBanner.iconClass}`}
+                  />
                 </span>
-              </div>
-              <div className="grid grid-cols-[108px_minmax(0,1fr)] gap-3 px-3.5 py-2.5">
-                <span className="text-muted-foreground">审批通道</span>
-                <span className="font-medium text-moss-ink">仅 Slack Owner（Web 零审批）</span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold">{stationBanner.title}</span>
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] opacity-85 tabular-nums">
+                      <RiPulseLine className="size-3" aria-hidden="true" />
+                      <span>{selectedStation.time}</span>
+                    </span>
+                  </div>
+                  <p className="m-0 text-xs leading-relaxed opacity-95">{selectedStation.summary}</p>
+                </div>
               </div>
             </div>
-          </>
+
+            {/* Compact Metadata Strip */}
+            <div
+              data-slot="station-meta-strip"
+              className="flex flex-wrap items-center gap-2 rounded-[var(--r-control)] border border-border bg-card px-3 py-2.5"
+            >
+              <span className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-surface-stage px-2 py-0.5 font-mono text-[11px] text-foreground">
+                <span className="text-muted-foreground">ID</span>
+                <span>{selectedStation.id}</span>
+              </span>
+              <StatusPill
+                tone={selectedStation.target_hub === 'audit' ? 'indigo' : 'primary'}
+                size="xs"
+              >
+                <span>
+                  汇入：{selectedStation.target_hub === 'audit' ? '安全审计（只读）' : '任务与成品'}
+                </span>
+              </StatusPill>
+              <StatusPill tone="moss" size="xs">
+                <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
+                <span>仅 Slack Owner 审批</span>
+              </StatusPill>
+            </div>
+
+            {/* Live Context Visual Chips / Mini-Timeline */}
+            {stationIsPlaneClones ? (
+              <section className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-foreground">关联活跃会话</span>
+                  <StatusPill tone="neutral" size="xs" mono>
+                    {stationClones.length} 个
+                  </StatusPill>
+                </div>
+                {stationClones.length === 0 ? (
+                  <div className="rounded-[var(--r-control)] border border-dashed border-border bg-surface-stage/60 px-3.5 py-4 text-center text-xs text-muted-foreground">
+                    该平面当前无活跃会话，处于空闲待命状态。
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {stationClones.map((clone) => (
+                      <div
+                        key={clone.slot}
+                        className="flex items-center justify-between gap-2.5 rounded-[var(--r-control)] border border-border bg-card px-3 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <AgentIcon agent={clone.agent} size="sm" />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-xs font-semibold text-foreground">
+                              {clone.slot}
+                            </div>
+                            <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                              {clone.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <CloneStatusGlyph status={clone.status} label={clone.status_label} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            ) : (
+              <section className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-foreground">近期关联动态</span>
+                  <StatusPill tone="neutral" size="xs" mono>
+                    {stationAudits.length} 条
+                  </StatusPill>
+                </div>
+                {stationAudits.length === 0 ? (
+                  <div className="rounded-[var(--r-control)] border border-dashed border-border bg-surface-stage/60 px-3.5 py-4 text-center text-xs text-muted-foreground">
+                    暂无关联的近期审计与巡检事件。
+                  </div>
+                ) : (
+                  <div className="divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border bg-card">
+                    {stationAudits.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedStation(null)
+                          onNavigate(`/audit?id=${encodeURIComponent(item.id)}`)
+                        }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-primary-soft/60"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-foreground">
+                            {item.title}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {item.at} · {planeDisplayLabel(item.plane)}
+                          </div>
+                        </div>
+                        <AuditStatusGlyph result={item.result} label={item.result_label} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
         )}
       </DetailSheet>
     </div>

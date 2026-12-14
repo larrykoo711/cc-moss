@@ -79,11 +79,13 @@ pub fn worker_session_name(channel_id: &str) -> String {
 }
 
 /// Concise channel-scoped instruction file (`CLAUDE.md` / `AGENTS.md`) placed
-/// inside `<state>/moss/workers/<channel_id>/`.
-pub fn worker_instruction(channel_id: &str) -> String {
+/// inside `<state>/moss/workers/<channel_id>/` using the resolved persona name.
+pub fn worker_instruction_for(channel_id: &str, persona_name: &str) -> String {
+    let name =
+        super::moss::sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
     format!(
-        "# Moss Channel Worker (`channel:{channel_id}`)\n\n\
-         You are Moss serving **only** Slack channel `{channel_id}` inside an isolated worker home.\n\n\
+        "# {name} Channel Worker (`channel:{channel_id}`)\n\n\
+         You are {name} serving **only** Slack channel `{channel_id}` inside an isolated worker home.\n\n\
          ## Hard Isolation Rules\n\
          - Your process environment enforces `{BRAIN_SCOPE_ENV}=channel:{channel_id}`.\n\
          - Always pass `--scope channel:{channel_id}` to every `cc-moss moss brain recall`, `contact`, and `kb` command.\n\
@@ -103,15 +105,23 @@ pub fn worker_instruction(channel_id: &str) -> String {
     )
 }
 
+/// Concise channel-scoped instruction file (`CLAUDE.md` / `AGENTS.md`) placed
+/// inside `<state>/moss/workers/<channel_id>/`.
+#[allow(dead_code)]
+pub fn worker_instruction(channel_id: &str) -> String {
+    worker_instruction_for(channel_id, "Moss")
+}
+
 /// Render AGY worker `AGENTS.md` with channel-safe bootstrap context
 /// (`SECURITY.md`, `IDENTITY.md`, `SOUL.md` — strictly NEVER `USER.md`!).
-fn worker_agy_instruction(
+pub(crate) fn worker_agy_instruction_for(
     channel_id: &str,
+    persona_name: &str,
     security_md: &str,
     identity_md: &str,
     soul_md: &str,
 ) -> String {
-    let mut out = worker_instruction(channel_id);
+    let mut out = worker_instruction_for(channel_id, persona_name);
     out.push_str("\n---\n\n## Embedded Bootstrap Context (Channel-Scoped)\n\n");
     out.push_str("### 1. SECURITY.md\n\n");
     out.push_str(security_md.trim());
@@ -452,6 +462,8 @@ pub fn lay_out_channel_worker(
             .unwrap_or_default()
     });
 
+    let persona_name = super::moss::resolve_persona_name(state, &main_home);
+
     let mut worker_files: Vec<File> = Vec::with_capacity(base_files.len());
     for file in base_files {
         // Never copy or create Owner private files, patrol/cron assets, or privileged skills in worker homes.
@@ -475,13 +487,14 @@ pub fn lay_out_channel_worker(
         let transformed = match file.path {
             "CLAUDE.md" => File {
                 path: file.path,
-                text: worker_instruction(channel_id),
+                text: worker_instruction_for(channel_id, &persona_name),
                 kind: Kind::Managed,
             },
             "AGENTS.md" => File {
                 path: file.path,
-                text: worker_agy_instruction(
+                text: worker_agy_instruction_for(
                     channel_id,
+                    &persona_name,
                     &security_text,
                     &identity_text,
                     &soul_text,
@@ -696,11 +709,14 @@ impl WorkerRuntime for TmuxWorkerRuntime {
             sync_worker_provider_settings(state, &home, exe)?;
         }
 
+        let main_home = moss::home_dir(state);
+        let persona_name = super::moss::resolve_persona_name(state, &main_home);
+
         let (session_id, args, launch_env) = match backend {
             AgentKind::Claude => {
                 let sid = uuid::Uuid::new_v4().to_string();
                 let boot = format!(
-                    "You are Moss's isolated Slack worker for channel {channel_id}. Follow CLAUDE.md and wait quietly for messages."
+                    "You are {persona_name}, serving as an isolated Slack worker for channel {channel_id}. Follow CLAUDE.md and wait quietly for messages."
                 );
                 let args = vec![
                     "--dangerously-skip-permissions".to_string(),

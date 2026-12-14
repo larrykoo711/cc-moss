@@ -784,6 +784,9 @@ fn route_api(
 
         // 01 Overview
         (Method::Get, "/api/v1/overview") => api_overview_todos::handle_overview(ctx),
+        (Method::Post, "/api/v1/overview/dispatch-diagnose") => {
+            api_overview_todos::handle_overview_dispatch_diagnose(ctx, body)
+        }
 
         // 02 Todos / Deliverables / Inbox / Media
         (Method::Get, "/api/v1/todos") => api_overview_todos::handle_todos_list(ctx),
@@ -791,8 +794,13 @@ fn route_api(
         (Method::Post, "/api/v1/todos/dispatch") => {
             api_overview_todos::handle_todos_dispatch(ctx, body)
         }
-        (Method::Get, "/api/v1/deliverables") => api_overview_todos::handle_deliverables(ctx),
-        (Method::Get, "/api/v1/inbox") => api_overview_todos::handle_inbox(ctx),
+        (Method::Get, "/api/v1/deliverables") => {
+            api_overview_todos::handle_deliverables(ctx, query)
+        }
+        (Method::Get, "/api/v1/inbox") => api_overview_todos::handle_inbox(ctx, query),
+        (Method::Post, "/api/v1/inbox/dispatch-action") => {
+            api_overview_todos::handle_inbox_dispatch_action(ctx, body)
+        }
         (Method::Get, "/api/v1/files/media") => api_overview_todos::handle_files_media(ctx, query),
 
         // 03 Knowledge
@@ -804,6 +812,12 @@ fn route_api(
         }
         (Method::Post, "/api/v1/knowledge/open-finder") => {
             api_knowledge_contacts::handle_knowledge_open_finder(ctx, body)
+        }
+        (Method::Post, "/api/v1/knowledge/sync-identity") => {
+            api_knowledge_contacts::handle_knowledge_sync_identity(ctx)
+        }
+        (Method::Post, "/api/v1/knowledge/dispatch-tidy") => {
+            api_knowledge_contacts::handle_knowledge_dispatch_tidy(ctx, body)
         }
         (Method::Put, "/api/v1/knowledge/doc") => {
             api_knowledge_contacts::handle_knowledge_doc_put(ctx, body)
@@ -819,10 +833,13 @@ fn route_api(
         (Method::Delete, "/api/v1/team/links") => api_team::handle_team_links_delete(ctx, body),
         (Method::Post, "/api/v1/team/sync") => api_team::handle_team_sync(ctx, body),
 
-        // 05 Audit (Strictly Read-Only)
+        // 05 Audit (Strictly Read-Only + Safe Triage Dispatch)
         (Method::Get, "/api/v1/audit") => api_audit_skills::handle_audit(ctx, query),
         (Method::Get, "/api/v1/audit/board") => api_audit_skills::handle_audit_board(ctx, query),
         (Method::Get, "/api/v1/audit/export") => api_audit_skills::handle_audit_export(ctx),
+        (Method::Post, "/api/v1/audit/dispatch-triage") => {
+            api_audit_skills::handle_audit_dispatch_triage(ctx, body)
+        }
 
         // 06 Skills (Read-Only + Built-in Sync only; ZERO proposal approve/deny routes)
         (Method::Get, "/api/v1/skills") => api_audit_skills::handle_skills(ctx, query),
@@ -859,13 +876,21 @@ fn route_api(
 }
 
 fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8]) -> WebResponse {
-    // `/api/v1/todos/:id/move` and `/api/v1/todos/:id`
+    // `/api/v1/todos/:id/move`, `/api/v1/todos/:id/dispatch`, and `/api/v1/todos/:id`
     if let Some(rest) = path.strip_prefix("/api/v1/todos/") {
         if let Some(raw_id) = rest.strip_suffix("/move") {
             if !raw_id.contains('/') && !raw_id.is_empty() {
                 if *method == Method::Post {
                     let id = percent_decode_path(raw_id);
                     return api_overview_todos::handle_todos_move(ctx, &id, body);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        } else if let Some(raw_id) = rest.strip_suffix("/dispatch") {
+            if !raw_id.contains('/') && !raw_id.is_empty() {
+                if *method == Method::Post {
+                    let id = percent_decode_path(raw_id);
+                    return api_overview_todos::handle_todo_item_dispatch(ctx, &id, body);
                 }
                 return ctx.json_error(405, "method_not_allowed", "Method not allowed");
             }

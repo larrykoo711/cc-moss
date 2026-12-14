@@ -25,3 +25,22 @@ export {
   type SearchResultItem,
 } from '../../larry-ui/console/search-model'
 export { SpotlightSearch, type SpotlightSearchProps } from '../../larry-ui/console/spotlight-search'
+export {
+  ConfirmDialog,
+  PopConfirm,
+  type ConfirmDialogProps,
+} from '../../larry-ui/console/confirm-overlays'
+export {
+  BoardRechartsTooltip,
+  CHART_CROSSHAIR_CURSOR,
+  CHART_PALETTE_SEQUENCE,
+  CHART_TOOLTIP_MOTION,
+  ChartGlowDot,
+} from '../../larry-ui/console/chart-primitives'
+export { SpotlightBarShape } from '../../larry-ui/console/data-display-primitives'
+export { DonutChart, type ShareSlice } from '../../larry-ui/console/donut-treemap-charts'
+export {
+  RankingBarTable,
+  type RankingBarColumn,
+  type RankingBarRow,
+} from '../../larry-ui/console/ranking-bar-table'

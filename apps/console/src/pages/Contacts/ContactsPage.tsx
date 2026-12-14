@@ -1,44 +1,27 @@
 import {
   RiAddLine,
-  RiChatCheckFill,
-  RiChatCheckLine,
   RiCheckLine,
   RiCloseLine,
   RiErrorWarningLine,
   RiEyeLine,
   RiEyeOffLine,
-  RiFilter3Line,
   RiGroupLine,
   RiHashtag,
   RiIdCardLine,
-  RiInformationLine,
   RiLock2Line,
   RiRefreshLine,
-  RiRobot2Line,
   RiShieldCheckLine,
   RiSlackLine,
   RiStarFill,
   RiStarLine,
   RiTeamLine,
   RiTimeLine,
-  RiUserLine,
   RiVipCrownFill,
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { usePageChrome } from '../../components/HeaderSlotContext'
-import { usePageSearch } from '../../components/PageSearchContext'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { notify } from '../../lib/notify'
-import {
-  AdaptiveTabSwitch,
-  FacetedFilter,
-  MossTooltip,
-  StatusPill,
-  SwapStage,
-  useDashboardRefresh,
-  type AdaptiveTabItem,
-  type FacetedFilterOption,
-} from '../../components/larry-ui'
+import { MossTooltip, StatusPill } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import type {
   ChannelMemberInfo,
@@ -46,7 +29,7 @@ import type {
   ContactColleague,
   ContactsResponse,
 } from '../../lib/types'
-import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
+import { isOneOf } from '../../lib/usePersistedState'
 import { ChannelRoleModal } from './ChannelRoleModal'
 import { MemberAvatar, MemberProfileTooltip } from './MemberAvatar'
 
@@ -134,8 +117,7 @@ export interface ContactsDirectoryViewProps {
 }
 
 /**
- * Redesigned Contacts & Channels directory view used by TeamPage (Tabs 2 & 3)
- * and standalone ContactsPage.
+ * Redesigned Contacts & Channels directory view used by TeamPage (Tabs 2 & 3).
  */
 export function ContactsDirectoryView({
   tab,
@@ -1025,401 +1007,5 @@ export function ContactsDirectoryView({
         onSave={handleSaveRolesInternal}
       />
     </div>
-  )
-}
-
-export interface ContactsPageProps {
-  botName?: string
-}
-
-/**
- * Legacy standalone ContactsPage kept intact for backwards compatibility;
- * primary navigation uses TeamPage (`/team`).
- */
-export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) {
-  const [tab, setTab] = usePersistedState<ContactsTab>('contacts.tab', 'colleagues', {
-    validate: isContactsTab,
-  })
-  const [kindFilter, setKindFilter] = usePersistedState<ContactsKindFilter>(
-    'team.contacts.kindFilter',
-    'all',
-    { validate: isContactsKindFilter },
-  )
-  const [followedOnly, setFollowedOnly] = usePersistedState<boolean>(
-    'team.contacts.followedOnly',
-    false,
-    { validate: isBoolean },
-  )
-  const [joinedOnly, setJoinedOnly] = usePersistedState<boolean>(
-    'team.channels.joinedOnly',
-    true,
-    { validate: isBoolean },
-  )
-  const [query, setQuery] = useState('')
-  const [data, setData] = useState<ContactsResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [sealEpoch, setSealEpoch] = useState(0)
-  const [followingUids, setFollowingUids] = useState<Set<string>>(() => new Set())
-
-  const mountedRef = useRef(true)
-  const loadAbortRef = useRef<AbortController | null>(null)
-
-  const load = useCallback(async (options?: { manual?: boolean }) => {
-    const manual = options?.manual ?? false
-    loadAbortRef.current?.abort()
-    const controller = new AbortController()
-    loadAbortRef.current = controller
-
-    if (manual) {
-      setSealEpoch((e) => e + 1)
-    }
-
-    setLoading(true)
-    setError(null)
-    try {
-      const res = await api.getContacts(controller.signal)
-      if (controller.signal.aborted || !mountedRef.current) return
-      setData(res)
-    } catch (err) {
-      if (controller.signal.aborted || !mountedRef.current) return
-      setError(err instanceof Error ? err.message : '加载通讯名片失败')
-    } finally {
-      if (loadAbortRef.current === controller) {
-        loadAbortRef.current = null
-      }
-      if (!controller.signal.aborted && mountedRef.current) {
-        setLoading(false)
-      }
-    }
-  }, [])
-
-  useEffect(() => {
-    mountedRef.current = true
-    void load()
-    return () => {
-      mountedRef.current = false
-      loadAbortRef.current?.abort()
-    }
-  }, [load])
-
-  const colleagues = useMemo(() => data?.colleagues ?? [], [data?.colleagues])
-  const channels = useMemo(() => data?.channels ?? [], [data?.channels])
-  const workspaceName = data?.slack_team ?? null
-
-  const kindCounts = useMemo(() => {
-    let human = 0
-    let agent = 0
-    for (const c of colleagues) {
-      if (c.member_kind === 'agent') agent += 1
-      else human += 1
-    }
-    return { all: colleagues.length, human, agent }
-  }, [colleagues])
-
-  const kindOptions: readonly FacetedFilterOption<ContactsKindFilter>[] = useMemo(
-    () => [
-      { value: 'all', label: '全部成员', count: kindCounts.all },
-      {
-        value: 'human',
-        label: '真人同事',
-        icon: <RiUserLine className="size-3.5 shrink-0 text-moss-ink" aria-hidden="true" />,
-        count: kindCounts.human,
-      },
-      {
-        value: 'agent',
-        label: 'Agent 同事',
-        icon: <RiRobot2Line className="size-3.5 shrink-0 text-indigo-ink" aria-hidden="true" />,
-        count: kindCounts.agent,
-      },
-    ],
-    [kindCounts],
-  )
-
-  const visibleChannelsCount = useMemo(
-    () => (joinedOnly ? channels.filter((c) => c.is_member !== false).length : channels.length),
-    [channels, joinedOnly],
-  )
-
-  const tabs: readonly AdaptiveTabItem<ContactsTab>[] = useMemo(
-    () => [
-      { value: 'colleagues', label: '通讯录', count: colleagues.length, icon: RiTeamLine },
-      { value: 'channels', label: '群组', count: visibleChannelsCount, icon: RiHashtag },
-    ],
-    [colleagues.length, visibleChannelsCount],
-  )
-
-  const headerCenter = useMemo(
-    () => (
-      <AdaptiveTabSwitch
-        size="sm"
-        variant="pill-tabs"
-        label="通讯子视图切换"
-        items={tabs}
-        value={tab}
-        onChange={setTab}
-      />
-    ),
-    [tabs, tab, setTab],
-  )
-
-  const handleToggleFollow = useCallback(
-    async (person: ContactColleague, nextFollowed: boolean) => {
-      const prevFollowed = Boolean(person.followed)
-      setFollowingUids((prev) => {
-        const next = new Set(prev)
-        next.add(person.uid)
-        return next
-      })
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              colleagues: prev.colleagues.map((c) =>
-                c.uid === person.uid ? { ...c, followed: nextFollowed } : c,
-              ),
-            }
-          : prev,
-      )
-      try {
-        const res = await api.setContactFollow(person.uid, nextFollowed)
-        if (!mountedRef.current) return
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                colleagues: prev.colleagues.map((c) =>
-                  c.uid === person.uid ? { ...c, followed: res.followed } : c,
-                ),
-              }
-            : prev,
-        )
-        notify.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`)
-      } catch (err) {
-        if (!mountedRef.current) return
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                colleagues: prev.colleagues.map((c) =>
-                  c.uid === person.uid ? { ...c, followed: prevFollowed } : c,
-                ),
-              }
-            : prev,
-        )
-        notify.error('更新关注状态失败', {
-          description: err instanceof Error ? err.message : '变更已回滚',
-        })
-      } finally {
-        if (mountedRef.current) {
-          setFollowingUids((prev) => {
-            if (!prev.has(person.uid)) return prev
-            const next = new Set(prev)
-            next.delete(person.uid)
-            return next
-          })
-        }
-      }
-    },
-    [],
-  )
-
-  const handleSaveChannelRoles = useCallback(
-    async (channelId: string, payload: ChannelRolesInput) => {
-      try {
-        const res = await api.setChannelRoles(channelId, payload)
-        if (!mountedRef.current) return
-        setData((prev) =>
-          prev
-            ? {
-                ...prev,
-                channels: prev.channels.map((ch) =>
-                  ch.id === channelId
-                    ? {
-                        ...ch,
-                        role_members: res.members,
-                        role_reviewers: res.reviewers,
-                      }
-                    : ch,
-                ),
-              }
-            : prev,
-        )
-        notify.success('频道对话权限已保存')
-      } catch (err) {
-        notify.error('保存频道权限配置失败', {
-          description: err instanceof Error ? err.message : '请稍后重试',
-        })
-        throw err
-      }
-    },
-    [],
-  )
-
-  const hasActiveFilters =
-    (tab === 'colleagues' && (kindFilter !== 'all' || followedOnly)) ||
-    (tab === 'channels' && !joinedOnly) ||
-    query.trim() !== ''
-
-  const handleResetFilters = useCallback(() => {
-    setKindFilter('all')
-    setFollowedOnly(false)
-    setJoinedOnly(true)
-    setQuery('')
-  }, [setKindFilter, setFollowedOnly, setJoinedOnly])
-
-  usePageSearch({
-    placeholder: tab === 'colleagues' ? '搜索同事姓名、@账号…' : '搜索 Slack 群组…',
-    query,
-    onQueryChange: setQuery,
-  })
-
-  const headerRight = useMemo(
-    () => (
-      <div className="flex items-center gap-1.5">
-        {tab === 'colleagues' && (
-          <>
-            <FacetedFilter
-              compact="lit"
-              align="end"
-              label="成员类型"
-              value={kindFilter}
-              allValue="all"
-              onChange={setKindFilter}
-              options={kindOptions}
-              icon={<RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
-            />
-
-            <MossTooltip
-              side="bottom"
-              content={followedOnly ? '显示全部成员' : '仅看已关注'}
-            >
-              <button
-                type="button"
-                data-slot="contacts-followed-filter"
-                aria-pressed={followedOnly}
-                aria-label={followedOnly ? '仅看已关注（点击显示全部成员）' : '仅看已关注'}
-                onClick={() => setFollowedOnly(!followedOnly)}
-                className={[
-                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
-                  followedOnly
-                    ? 'border-amber bg-amber text-primary-foreground shadow-2xs'
-                    : 'border-border bg-card text-muted-foreground hover:border-amber-border hover:bg-amber-soft/50 hover:text-amber-ink',
-                ].join(' ')}
-              >
-                {followedOnly ? (
-                  <RiStarFill className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <RiStarLine className="size-3.5" aria-hidden="true" />
-                )}
-              </button>
-            </MossTooltip>
-          </>
-        )}
-
-        {tab === 'channels' && (
-          <MossTooltip
-            side="bottom"
-            content={
-              joinedOnly ? '仅看已加入的群组（点击查看全部）' : '已显示全部工作区群组'
-            }
-          >
-            <button
-              type="button"
-              data-slot="channels-joined-filter"
-              aria-pressed={joinedOnly}
-              aria-label={joinedOnly ? '仅看已加入的群组' : '已显示全部工作区群组'}
-              onClick={() => setJoinedOnly(!joinedOnly)}
-              className={[
-                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
-                joinedOnly
-                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
-                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-              ].join(' ')}
-            >
-              {joinedOnly ? (
-                <RiChatCheckFill className="size-3.5" aria-hidden="true" />
-              ) : (
-                <RiChatCheckLine className="size-3.5" aria-hidden="true" />
-              )}
-            </button>
-          </MossTooltip>
-        )}
-
-        {hasActiveFilters && (
-          <MossTooltip side="bottom" content="重置筛选">
-            <button
-              type="button"
-              aria-label="重置筛选"
-              onClick={handleResetFilters}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-            >
-              <RiCloseLine className="size-3.5" aria-hidden="true" />
-            </button>
-          </MossTooltip>
-        )}
-
-        <MossTooltip
-          side="bottom"
-          content={
-            tab === 'colleagues'
-              ? `自动同步 Slack${workspaceName ? ` (${workspaceName})` : ''} 真人/Agent 同事档案；私密备注默认封存不入 DOM。`
-              : '配置每个群组的 Member（协作者）与 Reviewer（只读查阅）权限；未分配角色的成员默认静默。'
-          }
-        >
-          <span
-            tabIndex={0}
-            aria-label="通讯说明"
-            className="hidden size-8 items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground sm:inline-flex"
-          >
-            <RiInformationLine className="size-3.5" aria-hidden="true" />
-          </span>
-        </MossTooltip>
-      </div>
-    ),
-    [
-      tab,
-      kindFilter,
-      setKindFilter,
-      kindOptions,
-      followedOnly,
-      setFollowedOnly,
-      joinedOnly,
-      setJoinedOnly,
-      hasActiveFilters,
-      handleResetFilters,
-      workspaceName,
-    ],
-  )
-
-  usePageChrome({
-    center: headerCenter,
-    right: headerRight,
-    layoutMode: 'scroll',
-    contentMaxWidth: 'full',
-    contentPadding: 'comfortable',
-  })
-  useDashboardRefresh(() => load({ manual: true }), { mode: 'manual', label: '刷新通讯名片' })
-
-  return (
-    <SwapStage activeKey={tab} slot="contacts-tab-stage" className="space-y-3.5">
-      <ContactsDirectoryView
-        tab={tab}
-        botName={botName}
-        data={data}
-        loading={loading}
-        error={error}
-        kindFilter={kindFilter}
-        followedOnly={followedOnly}
-        joinedOnly={joinedOnly}
-        query={query}
-        onReload={load}
-        onResetFilters={handleResetFilters}
-        onToggleFollow={handleToggleFollow}
-        onSaveChannelRoles={handleSaveChannelRoles}
-        followingUids={followingUids}
-        sealEpoch={sealEpoch}
-      />
-    </SwapStage>
   )
 }

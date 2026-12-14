@@ -1,3 +1,4 @@
+// @larry-ui-source: components/hooks/scroll-fade-model.ts
 /**
  * Framework-free pure geometry & CSS mask-image model for scroll-edge fade indicators.
  */

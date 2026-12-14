@@ -1,30 +1,60 @@
 import {
+  RiArrowDownSLine,
+  RiArrowUpSLine,
+  RiBarChartGroupedLine,
   RiBookOpenLine,
   RiCloseLine,
+  RiDatabase2Line,
   RiEditLine,
   RiFileCopyLine,
   RiFileTextLine,
   RiHashtag,
   RiLock2Line,
+  RiPieChart2Line,
+  RiPriceTag3Line,
+  RiRefreshLine,
   RiSave3Line,
+  RiSparkling2Line,
   RiTeamLine,
   RiTimeLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
-import { notify } from '../../lib/notify'
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 import {
   AdaptiveTabSwitch,
+  BoardRechartsTooltip,
+  CHART_PALETTE_SEQUENCE,
+  CHART_TOOLTIP_MOTION,
   DetailSheet,
+  DonutChart,
   MARKDOWN_MODE_ITEMS,
   MarkdownEditor,
   MarkdownView,
   MossTooltip,
+  PopConfirm,
+  SpotlightBarShape,
   StatusPill,
   type MarkdownEditorMode,
   type StatusPillTone,
 } from '../../components/larry-ui'
+import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
+import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
 import { api } from '../../lib/api'
-import type { KnowledgeMemoryCard, KnowledgeMemoryResponse } from '../../lib/types'
+import { notify } from '../../lib/notify'
+import type {
+  BrainPillarsSummary,
+  KnowledgeMemoryCard,
+  KnowledgeMemoryResponse,
+} from '../../lib/types'
+import { isBoolean, usePersistedState } from '../../lib/usePersistedState'
 
 export interface MemoryMasonryProps {
   botName?: string
@@ -40,6 +70,47 @@ export interface MemoryMasonryProps {
     budgets: KnowledgeMemoryResponse['budgets'] | null
   }) => void
   onDocSaved?: () => void
+}
+
+const BRAIN_PILLAR_META: readonly {
+  key: keyof Omit<BrainPillarsSummary, 'db_size_bytes' | 'persona'>
+  label: string
+}[] = [
+  { key: 'journal', label: '工作日志' },
+  { key: 'memory', label: '长期记忆' },
+  { key: 'decisions', label: '团队决策' },
+  { key: 'threads', label: '会话线程' },
+  { key: 'roles', label: '频道角色' },
+  { key: 'knowledge', label: '领域知识' },
+  { key: 'contacts', label: '同事档案' },
+  { key: 'channels', label: '群聊频道' },
+]
+
+const FRESHNESS_BUCKET_RANGES: Record<string, string> = {
+  活跃: '活跃 · 80-100%',
+  温和: '温和 · 50-79%',
+  衰减: '衰减 · 20-49%',
+  沉睡: '沉睡 · <20%',
+}
+
+function formatFreshnessTooltipLabel(label: string | number): string {
+  const key = String(label)
+  return FRESHNESS_BUCKET_RANGES[key] ?? key
+}
+
+function formatCardCountValue(val: number | string): string {
+  return `${val} 张`
+}
+
+function formatDocSliceValue(val: number): string {
+  return `${val.toLocaleString()} 篇`
+}
+
+function formatDbSize(bytes: number | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
 }
 
 function formatUpdatedAt(iso: string): string {
@@ -61,6 +132,18 @@ function scopeBadgeMeta(scope: string): { label: string; tone: StatusPillTone } 
   if (scope === 'shared') return { label: '团队共享', tone: 'moss' }
   if (scope.startsWith('channel')) return { label: '频道专属', tone: 'indigo' }
   return { label: scope || '共享', tone: 'neutral' }
+}
+
+function quotaBarColorClass(pct: number, defaultClass: string): string {
+  if (pct >= 90) return 'bg-crimson'
+  if (pct > 70) return 'bg-amber'
+  return defaultClass
+}
+
+function quotaPillTone(pct: number): StatusPillTone {
+  if (pct >= 90) return 'crimson'
+  if (pct > 70) return 'amber'
+  return 'neutral'
 }
 
 function ScopeIconGlyph({ scope }: Readonly<{ scope: string }>) {
@@ -113,6 +196,12 @@ export function MemoryMasonry({
   const [editorMode, setEditorMode] = useState<MarkdownEditorMode>('preview')
   const [draft, setDraft] = useState<string>('')
   const [saving, setSaving] = useState<boolean>(false)
+  const [freshnessHoveredIndex, setFreshnessHoveredIndex] = useState<number | null>(null)
+  const [analyticsOpen, setAnalyticsOpen] = usePersistedState<boolean>(
+    'knowledge.memory.analytics_open',
+    true,
+    { validate: isBoolean },
+  )
 
   const fetchMemory = useCallback(
     async (signal?: AbortSignal) => {
@@ -228,6 +317,74 @@ export function MemoryMasonry({
     [visibleCards, isCardLocked],
   )
 
+  // Build 8-pillar DonutChart slices with graceful fallback to card categories
+  const brainPillarSlices = useMemo(() => {
+    const pillars = data?.brain_pillars
+    if (pillars) {
+      const fromPillars = BRAIN_PILLAR_META.map((item, idx) => ({
+        key: item.key,
+        label: item.label,
+        value: Number(pillars[item.key] ?? 0),
+        color: CHART_PALETTE_SEQUENCE[idx % CHART_PALETTE_SEQUENCE.length],
+      })).filter((s) => s.value > 0)
+      if (fromPillars.length > 0) return fromPillars
+    }
+    const counts = new Map<string, number>()
+    for (const card of data?.cards ?? []) {
+      const cat = card.category || '未分类'
+      counts.set(cat, (counts.get(cat) ?? 0) + 1)
+    }
+    return Array.from(counts.entries()).map(([label, value], idx) => ({
+      key: label,
+      label,
+      value,
+      color: CHART_PALETTE_SEQUENCE[idx % CHART_PALETTE_SEQUENCE.length],
+    }))
+  }, [data?.brain_pillars, data?.cards])
+
+  // Bucketed freshness distribution of visible memory cards
+  const freshnessStats = useMemo(() => {
+    let active = 0
+    let warm = 0
+    let fading = 0
+    let dormant = 0
+    let sum = 0
+    for (const card of visibleCards) {
+      const pct = Math.min(100, Math.max(0, Math.round(card.freshness_pct)))
+      sum += pct
+      if (pct >= 80) active += 1
+      else if (pct >= 50) warm += 1
+      else if (pct >= 20) fading += 1
+      else dormant += 1
+    }
+    const avg: number | null =
+      visibleCards.length > 0 ? Math.round(sum / visibleCards.length) : null
+    return {
+      avg,
+      buckets: [
+        { bucket: '活跃', range: '80-100%', count: active },
+        { bucket: '温和', range: '50-79%', count: warm },
+        { bucket: '衰减', range: '20-49%', count: fading },
+        { bucket: '沉睡', range: '<20%', count: dormant },
+      ],
+    }
+  }, [visibleCards])
+
+  const handleCompactMemory = useCallback(async () => {
+    try {
+      const res = await api.dispatchKnowledgeTidy('compact-memory')
+      notify.success('已派发记忆压缩整理', {
+        description:
+          res.message || `已交由 ${res.bot_name || botName} 清理冗余条目并精简 MEMORY.md / USER.md`,
+      })
+    } catch (err) {
+      notify.error('派发记忆整理失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
+      throw err
+    }
+  }, [botName])
+
   const openCard = (card: KnowledgeMemoryCard) => {
     setSelectedCard(card)
     setEditorMode('preview')
@@ -285,6 +442,16 @@ export function MemoryMasonry({
     }
   }, [selectedCard, selectedEditable, draft, saving, onDocSaved])
 
+  const budgets = data?.budgets ?? null
+  const memPct = budgets
+    ? Math.min(100, Math.round((budgets.memory_chars / Math.max(1, budgets.memory_max)) * 100))
+    : 0
+  const userPct = budgets
+    ? Math.min(100, Math.round((budgets.user_chars / Math.max(1, budgets.user_max)) * 100))
+    : 0
+  const quotaAlert = memPct > 70 || userPct > 70
+  const dbSizeLabel = formatDbSize(data?.brain_pillars?.db_size_bytes)
+
   return (
     <div className="space-y-3.5">
       {/* Slim Isolation Banner (ONLY rendered when simulating a restricted channel lens) */}
@@ -303,11 +470,286 @@ export function MemoryMasonry({
         </div>
       )}
 
-      {/* Error / Shimmer / Empty / 3-Column Card Masonry Waterfall */}
+      {/* Collapsible Fleet Brain Visual Strip */}
+      {budgets && !error && (
+        <section
+          data-slot="fleet-brain-strip"
+          aria-label="大脑记忆可视化分析"
+          className="space-y-2.5"
+        >
+          {/* Sleek Strip Toggle Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-border bg-card px-3.5 py-2 shadow-[var(--shadow-card)]">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                <RiDatabase2Line className="size-3.5 text-primary" aria-hidden="true" />
+                <span>大脑记忆分析</span>
+              </span>
+              <StatusPill tone="neutral" size="xs" mono>
+                {budgets.indexed_docs} 篇索引
+              </StatusPill>
+              {dbSizeLabel && (
+                <StatusPill tone="neutral" size="xs" mono>
+                  DB {dbSizeLabel}
+                </StatusPill>
+              )}
+              <StatusPill tone="moss" size="xs" mono>
+                索引覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
+              </StatusPill>
+              {!analyticsOpen && (
+                <span className="hidden items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums md:inline-flex">
+                  <span>MEMORY {memPct}%</span>
+                  <span>·</span>
+                  <span>USER {userPct}%</span>
+                </span>
+              )}
+              {quotaAlert && (
+                <StatusPill tone="amber" size="xs" dot>
+                  配额偏高
+                </StatusPill>
+              )}
+            </div>
+
+            <button
+              type="button"
+              aria-expanded={analyticsOpen}
+              onClick={() => setAnalyticsOpen((prev) => !prev)}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 text-[11.5px] font-medium text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <span>{analyticsOpen ? '收起面板' : '展开面板'}</span>
+              {analyticsOpen ? (
+                <RiArrowUpSLine className="size-3.5" aria-hidden="true" />
+              ) : (
+                <RiArrowDownSLine className="size-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+
+          {analyticsOpen && (
+            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-3">
+              {/* Card 1: 8-Pillar Brain Distribution (DonutChart) */}
+              <div className="flex flex-col rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+                    <RiPieChart2Line className="size-3.5 text-primary" aria-hidden="true" />
+                    <span>大脑 8 柱分布</span>
+                  </h3>
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {dbSizeLabel ? `${budgets.indexed_docs} 篇 · ${dbSizeLabel}` : `${budgets.indexed_docs} 篇`}
+                  </span>
+                </div>
+                <div className="flex flex-1 items-center">
+                  <DonutChart
+                    data={brainPillarSlices}
+                    maxSlices={6}
+                    centerLabel={dbSizeLabel ? `DB ${dbSizeLabel}` : '索引文档'}
+                    formatValue={formatDocSliceValue}
+                    height={152}
+                    className="w-full !gap-3 !rounded-none !border-0 !bg-transparent !p-0 hover:!border-transparent"
+                  />
+                </div>
+              </div>
+
+              {/* Card 2: Freshness Distribution (Recharts v3 BarChart + SpotlightBarShape) */}
+              <div className="flex flex-col rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+                    <RiBarChartGroupedLine className="size-3.5 text-moss" aria-hidden="true" />
+                    <span>记忆新鲜度分布</span>
+                  </h3>
+                  <StatusPill tone="neutral" size="xs" mono>
+                    均值 {freshnessStats.avg !== null ? `${freshnessStats.avg}%` : '—'}
+                  </StatusPill>
+                </div>
+
+                <div className={`h-[152px] min-h-[152px] w-full shrink-0 ${CHART_OUTLINE_RESET_CLASS}`}>
+                  <ResponsiveContainer width="100%" height={152}>
+                    <BarChart
+                      data={freshnessStats.buckets}
+                      margin={{ top: 8, right: 6, left: -24, bottom: 0 }}
+                      barCategoryGap="24%"
+                      onMouseMove={(state) => {
+                        const idx = parseChartTooltipIndex(
+                          state?.activeTooltipIndex,
+                          freshnessStats.buckets.length,
+                        )
+                        setFreshnessHoveredIndex(idx)
+                      }}
+                      onMouseLeave={() => setFreshnessHoveredIndex(null)}
+                    >
+                      <CartesianGrid
+                        vertical={false}
+                        stroke="var(--border)"
+                        strokeDasharray="3 3"
+                      />
+                      <XAxis
+                        dataKey="bucket"
+                        axisLine={false}
+                        tickLine={false}
+                        tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }}
+                      />
+                      <YAxis
+                        axisLine={false}
+                        tickLine={false}
+                        allowDecimals={false}
+                        tick={{ fill: 'var(--subtle)', fontSize: 11 }}
+                      />
+                      <Tooltip
+                        cursor={false}
+                        offset={14}
+                        {...CHART_TOOLTIP_MOTION}
+                        content={
+                          <BoardRechartsTooltip
+                            formatLabel={formatFreshnessTooltipLabel}
+                            formatValue={formatCardCountValue}
+                          />
+                        }
+                      />
+                      <Bar
+                        dataKey="count"
+                        name="可见卡片"
+                        fill={CHART_PALETTE_SEQUENCE[1]}
+                        maxBarSize={34}
+                        isAnimationActive={false}
+                        shape={
+                          <SpotlightBarShape
+                            color={CHART_PALETTE_SEQUENCE[1]}
+                            hoveredIndex={freshnessHoveredIndex}
+                          />
+                        }
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+
+                <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-subtle">
+                  <span>活跃 80-100% · 温和 50-79%</span>
+                  <span>衰减 20-49% · 沉睡 &lt;20%</span>
+                </div>
+              </div>
+
+              {/* Card 3: Persistent Context Quota Gauges (MEMORY.md & USER.md) */}
+              <div
+                className={[
+                  'flex flex-col justify-between gap-3 rounded-[var(--r-card)] border bg-card p-4 shadow-[var(--shadow-card)]',
+                  quotaAlert ? 'border-amber-border/80' : 'border-border',
+                ].join(' ')}
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="m-0 flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+                      <RiDatabase2Line className="size-3.5 text-primary" aria-hidden="true" />
+                      <span>常驻上下文配额</span>
+                    </h3>
+                    <StatusPill tone="moss" size="xs" mono>
+                      索引覆盖率 {budgets.cache_hit_pct.toFixed(1)}%
+                    </StatusPill>
+                  </div>
+
+                  {/* MEMORY.md Gauge */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-mono font-semibold text-foreground">MEMORY.md</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {budgets.memory_chars.toLocaleString()} / {budgets.memory_max.toLocaleString()}
+                        </span>
+                        <StatusPill tone={quotaPillTone(memPct)} size="xs" mono>
+                          {memPct}%
+                        </StatusPill>
+                      </div>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-secondary">
+                      <div
+                        className={[
+                          'h-full w-full origin-left rounded-full transition-transform duration-300',
+                          quotaBarColorClass(memPct, 'bg-primary'),
+                        ].join(' ')}
+                        style={{ transform: `scaleX(${memPct / 100})` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* USER.md Gauge */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-mono font-semibold text-foreground">USER.md</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {budgets.user_chars.toLocaleString()} / {budgets.user_max.toLocaleString()}
+                        </span>
+                        <StatusPill tone={quotaPillTone(userPct)} size="xs" mono>
+                          {userPct}%
+                        </StatusPill>
+                      </div>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-secondary">
+                      <div
+                        className={[
+                          'h-full w-full origin-left rounded-full transition-transform duration-300',
+                          quotaBarColorClass(userPct, 'bg-moss'),
+                        ].join(' ')}
+                        style={{ transform: `scaleX(${userPct / 100})` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Half-life + 1-click PopConfirm Compact Memory Action */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-subtle">
+                    <RiTimeLine className="size-3" aria-hidden="true" />
+                    <span>半衰期</span>
+                    <strong className="font-mono font-semibold text-foreground tabular-nums">
+                      {budgets.half_life_days} 天
+                    </strong>
+                  </span>
+
+                  <PopConfirm
+                    align="end"
+                    title="让分身压缩整理常驻记忆？"
+                    description={`将向 ${botName} 派发整理任务，合并重复条目、归档过时上下文并控制 MEMORY.md / USER.md 字符预算，绝不丢失关键决策。`}
+                    confirmLabel="开始整理"
+                    confirmingLabel="派发中…"
+                    onConfirm={handleCompactMemory}
+                    trigger={
+                      <button
+                        type="button"
+                        data-slot="compact-memory-btn"
+                        className={[
+                          'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2.5 text-[11.5px] font-semibold transition-colors',
+                          quotaAlert
+                            ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
+                            : 'border border-border bg-surface-stage text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                        ].join(' ')}
+                      >
+                        <RiSparkling2Line className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>让分身压缩整理</span>
+                      </button>
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Error / Shimmer / Empty / Responsive Card Masonry Waterfall */}
       {error ? (
-        <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink">
+        <div
+          role="alert"
+          className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-4 text-xs text-crimson-ink"
+        >
           <div className="font-semibold">记忆图谱加载失败</div>
           <p className="mt-1 mb-0 opacity-90">{error}</p>
+          <button
+            type="button"
+            onClick={() => void fetchMemory()}
+            className="mt-3 inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-crimson-border bg-card px-2.5 text-xs font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
+          >
+            <RiRefreshLine className="size-3.5" aria-hidden="true" />
+            <span>重试</span>
+          </button>
         </div>
       ) : loading && (!data || !scopeMatches) ? (
         <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
@@ -331,16 +773,14 @@ export function MemoryMasonry({
             清空搜索关键词或切回「全部」分类以查看 {botName} 的长期记忆。
           </p>
           {(scope !== 'owner' || category !== '全部' || query.trim() !== '') && onResetFilters && (
-            <MossTooltip content="重置筛选">
-              <button
-                type="button"
-                aria-label="重置筛选"
-                onClick={onResetFilters}
-                className="mt-4 inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <RiCloseLine className="size-3.5" aria-hidden="true" />
-              </button>
-            </MossTooltip>
+            <button
+              type="button"
+              onClick={onResetFilters}
+              className="mt-4 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card-soft px-3 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiCloseLine className="size-3.5" aria-hidden="true" />
+              <span>重置筛选</span>
+            </button>
           )}
         </div>
       ) : (
@@ -432,7 +872,7 @@ export function MemoryMasonry({
                   </div>
                 </div>
 
-                {/* Formatted Markdown Preview Excerpt (compact on small screens, zero overlap with footer) */}
+                {/* Formatted Markdown Preview Excerpt */}
                 {card.body && (() => {
                   const isLong = card.body.length > 140 || card.body.split('\n').length > 4
                   return (
@@ -490,7 +930,7 @@ export function MemoryMasonry({
         </div>
       )}
 
-      {/* Wide Markdown Reader & Editor DetailSheet (auto-expands to split width in split mode) */}
+      {/* Wide Markdown Reader & Editor DetailSheet */}
       <DetailSheet
         open={selectedCard !== null}
         onOpenChange={(open) => {
@@ -544,38 +984,9 @@ export function MemoryMasonry({
           )
         }
         description={
-          selectedCard ? (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground">
-              <span className="font-medium text-foreground/85">{selectedCard.category}</span>
-              <span aria-hidden="true" className="text-border-control">
-                ·
-              </span>
-              <MossTooltip content="点击复制文档路径">
-                <button
-                  type="button"
-                  onClick={() => copyPath(selectedCard.rel_path)}
-                  className="inline-flex max-w-[220px] cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
-                >
-                  <span className="truncate">{selectedCard.rel_path}</span>
-                  <RiFileCopyLine className="size-3 shrink-0 opacity-70" aria-hidden="true" />
-                </button>
-              </MossTooltip>
-              <span aria-hidden="true" className="text-border-control">
-                ·
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
-                <span>{formatUpdatedAt(selectedCard.updated_at)}</span>
-              </span>
-              <span aria-hidden="true" className="text-border-control">
-                ·
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
-                <span>鲜活度 {Math.round(selectedCard.freshness_pct)}%</span>
-              </span>
-            </div>
-          ) : undefined
+          selectedCard
+            ? `${scopeBadgeMeta(selectedCard.scope).label} · ${selectedCard.category}`
+            : undefined
         }
         headerExtra={
           selectedEditable ? (
@@ -623,46 +1034,108 @@ export function MemoryMasonry({
           )
         }
       >
-        {selectedCard && !isCardLocked(selectedCard) && (
-          <div className="space-y-4">
-            {selectedEditable && (
-              <div className="sm:hidden">
-                <AdaptiveTabSwitch
-                  size="sm"
-                  variant="segmented"
-                  label="文档视图模式"
-                  items={MARKDOWN_MODE_ITEMS}
-                  value={editorMode}
-                  onChange={setEditorMode}
-                />
-              </div>
-            )}
+        {selectedCard && !isCardLocked(selectedCard) && (() => {
+          const scopeMeta = scopeBadgeMeta(selectedCard.scope)
+          const selectedFreshPct = Math.min(100, Math.max(0, Math.round(selectedCard.freshness_pct)))
+          return (
+            <div className="space-y-4">
+              {/* Structured Visual Header Metadata Strip */}
+              <div
+                data-slot="memory-sheet-meta"
+                className="space-y-2.5 rounded-[var(--r-control)] border border-border bg-card p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <StatusPill tone={scopeMeta.tone} size="xs">
+                      {selectedCard.scope === 'owner' ? (
+                        <RiLock2Line className="size-2.5" aria-hidden="true" />
+                      ) : selectedCard.scope === 'shared' ? (
+                        <RiTeamLine className="size-2.5" aria-hidden="true" />
+                      ) : (
+                        <RiHashtag className="size-2.5" aria-hidden="true" />
+                      )}
+                      <span>{scopeMeta.label}</span>
+                    </StatusPill>
 
-            <MarkdownEditor
-              value={draft}
-              onChange={setDraft}
-              editable={selectedEditable}
-              mode={editorMode}
-              onModeChange={setEditorMode}
-              hideModeBar
-              onSaveShortcut={() => void handleSave()}
-            />
+                    <StatusPill tone="neutral" size="xs">
+                      <RiPriceTag3Line className="size-2.5" aria-hidden="true" />
+                      <span>{selectedCard.category}</span>
+                    </StatusPill>
 
-            {selectedCard.tags.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                <span className="text-[11px] font-medium text-muted-foreground">标签：</span>
-                {selectedCard.tags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="rounded-[4px] border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground"
-                  >
-                    {tag}
+                    <MossTooltip content="点击复制文档路径">
+                      <button
+                        type="button"
+                        onClick={() => copyPath(selectedCard.rel_path)}
+                        className="inline-flex max-w-[240px] cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                      >
+                        <RiFileTextLine className="size-3 shrink-0 text-subtle" aria-hidden="true" />
+                        <span className="truncate">{selectedCard.rel_path}</span>
+                        <RiFileCopyLine className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+                      </button>
+                    </MossTooltip>
+                  </div>
+
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    <RiTimeLine className="size-3 text-subtle" aria-hidden="true" />
+                    <span>更新于 {formatUpdatedAt(selectedCard.updated_at)}</span>
                   </span>
-                ))}
+                </div>
+
+                {/* Freshness Visual Bar + Tags Row */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-2">
+                  <div className="flex min-w-[168px] flex-1 items-center gap-2">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">鲜活度</span>
+                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
+                      <div
+                        className="h-full w-full origin-left rounded-full bg-primary transition-transform duration-300"
+                        style={{ transform: `scaleX(${selectedFreshPct / 100})` }}
+                      />
+                    </div>
+                    <span className="shrink-0 font-mono text-[11px] font-semibold text-foreground tabular-nums">
+                      {selectedFreshPct}%
+                    </span>
+                  </div>
+
+                  {selectedCard.tags.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {selectedCard.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="rounded-[4px] border border-border bg-surface-stage px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-        )}
+
+              {selectedEditable && (
+                <div className="sm:hidden">
+                  <AdaptiveTabSwitch
+                    size="sm"
+                    variant="segmented"
+                    label="文档视图模式"
+                    items={MARKDOWN_MODE_ITEMS}
+                    value={editorMode}
+                    onChange={setEditorMode}
+                  />
+                </div>
+              )}
+
+              <MarkdownEditor
+                value={draft}
+                onChange={setDraft}
+                editable={selectedEditable}
+                mode={editorMode}
+                onModeChange={setEditorMode}
+                hideModeBar
+                onSaveShortcut={() => void handleSave()}
+              />
+            </div>
+          )
+        })()}
       </DetailSheet>
     </div>
   )

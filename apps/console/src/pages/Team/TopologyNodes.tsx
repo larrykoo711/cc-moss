@@ -779,7 +779,6 @@ export const DirectFleetNode = memo(function DirectFleetNode({
 
       <div
         style={headerStyle}
-        title="按住标题栏可整组拖动编队"
         className="moss-fleet-drag-handle flex h-[52px] cursor-grab items-center justify-between gap-2 border-b px-3.5 pt-[2px] active:cursor-grabbing"
       >
         <div className="flex min-w-[112px] flex-1 items-center gap-2">

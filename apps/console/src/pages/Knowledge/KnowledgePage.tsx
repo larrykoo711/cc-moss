@@ -1,28 +1,29 @@
 import {
   RiBookOpenLine,
   RiCloseLine,
-  RiDatabase2Line,
   RiEyeLine,
   RiPriceTag3Line,
   RiShieldKeyholeLine,
   RiUserHeartLine,
 } from '@remixicon/react'
-import { Popover as PopoverPrimitive } from 'radix-ui'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch } from '../../components/PageSearchContext'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
   MossTooltip,
-  StatusPill,
   SwapStage,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
-import type { KnowledgeMemoryResponse, KnowledgePersonaResponse } from '../../lib/types'
+import type {
+  IdentityInfo,
+  KnowledgeMemoryResponse,
+  KnowledgePersonaResponse,
+} from '../../lib/types'
 import { isNonEmptyString, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { MemoryMasonry } from './MemoryMasonry'
 import { PersonaMasonry } from './PersonaMasonry'
@@ -33,110 +34,24 @@ const isKnowledgeTab = isOneOf<KnowledgeTab>(['memory', 'persona'])
 
 export interface KnowledgePageProps {
   botName?: string
+  identity?: IdentityInfo | null
 }
 
-function KnowledgeIndexPopover({
-  budgets,
-}: Readonly<{ budgets: KnowledgeMemoryResponse['budgets'] }>) {
-  const [open, setOpen] = useState(false)
-  const contentRef = useRef<HTMLDivElement>(null)
-
-  const memPct = Math.min(
-    100,
-    Math.round((budgets.memory_chars / Math.max(1, budgets.memory_max)) * 100),
-  )
-  const userPct = Math.min(
-    100,
-    Math.round((budgets.user_chars / Math.max(1, budgets.user_max)) * 100),
-  )
-
-  return (
-    <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
-      <MossTooltip side="bottom" content="索引与记忆配额" disabled={open}>
-        <PopoverPrimitive.Trigger asChild>
-          <button
-            type="button"
-            aria-label={`记忆索引 ${budgets.indexed_docs} 篇，点击查看配额详情`}
-            className="hidden h-8 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-card px-2 font-mono text-[11px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink xl:inline-flex"
-          >
-            <RiDatabase2Line className="size-3.5 text-moss" aria-hidden="true" />
-            <span>{budgets.indexed_docs}</span>
-          </button>
-        </PopoverPrimitive.Trigger>
-      </MossTooltip>
-
-      <PopoverPrimitive.Portal>
-        <PopoverPrimitive.Content
-          ref={contentRef}
-          tabIndex={-1}
-          onOpenAutoFocus={(e) => {
-            e.preventDefault()
-            contentRef.current?.focus({ preventScroll: true })
-          }}
-          align="end"
-          sideOffset={8}
-          className="console-popover-surface z-50 w-68 rounded-[var(--r-panel)] border border-border bg-popover p-3.5 text-popover-foreground shadow-[var(--shadow-md)] outline-none"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-foreground">记忆索引与配额</span>
-            <StatusPill tone="moss" size="xs" mono>
-              命中 {budgets.cache_hit_pct.toFixed(1)}%
-            </StatusPill>
-          </div>
-
-          <div className="mt-3 space-y-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground">已索引文档</span>
-              <span className="font-mono font-semibold text-foreground tabular-nums">
-                {budgets.indexed_docs} 篇
-              </span>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-mono font-medium text-foreground">MEMORY.md</span>
-                <span className="font-mono text-muted-foreground tabular-nums">
-                  {budgets.memory_chars.toLocaleString()} / {budgets.memory_max.toLocaleString()} ({memPct}%)
-                </span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
-                <div
-                  className="h-full w-full origin-left rounded-full bg-primary transition-transform duration-300"
-                  style={{ transform: `scaleX(${memPct / 100})` }}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-mono font-medium text-foreground">USER.md</span>
-                <span className="font-mono text-muted-foreground tabular-nums">
-                  {budgets.user_chars.toLocaleString()} / {budgets.user_max.toLocaleString()} ({userPct}%)
-                </span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
-                <div
-                  className="h-full w-full origin-left rounded-full bg-moss transition-transform duration-300"
-                  style={{ transform: `scaleX(${userPct / 100})` }}
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between border-t border-border pt-2 text-[11px] text-subtle">
-              <span>时间衰减半衰期</span>
-              <span className="font-mono tabular-nums">{budgets.half_life_days} 天</span>
-            </div>
-          </div>
-        </PopoverPrimitive.Content>
-      </PopoverPrimitive.Portal>
-    </PopoverPrimitive.Root>
-  )
-}
-
-export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>) {
+export function KnowledgePage({
+  botName = 'Moss',
+  identity: identityProp,
+}: Readonly<KnowledgePageProps>) {
   const [tab, setTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
     validate: isKnowledgeTab,
   })
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const viewParam = new URLSearchParams(window.location.search).get('view')
+    if (viewParam === 'memory' || viewParam === 'persona') {
+      setTab(viewParam)
+    }
+  }, [setTab])
   const [memoryCount, setMemoryCount] = useState<number>(0)
   const [scope, setScope] = usePersistedState<string>('knowledge.memory.scope', 'owner', {
     validate: isNonEmptyString,
@@ -149,12 +64,27 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
   const [availableChannels, setAvailableChannels] = useState<
     KnowledgeMemoryResponse['available_channels']
   >([])
-  const [budgets, setBudgets] = useState<KnowledgeMemoryResponse['budgets'] | null>(null)
 
+  const [fetchedIdentity, setFetchedIdentity] = useState<IdentityInfo | null>(null)
   const [persona, setPersona] = useState<KnowledgePersonaResponse | null>(null)
   const [personaLoading, setPersonaLoading] = useState<boolean>(true)
   const [personaError, setPersonaError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState<number>(0)
+
+  const loadIdentity = useCallback(
+    async (signal?: AbortSignal) => {
+      if (identityProp !== undefined) return
+      try {
+        const res = await api.getIdentity(signal)
+        if (!signal?.aborted) {
+          setFetchedIdentity(res)
+        }
+      } catch {
+        // Non-fatal: fallback gracefully to botName and identity_drift
+      }
+    },
+    [identityProp],
+  )
 
   const loadPersona = useCallback(async (signal?: AbortSignal) => {
     setPersonaLoading(true)
@@ -177,8 +107,9 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
   useEffect(() => {
     const controller = new AbortController()
     void loadPersona(controller.signal)
+    void loadIdentity(controller.signal)
     return () => controller.abort()
-  }, [loadPersona, refreshTick])
+  }, [loadPersona, loadIdentity, refreshTick])
 
   const handleRefresh = useCallback(() => {
     setRefreshTick((t) => t + 1)
@@ -186,8 +117,8 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
 
   const handleGlobalRefresh = useCallback(async () => {
     setRefreshTick((t) => t + 1)
-    await loadPersona()
-  }, [loadPersona])
+    await Promise.all([loadPersona(), loadIdentity()])
+  }, [loadPersona, loadIdentity])
 
   useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新知识与人格' })
 
@@ -202,9 +133,6 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
       setCategories(meta.categories)
       if (meta.availableChannels.length > 0) {
         setAvailableChannels(meta.availableChannels)
-      }
-      if (meta.budgets) {
-        setBudgets(meta.budgets)
       }
     },
     [],
@@ -248,6 +176,18 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
     [categories],
   )
 
+  const scopeItems: readonly AdaptiveTabItem<string>[] = useMemo(() => {
+    if (availableChannels.length === 0) return []
+    return [
+      { value: 'owner', label: 'Owner', icon: RiEyeLine },
+      ...availableChannels.slice(0, 2).map((ch) => ({
+        value: `channel:${ch.id}`,
+        label: ch.name,
+        icon: RiShieldKeyholeLine,
+      })),
+    ]
+  }, [availableChannels])
+
   const headerCenter = useMemo(
     () => (
       <AdaptiveTabSwitch
@@ -259,7 +199,7 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
         onChange={setTab}
       />
     ),
-    [tabs, tab],
+    [tabs, tab, setTab],
   )
 
   const headerRight = useMemo(
@@ -267,53 +207,35 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
       <div className="flex items-center gap-1.5">
         {tab === 'memory' && (
           <>
-            {availableChannels.length > 0 && (
-              <div
-                role="radiogroup"
-                aria-label="切换记忆检索视角"
-                className="hidden items-center gap-0.5 rounded-[var(--r-control-sm)] border border-border-control/70 bg-secondary p-[2px] md:inline-flex"
-              >
-                <MossTooltip side="bottom" content="Owner 完整视角">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={scope === 'owner'}
-                    onClick={() => setScope('owner')}
-                    className={[
-                      'inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[4px] px-2 text-xs transition-colors',
-                      scope === 'owner'
-                        ? 'bg-primary font-semibold text-primary-foreground shadow-xs'
-                        : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                    ].join(' ')}
-                  >
-                    <RiEyeLine className="size-3.5" aria-hidden="true" />
-                    <span>Owner</span>
-                  </button>
-                </MossTooltip>
-                {availableChannels.slice(0, 2).map((ch) => {
-                  const targetScope = `channel:${ch.id}`
-                  const active = scope === targetScope
-                  return (
-                    <MossTooltip key={ch.id} side="bottom" content={`模拟 ${ch.name} 群聊隔离视角`}>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setScope(targetScope)}
-                        className={[
-                          'inline-flex h-6.5 max-w-[110px] cursor-pointer items-center gap-1 rounded-[4px] px-2 text-xs transition-colors',
-                          active
-                            ? 'bg-moss font-semibold text-primary-foreground shadow-xs'
-                            : 'font-medium text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                        ].join(' ')}
-                      >
-                        <RiShieldKeyholeLine className="size-3 shrink-0" aria-hidden="true" />
-                        <span className="truncate">{ch.name}</span>
-                      </button>
-                    </MossTooltip>
-                  )
-                })}
-              </div>
+            {scopeItems.length > 0 && (
+              <>
+                <div className="hidden w-fit shrink-0 sm:block">
+                  <AdaptiveTabSwitch
+                    size="sm"
+                    variant="segmented"
+                    collapseStrategy="md"
+                    align="end"
+                    label="切换记忆检索视角"
+                    items={scopeItems}
+                    value={scope}
+                    onChange={setScope}
+                    className="w-fit"
+                  />
+                </div>
+                <div className="sm:hidden">
+                  <FacetedFilter
+                    compact="lit"
+                    align="end"
+                    label="检索视角"
+                    ariaLabel="切换记忆检索视角"
+                    value={scope}
+                    allValue="owner"
+                    onChange={setScope}
+                    options={scopeItems.map((it) => ({ value: it.value, label: it.label }))}
+                    icon={<RiEyeLine className="size-3.5 shrink-0" aria-hidden="true" />}
+                  />
+                </div>
+              </>
             )}
 
             <FacetedFilter
@@ -339,15 +261,13 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
                 </button>
               </MossTooltip>
             )}
-
-            {budgets && <KnowledgeIndexPopover budgets={budgets} />}
           </>
         )}
       </div>
     ),
     [
       tab,
-      availableChannels,
+      scopeItems,
       scope,
       setScope,
       category,
@@ -355,7 +275,6 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
       categoryOptions,
       hasMemoryFilters,
       handleResetFilters,
-      budgets,
     ],
   )
 
@@ -367,11 +286,13 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
     contentPadding: 'comfortable',
   })
 
+  const resolvedIdentity = identityProp ?? fetchedIdentity
+
   return (
     <SwapStage activeKey={tab} slot="knowledge-tab-stage">
       {tab === 'memory' ? (
         <MemoryMasonry
-          botName={botName}
+          botName={resolvedIdentity?.name || botName}
           scope={scope}
           category={category}
           query={query}
@@ -382,11 +303,15 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
         />
       ) : (
         <PersonaMasonry
-          botName={botName}
+          botName={resolvedIdentity?.name || botName}
+          identity={resolvedIdentity}
+          identityDrift={persona?.identity_drift ?? null}
           cards={persona?.cards ?? []}
           loading={personaLoading}
           error={personaError}
           onDocSaved={handleRefresh}
+          onPersonaSynced={() => void handleGlobalRefresh()}
+          onRetry={() => void loadPersona()}
         />
       )}
     </SwapStage>

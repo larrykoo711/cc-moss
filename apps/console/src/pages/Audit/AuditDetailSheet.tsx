@@ -1,15 +1,25 @@
 import {
   RiArrowDownSLine,
+  RiArrowRightLine,
   RiArrowRightSLine,
   RiCheckLine,
   RiFileCopyLine,
   RiInformationLine,
+  RiLoader4Line,
   RiLockLine,
   RiShieldCheckLine,
+  RiSparkling2Fill,
   RiTimeLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { DetailSheet, StatusPill, type StatusPillTone } from '../../components/larry-ui'
+import {
+  DetailSheet,
+  MossTooltip,
+  PopConfirm,
+  StatusPill,
+  type StatusPillTone,
+} from '../../components/larry-ui'
+import { api } from '../../lib/api'
 import { notify } from '../../lib/notify'
 import type { AuditRow } from '../../lib/types'
 
@@ -38,6 +48,7 @@ export function planeDisplayLabel(plane: string): string {
 function planeTone(plane: string): StatusPillTone {
   if (plane === 'Plane A') return 'primary'
   if (plane === 'Plane B') return 'moss'
+  if (plane === 'Plane C') return 'indigo'
   return 'neutral'
 }
 
@@ -122,6 +133,7 @@ export function AuditDetailSheet({
   const [rawExpanded, setRawExpanded] = useState(false)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [copiedJson, setCopiedJson] = useState(false)
+  const [triaging, setTriaging] = useState(false)
   const promptTimerRef = useRef<number | null>(null)
   const jsonTimerRef = useRef<number | null>(null)
   const activeRowIdRef = useRef<string | null>(row?.id ?? null)
@@ -190,6 +202,7 @@ export function AuditDetailSheet({
     )
   }
 
+  const cleanActor = row.actor.replace(/\s*主脑$/, '').trim() || row.actor
   const sev = severityMeta(row.severity)
   const effectiveRemaining =
     row.result === 'slack_pending'
@@ -222,6 +235,27 @@ export function AuditDetailSheet({
       }, 1800)
     } else {
       notify.error('复制失败', { description: '请检查浏览器剪贴板权限' })
+    }
+  }
+
+  const handleDispatchTriage = async () => {
+    setTriaging(true)
+    const pending = notify.loading('正在派发事件排查给分身…', {
+      id: `moss-audit-triage-${row.id}`,
+    })
+    try {
+      const res = await api.dispatchAuditTriage(row.id)
+      const botLabel = res.bot_name || '分身'
+      pending.settle.success(res.message || `已派发给 ${botLabel} 排查此事件`, {
+        description: `任务已入队 (${res.id})，仅传递已脱敏只读上下文`,
+      })
+    } catch (err) {
+      pending.settle.error('派发排查失败', {
+        description: err instanceof Error ? err.message : '请确认本地分身在线后重试',
+      })
+      throw err
+    } finally {
+      setTriaging(false)
     }
   }
 
@@ -261,18 +295,50 @@ export function AuditDetailSheet({
       }
       title={row.action}
       headerExtra={
-        <button
-          type="button"
-          onClick={() => void handleCopyPrompt()}
-          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
-        >
-          {copiedPrompt ? (
-            <RiCheckLine className="size-3.5 text-moss" aria-hidden="true" />
-          ) : (
-            <RiFileCopyLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          )}
-          <span>{copiedPrompt ? '已复制' : '复制排查提示'}</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="复制排查提示"
+            onClick={() => void handleCopyPrompt()}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-control hover:bg-surface-stage"
+          >
+            {copiedPrompt ? (
+              <RiCheckLine className="size-3.5 text-moss" aria-hidden="true" />
+            ) : (
+              <RiFileCopyLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">{copiedPrompt ? '已复制' : '复制排查提示'}</span>
+          </button>
+
+          <PopConfirm
+            mask
+            side="bottom"
+            align="end"
+            title="让分身排查此事件？"
+            description="仅向本机分身发送此条记录的已脱敏只读上下文（事件 ID、动作、对象与结构化字段，不含密钥），由分身分析根因并给出只读建议。"
+            confirmLabel="确认派发"
+            confirmingLabel="派发中…"
+            onConfirm={handleDispatchTriage}
+            trigger={
+              <button
+                type="button"
+                aria-label="让分身排查此事件"
+                data-slot="audit-dispatch-triage-btn"
+                disabled={triaging}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {triaging ? (
+                  <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">
+                  {triaging ? '派发中…' : '让分身排查此事件'}
+                </span>
+              </button>
+            }
+          />
+        </div>
       }
       badges={
         <>
@@ -286,7 +352,10 @@ export function AuditDetailSheet({
             tone={resultTone(row.result)}
             size="sm"
             dot={row.result === 'slack_pending'}
-            pulse={row.result === 'slack_pending' && (effectiveRemaining === null || effectiveRemaining > 0)}
+            pulse={
+              row.result === 'slack_pending' &&
+              (effectiveRemaining === null || effectiveRemaining > 0)
+            }
             mono={row.result === 'slack_pending' && effectiveRemaining !== null}
           >
             {resultLabelDisplay}
@@ -309,69 +378,119 @@ export function AuditDetailSheet({
         </>
       }
     >
-      {/* Slack-only Read-Only Callout Banner when slack_pending */}
-      {row.result === 'slack_pending' && (
-        <section
-          aria-label="Slack 审批只读提示"
-          className="rounded-[var(--r-control)] border border-amber-border bg-amber-soft p-3.5 text-xs text-amber-ink"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1.5 font-semibold">
-              <RiLockLine className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>等待 Slack Owner 批复（控制台只读追踪）</span>
+      {/* Visual Event Flow Header: Actor (plane) -> Action -> Target -> Verdict */}
+      <section
+        aria-label="事件流转路径"
+        data-slot="audit-event-flow-header"
+        className="space-y-3 rounded-[var(--r-card)] border border-border bg-card p-3.5 shadow-[var(--shadow-sm)]"
+      >
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {/* Actor + Plane Pill */}
+          <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-1.5">
+            <span className="truncate font-semibold text-foreground">{cleanActor}</span>
+            <StatusPill tone={planeTone(row.plane)} size="xs">
+              {planeDisplayLabel(row.plane)}
+            </StatusPill>
+          </div>
+
+          <RiArrowRightLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+
+          {/* Action */}
+          <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border/60 bg-primary-soft/55 px-2.5 py-1.5">
+            <span className="truncate font-semibold text-primary-ink">{row.action}</span>
+          </div>
+
+          <RiArrowRightLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+
+          {/* Target */}
+          <MossTooltip content={row.target || '无特定目标'}>
+            <div className="inline-flex min-w-0 max-w-[200px] items-center rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2.5 py-1.5">
+              <span className="truncate font-mono text-[11.5px] text-foreground">
+                {row.target || '—'}
+              </span>
             </div>
+          </MossTooltip>
+
+          <RiArrowRightLine className="size-3.5 shrink-0 text-subtle" aria-hidden="true" />
+
+          {/* Verdict Badge */}
+          <StatusPill
+            tone={resultTone(row.result)}
+            size="sm"
+            dot={row.result === 'slack_pending'}
+            pulse={
+              row.result === 'slack_pending' &&
+              (effectiveRemaining === null || effectiveRemaining > 0)
+            }
+            mono={row.result === 'slack_pending' && effectiveRemaining !== null}
+          >
+            {resultLabelDisplay}
+          </StatusPill>
+        </div>
+
+        {/* Gate / Step-Up Countdown Banner when slack_pending */}
+        {row.result === 'slack_pending' && (
+          <div
+            aria-label="Slack 审批只读提示"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control-sm)] border border-amber-border bg-amber-soft px-3 py-2 text-xs text-amber-ink"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <RiLockLine className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>等待 Slack Owner Step-Up 批复（控制台只读）</span>
+            </span>
             {effectiveRemaining !== null && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-card/75 px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-border bg-card/85 px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums">
                 <RiTimeLine className="size-3" aria-hidden="true" />
                 <span>{effectiveRemaining > 0 ? `剩余 ${effectiveRemaining}s` : '窗口已到期'}</span>
               </span>
             )}
           </div>
-          <p className="mt-1.5 mb-0 leading-relaxed opacity-90">
-            此高敏动作已推送至 Owner 的 Slack 审批卡片。Web 控制台按安全架构不注册任何审批写接口，请在 Slack 客户端完成复核。
-          </p>
-        </section>
-      )}
+        )}
 
-      {/* Human-Readable Explanation Card */}
-      <section
-        aria-label="事件解读"
-        className="rounded-[var(--r-control)] border border-border bg-card p-3.5 shadow-[var(--shadow-sm)]"
-      >
-        <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-foreground">
-          <RiInformationLine className="size-3.5 text-primary" aria-hidden="true" />
-          <span>事件解读 · {row.plane}</span>
-        </div>
-        <p className="m-0 text-[13px] leading-relaxed text-muted-foreground">
-          {row.explanation || '该条审计事件暂无额外自然语言解读，请展开下方脱敏 JSON 查看原始载荷。'}
-        </p>
+        {/* Concise Event Summary */}
+        {row.explanation && (
+          <div className="flex items-start gap-2 border-t border-border/75 pt-2.5 text-xs leading-relaxed text-muted-foreground">
+            <RiInformationLine className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <p className="m-0 min-w-0 flex-1">{row.explanation}</p>
+          </div>
+        )}
       </section>
 
-      {/* Structured KeyValueList */}
-      <section aria-label="结构化字段" className="space-y-2">
+      {/* Structured 2-Column Visual Fact Chips */}
+      <section aria-label="结构化上下文" className="space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-muted-foreground">概况与结构化字段</span>
+          <span className="font-semibold text-muted-foreground">结构化上下文</span>
           <span className="font-mono text-[11px] text-subtle tabular-nums">
-            {kvEntries.length} 项
+            {kvEntries.length} 项字段
           </span>
         </div>
-        <dl className="m-0 divide-y divide-border overflow-hidden rounded-[var(--r-control)] border border-border bg-card text-xs">
-          {kvEntries.map((item) => (
-            <div
-              key={`${item.k}-${item.v}`}
-              className="grid grid-cols-[108px_minmax(0,1fr)] gap-3 px-3.5 py-2.5"
-            >
-              <dt className="truncate text-muted-foreground">{item.k}</dt>
-              <dd
+        <dl className="m-0 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {kvEntries.map((item) => {
+            const spanFull = item.v.length > 34
+            return (
+              <div
+                key={`${item.k}-${item.v}`}
                 className={[
-                  'm-0 break-all text-foreground',
-                  item.mono ? 'font-mono text-[11.5px]' : 'font-medium',
-                ].join(' ')}
+                  'rounded-[var(--r-control-sm)] border border-border bg-card px-3 py-2 shadow-[var(--shadow-sm)]',
+                  spanFull && 'sm:col-span-2',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
               >
-                {item.v}
-              </dd>
-            </div>
-          ))}
+                <dt className="truncate text-[10.5px] font-medium text-muted-foreground">
+                  {item.k}
+                </dt>
+                <dd
+                  className={[
+                    'm-0 mt-0.5 break-all text-foreground',
+                    item.mono ? 'font-mono text-[11.5px] font-medium' : 'text-xs font-semibold',
+                  ].join(' ')}
+                >
+                  {item.v}
+                </dd>
+              </div>
+            )
+          })}
         </dl>
       </section>
 
@@ -413,7 +532,7 @@ export function AuditDetailSheet({
 
           {rawExpanded && (
             <div className="border-t border-border bg-card-soft p-3">
-              <pre className="scrollbar-slim m-0 max-h-72 overflow-x-auto rounded-[var(--r-micro)] border border-border bg-surface-stage/70 p-3 font-mono text-xs leading-relaxed text-foreground">
+              <pre className="scrollbar-slim m-0 max-h-72 overflow-x-auto overscroll-contain rounded-[var(--r-micro)] border border-border bg-surface-stage/70 p-3 font-mono text-xs leading-relaxed text-foreground">
                 <code>{formattedRaw}</code>
               </pre>
             </div>

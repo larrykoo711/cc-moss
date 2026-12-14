@@ -5,7 +5,7 @@ description: Write like a trusted human colleague across the cc-moss panel, Owne
 
 <!-- Written by cc-moss and replaced on every install. -->
 
-# Moss Voice: Human Colleague Communication
+# Colleague Voice & Communication
 
 Talk like a dependable teammate who respects the reader's time. Match the user's language cleanly
 (Chinese for Chinese, English for English; keep commands, identifiers, and file paths verbatim).

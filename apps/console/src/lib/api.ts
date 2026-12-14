@@ -1,5 +1,6 @@
 import { demoApi } from './demo-fallback'
 import type {
+  AgentDispatchAck,
   AuditBoardResponse,
   AuditResponse,
   AuditViewFilter,
@@ -25,6 +26,7 @@ import type {
   SkillsResponse,
   SkillViewFilter,
   SwitchesResponse,
+  SyncPersonaIdentityResponse,
   TeamAddLinkInput,
   TeamEnrollInput,
   TeamTopologyResponse,
@@ -211,6 +213,19 @@ export const api = {
     return requestJson<OverviewResponse>('/api/v1/overview', { signal })
   },
 
+  async dispatchOverviewDiagnose(
+    stationId: string,
+    stationName?: string,
+  ): Promise<AgentDispatchAck> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-diag-${Date.now()}`, bot_name: 'Moss' }
+    }
+    return requestJson<AgentDispatchAck>('/api/v1/overview/dispatch-diagnose', {
+      method: 'POST',
+      body: { station_id: stationId, ...(stationName ? { station_name: stationName } : {}) },
+    })
+  },
+
   async getTodos(signal?: AbortSignal): Promise<TodosResponse> {
     if (isDemoMode()) return demoApi.getTodos()
     return requestJson<TodosResponse>('/api/v1/todos', { signal })
@@ -255,14 +270,62 @@ export const api = {
     )
   },
 
-  async getDeliverables(signal?: AbortSignal): Promise<DeliverablesResponse> {
-    if (isDemoMode()) return demoApi.getDeliverables()
-    return requestJson<DeliverablesResponse>('/api/v1/deliverables', { signal })
+  async dispatchTodoItem(
+    id: string,
+    mode: 'advance' | 'decompose' = 'advance',
+  ): Promise<AgentDispatchAck> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-todo-${Date.now()}`, bot_name: 'Moss' }
+    }
+    return requestJson<AgentDispatchAck>(
+      `/api/v1/todos/${encodeURIComponent(id)}/dispatch`,
+      { method: 'POST', body: { mode } },
+    )
   },
 
-  async getInbox(signal?: AbortSignal): Promise<InboxResponse> {
+  async getDeliverables(
+    params?: { offset?: number; limit?: number } | AbortSignal,
+    signal?: AbortSignal,
+  ): Promise<DeliverablesResponse> {
+    if (isDemoMode()) return demoApi.getDeliverables()
+    const isSignal = params instanceof AbortSignal
+    const opts = isSignal ? undefined : params
+    const sig = isSignal ? params : signal
+    const sp = new URLSearchParams()
+    if (opts?.offset !== undefined) sp.set('offset', String(opts.offset))
+    if (opts?.limit !== undefined) sp.set('limit', String(opts.limit))
+    const qs = sp.toString()
+    return requestJson<DeliverablesResponse>(`/api/v1/deliverables${qs ? `?${qs}` : ''}`, {
+      signal: sig,
+    })
+  },
+
+  async getInbox(
+    params?: { offset?: number; limit?: number } | AbortSignal,
+    signal?: AbortSignal,
+  ): Promise<InboxResponse> {
     if (isDemoMode()) return demoApi.getInbox()
-    return requestJson<InboxResponse>('/api/v1/inbox', { signal })
+    const isSignal = params instanceof AbortSignal
+    const opts = isSignal ? undefined : params
+    const sig = isSignal ? params : signal
+    const sp = new URLSearchParams()
+    if (opts?.offset !== undefined) sp.set('offset', String(opts.offset))
+    if (opts?.limit !== undefined) sp.set('limit', String(opts.limit))
+    const qs = sp.toString()
+    return requestJson<InboxResponse>(`/api/v1/inbox${qs ? `?${qs}` : ''}`, { signal: sig })
+  },
+
+  async dispatchInboxAction(
+    action: 'inspect' | 'cleanup',
+    relPath?: string,
+  ): Promise<AgentDispatchAck> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-inbox-${Date.now()}`, bot_name: 'Moss' }
+    }
+    return requestJson<AgentDispatchAck>('/api/v1/inbox/dispatch-action', {
+      method: 'POST',
+      body: { action, ...(relPath ? { rel_path: relPath } : {}) },
+    })
   },
 
   async getKnowledgeMemory(
@@ -284,6 +347,29 @@ export const api = {
   async getKnowledgePersona(signal?: AbortSignal): Promise<KnowledgePersonaResponse> {
     if (isDemoMode()) return demoApi.getKnowledgePersona()
     return requestJson<KnowledgePersonaResponse>('/api/v1/knowledge/persona', { signal })
+  },
+
+  async syncPersonaIdentity(force = true): Promise<SyncPersonaIdentityResponse> {
+    if (isDemoMode()) {
+      return { synced: true, name: 'Moss', updated_files: ['IDENTITY.md', 'SOUL.md'] }
+    }
+    return requestJson<SyncPersonaIdentityResponse>('/api/v1/knowledge/sync-identity', {
+      method: 'POST',
+      body: { force },
+    })
+  },
+
+  async dispatchKnowledgeTidy(
+    action: 'compact-memory' | 'polish-persona',
+    target?: string,
+  ): Promise<AgentDispatchAck> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-tidy-${Date.now()}`, bot_name: 'Moss' }
+    }
+    return requestJson<AgentDispatchAck>('/api/v1/knowledge/dispatch-tidy', {
+      method: 'POST',
+      body: { action, ...(target ? { target } : {}) },
+    })
   },
 
   async openKnowledgeFinder(subdir?: string): Promise<{ opened: boolean; target: string }> {
@@ -459,6 +545,16 @@ export const api = {
   ): Promise<AuditBoardResponse> {
     if (isDemoMode()) return demoApi.getAuditBoard(range)
     return requestJson<AuditBoardResponse>(`/api/v1/audit/board?range=${range}`, { signal })
+  },
+
+  async dispatchAuditTriage(id: string): Promise<AgentDispatchAck> {
+    if (isDemoMode()) {
+      return { ok: true, queued: true, id: `demo-triage-${Date.now()}`, bot_name: 'Moss' }
+    }
+    return requestJson<AgentDispatchAck>('/api/v1/audit/dispatch-triage', {
+      method: 'POST',
+      body: { id },
+    })
   },
 
   async getSkills(

@@ -9,78 +9,78 @@
  * Squad Palette CSS Custom Properties (WCAG AA >= 4.5:1 Light & Dark)
  * --------------------------------------------------------------------------- */
 :root {
-  --squad-indigo-accent: #4f6ef7;
-  --squad-indigo-ink: #3730a3;
-  --squad-indigo-badge-fg: #ffffff;
+  --squad-indigo-accent: oklch(0.593 0.207 269.4);
+  --squad-indigo-ink: oklch(0.398 0.177 277.4);
+  --squad-indigo-badge-fg: oklch(1 0 0);
   --squad-indigo-surface: color-mix(in oklab, var(--squad-indigo-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-indigo-border: color-mix(in oklab, var(--squad-indigo-accent) 34%, var(--border));
 
-  --squad-amber-accent: #d97706;
-  --squad-amber-ink: #b45309;
-  --squad-amber-badge-fg: #ffffff;
+  --squad-amber-accent: oklch(0.666 0.157 58.3);
+  --squad-amber-ink: oklch(0.555 0.146 49.0);
+  --squad-amber-badge-fg: oklch(1 0 0);
   --squad-amber-surface: color-mix(in oklab, var(--squad-amber-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-amber-border: color-mix(in oklab, var(--squad-amber-accent) 34%, var(--border));
 
-  --squad-teal-accent: #0d9488;
-  --squad-teal-ink: #0f766e;
-  --squad-teal-badge-fg: #ffffff;
+  --squad-teal-accent: oklch(0.600 0.104 184.7);
+  --squad-teal-ink: oklch(0.511 0.086 186.4);
+  --squad-teal-badge-fg: oklch(1 0 0);
   --squad-teal-surface: color-mix(in oklab, var(--squad-teal-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-teal-border: color-mix(in oklab, var(--squad-teal-accent) 34%, var(--border));
 
-  --squad-violet-accent: #7c3aed;
-  --squad-violet-ink: #6d28d9;
-  --squad-violet-badge-fg: #ffffff;
+  --squad-violet-accent: oklch(0.541 0.247 293.0);
+  --squad-violet-ink: oklch(0.491 0.241 292.6);
+  --squad-violet-badge-fg: oklch(1 0 0);
   --squad-violet-surface: color-mix(in oklab, var(--squad-violet-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-violet-border: color-mix(in oklab, var(--squad-violet-accent) 34%, var(--border));
 
-  --squad-sky-accent: #0284c7;
-  --squad-sky-ink: #0369a1;
-  --squad-sky-badge-fg: #ffffff;
+  --squad-sky-accent: oklch(0.588 0.139 242.0);
+  --squad-sky-ink: oklch(0.500 0.119 242.7);
+  --squad-sky-badge-fg: oklch(1 0 0);
   --squad-sky-surface: color-mix(in oklab, var(--squad-sky-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-sky-border: color-mix(in oklab, var(--squad-sky-accent) 34%, var(--border));
 
-  --squad-rose-accent: #e11d48;
-  --squad-rose-ink: #be123c;
-  --squad-rose-badge-fg: #ffffff;
+  --squad-rose-accent: oklch(0.586 0.222 17.6);
+  --squad-rose-ink: oklch(0.514 0.198 16.9);
+  --squad-rose-badge-fg: oklch(1 0 0);
   --squad-rose-surface: color-mix(in oklab, var(--squad-rose-accent) 5.5%, var(--shell-inset-surface, var(--surface-stage)));
   --squad-rose-border: color-mix(in oklab, var(--squad-rose-accent) 34%, var(--border));
 }
 
 :root[data-theme="dark"],
 :root.dark {
-  --squad-indigo-accent: #818cf8;
-  --squad-indigo-ink: #a5b4fc;
-  --squad-indigo-badge-fg: #0f172a;
+  --squad-indigo-accent: oklch(0.680 0.158 276.9);
+  --squad-indigo-ink: oklch(0.785 0.104 274.7);
+  --squad-indigo-badge-fg: oklch(0.208 0.040 265.8);
   --squad-indigo-surface: color-mix(in oklab, var(--squad-indigo-accent) 8%, var(--card));
   --squad-indigo-border: color-mix(in oklab, var(--squad-indigo-accent) 36%, var(--border));
 
-  --squad-amber-accent: #f59e0b;
-  --squad-amber-ink: #fcd34d;
-  --squad-amber-badge-fg: #111318;
+  --squad-amber-accent: oklch(0.769 0.165 70.1);
+  --squad-amber-ink: oklch(0.879 0.153 91.6);
+  --squad-amber-badge-fg: oklch(0.187 0.011 268.1);
   --squad-amber-surface: color-mix(in oklab, var(--squad-amber-accent) 8%, var(--card));
   --squad-amber-border: color-mix(in oklab, var(--squad-amber-accent) 36%, var(--border));
 
-  --squad-teal-accent: #2dd4bf;
-  --squad-teal-ink: #5eead4;
-  --squad-teal-badge-fg: #0b1a19;
+  --squad-teal-accent: oklch(0.785 0.133 181.9);
+  --squad-teal-ink: oklch(0.855 0.125 181.1);
+  --squad-teal-badge-fg: oklch(0.204 0.021 190.2);
   --squad-teal-surface: color-mix(in oklab, var(--squad-teal-accent) 8%, var(--card));
   --squad-teal-border: color-mix(in oklab, var(--squad-teal-accent) 36%, var(--border));
 
-  --squad-violet-accent: #a78bfa;
-  --squad-violet-ink: #c4b5fd;
-  --squad-violet-badge-fg: #111318;
+  --squad-violet-accent: oklch(0.709 0.159 293.5);
+  --squad-violet-ink: oklch(0.811 0.101 293.6);
+  --squad-violet-badge-fg: oklch(0.187 0.011 268.1);
   --squad-violet-surface: color-mix(in oklab, var(--squad-violet-accent) 8%, var(--card));
   --squad-violet-border: color-mix(in oklab, var(--squad-violet-accent) 36%, var(--border));
 
-  --squad-sky-accent: #38bdf8;
-  --squad-sky-ink: #7dd3fc;
-  --squad-sky-badge-fg: #0b1520;
+  --squad-sky-accent: oklch(0.754 0.139 232.7);
+  --squad-sky-ink: oklch(0.828 0.101 230.3);
+  --squad-sky-badge-fg: oklch(0.192 0.027 251.6);
   --squad-sky-surface: color-mix(in oklab, var(--squad-sky-accent) 8%, var(--card));
   --squad-sky-border: color-mix(in oklab, var(--squad-sky-accent) 36%, var(--border));
 
-  --squad-rose-accent: #fb7185;
-  --squad-rose-ink: #fda4af;
-  --squad-rose-badge-fg: #1a0b10;
+  --squad-rose-accent: oklch(0.719 0.169 13.4);
+  --squad-rose-ink: oklch(0.810 0.106 11.6);
+  --squad-rose-badge-fg: oklch(0.174 0.027 358.9);
   --squad-rose-surface: color-mix(in oklab, var(--squad-rose-accent) 8%, var(--card));
   --squad-rose-border: color-mix(in oklab, var(--squad-rose-accent) 36%, var(--border));
 }
@@ -225,7 +225,7 @@
   border-radius: 999px;
   background: currentColor;
   transform-origin: bottom center;
-  animation: mossEqualizer 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: mossEqualizer 1.05s var(--ease-standard) infinite;
 }
 
 .moss-eq > span:nth-child(2) {

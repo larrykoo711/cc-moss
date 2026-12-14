@@ -174,9 +174,9 @@ for (const filePath of walk(srcDir)) {
   }
 
   if (filePath.endsWith('.tsx')) {
-    // Rule 3: zero native title= on <button or <a elements
+    // Rule 3: zero native title= on <button or <a elements (ignore JS comparisons like `title === ...`)
     for (const found of findJsxOpeningTags(text, ['button', 'a'])) {
-      if (/(?:^|\s)title\s*=/.test(found.attrs)) {
+      if (/(?:^|\s)title\s*=(?!=)/.test(found.attrs)) {
         const lineNo = lineNumberAt(text, found.start)
         violations.push(
           `${rel}:${lineNo}: native "title=" attribute on <${found.tag}> (use aria-label instead)`,

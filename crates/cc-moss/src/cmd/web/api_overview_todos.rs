@@ -8,9 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use moss_core::ask::Store as AskStore;
-use moss_core::brain::{Brain, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS};
+use moss_core::brain::{Brain, BrainStatus, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS};
 use moss_core::config::Config;
-use moss_core::moss::act::read_audit_entries;
+use moss_core::moss::act::{append_audit, audit_path, read_audit_entries};
 use moss_core::moss::{chat, inbox};
 use moss_core::proactive::{read_patrol_status, read_workers_status};
 use moss_core::registry::Registry;
@@ -166,6 +166,99 @@ fn parse_identity_name(home: &Path) -> Option<String> {
     None
 }
 
+/// Compute real FTS5 index coverage percentage (`0.0..=100.0`) from `BrainStatus`
+/// (`indexed_docs` vs total scannable Markdown docs across all brain pillars).
+/// Returns `0.0` when empty or unindexed.
+pub(crate) fn compute_index_coverage_pct(home: &Path, bs: Option<&BrainStatus>) -> f64 {
+    let Some(s) = bs else {
+        return 0.0;
+    };
+    let has_memory_md = usize::from(
+        std::fs::symlink_metadata(home.join("MEMORY.md")).is_ok_and(|m| m.file_type().is_file()),
+    );
+    let scannable = s.persona_count
+        + has_memory_md
+        + s.role_count
+        + s.decision_count
+        + s.journal_count
+        + s.thread_count
+        + s.memory_count
+        + s.kb_count
+        + s.contact_count
+        + s.channel_count;
+    if scannable == 0 || s.indexed_docs == 0 {
+        return 0.0;
+    }
+    let ratio = (s.indexed_docs.min(scannable) as f64) / (scannable as f64);
+    ((ratio * 1000.0).round() / 10.0).clamp(0.0, 100.0)
+}
+
+/// Safely enqueue a `"web-console"` prompt into `moss-kube`'s inbox, append a matching
+/// `chat` transcript entry, and record a sanitized `audit.jsonl` line.
+///
+/// SECURITY INVARIANT: ALWAYS sets `from = "web-console"`, NEVER `chat::FROM_YOU`,
+/// and NEVER writes `user-say.txt`, so Web Console dispatches can never forge
+/// `--because` destructive consent or bypass Slack Owner Step-Up approval.
+pub(crate) fn enqueue_web_console_dispatch(
+    ctx: &WebContext,
+    dispatch_text: String,
+    audit_action: &str,
+    audit_args: &[String],
+    summary_msg: &str,
+) -> std::result::Result<(String, String), WebResponse> {
+    let home = ctx.moss_home();
+    if let Err(e) = store_dir::ensure_private_dir(&home) {
+        return Err(ctx.json_error(
+            500,
+            "home_unavailable",
+            &format!("无法访问 Moss 工作区：{e:#}"),
+        ));
+    }
+
+    let now = now_ms();
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: "web-console".to_string(),
+        text: dispatch_text.clone(),
+        ..inbox::Message::default()
+    };
+
+    if let Err(e) = chat::append(
+        &home,
+        &chat::Line::message(&message.id, &message.at, "web-console", &dispatch_text),
+    ) {
+        return Err(ctx.json_error(500, "chat_write_failed", &format!("记录派单失败：{e:#}")));
+    }
+    if let Err(e) = inbox::put(&home, &message) {
+        let err_str = format!("{e}");
+        let _ = chat::append(
+            &home,
+            &chat::Line::state(&message.id, &message.at, "failed", Some(&err_str)),
+        );
+        return Err(ctx.json_error(
+            500,
+            "inbox_write_failed",
+            &format!("投递给 Moss 失败：{e:#}"),
+        ));
+    }
+
+    let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, None);
+    let audit_line = json!({
+        "schema": 1,
+        "at": message.at,
+        "by": "web-console",
+        "action": audit_action,
+        "args": audit_args,
+        "outcome": "done",
+        "message": summary_msg,
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    Ok((message.id, bot_name))
+}
+
 // ---------------------------------------------------------------- 01 Overview
 
 /// `GET /api/v1/overview`
@@ -241,7 +334,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         .round()
         .clamp(0.0, 100.0) as u32;
     let indexed_docs = brain_status.as_ref().map(|b| b.indexed_docs).unwrap_or(0);
-    let cache_hit_pct = if indexed_docs > 0 { 91.4 } else { 0.0 };
+    let cache_hit_pct = compute_index_coverage_pct(&home, brain_status.as_ref());
 
     // 6. Audit & Deliverables
     let audit_entries = read_audit_entries(&ctx.state_dir, 200);
@@ -574,12 +667,22 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         })
         .collect();
 
-    // 12. 7-day trend & 24h rhythm
+    // 12. 7-day trend, 24h rhythm, and real 7-day KPI spark arrays
     let trend_7d = build_trend_7d(now, &todos, &audit_entries);
     let rhythm_24h: Vec<u32> = patrol_status
         .as_ref()
         .map(|p| p.hourly_activity.to_vec())
         .unwrap_or_else(|| vec![0; 24]);
+    let (clones_spark, todos_spark, pending_spark, memory_spark) = build_overview_sparks(
+        now,
+        &todos,
+        &audit_entries,
+        &rhythm_24h,
+        slack_pending_total,
+        &home,
+        indexed_docs,
+        cache_hit_pct,
+    );
 
     let step_up_badge = match earliest_step_up_sec {
         Some(sec) => format!("{sec}s"),
@@ -613,26 +716,14 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
                 },
                 "meta_left": format!("在线 {}（{} Agy · {} Claude）", live_slots.len(), agy_count, claude_count),
                 "meta_right": format!("在忙 {} · 温池 {}", busy_slots.len(), warm_pool_count),
-                "spark": if active_clones_total == 0 {
-                    vec![0, 0, 0, 0, 0, 0, 0]
-                } else {
-                    vec![
-                        active_clones_total.saturating_sub(1),
-                        active_clones_total,
-                        active_clones_total.saturating_sub(1),
-                        active_clones_total,
-                        active_clones_total,
-                        active_clones_total,
-                        active_clones_total,
-                    ]
-                },
+                "spark": clones_spark,
             },
             "todos_doing": {
                 "value": todo_counts.doing,
                 "badge": "看板",
                 "meta_left": format!("待过目 {} · 已交差 {}", todo_counts.review, todo_counts.done),
                 "meta_right": format!("共 {} 项", todo_counts.total),
-                "spark": [todo_counts.backlog, todo_counts.doing, todo_counts.review, todo_counts.done, todo_counts.doing, todo_counts.doing, todo_counts.doing],
+                "spark": todos_spark,
             },
             "slack_pending": {
                 "value": slack_pending_total,
@@ -644,19 +735,22 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
                 "earliest_step_up_sec": earliest_step_up_sec,
                 "meta_left": if slack_enabled { "仅在 Slack 审批" } else { "未接入 Slack" },
                 "meta_right": if slack_enabled { pending_right } else { "桌面端 › 设置".to_string() },
-                "spark": [0, 0, 0, 0, 0, slack_pending_total, slack_pending_total],
+                "spark": pending_spark,
             },
             "memory_health": {
                 "cache_hit_pct": cache_hit_pct,
                 "badge": if patrol_health == "ok" { "巡检正常" } else { "配额告警" },
                 "memory_pct": memory_pct,
                 "user_pct": user_pct,
-                "spark": if indexed_docs == 0 {
-                    vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-                } else {
-                    vec![84.0, 86.0, 88.0, 89.0, 90.0, 91.0, cache_hit_pct]
-                },
+                "spark": memory_spark,
             },
+        },
+        "todo_counts": {
+            "backlog": todo_counts.backlog,
+            "doing": todo_counts.doing,
+            "review": todo_counts.review,
+            "done": todo_counts.done,
+            "total": todo_counts.total,
         },
         "signals": signals,
         "hubs": {
@@ -671,6 +765,234 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         "recent_audit": recent_audit,
         "recent_deliverables": recent_deliverables,
     }))
+}
+
+/// Build 4 real 7-day sparkline arrays derived directly from `audit.jsonl`, `todos`,
+/// `rhythm_24h`, and actual brain document timestamps (zero synthetic magic numbers).
+#[allow(clippy::too_many_arguments)]
+fn build_overview_sparks(
+    now: i64,
+    todos: &[moss_core::todos::TodoItem],
+    audits: &[moss_core::moss::act::AuditEntry],
+    rhythm_24h: &[u32],
+    slack_pending_total: usize,
+    home: &Path,
+    indexed_docs: usize,
+    cache_hit_pct: f64,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<f64>) {
+    let day_ms: i64 = 86_400_000;
+    let is_blocked_or_pending = |outcome: &str| {
+        matches!(
+            outcome.to_ascii_lowercase().as_str(),
+            "refused" | "denied" | "blocked" | "failed" | "pending" | "slack_pending"
+        )
+    };
+
+    let mut clones_spark = Vec::with_capacity(7);
+    let mut todos_spark = Vec::with_capacity(7);
+    let mut pending_spark = Vec::with_capacity(7);
+
+    for offset in (0..7).rev() {
+        let ts = now - offset * day_ms;
+        let iso = rfc3339(ts);
+        let date_key = iso.get(..10).unwrap_or("");
+
+        let day_audits = audits.iter().filter(|a| a.at.starts_with(date_key)).count();
+        let day_todos = todos
+            .iter()
+            .filter(|t| {
+                t.created_at.starts_with(date_key)
+                    || t.updated_at.starts_with(date_key)
+                    || t.completed_at
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(date_key))
+            })
+            .count();
+        let mut day_pending = audits
+            .iter()
+            .filter(|a| a.at.starts_with(date_key) && is_blocked_or_pending(&a.outcome))
+            .count();
+        if offset == 0 && slack_pending_total > day_pending {
+            day_pending = slack_pending_total;
+        }
+
+        clones_spark.push(day_audits);
+        todos_spark.push(day_todos);
+        pending_spark.push(day_pending);
+    }
+
+    // If 7-day audit history is empty but 24h patrol rhythm recorded live activity,
+    // fold the 24 hourly bins into 7 chronological windows so the chart reflects real rhythm.
+    if clones_spark.iter().all(|&v| v == 0) && rhythm_24h.iter().any(|&v| v > 0) {
+        let ranges = [
+            (0, 3),
+            (3, 6),
+            (6, 10),
+            (10, 13),
+            (13, 17),
+            (17, 20),
+            (20, 24),
+        ];
+        clones_spark = ranges
+            .iter()
+            .map(|&(start, end)| {
+                rhythm_24h
+                    .get(start..end.min(rhythm_24h.len()))
+                    .map(|slice| slice.iter().map(|&v| v as usize).sum())
+                    .unwrap_or(0)
+            })
+            .collect();
+    }
+
+    let memory_spark = build_memory_coverage_spark_7d(now, home, indexed_docs, cache_hit_pct);
+    (clones_spark, todos_spark, pending_spark, memory_spark)
+}
+
+fn build_memory_coverage_spark_7d(
+    now: i64,
+    home: &Path,
+    indexed_docs: usize,
+    cache_hit_pct: f64,
+) -> Vec<f64> {
+    if indexed_docs == 0 || cache_hit_pct <= 0.0 {
+        return vec![0.0; 7];
+    }
+    let mut doc_mtimes_ms: Vec<i64> = Vec::new();
+    for top in ["IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md"] {
+        if let Ok(m) = std::fs::symlink_metadata(home.join(top)) {
+            if m.file_type().is_file() {
+                let ms = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(now);
+                doc_mtimes_ms.push(ms);
+            }
+        }
+    }
+    for dir_name in [
+        "roles",
+        "channels",
+        "decisions",
+        "journal",
+        "memory",
+        "knowledge",
+        "contacts",
+    ] {
+        let dir = home.join(dir_name);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".md") || name.starts_with('.') {
+                    continue;
+                }
+                if let Ok(m) = std::fs::symlink_metadata(entry.path()) {
+                    if m.file_type().is_file() {
+                        let ms = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(now);
+                        doc_mtimes_ms.push(ms);
+                    }
+                }
+            }
+        }
+    }
+    let total = doc_mtimes_ms.len();
+    if total == 0 {
+        return vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, cache_hit_pct];
+    }
+
+    let day_ms: i64 = 86_400_000;
+    let mut out = Vec::with_capacity(7);
+    for offset in (0..7).rev() {
+        if offset == 0 {
+            out.push(cache_hit_pct);
+            continue;
+        }
+        let cutoff = now - offset * day_ms;
+        let present = doc_mtimes_ms.iter().filter(|&&t| t <= cutoff).count();
+        let pct = ((present as f64 / total as f64) * cache_hit_pct * 10.0).round() / 10.0;
+        out.push(pct.clamp(0.0, cache_hit_pct));
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchDiagnoseBody {
+    station_id: String,
+    #[serde(default)]
+    station_name: Option<String>,
+}
+
+/// `POST /api/v1/overview/dispatch-diagnose`: enqueue a read-only station diagnostic
+/// request to `moss-kube` with `from: "web-console"`.
+pub fn handle_overview_dispatch_diagnose(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchDiagnoseBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    let station_id = input.station_id.trim();
+    let canonical_name = match station_id {
+        "slack" => "Slack 通道",
+        "plane-a" => "主对话 (Plane A)",
+        "plane-b" => "群聊隔离池 (Plane B)",
+        "plane-c" => "工作会话 (Plane C)",
+        "patrol" => "定时巡检",
+        _ => {
+            return ctx.json_error(
+                400,
+                "invalid_station",
+                "station_id 仅支持 slack、plane-a、plane-b、plane-c 或 patrol",
+            );
+        }
+    };
+    let display_name = input
+        .station_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control))
+        .unwrap_or(canonical_name);
+
+    let check_hint = match station_id {
+        "slack" => "检查 `cc-moss slack status --json`、Socket Mode 连接态、文件权限范围与最近错误日志。",
+        "plane-a" => "检查主对话健康度、待处理 Step-Up / 技能提案、以及本机 `cc-moss moss status`。",
+        "plane-b" => "检查群聊隔离温池状态、频道绑定配置与近期隔离审计记录。",
+        "plane-c" => "检查活跃工作会话（`SESSIONS.md` / `cc-moss ls --json`），定位卡住或异常会话（只读 `moss act inspect`）。",
+        _ => "检查最近一次巡检结果、配额状态、静默窗口与未完成定时任务。",
+    };
+
+    let dispatch_text = format!(
+        "[控制台只读诊断请求]\nOwner 从 Web 控制台对站点 `{station_id}`（{display_name}）发起了只读健康诊断。\n\
+         请执行只读排查（不要修改配置或执行破坏性操作）：\n\
+         - {check_hint}\n\
+         - 完成后在 Slack 私信给出 3 行以内的结论、根因与建议下一步。"
+    );
+    let summary_msg = format!("已派发站点诊断：{display_name} ({station_id})");
+
+    match enqueue_web_console_dispatch(
+        ctx,
+        dispatch_text,
+        "dispatch_overview_diagnose",
+        &[station_id.to_string()],
+        &summary_msg,
+    ) {
+        Ok((id, bot_name)) => ctx.json_status(
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "id": id,
+                "bot_name": bot_name,
+                "station_id": station_id,
+                "message": format!("已向 {bot_name} 派发「{display_name}」只读诊断任务，请在 Slack 私信查看结果。"),
+            }),
+        ),
+        Err(resp) => resp,
+    }
 }
 
 pub(crate) fn build_trend_7d(
@@ -924,6 +1246,112 @@ pub fn handle_todos_move(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct DispatchTodoItemBody {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// `POST /api/v1/todos/:id/dispatch`: look up an existing Todo server-side by `id` and
+/// enqueue a safe `"web-console"` prompt to `moss-kube` to either advance or decompose it.
+pub fn handle_todo_item_dispatch(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    let input: DispatchTodoItemBody = if body.is_empty() {
+        DispatchTodoItemBody::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+    let mode = input
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("advance");
+    if !matches!(mode, "advance" | "decompose") {
+        return ctx.json_error(400, "invalid_mode", "mode 仅支持 `advance` 或 `decompose`");
+    }
+
+    let store = TodoStore::new(ctx.moss_home());
+    let todo = match store.get(id) {
+        Ok(Some(item)) => item,
+        Ok(None) => return ctx.json_error(404, "not_found", &format!("todo `{id}` not found")),
+        Err(e) => return ctx.json_error(400, "invalid_todo_id", &format!("{e:#}")),
+    };
+
+    let tok = ctx.current_token_snapshot();
+    let safe_title = scrub_secrets(&todo.title, &tok);
+    let safe_desc = scrub_secrets(&todo.description, &tok);
+    let steps_summary = if todo.steps.is_empty() {
+        "（暂无子步骤）".to_string()
+    } else {
+        todo.steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mark = if s.done { "x" } else { " " };
+                format!("{}. [{}] {}", i + 1, mark, scrub_secrets(&s.text, &tok))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let (mode_label, instruction) = match mode {
+        "decompose" => (
+            "拆解子步骤",
+            "请将该任务拆解为清晰可执行的小步骤与验收点，使用 `cc-moss todo` 更新子步骤与描述，并在 Slack 私信简洁同步拆解方案（先不执行破坏性操作）。",
+        ),
+        _ => (
+            "推进执行",
+            "请结合当前看板上下文立即推进此任务（若为耗时开发/排查可按规范委派同事会话），同步更新 `cc-moss todo` 进度并在 Slack 私信汇报关键进展。",
+        ),
+    };
+
+    let dispatch_text = format!(
+        "[控制台看板任务派发 · {mode_label}]\n\
+         - 任务 ID：`{}`\n\
+         - 标题：{}\n\
+         - 优先级：{} · 当前列：{}\n\
+         - 说明：{}\n\
+         - 子步骤：\n{}\n\n\
+         {instruction}",
+        todo.id,
+        safe_title,
+        todo.priority.as_str(),
+        todo.column.as_str(),
+        if safe_desc.is_empty() {
+            "（无）"
+        } else {
+            safe_desc.as_str()
+        },
+        steps_summary
+    );
+    let summary_msg = format!("已派发看板任务 {}（{mode_label}）", todo.id);
+
+    match enqueue_web_console_dispatch(
+        ctx,
+        dispatch_text,
+        "dispatch_todo_item",
+        &[todo.id.clone(), mode.to_string()],
+        &summary_msg,
+    ) {
+        Ok((msg_id, bot_name)) => ctx.json_status(
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "id": msg_id,
+                "todo_id": todo.id,
+                "mode": mode,
+                "bot_name": bot_name,
+                "message": format!("已向 {bot_name} 派发任务「{safe_title}」（{mode_label}），请在 Slack 私信查看进展。"),
+            }),
+        ),
+        Err(resp) => resp,
+    }
+}
+
 /// `DELETE /api/v1/todos/:id`
 pub fn handle_todos_delete(ctx: &WebContext, id: &str) -> WebResponse {
     let store = TodoStore::new(ctx.moss_home());
@@ -940,6 +1368,7 @@ struct DeliverableEntry {
     id: String,
     filename: String,
     rel_path: String,
+    abs_path: Option<PathBuf>,
     kind: String,
     channel: String,
     summary: String,
@@ -972,8 +1401,9 @@ fn collect_deliverables(home: &Path, web_token: &str) -> Vec<DeliverableEntry> {
                 .unwrap_or(&entry.rel_path)
                 .to_string();
             seen_paths.insert(rel.clone());
-            let size_bytes = verify_outbox_file_path(home, &entry.rel_path)
-                .ok()
+            let abs_path = verify_outbox_file_path(home, &entry.rel_path).ok();
+            let size_bytes = abs_path
+                .as_deref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -997,6 +1427,7 @@ fn collect_deliverables(home: &Path, web_token: &str) -> Vec<DeliverableEntry> {
                 id: entry.id,
                 filename: entry.filename,
                 rel_path: rel,
+                abs_path,
                 kind,
                 channel,
                 summary: scrub_secrets(summary_raw, web_token),
@@ -1025,6 +1456,7 @@ fn collect_deliverables(home: &Path, web_token: &str) -> Vec<DeliverableEntry> {
             id: format!("file-{}", rel.replace('/', "_")),
             filename,
             rel_path: rel,
+            abs_path: Some(path),
             kind,
             channel: "Outbox".to_string(),
             summary: "本地交付产物".to_string(),
@@ -1053,13 +1485,154 @@ fn infer_deliverable_kind(filename: &str, has_canvas: bool) -> String {
     }
 }
 
-/// `GET /api/v1/deliverables`
-pub fn handle_deliverables(ctx: &WebContext) -> WebResponse {
+fn parse_pagination(query: &str, total: usize) -> (usize, usize, usize, bool) {
+    let offset = url_query_param(query, "offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let requested_limit = url_query_param(query, "limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|l| l.clamp(1, 500));
+    let start = offset.min(total);
+    let end = match requested_limit {
+        Some(lim) => start.saturating_add(lim).min(total),
+        None => total,
+    };
+    let effective_limit = requested_limit.unwrap_or(total);
+    let has_more = end < total;
+    (start, end, effective_limit, has_more)
+}
+
+const IMAGE_PROBE_MAX_BYTES: u64 = 64 * 1024;
+
+/// Fast, header-only image dimension prober (reads at most 64 KiB via `O_NOFOLLOW`, zero
+/// external image-decoding crates). Supports PNG, GIF, WebP (VP8/VP8L/VP8X), and JPEG (SOF).
+pub(crate) fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    file.take(IMAGE_PROBE_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_image_dimensions(&buf)
+}
+
+/// Pure header-only parser for PNG, GIF, WebP (VP8/VP8L/VP8X), and JPEG SOF dimensions.
+pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // 1. PNG: 8-byte signature + IHDR chunk (4 len + 4 "IHDR" + 4 width + 4 height)
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // 2. GIF87a / GIF89a: 6-byte magic + 2-byte LE width + 2-byte LE height
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // 3. WebP (RIFF....WEBP + VP8 / VP8L / VP8X)
+    if bytes.len() >= 25 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8 " if bytes.len() >= 30 => {
+                if bytes[23..26] == [0x9D, 0x01, 0x2A] {
+                    let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                    let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+            }
+            b"VP8L" if bytes.len() >= 25 => {
+                if bytes[20] == 0x2F {
+                    let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                    let w = (bits & 0x3FFF) + 1;
+                    let h = ((bits >> 14) & 0x3FFF) + 1;
+                    return Some((w, h));
+                }
+            }
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = 1
+                    + ((bytes[24] as u32) | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let h = 1
+                    + ((bytes[27] as u32) | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                return Some((w, h));
+            }
+            _ => {}
+        }
+    }
+
+    // 4. JPEG: scan markers starting after SOI (0xFF 0xD8) for SOF0..SOF15
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            // EOI / SOS end header scanning
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            // Standalone markers without length payload
+            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof {
+                if seg_len >= 7 && i + 7 <= bytes.len() {
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+                break;
+            }
+            match i.checked_add(seg_len) {
+                Some(next) if next <= bytes.len() => i = next,
+                _ => break,
+            }
+        }
+    }
+
+    None
+}
+
+/// `GET /api/v1/deliverables[?offset=&limit=]`
+pub fn handle_deliverables(ctx: &WebContext, query: &str) -> WebResponse {
     let tok = ctx.current_token_snapshot();
     let entries = collect_deliverables(&ctx.moss_home(), &tok);
+    let total = entries.len();
+    let (start, end, limit, has_more) = parse_pagination(query, total);
     let items: Vec<Value> = entries
         .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
         .map(|d| {
+            let dims = if d.kind == "image" {
+                d.abs_path.as_deref().and_then(probe_image_dimensions)
+            } else {
+                None
+            };
             let encoded = percent_encode_query(&d.rel_path);
             json!({
                 "id": d.id,
@@ -1069,31 +1642,53 @@ pub fn handle_deliverables(ctx: &WebContext) -> WebResponse {
                 "channel": d.channel,
                 "summary": d.summary,
                 "size_bytes": d.size_bytes,
+                "width": dims.map(|(w, _)| w),
+                "height": dims.map(|(_, h)| h),
                 "created_at": d.created_at,
                 "preview_url": format!("/api/v1/files/media?scope=outbox&path={encoded}"),
                 "download_url": format!("/api/v1/files/media?scope=outbox&path={encoded}&download=1"),
             })
         })
         .collect();
-    ctx.json_ok(json!({ "items": items }))
+    ctx.json_ok(json!({
+        "total": total,
+        "offset": start,
+        "limit": limit,
+        "has_more": has_more,
+        "items": items,
+    }))
 }
 
-/// `GET /api/v1/inbox`
-pub fn handle_inbox(ctx: &WebContext) -> WebResponse {
+/// `GET /api/v1/inbox[?offset=&limit=]`
+pub fn handle_inbox(ctx: &WebContext, query: &str) -> WebResponse {
     let root = media_inbox_dir(&ctx.moss_home());
     let mut files = Vec::new();
     walk_regular_files_no_follow(&root, &root, &mut files);
     files.sort_by_key(|a| std::cmp::Reverse(a.3));
 
-    let mut used_bytes = 0u64;
-    let mut items = Vec::with_capacity(files.len());
-    for (idx, (rel, path, size, mtime_ms)) in files.into_iter().enumerate() {
-        used_bytes = used_bytes.saturating_add(size);
+    let total = files.len();
+    let used_bytes: u64 = files
+        .iter()
+        .fold(0u64, |acc, (_, _, size, _)| acc.saturating_add(*size));
+    let (start, end, limit, has_more) = parse_pagination(query, total);
+
+    let mut items = Vec::with_capacity(end.saturating_sub(start));
+    for (idx, (rel, path, size, mtime_ms)) in files
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
         let filename = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel.clone());
         let mime = mime_for_media_path(&path);
+        let dims = if mime.starts_with("image/") {
+            probe_image_dimensions(&path)
+        } else {
+            None
+        };
         let encoded = percent_encode_query(&rel);
         items.push(json!({
             "id": format!("in-{}", idx + 1),
@@ -1101,6 +1696,8 @@ pub fn handle_inbox(ctx: &WebContext) -> WebResponse {
             "rel_path": rel,
             "mime": mime,
             "size_bytes": size,
+            "width": dims.map(|(w, _)| w),
+            "height": dims.map(|(_, h)| h),
             "received_at": rfc3339(mtime_ms),
             "scope": "owner",
             "preview_url": format!("/api/v1/files/media?scope=inbox&path={encoded}"),
@@ -1110,8 +1707,111 @@ pub fn handle_inbox(ctx: &WebContext) -> WebResponse {
     ctx.json_ok(json!({
         "used_bytes": used_bytes,
         "quota_bytes": INBOUND_CACHE_MAX_BYTES,
+        "total": total,
+        "offset": start,
+        "limit": limit,
+        "has_more": has_more,
         "items": items,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchInboxActionBody {
+    action: String,
+    #[serde(default)]
+    rel_path: Option<String>,
+}
+
+/// `POST /api/v1/inbox/dispatch-action`: enqueue a safe `"web-console"` inbox inspect or
+/// cleanup request to `moss-kube`, strictly validating `rel_path` stays inside `media-inbox/`.
+pub fn handle_inbox_dispatch_action(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: DispatchInboxActionBody = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+    };
+    let action = input.action.trim();
+    if !matches!(action, "inspect" | "cleanup") {
+        return ctx.json_error(
+            400,
+            "invalid_action",
+            "action 仅支持 `inspect` 或 `cleanup`",
+        );
+    }
+
+    let home = ctx.moss_home();
+    let clean_rel = input
+        .rel_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let verified_path = match (action, clean_rel) {
+        ("inspect", None) => {
+            return ctx.json_error(400, "missing_rel_path", "inspect 操作必须指定 rel_path");
+        }
+        (_, Some(rel)) => match verify_inbox_file_path(&home, rel) {
+            Ok(abs) => Some((rel.to_string(), abs)),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let status = if msg.contains("No such file") || msg.contains("missing") {
+                    404
+                } else {
+                    400
+                };
+                return ctx.json_error(status, "invalid_media_path", &msg);
+            }
+        },
+        (_, None) => None,
+    };
+
+    let (dispatch_text, audit_args, summary_msg) = match (action, verified_path) {
+        ("inspect", Some((rel, abs))) => (
+            format!(
+                "[控制台资料箱只读检视请求]\nOwner 从 Web 控制台请求检视入站资料箱文件：`media-inbox/{rel}`\n\
+                 本地路径：`{}`\n\
+                 请以只读方式阅读/识别该文件内容（图片/文档/日志），提炼核心要点并在 Slack 私信简洁回复（不执行任何修改操作）。",
+                abs.display()
+            ),
+            vec!["inspect".to_string(), rel.clone()],
+            format!("已派发资料箱只读检视：media-inbox/{rel}"),
+        ),
+        ("cleanup", Some((rel, _abs))) => (
+            format!(
+                "[控制台资料箱整理建议请求]\nOwner 从 Web 控制台关注入站资料箱文件：`media-inbox/{rel}`。\n\
+                 请先确认该文件是否仍被活跃任务引用；如需清理或归档，请按安全规范在 Slack 私信说明并征求 Owner 确认后再处理。"
+            ),
+            vec!["cleanup".to_string(), rel.clone()],
+            format!("已派发资料箱清理评估：media-inbox/{rel}"),
+        ),
+        _ => (
+            "[控制台资料箱容量整理请求]\nOwner 从 Web 控制台发起了一次 `media-inbox/` 缓存整理检查。\n\
+             请统计当前 `media-inbox/` 中占用较大的过期文件，列出建议清理清单，并在 Slack 私信简洁汇报（涉及删除前先向 Owner 确认）。"
+                .to_string(),
+            vec!["cleanup".to_string()],
+            "已派发资料箱容量整理评估".to_string(),
+        ),
+    };
+
+    match enqueue_web_console_dispatch(
+        ctx,
+        dispatch_text,
+        "dispatch_inbox_action",
+        &audit_args,
+        &summary_msg,
+    ) {
+        Ok((id, bot_name)) => ctx.json_status(
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "id": id,
+                "action": action,
+                "bot_name": bot_name,
+                "message": format!("已向 {bot_name} 派发资料箱任务，请在 Slack 私信查看汇报。"),
+            }),
+        ),
+        Err(resp) => resp,
+    }
 }
 
 /// `GET /api/v1/files/media?scope=outbox|inbox&path=<rel>&download=1`
@@ -1432,5 +2132,109 @@ mod tests {
             !found.iter().any(|(rel, _, _, _)| rel.contains("f10.txt")),
             "depth > MAX_WALK_DEPTH must be pruned: {found:?}"
         );
+    }
+
+    #[test]
+    fn parse_image_dimensions_supports_png_gif_jpeg_and_webp_variants() {
+        // 1. PNG (640x480)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png), Some((640, 480)));
+
+        // 2. GIF89a (320x200)
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&200u16.to_le_bytes());
+        assert_eq!(parse_image_dimensions(&gif), Some((320, 200)));
+
+        // 3. JPEG with APP0 segment followed by SOF0 (1280x720)
+        let mut jpg = vec![0xFF, 0xD8];
+        // APP0 marker + length 6 (2 len + 4 payload)
+        jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F']);
+        // SOF0 marker (0xC0) + length 11 + precision 8 + height 720 + width 1280
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        jpg.extend_from_slice(&720u16.to_be_bytes());
+        jpg.extend_from_slice(&1280u16.to_be_bytes());
+        jpg.extend_from_slice(&[0x03, 0x01, 0x11, 0x00]);
+        assert_eq!(parse_image_dimensions(&jpg), Some((1280, 720)));
+
+        // 4. WebP VP8 (lossy, 800x600)
+        let mut vp8 = vec![0u8; 30];
+        vp8[0..4].copy_from_slice(b"RIFF");
+        vp8[8..12].copy_from_slice(b"WEBP");
+        vp8[12..16].copy_from_slice(b"VP8 ");
+        vp8[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        vp8[26..28].copy_from_slice(&800u16.to_le_bytes());
+        vp8[28..30].copy_from_slice(&600u16.to_le_bytes());
+        assert_eq!(parse_image_dimensions(&vp8), Some((800, 600)));
+
+        // 5. WebP VP8L (lossless, 1024x512 -> stored as (w-1) | ((h-1) << 14))
+        let mut vp8l = vec![0u8; 25];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2F;
+        let packed: u32 = (1024 - 1) | ((512 - 1) << 14);
+        vp8l[21..25].copy_from_slice(&packed.to_le_bytes());
+        assert_eq!(parse_image_dimensions(&vp8l), Some((1024, 512)));
+
+        // 6. WebP VP8X (extended, 1920x1080 -> 24-bit LE minus 1)
+        let mut vp8x = vec![0u8; 30];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        let w_m1: u32 = 1920 - 1;
+        let h_m1: u32 = 1080 - 1;
+        vp8x[24..27].copy_from_slice(&w_m1.to_le_bytes()[..3]);
+        vp8x[27..30].copy_from_slice(&h_m1.to_le_bytes()[..3]);
+        assert_eq!(parse_image_dimensions(&vp8x), Some((1920, 1080)));
+
+        // 7. Truncated / invalid payloads return None safely
+        assert_eq!(parse_image_dimensions(b""), None);
+        assert_eq!(parse_image_dimensions(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(
+            parse_image_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02]),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_index_coverage_pct_is_real_and_zero_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(compute_index_coverage_pct(dir.path(), None), 0.0);
+
+        let empty_status = BrainStatus {
+            schema: 1,
+            home: dir.path().display().to_string(),
+            db_path: dir.path().join("brain.db").display().to_string(),
+            db_size_bytes: 0,
+            indexed_docs: 0,
+            persona_count: 0,
+            role_count: 0,
+            decision_count: 0,
+            journal_count: 0,
+            thread_count: 0,
+            memory_count: 0,
+            kb_count: 0,
+            contact_count: 0,
+            channel_count: 0,
+        };
+        assert_eq!(
+            compute_index_coverage_pct(dir.path(), Some(&empty_status)),
+            0.0
+        );
+
+        let partial = BrainStatus {
+            indexed_docs: 3,
+            persona_count: 3,
+            memory_count: 1,
+            ..empty_status
+        };
+        assert_eq!(compute_index_coverage_pct(dir.path(), Some(&partial)), 75.0);
     }
 }
