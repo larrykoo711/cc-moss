@@ -10,6 +10,7 @@ export * from './MetricSparkCard'
 export * from './AdaptiveTabSwitch'
 export * from './DataTable'
 export * from './Tooltip'
+export * from './MossToaster'
 export * from './SelectMenu'
 export * from './FacetedFilter'
 export * from './MarkdownView'
@@ -17,4 +18,10 @@ export * from './MarkdownEditor'
 export * from './auto-refresh-countdown'
 export * from './swap-stage'
 export * from './view-transition'
-export { HeaderSearch, type SearchScopeOption } from '../../larry-ui/console/launcher-and-search'
+export { SearchTrigger, type SearchTriggerProps } from '../../larry-ui/console/search-input-bar'
+export {
+  createSearchState,
+  type SearchQueryState,
+  type SearchResultItem,
+} from '../../larry-ui/console/search-model'
+export { SpotlightSearch, type SpotlightSearchProps } from '../../larry-ui/console/spotlight-search'

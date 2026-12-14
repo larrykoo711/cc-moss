@@ -1,4 +1,3 @@
-// @larry-ui-source: components/hooks/ime.ts
 /**
  * Framework-free CJK/IME composition keydown guard.
  * Handles both standard `isComposing` (Chromium/Firefox) and legacy `keyCode === 229` (Safari/WebKit).

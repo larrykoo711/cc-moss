@@ -16,8 +16,9 @@ import {
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive, Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
@@ -121,6 +122,7 @@ export function TodosPage({
 
   // Drawers & Create Modal
   const [selectedTodoId, setSelectedTodoId] = useState<string | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
   const [createMode, setCreateMode] = useState<CreateModalMode>('moss')
 
@@ -252,12 +254,46 @@ export function TodosPage({
   }, [loadAll])
 
   const filteredTodos = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
     return todos.filter((t) => {
       if (priorityFilter !== 'ALL' && t.priority !== priorityFilter) return false
       if (onlyWithArtifacts && t.artifact_paths.length === 0) return false
+      if (q) {
+        const hay = `${t.id} ${t.title} ${t.description ?? ''} ${t.source ?? ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
       return true
     })
-  }, [todos, priorityFilter, onlyWithArtifacts])
+  }, [todos, priorityFilter, onlyWithArtifacts, searchQuery])
+
+  const pageSearchItems = useMemo<PageSearchItem[]>(
+    () =>
+      todos.map((todo) => ({
+        id: `todo:${todo.id}`,
+        title: todo.title,
+        subtitle: todo.description || `${COLUMN_LABEL[todo.column]} · ${todo.source ?? '看板'}`,
+        group: 'todos',
+        badge: todo.priority,
+        metaText: todo.id,
+        keywords: [todo.id, todo.priority, COLUMN_LABEL[todo.column], todo.source ?? ''].filter(
+          Boolean,
+        ),
+        icon: <RiKanbanView2 className="size-4" aria-hidden="true" />,
+        onSelect: () => {
+          setSubView('kanban')
+          setSelectedTodoId(todo.id)
+        },
+      })),
+    [todos, setSubView],
+  )
+
+  usePageSearch({
+    placeholder: '搜索任务…',
+    query: searchQuery,
+    onQueryChange: setSearchQuery,
+    items: pageSearchItems,
+    groupLabels: { todos: '任务看板' },
+  })
 
   const selectedTodo = useMemo(
     () => todos.find((t) => t.id === selectedTodoId) ?? null,
@@ -286,7 +322,7 @@ export function TodosPage({
       try {
         const updated = await api.moveTodo(id, targetColumn)
         setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
-        toast.success(`已移至「${COLUMN_LABEL[targetColumn]}」`)
+        notify.success(`已移至「${COLUMN_LABEL[targetColumn]}」`)
       } catch (err) {
         setTodos((curr) =>
           curr.map((t) =>
@@ -299,7 +335,9 @@ export function TodosPage({
               : t,
           ),
         )
-        toast.error(err instanceof Error ? err.message : '移动任务失败，已自动回滚')
+        notify.error('移动任务失败', {
+          description: err instanceof Error ? err.message : '已自动回滚至原列',
+        })
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
         flushDeferredRefresh()
@@ -323,7 +361,9 @@ export function TodosPage({
         setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
       } catch (err) {
         setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps: prevSteps } : t)))
-        toast.error(err instanceof Error ? err.message : '更新子步骤失败')
+        notify.error('更新子步骤失败', {
+          description: err instanceof Error ? err.message : '变更已回滚',
+        })
         throw err
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
@@ -345,7 +385,7 @@ export function TodosPage({
       mutationEpochRef.current += 1
       try {
         await api.deleteTodo(id)
-        toast.success('已删除任务')
+        notify.success('已删除任务')
       } catch (err) {
         setTodos((curr) => {
           if (curr.some((t) => t.id === id)) return curr
@@ -354,7 +394,9 @@ export function TodosPage({
           next.splice(insertAt, 0, prevItem)
           return next
         })
-        toast.error(err instanceof Error ? err.message : '删除任务失败')
+        notify.error('删除任务失败', {
+          description: err instanceof Error ? err.message : '任务已恢复',
+        })
         throw err
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
@@ -371,17 +413,22 @@ export function TodosPage({
     if (createMode === 'moss') {
       const trimmedPrompt = dispatchPrompt.trim()
       if (!trimmedPrompt) {
-        toast.error(`请先告诉 ${botName} 要办什么`)
+        notify.warning(`请先告诉 ${botName} 要办什么`)
         return
       }
       setCreating(true)
+      const pending = notify.loading(`正在派单给 ${botName}…`, { id: 'moss-todo-dispatch' })
       try {
         await api.dispatchTodoToMoss(trimmedPrompt)
         setDispatchPrompt('')
         setCreateOpen(false)
-        toast.success(`已交给 ${botName} 编排，拆解后会实时出现在看板`)
+        pending.settle.success(`已交给 ${botName} 编排`, {
+          description: '拆解后的子任务会实时出现在看板中',
+        })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : `派单给 ${botName} 失败`)
+        pending.settle.error(`派单给 ${botName} 失败`, {
+          description: err instanceof Error ? err.message : '请确认会话在线',
+        })
       } finally {
         setCreating(false)
       }
@@ -390,7 +437,7 @@ export function TodosPage({
 
     const trimmed = title.trim()
     if (!trimmed) {
-      toast.error('请先填写任务标题')
+      notify.warning('请先填写任务标题')
       return
     }
 
@@ -409,9 +456,11 @@ export function TodosPage({
       setTitle('')
       setPriority('P1')
       setCreateOpen(false)
-      toast.success(`已记入待安排：${created.id}`)
+      notify.success('已新建待安排任务', { description: `${created.id} · ${trimmed}` })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '新建任务失败')
+      notify.error('新建任务失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
       setCreating(false)

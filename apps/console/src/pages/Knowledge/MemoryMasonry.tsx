@@ -11,7 +11,7 @@ import {
   RiTimeLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
-import { toast } from 'sonner'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   DetailSheet,
@@ -237,8 +237,8 @@ export function MemoryMasonry({
   const copyPath = (relPath: string) => {
     if (navigator.clipboard) {
       void navigator.clipboard.writeText(relPath).then(
-        () => toast.success(`已复制路径 ${relPath}`),
-        () => toast.error('复制失败'),
+        () => notify.copied('文档路径', relPath),
+        () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
       )
     }
   }
@@ -274,10 +274,12 @@ export function MemoryMasonry({
             }
           : prev,
       )
-      toast.success(`已保存 ${res.rel_path} 并刷新索引`)
+      notify.success('记忆文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
       onDocSaved?.()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存记忆文档失败')
+      notify.error('保存记忆文档失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       setSaving(false)
     }

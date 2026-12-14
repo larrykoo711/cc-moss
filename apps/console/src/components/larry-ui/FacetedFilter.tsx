@@ -67,18 +67,23 @@ export function FacetedFilter<T extends string = string>({
         data-lit={compact === 'lit' && isActive ? 'true' : undefined}
         aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : label)}
         className={[
-          'relative inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border transition-colors',
+          'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
           isActive
-            ? 'border-primary bg-primary px-2 text-xs font-semibold text-primary-foreground shadow-2xs hover:bg-primary-hover'
-            : 'w-8 border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+            ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+            : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
           className,
         ]
           .filter(Boolean)
           .join(' ')}
       >
         {icon ?? <RiFilter3Line className="size-3.5 shrink-0" aria-hidden="true" />}
-        {isActive && selectedOpt && (
-          <span className="max-w-[76px] truncate text-[11px] leading-none">{selectedOpt.label}</span>
+        {isActive && compact !== 'lit' && (
+          <span
+            aria-hidden="true"
+            className="absolute -top-1 -right-1 inline-flex size-3.5 items-center justify-center rounded-full border border-card bg-primary font-mono text-[9px] leading-none font-bold text-primary-foreground"
+          >
+            1
+          </span>
         )}
       </button>
     </PopoverPrimitive.Trigger>
@@ -88,9 +93,9 @@ export function FacetedFilter<T extends string = string>({
         type="button"
         data-slot="faceted-filter-trigger"
         data-active={isActive ? 'true' : undefined}
-        aria-label={ariaLabel ?? `${label}筛选`}
+        aria-label={ariaLabel ?? (isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `${label}筛选`)}
         className={[
-          'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
+          'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium whitespace-nowrap transition-colors',
           isActive
             ? 'border-primary-border bg-primary-soft text-primary-ink hover:border-primary/50'
             : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft/75 hover:text-primary-ink',
@@ -102,19 +107,19 @@ export function FacetedFilter<T extends string = string>({
         {icon ?? <RiFilter3Line className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />}
         <span>{label}</span>
         {isActive && selectedOpt && (
-          <>
-            <span className="h-3.5 w-px bg-primary-border/70" aria-hidden="true" />
-            <span className="inline-flex items-center gap-1 font-semibold text-primary-ink">
-              {selectedOpt.dotColor && (
-                <span
-                  aria-hidden="true"
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: selectedOpt.dotColor }}
-                />
-              )}
-              <span>{selectedOpt.label}</span>
-            </span>
-          </>
+          <span
+            data-slot="faceted-filter-count"
+            className="inline-flex h-4 min-w-4 items-center justify-center gap-1 rounded-[var(--r-micro)] bg-primary px-1 font-mono text-[10px] leading-none font-semibold tabular-nums text-primary-foreground"
+          >
+            {selectedOpt.dotColor && (
+              <span
+                aria-hidden="true"
+                className="size-1.5 rounded-full ring-1 ring-primary-foreground/60"
+                style={{ backgroundColor: selectedOpt.dotColor }}
+              />
+            )}
+            1
+          </span>
         )}
       </button>
     </PopoverPrimitive.Trigger>
@@ -122,17 +127,13 @@ export function FacetedFilter<T extends string = string>({
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
-      {isCompact ? (
-        <MossTooltip
-          side="bottom"
-          content={isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `按${label}筛选`}
-          disabled={open}
-        >
-          {triggerNode}
-        </MossTooltip>
-      ) : (
-        triggerNode
-      )}
+      <MossTooltip
+        side="bottom"
+        content={isActive && selectedOpt ? `${label}：${selectedOpt.label}` : `按${label}筛选`}
+        disabled={open}
+      >
+        {triggerNode}
+      </MossTooltip>
 
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content

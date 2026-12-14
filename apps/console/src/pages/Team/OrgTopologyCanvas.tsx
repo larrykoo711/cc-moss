@@ -25,14 +25,13 @@ import {
   type Node,
 } from '@xyflow/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
   StatusPill,
-  useComposedInput,
   type AdaptiveTabItem,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
@@ -92,6 +91,8 @@ function miniMapNodeColor(node: Node): string {
       const data = node.data as { squadTheme?: { minimapFill?: string } }
       return data.squadTheme?.minimapFill ?? 'color-mix(in oklab, var(--muted-foreground) 12%, var(--card))'
     }
+    case 'subTeamGroup':
+      return 'color-mix(in oklab, var(--muted-foreground) 8%, transparent)'
     case 'orphanPool':
       return 'color-mix(in oklab, var(--amber) 12%, var(--card))'
     case 'slackGroup': {
@@ -187,8 +188,6 @@ function OrgTopologyCanvasInner({
   const [layoutVersion, setLayoutVersion] = useState(0)
   const [viewportReady, setViewportReady] = useState(false)
 
-  const searchInput = useComposedInput(searchQuery, setSearchQuery, { debounceMs: 160 })
-
   const handleQuickEnroll = useCallback(
     (slotId: string) => {
       void onEnroll(slotId)
@@ -268,8 +267,7 @@ function OrgTopologyCanvasInner({
     !showSlackTopics ||
     showColleagues ||
     effectiveSquadFilter !== 'all' ||
-    searchQuery.trim() !== '' ||
-    searchInput.draft.trim() !== ''
+    searchQuery.trim() !== ''
 
   const handleResetTopologyFilters = useCallback(() => {
     setScope('all')
@@ -277,9 +275,8 @@ function OrgTopologyCanvasInner({
     setShowSlackTopics(true)
     setShowColleagues(false)
     setSquadFilter('all')
-    searchInput.clear()
     setSearchQuery('')
-  }, [setScope, setActiveOnly, setShowSlackTopics, setShowColleagues, setSquadFilter, searchInput])
+  }, [setScope, setActiveOnly, setShowSlackTopics, setShowColleagues, setSquadFilter])
 
   const handleToggleSlackTopics = useCallback(() => {
     if (scope === 'local') {
@@ -399,7 +396,7 @@ function OrgTopologyCanvasInner({
     window.requestAnimationFrame(() => {
       void fitView({ padding: 0.16, duration: 280, maxZoom: 1.1 })
     })
-    toast.success('已重新整理拓扑布局')
+    notify.success('已重新整理拓扑布局')
   }, [built.nodes, built.edges, setNodes, setEdges, fitView])
 
   const handleFitView = useCallback(() => {
@@ -423,6 +420,87 @@ function OrgTopologyCanvasInner({
     },
     [built.nodes, fitView],
   )
+
+  const topologySearchItems = useMemo<PageSearchItem[]>(() => {
+    const items: PageSearchItem[] = []
+    for (const s of data.nodes) {
+      items.push({
+        id: `topo-session:${s.slot_id}`,
+        title: s.name || s.slot_id,
+        subtitle: [s.org_role, s.team_group, s.agent].filter(Boolean).join(' · ') || s.slot_id,
+        group: 'sessions',
+        badge: s.busy ? '忙碌' : s.status === 'running' ? '待命' : '离线',
+        keywords: [s.name, s.slot_id, s.org_role ?? '', s.team_group ?? '', s.agent ?? ''].filter(
+          Boolean,
+        ),
+        icon: <RiPulseLine className="size-4" aria-hidden="true" />,
+        onSelect: () => {
+          if (scope === 'slack') setScope('all')
+          if (activeOnly && !isSessionRecentlyActive(s)) setActiveOnly(false)
+          if (effectiveSquadFilter !== 'all') setSquadFilter('all')
+          handleSelectNode(`session:${s.slot_id}`)
+        },
+      })
+    }
+    for (const opt of squadOptions) {
+      if (opt.value === 'all') continue
+      items.push({
+        id: `topo-squad:${opt.value}`,
+        title: opt.label,
+        subtitle: `筛选并聚焦此工作空间编队（${opt.count ?? 0} 个会话）`,
+        group: 'squads',
+        badge: `${opt.count ?? 0} 人`,
+        keywords: [opt.label, opt.value],
+        icon: <RiFolder3Line className="size-4" aria-hidden="true" />,
+        onSelect: () => {
+          if (scope === 'slack') setScope('all')
+          setSquadFilter(opt.value)
+        },
+      })
+    }
+    for (const ch of data.slack_channels) {
+      items.push({
+        id: `topo-channel:${ch.channel_id}`,
+        title: `#${ch.name}`,
+        subtitle: ch.worker_active ? 'Slack 群组 · Worker 活跃' : 'Slack 群组协作节点',
+        group: 'channels',
+        badge: '群组',
+        keywords: [ch.name, ch.channel_id].filter(Boolean),
+        icon: <RiHashtag className="size-4" aria-hidden="true" />,
+        onSelect: () => {
+          if (scope === 'local') setScope('all')
+          if (!showSlackTopics) setShowSlackTopics(true)
+          handleSelectNode(`channel:${ch.channel_id}`)
+        },
+      })
+    }
+    return items
+  }, [
+    data.nodes,
+    data.slack_channels,
+    squadOptions,
+    scope,
+    activeOnly,
+    effectiveSquadFilter,
+    showSlackTopics,
+    setScope,
+    setActiveOnly,
+    setSquadFilter,
+    setShowSlackTopics,
+    handleSelectNode,
+  ])
+
+  usePageSearch({
+    placeholder: '定位会话、编队、群组…',
+    query: searchQuery,
+    onQueryChange: setSearchQuery,
+    items: topologySearchItems,
+    groupLabels: {
+      sessions: '会话节点',
+      squads: '工作空间编队',
+      channels: 'Slack 群组',
+    },
+  })
 
   return (
     <div
@@ -498,7 +576,7 @@ function OrgTopologyCanvasInner({
                   'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
                   showSlackTopics && scope !== 'local'
                     ? 'border-indigo bg-indigo text-primary-foreground shadow-2xs'
-                    : 'border-border bg-card text-muted-foreground opacity-70 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100',
+                    : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-indigo-border hover:bg-indigo-soft/60 hover:text-indigo-ink hover:opacity-100 hover:delay-[90ms]',
                 ].join(' ')}
               >
                 <RiHashtag className="size-3.5" aria-hidden="true" />
@@ -522,7 +600,7 @@ function OrgTopologyCanvasInner({
                   'inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors',
                   showColleagues && scope !== 'local'
                     ? 'border-moss bg-moss text-primary-foreground shadow-2xs'
-                    : 'border-border bg-card text-muted-foreground opacity-70 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100',
+                    : 'border-border bg-card text-muted-foreground opacity-70 delay-0 hover:border-moss-border hover:bg-moss-soft/60 hover:text-moss-ink hover:opacity-100 hover:delay-[90ms]',
                 ].join(' ')}
               >
                 <RiGroupLine className="size-3.5" aria-hidden="true" />
@@ -545,40 +623,30 @@ function OrgTopologyCanvasInner({
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-          <HeaderSearch
-            value={searchInput.draft}
-            onChange={searchInput.setValue}
-            onSubmit={searchInput.commitNow}
-            placeholder="定位会话、角色、群组…"
-            className="min-w-0 flex-1 xl:max-w-[260px]"
-          />
+        <div className="flex shrink-0 items-center justify-end gap-1.5">
+          <MossTooltip content="重置手动拖拽位置并按层级树重新自动排版">
+            <button
+              type="button"
+              aria-label="整理布局"
+              onClick={handleRelayout}
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span>整理布局</span>
+            </button>
+          </MossTooltip>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <MossTooltip content="重置手动拖拽位置并按层级树重新自动排版">
-              <button
-                type="button"
-                aria-label="整理布局"
-                onClick={handleRelayout}
-                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <RiLayoutGridLine className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="hidden xl:inline">整理布局</span>
-              </button>
-            </MossTooltip>
-
-            <MossTooltip content="缩放并居中以完整显示所有节点">
-              <button
-                type="button"
-                aria-label="适应画布"
-                onClick={handleFitView}
-                className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-              >
-                <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="hidden xl:inline">适应画布</span>
-              </button>
-            </MossTooltip>
-          </div>
+          <MossTooltip content="缩放并居中以完整显示所有节点">
+            <button
+              type="button"
+              aria-label="适应画布"
+              onClick={handleFitView}
+              className="inline-flex h-8.5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-stage px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+            >
+              <RiFocus3Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span>适应画布</span>
+            </button>
+          </MossTooltip>
         </div>
       </div>
 
@@ -674,7 +742,10 @@ function OrgTopologyCanvasInner({
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeDragStop={(_event, node) => {
-              if (node.parentId && node.parentId.startsWith('direct-fleet:')) {
+              if (
+                node.parentId &&
+                (node.parentId.startsWith('direct-fleet:') || node.parentId.startsWith('sub-team:'))
+              ) {
                 setNodes((prev) => fitFleetContainerToChildren(prev, node.parentId!))
               }
             }}

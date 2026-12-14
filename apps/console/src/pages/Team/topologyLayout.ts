@@ -154,6 +154,10 @@ export function makeSquadFleetId(normalizedKey: string): string {
   return `direct-fleet:${encodeURIComponent(normalizedKey)}`
 }
 
+export function makeSubTeamGroupId(leaderSlotId: string): string {
+  return `sub-team:${leaderSlotId}`
+}
+
 export function pickSquadTheme(index: number): SquadTheme {
   return SQUAD_THEME_PALETTE[index % SQUAD_THEME_PALETTE.length]!
 }
@@ -168,6 +172,19 @@ export interface DirectFleetNodeData extends Record<string, unknown> {
   leaderCount: number
   busyCount: number
   runningCount: number
+  attentionCount: number
+  interruptedCount: number
+  highlighted: boolean
+  dimmed: boolean
+}
+
+export interface SubTeamGroupNodeData extends Record<string, unknown> {
+  kind: 'subTeamGroup'
+  leaderSlotId: string
+  leaderName: string
+  squadTheme: SquadTheme
+  count: number
+  busyCount: number
   attentionCount: number
   interruptedCount: number
   highlighted: boolean
@@ -216,6 +233,7 @@ export type TopologyNodeData =
   | MossKubeNodeData
   | SessionAgentNodeData
   | DirectFleetNodeData
+  | SubTeamGroupNodeData
   | OrphanPoolNodeData
   | SlackGroupNodeData
   | SlackChannelNodeData
@@ -232,6 +250,7 @@ export const NODE_DIMENSIONS = {
   moss: { width: 280, height: 112 },
   session: { width: 280, height: 158 },
   directFleet: { width: 320, height: 52 },
+  subTeamGroup: { width: 320, height: 30 },
   orphanPool: { width: 320, height: 54 },
   slackGroup: { width: 272, height: 44 },
   slackChannel: { width: 236, height: 96 },
@@ -260,13 +279,20 @@ export interface BuildTopologyGraphOptions {
 }
 
 /**
- * Adaptive 2–4 column grid picker for wrapped org-tree subordinates and squad grids:
- * - 1..4: fits cleanly in 1 balanced row (1, 2, 3, 4)
- * - 5, 6, 9: wraps cleanly into 3 columns (3+2, 3+3, 3+3+3 — no single-card orphan tails)
- * - 7, 8, 10+: caps at 4 columns (4+3, 4+4, 4+4+2...) so horizontal canvas width stays compact
+ * Adaptive column grid picker for wrapped org-tree subordinates and squad grids:
+ * - Multi-squad default (`maxCols = 4`):
+ *   1..4 -> 1 row; 5, 6, 9 -> 3 cols (3+2, 3+3, 3+3+3); 7, 8, 10+ -> 4 cols.
+ * - Solo-squad expanded (`maxCols = 5`):
+ *   1..5 -> 1 row (full horizontal viewport); 6 -> 3 cols (3+3); 7..8 -> 4 cols; 9+ -> 5 cols.
  */
-export function pickAdaptiveGridCols(count: number): number {
+export function pickAdaptiveGridCols(count: number, maxCols: number = 4): number {
   if (count <= 1) return 1
+  if (maxCols >= 5) {
+    if (count <= 5) return count
+    if (count === 6) return 3
+    if (count === 7 || count === 8) return 4
+    return 5
+  }
   if (count === 2) return 2
   if (count === 3) return 3
   if (count === 4) return 4
@@ -280,75 +306,103 @@ export const FLEET_CONTAINER_PAD_X = 26
 export const FLEET_CONTAINER_PAD_BOTTOM = 24
 export const FLEET_CONTAINER_MIN_W = 460
 
+export const SUB_TEAM_HEADER_H = 30
+export const SUB_TEAM_HEADER_GAP = 12
+export const SUB_TEAM_PAD_X = 16
+export const SUB_TEAM_PAD_BOTTOM = 16
+export const SUB_TEAM_ROW_GAP_Y = 24
+
+function resolveNodeDim(node: TopologyNode): { width: number; height: number } {
+  const fallback =
+    node.type === 'subTeamGroup'
+      ? NODE_DIMENSIONS.subTeamGroup
+      : NODE_DIMENSIONS.session
+  return {
+    width: node.width ?? node.initialWidth ?? fallback.width,
+    height: node.height ?? node.initialHeight ?? fallback.height,
+  }
+}
+
 /**
- * Recalculates a `directFleet` container's position & dimensions after a child session card
- * is dragged inside it, shifting child relative offsets cleanly if a card was dragged past
- * the top/left padding so the container always wraps all members with zero clipping.
+ * Recalculates a `directFleet` (or nested `subTeamGroup` + its enclosing `directFleet`)
+ * position & dimensions after a child session card is dragged inside it, shifting child
+ * relative offsets cleanly so containers always wrap all members with zero clipping.
  */
 export function fitFleetContainerToChildren(
   nodes: TopologyNode[],
-  fleetId: string,
+  containerId: string,
 ): TopologyNode[] {
-  const fleet = nodes.find((n) => n.id === fleetId && n.type === 'directFleet')
-  if (!fleet) return nodes
-  const children = nodes.filter((n) => n.parentId === fleetId)
+  const container = nodes.find(
+    (n) => n.id === containerId && (n.type === 'directFleet' || n.type === 'subTeamGroup'),
+  )
+  if (!container) return nodes
+  const children = nodes.filter((n) => n.parentId === containerId)
   if (children.length === 0) return nodes
 
-  const cardW = NODE_DIMENSIONS.session.width
-  const cardH = NODE_DIMENSIONS.session.height
-  const minChildTop = FLEET_CONTAINER_HEADER_H + FLEET_CONTAINER_HEADER_GAP
+  const isSubTeam = container.type === 'subTeamGroup'
+  const padX = isSubTeam ? SUB_TEAM_PAD_X : FLEET_CONTAINER_PAD_X
+  const padBottom = isSubTeam ? SUB_TEAM_PAD_BOTTOM : FLEET_CONTAINER_PAD_BOTTOM
+  const minChildTop = isSubTeam
+    ? SUB_TEAM_HEADER_H + SUB_TEAM_HEADER_GAP
+    : FLEET_CONTAINER_HEADER_H + FLEET_CONTAINER_HEADER_GAP
+  const minW = isSubTeam ? NODE_DIMENSIONS.subTeamGroup.width : FLEET_CONTAINER_MIN_W
 
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
   for (const c of children) {
-    const w = c.width ?? c.initialWidth ?? cardW
-    const h = c.height ?? c.initialHeight ?? cardH
+    const { width: w, height: h } = resolveNodeDim(c)
     minX = Math.min(minX, c.position.x)
     minY = Math.min(minY, c.position.y)
     maxX = Math.max(maxX, c.position.x + w)
     maxY = Math.max(maxY, c.position.y + h)
   }
 
-  const shiftX = minX - FLEET_CONTAINER_PAD_X
+  const shiftX = minX - padX
   const shiftY = minY - minChildTop
   const innerW = maxX - minX
-  const nextW = Math.max(FLEET_CONTAINER_MIN_W, Math.round(innerW + FLEET_CONTAINER_PAD_X * 2))
-  const nextH = Math.round(minChildTop + (maxY - minY) + FLEET_CONTAINER_PAD_BOTTOM)
-  const nextFleetX = Math.round(fleet.position.x + shiftX)
-  const nextFleetY = Math.round(fleet.position.y + shiftY)
+  const nextW = Math.max(minW, Math.round(innerW + padX * 2))
+  const nextH = Math.round(minChildTop + (maxY - minY) + padBottom)
+  const nextContainerX = Math.round(container.position.x + shiftX)
+  const nextContainerY = Math.round(container.position.y + shiftY)
 
   const unchanged =
     shiftX === 0 &&
     shiftY === 0 &&
-    fleet.width === nextW &&
-    fleet.height === nextH
-  if (unchanged) return nodes
+    container.width === nextW &&
+    container.height === nextH
 
-  return nodes.map((n) => {
-    if (n.id === fleetId) {
-      return {
-        ...n,
-        position: { x: nextFleetX, y: nextFleetY },
-        width: nextW,
-        height: nextH,
-        initialWidth: nextW,
-        initialHeight: nextH,
-        style: { ...(n.style ?? {}), width: nextW, height: nextH },
-      }
-    }
-    if (n.parentId === fleetId) {
-      return {
-        ...n,
-        position: {
-          x: Math.round(n.position.x - shiftX),
-          y: Math.round(n.position.y - shiftY),
-        },
-      }
-    }
-    return n
-  })
+  const nextNodes = unchanged
+    ? nodes
+    : nodes.map((n) => {
+        if (n.id === containerId) {
+          return {
+            ...n,
+            position: { x: nextContainerX, y: nextContainerY },
+            width: nextW,
+            height: nextH,
+            initialWidth: nextW,
+            initialHeight: nextH,
+            style: { ...(n.style ?? {}), width: nextW, height: nextH },
+          }
+        }
+        if (n.parentId === containerId) {
+          return {
+            ...n,
+            position: {
+              x: Math.round(n.position.x - shiftX),
+              y: Math.round(n.position.y - shiftY),
+            },
+          }
+        }
+        return n
+      })
+
+  if (isSubTeam && container.parentId) {
+    return fitFleetContainerToChildren(nextNodes, container.parentId)
+  }
+  return nextNodes
 }
 
 export interface BuiltTopologyGraph {
@@ -388,9 +442,9 @@ const SLACK_CARD_GAP_Y = 14
  * 1. Core vertical tree (`Owner -> moss-kube -> managed squads -> orphan pool`) is laid out
  *    first, tracking the true rightmost X (`maxLocalRightX`) across every fleet and orphan container.
  * 2. External Slack collaboration is organized into up to three clean React Flow parent group frames:
- *    - `slack-channels-group` (Slack 群组 / Topics, toggled by `showSlackTopics`, default ON)
- *    - `slack-humans-group` (已关注真人同事, toggled by `showColleagues`, default OFF)
- *    - `slack-agents-group` (已关注 Agent 同事, toggled by `showColleagues`, default OFF)
+ *    - `slack-channels-group` (Slack Topics / channels, toggled by `showSlackTopics`, default ON)
+ *    - `slack-humans-group` (followed human colleagues, toggled by `showColleagues`, default OFF)
+ *    - `slack-agents-group` (followed agent colleagues, toggled by `showColleagues`, default OFF)
  * 3. In combined view, right-wing Slack group frames are placed strictly to the right of
  *    `maxLocalRightX + SLACK_WING_GAP_X` with a horizontal top-corridor edge from `moss-kube`,
  *    guaranteeing ZERO overlap with session fleets or hierarchy edges. When no Slack groups are
@@ -657,10 +711,9 @@ export function buildTopologyGraph({
     const TREE_RANK_GAP_Y = 66
     const TREE_WRAP_GAP_Y = 44
     const TREE_SUBTREE_GAP_X = 44
-    const TREE_MAX_ROW_W = 1280
     const SQUAD_GAP_X = 44
     const SQUAD_GAP_Y = 42
-    const MAX_ROW_WIDTH = 2480
+    const MAX_ROW_WIDTH = 2680
     const cardW = NODE_DIMENSIONS.session.width
     const cardH = NODE_DIMENSIONS.session.height
 
@@ -677,10 +730,50 @@ export function buildTopologyGraph({
       else groupsMap.set(normalizedKey, { displayName, members: [s] })
     }
 
+    const isSoloSquadMode = groupsMap.size === 1
+    const adaptiveMaxCols = isSoloSquadMode ? 5 : 4
+    const TREE_MAX_ROW_W = isSoloSquadMode ? 1650 : 1280
+
+    // Pre-detect tall squads (>= 6 members or internal reporting trees) so peer flat 4-member
+    // squads can fold into balanced 2x2 grids instead of ultra-wide 4x1 ribbons.
+    const tallSquadKeys = new Set<string>()
+    for (const [key, { members: rawMembers }] of groupsMap.entries()) {
+      if (rawMembers.length >= 6) {
+        tallSquadKeys.add(key)
+        continue
+      }
+      const slotSet = new Set(rawMembers.map((m) => m.slot_id))
+      const hasTree = rawMembers.some(
+        (m) =>
+          Boolean(m.parent_slot_id) &&
+          m.parent_slot_id !== m.slot_id &&
+          slotSet.has(m.parent_slot_id!) &&
+          managedSlotSet.has(m.parent_slot_id!),
+      )
+      if (hasTree) tallSquadKeys.add(key)
+    }
+
     interface BuiltSquadPlacement {
       session: TeamSessionNode
       relX: number
       relY: number
+    }
+
+    interface BuiltSubTeamMember {
+      session: TeamSessionNode
+      relX: number
+      relY: number
+    }
+
+    interface BuiltSubTeamGroup {
+      id: string
+      leaderSlotId: string
+      leaderName: string
+      x: number
+      y: number
+      width: number
+      height: number
+      members: BuiltSubTeamMember[]
     }
 
     interface BuiltSquad {
@@ -696,7 +789,8 @@ export function buildTopologyGraph({
       attentionCount: number
       interruptedCount: number
       placements: BuiltSquadPlacement[]
-      wrappedChildRowBySlot: Map<string, number>
+      subTeamGroups: BuiltSubTeamGroup[]
+      subTeamWrappedChildSlots: Set<string>
       internalEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }>
     }
 
@@ -708,6 +802,8 @@ export function buildTopologyGraph({
         const members = sortSessions(rawMembers)
         const squadSlotSet = new Set(members.map((m) => m.slot_id))
         const isSingle = members.length === 1
+        const hasOtherTallSquad =
+          tallSquadKeys.size > (tallSquadKeys.has(normalizedKey) ? 1 : 0)
 
         // Identify in-group hierarchy edges vs cross-squad edges (managed/enrolled parents ONLY, no self-loops)
         const inGroupParent = new Map<string, string>()
@@ -762,18 +858,23 @@ export function buildTopologyGraph({
             attentionCount,
             interruptedCount,
             placements: [{ session: members[0]!, relX: 0, relY: 0 }],
-            wrappedChildRowBySlot: new Map(),
+            subTeamGroups: [],
+            subTeamWrappedChildSlots: new Set<string>(),
             internalEdges,
           }
         }
 
         // 1. Lay out internal pyramid tree(s) with a Smart Wrapped Org-Tree algorithm:
-        //    - Direct leaf subordinates wrap cleanly into 2–4 balanced columns (`pickAdaptiveGridCols`)
-        //      instead of stretching infinitely across a single horizontal line.
+        //    - Direct leaf subordinates fit on 1 row up to `adaptiveMaxCols` (4 multi-squad, 5 solo-squad)
+        //      with direct 1-to-N reporting edges.
+        //    - Whenever direct leaf subordinates wrap onto >= 2 rows (`leafChildren.length > cols`),
+        //      wrap them inside a nested `subTeamGroup` container with ONE single reporting edge from
+        //      leader -> subTeamGroup so zero edges cross row-1 cards.
         //    - Multi-level branch subtrees arrange side-by-side and wrap cleanly if exceeding TREE_MAX_ROW_W.
         //    - Zero overlap guaranteed mathematically by bounding-box composition.
         const treeCoords = new Map<string, { x: number; y: number }>()
-        const wrappedChildRowBySlot = new Map<string, number>()
+        const treeSubTeamGroups: BuiltSubTeamGroup[] = []
+        const subTeamWrappedChildSlots = new Set<string>()
         let treeW = 0
         let treeH = 0
         if (treeMembers.length > 0) {
@@ -793,6 +894,7 @@ export function buildTopologyGraph({
             w: number
             h: number
             coords: Array<{ slotId: string; x: number; y: number }>
+            subTeamGroups: BuiltSubTeamGroup[]
           }
 
           const layoutSubtree = (root: TeamSessionNode): SubtreeBox => {
@@ -801,7 +903,12 @@ export function buildTopologyGraph({
               (c) => !visitedTree.has(c.slot_id),
             )
             if (directChildren.length === 0) {
-              return { w: cardW, h: cardH, coords: [{ slotId: root.slot_id, x: 0, y: 0 }] }
+              return {
+                w: cardW,
+                h: cardH,
+                coords: [{ slotId: root.slot_id, x: 0, y: 0 }],
+                subTeamGroups: [],
+              }
             }
 
             const branchChildren = directChildren.filter(
@@ -815,6 +922,7 @@ export function buildTopologyGraph({
             let branchesW = 0
             let branchesH = 0
             const branchCoords: Array<{ slotId: string; x: number; y: number }> = []
+            const branchSubTeamGroups: BuiltSubTeamGroup[] = []
             if (branchChildren.length > 0) {
               const boxes = branchChildren.map((bc) => layoutSubtree(bc))
               const rows: SubtreeBox[][] = []
@@ -846,6 +954,9 @@ export function buildTopologyGraph({
                   for (const pt of b.coords) {
                     branchCoords.push({ slotId: pt.slotId, x: xCur + pt.x, y: yCur + pt.y })
                   }
+                  for (const stg of b.subTeamGroups) {
+                    branchSubTeamGroups.push({ ...stg, x: xCur + stg.x, y: yCur + stg.y })
+                  }
                   xCur += b.w + TREE_SUBTREE_GAP_X
                   rH = Math.max(rH, b.h)
                 }
@@ -854,52 +965,125 @@ export function buildTopologyGraph({
               branchesH = yCur
             }
 
-            // Layout direct leaf subordinates in a smart 2–4 column wrapped grid
+            // Layout direct leaf subordinates:
+            // - Single row (leafChildren.length <= cols): direct sibling cards under leader
+            // - Multi-row (leafChildren.length > cols): nested `subTeamGroup` wrapper with 1 clean edge
             let leavesW = 0
             let leavesH = 0
             const leafCoords: Array<{ slotId: string; x: number; y: number }> = []
+            let leafSubTeamGroup: BuiltSubTeamGroup | null = null
             if (leafChildren.length > 0) {
-              const cols = pickAdaptiveGridCols(leafChildren.length)
+              const cols = pickAdaptiveGridCols(leafChildren.length, adaptiveMaxCols)
               const totalRows = Math.ceil(leafChildren.length / cols)
-              leavesW = cols * cardW + (cols - 1) * GRID_GAP_X
-              leavesH = totalRows * cardH + (totalRows - 1) * TREE_WRAP_GAP_Y
-              for (let r = 0; r < totalRows; r++) {
-                const rowSlice = leafChildren.slice(r * cols, (r + 1) * cols)
-                const rowW = rowSlice.length * cardW + (rowSlice.length - 1) * GRID_GAP_X
-                const rowStartX = Math.round((leavesW - rowW) / 2)
-                const rowY = r * (cardH + TREE_WRAP_GAP_Y)
-                rowSlice.forEach((child, cIdx) => {
+              if (totalRows >= 2) {
+                const gridW = cols * cardW + (cols - 1) * GRID_GAP_X
+                const gridH = totalRows * cardH + (totalRows - 1) * SUB_TEAM_ROW_GAP_Y
+                const groupW = gridW + SUB_TEAM_PAD_X * 2
+                const groupH = SUB_TEAM_HEADER_H + SUB_TEAM_HEADER_GAP + gridH + SUB_TEAM_PAD_BOTTOM
+                leavesW = groupW
+                leavesH = groupH
+                const groupMembers: BuiltSubTeamMember[] = []
+                for (let r = 0; r < totalRows; r++) {
+                  const rowSlice = leafChildren.slice(r * cols, (r + 1) * cols)
+                  const rowW = rowSlice.length * cardW + (rowSlice.length - 1) * GRID_GAP_X
+                  const rowStartX = Math.round((groupW - rowW) / 2)
+                  const rowY = SUB_TEAM_HEADER_H + SUB_TEAM_HEADER_GAP + r * (cardH + SUB_TEAM_ROW_GAP_Y)
+                  rowSlice.forEach((child, cIdx) => {
+                    visitedTree.add(child.slot_id)
+                    subTeamWrappedChildSlots.add(child.slot_id)
+                    groupMembers.push({
+                      session: child,
+                      relX: rowStartX + cIdx * (cardW + GRID_GAP_X),
+                      relY: rowY,
+                    })
+                  })
+                }
+                leafSubTeamGroup = {
+                  id: makeSubTeamGroupId(root.slot_id),
+                  leaderSlotId: root.slot_id,
+                  leaderName: root.name,
+                  x: 0,
+                  y: 0,
+                  width: groupW,
+                  height: groupH,
+                  members: groupMembers,
+                }
+              } else {
+                leavesW = leafChildren.length * cardW + (leafChildren.length - 1) * GRID_GAP_X
+                leavesH = cardH
+                leafChildren.forEach((child, cIdx) => {
                   visitedTree.add(child.slot_id)
-                  wrappedChildRowBySlot.set(child.slot_id, r)
                   leafCoords.push({
                     slotId: child.slot_id,
-                    x: rowStartX + cIdx * (cardW + GRID_GAP_X),
-                    y: rowY,
+                    x: cIdx * (cardW + GRID_GAP_X),
+                    y: 0,
                   })
                 })
               }
             }
 
-            const totalW = Math.max(cardW, branchesW, leavesW)
+            const hasBranches = branchCoords.length > 0 || branchSubTeamGroups.length > 0
+            const hasLeaves = leafCoords.length > 0 || leafSubTeamGroup !== null
+            const sideBySide =
+              hasBranches && hasLeaves && branchesW + TREE_SUBTREE_GAP_X + leavesW <= TREE_MAX_ROW_W
+
+            const totalW = sideBySide
+              ? Math.max(cardW, branchesW + TREE_SUBTREE_GAP_X + leavesW)
+              : Math.max(cardW, branchesW, leavesW)
             const coords: Array<{ slotId: string; x: number; y: number }> = [
               { slotId: root.slot_id, x: Math.round((totalW - cardW) / 2), y: 0 },
             ]
+            const outSubTeamGroups: BuiltSubTeamGroup[] = []
             let yCursor = cardH + TREE_RANK_GAP_Y
-            if (branchCoords.length > 0) {
-              const bx = Math.round((totalW - branchesW) / 2)
+
+            if (sideBySide) {
+              const combinedW = branchesW + TREE_SUBTREE_GAP_X + leavesW
+              const bx = Math.round((totalW - combinedW) / 2)
+              const lx = bx + branchesW + TREE_SUBTREE_GAP_X
               for (const pt of branchCoords) {
                 coords.push({ slotId: pt.slotId, x: bx + pt.x, y: yCursor + pt.y })
               }
-              yCursor += branchesH + (leafCoords.length > 0 ? TREE_WRAP_GAP_Y : 0)
-            }
-            if (leafCoords.length > 0) {
-              const lx = Math.round((totalW - leavesW) / 2)
+              for (const stg of branchSubTeamGroups) {
+                outSubTeamGroups.push({ ...stg, x: bx + stg.x, y: yCursor + stg.y })
+              }
               for (const pt of leafCoords) {
                 coords.push({ slotId: pt.slotId, x: lx + pt.x, y: yCursor + pt.y })
               }
-              yCursor += leavesH
+              if (leafSubTeamGroup) {
+                outSubTeamGroups.push({
+                  ...leafSubTeamGroup,
+                  x: lx + leafSubTeamGroup.x,
+                  y: yCursor + leafSubTeamGroup.y,
+                })
+              }
+              yCursor += Math.max(branchesH, leavesH)
+            } else {
+              if (hasBranches) {
+                const bx = Math.round((totalW - branchesW) / 2)
+                for (const pt of branchCoords) {
+                  coords.push({ slotId: pt.slotId, x: bx + pt.x, y: yCursor + pt.y })
+                }
+                for (const stg of branchSubTeamGroups) {
+                  outSubTeamGroups.push({ ...stg, x: bx + stg.x, y: yCursor + stg.y })
+                }
+                yCursor += branchesH + (hasLeaves ? TREE_WRAP_GAP_Y : 0)
+              }
+              if (hasLeaves) {
+                const lx = Math.round((totalW - leavesW) / 2)
+                for (const pt of leafCoords) {
+                  coords.push({ slotId: pt.slotId, x: lx + pt.x, y: yCursor + pt.y })
+                }
+                if (leafSubTeamGroup) {
+                  outSubTeamGroups.push({
+                    ...leafSubTeamGroup,
+                    x: lx + leafSubTeamGroup.x,
+                    y: yCursor + leafSubTeamGroup.y,
+                  })
+                }
+                yCursor += leavesH
+              }
             }
-            return { w: totalW, h: yCursor, coords }
+            return { w: totalW, h: yCursor, coords, subTeamGroups: outSubTeamGroups }
           }
 
           const rootBoxes = roots.map((r) => layoutSubtree(r))
@@ -940,6 +1124,9 @@ export function buildTopologyGraph({
               for (const pt of b.coords) {
                 treeCoords.set(pt.slotId, { x: xCur + pt.x, y: yCur + pt.y })
               }
+              for (const stg of b.subTeamGroups) {
+                treeSubTeamGroups.push({ ...stg, x: xCur + stg.x, y: yCur + stg.y })
+              }
               xCur += b.w + TREE_SUBTREE_GAP_X
               rH = Math.max(rH, b.h)
             }
@@ -948,19 +1135,28 @@ export function buildTopologyGraph({
           treeH = Math.max(cardH, yCur)
         }
 
-        // 2. Lay out same-group direct leaf members in a balanced 2–4 column grid below tree(s)
+        // 2. Lay out same-group direct leaf members in a balanced grid below tree(s).
+        //    In multi-squad mode, fold flat 4-member squads into a balanced 2x2 grid when a
+        //    sibling squad is tall (>= 6 members or internal trees) to eliminate skinny ribbons.
         let leafW = 0
         let leafH = 0
         let leafCols = 1
         if (leafMembers.length > 0) {
-          leafCols = pickAdaptiveGridCols(leafMembers.length)
-          if (treeW > 0) {
+          leafCols = pickAdaptiveGridCols(leafMembers.length, adaptiveMaxCols)
+          if (
+            !isSoloSquadMode &&
+            treeMembers.length === 0 &&
+            leafMembers.length === 4 &&
+            hasOtherTallSquad
+          ) {
+            leafCols = 2
+          } else if (treeW > 0) {
             const fitCols = Math.max(
               2,
-              Math.min(4, Math.floor((treeW + GRID_GAP_X) / (cardW + GRID_GAP_X))),
+              Math.min(adaptiveMaxCols, Math.floor((treeW + GRID_GAP_X) / (cardW + GRID_GAP_X))),
             )
             leafCols = Math.min(leafMembers.length, Math.max(leafCols, fitCols))
-            leafCols = Math.min(4, leafCols)
+            leafCols = Math.min(adaptiveMaxCols, leafCols)
           }
           const leafRows = Math.ceil(leafMembers.length / leafCols)
           leafW = leafCols * cardW + (leafCols - 1) * GRID_GAP_X
@@ -980,13 +1176,21 @@ export function buildTopologyGraph({
         const treeStartX = Math.round((boxW - treeW) / 2)
         const treeStartY = FLEET_HEADER_H + FLEET_HEADER_GAP
         for (const tm of treeMembers) {
-          const c = treeCoords.get(tm.slot_id)!
+          if (subTeamWrappedChildSlots.has(tm.slot_id)) continue
+          const c = treeCoords.get(tm.slot_id)
+          if (!c) continue
           placements.push({
             session: tm,
             relX: treeStartX + c.x,
             relY: treeStartY + c.y,
           })
         }
+
+        const subTeamGroups: BuiltSubTeamGroup[] = treeSubTeamGroups.map((stg) => ({
+          ...stg,
+          x: treeStartX + stg.x,
+          y: treeStartY + stg.y,
+        }))
 
         const leafStartY = treeStartY + (treeH > 0 ? treeH + TREE_TO_LEAF_GAP : 0)
         const totalLeafRows = leafMembers.length > 0 ? Math.ceil(leafMembers.length / leafCols) : 0
@@ -1016,7 +1220,8 @@ export function buildTopologyGraph({
           attentionCount,
           interruptedCount,
           placements,
-          wrappedChildRowBySlot,
+          subTeamGroups,
+          subTeamWrappedChildSlots,
           internalEdges,
         }
       })
@@ -1026,189 +1231,387 @@ export function buildTopologyGraph({
         return a.normalizedKey.localeCompare(b.normalizedKey)
       })
 
-    // Partition squads into balanced horizontal rows
-    const squadRows: BuiltSquad[][] = []
-    let currentRow: BuiltSquad[] = []
-    let currentWidth = 0
-    for (const sq of squads) {
-      const addedW = currentRow.length === 0 ? sq.boxW : SQUAD_GAP_X + sq.boxW
-      if (currentRow.length > 0 && currentWidth + addedW > MAX_ROW_WIDTH) {
-        squadRows.push(currentRow)
-        currentRow = [sq]
-        currentWidth = sq.boxW
+    // Assign deterministic squad themes by sorted squad index before 2D placement
+    const squadThemes = squads.map((_, idx) => pickSquadTheme(idx))
+
+    // Balanced 2D shortest-column masonry placement:
+    // - Row 1 seeds up to MAX_ROW_WIDTH side-by-side so 2 squads + 2-3 standalone cards sit
+    //   cleanly on Row 1 with direct non-crossing top edges from moss-kube.
+    // - When 4+ squads genuinely wrap, each overflowing item is placed into the column minimizing
+    //   resulting bottomY (packing consecutive single cards onto a shared column shelf when space
+    //   permits), eliminating giant empty voids while guaranteeing zero bounding-box overlap.
+    interface MasonryShelfRow {
+      items: Array<{ sq: BuiltSquad; theme: SquadTheme }>
+      width: number
+      height: number
+      yOffset: number
+    }
+    interface MasonryColumn {
+      colW: number
+      bottomY: number
+      rows: MasonryShelfRow[]
+    }
+
+    const columns: MasonryColumn[] = []
+    let row1Width = 0
+    let seedIdx = 0
+    while (seedIdx < squads.length) {
+      const sq = squads[seedIdx]!
+      const addedW = columns.length === 0 ? sq.boxW : SQUAD_GAP_X + sq.boxW
+      if (columns.length > 0 && row1Width + addedW > MAX_ROW_WIDTH) break
+      columns.push({
+        colW: sq.boxW,
+        bottomY: sq.boxH,
+        rows: [
+          {
+            items: [{ sq, theme: squadThemes[seedIdx]! }],
+            width: sq.boxW,
+            height: sq.boxH,
+            yOffset: 0,
+          },
+        ],
+      })
+      row1Width += addedW
+      seedIdx++
+    }
+
+    for (let i = seedIdx; i < squads.length; i++) {
+      const sq = squads[i]!
+      const theme = squadThemes[i]!
+      let bestColIdx = 0
+      let bestShareShelf = false
+      let bestEndY = Infinity
+      let bestNoWiden = false
+
+      for (let cIdx = 0; cIdx < columns.length; cIdx++) {
+        const col = columns[cIdx]!
+        const lastRow = col.rows[col.rows.length - 1]!
+        const canShareShelf =
+          sq.isSingle &&
+          lastRow.items.every((it) => it.sq.isSingle) &&
+          lastRow.width + SQUAD_GAP_X + sq.boxW <= col.colW
+
+        const candidateEndY = canShareShelf
+          ? lastRow.yOffset + Math.max(lastRow.height, sq.boxH)
+          : col.bottomY + SQUAD_GAP_Y + sq.boxH
+        const candidateNoWiden = sq.boxW <= col.colW
+
+        if (
+          candidateEndY < bestEndY ||
+          (candidateEndY === bestEndY && candidateNoWiden && !bestNoWiden)
+        ) {
+          bestEndY = candidateEndY
+          bestColIdx = cIdx
+          bestShareShelf = canShareShelf
+          bestNoWiden = candidateNoWiden
+        }
+      }
+
+      const targetCol = columns[bestColIdx]!
+      if (bestShareShelf) {
+        const lastRow = targetCol.rows[targetCol.rows.length - 1]!
+        lastRow.items.push({ sq, theme })
+        lastRow.width += SQUAD_GAP_X + sq.boxW
+        lastRow.height = Math.max(lastRow.height, sq.boxH)
+        targetCol.bottomY = Math.max(targetCol.bottomY, lastRow.yOffset + lastRow.height)
       } else {
-        currentRow.push(sq)
-        currentWidth += addedW
+        const yOffset = targetCol.bottomY + SQUAD_GAP_Y
+        targetCol.rows.push({
+          items: [{ sq, theme }],
+          width: sq.boxW,
+          height: sq.boxH,
+          yOffset,
+        })
+        targetCol.colW = Math.max(targetCol.colW, sq.boxW)
+        targetCol.bottomY = yOffset + sq.boxH
       }
     }
-    if (currentRow.length > 0) squadRows.push(currentRow)
 
-    let rowTopY = cursorY + SECTION_GAP_Y + 14
-    let squadThemeCursor = 0
-    for (const row of squadRows) {
-      const totalRowW =
-        row.reduce((sum, sq) => sum + sq.boxW, 0) + Math.max(0, row.length - 1) * SQUAD_GAP_X
+    const baseTopY = cursorY + SECTION_GAP_Y + 14
+    const totalColumnsW =
+      columns.reduce((sum, col) => sum + col.colW, 0) +
+      Math.max(0, columns.length - 1) * SQUAD_GAP_X
+    let colX = Math.round(anchorCenterX - totalColumnsW / 2)
+    let maxColBottomY = 0
 
-      let xCursor = Math.round(anchorCenterX - totalRowW / 2)
-      let rowMaxH = 0
+    for (const col of columns) {
+      maxLocalRightX = Math.max(maxLocalRightX, colX + col.colW)
+      maxColBottomY = Math.max(maxColBottomY, col.bottomY)
 
-      for (const sq of row) {
-        maxLocalRightX = Math.max(maxLocalRightX, xCursor + sq.boxW)
-        const anyBusy = sq.busyCount > 0
-        const squadTheme = pickSquadTheme(squadThemeCursor++)
-        if (sq.isSingle) {
-          const session = sq.members[0]!
-          const id = sessionNodeId(session.slot_id)
-          nodePosById.set(id, { x: xCursor, y: rowTopY })
-          nodes.push({
-            id,
-            type: 'session',
-            zIndex: 10,
-            position: { x: xCursor, y: rowTopY },
-            initialWidth: cardW,
-            initialHeight: cardH,
-            data: makeSessionNodeData(session, id),
-          })
-          // Avoid drawing a conflicting moss-kube edge when the session already has a visible cross-squad parent
-          if (!crossSquadChildSlots.has(session.slot_id)) {
+      for (const shelfRow of col.rows) {
+        let xCursor = colX + Math.round((col.colW - shelfRow.width) / 2)
+        const itemTopY = baseTopY + shelfRow.yOffset
+
+        for (const { sq, theme: squadTheme } of shelfRow.items) {
+          maxLocalRightX = Math.max(maxLocalRightX, xCursor + sq.boxW)
+          const anyBusy = sq.busyCount > 0
+
+          if (sq.isSingle) {
+            const session = sq.members[0]!
+            const id = sessionNodeId(session.slot_id)
+            nodePosById.set(id, { x: xCursor, y: itemTopY })
+            nodes.push({
+              id,
+              type: 'session',
+              zIndex: 10,
+              position: { x: xCursor, y: itemTopY },
+              initialWidth: cardW,
+              initialHeight: cardH,
+              data: makeSessionNodeData(session, id),
+            })
+            // Avoid drawing a conflicting moss-kube edge when the session already has a visible cross-squad parent
+            if (!crossSquadChildSlots.has(session.slot_id)) {
+              structuralEdges.push({
+                id: `edge:moss-kube->${id}`,
+                source: 'moss-kube',
+                target: id,
+                sourceHandle: 'bottom',
+                targetHandle: 'top',
+                type: 'smoothstep',
+                pathOptions: { borderRadius: 14, offset: 28 },
+                animated: anyBusy,
+                style: {
+                  stroke: anyBusy ? 'var(--primary)' : squadTheme.accent,
+                  strokeWidth: anyBusy ? 2 : 1.5,
+                },
+                markerEnd: {
+                  type: MarkerType.ArrowClosed,
+                  color: anyBusy ? 'var(--primary)' : squadTheme.accent,
+                  width: 13,
+                  height: 13,
+                },
+              } as Edge)
+            }
+          } else {
+            const fleetId = makeSquadFleetId(sq.normalizedKey)
+            nodePosById.set(fleetId, { x: xCursor, y: itemTopY })
+
+            // Pre-build all child session & subTeamGroup nodes so container `dimmed` is order-independent
+            let squadHasMatch = hasQuery && sq.groupName.toLowerCase().includes(q)
+            const directChildNodes: TopologyNode[] = sq.placements.map((p) => {
+              const id = sessionNodeId(p.session.slot_id)
+              const childData = makeSessionNodeData(p.session, id)
+              if (childData.highlighted) squadHasMatch = true
+              nodePosById.set(id, { x: xCursor + p.relX, y: itemTopY + p.relY })
+              return {
+                id,
+                type: 'session',
+                parentId: fleetId,
+                zIndex: 10,
+                position: { x: p.relX, y: p.relY },
+                initialWidth: cardW,
+                initialHeight: cardH,
+                data: childData,
+              }
+            })
+
+            const subTeamNodeBundles: Array<{
+              groupNode: TopologyNode
+              memberNodes: TopologyNode[]
+              stg: BuiltSubTeamGroup
+              busyCount: number
+              interruptedCount: number
+            }> = sq.subTeamGroups.map((stg) => {
+              let groupHasMatch = hasQuery && stg.leaderName.toLowerCase().includes(q)
+              let stgBusyCount = 0
+              let stgAttentionCount = 0
+              let stgInterruptedCount = 0
+
+              const memberNodes: TopologyNode[] = stg.members.map((m) => {
+                const id = sessionNodeId(m.session.slot_id)
+                const childData = makeSessionNodeData(m.session, id)
+                if (childData.highlighted) groupHasMatch = true
+                if (m.session.status === 'running' && m.session.busy) stgBusyCount++
+                if (m.session.status === 'running' && Boolean(m.session.attention)) stgAttentionCount++
+                if (m.session.status === 'interrupted') stgInterruptedCount++
+                nodePosById.set(id, {
+                  x: xCursor + stg.x + m.relX,
+                  y: itemTopY + stg.y + m.relY,
+                })
+                return {
+                  id,
+                  type: 'session',
+                  parentId: stg.id,
+                  zIndex: 10,
+                  position: { x: m.relX, y: m.relY },
+                  initialWidth: cardW,
+                  initialHeight: cardH,
+                  data: childData,
+                }
+              })
+
+              if (groupHasMatch) squadHasMatch = true
+              nodePosById.set(stg.id, { x: xCursor + stg.x, y: itemTopY + stg.y })
+
+              const groupNode: TopologyNode = {
+                id: stg.id,
+                type: 'subTeamGroup',
+                parentId: fleetId,
+                position: { x: stg.x, y: stg.y },
+                width: stg.width,
+                height: stg.height,
+                initialWidth: stg.width,
+                initialHeight: stg.height,
+                style: { width: stg.width, height: stg.height },
+                zIndex: 4,
+                draggable: false,
+                selectable: false,
+                data: {
+                  kind: 'subTeamGroup',
+                  leaderSlotId: stg.leaderSlotId,
+                  leaderName: stg.leaderName,
+                  squadTheme,
+                  count: stg.members.length,
+                  busyCount: stgBusyCount,
+                  attentionCount: stgAttentionCount,
+                  interruptedCount: stgInterruptedCount,
+                  highlighted: false,
+                  dimmed: hasQuery && !groupHasMatch,
+                },
+              }
+
+              return {
+                groupNode,
+                memberNodes,
+                stg,
+                busyCount: stgBusyCount,
+                interruptedCount: stgInterruptedCount,
+              }
+            })
+
+            // Strict parent-before-child ordering: directFleet -> direct sessions -> subTeamGroup -> member sessions
+            nodes.push({
+              id: fleetId,
+              type: 'directFleet',
+              position: { x: xCursor, y: itemTopY },
+              width: sq.boxW,
+              height: sq.boxH,
+              initialWidth: sq.boxW,
+              initialHeight: sq.boxH,
+              style: { width: sq.boxW, height: sq.boxH },
+              zIndex: 0,
+              draggable: true,
+              dragHandle: '.moss-fleet-drag-handle',
+              selectable: true,
+              data: {
+                kind: 'directFleet',
+                squadTitle: `${sq.groupName} 编队`,
+                groupName: sq.groupName,
+                squadTheme,
+                managerName: data.moss_kube.name || 'moss-kube',
+                count: sq.members.length,
+                leaderCount: sq.leaderCount,
+                busyCount: sq.busyCount,
+                runningCount: sq.runningCount,
+                attentionCount: sq.attentionCount,
+                interruptedCount: sq.interruptedCount,
+                highlighted: false,
+                dimmed: hasQuery && !squadHasMatch,
+              },
+            })
+
             structuralEdges.push({
-              id: `edge:moss-kube->${id}`,
+              id: `edge:moss-kube->${fleetId}`,
               source: 'moss-kube',
-              target: id,
+              target: fleetId,
               sourceHandle: 'bottom',
               targetHandle: 'top',
               type: 'smoothstep',
               pathOptions: { borderRadius: 14, offset: 28 },
               animated: anyBusy,
               style: {
-                stroke: anyBusy ? 'var(--primary)' : squadTheme.accent,
-                strokeWidth: anyBusy ? 2 : 1.5,
+                stroke: squadTheme.accent,
+                strokeWidth: anyBusy ? 2.1 : 1.7,
               },
               markerEnd: {
                 type: MarkerType.ArrowClosed,
-                color: anyBusy ? 'var(--primary)' : squadTheme.accent,
-                width: 13,
-                height: 13,
+                color: squadTheme.accent,
+                width: 14,
+                height: 14,
               },
             } as Edge)
-          }
-        } else {
-          const fleetId = makeSquadFleetId(sq.normalizedKey)
-          nodePosById.set(fleetId, { x: xCursor, y: rowTopY })
 
-          // Pre-build child session data so container `dimmed` is order-independent
-          let squadHasMatch = hasQuery && sq.groupName.toLowerCase().includes(q)
-          const childNodes: TopologyNode[] = sq.placements.map((p) => {
-            const id = sessionNodeId(p.session.slot_id)
-            const childData = makeSessionNodeData(p.session, id)
-            if (childData.highlighted) squadHasMatch = true
-            nodePosById.set(id, { x: xCursor + p.relX, y: rowTopY + p.relY })
-            return {
-              id,
-              type: 'session',
-              parentId: fleetId,
-              zIndex: 10,
-              position: { x: p.relX, y: p.relY },
-              initialWidth: cardW,
-              initialHeight: cardH,
-              data: childData,
+            nodes.push(...directChildNodes)
+
+            for (const bundle of subTeamNodeBundles) {
+              nodes.push(bundle.groupNode)
+              nodes.push(...bundle.memberNodes)
+
+              const srcId = sessionNodeId(bundle.stg.leaderSlotId)
+              const isBusy = bundle.busyCount > 0
+              const allInterrupted =
+                bundle.stg.members.length > 0 &&
+                bundle.interruptedCount === bundle.stg.members.length
+              const strokeColor = isBusy
+                ? 'var(--primary)'
+                : allInterrupted
+                  ? 'var(--crimson)'
+                  : 'var(--moss)'
+              structuralEdges.push({
+                id: `edge:${srcId}->${bundle.stg.id}`,
+                source: srcId,
+                target: bundle.stg.id,
+                sourceHandle: 'bottom',
+                targetHandle: 'top',
+                type: 'smoothstep',
+                pathOptions: { borderRadius: 12, offset: 22 },
+                zIndex: 15,
+                animated: isBusy,
+                style: {
+                  stroke: strokeColor,
+                  strokeWidth: isBusy ? 2 : 1.7,
+                },
+                markerEnd: {
+                  type: MarkerType.ArrowClosed,
+                  color: strokeColor,
+                  width: 13,
+                  height: 13,
+                },
+              } as Edge)
             }
-          })
 
-          nodes.push({
-            id: fleetId,
-            type: 'directFleet',
-            position: { x: xCursor, y: rowTopY },
-            width: sq.boxW,
-            height: sq.boxH,
-            initialWidth: sq.boxW,
-            initialHeight: sq.boxH,
-            style: { width: sq.boxW, height: sq.boxH },
-            zIndex: 0,
-            draggable: true,
-            dragHandle: '.moss-fleet-drag-handle',
-            selectable: true,
-            data: {
-              kind: 'directFleet',
-              squadTitle: `${sq.groupName} 编队`,
-              groupName: sq.groupName,
-              squadTheme,
-              managerName: data.moss_kube.name || 'moss-kube',
-              count: sq.members.length,
-              leaderCount: sq.leaderCount,
-              busyCount: sq.busyCount,
-              runningCount: sq.runningCount,
-              attentionCount: sq.attentionCount,
-              interruptedCount: sq.interruptedCount,
-              highlighted: false,
-              dimmed: hasQuery && !squadHasMatch,
-            },
-          })
-
-          structuralEdges.push({
-            id: `edge:moss-kube->${fleetId}`,
-            source: 'moss-kube',
-            target: fleetId,
-            sourceHandle: 'bottom',
-            targetHandle: 'top',
-            type: 'smoothstep',
-            pathOptions: { borderRadius: 14, offset: 28 },
-            animated: anyBusy,
-            style: {
-              stroke: squadTheme.accent,
-              strokeWidth: anyBusy ? 2.1 : 1.7,
-            },
-            markerEnd: {
-              type: MarkerType.ArrowClosed,
-              color: squadTheme.accent,
-              width: 14,
-              height: 14,
-            },
-          } as Edge)
-
-          nodes.push(...childNodes)
-
-          for (const edge of sq.internalEdges) {
-            const srcId = sessionNodeId(edge.sourceSlot)
-            const dstId = sessionNodeId(edge.targetSlot)
-            const isBusy = edge.child.status === 'running' && edge.child.busy
-            const wrappedRow = sq.wrappedChildRowBySlot.get(edge.targetSlot) ?? 0
-            const strokeColor = isBusy
-              ? 'var(--primary)'
-              : edge.child.status === 'interrupted'
-                ? 'var(--crimson)'
-                : 'var(--moss)'
-            structuralEdges.push({
-              id: `edge:${srcId}->${dstId}`,
-              source: srcId,
-              target: dstId,
-              sourceHandle: 'bottom',
-              targetHandle: 'top',
-              type: 'smoothstep',
-              pathOptions: { borderRadius: 12, offset: wrappedRow > 0 ? 18 : 26 },
-              zIndex: wrappedRow > 0 ? 5 : 15,
-              animated: isBusy,
-              style: {
-                stroke: strokeColor,
-                strokeWidth: isBusy ? 2 : 1.5,
-                opacity: wrappedRow > 0 ? 0.78 : 1,
-              },
-              markerEnd: {
-                type: MarkerType.ArrowClosed,
-                color: strokeColor,
-                width: 13,
-                height: 13,
-              },
-            } as Edge)
+            for (const edge of sq.internalEdges) {
+              // Wrapped multi-row leaf subordinates are connected via a single leader -> subTeamGroup edge
+              if (sq.subTeamWrappedChildSlots.has(edge.targetSlot)) continue
+              const srcId = sessionNodeId(edge.sourceSlot)
+              const dstId = sessionNodeId(edge.targetSlot)
+              const isBusy = edge.child.status === 'running' && edge.child.busy
+              const strokeColor = isBusy
+                ? 'var(--primary)'
+                : edge.child.status === 'interrupted'
+                  ? 'var(--crimson)'
+                  : 'var(--moss)'
+              structuralEdges.push({
+                id: `edge:${srcId}->${dstId}`,
+                source: srcId,
+                target: dstId,
+                sourceHandle: 'bottom',
+                targetHandle: 'top',
+                type: 'smoothstep',
+                pathOptions: { borderRadius: 12, offset: 26 },
+                zIndex: 15,
+                animated: isBusy,
+                style: {
+                  stroke: strokeColor,
+                  strokeWidth: isBusy ? 2 : 1.5,
+                },
+                markerEnd: {
+                  type: MarkerType.ArrowClosed,
+                  color: strokeColor,
+                  width: 13,
+                  height: 13,
+                },
+              } as Edge)
+            }
           }
-        }
 
-        xCursor += sq.boxW + SQUAD_GAP_X
-        rowMaxH = Math.max(rowMaxH, sq.boxH)
+          xCursor += sq.boxW + SQUAD_GAP_X
+        }
       }
-      cursorY = rowTopY + rowMaxH
-      rowTopY = cursorY + SQUAD_GAP_Y
+
+      colX += col.colW + SQUAD_GAP_X
     }
+    cursorY = baseTopY + maxColBottomY
 
     // Cross-squad reporting edges (rare case where a session reports to a leader in another group)
     for (const edge of crossSquadEdges) {
@@ -1312,7 +1715,7 @@ export function buildTopologyGraph({
   }
 
   // Grouped Right-Wing (or Bottom in slack-only view) Slack Collaboration Frames:
-  //   1. `slack-channels-group` — Slack 群组 / Topics (when showSlackTopics && channels > 0)
+  //   1. `slack-channels-group` — Slack Topics / channels (when showSlackTopics && channels > 0)
   //   2. `slack-humans-group`   — Followed human colleagues (when showColleagues && humans > 0)
   //   3. `slack-agents-group`   — Followed agent colleagues (when showColleagues && agents > 0)
   // Positioned strictly to the right of `maxLocalRightX + SLACK_WING_GAP_X` so it NEVER overlaps
@@ -1822,6 +2225,8 @@ export function nodeDataFingerprint(data: TopologyNode['data']): string {
     }
     case 'directFleet':
       return `f|${data.squadTitle}|${data.squadTheme?.id ?? ''}|${data.count}|${data.leaderCount}|${data.busyCount}|${data.runningCount}|${data.attentionCount}|${data.interruptedCount}|${data.dimmed}`
+    case 'subTeamGroup':
+      return `stg|${data.leaderSlotId}|${data.leaderName}|${data.squadTheme?.id ?? ''}|${data.count}|${data.busyCount}|${data.attentionCount}|${data.interruptedCount}|${data.dimmed}`
     case 'orphanPool':
       return `p|${data.count}|${data.totalUnmanaged}|${data.runningCount}|${data.dimmed}`
     case 'slackGroup':

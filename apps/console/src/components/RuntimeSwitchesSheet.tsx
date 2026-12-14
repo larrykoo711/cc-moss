@@ -12,8 +12,8 @@ import {
 } from '@remixicon/react'
 import { Switch as SwitchPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { api } from '../lib/api'
+import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
 import { DetailSheet, MossTooltip, StatusPill } from './larry-ui'
@@ -157,10 +157,12 @@ export function RuntimeSwitchesSheet({
         cron_toggles: [{ id: jobId, enabled: nextEnabled }],
       })
       setData(updated)
-      toast.success(nextEnabled ? `已启用「${jobName}」` : `已暂停「${jobName}」`)
+      notify.success(nextEnabled ? `已启用「${jobName}」` : `已暂停「${jobName}」`)
     } catch (err) {
       setData(prev)
-      toast.error(err instanceof Error ? err.message : '更新定时开关失败，已自动回滚')
+      notify.error('更新定时开关失败', {
+        description: err instanceof Error ? err.message : '变更已自动回滚',
+      })
     } finally {
       savingRef.current = false
       setSaving(false)
@@ -178,10 +180,12 @@ export function RuntimeSwitchesSheet({
     try {
       const updated = await api.patchSwitches({ slack_join_intro: nextVal })
       setData(updated)
-      toast.success(nextVal ? '已开启新进群自我介绍' : '已关闭新进群自我介绍')
+      notify.success(nextVal ? '已开启新进群自我介绍' : '已关闭新进群自我介绍')
     } catch (err) {
       setData(prev)
-      toast.error(err instanceof Error ? err.message : '更新入群开关失败，已自动回滚')
+      notify.error('更新入群开关失败', {
+        description: err instanceof Error ? err.message : '变更已自动回滚',
+      })
     } finally {
       savingRef.current = false
       setSaving(false)
@@ -194,14 +198,22 @@ export function RuntimeSwitchesSheet({
     loadSeqRef.current += 1
     loadAbortRef.current?.abort()
     setRotating(true)
+    const pending = notify.loading('正在轮换本地访问令牌…', {
+      id: 'moss-rotate-web-token',
+      description: '旧令牌即将失效，当前页面将自动续期',
+    })
     try {
       await api.rotateWebToken()
       reconnectMossEvents()
       setRotatedAtLabel(formatClock(new Date()))
-      toast.success('已轮换本地访问令牌，当前会话已无感续期')
+      pending.settle.success('访问令牌已轮换', {
+        description: '当前浏览器会话与实时连接已无感续期',
+      })
       await loadSwitches({ silent: true, force: true })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '轮换本地访问令牌失败')
+      pending.settle.error('轮换本地访问令牌失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       savingRef.current = false
       setRotating(false)

@@ -10,14 +10,13 @@ import {
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch } from '../../components/PageSearchContext'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
   StatusPill,
   SwapStage,
-  useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
@@ -157,8 +156,6 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
   const [personaError, setPersonaError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState<number>(0)
 
-  const searchInput = useComposedInput(query, setQuery, { debounceMs: 200 })
-
   const loadPersona = useCallback(async (signal?: AbortSignal) => {
     setPersonaLoading(true)
     setPersonaError(null)
@@ -214,17 +211,19 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
   )
 
   const hasMemoryFilters =
-    scope !== 'owner' ||
-    category !== '全部' ||
-    query.trim() !== '' ||
-    searchInput.draft.trim() !== ''
+    scope !== 'owner' || category !== '全部' || query.trim() !== ''
 
   const handleResetFilters = useCallback(() => {
     setScope('owner')
     setCategory('全部')
-    searchInput.clear()
     setQuery('')
-  }, [setScope, setCategory, searchInput])
+  }, [setScope, setCategory])
+
+  usePageSearch({
+    placeholder: tab === 'memory' ? '搜索记忆文档…' : '搜索知识与页面…',
+    query: tab === 'memory' ? query : '',
+    onQueryChange: tab === 'memory' ? setQuery : undefined,
+  })
 
   const tabs: readonly AdaptiveTabItem<KnowledgeTab>[] = useMemo(
     () => [
@@ -328,15 +327,6 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
               icon={<RiPriceTag3Line className="size-3.5 shrink-0" aria-hidden="true" />}
             />
 
-            <HeaderSearch
-              mobileIconOnly
-              value={searchInput.draft}
-              onChange={searchInput.setValue}
-              onSubmit={searchInput.commitNow}
-              placeholder="搜索记忆…"
-              className="w-auto md:w-48 lg:w-56"
-            />
-
             {hasMemoryFilters && (
               <MossTooltip side="bottom" content="重置筛选">
                 <button
@@ -363,7 +353,6 @@ export function KnowledgePage({ botName = 'Moss' }: Readonly<KnowledgePageProps>
       category,
       setCategory,
       categoryOptions,
-      searchInput,
       hasMemoryFilters,
       handleResetFilters,
       budgets,

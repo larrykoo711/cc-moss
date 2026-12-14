@@ -14,15 +14,14 @@ import {
   RiUserLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
   SwapStage,
-  useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
@@ -62,6 +61,60 @@ function isTeamTopologyResponse(val: unknown): val is TeamTopologyResponse {
     'stats' in val &&
     Array.isArray((val as TeamTopologyResponse).nodes)
   )
+}
+
+function TeamDirectorySearchBridge({
+  tab,
+  colleagues,
+  channels,
+  query,
+  onQueryChange,
+}: Readonly<{
+  tab: 'colleagues' | 'channels'
+  colleagues: readonly ContactColleague[]
+  channels: readonly ContactsResponse['channels'][number][]
+  query: string
+  onQueryChange: (next: string) => void
+}>) {
+  const items = useMemo<PageSearchItem[]>(() => {
+    if (tab === 'colleagues') {
+      return colleagues.map((c) => ({
+        id: `colleague:${c.uid}`,
+        title: c.name,
+        subtitle: [c.username ? `@${c.username}` : '', c.role].filter(Boolean).join(' · ') || c.uid,
+        group: 'colleagues',
+        badge: c.member_kind === 'agent' ? 'Agent' : c.is_owner ? 'Owner' : '成员',
+        keywords: [c.name, c.username ?? '', c.role, c.uid].filter(Boolean),
+        icon:
+          c.member_kind === 'agent' ? (
+            <RiRobot2Line className="size-4" aria-hidden="true" />
+          ) : (
+            <RiUserLine className="size-4" aria-hidden="true" />
+          ),
+        onSelect: () => onQueryChange(c.name),
+      }))
+    }
+    return channels.map((ch) => ({
+      id: `channel:${ch.id}`,
+      title: `#${ch.name}`,
+      subtitle: ch.topic || ch.purpose || `${ch.member_count} 位成员`,
+      group: 'channels',
+      badge: ch.is_member ? '已加入' : '未加入',
+      keywords: [ch.name, ch.id, ch.topic, ch.purpose].filter(Boolean),
+      icon: <RiHashtag className="size-4" aria-hidden="true" />,
+      onSelect: () => onQueryChange(ch.name),
+    }))
+  }, [tab, colleagues, channels, onQueryChange])
+
+  usePageSearch({
+    placeholder: tab === 'colleagues' ? '搜索同事姓名、@账号…' : '搜索 Slack 群组…',
+    query,
+    onQueryChange,
+    items,
+    groupLabels: { colleagues: '同事通讯录', channels: 'Slack 群组' },
+  })
+
+  return null
 }
 
 export function TeamPage({
@@ -108,8 +161,6 @@ export function TeamPage({
   const topologyAbortRef = useRef<AbortController | null>(null)
   const contactsAbortRef = useRef<AbortController | null>(null)
   const sseRefreshTimerRef = useRef<number | null>(null)
-
-  const searchInput = useComposedInput(directoryQuery, setDirectoryQuery, { debounceMs: 180 })
 
   useEffect(() => {
     if (initialTab !== undefined) {
@@ -256,11 +307,13 @@ export function TeamPage({
       try {
         const res = await api.teamEnroll({ slot_id: slotId })
         await syncAfterMutation(res)
-        const syncMsg =
-          !isTeamTopologyResponse(res) && res.sync_message ? ` · ${res.sync_message}` : ''
-        toast.success(`已收编入队${syncMsg}`)
+        const syncDesc =
+          !isTeamTopologyResponse(res) && res.sync_message ? res.sync_message : undefined
+        notify.success('已收编入队', { description: syncDesc })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '收编会话失败')
+        notify.error('收编会话失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
       } finally {
         if (mountedRef.current) {
           setMutating(false)
@@ -282,6 +335,9 @@ export function TeamPage({
 
       setMutating(true)
       setEnrollingSlotIds(new Set(slotIds))
+      const pending = notify.loading(`正在批量收编 ${slotIds.length} 个游离会话…`, {
+        id: 'moss-team-batch-enroll',
+      })
       try {
         const results = await Promise.allSettled(
           slotIds.map((slot_id) => api.teamEnroll({ slot_id })),
@@ -290,13 +346,17 @@ export function TeamPage({
         const failed = results.length - succeeded
         await loadTopology({ silent: true })
         if (failed === 0) {
-          toast.success(`已收编所选的 ${succeeded} 个游离会话`)
+          pending.settle.success(`已收编所选的 ${succeeded} 个游离会话`)
           return true
         }
-        toast.warning(`已收编 ${succeeded} 个会话，${failed} 个失败`)
+        pending.settle.warning(`部分会话收编失败`, {
+          description: `已收编 ${succeeded} 个会话，${failed} 个失败`,
+        })
         return false
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '批量收编失败')
+        pending.settle.error('批量收编失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
         return false
       } finally {
         if (mountedRef.current) {
@@ -314,9 +374,11 @@ export function TeamPage({
       try {
         const res = await api.teamUnenroll(slotId)
         await syncAfterMutation(res)
-        toast.info('已移出编队，该会话转为游离状态')
+        notify.info('已移出编队', { description: '该会话已转为游离状态' })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '移出编队失败')
+        notify.error('移出编队失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
       } finally {
         if (mountedRef.current) setMutating(false)
       }
@@ -335,13 +397,18 @@ export function TeamPage({
       try {
         const res = await api.teamUpdateMember(payload)
         await syncAfterMutation(res)
-        const syncMsg =
-          !isTeamTopologyResponse(res) && res.sync_status && res.sync_status !== 'already_synced' && res.sync_message
-            ? ` · ${res.sync_message}`
-            : ''
-        toast.success(`组织配置已生效${syncMsg}`)
+        const syncDesc =
+          !isTeamTopologyResponse(res) &&
+          res.sync_status &&
+          res.sync_status !== 'already_synced' &&
+          res.sync_message
+            ? res.sync_message
+            : undefined
+        notify.success('组织配置已生效', { description: syncDesc })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '更新组织配置失败')
+        notify.error('更新组织配置失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
       } finally {
         if (mountedRef.current) setMutating(false)
       }
@@ -360,10 +427,12 @@ export function TeamPage({
       try {
         const res = await api.teamAddLink(payload)
         await syncAfterMutation(res)
-        toast.success('已建立平级协作连线')
+        notify.success('已建立平级协作连线')
         return true
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '添加平级协作失败')
+        notify.error('添加平级协作失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
         return false
       } finally {
         if (mountedRef.current) setMutating(false)
@@ -378,9 +447,11 @@ export function TeamPage({
       try {
         const res = await api.teamRemoveLink(fromSlotId, toSlotId)
         await syncAfterMutation(res)
-        toast.info('已移除平级协作连线')
+        notify.info('已移除平级协作连线')
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '移除平级协作失败')
+        notify.error('移除平级协作失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
       } finally {
         if (mountedRef.current) setMutating(false)
       }
@@ -391,17 +462,24 @@ export function TeamPage({
   const handleSyncCharter = useCallback(
     async (slotId: string) => {
       setMutating(true)
+      const pending = notify.loading('正在同步组织任命书…', { id: `moss-team-sync-${slotId}` })
       try {
         const res = await api.teamSync(slotId, false)
         await loadTopology({ silent: true })
         if (res.synced) {
-          toast.success(res.message ?? '已推送组织同步至目标会话')
+          pending.settle.success('组织任命书已同步', {
+            description: res.message ?? '已推送组织同步至目标会话',
+          })
           window.setTimeout(() => void loadTopology({ silent: true }), 1800)
         } else {
-          toast.info(res.message ?? '当前无法立即同步，将在下次对话时自动加载')
+          pending.settle.info('已排队等待下次同步', {
+            description: res.message ?? '当前无法立即同步，将在下次对话时自动加载',
+          })
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '同步组织任命书失败')
+        pending.settle.error('同步组织任命书失败', {
+          description: err instanceof Error ? err.message : '请确认会话状态后重试',
+        })
       } finally {
         if (mountedRef.current) setMutating(false)
       }
@@ -520,16 +598,16 @@ export function TeamPage({
         const res = await api.setContactFollow(person.uid, nextFollowed)
         if (!mountedRef.current) return
         applyFollow(res.followed)
-        toast.success(
-          res.followed
-            ? `已关注 ${person.name}（可在协作拓扑中显示）`
-            : `已取消关注 ${person.name}`,
-        )
+        notify.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`, {
+          description: res.followed ? '开启“同事”筛选后可在协作拓扑中展示' : undefined,
+        })
         void loadTopology({ silent: true })
       } catch (err) {
         if (!mountedRef.current) return
         applyFollow(prevFollowed)
-        toast.error(err instanceof Error ? err.message : '更新关注状态失败')
+        notify.error('更新关注状态失败', {
+          description: err instanceof Error ? err.message : '变更已回滚',
+        })
       } finally {
         if (mountedRef.current) {
           setFollowingUids((prev) => {
@@ -565,10 +643,12 @@ export function TeamPage({
               }
             : prev,
         )
-        toast.success('已保存频道对话权限配置')
+        notify.success('频道对话权限已保存')
         void loadTopology({ silent: true })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '保存频道权限配置失败')
+        notify.error('保存频道权限配置失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
         throw err
       }
     },
@@ -579,15 +659,13 @@ export function TeamPage({
     setKindFilter('all')
     setFollowedOnly(false)
     setJoinedOnly(true)
-    searchInput.clear()
     setDirectoryQuery('')
-  }, [setKindFilter, setFollowedOnly, setJoinedOnly, searchInput])
+  }, [setKindFilter, setFollowedOnly, setJoinedOnly])
 
   const hasDirectoryFilters =
     (tab === 'colleagues' && (kindFilter !== 'all' || followedOnly)) ||
     (tab === 'channels' && !joinedOnly) ||
-    directoryQuery.trim() !== '' ||
-    searchInput.draft.trim() !== ''
+    directoryQuery.trim() !== ''
 
   const headerRight = useMemo(() => {
     if (tab === 'org') {
@@ -678,15 +756,6 @@ export function TeamPage({
           </MossTooltip>
         )}
 
-        <HeaderSearch
-          mobileIconOnly
-          value={searchInput.draft}
-          onChange={searchInput.setValue}
-          onSubmit={searchInput.commitNow}
-          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、岗位…' : '搜索群组、成员、简介…'}
-          className="w-auto md:w-48 lg:w-56"
-        />
-
         {hasDirectoryFilters && (
           <MossTooltip side="bottom" content="重置筛选">
             <button
@@ -727,7 +796,6 @@ export function TeamPage({
     setFollowedOnly,
     joinedOnly,
     setJoinedOnly,
-    searchInput,
     hasDirectoryFilters,
     handleResetFilters,
     workspaceName,
@@ -809,23 +877,32 @@ export function TeamPage({
       {tab === 'org' ? (
         renderOrgTab()
       ) : (
-        <ContactsDirectoryView
-          tab={tab}
-          botName={botName}
-          data={contacts}
-          loading={contactsLoading}
-          error={contactsError}
-          kindFilter={kindFilter}
-          followedOnly={followedOnly}
-          joinedOnly={joinedOnly}
-          query={directoryQuery}
-          onReload={loadContacts}
-          onResetFilters={handleResetFilters}
-          onToggleFollow={handleToggleFollow}
-          onSaveChannelRoles={handleSaveChannelRoles}
-          followingUids={followingUids}
-          sealEpoch={sealEpoch}
-        />
+        <>
+          <TeamDirectorySearchBridge
+            tab={tab}
+            colleagues={colleagues}
+            channels={channels}
+            query={directoryQuery}
+            onQueryChange={setDirectoryQuery}
+          />
+          <ContactsDirectoryView
+            tab={tab}
+            botName={botName}
+            data={contacts}
+            loading={contactsLoading}
+            error={contactsError}
+            kindFilter={kindFilter}
+            followedOnly={followedOnly}
+            joinedOnly={joinedOnly}
+            query={directoryQuery}
+            onReload={loadContacts}
+            onResetFilters={handleResetFilters}
+            onToggleFollow={handleToggleFollow}
+            onSaveChannelRoles={handleSaveChannelRoles}
+            followingUids={followingUids}
+            sealEpoch={sealEpoch}
+          />
+        </>
       )}
     </SwapStage>
   )

@@ -310,3 +310,188 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
     transform: none !important;
   }
 }
+
+/* Unified larry-ui Top-Center Sonner Toast styling (semantic tokens only) */
+[data-sonner-toaster] {
+  --width: 396px;
+  font-family: var(--dl-font-sans);
+}
+
+[data-sonner-toast].moss-sonner-toast {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  overflow: hidden;
+  border-radius: 12px !important;
+  border: 1px solid var(--border) !important;
+  background: color-mix(in oklab, var(--popover) 96%, transparent) !important;
+  color: var(--popover-foreground) !important;
+  padding: 11px 34px 11px 16px !important;
+  box-shadow: var(--shadow-md) !important;
+  backdrop-filter: blur(12px);
+}
+
+[data-sonner-toast].moss-sonner-toast::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 3px;
+  background: var(--border-control);
+}
+
+[data-sonner-toast][data-type="success"].moss-sonner-toast::before {
+  background: var(--moss);
+}
+
+[data-sonner-toast][data-type="error"].moss-sonner-toast::before {
+  background: var(--crimson);
+}
+
+[data-sonner-toast][data-type="warning"].moss-sonner-toast::before {
+  background: var(--amber);
+}
+
+[data-sonner-toast][data-type="info"].moss-sonner-toast::before {
+  background: var(--indigo);
+}
+
+[data-sonner-toast][data-type="loading"].moss-sonner-toast::before {
+  background: var(--primary);
+}
+
+[data-sonner-toast].moss-sonner-toast [data-icon] {
+  width: 24px !important;
+  height: 24px !important;
+  margin: 0 !important;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.moss-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.moss-toast-icon-success {
+  background: var(--moss-soft);
+  border-color: var(--moss-border);
+  color: var(--moss);
+}
+
+.moss-toast-icon-error {
+  background: var(--crimson-soft);
+  border-color: var(--crimson-border);
+  color: var(--crimson);
+}
+
+.moss-toast-icon-warning {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.moss-toast-icon-info {
+  background: var(--indigo-soft);
+  border-color: var(--indigo-border);
+  color: var(--indigo);
+}
+
+.moss-toast-icon-loading {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  padding-top: 3px;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-title {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  line-height: 1.38 !important;
+  color: var(--foreground) !important;
+  letter-spacing: -0.01em;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-description {
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  line-height: 1.45 !important;
+  color: var(--muted-foreground) !important;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-action {
+  height: 26px !important;
+  padding: 0 10px !important;
+  border-radius: var(--r-control-sm) !important;
+  background: var(--primary) !important;
+  color: var(--primary-foreground) !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  align-self: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-cancel {
+  height: 26px !important;
+  padding: 0 10px !important;
+  border-radius: var(--r-control-sm) !important;
+  border: 1px solid var(--border) !important;
+  background: var(--surface-stage) !important;
+  color: var(--foreground) !important;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  align-self: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-close {
+  left: auto !important;
+  right: 8px !important;
+  top: 8px !important;
+  transform: none !important;
+  width: 20px !important;
+  height: 20px !important;
+  border-radius: 9999px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--muted-foreground) !important;
+  opacity: 0;
+  transition: opacity var(--dl-dur-fast) ease, color var(--dl-dur-fast) ease, background-color var(--dl-dur-fast) ease;
+  cursor: pointer;
+}
+
+@media (hover: none) {
+  [data-sonner-toast].moss-sonner-toast .moss-sonner-close {
+    opacity: 0.72;
+  }
+}
+
+[data-sonner-toast].moss-sonner-toast:hover .moss-sonner-close,
+[data-sonner-toast].moss-sonner-toast:focus-within .moss-sonner-close {
+  opacity: 1;
+}
+
+[data-sonner-toast].moss-sonner-toast .moss-sonner-close:hover {
+  background: var(--surface-stage) !important;
+  border-color: var(--border) !important;
+  color: var(--foreground) !important;
+}

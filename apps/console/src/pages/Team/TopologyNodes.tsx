@@ -39,6 +39,7 @@ import type {
   SlackChannelNodeData,
   SlackColleagueNodeData,
   SlackGroupNodeData,
+  SubTeamGroupNodeData,
 } from './topologyLayout'
 
 export const OwnerNode = memo(function OwnerNode({
@@ -363,7 +364,7 @@ export const SessionAgentNode = memo(function SessionAgentNode({
         aria-hidden="true"
         style={{ backgroundColor: railColor }}
         className={[
-          'pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-l-[calc(var(--r-card)-1.5px)] transition-[width] duration-150',
+          'pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-l-[calc(var(--r-card)-1.5px)]',
           isSelectedOrHit ? 'w-[5px]' : 'w-[4px]',
           isAttention && 'moss-attention-pulse',
         ]
@@ -837,6 +838,103 @@ export const DirectFleetNode = memo(function DirectFleetNode({
   )
 })
 
+export const SubTeamGroupNode = memo(function SubTeamGroupNode({
+  data,
+}: NodeProps & { data: SubTeamGroupNodeData }) {
+  const {
+    leaderName,
+    squadTheme,
+    count,
+    busyCount,
+    attentionCount,
+    interruptedCount,
+    dimmed,
+  } = data
+
+  const accent = squadTheme?.accent ?? 'var(--moss)'
+  const containerStyle: CSSProperties = {
+    backgroundColor: `color-mix(in oklab, ${accent} 4%, var(--card))`,
+    borderColor: `color-mix(in oklab, ${accent} 32%, var(--border))`,
+  }
+  const headerStyle: CSSProperties = {
+    backgroundColor: `color-mix(in oklab, ${accent} 8.5%, var(--card))`,
+    borderBottomColor: `color-mix(in oklab, ${accent} 22%, var(--border))`,
+  }
+  const countPillStyle: CSSProperties = {
+    borderColor: `color-mix(in oklab, ${accent} 30%, var(--border))`,
+    color: squadTheme?.ink ?? 'var(--foreground)',
+  }
+
+  return (
+    <div
+      data-slot="topology-sub-team-group-node"
+      data-squad-theme={squadTheme?.id ?? 'moss'}
+      style={containerStyle}
+      className={[
+        'relative h-full w-full overflow-hidden rounded-xl border border-dashed transition-opacity duration-150',
+        dimmed && 'opacity-30',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <Handle
+        id="top"
+        type="target"
+        position={Position.Top}
+        style={{ backgroundColor: accent }}
+        className="!size-2 !border-card"
+      />
+
+      <div
+        style={headerStyle}
+        className="flex h-[30px] items-center justify-between gap-2 border-b border-dashed px-3"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <RiArrowDownLine
+            className="size-3 shrink-0"
+            style={{ color: accent }}
+            aria-hidden="true"
+          />
+          <span className="truncate text-[11px] font-semibold tracking-[-0.01em] text-foreground/85">
+            {leaderName} 直属执行组
+          </span>
+          <span
+            style={countPillStyle}
+            className="inline-flex shrink-0 items-center rounded-full border bg-card px-1.5 py-0.2 font-mono text-[9.5px] font-bold tabular-nums"
+          >
+            {count}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold tabular-nums">
+          {attentionCount > 0 && (
+            <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.2 text-amber-ink">
+              <RiAlertLine className="size-2.5 shrink-0" aria-hidden="true" />
+              <span>待确认 {attentionCount}</span>
+            </span>
+          )}
+          {busyCount > 0 && (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-primary-border bg-primary-soft px-1.5 py-0.2 text-primary-ink">
+              <span className="moss-eq" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>忙碌 {busyCount}</span>
+            </span>
+          )}
+          {interruptedCount > 0 && (
+            <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full border border-crimson-border bg-crimson-soft px-1.5 py-0.2 text-crimson-ink">
+              <RiWifiOffLine className="size-2.5 shrink-0" aria-hidden="true" />
+              <span>断开 {interruptedCount}</span>
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+})
+
 export const OrphanPoolNode = memo(function OrphanPoolNode({
   data,
   selected,
@@ -1008,6 +1106,7 @@ export const TOPOLOGY_NODE_TYPES: NodeTypes = {
   moss: MossKubeNode as NodeTypes['moss'],
   session: SessionAgentNode as NodeTypes['session'],
   directFleet: DirectFleetNode as NodeTypes['directFleet'],
+  subTeamGroup: SubTeamGroupNode as NodeTypes['subTeamGroup'],
   orphanPool: OrphanPoolNode as NodeTypes['orphanPool'],
   slackGroup: SlackGroupNode as NodeTypes['slackGroup'],
   slackChannel: SlackChannelNode as NodeTypes['slackChannel'],

@@ -30,9 +30,9 @@ import {
   RiWifiOffLine,
 } from '@remixicon/react'
 import { useEffect, useMemo, useState } from 'react'
-import { toast } from 'sonner'
 import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
+import { notify } from '../../lib/notify'
 import {
   DetailSheet,
   MossTooltip,
@@ -102,12 +102,13 @@ function formatIdleSecs(secs: number | null): string {
 
 function copyText(text: string, successMessage: string) {
   if (!navigator.clipboard) {
-    toast.error('当前浏览器不支持剪贴板 API')
+    notify.error('当前浏览器不支持剪贴板 API')
     return
   }
+  const subject = successMessage.replace(/^已复制\s*/, '') || '内容'
   void navigator.clipboard.writeText(text).then(
-    () => toast.success(successMessage),
-    () => toast.error('复制失败'),
+    () => notify.copied(subject),
+    () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
   )
 }
 
@@ -965,7 +966,7 @@ export function NodeInspectorDrawer({
                 type="button"
                 disabled={mutating}
                 onClick={() => setOrphanCheckedIds(new Set())}
-                className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control-sm)] border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-55"
               >
                 清空勾选
               </button>

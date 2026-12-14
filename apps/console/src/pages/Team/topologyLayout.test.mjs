@@ -7,6 +7,7 @@ import {
   colleagueNodeId,
   fitFleetContainerToChildren,
   makeSquadFleetId,
+  makeSubTeamGroupId,
   NODE_DIMENSIONS,
   normalizeSquadKey,
   pickAdaptiveGridCols,
@@ -104,6 +105,22 @@ function nodeBox(node) {
 
 function boxesOverlap(a, b) {
   return a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1
+}
+
+function absNodeBox(node, nodeById) {
+  let x = node.position.x
+  let y = node.position.y
+  let parentId = node.parentId
+  while (parentId) {
+    const parent = nodeById.get(parentId)
+    if (!parent) break
+    x += parent.position.x
+    y += parent.position.y
+    parentId = parent.parentId
+  }
+  const w = node.width ?? node.initialWidth ?? NODE_DIMENSIONS[node.type]?.width ?? 0
+  const h = node.height ?? node.initialHeight ?? NODE_DIMENSIONS[node.type]?.height ?? 0
+  return { x1: x, y1: y, x2: x + w, y2: y + h }
 }
 
 test('non-ASCII / Chinese & case-insensitive squad slugs never collide', () => {
@@ -581,27 +598,37 @@ test('wrapped org-tree caps fan-out to 2-4 columns with zero overlaps and dragga
   assert.equal(fleet.draggable, true, 'squad frame must be draggable')
   assert.equal(fleet.dragHandle, '.moss-fleet-drag-handle')
 
-  // 5 subordinates must wrap 3+2 (compact width < 1050px, NOT ~1570px 1x5 line)
+  // 5 subordinates wrap 3+2 inside a subTeamGroup (compact width < 1050px, NOT ~1570px 1x5 line)
   assert.ok(fleet.width < 1050, `expected wrapped width < 1050, got ${fleet.width}`)
 
   // Single-session workspace stays standalone card (no squad frame)
   const soloFleet = built.nodes.find((n) => n.id === makeSquadFleetId(normalizeSquadKey('solo-space')))
   assert.equal(soloFleet, undefined, 'single-session workspace must stay standalone card')
 
-  // Zero overlap across all 6 session cards inside alpha-squad
-  const childCards = built.nodes.filter((n) => n.parentId === fleetId)
-  assert.equal(childCards.length, 6)
-  for (let i = 0; i < childCards.length; i++) {
-    for (let j = i + 1; j < childCards.length; j++) {
-      const a = childCards[i]
-      const b = childCards[j]
-      const overlapX =
-        a.position.x < b.position.x + NODE_DIMENSIONS.session.width &&
-        a.position.x + NODE_DIMENSIONS.session.width > b.position.x
-      const overlapY =
-        a.position.y < b.position.y + NODE_DIMENSIONS.session.height &&
-        a.position.y + NODE_DIMENSIONS.session.height > b.position.y
-      assert.equal(overlapX && overlapY, false, `overlap between ${a.id} and ${b.id}`)
+  // Multi-row direct subordinates wrap cleanly inside a subTeamGroup with parent-before-child ordering
+  const subTeamId = makeSubTeamGroupId('lead-1')
+  const subTeam = built.nodes.find((n) => n.id === subTeamId)
+  assert.ok(subTeam, '5 wrapped subordinates in multi-squad mode must create a subTeamGroup')
+  assert.equal(subTeam.parentId, fleetId)
+  assert.equal(subTeam.zIndex, 4)
+  assert.equal(subTeam.draggable, false)
+  assert.equal(subTeam.selectable, false)
+
+  // Zero overlap across all 6 session cards inside alpha-squad (resolved in absolute coordinates)
+  const nodeById = new Map(built.nodes.map((n) => [n.id, n]))
+  const alphaSessions = built.nodes.filter(
+    (n) => n.type === 'session' && (n.parentId === fleetId || n.parentId === subTeamId),
+  )
+  assert.equal(alphaSessions.length, 6)
+  for (let i = 0; i < alphaSessions.length; i++) {
+    for (let j = i + 1; j < alphaSessions.length; j++) {
+      const a = alphaSessions[i]
+      const b = alphaSessions[j]
+      assert.equal(
+        boxesOverlap(absNodeBox(a, nodeById), absNodeBox(b, nodeById)),
+        false,
+        `overlap between ${a.id} and ${b.id}`,
+      )
     }
   }
 
@@ -650,4 +677,317 @@ test('fitFleetContainerToChildren expands squad frame cleanly after dragging a c
   assert.ok(nextFleet)
   assert.ok(nextFleet.width > origFleet.width, 'container width expanded to fit dragged child')
   assert.ok(nextFleet.height > origFleet.height, 'container height expanded to fit dragged child')
+})
+
+test('multi-squad 12-member tall squad + 4-member flat squad + 2 standalones align on Row 1 with 2x2 wrap and zero void', () => {
+  const alphaNodes = [
+    makeSession({ slot_id: 'alpha-l1', name: 'alpha-leader1', org_role: 'leader', team_group: 'alpha-studio' }),
+    makeSession({ slot_id: 'alpha-l2', name: 'alpha-leader2', org_role: 'leader', team_group: 'alpha-studio', parent_slot_id: 'alpha-l1' }),
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeSession({
+        slot_id: `alpha-w${i + 1}`,
+        name: `alpha-worker-${i + 1}`,
+        org_role: 'worker',
+        team_group: 'alpha-studio',
+        parent_slot_id: 'alpha-l2',
+      }),
+    ),
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeSession({
+        slot_id: `alpha-d${i + 1}`,
+        name: `alpha-direct-${i + 1}`,
+        org_role: 'worker',
+        team_group: 'alpha-studio',
+      }),
+    ),
+  ]
+  const betaNodes = Array.from({ length: 4 }, (_, i) =>
+    makeSession({ slot_id: `beta-${i + 1}`, name: `beta-${i + 1}`, org_role: 'worker', team_group: 'beta-studio' }),
+  )
+  const standalones = [
+    makeSession({ slot_id: 'gamma', name: 'gamma-solo-1', org_role: 'leader', team_group: 'gamma-solo-1' }),
+    makeSession({ slot_id: 'delta', name: 'delta-solo-2', org_role: 'worker', team_group: 'delta-solo-2' }),
+  ]
+
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [...alphaNodes, ...betaNodes, ...standalones] }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const alphaFleet = built.nodes.find((n) => n.id === makeSquadFleetId('alpha-studio'))
+  const betaFleet = built.nodes.find((n) => n.id === makeSquadFleetId('beta-studio'))
+  const gammaCard = built.nodes.find((n) => n.id === sessionNodeId('gamma'))
+  const deltaCard = built.nodes.find((n) => n.id === sessionNodeId('delta'))
+  assert.ok(alphaFleet && betaFleet && gammaCard && deltaCard)
+
+  // Flat 4-member beta-studio wraps into balanced 2x2 grid (~644x436), not skinny 4x1 ribbon (~1268x252)
+  assert.equal(betaFleet.width, 644, `expected 2x2 beta-studio width 644, got ${betaFleet.width}`)
+  assert.equal(betaFleet.height, 436, `expected 2x2 beta-studio height 436, got ${betaFleet.height}`)
+
+  // All 4 top-level workspaces sit cleanly side-by-side on Row 1 (identical Y)
+  assert.equal(betaFleet.position.y, alphaFleet.position.y)
+  assert.equal(gammaCard.position.y, alphaFleet.position.y)
+  assert.equal(deltaCard.position.y, alphaFleet.position.y)
+
+  // Zero bounding-box overlap across all top-level workspace nodes and all session cards
+  const topWorkspaces = [alphaFleet, betaFleet, gammaCard, deltaCard]
+  for (let i = 0; i < topWorkspaces.length; i++) {
+    for (let j = i + 1; j < topWorkspaces.length; j++) {
+      assert.equal(
+        boxesOverlap(nodeBox(topWorkspaces[i]), nodeBox(topWorkspaces[j])),
+        false,
+        `top workspaces ${topWorkspaces[i].id} and ${topWorkspaces[j].id} must not overlap`,
+      )
+    }
+  }
+
+  const nodeById = new Map(built.nodes.map((n) => [n.id, n]))
+  const allSessions = built.nodes.filter((n) => n.type === 'session')
+  for (let i = 0; i < allSessions.length; i++) {
+    for (let j = i + 1; j < allSessions.length; j++) {
+      assert.equal(
+        boxesOverlap(absNodeBox(allSessions[i], nodeById), absNodeBox(allSessions[j], nodeById)),
+        false,
+        `session cards ${allSessions[i].id} and ${allSessions[j].id} must not overlap`,
+      )
+    }
+  }
+})
+
+test('2D balanced masonry packs overflowing squads under shorter columns with zero overlap and no giant void', () => {
+  const tallSquad = [
+    makeSession({ slot_id: 't-l1', name: 't-l1', org_role: 'leader', team_group: 'tall-squad' }),
+    ...Array.from({ length: 8 }, (_, i) =>
+      makeSession({
+        slot_id: `t-w${i + 1}`,
+        name: `t-w${i + 1}`,
+        org_role: 'worker',
+        team_group: 'tall-squad',
+        parent_slot_id: 't-l1',
+      }),
+    ),
+    ...Array.from({ length: 4 }, (_, i) =>
+      makeSession({ slot_id: `t-d${i + 1}`, name: `t-d${i + 1}`, org_role: 'worker', team_group: 'tall-squad' }),
+    ),
+  ]
+  const mediumSquads = ['med-a', 'med-b', 'med-c', 'med-d'].flatMap((grp) =>
+    Array.from({ length: 4 }, (_, i) =>
+      makeSession({ slot_id: `${grp}-${i + 1}`, name: `${grp}-${i + 1}`, org_role: 'worker', team_group: grp }),
+    ),
+  )
+
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [...tallSquad, ...mediumSquads] }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const fleets = built.nodes.filter((n) => n.type === 'directFleet')
+  assert.equal(fleets.length, 5)
+  const tallFleet = fleets.find((n) => n.id === makeSquadFleetId('tall-squad'))
+  const wrappedFleets = fleets.filter((n) => n.position.y > tallFleet.position.y)
+  assert.ok(wrappedFleets.length >= 1, 'with 5 squads, at least 1 squad wraps below Row 1')
+
+  // Masonry places overflowing squad directly below a shorter Row-1 column (above tallFleet bottom), NOT below tallFleet
+  const tallBottom = tallFleet.position.y + tallFleet.height
+  assert.ok(
+    wrappedFleets.some((f) => f.position.y < tallBottom),
+    `expected wrapped squad to fill shorter column above tallFleet bottom (${tallBottom})`,
+  )
+
+  // Mathematically zero bounding-box overlap across all fleet containers
+  for (let i = 0; i < fleets.length; i++) {
+    for (let j = i + 1; j < fleets.length; j++) {
+      assert.equal(
+        boxesOverlap(nodeBox(fleets[i]), nodeBox(fleets[j])),
+        false,
+        `fleet overlap between ${fleets[i].id} and ${fleets[j].id}`,
+      )
+    }
+  }
+})
+
+test('solo-squad mode expands 5 direct subordinates into 1 single 5-col row with 5 direct edges and 0 subTeamGroup', () => {
+  assert.equal(pickAdaptiveGridCols(5, 5), 5)
+  assert.equal(pickAdaptiveGridCols(6, 5), 3)
+  assert.equal(pickAdaptiveGridCols(7, 5), 4)
+  assert.equal(pickAdaptiveGridCols(9, 5), 5)
+
+  const alphaNodes = [
+    makeSession({ slot_id: 'alpha-l2', name: 'alpha-leader2', org_role: 'leader', team_group: 'alpha-studio' }),
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeSession({
+        slot_id: `alpha-w${i + 1}`,
+        name: `alpha-worker-${i + 1}`,
+        org_role: 'worker',
+        team_group: 'alpha-studio',
+        parent_slot_id: 'alpha-l2',
+      }),
+    ),
+  ]
+  const otherSquad = [
+    makeSession({ slot_id: 'other-1', name: 'other-1', team_group: 'other-studio' }),
+    makeSession({ slot_id: 'other-2', name: 'other-2', team_group: 'other-studio' }),
+  ]
+
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [...alphaNodes, ...otherSquad] }),
+    scope: 'local',
+    activeOnly: false,
+    selectedSquads: ['alpha-studio'],
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const subTeams = built.nodes.filter((n) => n.type === 'subTeamGroup')
+  assert.equal(subTeams.length, 0, '5 subordinates fit on 1 single 5-col row in solo-squad mode -> 0 subTeamGroup')
+
+  const fleetId = makeSquadFleetId('alpha-studio')
+  const workers = built.nodes.filter(
+    (n) => n.type === 'session' && n.id !== sessionNodeId('alpha-l2'),
+  )
+  assert.equal(workers.length, 5)
+  for (const w of workers) {
+    assert.equal(w.parentId, fleetId, 'single-row workers stay direct children of directFleet')
+    assert.equal(w.position.y, workers[0].position.y, 'all 5 workers sit on the exact same single horizontal row')
+  }
+
+  const directLeaderEdges = built.edges.filter((e) => e.source === sessionNodeId('alpha-l2'))
+  assert.equal(directLeaderEdges.length, 5, '1-to-5 direct reporting edges when all 5 fit on Row 1')
+})
+
+test('multi-row direct subordinates wrap into subTeamGroup with 1 clean edge, parent-before-child ordering, and container refit', () => {
+  const buildAndAssert = (workerCount, extraNodes, selectedSquads) => {
+    const leader = makeSession({
+      slot_id: 'lead-x',
+      name: 'alpha-leader2',
+      org_role: 'leader',
+      team_group: 'alpha-studio',
+    })
+    const workers = Array.from({ length: workerCount }, (_, i) =>
+      makeSession({
+        slot_id: `wx-${i + 1}`,
+        name: `wx-${i + 1}`,
+        org_role: 'worker',
+        team_group: 'alpha-studio',
+        parent_slot_id: 'lead-x',
+        busy: i === 0,
+      }),
+    )
+
+    const built = buildTopologyGraph({
+      data: makeTopology({ nodes: [leader, ...workers, ...extraNodes] }),
+      scope: 'local',
+      activeOnly: false,
+      selectedSquads,
+      searchQuery: 'wx-3',
+      enrollingSlotIds: new Set(),
+      onQuickEnroll: () => {},
+      nowMs: NOW_MS,
+    })
+
+    const fleetId = makeSquadFleetId('alpha-studio')
+    const subTeamId = makeSubTeamGroupId('lead-x')
+    const fleetIdx = built.nodes.findIndex((n) => n.id === fleetId)
+    const subTeamIdx = built.nodes.findIndex((n) => n.id === subTeamId)
+    assert.ok(fleetIdx >= 0 && subTeamIdx > fleetIdx, 'directFleet must appear before subTeamGroup')
+
+    const subTeam = built.nodes[subTeamIdx]
+    assert.equal(subTeam.type, 'subTeamGroup')
+    assert.equal(subTeam.parentId, fleetId)
+    assert.equal(subTeam.data.kind, 'subTeamGroup')
+    assert.equal(subTeam.data.leaderName, 'alpha-leader2')
+    assert.equal(subTeam.data.count, workerCount)
+    assert.equal(subTeam.data.busyCount, 1)
+    assert.equal(subTeam.data.dimmed, false, 'search match inside subTeamGroup keeps it un-dimmed')
+    assert.equal(built.nodes[fleetIdx].data.dimmed, false, 'search match inside subTeamGroup keeps fleet un-dimmed')
+
+    for (const w of workers) {
+      const wIdx = built.nodes.findIndex((n) => n.id === sessionNodeId(w.slot_id))
+      assert.ok(wIdx > subTeamIdx, `member ${w.slot_id} must appear strictly after subTeamGroup`)
+      assert.equal(built.nodes[wIdx].parentId, subTeamId)
+    }
+
+    const outgoingFromLeader = built.edges.filter((e) => e.source === sessionNodeId('lead-x'))
+    assert.equal(outgoingFromLeader.length, 1, 'leader must emit exactly 1 reporting edge to subTeamGroup')
+    assert.equal(outgoingFromLeader[0].target, subTeamId)
+    assert.equal(outgoingFromLeader[0].sourceHandle, 'bottom')
+    assert.equal(outgoingFromLeader[0].targetHandle, 'top')
+
+    // Zero individual leader -> wrapped worker edges
+    const directChildEdges = built.edges.filter(
+      (e) => e.source === sessionNodeId('lead-x') && e.target.startsWith('session:wx-'),
+    )
+    assert.equal(directChildEdges.length, 0)
+
+    // Dragging the last worker past the right & bottom edge refits BOTH subTeamGroup and enclosing directFleet
+    const origSubTeam = subTeam
+    const origFleet = built.nodes[fleetIdx]
+    const lastWorkerId = sessionNodeId(`wx-${workerCount}`)
+    const dragged = built.nodes.map((n) =>
+      n.id === lastWorkerId
+        ? { ...n, position: { x: n.position.x + 500, y: n.position.y + 240 } }
+        : n,
+    )
+    const refitted = fitFleetContainerToChildren(dragged, subTeamId)
+    const nextSubTeam = refitted.find((n) => n.id === subTeamId)
+    const nextFleet = refitted.find((n) => n.id === fleetId)
+    assert.ok(nextSubTeam.width > origSubTeam.width, `expected subTeam width > ${origSubTeam.width}, got ${nextSubTeam.width}`)
+    assert.ok(nextSubTeam.height > origSubTeam.height, `expected subTeam height > ${origSubTeam.height}, got ${nextSubTeam.height}`)
+    assert.ok(nextFleet.width > origFleet.width, `expected fleet width > ${origFleet.width}, got ${nextFleet.width}`)
+    assert.ok(nextFleet.height > origFleet.height, `expected fleet height > ${origFleet.height}, got ${nextFleet.height}`)
+
+    // Pure status tick inside subTeamGroup updates busyCount while preserving user drag positions
+    const draggedInBounds = built.nodes.map((n) =>
+      n.id === sessionNodeId('wx-2')
+        ? { ...n, position: { x: n.position.x + 12, y: n.position.y + 8 } }
+        : n,
+    )
+    const busyTickBuilt = buildTopologyGraph({
+      data: makeTopology({
+        nodes: [
+          leader,
+          ...workers.map((w, idx) => (idx === 1 ? { ...w, busy: true } : w)),
+          ...extraNodes,
+        ],
+      }),
+      scope: 'local',
+      activeOnly: false,
+      selectedSquads,
+      searchQuery: 'wx-3',
+      enrollingSlotIds: new Set(),
+      onQuickEnroll: () => {},
+      nowMs: NOW_MS,
+    })
+    const afterTick = reconcileNodesIncremental(draggedInBounds, busyTickBuilt.nodes, false)
+    const wx2AfterTick = afterTick.find((n) => n.id === sessionNodeId('wx-2'))
+    const subTeamAfterTick = afterTick.find((n) => n.id === subTeamId)
+    assert.deepEqual(
+      wx2AfterTick.position,
+      draggedInBounds.find((n) => n.id === sessionNodeId('wx-2')).position,
+      'status tick must preserve in-group card drag position',
+    )
+    assert.equal(subTeamAfterTick.data.busyCount, 2, 'subTeamGroup busyCount must update on status tick')
+  }
+
+  // Case 1: 5 workers in multi-squad mode (3+2 -> subTeamGroup)
+  buildAndAssert(
+    5,
+    [makeSession({ slot_id: 'peer-1', name: 'peer-1', team_group: 'other-studio' })],
+    undefined,
+  )
+
+  // Case 2: 7 workers in solo-squad mode (4+3 -> subTeamGroup)
+  buildAndAssert(7, [], ['alpha-studio'])
 })

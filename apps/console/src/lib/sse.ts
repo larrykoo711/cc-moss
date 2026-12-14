@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { toast } from 'sonner'
+import { notify } from './notify'
 import { isDemoMode } from './api'
 import type {
   MossEventKind,
@@ -387,9 +387,9 @@ class MossSseClient {
         this.setStatus('offline')
         if (!this.authExpiredNotified) {
           this.authExpiredNotified = true
-          toast.error('本地控制台会话已失效或令牌已轮换', {
+          notify.error('本地控制台会话已失效或令牌已轮换', {
             id: 'moss-sse-auth-expired',
-            description: '实时连接已停止重试，请在终端重新运行 `cc-moss moss web` 获取最新链接。',
+            description: '实时连接已停止重试，请在终端重新运行 cc-moss moss web 获取最新链接。',
             duration: 10_000,
           })
         }

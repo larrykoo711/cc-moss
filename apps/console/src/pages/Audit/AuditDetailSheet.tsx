@@ -9,8 +9,8 @@ import {
   RiTimeLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { DetailSheet, StatusPill, type StatusPillTone } from '../../components/larry-ui'
+import { notify } from '../../lib/notify'
 import type { AuditRow } from '../../lib/types'
 
 export interface AuditDetailSheetProps {
@@ -212,7 +212,7 @@ export function AuditDetailSheet({
     if (activeRowIdRef.current !== targetRowId) return
     if (ok) {
       setCopiedPrompt(true)
-      toast.success('已复制排查提示，可直接粘贴给 Agent 诊断')
+      notify.copied('排查提示', '可直接粘贴给 Agent 定位原因')
       if (promptTimerRef.current !== null) {
         window.clearTimeout(promptTimerRef.current)
       }
@@ -221,7 +221,7 @@ export function AuditDetailSheet({
         setCopiedPrompt(false)
       }, 1800)
     } else {
-      toast.error('复制失败，请检查浏览器剪贴板权限')
+      notify.error('复制失败', { description: '请检查浏览器剪贴板权限' })
     }
   }
 
@@ -231,7 +231,7 @@ export function AuditDetailSheet({
     if (activeRowIdRef.current !== targetRowId) return
     if (ok) {
       setCopiedJson(true)
-      toast.success('已复制脱敏 audit.jsonl 原始 JSON')
+      notify.copied('脱敏原始 JSON', '来自 audit.jsonl 脱敏快照')
       if (jsonTimerRef.current !== null) {
         window.clearTimeout(jsonTimerRef.current)
       }
@@ -240,7 +240,7 @@ export function AuditDetailSheet({
         setCopiedJson(false)
       }, 1800)
     } else {
-      toast.error('复制失败，请检查浏览器剪贴板权限')
+      notify.error('复制失败', { description: '请检查浏览器剪贴板权限' })
     }
   }
 

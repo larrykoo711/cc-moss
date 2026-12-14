@@ -12,7 +12,7 @@ import {
   RiUserHeartLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react'
-import { toast } from 'sonner'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   DetailSheet,
@@ -117,8 +117,8 @@ export function PersonaMasonry({
   const copyPath = (relPath: string) => {
     if (navigator.clipboard) {
       void navigator.clipboard.writeText(relPath).then(
-        () => toast.success(`已复制路径 ${relPath}`),
-        () => toast.error('复制失败'),
+        () => notify.copied('文档路径', relPath),
+        () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
       )
     }
   }
@@ -137,9 +137,11 @@ export function PersonaMasonry({
       setOpeningFinder(true)
       try {
         const res = await api.openKnowledgeFinder(subdir)
-        toast.success(`已在 Finder 中打开 ${res.target}`)
+        notify.success('已在 Finder 中打开目录', { description: res.target })
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '无法打开 Finder')
+        notify.error('无法打开 Finder', {
+          description: err instanceof Error ? err.message : '请检查本地目录权限',
+        })
       } finally {
         setOpeningFinder(false)
       }
@@ -157,10 +159,12 @@ export function PersonaMasonry({
       const res = await api.saveKnowledgeDoc(selectedCard.rel_path, draft)
       setSelectedCard((prev) => (prev ? { ...prev, body: res.body } : prev))
       setDraft(res.body)
-      toast.success(`已保存 ${res.rel_path} 并刷新索引`)
+      notify.success('文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
       onDocSaved?.()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存 Markdown 失败')
+      notify.error('保存 Markdown 失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       setSaving(false)
     }

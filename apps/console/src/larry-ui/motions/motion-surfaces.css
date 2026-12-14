@@ -153,7 +153,206 @@
   animation: larry-top-sheet-in var(--dur-view) var(--ease-out) both;
 }
 .larry-top-sheet-exit {
-  animation: larry-top-sheet-out var(--dur-exit) var(--ease-in) both;
+  animation: larry-top-sheet-out var(--dur-exit) var(--ease-out) both;
+}
+
+/* SpotlightSearch bidirectional open/close motion presets (Radix Dialog data-state) */
+@keyframes larry-spotlight-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes larry-spotlight-backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes larry-spotlight-center-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes larry-spotlight-center-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.99);
+  }
+}
+@keyframes larry-spotlight-top-in {
+  from {
+    opacity: 0;
+    transform: translateY(-30px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes larry-spotlight-top-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-22px) scale(0.985);
+  }
+}
+@keyframes larry-chip-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes larry-spotlight-beam {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(340%);
+  }
+}
+
+.larry-spotlight-backdrop[data-state="open"] {
+  animation: larry-spotlight-backdrop-in 180ms var(--ease-out) both;
+}
+.larry-spotlight-backdrop[data-state="closed"] {
+  animation: larry-spotlight-backdrop-out 145ms var(--ease-out) both;
+}
+
+.larry-spotlight-center {
+  transform-origin: 50% 44%;
+}
+.larry-spotlight-center[data-state="open"] {
+  animation: larry-spotlight-center-in 180ms var(--ease-out) both;
+}
+.larry-spotlight-center[data-state="closed"] {
+  animation: larry-spotlight-center-out 140ms var(--ease-out) both;
+}
+
+.larry-spotlight-top {
+  transform-origin: 50% 0%;
+}
+.larry-spotlight-top[data-state="open"] {
+  animation: larry-spotlight-top-in 210ms var(--ease-out) both;
+}
+.larry-spotlight-top[data-state="closed"] {
+  animation: larry-spotlight-top-out 150ms var(--ease-out) both;
+}
+
+/* Unified mobile top slide-down drawer (<768px) — overrides desktop floating motions cleanly */
+@media (max-width: 767.98px) {
+  [data-slot="spotlight-search"][data-mobile-sheet="true"] {
+    transform-origin: 50% 0%;
+  }
+  [data-slot="spotlight-search"][data-mobile-sheet="true"][data-state="open"] {
+    animation: larry-top-sheet-in 220ms var(--ease-out) both;
+  }
+  [data-slot="spotlight-search"][data-mobile-sheet="true"][data-state="closed"] {
+    animation: larry-top-sheet-out 160ms var(--ease-out) both;
+  }
+}
+
+[data-slot="spotlight-search"][data-motion="instant"][data-state="open"],
+[data-slot="spotlight-search"][data-motion="instant"][data-state="closed"] {
+  animation: none !important;
+}
+
+.larry-chip-in {
+  animation: larry-chip-pop 140ms var(--ease-out) both;
+}
+
+.larry-spotlight-beam {
+  width: 34%;
+  will-change: transform;
+  animation: larry-spotlight-beam 1150ms var(--ease-standard) infinite;
+}
+
+/* Spotlight Recommendation trailing icon micro-animations (pure CSS, GPU-composited) */
+@keyframes larry-rec-flicker {
+  0%,
+  100% {
+    opacity: 0.92;
+    transform: translateY(0) scale(1) rotate(0deg);
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(-0.5px) scale(1.1) rotate(-4deg);
+  }
+  70% {
+    opacity: 0.85;
+    transform: translateY(0.5px) scale(0.96) rotate(3deg);
+  }
+}
+
+@keyframes larry-rec-rise {
+  0%,
+  100% {
+    transform: translate(0, 0);
+  }
+  50% {
+    transform: translate(1.5px, -1.5px);
+  }
+}
+
+@keyframes larry-rec-sparkle {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(0.92) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12) rotate(12deg);
+  }
+}
+
+@keyframes larry-rec-pulse {
+  0%,
+  100% {
+    opacity: 0.58;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+.larry-rec-flicker {
+  transform-origin: center bottom;
+  animation: larry-rec-flicker 2.2s ease-in-out infinite;
+}
+
+.larry-rec-rise {
+  animation: larry-rec-rise 1.9s ease-in-out infinite;
+}
+
+.larry-rec-sparkle {
+  animation: larry-rec-sparkle 2.4s ease-in-out infinite;
+}
+
+.larry-rec-pulse {
+  animation: larry-rec-pulse 2s ease-in-out infinite;
 }
 
 /* Progressive-enhancement scroll reveal: stays visible when scripting is disabled */
@@ -545,6 +744,26 @@ html:active-view-transition-type(larry-back)::view-transition-new(larry-stage) {
   html:active-view-transition-type(larry-forward)::view-transition-new(larry-stage),
   html:active-view-transition-type(larry-back)::view-transition-new(larry-stage) {
     animation: 130ms var(--ease-out) 75ms both larry-vt-reduced-in !important;
+  }
+  .larry-spotlight-backdrop[data-state="open"],
+  .larry-spotlight-center[data-state="open"],
+  .larry-spotlight-top[data-state="open"],
+  [data-slot="spotlight-search"][data-mobile-sheet="true"][data-state="open"] {
+    animation: larry-spotlight-backdrop-in 120ms var(--ease-out) both !important;
+  }
+  .larry-spotlight-backdrop[data-state="closed"],
+  .larry-spotlight-center[data-state="closed"],
+  .larry-spotlight-top[data-state="closed"],
+  [data-slot="spotlight-search"][data-mobile-sheet="true"][data-state="closed"] {
+    animation: larry-spotlight-backdrop-out 90ms var(--ease-out) both !important;
+  }
+  .larry-chip-in,
+  .larry-spotlight-beam,
+  .larry-rec-flicker,
+  .larry-rec-rise,
+  .larry-rec-sparkle,
+  .larry-rec-pulse {
+    animation: none !important;
   }
   .larry-reveal[data-reveal="hidden"],
   .larry-reveal[data-reveal="visible"] {

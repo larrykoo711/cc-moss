@@ -1,4 +1,3 @@
-// @larry-ui-source: components/hooks/use-composed-input.ts
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isComposingKey, type ComposingKeyEvent } from './ime'
 

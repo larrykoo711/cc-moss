@@ -20,9 +20,9 @@ import {
   RiSparkling2Fill,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { DetailSheet, MarkdownView, StatusPill, type StatusPillTone } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { notify } from '../../lib/notify'
 import type { SkillDetailResponse, SkillItem } from '../../lib/types'
 
 export interface SkillDetailSheetProps {
@@ -219,14 +219,14 @@ export function SkillDetailSheet({
     try {
       await navigator.clipboard.writeText(path)
       setCopiedPath(true)
-      toast.success('已复制技能路径')
+      notify.copied('技能路径', path)
       if (pathCopyTimerRef.current !== null) window.clearTimeout(pathCopyTimerRef.current)
       pathCopyTimerRef.current = window.setTimeout(() => {
         setCopiedPath(false)
         pathCopyTimerRef.current = null
       }, 1800)
     } catch {
-      toast.error('无法写入剪贴板，请手动选中路径复制')
+      notify.error('复制技能路径失败', { description: '请检查剪贴板权限或手动选中路径复制' })
     }
   }, [activeItem?.path])
 
@@ -236,14 +236,14 @@ export function SkillDetailSheet({
     try {
       await navigator.clipboard.writeText(body)
       setCopiedMarkdown(true)
-      toast.success('已复制 SKILL.md 正文')
+      notify.copied('SKILL.md 正文')
       if (mdCopyTimerRef.current !== null) window.clearTimeout(mdCopyTimerRef.current)
       mdCopyTimerRef.current = window.setTimeout(() => {
         setCopiedMarkdown(false)
         mdCopyTimerRef.current = null
       }, 1800)
     } catch {
-      toast.error('无法写入剪贴板，请手动选中正文复制')
+      notify.error('复制正文失败', { description: '请检查剪贴板权限或手动选中正文复制' })
     }
   }, [detail?.body_markdown])
 
@@ -251,13 +251,18 @@ export function SkillDetailSheet({
     const name = activeItem?.name
     if (!name) return
     setDispatchingUpgrade(true)
+    const pending = notify.loading(`正在派发 ${name} 升级指令…`, {
+      id: `moss-skill-upgrade-${name}`,
+    })
     try {
       const res = await api.dispatchSkillUpgrade([name])
-      toast.success(res.message || `已派发 %skills-upgrade ${name}`, {
+      pending.settle.success(res.message || `已派发 ${name} 升级指令`, {
         description: `指令：${res.command}`,
       })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '派发技能升级指令失败')
+      pending.settle.error('派发技能升级指令失败', {
+        description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
+      })
     } finally {
       setDispatchingUpgrade(false)
     }
@@ -511,7 +516,7 @@ export function SkillDetailSheet({
                     href={activeItem.source_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-foreground transition-colors hover:border-primary-border hover:text-primary-ink"
                   >
                     <span>{activeItem.source_repo}</span>
                     <RiExternalLinkLine className="size-3 text-subtle" aria-hidden="true" />

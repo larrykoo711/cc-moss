@@ -386,7 +386,7 @@ pub fn probe_runtime_inventory(state: &Path) -> (Vec<RuntimeItem>, RuntimeBinary
     let ccmoss_latest = cache.latest.get("cc-moss").cloned();
     let ccmoss_upd = ccmoss_latest
         .as_deref()
-        .is_some_and(|l| l.trim_start_matches('v') != ccmoss_ver.trim_start_matches('v'));
+        .is_some_and(|l| is_newer_version(&ccmoss_ver, l));
     items.push(RuntimeItem {
         id: "cc-moss".to_string(),
         label: "cc-moss".to_string(),
@@ -515,7 +515,7 @@ fn build_agent_runtime_item(
         .and_then(|p| probe_cli_version(p, "--version"));
     let codesign_ok = resolved.and_then(verify_codesign_macos);
     let update_available = match (version.as_deref(), cached_latest) {
-        (Some(cur), Some(lat)) => !versions_equal(cur, lat),
+        (Some(cur), Some(lat)) => is_newer_version(cur, lat),
         _ => false,
     };
 
@@ -586,6 +586,44 @@ fn extract_semver_token(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_semver_nums(raw: &str) -> Option<(Vec<u64>, Option<String>)> {
+    let tok = extract_semver_token(raw)?;
+    let (core, pre) = match tok.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (tok.as_str(), None),
+    };
+    let nums: Option<Vec<u64>> = core.split('.').map(|s| s.parse::<u64>().ok()).collect();
+    Some((nums?, pre))
+}
+
+/// Returns `true` strictly when `latest` is a newer semver than `current`.
+/// Avoids false-positive update alerts when a self-updating CLI (e.g. `agy` v1.5.28)
+/// is ahead of its Homebrew cask metadata (e.g. v1.5.26).
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    if versions_equal(current, latest) {
+        return false;
+    }
+    if let (Some((c_nums, c_pre)), Some((l_nums, l_pre))) =
+        (parse_semver_nums(current), parse_semver_nums(latest))
+    {
+        let max_len = c_nums.len().max(l_nums.len());
+        for i in 0..max_len {
+            let cv = c_nums.get(i).copied().unwrap_or(0);
+            let lv = l_nums.get(i).copied().unwrap_or(0);
+            if lv != cv {
+                return lv > cv;
+            }
+        }
+        return match (c_pre, l_pre) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(cp), Some(lp)) => lp > cp,
+            (None, None) => false,
+        };
+    }
+    false
 }
 
 fn versions_equal(a: &str, b: &str) -> bool {
@@ -933,5 +971,8 @@ mod tests {
         assert_eq!(extract_semver_token("tmux 3.5a"), Some("3.5a".into()));
         assert!(versions_equal("v2.1.346", "2.1.346"));
         assert!(!versions_equal("v1.5.28", "1.5.30"));
+        assert!(is_newer_version("v1.5.28", "v1.5.30"));
+        assert!(!is_newer_version("v1.5.28", "v1.5.26"));
+        assert!(!is_newer_version("v2.1.346", "2.1.346"));
     }
 }

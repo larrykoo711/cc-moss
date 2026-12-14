@@ -26,16 +26,15 @@ import {
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
   StatusPill,
   SwapStage,
-  useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
@@ -279,9 +278,9 @@ export function ContactsDirectoryView({
         copyTimerRef.current = window.setTimeout(() => {
           setCopiedUid((curr) => (curr === person.uid ? null : curr))
         }, 1600)
-        toast.success(`已复制 ${person.name} 的 User ID`)
+        notify.copied(`${person.name} 的 User ID`, person.uid)
       },
-      () => toast.error('复制失败'),
+      () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
     )
   }
 
@@ -289,8 +288,8 @@ export function ContactsDirectoryView({
     if (!person.username || !navigator.clipboard) return
     const text = `@${person.username}`
     void navigator.clipboard.writeText(text).then(
-      () => toast.success(`已复制 ${text}`),
-      () => toast.error('复制失败'),
+      () => notify.copied(text),
+      () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
     )
   }
 
@@ -312,10 +311,14 @@ export function ContactsDirectoryView({
         ...prev,
         [person.uid]: res.private_notes || '（该同事暂未记录具体私密备注）',
       }))
-      toast.success(`已拆封 ${person.name} 的私密备注，本次查看已记入 audit.jsonl`)
+      notify.success(`已拆封 ${person.name} 的私密备注`, {
+        description: '本次查看记录已写入 audit.jsonl',
+      })
     } catch (err) {
       if (!mountedRef.current) return
-      toast.error(err instanceof Error ? err.message : '拆封私密备注失败')
+      notify.error('拆封私密备注失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       if (mountedRef.current) {
         setRevealingUids((prev) => {
@@ -335,7 +338,7 @@ export function ContactsDirectoryView({
       return next
     })
     setNoteModalPerson(null)
-    toast.info(`已重新封存 ${person.name} 的私密备注`)
+    notify.info(`已重新封存 ${person.name} 的私密备注`)
   }
 
   const handleSaveRolesInternal = async (channelId: string, payload: ChannelRolesInput) => {
@@ -1061,7 +1064,6 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
 
   const mountedRef = useRef(true)
   const loadAbortRef = useRef<AbortController | null>(null)
-  const searchInput = useComposedInput(query, setQuery, { debounceMs: 180 })
 
   const load = useCallback(async (options?: { manual?: boolean }) => {
     const manual = options?.manual ?? false
@@ -1192,7 +1194,7 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
               }
             : prev,
         )
-        toast.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`)
+        notify.success(res.followed ? `已关注 ${person.name}` : `已取消关注 ${person.name}`)
       } catch (err) {
         if (!mountedRef.current) return
         setData((prev) =>
@@ -1205,7 +1207,9 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
               }
             : prev,
         )
-        toast.error(err instanceof Error ? err.message : '更新关注状态失败')
+        notify.error('更新关注状态失败', {
+          description: err instanceof Error ? err.message : '变更已回滚',
+        })
       } finally {
         if (mountedRef.current) {
           setFollowingUids((prev) => {
@@ -1241,9 +1245,11 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
               }
             : prev,
         )
-        toast.success('已保存频道对话权限配置')
+        notify.success('频道对话权限已保存')
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '保存频道权限配置失败')
+        notify.error('保存频道权限配置失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
         throw err
       }
     },
@@ -1253,16 +1259,20 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
   const hasActiveFilters =
     (tab === 'colleagues' && (kindFilter !== 'all' || followedOnly)) ||
     (tab === 'channels' && !joinedOnly) ||
-    query.trim() !== '' ||
-    searchInput.draft.trim() !== ''
+    query.trim() !== ''
 
   const handleResetFilters = useCallback(() => {
     setKindFilter('all')
     setFollowedOnly(false)
     setJoinedOnly(true)
-    searchInput.clear()
     setQuery('')
-  }, [setKindFilter, setFollowedOnly, setJoinedOnly, searchInput])
+  }, [setKindFilter, setFollowedOnly, setJoinedOnly])
+
+  usePageSearch({
+    placeholder: tab === 'colleagues' ? '搜索同事姓名、@账号…' : '搜索 Slack 群组…',
+    query,
+    onQueryChange: setQuery,
+  })
 
   const headerRight = useMemo(
     () => (
@@ -1336,15 +1346,6 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
           </MossTooltip>
         )}
 
-        <HeaderSearch
-          mobileIconOnly
-          value={searchInput.draft}
-          onChange={searchInput.setValue}
-          onSubmit={searchInput.commitNow}
-          placeholder={tab === 'colleagues' ? '搜索姓名、@账号、岗位…' : '搜索群组、成员、简介…'}
-          className="w-auto md:w-48 lg:w-56"
-        />
-
         {hasActiveFilters && (
           <MossTooltip side="bottom" content="重置筛选">
             <button
@@ -1385,7 +1386,6 @@ export function ContactsPage({ botName = 'Moss' }: Readonly<ContactsPageProps>) 
       setFollowedOnly,
       joinedOnly,
       setJoinedOnly,
-      searchInput,
       hasActiveFilters,
       handleResetFilters,
       workspaceName,

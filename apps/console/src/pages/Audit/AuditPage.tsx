@@ -24,22 +24,20 @@ import {
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { toast } from 'sonner'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   createMossTableColumns,
   DataTable,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
   SwapStage,
-  useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
-  type SearchScopeOption,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import { useMossEvents } from '../../lib/sse'
@@ -83,12 +81,6 @@ const BOARD_RANGE_TABS: readonly AdaptiveTabItem<AuditBoardRange>[] = [
   { value: '24h', label: '24h' },
   { value: '7d', label: '7天' },
   { value: '30d', label: '30天' },
-]
-
-const SCOPE_OPTIONS: readonly SearchScopeOption[] = [
-  { key: 'actor', label: '操作者' },
-  { key: 'action', label: '动作' },
-  { key: 'target', label: '对象' },
 ]
 
 /** C-end friendly labels for execution sources (values remain API-compatible). */
@@ -354,7 +346,7 @@ function readCachedAuditRecords(key: string): AuditResponse | null {
 
 /**
  * Prefetches the exact target Audit sub-view payload before `startViewTransition`
- * commits so navigating from Overview › 安全动态 renders populated data + detail
+ * commits so navigating from Overview security feed renders populated data + detail
  * drawer on Frame 1 with zero shimmer-list flash.
  */
 export async function prefetchAuditRoute(search: string): Promise<void> {
@@ -442,7 +434,7 @@ export function AuditPage({
     'ALL',
     { validate: isAuditResultFilter },
   )
-  // Deep-linking `/audit?id=...` from Overview › 安全动态 bypasses stale persisted filters so
+  // Deep-linking `/audit?id=...` from Overview security feed bypasses stale persisted filters so
   // the clicked record is guaranteed visible and opens immediately without a filter miss.
   const [view, setViewState] = useState<AuditViewFilter>(
     initialView ?? (initialDeepId ? 'all' : persistedView),
@@ -533,8 +525,6 @@ export function AuditPage({
     setQuery(next)
     setPage(0)
   }, [])
-
-  const searchInput = useComposedInput(query, handleQueryCommit, { debounceMs: 220 })
 
   const load = useCallback(
     async (signal?: AbortSignal, options?: { silent?: boolean }) => {
@@ -810,23 +800,47 @@ export function AuditPage({
     plane !== 'ALL' ||
     resultFilter !== 'ALL' ||
     scope !== 'actor' ||
-    query.trim() !== '' ||
-    searchInput.draft.trim() !== ''
-
-  const { clear: clearSearchInput } = searchInput
+    query.trim() !== ''
 
   const handleResetFilters = useCallback(() => {
     setView('all')
     setPlane('ALL')
     setResultFilter('ALL')
     setScope('actor')
-    clearSearchInput()
     setQuery('')
     setPage(0)
-  }, [setView, setPlane, setResultFilter, setScope, clearSearchInput])
+  }, [setView, setPlane, setResultFilter, setScope])
+
+  const pageSearchItems = useMemo<PageSearchItem[]>(
+    () =>
+      visibleRows.slice(0, 60).map((row) => ({
+        id: `audit:${row.id}`,
+        title: `${row.action}${row.target ? ` · ${row.target}` : ''}`,
+        subtitle: row.explanation || row.actor,
+        group: 'audit',
+        badge: row.result_label,
+        metaText: row.at,
+        keywords: [row.actor, row.action, row.target, row.plane, row.category_label, row.result_label].filter(Boolean),
+        icon: <RiShieldCheckLine className="size-4" aria-hidden="true" />,
+        onSelect: () => {
+          setSubView('records')
+          setSelectedRow(row)
+        },
+      })),
+    [visibleRows, setSubView],
+  )
+
+  usePageSearch({
+    placeholder: '搜索审计记录…',
+    query,
+    onQueryChange: handleQueryCommit,
+    items: pageSearchItems,
+    groupLabels: { audit: '审计流水' },
+  })
 
   const handleExportJsonl = useCallback(async () => {
     setExporting(true)
+    const pending = notify.loading('正在准备脱敏审计导出…', { id: 'moss-audit-export' })
     try {
       const filename = formatExportFilename()
       if (isDemoMode()) {
@@ -835,7 +849,9 @@ export function AuditPage({
           type: 'text/plain;charset=utf-8',
         })
         triggerBlobDownload(blob, filename)
-        toast.success(`已导出脱敏审计记录（${visibleRows.length} 条）`)
+        pending.settle.success('脱敏审计记录已导出', {
+          description: `${filename}（${visibleRows.length} 条）`,
+        })
         return
       }
 
@@ -848,9 +864,11 @@ export function AuditPage({
       }
       const blob = await res.blob()
       triggerBlobDownload(blob, filename)
-      toast.success('已下载脱敏 audit.jsonl 审计导出文件')
+      pending.settle.success('脱敏 audit.jsonl 已下载', { description: filename })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导出 JSONL 失败')
+      pending.settle.error('导出审计 JSONL 失败', {
+        description: err instanceof Error ? err.message : '请稍后重试',
+      })
     } finally {
       setExporting(false)
     }
@@ -861,12 +879,11 @@ export function AuditPage({
       setView(targetView)
       setPlane((opts?.plane as AuditPlaneFilter) ?? 'ALL')
       setResultFilter((opts?.result as AuditResultFilter) ?? 'ALL')
-      clearSearchInput()
       setQuery('')
       setPage(0)
       setSubView('records')
     },
-    [clearSearchInput],
+    [setView, setPlane, setResultFilter, setSubView],
   )
 
   const selectedLiveRemainingSec = useMemo(() => {
@@ -908,23 +925,6 @@ export function AuditPage({
           </div>
         ) : (
           <>
-            <HeaderSearch
-              mobileIconOnly
-              value={searchInput.draft}
-              onChange={searchInput.setValue}
-              onSubmit={searchInput.commitNow}
-              scopes={SCOPE_OPTIONS}
-              activeScope={scope}
-              onScopeChange={(next) => {
-                setScope(next as AuditSearchScope)
-                setPage(0)
-              }}
-              placeholder={
-                scope === 'actor' ? '搜索操作者…' : scope === 'action' ? '搜索动作…' : '搜索对象…'
-              }
-              className="w-auto md:w-64 xl:w-72"
-            />
-
             <MossTooltip
               side="bottom"
               content={
@@ -1143,8 +1143,6 @@ export function AuditPage({
     [
       subView,
       boardRange,
-      scope,
-      searchInput,
       view,
       categoryFilterOptions,
       plane,

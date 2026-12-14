@@ -11,13 +11,15 @@ import {
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { Toaster, toast } from 'sonner'
 import { CcMossIcon } from './components/CcMossIcon'
+import { ConsoleSpotlight, HeaderSpotlightTrigger } from './components/ConsoleSpotlight'
 import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotContext'
+import { PageSearchProvider } from './components/PageSearchContext'
 import {
   ConsoleShell,
   DashboardRefreshProvider,
   HeaderRefresh,
+  MossToaster,
   MossTooltip,
   MossTooltipProvider,
   runDirectionalViewTransition,
@@ -30,6 +32,7 @@ import {
 import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
 import { StatusCapsule } from './components/StatusCapsule'
 import { api, subscribeCsrfTokenChange } from './lib/api'
+import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
 import { useTheme } from './lib/theme'
 import type {
@@ -197,7 +200,7 @@ function ConsoleAppInner() {
 
     void runDirectionalViewTransition(dir, async () => {
       // Pre-warm Audit data (bounded to 150ms) before View Transition captures the
-      // incoming frame so Overview › 安全动态 never flashes a skeleton list.
+      // incoming frame so Overview security feed never flashes a skeleton list.
       if (parsed.path === '/audit') {
         await Promise.race([
           prefetchAuditRoute(parsed.search),
@@ -378,8 +381,14 @@ function ConsoleAppInner() {
       setSlackPendingCount(nextPending)
       if (prevPending !== null && nextPending > prevPending) {
         const delta = nextPending - prevPending
-        toast.warning(`新增 ${delta} 项待批动作，已推送至 Slack 等待 Owner 确认`, {
-          description: '审批仅在 Slack Owner 通道生效，控制台保持只读观察。',
+        notify.warning(`新增 ${delta} 项待批动作`, {
+          id: 'moss-slack-pending',
+          description: '已推送至 Slack 等待 Owner 确认，控制台仅作只读观察。',
+          duration: 6500,
+          action: {
+            label: '去审计查看',
+            onClick: () => navigate('/audit?view=slack_pending'),
+          },
         })
       }
       prevPendingRef.current = nextPending
@@ -575,9 +584,11 @@ function ConsoleAppInner() {
   const handleOpenHomeFinder = useCallback(async () => {
     try {
       await api.openKnowledgeFinder()
-      toast.success(`已在 Finder 中打开 ${botName} 家目录`)
+      notify.success(`已打开 ${botName} 家目录`, { description: '已在 macOS Finder 中定位目录' })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '打开 Finder 失败')
+      notify.error('打开 Finder 失败', {
+        description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
+      })
     }
   }, [botName])
 
@@ -618,10 +629,10 @@ function ConsoleAppInner() {
                     src={identity.avatar_url || '/api/v1/identity/avatar'}
                     alt={botName}
                     onError={() => setAvatarFailed(true)}
-                    className="size-7 rounded-[8px] border border-border/80 object-cover shadow-2xs transition-transform duration-150 group-hover:scale-[1.04]"
+                    className="size-7 rounded-[8px] border border-border/80 object-cover shadow-2xs transition-transform duration-150 delay-0 group-hover:scale-[1.04] group-hover:delay-[90ms]"
                   />
                 ) : (
-                  <CcMossIcon className="block size-7 shrink-0 drop-shadow-[0_2px_6px_rgba(255,90,60,0.22)] transition-transform duration-150 group-hover:scale-[1.04]" />
+                  <CcMossIcon className="block size-7 shrink-0 drop-shadow-[0_2px_6px_rgba(255,90,60,0.22)] transition-transform duration-150 delay-0 group-hover:scale-[1.04] group-hover:delay-[90ms]" />
                 )}
                 {identity.online && (
                   <span
@@ -757,7 +768,11 @@ function ConsoleAppInner() {
         headerRight={
           <>
             {chrome.right}
-            {chrome.right && hasGlobalRefresh && (
+            {chrome.right && (
+              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
+            )}
+            <HeaderSpotlightTrigger />
+            {hasGlobalRefresh && (
               <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
             <div className="hidden items-center sm:flex">
@@ -768,9 +783,7 @@ function ConsoleAppInner() {
                 storageKey="cc-moss:auto-refresh"
               />
             </div>
-            {(chrome.right || hasGlobalRefresh) && (
-              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
-            )}
+            <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             <StatusCapsule
               botName={botName}
               overview={overview}
@@ -844,7 +857,8 @@ function ConsoleAppInner() {
         open={switchesOpen}
         onOpenChange={setSwitchesOpen}
       />
-      <Toaster position="bottom-center" theme={theme} richColors />
+      <ConsoleSpotlight currentPath={route.path} onNavigate={navigate} />
+      <MossToaster theme={theme} />
     </>
   )
 }
@@ -854,7 +868,9 @@ export function App() {
     <MossTooltipProvider>
       <DashboardRefreshProvider>
         <PageChromeProvider>
-          <ConsoleAppInner />
+          <PageSearchProvider>
+            <ConsoleAppInner />
+          </PageSearchProvider>
         </PageChromeProvider>
       </DashboardRefreshProvider>
     </MossTooltipProvider>

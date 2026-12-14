@@ -23,22 +23,20 @@ import {
 } from '@remixicon/react'
 import { HoverCard as HoverCardPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { toast } from 'sonner'
 import { AgentIcon } from '../../components/AgentIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
   createMossTableColumns,
   DataTable,
   FacetedFilter,
-  HeaderSearch,
   MossTooltip,
-  useComposedInput,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
   type GateBarTone,
-  type SearchScopeOption,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
 import type { SkillItem, SkillsResponse, SkillViewFilter } from '../../lib/types'
@@ -60,12 +58,6 @@ const EMPTY_COUNTS: SkillsResponse['counts'] = {
   pending: 0,
   quarantine: 0,
 }
-
-const SCOPE_OPTIONS: readonly SearchScopeOption[] = [
-  { key: 'name', label: '技能名' },
-  { key: 'desc', label: '说明' },
-  { key: 'path', label: '路径' },
-]
 
 const GUARD_FILTER_OPTIONS: readonly FacetedFilterOption<SkillGuardFilter>[] = [
   { value: 'ALL', label: '全部安全分级' },
@@ -318,8 +310,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null)
 
-  const searchInput = useComposedInput(query, setQuery, { debounceMs: 180 })
-
   const loadSkills = useCallback(
     async (signal?: AbortSignal) => {
       setLoading(true)
@@ -381,14 +371,43 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     [counts],
   )
 
-  const hasActiveFilters =
-    guard !== 'ALL' || searchInput.draft.trim() !== '' || scope !== 'name'
+  const hasActiveFilters = guard !== 'ALL' || query.trim() !== '' || scope !== 'name'
 
   const handleResetFilters = useCallback(() => {
     setGuard('ALL')
     setScope('name')
-    searchInput.clear()
-  }, [searchInput])
+    setQuery('')
+  }, [])
+
+  const pageSearchItems = useMemo<PageSearchItem[]>(
+    () =>
+      (data?.items ?? []).map((item) => ({
+        id: `skill:${item.id}`,
+        title: item.name,
+        subtitle: item.description || item.path,
+        group: 'skills',
+        badge: item.update_available
+          ? '有更新'
+          : item.consistency_status === 'version_drift'
+            ? '版本漂移'
+            : item.track_label,
+        metaText: item.version || undefined,
+        keywords: [item.track_label, item.path, item.description, item.source_repo ?? ''].filter(
+          Boolean,
+        ),
+        icon: <RiSparkling2Fill className="size-4" aria-hidden="true" />,
+        onSelect: () => setSelectedSkill(item),
+      })),
+    [data?.items],
+  )
+
+  usePageSearch({
+    placeholder: '搜索技能…',
+    query,
+    onQueryChange: setQuery,
+    items: pageSearchItems,
+    groupLabels: { skills: '技能库' },
+  })
 
   const handleRefresh = useCallback(() => {
     void loadSkills()
@@ -396,16 +415,22 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const handleSyncBuiltin = useCallback(async () => {
     setSyncing(true)
+    const pending = notify.loading('正在同步内置与全局技能…', {
+      id: 'moss-skills-sync',
+      description: '对账 ~/.claude/skills 与 skills.json 单源索引',
+    })
     try {
       const res = await api.syncBuiltinSkills()
       const description =
         res.updated_paths.length > 0
           ? `已更新 ${res.updated_paths.length} 处路径`
-          : undefined
-      toast.success(res.message || '内置与全局技能已同步对齐最新', { description })
+          : '全部路径均已是最新单源状态'
+      pending.settle.success(res.message || '内置与全局技能已同步对齐', { description })
       await loadSkills()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '同步内置技能失败')
+      pending.settle.error('同步内置技能失败', {
+        description: err instanceof Error ? err.message : '请检查本机目录权限',
+      })
     } finally {
       setSyncing(false)
     }
@@ -413,16 +438,22 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const handleCheckUpdates = useCallback(async () => {
     setCheckingUpdates(true)
+    const pending = notify.loading('正在核查第三方技能上游版本…', {
+      id: 'moss-skills-check',
+      description: '比对本地锁定版本与上游最新提交',
+    })
     try {
       const res = await api.checkSkillUpdates()
       if (res.updates_available > 0 || res.drift > 0) {
-        toast.warning(res.message)
+        pending.settle.warning('检测到技能可更新或版本漂移', { description: res.message })
       } else {
-        toast.success(res.message)
+        pending.settle.success('第三方技能版本均已对齐', { description: res.message })
       }
       await loadSkills()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '检查第三方技能更新失败')
+      pending.settle.error('检查第三方技能更新失败', {
+        description: err instanceof Error ? err.message : '请检查网络连接后重试',
+      })
     } finally {
       setCheckingUpdates(false)
     }
@@ -430,14 +461,19 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const handleDispatchUpgrade = useCallback(async () => {
     setDispatchingUpgrade(true)
+    const pending = notify.loading('正在派发技能升级指令…', {
+      id: 'moss-skills-upgrade',
+    })
     try {
       const res = await api.dispatchSkillUpgrade()
-      toast.success(res.message || '已派发 %skills-upgrade 升级指令给 Moss', {
+      pending.settle.success(res.message || '已派发技能升级指令给 Moss', {
         description: `指令：${res.command}`,
       })
       setUpgradeCardOpen(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '派发技能升级指令失败')
+      pending.settle.error('派发技能升级指令失败', {
+        description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
+      })
     } finally {
       setDispatchingUpgrade(false)
     }
@@ -477,18 +513,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        <HeaderSearch
-          mobileIconOnly
-          value={searchInput.draft}
-          onChange={searchInput.setValue}
-          onSubmit={searchInput.commitNow}
-          scopes={SCOPE_OPTIONS}
-          activeScope={scope}
-          onScopeChange={(next) => setScope(next as SkillSearchScope)}
-          placeholder="搜索技能…"
-          className="w-auto md:w-68 xl:w-80"
-        />
-
         <MossTooltip
           side="bottom"
           content={
@@ -699,8 +723,6 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       </div>
     ),
     [
-      scope,
-      searchInput,
       guard,
       hasActiveFilters,
       syncing,
