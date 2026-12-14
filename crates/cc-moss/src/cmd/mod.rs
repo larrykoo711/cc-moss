@@ -25,6 +25,7 @@ pub mod install;
 pub mod launch;
 pub mod ls;
 pub mod moss;
+pub mod moss_feedback;
 pub mod moss_talk;
 pub mod moss_worker;
 pub mod new;

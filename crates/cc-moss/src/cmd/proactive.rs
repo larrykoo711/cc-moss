@@ -97,6 +97,15 @@ const SAFE_NO_AGENT_ENV: &[&str] = &[
 /// Grace period before a delegation whose slot has not yet appeared in SQLite
 /// (e.g. freshly launched via `moss act new`) is treated as missing/failed.
 const DELEGATION_STARTUP_GRACE_MS: i64 = 30_000;
+/// Cooldown between periodic low-priority memory flush turns (24 hours, persisted across restarts).
+const MEMORY_FLUSH_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+/// Byte threshold for today's `journal/YYYY-MM-DD.md` (or undistilled journal bytes) before
+/// scheduling a silent memory distillation turn.
+const MEMORY_FLUSH_JOURNAL_THRESHOLD_BYTES: u64 = 4 * 1024;
+/// Maximum bytes read from `<state>/daemon/last-memory-flush.json`.
+const LAST_MEMORY_FLUSH_MAX_BYTES: u64 = 4 * 1024;
+/// Schema version for `<state>/daemon/last-memory-flush.json`.
+const LAST_MEMORY_FLUSH_SCHEMA: u32 = 1;
 
 /// Cached tmux capture metadata for one running in-turn session so we only
 /// invoke `tmux capture-pane` at Round 1, whenever transcript bytes advance,
@@ -113,6 +122,7 @@ struct PaneSampleCache {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CronTickReport {
     pub heartbeat_enqueued: bool,
+    pub memory_flush_enqueued: bool,
     pub jobs_triggered: usize,
     pub notices_enqueued: usize,
     pub agent_turns_enqueued: usize,
@@ -2426,6 +2436,15 @@ pub fn run_cron_tick_at_with_stop(
         return Ok(report);
     }
 
+    // 1.5. Low-priority periodic memory flush (cooldown-guarded, quiet-hours-aware, idle-only).
+    if maybe_enqueue_memory_flush(state, now_ms, now_dt, quiet_hours, say) {
+        report.memory_flush_enqueued = true;
+    }
+
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Ok(report);
+    }
+
     // 2. Isolated Cron (`<moss_home>/cron/jobs.json`).
     let jobs = CronStore::load(&moss_home)?;
     let due_ids: HashSet<String> = CronStore::due_jobs(&jobs, now_dt, slot)
@@ -2878,6 +2897,260 @@ fn read_heartbeat_md_no_follow(moss_home: &Path) -> Result<Option<String>> {
     let text = String::from_utf8(bytes)
         .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
     Ok(Some(text))
+}
+
+// ---------------------------------------------------------------- Periodic Memory Flush
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct LastMemoryFlushState {
+    schema: u32,
+    last_flush_at_ms: i64,
+    last_flush_at: String,
+    reason: String,
+}
+
+fn last_memory_flush_path(state: &Path) -> PathBuf {
+    state.join("daemon").join("last-memory-flush.json")
+}
+
+fn read_last_memory_flush(state: &Path) -> Option<LastMemoryFlushState> {
+    let path = last_memory_flush_path(state);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(LAST_MEMORY_FLUSH_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > LAST_MEMORY_FLUSH_MAX_BYTES {
+        return None;
+    }
+    let parsed: LastMemoryFlushState = serde_json::from_slice(&bytes).ok()?;
+    (parsed.schema == LAST_MEMORY_FLUSH_SCHEMA).then_some(parsed)
+}
+
+fn write_last_memory_flush(state: &Path, rec: &LastMemoryFlushState) -> Result<()> {
+    let path = last_memory_flush_path(state);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing symlink at {}", path.display());
+    }
+    let Some(parent) = path.parent() else {
+        bail!("invalid last-memory-flush path");
+    };
+    moss_core::store_dir::ensure_private_dir(parent)?;
+    let tmp = parent.join(format!(
+        ".last-memory-flush.{}.{}.tmp",
+        std::process::id(),
+        rec.last_flush_at_ms.max(0)
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut payload = serde_json::to_vec(rec)?;
+    payload.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    use std::io::Write as _;
+    if let Err(e) = file.write_all(&payload) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// True ONLY when Moss is running, healthy, unblocked, and strictly idle (no active
+/// turn progress, no active Slack turn target, no stuck input, no queued inbox messages,
+/// and not marked busy in SQLite). Never wakes a busy Moss session.
+fn moss_online_and_idle(state: &Path) -> bool {
+    if !moss_online_for_delegation_handoff(state) {
+        return false;
+    }
+    let moss_home = moss::home_dir(state);
+    if moss_core::moss::progress::read(&moss_home).is_some()
+        || moss_core::moss::progress::read_active_target(&moss_home).is_some()
+        || moss_home.join(inbox::INPUT_BUSY).exists()
+        || !inbox::waiting(&moss_home).is_empty()
+    {
+        return false;
+    }
+    let db = state.join("registry.db");
+    if db.exists() {
+        if let Ok(registry) = Registry::open_read_only(&db) {
+            if let Ok(slots) = registry.slots() {
+                if slots
+                    .iter()
+                    .any(|s| s.is_moss() && s.status == Status::Running && s.busy)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn regular_file_meta_no_follow(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    Some(meta)
+}
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+/// Evaluate whether `<moss_home>/journal/` has accumulated enough activity to warrant
+/// a silent distillation pass into `MEMORY.md` / `USER.md`:
+/// - Today's `journal/YYYY-MM-DD.md` (UTC or local date) is `>= 4 KiB`, OR
+/// - `MEMORY.md` or `USER.md` is missing/empty or lags newer journal entries by `>= 24h`,
+///   and total undistilled `journal/*.md` bytes reach `>= 4 KiB`.
+fn evaluate_memory_flush_need(moss_home: &Path, now_ms: i64) -> Option<String> {
+    let journal_dir = moss_home.join("journal");
+    let jmeta = std::fs::symlink_metadata(&journal_dir).ok()?;
+    if jmeta.file_type().is_symlink() || !jmeta.file_type().is_dir() {
+        return None;
+    }
+
+    let utc_iso = rfc3339(now_ms);
+    let utc_date = utc_iso.get(..10).unwrap_or("");
+    let local_ms = now_ms.saturating_add(local_utc_offset_secs(now_ms).saturating_mul(1_000));
+    let local_iso = rfc3339(local_ms);
+    let local_date = local_iso.get(..10).unwrap_or("");
+
+    for date in [utc_date, local_date] {
+        if date.len() != 10 {
+            continue;
+        }
+        let daily = journal_dir.join(format!("{date}.md"));
+        if let Some(meta) = regular_file_meta_no_follow(&daily) {
+            if meta.len() >= MEMORY_FLUSH_JOURNAL_THRESHOLD_BYTES {
+                return Some(format!("journal:{date}.md:{}B", meta.len()));
+            }
+        }
+    }
+
+    // Fallback distillation check: MEMORY.md / USER.md absent or older than recent journal activity.
+    let curated_mtime_ms = ["MEMORY.md", "USER.md"]
+        .iter()
+        .filter_map(|name| regular_file_meta_no_follow(&moss_home.join(name)))
+        .filter(|meta| meta.len() > 0)
+        .filter_map(|meta| file_mtime_ms(&meta))
+        .max();
+
+    let Ok(entries) = std::fs::read_dir(&journal_dir) else {
+        return None;
+    };
+    let mut undistilled_bytes = 0u64;
+    let mut newest_journal_ms: Option<i64> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(meta) = regular_file_meta_no_follow(&path) else {
+            continue;
+        };
+        let mtime = file_mtime_ms(&meta);
+        if let Some(m) = mtime {
+            newest_journal_ms = Some(newest_journal_ms.map_or(m, |prev| prev.max(m)));
+        }
+        let is_newer_than_curated = match (curated_mtime_ms, mtime) {
+            (None, _) => true,
+            (Some(curated), Some(j_ms)) => j_ms > curated,
+            (Some(_), None) => false,
+        };
+        if is_newer_than_curated {
+            undistilled_bytes = undistilled_bytes.saturating_add(meta.len());
+        }
+    }
+
+    if undistilled_bytes >= MEMORY_FLUSH_JOURNAL_THRESHOLD_BYTES {
+        let curated_stale = match (curated_mtime_ms, newest_journal_ms) {
+            (None, _) => true,
+            (Some(curated), Some(j_ms)) => j_ms.saturating_sub(curated) >= MEMORY_FLUSH_COOLDOWN_MS,
+            (Some(_), None) => false,
+        };
+        if curated_stale {
+            return Some(format!("undistilled_journal:{undistilled_bytes}B"));
+        }
+    }
+    None
+}
+
+/// Cooldown-guarded, quiet-hours-aware, idle-only silent memory flush trigger.
+///
+/// Enqueues [`moss_core::brain::snapshot::build_memory_flush_prompt`] as an isolated
+/// low-priority [`inbox::Message::cron`] turn and persists `<state>/daemon/last-memory-flush.json`
+/// so it runs at most once per 24 hours even across daemon restarts.
+pub fn maybe_enqueue_memory_flush(
+    state: &Path,
+    now_ms: i64,
+    now_dt: CronDateTime,
+    quiet_hours: Option<&QuietHours>,
+    say: &dyn Fn(&str),
+) -> bool {
+    if quiet_hours.is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute)) {
+        return false;
+    }
+    if let Some(prev) = read_last_memory_flush(state) {
+        if now_ms.saturating_sub(prev.last_flush_at_ms) < MEMORY_FLUSH_COOLDOWN_MS {
+            return false;
+        }
+    }
+    if !moss_online_and_idle(state) {
+        return false;
+    }
+    let moss_home = moss::home_dir(state);
+    let Some(reason) = evaluate_memory_flush_need(&moss_home, now_ms) else {
+        return false;
+    };
+
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let prompt = moss_core::brain::snapshot::build_memory_flush_prompt(zh);
+    let msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), prompt);
+    match inbox::put(&moss_home, &msg) {
+        Ok(_) => {
+            let rec = LastMemoryFlushState {
+                schema: LAST_MEMORY_FLUSH_SCHEMA,
+                last_flush_at_ms: now_ms,
+                last_flush_at: rfc3339(now_ms),
+                reason: reason.clone(),
+            };
+            if let Err(e) = write_last_memory_flush(state, &rec) {
+                say(&format!(
+                    "proactive: failed writing last-memory-flush.json: {e:#}"
+                ));
+            }
+            say(&format!(
+                "proactive: enqueued low-priority memory flush turn ({reason})"
+            ));
+            true
+        }
+        Err(e) => {
+            say(&format!(
+                "proactive: error enqueueing memory flush turn: {e:#}"
+            ));
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------- CLI Handlers
@@ -4675,5 +4948,135 @@ mod tests {
             fp2,
             t0 + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS + 60_000
         ));
+    }
+
+    #[test]
+    fn periodic_memory_flush_enforces_threshold_quiet_hours_idle_and_24h_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        std::fs::create_dir_all(moss_home.join("inbox")).unwrap();
+        std::fs::create_dir_all(moss_home.join("journal")).unwrap();
+
+        // Mark Moss online via daemon/moss.json.
+        let stored = moss::Stored {
+            schema: 1,
+            started_ms: 1_760_000_000_000,
+            restarts: 0,
+            session_id: "moss-sess-1".into(),
+            backend: moss_core::agent::AgentKind::Claude,
+            mode: moss_core::config::MossMode::Host,
+        };
+        moss::write(&moss::status_path(state), &stored).unwrap();
+
+        let now = 1_797_249_600_000i64; // 2026-12-14T12:00:00Z
+        let today = rfc3339(now)[..10].to_string();
+        let daytime = CronDateTime {
+            month: 12,
+            dom: 14,
+            dow: 1,
+            hour: 14,
+            minute: 0,
+        };
+        let nighttime = CronDateTime {
+            hour: 23,
+            minute: 30,
+            ..daytime
+        };
+        let qh = QuietHours::parse("23:00-08:00").unwrap();
+
+        // 1. Below 4 KiB journal threshold -> does NOT fire.
+        let today_journal = moss_home.join("journal").join(format!("{today}.md"));
+        std::fs::write(&today_journal, "short note\n").unwrap();
+        assert!(!maybe_enqueue_memory_flush(
+            state,
+            now,
+            daytime,
+            Some(&qh),
+            &|_| {}
+        ));
+        assert!(inbox::waiting(&moss_home).is_empty());
+
+        // 2. Exceeds 4 KiB, but inside quiet_hours -> suppressed!
+        std::fs::write(&today_journal, "x".repeat(4500)).unwrap();
+        assert!(!maybe_enqueue_memory_flush(
+            state,
+            now,
+            nighttime,
+            Some(&qh),
+            &|_| {}
+        ));
+        assert!(inbox::waiting(&moss_home).is_empty());
+
+        // 3. Outside quiet_hours, but Moss is busy (turn-progress.json present) -> suppressed!
+        let active_prog = moss_core::moss::progress::TurnProgress {
+            schema: moss_core::moss::progress::PROGRESS_SCHEMA,
+            updated_at_ms: now,
+            active_msg_id: "m-busy".into(),
+            phase: moss_core::moss::progress::TurnPhase::Thinking,
+            tool_name: Some("Read".into()),
+            dispatched_at_ms: now - 5_000,
+            last_progress_at_ms: now,
+            error_hint: None,
+            custom_status: None,
+            agent_progress_at_ms: None,
+            agent_say_at_ms: None,
+        };
+        moss_core::moss::progress::write(&moss_home, &active_prog).unwrap();
+        assert!(!maybe_enqueue_memory_flush(
+            state,
+            now,
+            daytime,
+            Some(&qh),
+            &|_| {}
+        ));
+        moss_core::moss::progress::clear(&moss_home);
+
+        // 4. Online + idle + outside quiet_hours + journal >= 4 KiB -> enqueues KIND_CRON flush!
+        assert!(maybe_enqueue_memory_flush(
+            state,
+            now,
+            daytime,
+            Some(&qh),
+            &|_| {}
+        ));
+        let queued = inbox::waiting(&moss_home);
+        assert_eq!(queued.len(), 1);
+        let msg = queued[0].1.as_ref().unwrap();
+        assert_eq!(msg.kind.as_deref(), Some(inbox::KIND_CRON));
+        assert!(msg.text.contains("NO_REPLY"));
+        assert!(msg.target_channel.is_none());
+        assert!(last_memory_flush_path(state).is_file());
+
+        // Drain inbox as if Moss finished the turn.
+        inbox::take(&moss_home, &queued[0].0).unwrap();
+
+        // 5. Within 24h cooldown (even after daemon restart) -> suppressed!
+        assert!(!maybe_enqueue_memory_flush(
+            state,
+            now + MEMORY_FLUSH_COOLDOWN_MS - 1_000,
+            daytime,
+            Some(&qh),
+            &|_| {}
+        ));
+        assert!(inbox::waiting(&moss_home).is_empty());
+
+        // 6. After full 24h cooldown with fresh journal >= 4 KiB -> fires again!
+        let next_day_ms = now + MEMORY_FLUSH_COOLDOWN_MS;
+        let next_day = rfc3339(next_day_ms)[..10].to_string();
+        std::fs::write(
+            moss_home.join("journal").join(format!("{next_day}.md")),
+            "y".repeat(4500),
+        )
+        .unwrap();
+        assert!(maybe_enqueue_memory_flush(
+            state,
+            next_day_ms,
+            daytime,
+            Some(&qh),
+            &|_| {}
+        ));
+        assert_eq!(inbox::waiting(&moss_home).len(), 1);
     }
 }

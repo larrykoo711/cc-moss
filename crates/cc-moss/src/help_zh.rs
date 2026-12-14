@@ -1082,6 +1082,56 @@ const TEXT: &[(&str, &str, &str)] = &[
         "serve",
         "在前台运行内嵌 Web 控制台 HTTP/SSE 服务，直到收到退出信号",
     ),
+    (
+        "moss feedback",
+        "",
+        "查看主人私聊回复反馈汇总（只读；频道工作进程与只读子任务禁用）",
+    ),
+    (
+        "moss feedback summary",
+        "",
+        "汇总近期主人私聊的点赞/点踩统计、原因标签与回复字数均值",
+    ),
+    (
+        "moss feedback summary",
+        "since",
+        "回看天数（支持 `7` 或 `7d`，默认 `7`）",
+    ),
+    (
+        "moss feedback summary",
+        "json",
+        "机器可读的输出（schema 1）",
+    ),
+    (
+        "moss react",
+        "",
+        "向指定 Slack 消息时间戳添加或撤回表情回应",
+    ),
+    (
+        "moss react",
+        "channel",
+        "目标 Slack 频道或私聊 ID（`C...`、`G...`、`D...`）",
+    ),
+    (
+        "moss react",
+        "ts",
+        "目标 Slack 消息时间戳（`<digits>.<digits>`）",
+    ),
+    (
+        "moss react",
+        "emoji",
+        "Slack 表情短名（如 `white_check_mark`、`eyes`、`thumbsup`）",
+    ),
+    (
+        "moss react",
+        "remove",
+        "撤回该表情回应（默认是添加）",
+    ),
+    (
+        "moss react",
+        "json",
+        "机器可读的输出（schema 1）",
+    ),
 ];
 
 const ALIAS_ADD_LONG: &str = "添加别名，或者修改它要运行的命令。\n\n\

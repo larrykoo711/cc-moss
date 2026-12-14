@@ -1638,11 +1638,7 @@ impl Hands {
             Check::Refuse(why) => return ("refused", why),
             Check::Skip(why) => return ("skipped", why),
         };
-        // Renaming an already-named session always requires explicit user consent
-        // (`--because`), even during autonomous checkups or in Host mode; automatic
-        // `name` without consent is strictly for filling in unnamed sessions.
-        let needs_consent = action.needs_consent_in(mode)
-            || (matches!(action, Action::Name(..)) && slot.name.is_some());
+        let needs_consent = action_needs_consent_for_slot(&action, mode, &slot);
         let mut spend_chat_consent = false;
         if needs_consent {
             let granted_by_ephemeral =
@@ -2546,6 +2542,17 @@ fn sync_name(registry: &Registry, slot: &Slot) -> Result<String> {
         Some(n) => format!("named {n}, in tmux too"),
         None => "it has no name to sync".into(),
     })
+}
+
+/// Decide whether `action` targeting `slot` requires explicit user consent (`--because`)
+/// in `mode`:
+/// - `Steward`: renaming an already-named session (`Action::Name` when `slot.name.is_some()`)
+///   requires consent, while assigning a name to an unnamed session runs directly.
+/// - `Host`: `Action::Name` runs directly (still audited, never targeting Moss, never
+///   relaxing destructive `AlwaysGated` actions or taint Step-Up gates).
+fn action_needs_consent_for_slot(action: &Action, mode: MossMode, slot: &Slot) -> bool {
+    action.needs_consent_in(mode)
+        || (mode == MossMode::Steward && matches!(action, Action::Name(..)) && slot.name.is_some())
 }
 
 /// Type `/rename <name>` into the session, only while it is idle with an
@@ -3852,9 +3859,136 @@ mod tests {
     }
 
     #[test]
+    fn name_action_runs_directly_in_host_mode_and_gates_rename_only_in_steward_mode() {
+        let named_slot = slot("slot-named", "api", None);
+        let mut unnamed_slot = slot("slot-unnamed", "", None);
+        unnamed_slot.name = None;
+        let rename_action = Action::Name("api".into(), "api-clean".into());
+
+        // Steward: unnamed assignment is free, renaming an already-named session is gated.
+        assert!(!action_needs_consent_for_slot(
+            &rename_action,
+            MossMode::Steward,
+            &unnamed_slot
+        ));
+        assert!(action_needs_consent_for_slot(
+            &rename_action,
+            MossMode::Steward,
+            &named_slot
+        ));
+
+        // Host: both unnamed and already-named `name` run directly without `--because`.
+        assert!(!action_needs_consent_for_slot(
+            &rename_action,
+            MossMode::Host,
+            &unnamed_slot
+        ));
+        assert!(!action_needs_consent_for_slot(
+            &rename_action,
+            MossMode::Host,
+            &named_slot
+        ));
+
+        // Destructive actions stay gated even in Host mode.
+        assert!(action_needs_consent_for_slot(
+            &Action::Purge("api".into()),
+            MossMode::Host,
+            &named_slot
+        ));
+
+        // End-to-end Hands::tick check: Steward refuses already-named rename without consent,
+        // while Host bypasses the consent gate (and still refuses targeting Moss).
+        let register_running =
+            |w: &World, sid: &str, name: Option<&str>, is_moss: bool| -> String {
+                use moss_core::event::{Context, Event, StartSource};
+                let cwd = w.dir.path().join("proj");
+                std::fs::create_dir_all(&cwd).unwrap();
+                let mut r = w.registry();
+                let ctx = Context {
+                    pid: None,
+                    pid_start: None,
+                    tmux: None,
+                    launch_args: None,
+                    provider: None,
+                    now_ms: now_ms(),
+                };
+                r.apply(
+                    &Event::Start {
+                        source: StartSource::Startup,
+                        session_id: sid.into(),
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        title: name.map(str::to_string),
+                        transcript_path: None,
+                    },
+                    &ctx,
+                )
+                .unwrap();
+                let slot_id = r
+                    .slots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| s.slot_id)
+                    .unwrap();
+                if is_moss {
+                    r.set_role(&slot_id, moss::ROLE).unwrap();
+                }
+                slot_id
+            };
+
+        let steward_world = World::in_mode(MossMode::Steward);
+        register_running(&steward_world, "sid-s-named", Some("api"), false);
+        let unnamed_slot_id = register_running(&steward_world, "sid-s-unnamed", None, false);
+        let (steward_named_outcome, steward_named_msg) =
+            steward_world.act("name", &["api", "api-clean"], None);
+        assert_eq!(steward_named_outcome, "refused", "{steward_named_msg}");
+        let (steward_unnamed_outcome, steward_unnamed_msg) =
+            steward_world.act("name", &[&unnamed_slot_id, "proj"], None);
+        assert_ne!(
+            steward_unnamed_outcome, "refused",
+            "unnamed session in Steward mode must pass consent gate (got: {steward_unnamed_msg})"
+        );
+
+        let host_world = World::in_mode(MossMode::Host);
+        register_running(&host_world, "sid-h-named", Some("api"), false);
+        register_running(&host_world, "sid-h-moss", Some("moss"), true);
+        let (host_named_outcome, host_named_msg) =
+            host_world.act("name", &["api", "api-clean"], None);
+        assert_ne!(
+            host_named_outcome, "refused",
+            "already-named session in Host mode must pass consent gate (got: {host_named_msg})"
+        );
+        let (host_moss_outcome, host_moss_msg) = host_world.act("name", &["moss", "renamed"], None);
+        assert_eq!(
+            host_moss_outcome, "refused",
+            "Host mode must still refuse targeting Moss: {host_moss_msg}"
+        );
+    }
+
+    #[test]
     fn claude_md_and_agents_md_list_identical_moss_act_actions() {
-        let claude = include_str!("../../templates/moss/CLAUDE.md");
-        let agents = include_str!("../../templates/moss/AGENTS.md");
+        let bootstrap = include_str!("../../templates/moss/BOOTSTRAP.md.tmpl");
+        let sessions = include_str!("../../templates/moss/skills/moss-sessions/SKILL.md");
+        let team_gov =
+            include_str!("../../templates/moss/skills/moss-sessions/references/team-governance.md");
+        let doctor = include_str!("../../templates/moss/skills/moss-doctor/SKILL.md");
+        let combined_skills = format!("{sessions}\n{team_gov}\n{doctor}");
+
+        // Single-source bootstrap points to on-demand skills instead of duplicating full tables.
+        for skill in [
+            "moss-sessions",
+            "moss-doctor",
+            "moss-brain",
+            "moss-profile",
+            "moss-voice",
+            "moss-evolve",
+        ] {
+            assert!(
+                bootstrap.contains(skill),
+                "BOOTSTRAP.md.tmpl missing pointer to {skill}"
+            );
+        }
+
         let canonical_actions = [
             "inspect",
             "unarchive",
@@ -3888,17 +4022,13 @@ mod tests {
         for action in canonical_actions {
             let needle = format!("`{action}`");
             assert!(
-                claude.contains(&needle),
-                "CLAUDE.md missing moss act action {needle}"
-            );
-            assert!(
-                agents.contains(&needle),
-                "AGENTS.md missing moss act action {needle}"
+                combined_skills.contains(&needle),
+                "moss-sessions/moss-doctor SSOT missing moss act action {needle}"
             );
         }
         assert!(
-            agents.contains("Organization chart governance (`moss-team`)"),
-            "AGENTS.md missing moss-team governance section"
+            team_gov.contains("Organization Chart Governance (`moss-team`)"),
+            "moss-sessions/references/team-governance.md missing moss-team governance heading"
         );
     }
 

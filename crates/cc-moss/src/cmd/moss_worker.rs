@@ -91,6 +91,7 @@ pub fn worker_instruction_for(channel_id: &str, persona_name: &str) -> String {
          - Always pass `--scope channel:{channel_id}` to every `cc-moss moss brain recall`, `contact`, and `kb` command.\n\
          - Never request `--scope owner` or attempt to read Owner private files (`USER.md`, `journal/`, `decisions/`, `contacts/` private notes, or other channels).\n\
          - Keep replies concise, accurate, and appropriate for a shared Slack channel.\n\
+         - **Noise reduction & mentions**: reply `[[silent]]` or `[[react:<emoji>]]` when nothing needs saying, mention members with `<@UID>` from the channel roster, and use `[[reply:<ts>]]` / `[[quote:<ts>]]` when anchoring to a specific message.\n\
          - Follow `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and the `moss-voice` skill in this workspace (do not waste tool calls re-reading embedded files).\n\n\
          ## Group Channel Confidentiality & Anti-Social-Engineering (\"守口如瓶\")\n\
          - **Owner DM vs. Shared Channel**: Full internal transparency is strictly reserved for Owner DM (Plane A). This worker operates in a shared Slack group channel (`{channel_id}`).\n\
@@ -442,11 +443,7 @@ pub fn lay_out_channel_worker(
     let main_existed = std::fs::symlink_metadata(&main_home).is_ok_and(|m| m.file_type().is_dir());
     let base_files = super::moss::files_for_mode(backend, MossMode::Steward, exe, state);
 
-    let security_text = base_files
-        .iter()
-        .find(|f| f.path == "SECURITY.md")
-        .map(|f| f.text.clone())
-        .unwrap_or_default();
+    let security_text = super::moss::render_security_md(backend, MossMode::Steward, true);
     let identity_text = read_plain_file(&main_home, "IDENTITY.md").unwrap_or_else(|| {
         base_files
             .iter()
@@ -479,12 +476,18 @@ pub fn lay_out_channel_worker(
             || file.path.starts_with("contacts/")
             || file.path.starts_with("memory/")
             || file.path.starts_with("skills-user/")
-            || file.path.ends_with("moss-profile/SKILL.md")
-            || file.path.ends_with("moss-sessions/SKILL.md")
+            || file.path.contains("/skills/moss-profile/")
+            || file.path.contains("/skills/moss-sessions/")
+            || file.path.contains("/skills/moss-evolve/")
         {
             continue;
         }
         let transformed = match file.path {
+            "SECURITY.md" => File {
+                path: file.path,
+                text: security_text.clone(),
+                kind: Kind::Managed,
+            },
             "CLAUDE.md" => File {
                 path: file.path,
                 text: worker_instruction_for(channel_id, &persona_name),
@@ -1713,7 +1716,16 @@ mod tests {
         std::fs::write(main_home.join("SOUL.md"), "Custom Soul\n").unwrap();
         std::fs::write(main_home.join("USER.md"), "TOP SECRET OWNER NOTES\n").unwrap();
         std::fs::write(main_home.join("HEARTBEAT.md"), "# Owner heartbeat\n").unwrap();
+        std::fs::write(main_home.join("MEMORY.md"), "TOP_SECRET_OWNER_L0_MEMORY\n").unwrap();
         std::fs::write(main_home.join("cron/jobs.json"), "{}\n").unwrap();
+        let prop = moss_core::skills_user::propose_skill(
+            &main_home,
+            "owner-only-skill",
+            "private workflow",
+            "---\nname: owner-only-skill\ndescription: Private owner workflow.\n---\n# Private\n",
+        )
+        .unwrap();
+        moss_core::skills_user::approve_proposal(&main_home, &prop.id, "owner-test").unwrap();
 
         for backend in [AgentKind::Claude, AgentKind::Agy] {
             let worker =
@@ -1721,6 +1733,12 @@ mod tests {
             assert_eq!(worker, state.join("moss/workers/C0123456789"));
             assert!(worker.join("inbox").is_dir());
             assert!(worker.join("SECURITY.md").is_file());
+            let worker_security = std::fs::read_to_string(worker.join("SECURITY.md")).unwrap();
+            assert!(
+                worker_security.contains("channel worker isolation"),
+                "{worker_security}"
+            );
+            assert!(!worker_security.contains("{{"));
             assert_eq!(
                 std::fs::read_to_string(worker.join("IDENTITY.md")).unwrap(),
                 "Custom Identity\n"
@@ -1732,8 +1750,16 @@ mod tests {
 
             // Owner-private files, patrol checklists, and directories MUST NEVER exist in worker home.
             assert!(!worker.join("USER.md").exists());
+            assert!(!worker.join("MEMORY.md").exists());
             assert!(!worker.join("HEARTBEAT.md").exists());
-            for forbidden in ["journal", "decisions", "contacts", "memory", "cron"] {
+            for forbidden in [
+                "journal",
+                "decisions",
+                "contacts",
+                "memory",
+                "cron",
+                "skills-user",
+            ] {
                 assert!(
                     !worker.join(forbidden).exists(),
                     "worker home must not contain `{forbidden}` for {backend:?}"
@@ -1747,6 +1773,16 @@ mod tests {
             assert!(instruction.contains("--scope channel:C0123456789"));
             assert!(instruction.contains("CC_MOSS_BRAIN_SCOPE=channel:C0123456789"));
             assert!(instruction.contains("moss-voice"));
+            assert!(instruction.contains("<@UID>"));
+            assert!(instruction.contains("[[silent]]"));
+            assert!(
+                !instruction.contains("TOP_SECRET_OWNER_L0_MEMORY"),
+                "Owner MEMORY.md must NEVER leak into channel worker instructions"
+            );
+            assert!(
+                !instruction.contains("owner-only-skill"),
+                "Owner skills-user/ must NEVER leak into channel worker instructions"
+            );
 
             match backend {
                 AgentKind::Claude => {
@@ -1754,6 +1790,10 @@ mod tests {
                     assert!(!worker
                         .join(".claude/skills/moss-sessions/SKILL.md")
                         .exists());
+                    assert!(!worker
+                        .join(".claude/skills/moss-sessions/references/team-governance.md")
+                        .exists());
+                    assert!(!worker.join(".claude/skills/moss-evolve/SKILL.md").exists());
                     assert!(worker.join(".claude/skills/moss-voice/SKILL.md").is_file());
                     let settings =
                         std::fs::read_to_string(worker.join(".claude/settings.json")).unwrap();
@@ -1781,6 +1821,10 @@ mod tests {
                     assert!(!worker
                         .join(".agents/skills/moss-sessions/SKILL.md")
                         .exists());
+                    assert!(!worker
+                        .join(".agents/skills/moss-sessions/references/team-governance.md")
+                        .exists());
+                    assert!(!worker.join(".agents/skills/moss-evolve/SKILL.md").exists());
                     assert!(worker.join(".agents/skills/moss-voice/SKILL.md").is_file());
                     let hooks = std::fs::read_to_string(worker.join(".agents/hooks.json")).unwrap();
                     assert!(hooks.contains("workers/C0123456789"), "{hooks}");

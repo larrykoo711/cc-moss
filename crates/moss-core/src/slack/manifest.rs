@@ -71,7 +71,8 @@ pub fn manifest_value() -> Value {
                     "message.channels",
                     "message.groups",
                     "message.im",
-                    "message.mpim"
+                    "message.mpim",
+                    "reaction_added"
                 ]
             },
             "interactivity": {
@@ -142,6 +143,7 @@ mod tests {
             "message.groups",
             "assistant_thread_started",
             "assistant_thread_context_changed",
+            "reaction_added",
         ] {
             assert!(events.contains(&required), "missing event {required}");
         }

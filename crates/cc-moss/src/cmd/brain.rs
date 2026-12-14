@@ -1115,6 +1115,9 @@ fn cmd_curated(target: &str, body: &str, as_json: bool) -> Result<()> {
     )?;
     let brain = open_brain()?;
     let path = brain.write_curated_memory(kind, body)?;
+    let state_dir = effective_state_dir();
+    let home = moss::home_dir(&state_dir);
+    super::moss::refresh_owner_bootstrap(&state_dir, &home);
     let chars = body.chars().count();
     let max_chars = kind.max_chars();
     if as_json {

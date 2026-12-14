@@ -935,6 +935,42 @@ enum MossCommand {
         #[arg(long)]
         serve: bool,
     },
+    /// Inspect Owner DM feedback statistics (read-only; blocked for channel workers and subtasks).
+    Feedback {
+        #[command(subcommand)]
+        action: FeedbackCommand,
+    },
+    /// Add or remove a Slack emoji reaction on a specific message timestamp.
+    React {
+        /// Target Slack channel or DM ID (`C...`, `G...`, `D...`).
+        #[arg(long)]
+        channel: String,
+        /// Target Slack message timestamp (`<digits>.<digits>`).
+        #[arg(long)]
+        ts: String,
+        /// Slack emoji short name (e.g. `white_check_mark`, `eyes`, `thumbsup`).
+        #[arg(long)]
+        emoji: String,
+        /// Remove the reaction instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedbackCommand {
+    /// Summarize recent Owner DM reply feedback (thumbs up/down, reason tags, length stats).
+    Summary {
+        /// Lookback window in days (accepts `7` or `7d`, default `7`).
+        #[arg(long, default_value = "7")]
+        since: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2416,6 +2452,24 @@ fn main() -> std::process::ExitCode {
                 port,
                 serve,
             }),
+            MossCommand::Feedback { action } => match action {
+                FeedbackCommand::Summary { since, json } => {
+                    let days = since
+                        .trim()
+                        .trim_end_matches(['d', 'D'])
+                        .parse::<u32>()
+                        .unwrap_or(7)
+                        .clamp(1, 365);
+                    cmd::moss_feedback::run_feedback_summary(days, json)
+                }
+            },
+            MossCommand::React {
+                channel,
+                ts,
+                emoji,
+                remove,
+                json,
+            } => cmd::moss_feedback::run_react(&channel, &ts, &emoji, remove, json),
             // Taken above.
             MossCommand::Act { .. } | MossCommand::ProviderKey => Ok(()),
         }),

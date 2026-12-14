@@ -19,19 +19,19 @@ Use `cc-moss` whenever you orchestrate, inspect, or clean up local Claude Code (
 
 | Goal | Command |
 |---|---|
-| Identify current managed session | `cc-moss whoami --json` |
-| List active & interrupted sessions | `cc-moss ls --json` (`--all` / `--archived`) |
-| Start & brief a new worker (`--bypass` aligns with `agyx`; AGY registers `slot_id` immediately with `--prompt`/`--prompt-file`) | `cc-moss new <name> -C <dir> --agent <claude\|agy> [--bypass\|--safe] [--parent <moss\|slot>] [--role <r>] [--prompt-file <path>] --wait-ready --detach --json` |
-| Atomic 1-command session handoff (inherits cwd, parent, role, group, peers & direct subordinates; `--force-archive-old` handles hung sessions; `--request` asks Owner via Moss Step-Up) | `cc-moss team handoff <old> <new-name> --agent <claude\|agy> --prompt-file <path> --force-archive-old --json` |
-| Inspect org chart & own team placement | `cc-moss team tree --json` · `cc-moss team whoami --json` |
-| Manage subordinates & peer links (`moss-team`) | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
-| Send text to a running session | `cc-moss send <name> -- "<text>"` |
-| Wait for idle / stopped / attention | `cc-moss wait <name> --until idle --timeout 5m --json` |
-| Stream live session events | `cc-moss events --follow --slot <name> --json` |
-| Read-only inspect & handoff note | `cc-moss moss inspect <name> --json` · `cc-moss note <name> --goal "..."` |
-| Safely end / archive (`--end --force` handles compact-hung sessions; top-level `slot_id`, `archived`, `result`) | `cc-moss end <name> --archive --json` · `cc-moss archive <name> --end [--force] --json` |
-| Restore interrupted session(s) | `cc-moss restore --yes --json <name>` |
-| Check hooks, tools & skill health | `cc-moss doctor --json` · `cc-moss skill status --json` |
+| Identify current session | `cc-moss whoami --json` |
+| List sessions | `cc-moss ls --json` (`--all` / `--archived`) |
+| Spawn & brief worker (AGY registers `slot_id` with `--prompt`/`--prompt-file`; `--bypass` aligns with `agyx`) | `cc-moss new <name> -C <dir> --agent <claude\|agy> [--bypass\|--safe] [--parent <moss\|slot>] [--role <r>] [--prompt-file <path>] --wait-ready --detach --json` |
+| Atomic 1-step handoff (inherits org/peers/subordinates; `--force-archive-old` for hung; `--request` for Step-Up) | `cc-moss team handoff <old> <new-name> --agent <claude\|agy> --prompt-file <path> --force-archive-old --json` |
+| Inspect org chart & role | `cc-moss team tree --json` · `cc-moss team whoami --json` |
+| Manage org & peer links | `cc-moss team {enroll,unenroll,parent,role,group,transfer,sync,link,unlink,handoff}` |
+| Send prompt to session | `cc-moss send <name> -- "<text>"` |
+| Wait for state change | `cc-moss wait <name> --until idle --timeout 5m --json` |
+| Stream live events | `cc-moss events --follow --slot <name> --json` |
+| Read-only inspect & note | `cc-moss moss inspect <name> --json` · `cc-moss note <name> --goal "..."` |
+| Safely end / archive (`--end --force` handles compact-hung sessions) | `cc-moss end <name> --archive --json` · `cc-moss archive <name> --end [--force] --json` |
+| Restore interrupted session | `cc-moss restore --yes --json <name>` |
+| Check hooks & skill health | `cc-moss doctor --json` · `cc-moss skill status --json` |
 
 ## Full Manual (Zero-Drift)
 

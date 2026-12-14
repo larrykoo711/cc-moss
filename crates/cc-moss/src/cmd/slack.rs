@@ -3218,7 +3218,14 @@ fn run_bridge(
                         last_avatar_sync = now;
                         spawn_contact_avatar_cache_sync(state, context_cache.cached_user_avatars());
                     }
-                    flush_moss_replies(paths, api, &tokens.bot_token, &mut pending_replies);
+                    flush_moss_replies_with_context(
+                        paths,
+                        api,
+                        &tokens.bot_token,
+                        &mut pending_replies,
+                        Some(&context_cache),
+                        Some(&bot_user_id),
+                    );
                     flush_progress_says(
                         state,
                         paths,
@@ -3602,6 +3609,21 @@ fn handle_socket_frame_with_dm_guard(
                     active_threads,
                     burst_state,
                     pending_replies,
+                );
+                return;
+            }
+
+            if ev_type == "reaction_added" {
+                handle_reaction_added_event(
+                    state,
+                    paths,
+                    cfg,
+                    bot_user_id,
+                    event,
+                    is_ext_shared,
+                    now,
+                    dedup,
+                    context_cache,
                 );
                 return;
             }
@@ -4204,7 +4226,19 @@ fn handle_socket_frame_with_dm_guard(
             }
 
             if let Some(fb) = blockkit::parse_feedback_interaction(&payload) {
-                handle_feedback_interaction(state, paths, cfg, &fb);
+                handle_feedback_interaction_with_api(
+                    state,
+                    paths,
+                    Some(api),
+                    Some(bot_token),
+                    cfg,
+                    &fb,
+                );
+                return;
+            }
+
+            if let Some(fb_reason) = parse_feedback_reason_interaction(&payload) {
+                handle_feedback_reason_interaction(state, paths, api, bot_token, cfg, &fb_reason);
                 return;
             }
 
@@ -5208,12 +5242,216 @@ fn try_stream_reply(
     true
 }
 
+const ACTION_FEEDBACK_REASON_PREFIX: &str = "moss_fb_reason:";
+const FEEDBACK_PREVIEW_MAX_CHARS: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlackFeedbackReasonInteraction {
+    msg_id: String,
+    reason_tag: String,
+    user_id: String,
+    channel_id: Option<String>,
+    message_ts: Option<String>,
+    is_ext_shared_channel: bool,
+}
+
+fn sanitize_feedback_msg_id(msg_id: &str) -> Option<String> {
+    let safe: String = msg_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    (!safe.is_empty()).then_some(safe)
+}
+
+fn is_valid_feedback_reason_tag(tag: &str) -> bool {
+    matches!(tag, "too_long" | "inaccurate" | "too_ai" | "skip")
+}
+
+fn build_feedback_reason_blocks(msg_id: &str, zh: bool) -> Option<Vec<Value>> {
+    let safe_id = sanitize_feedback_msg_id(msg_id)?;
+    let prompt = if zh {
+        "方便点一下原因吗？（可选）"
+    } else {
+        "Quick reason? (optional)"
+    };
+    let buttons: [(&str, &str); 4] = if zh {
+        [
+            ("too_long", "太长了"),
+            ("inaccurate", "不够准"),
+            ("too_ai", "语气太 AI"),
+            ("skip", "跳过"),
+        ]
+    } else {
+        [
+            ("too_long", "Too long"),
+            ("inaccurate", "Inaccurate"),
+            ("too_ai", "Too AI-like"),
+            ("skip", "Skip"),
+        ]
+    };
+    let elements: Vec<Value> = buttons
+        .into_iter()
+        .map(|(tag, label)| {
+            json!({
+                "type": "button",
+                "action_id": format!("{ACTION_FEEDBACK_REASON_PREFIX}{safe_id}:{tag}"),
+                "text": {
+                    "type": "plain_text",
+                    "text": label,
+                    "emoji": true
+                },
+                "value": format!("{safe_id}:{tag}")
+            })
+        })
+        .collect();
+    Some(vec![
+        json!({
+            "type": "context",
+            "elements": [{ "type": "mrkdwn", "text": prompt }]
+        }),
+        json!({
+            "type": "actions",
+            "elements": elements
+        }),
+    ])
+}
+
+/// Fail-closed parser for 1-tap negative feedback reason buttons
+/// (`moss_fb_reason:<msg_id>:too_long|inaccurate|too_ai|skip`).
+fn parse_feedback_reason_interaction(payload: &Value) -> Option<SlackFeedbackReasonInteraction> {
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return None;
+    }
+    let action = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let action_id = action.get("action_id").and_then(Value::as_str)?;
+    let suffix = action_id
+        .strip_prefix(ACTION_FEEDBACK_REASON_PREFIX)?
+        .trim();
+    let (raw_msg_id, raw_tag) = suffix.rsplit_once(':')?;
+    let msg_id = raw_msg_id.trim();
+    let reason_tag = raw_tag.trim();
+    if msg_id.is_empty()
+        || msg_id.len() > 64
+        || !msg_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !is_valid_feedback_reason_tag(reason_tag)
+    {
+        return None;
+    }
+    let user_id = payload
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let channel_id = payload
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let message_ts = payload
+        .get("message")
+        .and_then(|m| m.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_ext_shared_channel = payload
+        .get("is_ext_shared_channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("channel")
+            .and_then(|c| c.get("is_ext_shared"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    Some(SlackFeedbackReasonInteraction {
+        msg_id: msg_id.to_string(),
+        reason_tag: reason_tag.to_string(),
+        user_id,
+        channel_id,
+        message_ts,
+        is_ext_shared_channel,
+    })
+}
+
+fn collapse_redacted_preview(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_text(raw);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+fn lookup_moss_reply_summary(home: &Path, msg_id: &str) -> (Option<usize>, Option<String>) {
+    let lines = chat::lines(home);
+    let found = lines.iter().rev().find(|l| {
+        l.state.is_none()
+            && l.from.as_deref() == Some(chat::FROM_MOSS)
+            && (l.reply_to.as_deref() == Some(msg_id) || l.id == msg_id)
+    });
+    let Some(line) = found else {
+        return (None, None);
+    };
+    let raw = line.text.as_deref().unwrap_or_default();
+    let chars = raw.chars().count();
+    let preview = collapse_redacted_preview(raw, FEEDBACK_PREVIEW_MAX_CHARS);
+    (Some(chars), Some(preview))
+}
+
+fn append_feedback_log_record(home: &Path, record: &Value) {
+    if store_dir::ensure_private_dir(home).is_err() {
+        return;
+    }
+    let log_path = home.join("feedback-log.jsonl");
+    if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{record}");
+    }
+}
+
 /// Handle Slack `feedback_buttons` thumbs-up / thumbs-down callbacks: always record
-/// to `audit.jsonl`, and for Owner DM replies record a lightweight style-calibration
+/// to `audit.jsonl`, and for Owner DM replies record an enriched style-calibration
 /// signal under `<moss_home>/feedback-log.jsonl` (never silently mutating `USER.md`).
+#[cfg(test)]
 fn handle_feedback_interaction(
     state: &Path,
     paths: &Paths,
+    cfg: &Config,
+    fb: &SlackFeedbackInteraction,
+) {
+    handle_feedback_interaction_with_api(state, paths, None, None, cfg, fb);
+}
+
+fn handle_feedback_interaction_with_api(
+    state: &Path,
+    paths: &Paths,
+    api: Option<&dyn SlackApi>,
+    bot_token: Option<&str>,
     cfg: &Config,
     fb: &SlackFeedbackInteraction,
 ) {
@@ -5251,26 +5489,291 @@ fn handle_feedback_interaction(
             .is_some_and(|ch| ch.starts_with('D'));
     if is_owner_dm {
         let home = moss::home_dir(state);
-        if store_dir::ensure_private_dir(&home).is_ok() {
-            let log_path = home.join("feedback-log.jsonl");
-            if !std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                let line = json!({
-                    "at": rfc3339(now),
-                    "msg_id": fb.msg_id,
-                    "rating": rating,
-                });
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&log_path)
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(f, "{line}");
+        let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &fb.msg_id);
+        let line = json!({
+            "at": rfc3339(now),
+            "msg_id": fb.msg_id,
+            "rating": rating,
+            "reply_chars": reply_chars,
+            "reply_preview": reply_preview,
+            "surface": "dm",
+            "reason_tag": Value::Null,
+        });
+        append_feedback_log_record(&home, &line);
+
+        // On thumbs-down in Owner DM, attach a compact 1-row quick-reason button bar.
+        if !fb.positive {
+            if let (Some(api), Some(token), Some(ch)) = (api, bot_token, fb.channel_id.as_deref()) {
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                if let Some(blocks) = build_feedback_reason_blocks(&fb.msg_id, zh) {
+                    let req = PostMessageRequest {
+                        channel: ch.to_string(),
+                        text: tr!("Quick reason? (optional)", "方便点一下原因吗？（可选）")
+                            .to_string(),
+                        thread_ts: None,
+                        blocks: Some(blocks),
+                    };
+                    if let Err(e) = api.chat_post_message(token, &req) {
+                        log_daemon(paths, &format!("failed to post feedback reason bar: {e}"));
+                    }
                 }
             }
         }
+    }
+}
+
+fn handle_feedback_reason_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: &SlackFeedbackReasonInteraction,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "ignored feedback reason button from external shared channel",
+        );
+        return;
+    }
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o == action.user_id);
+    let is_owner_dm = is_owner
+        && action
+            .channel_id
+            .as_deref()
+            .is_some_and(|ch| ch.starts_with('D'));
+    if !is_owner_dm {
+        log_daemon(paths, "denied feedback reason button outside Owner DM");
+        return;
+    }
+
+    let now = now_ms();
+    let audit_line = json!({
+        "at": rfc3339(now),
+        "action": "slack_feedback_reason",
+        "msg_id": action.msg_id,
+        "reason_tag": action.reason_tag,
+        "user_id": action.user_id,
+        "channel_id": action.channel_id,
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+    let home = moss::home_dir(state);
+    let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &action.msg_id);
+    let line = json!({
+        "at": rfc3339(now),
+        "msg_id": action.msg_id,
+        "rating": "negative",
+        "reply_chars": reply_chars,
+        "reply_preview": reply_preview,
+        "surface": "dm",
+        "reason_tag": action.reason_tag,
+    });
+    append_feedback_log_record(&home, &line);
+
+    if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
+        let ack = tr!("Noted, I'll adjust next turn.", "已记下，下轮我会注意。");
+        let req = UpdateMessageRequest {
+            channel: ch.to_string(),
+            ts: ts.to_string(),
+            text: ack.to_string(),
+            blocks: Some(vec![json!({
+                "type": "context",
+                "elements": [{ "type": "mrkdwn", "text": ack }]
+            })]),
+        };
+        if let Err(e) = api.chat_update(bot_token, &req) {
+            log_daemon(paths, &format!("failed to update feedback reason ack: {e}"));
+        }
+    }
+}
+
+/// Handle inbound Slack `reaction_added` events with fail-closed security gating:
+/// - Ignores external shared channels, bot self-reactions, non-Owner reactors,
+///   and reactions on messages not authored by the bot (`item_user != bot_user_id`).
+/// - Maps Owner `thumbsup`/`+1` and `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`.
+/// - Logs actionable Owner signals (`eyes`, `white_check_mark`, `x`, `question`) to
+///   `audit.jsonl` and daemon logs without posting noisy Slack reply loops.
+#[allow(clippy::too_many_arguments)]
+fn handle_reaction_added_event(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    bot_user_id: &str,
+    event: &Value,
+    is_ext_shared: bool,
+    now: Instant,
+    dedup: &mut EventDedup,
+    context_cache: &WorkspaceContextCache,
+) {
+    if is_ext_shared {
+        return;
+    }
+    let bot_uid = bot_user_id.trim();
+    if bot_uid.is_empty() {
+        return;
+    }
+    let actor = event
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if actor.is_empty() || actor == bot_uid {
+        return;
+    }
+    let item_user = event
+        .get("item_user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if item_user != bot_uid {
+        return;
+    }
+    let Some(owner) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return;
+    };
+    if actor != owner {
+        return;
+    }
+
+    let Some(item) = event.get("item") else {
+        return;
+    };
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return;
+    }
+    let channel_id = item
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let item_ts = item
+        .get("ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let raw_reaction = event
+        .get("reaction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if channel_id.is_empty() || item_ts.is_empty() || raw_reaction.is_empty() {
+        return;
+    }
+
+    let channel_kind = ChannelKind::from_event(None, channel_id);
+    let surface = match channel_kind {
+        ChannelKind::Dm => {
+            if !cfg.slack.allow_dm {
+                return;
+            }
+            "dm"
+        }
+        ChannelKind::Channel | ChannelKind::Group => {
+            let moss_home = moss::home_dir(state);
+            let bot_is_member = context_cache
+                .cached_channel(channel_id)
+                .and_then(|m| m.is_member)
+                .or_else(|| {
+                    moss_core::brain::channels::get_channel_meta(
+                        &moss_home,
+                        channel_id,
+                        &moss_core::brain::CallerScope::OwnerPrivate,
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.is_member)
+                })
+                .unwrap_or(false);
+            if !bot_is_member {
+                return;
+            }
+            "channel"
+        }
+        ChannelKind::Mpim | ChannelKind::Unknown => return,
+    };
+
+    let base_reaction = raw_reaction
+        .split("::")
+        .next()
+        .unwrap_or(raw_reaction.as_str());
+    let event_ts = event
+        .get("event_ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let dedup_key = format!("reaction_added:{item_ts}:{actor}:{base_reaction}:{event_ts}");
+    if !dedup.check_and_insert(channel_id, &dedup_key, now) {
+        return;
+    }
+
+    let now_epoch = now_ms();
+    match base_reaction {
+        "+1" | "thumbsup" | "-1" | "thumbsdown" => {
+            let rating = if matches!(base_reaction, "+1" | "thumbsup") {
+                "positive"
+            } else {
+                "negative"
+            };
+            let msg_ref = format!("slack_ts:{item_ts}");
+            let audit_line = json!({
+                "at": rfc3339(now_epoch),
+                "action": "slack_reaction_feedback",
+                "msg_id": msg_ref,
+                "rating": rating,
+                "reaction": base_reaction,
+                "user_id": actor,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "surface": surface,
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            let home = moss::home_dir(state);
+            let record = json!({
+                "at": rfc3339(now_epoch),
+                "msg_id": msg_ref,
+                "rating": rating,
+                "reply_chars": Value::Null,
+                "reply_preview": Value::Null,
+                "surface": surface,
+                "source": "reaction",
+                "reaction": base_reaction,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "reason_tag": Value::Null,
+            });
+            append_feedback_log_record(&home, &record);
+        }
+        "eyes" | "white_check_mark" | "heavy_check_mark" | "x" | "question" => {
+            let audit_line = json!({
+                "at": rfc3339(now_epoch),
+                "action": "slack_reaction_signal",
+                "reaction": base_reaction,
+                "user_id": actor,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "surface": surface,
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            log_daemon(
+                paths,
+                &format!("owner reaction :{base_reaction}: on bot message {channel_id}@{item_ts}"),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -6158,7 +6661,7 @@ fn handle_percent_command(
             (
                 format!("%learn {rule}"),
                 format!(
-                    "[Slack %learn 长期偏好沉淀]\nOwner 明确要求记住以下长期偏好/规矩：请将其精炼写入 `USER.md`（或合适记忆条目），去重并保持简洁，完成后简短确认已记住。\n\n内容：{rule}"
+                    "[Slack %learn 长期偏好沉淀]\nOwner 明确要求记住以下长期偏好/规矩，请按内容类型路由并去重沉淀，完成后简短确认已记住：\n- 偏好 / 沟通风格 / 协作边界 → 精炼写入 `drafts/user.md`（总长 ≤1375 字符），再执行 `cc-moss moss profile user --from drafts/user.md` 生效；\n- 长期项目事实 / 架构结论 / 环境约束 → 执行 `cc-moss moss brain curated --target memory` 写入精选记忆；\n- 可复用流程 / SOP / 操作清单 → 执行 `cc-moss moss skill propose` 提议沉淀为技能。\n\n内容：{rule}"
                 ),
             )
         }
@@ -6639,6 +7142,23 @@ fn flush_due_bursts(
             Vec::new()
         };
 
+        let channel_members = if is_channel_or_group {
+            let member_ids: Vec<String> = channel_meta
+                .as_ref()
+                .map(|m| {
+                    if !m.member_ids.is_empty() {
+                        m.member_ids.clone()
+                    } else {
+                        let mut fallback = m.role_members.clone();
+                        fallback.extend(m.role_reviewers.clone());
+                        fallback
+                    }
+                })
+                .unwrap_or_default();
+            context_cache.format_channel_members_roster(&member_ids, brain.as_ref(), bot_uid_opt)
+        } else {
+            Vec::new()
+        };
         let display_text = format_slack_chat_display(&prompt_body, &burst_files);
         let prompt_ctx = PromptContext {
             speaker: meta.cached_speaker,
@@ -6648,6 +7168,8 @@ fn flush_due_bursts(
             thread_history,
             channel_history,
             attachments,
+            message_ts: (!meta.inbound.ts.trim().is_empty()).then(|| meta.inbound.ts.clone()),
+            channel_members,
         };
         let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
             &meta.inbound,
@@ -6949,6 +7471,24 @@ fn handle_reply_button_interaction(
         None
     };
 
+    let channel_members = if is_channel_or_group {
+        let member_ids: Vec<String> = channel_meta
+            .as_ref()
+            .map(|m| {
+                if !m.member_ids.is_empty() {
+                    m.member_ids.clone()
+                } else {
+                    let mut fallback = m.role_members.clone();
+                    fallback.extend(m.role_reviewers.clone());
+                    fallback
+                }
+            })
+            .unwrap_or_default();
+        context_cache.format_channel_members_roster(&member_ids, brain.as_ref(), None)
+    } else {
+        Vec::new()
+    };
+
     let prompt_ctx = PromptContext {
         speaker: cached_speaker,
         channel: channel_meta,
@@ -6957,6 +7497,8 @@ fn handle_reply_button_interaction(
         thread_history: Vec::new(),
         channel_history: Vec::new(),
         attachments: Vec::new(),
+        message_ts: (!inbound.ts.trim().is_empty()).then(|| inbound.ts.clone()),
+        channel_members,
     };
     let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
         &inbound,
@@ -7204,11 +7746,73 @@ fn enqueue_to_home_with_id(
     Ok(())
 }
 
+fn resolve_channel_mention_targets(
+    main_home: &Path,
+    channel_id: &str,
+    context_cache: Option<&WorkspaceContextCache>,
+    bot_user_id: Option<&str>,
+) -> Vec<format::SlackMentionTarget> {
+    let brain = moss_core::brain::Brain::open(main_home).ok();
+    if let Some(cache) = context_cache {
+        return cache.mention_targets_for_channel(channel_id, brain.as_ref(), bot_user_id);
+    }
+    WorkspaceContextCache::new().mention_targets_for_channel(
+        channel_id,
+        brain.as_ref(),
+        bot_user_id,
+    )
+}
+
+fn build_quote_prefix(
+    api: &dyn SlackApi,
+    bot_token: &str,
+    post_channel: &str,
+    quote_ts: &str,
+    fallback_source_text: Option<&str>,
+    zh: bool,
+) -> Option<String> {
+    if let Ok(permalink) = api.chat_get_permalink(bot_token, post_channel, quote_ts) {
+        let clean = permalink.trim();
+        let valid_url = (clean.starts_with("https://") || clean.starts_with("http://"))
+            && !clean
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '|'));
+        if valid_url {
+            let label = if zh {
+                "引用原消息"
+            } else {
+                "Quoted message"
+            };
+            return Some(format!("> <{clean}|{label}>"));
+        }
+    }
+    // Best-effort fallback: quote the redacted inbound message snippet when referencing trigger ts.
+    if let Some(raw) = fallback_source_text {
+        let snippet = collapse_redacted_preview(raw, FEEDBACK_PREVIEW_MAX_CHARS);
+        if !snippet.is_empty() {
+            return Some(format!("> {snippet}"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn flush_moss_replies(
     paths: &Paths,
     api: &dyn SlackApi,
     bot_token: &str,
     pending_replies: &mut HashMap<String, PendingReply>,
+) {
+    flush_moss_replies_with_context(paths, api, bot_token, pending_replies, None, None);
+}
+
+fn flush_moss_replies_with_context(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    context_cache: Option<&WorkspaceContextCache>,
+    bot_user_id: Option<&str>,
 ) {
     if pending_replies.is_empty() {
         return;
@@ -7266,9 +7870,15 @@ fn flush_moss_replies(
             progress::clear_active_target(&target.worker_home, Some(msg_id));
             progress::clear_turn_plan(&target.worker_home, Some(msg_id));
 
-            // 3. Evaluate the outbound gate BEFORE applying `[[react:]]` or posting so a
-            //    `Muted` `TurnOrigin::Internal` turn can never emit stray reactions either.
-            let raw_text = reply.text.as_deref().unwrap_or_default();
+            // 3. Decode interactive reply directives (`[[reply:<ts>]]`, `[[quote:<ts>]]`,
+            //    `[[react:<emoji>@<ts>]]`) and evaluate the outbound gate BEFORE applying
+            //    reactions or posting so a `Muted` `TurnOrigin::Internal` turn never emits noise.
+            let raw_text_orig = reply.text.as_deref().unwrap_or_default();
+            let directives = super::moss_talk::decode_reply_directives_from_chat_line(
+                raw_text_orig,
+                &reply.reactions,
+            );
+            let raw_text = directives.text.as_str();
             let allowed_targets = [target.chat_key.clone()];
             let verdict = if reply.silent || proactive::is_heartbeat_ok_or_silent(raw_text) {
                 OutboundVerdict::Muted
@@ -7292,10 +7902,20 @@ fn flush_moss_replies(
             };
             if allow_reactions {
                 if let Some(ts) = target.source_ts.as_deref().filter(|s| !s.is_empty()) {
-                    for emoji in &reply.reactions {
+                    for emoji in &directives.reactions {
                         if let Err(e) = api.reactions_add(bot_token, &target.channel, ts, emoji) {
                             log_daemon(paths, &format!("reactions.add({emoji}) ignored: {e}"));
                         }
+                    }
+                }
+                // Targeted reactions (`[[react:<emoji>@<ts>]]`) are strictly scoped to `&target.channel`.
+                for (emoji, target_ts) in &directives.targeted_reactions {
+                    if let Err(e) = api.reactions_add(bot_token, &target.channel, target_ts, emoji)
+                    {
+                        log_daemon(
+                            paths,
+                            &format!("reactions.add({emoji}@{target_ts}) ignored: {e}"),
+                        );
                     }
                 }
             }
@@ -7306,7 +7926,7 @@ fn flush_moss_replies(
                     target: explicit,
                     text,
                 } => {
-                    let (post_channel, post_thread, target_chat_key_str) = match explicit {
+                    let (post_channel, mut post_thread, target_chat_key_str) = match explicit {
                         Some(ck) => {
                             let key_str = ck.to_string();
                             (
@@ -7321,13 +7941,60 @@ fn flush_moss_replies(
                             target.chat_key.to_string(),
                         ),
                     };
+                    // Apply explicit `[[reply:<ts>]]` when not conflicting with a cross-channel override.
+                    if let Some(ref rts) = directives.reply_to_ts {
+                        if post_channel == target.channel {
+                            post_thread = Some(rts.clone());
+                        }
+                    }
                     let is_plane_b_channel =
                         target.worker_home != main_home || !post_channel.starts_with('D');
-                    let outbound_text = if is_plane_b_channel {
-                        policy::scrub_channel_leakage(&policy::sanitize_outbound(&text))
+                    let mut outbound_text = if is_plane_b_channel {
+                        let scrubbed =
+                            policy::scrub_channel_leakage(&policy::sanitize_outbound(&text));
+                        let mention_targets = resolve_channel_mention_targets(
+                            &main_home,
+                            &post_channel,
+                            context_cache,
+                            bot_user_id,
+                        );
+                        format::resolve_member_mentions(&scrubbed, &mention_targets)
                     } else {
                         text
                     };
+                    // Apply explicit `[[quote:<ts>]]` / `[[quote]]` (scoped to same channel).
+                    if post_channel == target.channel && !outbound_text.trim().is_empty() {
+                        if let Some(ref raw_qts) = directives.quote_ts {
+                            let effective_qts = if raw_qts.trim().is_empty() {
+                                target.source_ts.as_deref().filter(|s| !s.trim().is_empty())
+                            } else {
+                                Some(raw_qts.trim())
+                            };
+                            if let Some(qts) = effective_qts {
+                                let fallback_src = target
+                                    .source_ts
+                                    .as_deref()
+                                    .filter(|src| *src == qts)
+                                    .and_then(|_| {
+                                        lines
+                                            .iter()
+                                            .rev()
+                                            .find(|l| l.state.is_none() && l.id == *msg_id)
+                                            .and_then(|l| l.text.as_deref())
+                                    });
+                                if let Some(prefix) = build_quote_prefix(
+                                    api,
+                                    bot_token,
+                                    &post_channel,
+                                    qts,
+                                    fallback_src,
+                                    zh,
+                                ) {
+                                    outbound_text = format!("{prefix}\n\n{outbound_text}");
+                                }
+                            }
+                        }
+                    }
                     let mut rendered = format::render_reply_messages(
                         &outbound_text,
                         format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
@@ -12179,6 +12846,7 @@ mod tests {
         deleted: Mutex<Vec<(String, String)>>,
         published_views: Mutex<Vec<(String, Value)>>,
         opened_views: Mutex<Vec<(String, Value)>>,
+        permalinks: Mutex<HashMap<(String, String), String>>,
     }
 
     impl SlackApi for MockSlackApi {
@@ -12281,6 +12949,24 @@ mod tests {
                 .unwrap()
                 .push((channel.to_string(), ts.to_string()));
             Ok(())
+        }
+
+        fn chat_get_permalink(
+            &self,
+            _bot_token: &str,
+            channel_id: &str,
+            message_ts: &str,
+        ) -> Result<String, SlackApiError> {
+            self.call_log
+                .lock()
+                .unwrap()
+                .push(format!("chat.getPermalink:{channel_id}:{message_ts}"));
+            self.permalinks
+                .lock()
+                .unwrap()
+                .get(&(channel_id.to_string(), message_ts.to_string()))
+                .cloned()
+                .ok_or_else(|| SlackApiError::SlackErrorCode("message_not_found".into()))
         }
 
         fn views_open(
@@ -19913,5 +20599,459 @@ mod tests {
             "U0123456789",
             t0 + Duration::from_secs(183),
         ));
+    }
+
+    #[test]
+    fn outbound_channel_reply_resolves_mentions_targets_reactions_threads_and_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        api.permalinks.lock().unwrap().insert(
+            ("C01ALLOWED".into(), "1733000090.000100".into()),
+            "https://example.slack.com/archives/C01ALLOWED/p1733000090000100".into(),
+        );
+        let main_home = moss::home_dir(state);
+        let worker_home = state.join("workers").join("C01ALLOWED");
+        std::fs::create_dir_all(&main_home).unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+
+        let brain = moss_core::brain::Brain::open(&main_home).unwrap();
+        brain
+            .upsert_channel_meta(&moss_core::brain::ChannelMeta {
+                channel_id: "C01ALLOWED".into(),
+                name: "eng-alerts".into(),
+                is_private: false,
+                is_member: Some(true),
+                member_ids: vec!["U01ALICE01".into(), "U02ZHANG02".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cache = WorkspaceContextCache::new();
+        cache.insert_user(CachedUser {
+            id: "U01ALICE01".into(),
+            username: Some("alice".into()),
+            display_name: Some("Alice".into()),
+            real_name: None,
+            title: None,
+            timezone: None,
+            avatar_url: None,
+        });
+        cache.insert_user(CachedUser {
+            id: "U02ZHANG02".into(),
+            username: Some("zhangsan".into()),
+            display_name: Some("张三".into()),
+            real_name: None,
+            title: None,
+            timezone: None,
+            avatar_url: None,
+        });
+
+        let msg_id = "m-interactive-1";
+        let now = now_ms();
+        chat::append(
+            &worker_home,
+            &chat::Line::message(msg_id, &rfc3339(now), chat::FROM_SLACK_CHANNEL, "原始提问"),
+        )
+        .unwrap();
+        let reply_line = chat::Line {
+            reply_to: Some(msg_id.into()),
+            reactions: vec![
+                "white_check_mark".into(),
+                "eyes@1733000090.000100".into(),
+                "@reply:1733000090.000100".into(),
+                "@quote:1733000090.000100".into(),
+            ],
+            ..chat::Line::message(
+                "r-interactive-1",
+                &rfc3339(now + 10),
+                chat::FROM_MOSS,
+                "请 @alice 和 @张三 看下 `keep @alice`。",
+            )
+        };
+        chat::append(&worker_home, &reply_line).unwrap();
+
+        let mut pending = HashMap::new();
+        pending.insert(
+            msg_id.to_string(),
+            PendingReply {
+                worker_home: worker_home.clone(),
+                chat_key: ChatKey::new(
+                    "T0123456789",
+                    "C01ALLOWED",
+                    Some("1733000100.000100".into()),
+                )
+                .unwrap(),
+                origin: TurnOrigin::User,
+                channel: "C01ALLOWED".into(),
+                thread_ts: "1733000100.000100".into(),
+                top_level_dm: false,
+                source_ts: Some("1733000100.000100".into()),
+                eyes_attached: false,
+                status_active: false,
+                queued_at: Instant::now(),
+                queued_at_ms: now,
+                sla: SlaTracker::new(now),
+            },
+        );
+
+        flush_moss_replies_with_context(
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &mut pending,
+            Some(&cache),
+            Some("U0BOTUSER01"),
+        );
+
+        // Both plain trigger reaction and targeted reaction were applied strictly in C01ALLOWED.
+        let reactions = api.reactions_added.lock().unwrap();
+        assert_eq!(
+            reactions.as_slice(),
+            &[
+                (
+                    "C01ALLOWED".into(),
+                    "1733000100.000100".into(),
+                    "white_check_mark".into()
+                ),
+                (
+                    "C01ALLOWED".into(),
+                    "1733000090.000100".into(),
+                    "eyes".into()
+                ),
+            ]
+        );
+        drop(reactions);
+
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        // `[[reply:1733000090.000100]]` overrides `thread_ts`.
+        assert_eq!(posted[0].thread_ts.as_deref(), Some("1733000090.000100"));
+        let serialized = serde_json::to_string(&posted[0].blocks).unwrap();
+        // Native Slack mentions resolved outside inline code, inline code preserved.
+        assert!(serialized.contains("<@U01ALICE01>"), "{serialized}");
+        assert!(serialized.contains("<@U02ZHANG02>"), "{serialized}");
+        assert!(serialized.contains("`keep @alice`"), "{serialized}");
+        // Quote permalink block prepended.
+        assert!(
+            serialized.contains("https://example.slack.com/archives/C01ALLOWED/p1733000090000100"),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn reaction_added_enforces_owner_and_bot_author_gate_and_logs_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+        let brain = moss_core::brain::Brain::open(&main_home).unwrap();
+        brain
+            .upsert_channel_meta(&moss_core::brain::ChannelMeta {
+                channel_id: "C01ALLOWED".into(),
+                name: "ops".into(),
+                is_private: false,
+                is_member: Some(true),
+                member_ids: vec!["U0123456789".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut dedup = EventDedup::new(128, Duration::from_secs(60));
+        let cache = WorkspaceContextCache::new();
+        let now = Instant::now();
+
+        // 1. Bot self-reaction -> ignored.
+        handle_reaction_added_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOTUSER01",
+            &json!({
+                "type": "reaction_added",
+                "user": "U0BOTUSER01",
+                "reaction": "+1",
+                "item_user": "U0BOTUSER01",
+                "item": { "type": "message", "channel": "D0OWNERDM01", "ts": "1733000100.000100" },
+                "event_ts": "1733000101.000100"
+            }),
+            false,
+            now,
+            &mut dedup,
+            &cache,
+        );
+        // 2. Non-owner reaction on bot message -> ignored.
+        handle_reaction_added_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOTUSER01",
+            &json!({
+                "type": "reaction_added",
+                "user": "U0222222222",
+                "reaction": "+1",
+                "item_user": "U0BOTUSER01",
+                "item": { "type": "message", "channel": "C01ALLOWED", "ts": "1733000100.000100" },
+                "event_ts": "1733000102.000100"
+            }),
+            false,
+            now,
+            &mut dedup,
+            &cache,
+        );
+        // 3. Owner reaction on a NON-bot message -> ignored.
+        handle_reaction_added_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOTUSER01",
+            &json!({
+                "type": "reaction_added",
+                "user": "U0123456789",
+                "reaction": "+1",
+                "item_user": "U0222222222",
+                "item": { "type": "message", "channel": "C01ALLOWED", "ts": "1733000100.000100" },
+                "event_ts": "1733000103.000100"
+            }),
+            false,
+            now,
+            &mut dedup,
+            &cache,
+        );
+        assert!(!main_home.join("feedback-log.jsonl").exists());
+
+        // 4. Owner thumbsdown on bot message in Owner DM -> writes feedback-log.jsonl!
+        handle_reaction_added_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOTUSER01",
+            &json!({
+                "type": "reaction_added",
+                "user": "U0123456789",
+                "reaction": "thumbsdown::skin-tone-2",
+                "item_user": "U0BOTUSER01",
+                "item": { "type": "message", "channel": "D0OWNERDM01", "ts": "1733000200.000100" },
+                "event_ts": "1733000201.000100"
+            }),
+            false,
+            now,
+            &mut dedup,
+            &cache,
+        );
+        // 5. Owner `:white_check_mark:` on bot message in authorized channel -> audit only.
+        handle_reaction_added_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOTUSER01",
+            &json!({
+                "type": "reaction_added",
+                "user": "U0123456789",
+                "reaction": "white_check_mark",
+                "item_user": "U0BOTUSER01",
+                "item": { "type": "message", "channel": "C01ALLOWED", "ts": "1733000300.000100" },
+                "event_ts": "1733000301.000100"
+            }),
+            false,
+            now,
+            &mut dedup,
+            &cache,
+        );
+
+        let fb_raw = std::fs::read_to_string(main_home.join("feedback-log.jsonl")).unwrap();
+        let fb_lines: Vec<Value> = fb_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fb_lines.len(), 1);
+        assert_eq!(fb_lines[0]["rating"], "negative");
+        assert_eq!(fb_lines[0]["surface"], "dm");
+        assert_eq!(fb_lines[0]["source"], "reaction");
+        assert_eq!(fb_lines[0]["reaction"], "thumbsdown");
+
+        let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap();
+        assert!(audit_raw.contains("slack_reaction_feedback"));
+        assert!(audit_raw.contains("slack_reaction_signal"));
+        assert!(audit_raw.contains("white_check_mark"));
+    }
+
+    #[test]
+    fn enriched_negative_feedback_captures_reply_preview_and_handles_reason_tag_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+
+        let msg_id = "m-fb-enrich-1";
+        let now = now_ms();
+        chat::append(
+            &main_home,
+            &chat::Line {
+                reply_to: Some(msg_id.into()),
+                ..chat::Line::message(
+                    "r-fb-enrich-1",
+                    &rfc3339(now),
+                    chat::FROM_MOSS,
+                    concat!(
+                        "Detailed report with secret xox",
+                        "b-1234567890-secretvalue12345 that must be redacted in preview."
+                    ),
+                )
+            },
+        )
+        .unwrap();
+
+        // 1. Thumbs-down in Owner DM -> logs enriched entry + posts 1-row quick-reason button bar.
+        let down_fb = blockkit::SlackFeedbackInteraction {
+            user_id: "U0123456789".into(),
+            channel_id: Some("D0OWNERDM01".into()),
+            message_ts: Some("1733010101.000100".into()),
+            msg_id: msg_id.into(),
+            positive: false,
+            is_ext_shared_channel: false,
+        };
+        handle_feedback_interaction_with_api(
+            state,
+            &paths,
+            Some(&api),
+            Some(concat!("xox", "b-test")),
+            &cfg,
+            &down_fb,
+        );
+
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(
+            posted.len(),
+            1,
+            "negative Owner DM feedback should post reason bar"
+        );
+        let blocks_json = serde_json::to_string(&posted[0].blocks).unwrap();
+        assert!(blocks_json.contains(&format!("moss_fb_reason:{msg_id}:too_long")));
+        assert!(blocks_json.contains(&format!("moss_fb_reason:{msg_id}:inaccurate")));
+        assert!(blocks_json.contains(&format!("moss_fb_reason:{msg_id}:too_ai")));
+        assert!(blocks_json.contains(&format!("moss_fb_reason:{msg_id}:skip")));
+        drop(posted);
+
+        // 2. Owner taps `too_long` -> appends reason_tag record and replaces button row via chat.update.
+        let reason_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0OWNERDM01" },
+            "message": { "ts": "1733000999.000100" },
+            "actions": [{
+                "action_id": format!("moss_fb_reason:{msg_id}:too_long"),
+                "value": format!("{msg_id}:too_long")
+            }]
+        });
+        let parsed_reason = parse_feedback_reason_interaction(&reason_payload).unwrap();
+        handle_feedback_reason_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &parsed_reason,
+        );
+
+        let updated = api.updated.lock().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].ts, "1733000999.000100");
+        assert!(
+            updated[0].text.contains("已记下") || updated[0].text.contains("Noted"),
+            "{}",
+            updated[0].text
+        );
+        drop(updated);
+
+        // 3. Verify feedback-log.jsonl contains both enriched records with redacted preview!
+        let log_raw = std::fs::read_to_string(main_home.join("feedback-log.jsonl")).unwrap();
+        let records: Vec<Value> = log_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["msg_id"], msg_id);
+        assert_eq!(records[0]["rating"], "negative");
+        assert_eq!(records[0]["surface"], "dm");
+        assert!(records[0]["reply_chars"].as_u64().unwrap() > 40);
+        let preview = records[0]["reply_preview"].as_str().unwrap();
+        assert!(
+            !preview.contains("xoxb-"),
+            "secret leaked in preview: {preview}"
+        );
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+        assert_eq!(records[0]["reason_tag"], Value::Null);
+
+        assert_eq!(records[1]["msg_id"], msg_id);
+        assert_eq!(records[1]["reason_tag"], "too_long");
+        assert_eq!(records[1]["surface"], "dm");
+    }
+
+    #[test]
+    fn percent_learn_prompt_routes_preferences_memory_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut active_threads = ActiveThreadTracker::new(64, Duration::from_secs(60));
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = None;
+
+        let inbound = InboundMessage {
+            channel_id: "D0OWNERDM01".into(),
+            channel_kind: ChannelKind::Dm,
+            user_id: Some("U0123456789".into()),
+            bot_id: None,
+            subtype: None,
+            ts: "1733010200.000100".into(),
+            thread_ts: None,
+            text: "%learn 回答尽量精简".into(),
+            is_ext_shared_channel: false,
+            is_app_mention: false,
+        };
+        handle_percent_command(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "T01",
+            &inbound,
+            "1733010200.000100",
+            true,
+            PercentCommand::Learn("回答尽量精简".into()),
+            Instant::now(),
+            &mut active_threads,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+        );
+        let queued = inbox::waiting(&home);
+        assert_eq!(queued.len(), 1);
+        let prompt = &queued[0].1.as_ref().unwrap().text;
+        assert!(prompt.contains("drafts/user.md"), "{prompt}");
+        assert!(
+            prompt.contains("cc-moss moss profile user --from drafts/user.md"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("1375"), "{prompt}");
+        assert!(
+            prompt.contains("cc-moss moss brain curated --target memory"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("cc-moss moss skill propose"), "{prompt}");
     }
 }

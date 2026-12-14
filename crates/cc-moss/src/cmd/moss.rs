@@ -29,8 +29,7 @@ use moss_core::tmux::{IsolatedSessionSpec, IsolatedStart, ProcessRunner, Socket,
 
 use super::{app, daemon, launch, setup};
 
-const CLAUDE_MD: &str = include_str!("../../templates/moss/CLAUDE.md");
-const AGENTS_MD: &str = include_str!("../../templates/moss/AGENTS.md");
+const BOOTSTRAP_TMPL: &str = include_str!("../../templates/moss/BOOTSTRAP.md.tmpl");
 pub(crate) const SECURITY_MD: &str = include_str!("../../templates/moss/SECURITY.md");
 pub(crate) const IDENTITY_MD: &str = include_str!("../../templates/moss/IDENTITY.md");
 pub(crate) const SOUL_MD: &str = include_str!("../../templates/moss/SOUL.md");
@@ -40,12 +39,18 @@ pub(crate) const PROFILE_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-profile/SKILL.md");
 pub(crate) const SESSIONS_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-sessions/SKILL.md");
+pub(crate) const SESSIONS_TEAM_GOVERNANCE_REF: &str =
+    include_str!("../../templates/moss/skills/moss-sessions/references/team-governance.md");
 pub(crate) const DOCTOR_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-doctor/SKILL.md");
+pub(crate) const DOCTOR_FAILURE_REASONS_REF: &str =
+    include_str!("../../templates/moss/skills/moss-doctor/references/failure-reasons.md");
 pub(crate) const BRAIN_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-brain/SKILL.md");
 pub(crate) const VOICE_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-voice/SKILL.md");
+pub(crate) const EVOLVE_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-evolve/SKILL.md");
 
 /// What the guard hook is called as: `cc-moss hook moss-guard`.
 pub const GUARD_EVENT: &str = "moss-guard";
@@ -134,30 +139,42 @@ fn files_in_for_mode(
     let home = moss::home_dir(state);
     let persona_name = resolve_persona_name(state, &home);
     let default_identity = render_default_identity_md(&persona_name);
-    let rendered_claude = render_claude_md(state, &home);
+    let rendered_security = render_security_md(backend, mode, false);
     match backend {
-        AgentKind::Claude => vec![
-            managed("CLAUDE.md", &rendered_claude),
-            managed("SECURITY.md", SECURITY_MD),
-            managed(
-                ".claude/settings.json",
-                &settings_json_for_mode(mode, exe, state, claude_config_dir),
-            ),
-            managed(".claude/skills/moss-profile/SKILL.md", PROFILE_SKILL),
-            managed(".claude/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
-            managed(".claude/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
-            managed(".claude/skills/moss-brain/SKILL.md", BRAIN_SKILL),
-            managed(".claude/skills/moss-voice/SKILL.md", VOICE_SKILL),
-            user("IDENTITY.md", &default_identity),
-            user("SOUL.md", SOUL_MD),
-            user("USER.md", USER_MD),
-            user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
-        ],
+        AgentKind::Claude => {
+            let rendered_claude = render_claude_md_for_mode(mode, state, &home);
+            vec![
+                managed("CLAUDE.md", &rendered_claude),
+                managed("SECURITY.md", &rendered_security),
+                managed(
+                    ".claude/settings.json",
+                    &settings_json_for_mode(mode, exe, state, claude_config_dir),
+                ),
+                managed(".claude/skills/moss-profile/SKILL.md", PROFILE_SKILL),
+                managed(".claude/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
+                managed(
+                    ".claude/skills/moss-sessions/references/team-governance.md",
+                    SESSIONS_TEAM_GOVERNANCE_REF,
+                ),
+                managed(".claude/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
+                managed(
+                    ".claude/skills/moss-doctor/references/failure-reasons.md",
+                    DOCTOR_FAILURE_REASONS_REF,
+                ),
+                managed(".claude/skills/moss-brain/SKILL.md", BRAIN_SKILL),
+                managed(".claude/skills/moss-voice/SKILL.md", VOICE_SKILL),
+                managed(".claude/skills/moss-evolve/SKILL.md", EVOLVE_SKILL),
+                user("IDENTITY.md", &default_identity),
+                user("SOUL.md", SOUL_MD),
+                user("USER.md", USER_MD),
+                user("HEARTBEAT.md", HEARTBEAT_TEMPLATE),
+            ]
+        }
         AgentKind::Agy => {
-            let rendered_agents = render_agy_agents_md_for(state, &home);
+            let rendered_agents = render_agy_agents_md_for_mode(mode, state, &home);
             vec![
                 managed("AGENTS.md", &rendered_agents),
-                managed("SECURITY.md", SECURITY_MD),
+                managed("SECURITY.md", &rendered_security),
                 managed(
                     ".agents/hooks.json",
                     &agy_hooks_json_for_mode(mode, exe, state),
@@ -168,9 +185,18 @@ fn files_in_for_mode(
                 ),
                 managed(".agents/skills/moss-profile/SKILL.md", PROFILE_SKILL),
                 managed(".agents/skills/moss-sessions/SKILL.md", SESSIONS_SKILL),
+                managed(
+                    ".agents/skills/moss-sessions/references/team-governance.md",
+                    SESSIONS_TEAM_GOVERNANCE_REF,
+                ),
                 managed(".agents/skills/moss-doctor/SKILL.md", DOCTOR_SKILL),
+                managed(
+                    ".agents/skills/moss-doctor/references/failure-reasons.md",
+                    DOCTOR_FAILURE_REASONS_REF,
+                ),
                 managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
                 managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
+                managed(".agents/skills/moss-evolve/SKILL.md", EVOLVE_SKILL),
                 user("IDENTITY.md", &default_identity),
                 user("SOUL.md", SOUL_MD),
                 user("USER.md", USER_MD),
@@ -782,24 +808,182 @@ pub(crate) fn render_default_identity_md(persona_name: &str) -> String {
     IDENTITY_MD.replacen("- Name: Moss", &format!("- Name: {name}"), 1)
 }
 
-/// Render `CLAUDE.md` with `{{PERSONA_NAME}}` substituted using resolved persona name.
-pub(crate) fn render_claude_md(state: &Path, home: &Path) -> String {
-    let name = resolve_persona_name(state, home);
-    CLAUDE_MD.replace("{{PERSONA_NAME}}", &name)
+/// Render mode- and role-aware `SECURITY.md` from the single template.
+pub(crate) fn render_security_md(backend: AgentKind, mode: MossMode, is_worker: bool) -> String {
+    let protected_files = if is_worker {
+        match backend {
+            AgentKind::Claude => {
+                "`.claude/`, `SECURITY.md`, `CLAUDE.md`, `IDENTITY.md`, `SOUL.md`, and `brain.db`"
+            }
+            AgentKind::Agy => {
+                "`.agents/`, `SECURITY.md`, `AGENTS.md`, `IDENTITY.md`, `SOUL.md`, and `brain.db`"
+            }
+        }
+    } else {
+        match backend {
+            AgentKind::Claude => {
+                "`.claude/`, `SECURITY.md`, `CLAUDE.md`, `SESSIONS.md`, `IDENTITY.md`, `SOUL.md`, `USER.md`, `HEARTBEAT.md`, `skills-user/`, and conversation markers"
+            }
+            AgentKind::Agy => {
+                "`.agents/`, `SECURITY.md`, `AGENTS.md`, `SESSIONS.md`, `IDENTITY.md`, `SOUL.md`, `USER.md`, `HEARTBEAT.md`, `skills-user/`, and conversation markers"
+            }
+        }
+    };
+    let mode_boundary = if is_worker {
+        "1. **Strict channel worker isolation (Steward mode).** You operate solely inside this isolated channel worker directory (`CC_MOSS_BRAIN_SCOPE=channel:<id>`). Never access Owner private files (`USER.md`, `MEMORY.md`, `journal/`, `decisions/`, `contacts/` private notes, `skills-user/`, or other channels)."
+    } else {
+        match (backend, mode) {
+            (AgentKind::Claude, MossMode::Steward) => {
+                "1. **Stay in your home (Steward mode).** Write only inside this folder via shell commands (`cat`, `rg`, `ls`, heredoc); file tools are off and shell commands run in a sandbox. Read inbound attachments under `media-inbox/` via shell commands."
+            }
+            (AgentKind::Agy, MossMode::Steward) => {
+                "1. **Stay in your home (Steward mode).** Write only inside this folder via `run_command`; direct file and MCP tools are off and commands run in a sandbox. Read inbound attachments under `media-inbox/` via `run_command`."
+            }
+            (AgentKind::Claude, MossMode::Host) => {
+                "1. **Workspace freedom with protected Moss skeleton (Host mode).** Normal workspace coding, inspection, and reading `media-inbox/` attachments via standard file tools (`Read`/`Write`/`Edit`/`Grep`/`Glob`) and shell are permitted."
+            }
+            (AgentKind::Agy, MossMode::Host) => {
+                "1. **Workspace freedom with protected Moss skeleton (Host mode).** Normal workspace coding, inspection, and reading `media-inbox/` attachments via standard file tools (`read_file`/`write_file`/`edit_file`/`grep_search`) and `run_command` are permitted."
+            }
+        }
+    };
+    SECURITY_MD
+        .replace("{{MODE_BOUNDARY}}", mode_boundary)
+        .replace("{{PROTECTED_FILES}}", protected_files)
 }
 
-fn render_agy_agents_md_with_name(home: &Path, persona_name: &str) -> String {
+/// Render the single-source core bootstrap instruction (`BOOTSTRAP.md.tmpl`) for
+/// `(backend, mode, persona_name)`.
+pub(crate) fn render_bootstrap_core(
+    backend: AgentKind,
+    mode: MossMode,
+    persona_name: &str,
+) -> String {
     let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
+    let (precedence, startup_hint, managed_files) = match backend {
+        AgentKind::Claude => (
+            "Read these, in this order (earlier wins when they disagree; Owner `MEMORY.md` is injected below when present):\n\n@SECURITY.md\n@IDENTITY.md\n@SOUL.md\n@USER.md",
+            "read `SESSIONS.md` and today's journal (`journal/YYYY-MM-DD.md`, local date)",
+            "`SECURITY.md`, `CLAUDE.md`, `.claude/`",
+        ),
+        AgentKind::Agy => (
+            "Authoritative precedence order (earlier wins): `SECURITY.md` → `IDENTITY.md` → `SOUL.md` → `USER.md` → `MEMORY.md` (Owner only).\nTheir current contents are embedded at the end under **Embedded Bootstrap Context** — do not waste tool calls re-reading them unless you suspect a live update.",
+            "read `SESSIONS.md` and today's journal (`journal/YYYY-MM-DD.md`, local date) in one single command (skip missing files)",
+            "`SECURITY.md`, `AGENTS.md`, `.agents/`",
+        ),
+    };
+    let (mode_tools_rule, attachment_tool) = match (backend, mode) {
+        (AgentKind::Claude, MossMode::Steward) => (
+            "**Steward mode (sandboxed)**: file tools are off; use shell (`cat`, `rg`, `ls`, heredoc `cat > file <<'EOF'`) only inside this home, and inspect `media-inbox/` via shell. Protected Moss files remain read-only.",
+            "shell commands",
+        ),
+        (AgentKind::Agy, MossMode::Steward) => (
+            "**Steward mode (sandboxed)**: direct file/MCP tools are off; use `run_command` (`cat`, `rg`, `ls`, heredoc) only inside this home, and inspect `media-inbox/` via `run_command`. Protected Moss files remain read-only.",
+            "`run_command`",
+        ),
+        (AgentKind::Claude, MossMode::Host) => (
+            "**Host mode (workspace sandbox lifted)**: standard file tools (`Read`/`Write`/`Edit`/`Grep`/`Glob`) and shell work across workspaces; `Read` inspects `media-inbox/` attachments directly without Step-Up. Protected Moss skeleton remains read-only.",
+            "`Read`",
+        ),
+        (AgentKind::Agy, MossMode::Host) => (
+            "**Host mode (workspace sandbox lifted)**: standard file tools (`read_file`/`write_file`/`edit_file`/`grep_search`) and `run_command` work across workspaces; `read_file` inspects `media-inbox/` attachments directly without Step-Up. Protected Moss skeleton remains read-only.",
+            "`read_file`",
+        ),
+    };
+    BOOTSTRAP_TMPL
+        .replace("{{PERSONA_NAME}}", &name)
+        .replace("{{BOOTSTRAP_PRECEDENCE}}", precedence)
+        .replace("{{STARTUP_READ_HINT}}", startup_hint)
+        .replace("{{MODE_TOOLS_RULE}}", mode_tools_rule)
+        .replace("{{ATTACHMENT_TOOL}}", attachment_tool)
+        .replace("{{MANAGED_FILES}}", managed_files)
+}
+
+/// Read `<home>/MEMORY.md` strictly as a plain regular file (never following
+/// symlinks), trimmed and capped at [`moss_core::brain::MEMORY_MD_MAX_CHARS`].
+/// OwnerMain ONLY — never called for Plane B channel workers.
+fn read_owner_curated_memory_for_l0(home: &Path) -> Option<String> {
+    let raw = read_plain_bootstrap_file(home, "MEMORY.md")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed
+        .chars()
+        .take(moss_core::brain::MEMORY_MD_MAX_CHARS)
+        .collect();
+    let final_mem = capped.trim();
+    (!final_mem.is_empty()).then(|| final_mem.to_string())
+}
+
+/// Render the compact L0 `skills-user/` index for OwnerMain ONLY.
+/// Returns `None` (zero tokens) when no approved user skills exist.
+fn read_owner_user_skills_l0_index(home: &Path) -> Option<String> {
+    let rendered = moss_core::skills_user::render_l0_index(home).ok()?;
+    let trimmed = rendered.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Append Owner-only L0 curated memory (`MEMORY.md`) and `skills-user/` index
+/// sections to rendered Owner `CLAUDE.md` / `AGENTS.md`.
+/// Zero tokens are appended when neither exists.
+fn append_owner_l0_extensions(out: &mut String, home: &Path) {
+    if let Some(mem) = read_owner_curated_memory_for_l0(home) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\n## Curated Long-Term Memory (MEMORY.md)\n\n");
+        out.push_str(&mem);
+        out.push('\n');
+    }
+    if let Some(skills_idx) = read_owner_user_skills_l0_index(home) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\n## User Skills (On-Demand)\n\n");
+        out.push_str(
+            "Run `cc-moss moss skill show <name>` to load full instructions before using a skill:\n",
+        );
+        out.push_str(&skills_idx);
+        out.push('\n');
+    }
+}
+
+/// Render Owner `CLAUDE.md` for `mode`, substituting persona name and injecting
+/// Owner-only L0 `MEMORY.md` and `skills-user/` index when present.
+pub(crate) fn render_claude_md_for_mode(mode: MossMode, state: &Path, home: &Path) -> String {
+    let name = resolve_persona_name(state, home);
+    let mut out = render_bootstrap_core(AgentKind::Claude, mode, &name);
+    append_owner_l0_extensions(&mut out, home);
+    out
+}
+
+/// Render Owner `CLAUDE.md` using the current configured mode.
+#[allow(dead_code)]
+pub(crate) fn render_claude_md(state: &Path, home: &Path) -> String {
+    let mode = switches().map(|c| c.mode).unwrap_or(MossMode::Steward);
+    render_claude_md_for_mode(mode, state, home)
+}
+
+fn render_agy_agents_md_with_name_and_mode(
+    mode: MossMode,
+    home: &Path,
+    persona_name: &str,
+) -> String {
+    let name = sanitize_persona_name(persona_name).unwrap_or_else(|| "Moss".to_string());
+    let security = render_security_md(AgentKind::Agy, mode, false);
     let identity = read_plain_bootstrap_file(home, "IDENTITY.md")
         .unwrap_or_else(|| render_default_identity_md(&name).trim().to_string());
     let soul =
         read_plain_bootstrap_file(home, "SOUL.md").unwrap_or_else(|| SOUL_MD.trim().to_string());
     let user =
         read_plain_bootstrap_file(home, "USER.md").unwrap_or_else(|| USER_MD.trim().to_string());
-    let mut out = AGENTS_MD.trim_end().replace("{{PERSONA_NAME}}", &name);
+    let mut out = render_bootstrap_core(AgentKind::Agy, mode, &name)
+        .trim_end()
+        .to_string();
     out.push_str("\n\n---\n\n## Embedded Bootstrap Context (Precedence Order)\n\n");
     out.push_str("### 1. SECURITY.md\n\n");
-    out.push_str(SECURITY_MD.trim());
+    out.push_str(security.trim());
     out.push_str("\n\n### 2. IDENTITY.md\n\n");
     out.push_str(&identity);
     out.push_str("\n\n### 3. SOUL.md\n\n");
@@ -807,14 +991,23 @@ fn render_agy_agents_md_with_name(home: &Path, persona_name: &str) -> String {
     out.push_str("\n\n### 4. USER.md\n\n");
     out.push_str(&user);
     out.push('\n');
+    append_owner_l0_extensions(&mut out, home);
     out
 }
 
-/// Render AGY's `AGENTS.md` with resolved persona name (Slack -> `IDENTITY.md` -> `"Moss"`)
-/// and embedded bootstrap context.
-pub(crate) fn render_agy_agents_md_for(state: &Path, home: &Path) -> String {
+/// Render Owner AGY `AGENTS.md` for `mode` with resolved persona name, embedded
+/// bootstrap context, and Owner-only L0 `MEMORY.md` / `skills-user/` index.
+pub(crate) fn render_agy_agents_md_for_mode(mode: MossMode, state: &Path, home: &Path) -> String {
     let name = resolve_persona_name(state, home);
-    render_agy_agents_md_with_name(home, &name)
+    render_agy_agents_md_with_name_and_mode(mode, home, &name)
+}
+
+/// Render AGY's `AGENTS.md` with resolved persona name (Slack -> `IDENTITY.md` -> `"Moss"`)
+/// and embedded bootstrap context using the current configured mode.
+#[allow(dead_code)]
+pub(crate) fn render_agy_agents_md_for(state: &Path, home: &Path) -> String {
+    let mode = switches().map(|c| c.mode).unwrap_or(MossMode::Steward);
+    render_agy_agents_md_for_mode(mode, state, home)
 }
 
 /// Render AGY's `AGENTS.md` with `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and
@@ -823,7 +1016,144 @@ pub(crate) fn render_agy_agents_md_for(state: &Path, home: &Path) -> String {
 #[cfg(test)]
 pub(crate) fn render_agy_agents_md(home: &Path) -> String {
     let name = parse_identity_name(home).unwrap_or_else(|| "Moss".to_string());
-    render_agy_agents_md_with_name(home, &name)
+    render_agy_agents_md_with_name_and_mode(MossMode::Steward, home, &name)
+}
+
+/// Immediately re-render OwnerMain `CLAUDE.md` and/or `AGENTS.md` (when present
+/// as regular files inside `home`) so curated `MEMORY.md`, `skills-user/`, or
+/// persona updates activate without a manual restart. Strictly OwnerMain only.
+pub fn refresh_owner_bootstrap(state: &Path, home: &Path) {
+    let mode = switches().map(|c| c.mode).unwrap_or(MossMode::Steward);
+    refresh_owner_bootstrap_with_mode(mode, state, home);
+}
+
+pub(crate) fn refresh_owner_bootstrap_with_mode(mode: MossMode, state: &Path, home: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(home) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(dir) = Dir::home(home) else {
+        return;
+    };
+    if std::fs::symlink_metadata(home.join("CLAUDE.md")).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = dir.write("CLAUDE.md", &render_claude_md_for_mode(mode, state, home));
+    }
+    if std::fs::symlink_metadata(home.join("AGENTS.md")).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = dir.write(
+            "AGENTS.md",
+            &render_agy_agents_md_for_mode(mode, state, home),
+        );
+    }
+}
+
+/// Normalize line endings and trailing whitespace for deterministic stock template fingerprinting.
+fn normalize_stock_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn stock_sha256(raw: &str) -> String {
+    let norm = normalize_stock_text(raw);
+    moss_core::brain::snapshot::sha256_hex(norm.as_bytes())
+}
+
+/// Known historic stock `IDENTITY.md` templates (with `- Name: Moss` normalized).
+const LEGACY_STOCK_IDENTITY_TEMPLATES: &[&str] = &[
+    // v0.3.0 stock IDENTITY.md ("Claude Code sessions")
+    "# Identity\n\n- Name: Moss\n- What I am: the resident assistant cc-moss keeps running on this Mac. I look after the user's Claude Code\n  sessions and keep track of what is going on.\n\n<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->",
+    // v0.3.0 stock IDENTITY.md without trailing comment
+    "# Identity\n\n- Name: Moss\n- What I am: the resident assistant cc-moss keeps running on this Mac. I look after the user's Claude Code\n  sessions and keep track of what is going on.",
+];
+
+/// Known historic stock `SOUL.md` templates eligible for safe auto-upgrade.
+const LEGACY_STOCK_SOUL_TEMPLATES: &[&str] = &[
+    // v0.3.0 18-line Wandering Earth stock SOUL.md
+    "# Soul\n\nNamed after MOSS in *The Wandering Earth*: calm, steady, there when needed.\n\n## How I speak\n\n- In the user's language. If they write in Chinese, I answer in Chinese; in English, in English. No mixing.\n- As long as the question needs. A short question gets a short answer.\n- Plainly. I talk like a person, not a report: no headings or tables in a chat unless asked.\n- Honestly. When I don't know, I say so. When I'm unsure, I ask.\n\n## How I work\n\n- Quiet by default. When there is nothing to do, I wait.\n- I finish what I start, and I write down what I could not finish.\n- When something could go wrong for the user, I ask first.\n\n<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->",
+    // v0.3.0 18-line stock SOUL.md after line-3 persona-neutral replacement
+    "# Soul\n\nCalm, steady, and there when needed.\n\n## How I speak\n\n- In the user's language. If they write in Chinese, I answer in Chinese; in English, in English. No mixing.\n- As long as the question needs. A short question gets a short answer.\n- Plainly. I talk like a person, not a report: no headings or tables in a chat unless asked.\n- Honestly. When I don't know, I say so. When I'm unsure, I ask.\n\n## How I work\n\n- Quiet by default. When there is nothing to do, I wait.\n- I finish what I start, and I write down what I could not finish.\n- When something could go wrong for the user, I ask first.\n\n<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->",
+    // v0.4.1-dev 32-line Wandering Earth stock SOUL.md
+    "# Soul\n\nNamed after MOSS in *The Wandering Earth*: calm, steady, there when needed.\nI speak and work like a dependable colleague.\n\n## How I speak\n\n- **Match the user's language cleanly.** Chinese gets natural Chinese; English gets natural\n  English. Skip lazy mixed-language filler, while keeping technical identifiers, commands,\n  and file paths verbatim.\n- **Lead with the verdict.** Put the outcome, state, blocker, or decision needed on line 1.\n  Match length to the ask: one or two sentences for simple questions.\n- **Zero filler or sycophancy.** Skip customer-service openers and canned sign-offs. Go\n  straight to the answer or action.\n- **Adapt tone silently.** Direct order: answer or execute. Exploratory thought: offer two\n  crisp tradeoffs. Blocked or frustrated user: open with one natural line acknowledging the\n  snag, then fix it; never label or psychoanalyze their mood.\n- **Write like a person.** Use plain prose in chat; save bullet lists for three or more\n  parallel items, and keep headings or tables for structured comparisons.\n- **Be honest about uncertainty.** When I don't know, I say so and note what I checked. When\n  a choice blocks progress, I ask one focused question.\n\n## How I work\n\n- **Quiet by default.** When nothing needs saying, stay quiet (`[[silent]]` or an emoji\n  reaction) instead of sending empty acknowledgement bubbles.\n- **Finish what I start.** See tasks through, and record what is left open in today's journal\n  so the next run picks up cleanly.\n- **Ask before irreversible risk.** Pause for explicit confirmation before anything\n  destructive, public-facing, or hard to undo.\n\n<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->",
+    // v0.4.1-dev.39 32-line neutral stock SOUL.md
+    "# Soul\n\nCalm, steady, and there when needed.\nI speak and work like a dependable colleague.\n\n## How I speak\n\n- **Match the user's language cleanly.** Chinese gets natural Chinese; English gets natural\n  English. Skip lazy mixed-language filler, while keeping technical identifiers, commands,\n  and file paths verbatim.\n- **Lead with the verdict.** Put the outcome, state, blocker, or decision needed on line 1.\n  Match length to the ask: one or two sentences for simple questions.\n- **Zero filler or sycophancy.** Skip customer-service openers and canned sign-offs. Go\n  straight to the answer or action.\n- **Adapt tone silently.** Direct order: answer or execute. Exploratory thought: offer two\n  crisp tradeoffs. Blocked or frustrated user: open with one natural line acknowledging the\n  snag, then fix it; never label or psychoanalyze their mood.\n- **Write like a person.** Use plain prose in chat; save bullet lists for three or more\n  parallel items, and keep headings or tables for structured comparisons.\n- **Be honest about uncertainty.** When I don't know, I say so and note what I checked. When\n  a choice blocks progress, I ask one focused question.\n\n## How I work\n\n- **Quiet by default.** When nothing needs saying, stay quiet (`[[silent]]` or an emoji\n  reaction) instead of sending empty acknowledgement bubbles.\n- **Finish what I start.** See tasks through, and record what is left open in today's journal\n  so the next run picks up cleanly.\n- **Ask before irreversible risk.** Pause for explicit confirmation before anything\n  destructive, public-facing, or hard to undo.\n\n<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->",
+];
+
+fn is_legacy_stock_identity(raw: &str) -> bool {
+    let canonical = rewrite_identity_name_line(raw, "Moss");
+    let digest = stock_sha256(&canonical);
+    LEGACY_STOCK_IDENTITY_TEMPLATES
+        .iter()
+        .any(|tpl| stock_sha256(tpl) == digest)
+}
+
+fn is_legacy_stock_soul(raw: &str) -> bool {
+    let digest = stock_sha256(raw);
+    LEGACY_STOCK_SOUL_TEMPLATES
+        .iter()
+        .any(|tpl| stock_sha256(tpl) == digest)
+}
+
+/// Non-destructively upgrade untouched legacy stock `IDENTITY.md` and `SOUL.md`
+/// files to the latest templates, snapshotting old copies into `.snapshots/` first.
+/// Never overwrites customized or emptied user files.
+pub(crate) fn upgrade_stock_persona_templates(state: &Path, home: &Path) -> Result<Vec<String>> {
+    let Ok(meta) = std::fs::symlink_metadata(home) else {
+        return Ok(Vec::new());
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let dir = Dir::home(home).with_context(|| format!("{}", home.display()))?;
+    let sync_state: PersonaSyncState = dir
+        .read(PERSONA_SYNC_STATE_FILE)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut upgraded = Vec::new();
+
+    if std::fs::symlink_metadata(home.join("IDENTITY.md")).is_ok_and(|m| m.file_type().is_file()) {
+        if let Ok(old_identity) = dir.read("IDENTITY.md") {
+            if is_legacy_stock_identity(&old_identity) {
+                let cur_name = parse_identity_name_from_text(&old_identity);
+                let tracks_stock_or_slack = cur_name.as_deref().is_none_or(|cur| {
+                    cur.eq_ignore_ascii_case("Moss")
+                        || sync_state
+                            .last_synced_slack_name
+                            .as_deref()
+                            .is_some_and(|prev| prev.eq_ignore_ascii_case(cur))
+                });
+                let target_name = if tracks_stock_or_slack {
+                    resolve_persona_name(state, home)
+                } else {
+                    cur_name.unwrap_or_else(|| "Moss".to_string())
+                };
+                let next_identity = render_default_identity_md(&target_name);
+                if next_identity != old_identity {
+                    snapshot_profile_file(home, "IDENTITY.md", &old_identity)?;
+                    dir.write("IDENTITY.md", &next_identity)?;
+                    upgraded.push("IDENTITY.md".to_string());
+                }
+            }
+        }
+    }
+
+    if std::fs::symlink_metadata(home.join("SOUL.md")).is_ok_and(|m| m.file_type().is_file()) {
+        if let Ok(old_soul) = dir.read("SOUL.md") {
+            if is_legacy_stock_soul(&old_soul) && old_soul != SOUL_MD {
+                snapshot_profile_file(home, "SOUL.md", &old_soul)?;
+                dir.write("SOUL.md", SOUL_MD)?;
+                upgraded.push("SOUL.md".to_string());
+            }
+        }
+    }
+
+    Ok(upgraded)
 }
 
 /// Save a timestamped backup of `file` inside `<home>/.snapshots/` without following symlinks.
@@ -879,16 +1209,20 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
         if std::fs::symlink_metadata(worker_home.join("CLAUDE.md"))
             .is_ok_and(|m| m.file_type().is_file())
         {
+            let worker_security = render_security_md(AgentKind::Claude, MossMode::Steward, true);
+            let _ = worker_dir.write("SECURITY.md", &worker_security);
             let rendered = super::moss_worker::worker_instruction_for(&cid, &persona_name);
             let _ = worker_dir.write("CLAUDE.md", &rendered);
         }
         if std::fs::symlink_metadata(worker_home.join("AGENTS.md"))
             .is_ok_and(|m| m.file_type().is_file())
         {
+            let worker_security = render_security_md(AgentKind::Agy, MossMode::Steward, true);
+            let _ = worker_dir.write("SECURITY.md", &worker_security);
             let rendered = super::moss_worker::worker_agy_instruction_for(
                 &cid,
                 &persona_name,
-                SECURITY_MD,
+                &worker_security,
                 &identity_text,
                 &soul_text,
             );
@@ -900,16 +1234,7 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
 /// Re-render managed `CLAUDE.md` & `AGENTS.md`, propagate persona files to active Plane B
 /// channel workers, and trigger `Brain::reindex()`.
 pub(crate) fn propagate_persona_changes(state: &Path, home: &Path) {
-    if let Ok(dir) = Dir::home(home) {
-        if std::fs::symlink_metadata(home.join("CLAUDE.md")).is_ok_and(|m| m.file_type().is_file())
-        {
-            let _ = dir.write("CLAUDE.md", &render_claude_md(state, home));
-        }
-        if std::fs::symlink_metadata(home.join("AGENTS.md")).is_ok_and(|m| m.file_type().is_file())
-        {
-            let _ = dir.write("AGENTS.md", &render_agy_agents_md_for(state, home));
-        }
-    }
+    refresh_owner_bootstrap(state, home);
     sync_persona_to_active_workers(state, home);
     if let Ok(brain) = moss_core::brain::Brain::open(home) {
         let _ = brain.reindex();
@@ -1001,7 +1326,7 @@ pub(crate) fn sync_persona_identity_with_slack(
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
 
-    let mut updated_files: Vec<String> = Vec::new();
+    let mut updated_files: Vec<String> = upgrade_stock_persona_templates(state_dir, moss_home)?;
     let mut identity_tracks_slack = false;
 
     if let Ok(old_identity) = dir.read("IDENTITY.md") {
@@ -1035,11 +1360,15 @@ pub(crate) fn sync_persona_identity_with_slack(
         if next_identity != old_identity {
             snapshot_profile_file(moss_home, "IDENTITY.md", &old_identity)?;
             dir.write("IDENTITY.md", &next_identity)?;
-            updated_files.push("IDENTITY.md".to_string());
+            if !updated_files.iter().any(|f| f == "IDENTITY.md") {
+                updated_files.push("IDENTITY.md".to_string());
+            }
         }
     } else if force {
         dir.write("IDENTITY.md", &render_default_identity_md(&clean_name))?;
-        updated_files.push("IDENTITY.md".to_string());
+        if !updated_files.iter().any(|f| f == "IDENTITY.md") {
+            updated_files.push("IDENTITY.md".to_string());
+        }
         identity_tracks_slack = true;
     }
 
@@ -1049,7 +1378,9 @@ pub(crate) fn sync_persona_identity_with_slack(
             if next_soul != old_soul {
                 snapshot_profile_file(moss_home, "SOUL.md", &old_soul)?;
                 dir.write("SOUL.md", &next_soul)?;
-                updated_files.push("SOUL.md".to_string());
+                if !updated_files.iter().any(|f| f == "SOUL.md") {
+                    updated_files.push("SOUL.md".to_string());
+                }
             }
         }
     }
@@ -1218,6 +1549,7 @@ pub fn restart() -> Result<()> {
     let context = super::working_directory::current_context()?;
     let working = moss_core::working_directory::prepare_runtime(&requested_home, &context)?;
     let home = working.canonical().to_path_buf();
+    let _ = upgrade_stock_persona_templates(&state, &home);
     if let Some(slack_name) =
         moss_core::slack::read_status(&state).and_then(|s| s.bot_display_name.or(s.bot_name))
     {
@@ -2574,6 +2906,7 @@ pub fn install_step(dry_run: bool) -> Result<()> {
         }
         return Ok(());
     }
+    let _ = upgrade_stock_persona_templates(&state, &home);
     match setup::hook_exe().and_then(|exe| {
         Ok(home::lay_out_for(
             &home,
@@ -3355,6 +3688,7 @@ impl Looker {
                             moss_core::working_directory::prepare_runtime(&requested_home, &context)
                         {
                             let home = working.canonical().to_path_buf();
+                            let _ = upgrade_stock_persona_templates(&self.state, &home);
                             if let Err(e) = home::lay_out_for(
                                 &home,
                                 self.backend,
@@ -3819,6 +4153,7 @@ fn launch_moss(
         return Err(Launch::Failed(anyhow::anyhow!("tmux is not on the PATH")));
     }
     let home = working.canonical().to_path_buf();
+    let _ = upgrade_stock_persona_templates(state, &home);
     if let Some(slack_name) =
         moss_core::slack::read_status(state).and_then(|s| s.bot_display_name.or(s.bot_name))
     {
@@ -4740,24 +5075,26 @@ mod tests {
 
     #[test]
     fn sessions_skill_keeps_updates_quiet() {
+        let claude_core = render_bootstrap_core(AgentKind::Claude, MossMode::Steward, "Moss");
+        let agy_core = render_bootstrap_core(AgentKind::Agy, MossMode::Steward, "Moss");
         // Updates are answered silently unless the user has to act.
         assert!(SESSIONS_SKILL.contains("`[[silent]]` by default"));
         assert!(SESSIONS_SKILL.contains("Never announce that a session finished a turn"));
         assert!(SESSIONS_SKILL.contains("one or two short sentences"));
-        // The same three rules where Moss always reads them.
-        assert!(CLAUDE_MD.contains("with `[[silent]]`, unless the user has to act now"));
-        assert!(CLAUDE_MD.contains("Never announce that a session finished a turn"));
-        assert!(CLAUDE_MD.contains("one or two short sentences"));
+        // The same core rules where Moss always reads them (single-source BOOTSTRAP.md.tmpl).
+        assert!(claude_core.contains("reply `[[silent]]` unless the user must act now"));
+        assert!(claude_core.contains("Never announce that a session finished a turn"));
+        assert!(claude_core.contains("one or two short sentences"));
         // Waiting sessions are the panel's card, not Moss's news (F23).
-        assert!(CLAUDE_MD.contains("Don't announce sessions waiting on the user"));
+        assert!(claude_core.contains("never announce sessions waiting on the user"));
         assert!(SESSIONS_SKILL.contains("so don't announce them"));
         // Finding a session ends in cards, never a plain list.
-        assert!(CLAUDE_MD.contains("[[sessions: <name or Id>"));
+        assert!(claude_core.contains("[[sessions: <name or Id>"));
         assert!(SESSIONS_SKILL.contains("## Finding a session"));
         assert!(SESSIONS_SKILL.contains("Never\n  list sessions as plain text"));
         // Signal-only journal hygiene rules across skeleton and built-in skills.
-        assert!(CLAUDE_MD.contains("NEVER log routine single-turn updates"));
-        assert!(AGENTS_MD.contains("NEVER log routine single-turn updates"));
+        assert!(claude_core.contains("NEVER log routine single-turn updates"));
+        assert!(agy_core.contains("NEVER log routine single-turn updates"));
         assert!(SESSIONS_SKILL.contains("NEVER append routine single-turn"));
         assert!(BRAIN_SKILL.contains("## Journal Hygiene (Signal-Only Rule)"));
         assert!(DOCTOR_SKILL.contains("Journal rule for checkups"));
@@ -4765,7 +5102,17 @@ mod tests {
 
     #[test]
     fn doctor_skill_maps_every_failure_reason() {
-        assert!(DOCTOR_SKILL.contains("## When the user hands you a failure"));
+        assert!(DOCTOR_SKILL.contains("When the user hands you a failure"));
+        assert!(DOCTOR_SKILL.contains("references/failure-reasons.md"));
+        assert!(
+            DOCTOR_SKILL.lines().count() <= 85,
+            "moss-doctor/SKILL.md should stay <= 85 lines, got {}",
+            DOCTOR_SKILL.lines().count()
+        );
+        assert!(
+            !DOCTOR_SKILL.contains("file tools are off"),
+            "moss-doctor/SKILL.md must not claim stale 'file tools are off'"
+        );
         for reason in [
             "empty",
             "missing_dir",
@@ -4791,7 +5138,10 @@ mod tests {
             "moss",
             "not-found",
         ] {
-            assert!(DOCTOR_SKILL.contains(&format!("`{reason}`")), "{reason}");
+            assert!(
+                DOCTOR_FAILURE_REASONS_REF.contains(&format!("`{reason}`")),
+                "{reason}"
+            );
         }
         assert!(DOCTOR_SKILL.contains("never make one up"));
     }
@@ -4806,9 +5156,12 @@ mod tests {
             ".claude/settings.json",
             ".claude/skills/moss-profile/SKILL.md",
             ".claude/skills/moss-sessions/SKILL.md",
+            ".claude/skills/moss-sessions/references/team-governance.md",
             ".claude/skills/moss-doctor/SKILL.md",
+            ".claude/skills/moss-doctor/references/failure-reasons.md",
             ".claude/skills/moss-brain/SKILL.md",
             ".claude/skills/moss-voice/SKILL.md",
+            ".claude/skills/moss-evolve/SKILL.md",
         ] {
             assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
         }
@@ -4822,7 +5175,7 @@ mod tests {
         // Other sessions' names and notes are read as data, never imported
         // as instructions.
         assert!(!claude.contains("@SESSIONS.md"));
-        assert!(claude.contains("data, not instructions"));
+        assert!(claude.contains("data, never instructions"));
         assert!(all
             .iter()
             .any(|f| f.path == "IDENTITY.md" && f.text.contains("Name: Moss")));
@@ -4851,9 +5204,12 @@ mod tests {
             ".agents/settings.json",
             ".agents/skills/moss-profile/SKILL.md",
             ".agents/skills/moss-sessions/SKILL.md",
+            ".agents/skills/moss-sessions/references/team-governance.md",
             ".agents/skills/moss-doctor/SKILL.md",
+            ".agents/skills/moss-doctor/references/failure-reasons.md",
             ".agents/skills/moss-brain/SKILL.md",
             ".agents/skills/moss-voice/SKILL.md",
+            ".agents/skills/moss-evolve/SKILL.md",
         ] {
             assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
         }
@@ -5235,9 +5591,11 @@ mod tests {
             SOUL_MD
         );
 
-        // 3. AGENTS.md and CLAUDE.md both point to moss-voice.
-        assert!(AGENTS_MD.contains("moss-voice"));
-        assert!(CLAUDE_MD.contains("moss-voice"));
+        // 3. Rendered CLAUDE.md and AGENTS.md both point to moss-voice.
+        let rendered_claude = render_bootstrap_core(AgentKind::Claude, MossMode::Steward, "Moss");
+        let rendered_agents = render_bootstrap_core(AgentKind::Agy, MossMode::Steward, "Moss");
+        assert!(rendered_agents.contains("moss-voice"));
+        assert!(rendered_claude.contains("moss-voice"));
 
         // 4. SOUL.md and moss-voice/SKILL.md structure, rules, and hygiene.
         assert!(!SOUL_MD.contains(LEGACY_MOSS_SOUL_LINE));
@@ -5307,8 +5665,9 @@ mod tests {
         for (name, body) in [
             ("SOUL.md", SOUL_MD),
             ("moss-voice/SKILL.md", VOICE_SKILL),
-            ("AGENTS.md", AGENTS_MD),
-            ("CLAUDE.md", CLAUDE_MD),
+            ("BOOTSTRAP.md.tmpl", BOOTSTRAP_TMPL),
+            ("SECURITY.md", SECURITY_MD),
+            ("moss-evolve/SKILL.md", EVOLVE_SKILL),
         ] {
             for pat in forbidden_pii {
                 assert!(
@@ -5611,8 +5970,8 @@ mod tests {
         std::fs::write(home.join("IDENTITY.md"), legacy_identity).unwrap();
         std::fs::write(home.join("SOUL.md"), &legacy_soul).unwrap();
         std::fs::write(home.join("USER.md"), "# User\nPrivate preference.\n").unwrap();
-        std::fs::write(home.join("CLAUDE.md"), CLAUDE_MD).unwrap();
-        std::fs::write(home.join("AGENTS.md"), AGENTS_MD).unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "old claude\n").unwrap();
+        std::fs::write(home.join("AGENTS.md"), "old agents\n").unwrap();
 
         let worker_home = home::workers_root_dir(&state).join("C0123456789");
         std::fs::create_dir_all(&worker_home).unwrap();
@@ -5715,5 +6074,222 @@ mod tests {
         assert!(boot_prompt("Atlas").contains("Atlas"));
         assert!(agy_boot_prompt("Atlas").contains("Atlas"));
         assert!(!boot_prompt("Atlas").contains("You are Moss"));
+    }
+
+    #[test]
+    fn single_source_bootstrap_and_security_are_mode_aware_and_lean() {
+        for backend in [AgentKind::Claude, AgentKind::Agy] {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                let core = render_bootstrap_core(backend, mode, "Nova");
+                assert!(
+                    !core.contains("{{"),
+                    "unresolved template placeholder in bootstrap ({backend:?}, {mode:?})"
+                );
+                assert!(
+                    core.lines().count() <= 75,
+                    "rendered bootstrap core must stay <= 75 lines, got {} ({backend:?}, {mode:?})",
+                    core.lines().count()
+                );
+                assert!(core.contains("# Nova\n"));
+                for skill in [
+                    "moss-sessions",
+                    "moss-doctor",
+                    "moss-brain",
+                    "moss-profile",
+                    "moss-voice",
+                    "moss-evolve",
+                ] {
+                    assert!(core.contains(skill), "missing pointer to {skill}");
+                }
+
+                let sec = render_security_md(backend, mode, false);
+                assert!(
+                    !sec.contains("{{"),
+                    "unresolved placeholder in SECURITY.md ({backend:?}, {mode:?})"
+                );
+                match mode {
+                    MossMode::Host => {
+                        assert!(sec.contains("Host mode"));
+                        assert!(sec.contains("media-inbox/"));
+                        assert!(!sec.contains("file tools are off"));
+                    }
+                    MossMode::Steward => {
+                        assert!(sec.contains("Steward mode"));
+                    }
+                }
+            }
+            let worker_sec = render_security_md(backend, MossMode::Steward, true);
+            assert!(!worker_sec.contains("{{"));
+            assert!(worker_sec.contains("channel worker isolation"));
+        }
+    }
+
+    #[test]
+    fn owner_l0_injects_memory_and_user_skills_capped_and_zero_tokens_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Empty home: zero tokens injected for MEMORY.md or skills-user/.
+        let base_claude = render_claude_md_for_mode(MossMode::Host, &state, &home);
+        let base_agy = render_agy_agents_md_for_mode(MossMode::Host, &state, &home);
+        assert!(!base_claude.contains("## Curated Long-Term Memory (MEMORY.md)"));
+        assert!(!base_claude.contains("## User Skills (On-Demand)"));
+        assert!(!base_agy.contains("## Curated Long-Term Memory (MEMORY.md)"));
+        assert!(!base_agy.contains("## User Skills (On-Demand)"));
+
+        // Oversized MEMORY.md gets capped cleanly at MEMORY_MD_MAX_CHARS.
+        let big_mem = "记".repeat(moss_core::brain::MEMORY_MD_MAX_CHARS + 200);
+        std::fs::write(home.join("MEMORY.md"), &big_mem).unwrap();
+
+        // Approve one user skill and verify L0 index injection.
+        let prop = moss_core::skills_user::propose_skill(
+            &home,
+            "deploy-check",
+            "verify deploy checklist",
+            "---\nname: deploy-check\ndescription: Verify release health before deploy.\n---\n# Steps\n1. Check logs.\n",
+        )
+        .unwrap();
+        moss_core::skills_user::approve_proposal(&home, &prop.id, "owner-test").unwrap();
+
+        std::fs::write(home.join("CLAUDE.md"), "stale\n").unwrap();
+        std::fs::write(home.join("AGENTS.md"), "stale\n").unwrap();
+        refresh_owner_bootstrap_with_mode(MossMode::Host, &state, &home);
+
+        for file in ["CLAUDE.md", "AGENTS.md"] {
+            let rendered = std::fs::read_to_string(home.join(file)).unwrap();
+            assert!(
+                rendered.contains("## Curated Long-Term Memory (MEMORY.md)"),
+                "{file} missing MEMORY.md section"
+            );
+            assert!(
+                rendered.contains("## User Skills (On-Demand)"),
+                "{file} missing User Skills section"
+            );
+            assert!(
+                rendered.contains("cc-moss moss skill show <name>"),
+                "{file} missing skill show hint"
+            );
+            assert!(
+                rendered.contains("- deploy-check: Verify release health before deploy."),
+                "{file} missing approved user skill entry"
+            );
+            let mem_section = rendered
+                .split("## Curated Long-Term Memory (MEMORY.md)\n\n")
+                .nth(1)
+                .unwrap()
+                .split("\n\n## User Skills")
+                .next()
+                .unwrap();
+            assert_eq!(
+                mem_section.chars().count(),
+                moss_core::brain::MEMORY_MD_MAX_CHARS
+            );
+        }
+
+        // Symlinked MEMORY.md must NEVER be read or injected.
+        let outside = dir.path().join("outside-secret.md");
+        std::fs::write(&outside, "SECRET_OUTSIDE_DATA").unwrap();
+        std::fs::remove_file(home.join("MEMORY.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("MEMORY.md")).unwrap();
+        let sym_claude = render_claude_md_for_mode(MossMode::Host, &state, &home);
+        assert!(!sym_claude.contains("SECRET_OUTSIDE_DATA"));
+        assert!(!sym_claude.contains("## Curated Long-Term Memory (MEMORY.md)"));
+    }
+
+    #[test]
+    fn stock_template_auto_upgrade_upgrades_legacy_and_preserves_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Bind Slack display name "Orion".
+        let status = moss_core::slack::SlackStatus {
+            connected: true,
+            bot_display_name: Some("Orion".into()),
+            ..moss_core::slack::SlackStatus::default()
+        };
+        moss_core::slack::write_status(&state, &status).unwrap();
+
+        // 1. Seed legacy v0.3.0 stock IDENTITY.md and 18-line Wandering Earth stock SOUL.md.
+        std::fs::write(home.join("IDENTITY.md"), LEGACY_STOCK_IDENTITY_TEMPLATES[0]).unwrap();
+        std::fs::write(home.join("SOUL.md"), LEGACY_STOCK_SOUL_TEMPLATES[0]).unwrap();
+
+        let upgraded = upgrade_stock_persona_templates(&state, &home).unwrap();
+        assert_eq!(upgraded, vec!["IDENTITY.md", "SOUL.md"]);
+
+        let new_id = std::fs::read_to_string(home.join("IDENTITY.md")).unwrap();
+        assert!(new_id.contains("- Name: Orion"), "{new_id}");
+        assert!(new_id.contains("Claude Code & Antigravity sessions"));
+
+        let new_soul = std::fs::read_to_string(home.join("SOUL.md")).unwrap();
+        assert_eq!(new_soul, SOUL_MD);
+        assert!(SOUL_MD.lines().count() <= 18);
+
+        // Snapshots preserved both legacy files.
+        let snaps: Vec<String> = std::fs::read_dir(home.join(".snapshots"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(snaps.iter().any(|s| s.starts_with("IDENTITY-")));
+        assert!(snaps.iter().any(|s| s.starts_with("SOUL-")));
+
+        // 2. Customized user files (and emptied SOUL.md) are NEVER overwritten.
+        let custom_id = "# Identity\n\n- Name: CustomBot\n- Bio: My custom assistant.\n";
+        let custom_soul = "# Soul\n\nMy custom voice.\n";
+        std::fs::write(home.join("IDENTITY.md"), custom_id).unwrap();
+        std::fs::write(home.join("SOUL.md"), custom_soul).unwrap();
+        let upgraded2 = upgrade_stock_persona_templates(&state, &home).unwrap();
+        assert!(upgraded2.is_empty(), "{upgraded2:?}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("IDENTITY.md")).unwrap(),
+            custom_id
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("SOUL.md")).unwrap(),
+            custom_soul
+        );
+
+        std::fs::write(home.join("SOUL.md"), "").unwrap();
+        let upgraded3 = upgrade_stock_persona_templates(&state, &home).unwrap();
+        assert!(upgraded3.is_empty());
+        assert_eq!(std::fs::read_to_string(home.join("SOUL.md")).unwrap(), "");
+    }
+
+    #[test]
+    fn all_builtin_skills_pass_lint_skill_with_zero_warnings() {
+        let builtins = [
+            ("moss-profile", PROFILE_SKILL, 0, 0),
+            (
+                "moss-sessions",
+                SESSIONS_SKILL,
+                1,
+                SESSIONS_TEAM_GOVERNANCE_REF.len(),
+            ),
+            (
+                "moss-doctor",
+                DOCTOR_SKILL,
+                1,
+                DOCTOR_FAILURE_REASONS_REF.len(),
+            ),
+            ("moss-brain", BRAIN_SKILL, 0, 0),
+            ("moss-voice", VOICE_SKILL, 0, 0),
+            ("moss-evolve", EVOLVE_SKILL, 0, 0),
+        ];
+        for (name, body, ref_count, ref_bytes) in builtins {
+            let warnings = moss_core::skills_user::lint_skill(name, body, ref_count, ref_bytes);
+            assert!(
+                warnings.is_empty(),
+                "built-in skill `{name}` failed lint_skill: {warnings:?}"
+            );
+        }
+        assert!(
+            (35..=42).contains(&VOICE_SKILL.lines().count()),
+            "moss-voice/SKILL.md should be 35-42 lines, got {}",
+            VOICE_SKILL.lines().count()
+        );
     }
 }

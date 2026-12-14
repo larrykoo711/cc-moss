@@ -112,6 +112,7 @@ pub fn run(action: SkillAction) -> Result<()> {
             refuse_worker(&state)?;
             refuse_agent_role(&state, "approve")?;
             let decided = skills_user::approve_proposal(&home, &proposal_id, "owner-cli")?;
+            super::moss::refresh_owner_bootstrap(&state, &home);
             if json {
                 println!(
                     "{}",
@@ -170,6 +171,7 @@ pub fn run(action: SkillAction) -> Result<()> {
             refuse_worker(&state)?;
             refuse_agent_role(&state, "rollback")?;
             let snapshot = skills_user::rollback_skill(&home, &name)?;
+            super::moss::refresh_owner_bootstrap(&state, &home);
             if json {
                 println!(
                     "{}",

@@ -1175,7 +1175,8 @@ impl Talk {
 
     /// Moss's reply as a chat line, its markers read.
     fn reply_line(&self, sent: &InFlight, text: &str, now_ms: i64) -> Line {
-        let parsed = markers::parse(text);
+        let directives = parse_slack_reply_directives(text);
+        let parsed = markers::parse(&directives.text);
         let mut sessions = self.sessions(&parsed.sessions, now_ms);
         let proposals = self.proposals(&parsed, now_ms);
         // The yes buttons are cc-moss's, after Moss's own (a label of Moss's
@@ -1225,6 +1226,12 @@ impl Talk {
                 )
             };
         }
+        let mut reactions = encode_reply_directives_into_reactions(&directives);
+        for extra in parsed.reactions {
+            if !reactions.contains(&extra) {
+                reactions.push(extra);
+            }
+        }
         Line {
             reply_to: Some(sent.id.clone()),
             silent: parsed.silent || routine || no_reply,
@@ -1233,7 +1240,7 @@ impl Talk {
             proposals,
             sessions: sessions.iter().map(|(id, _)| id.clone()).collect(),
             session_states: sessions.into_iter().collect(),
-            reactions: parsed.reactions,
+            reactions,
             ..Line::message(
                 &inbox::new_id(now_ms),
                 &rfc3339(now_ms),
@@ -1746,6 +1753,192 @@ fn ready_to_send_for(backend: AgentKind, transcript: Option<&Path>, turn: Option
         AgentKind::Claude => ready_to_send(transcript, turn),
         AgentKind::Agy => turn != Some(true),
     }
+}
+
+/// Extended Slack interactive reply directives extracted from Moss replies:
+/// - `[[reply:<ts>]]` -> `reply_to_ts` (explicit thread reply target)
+/// - `[[quote:<ts>]]` / `[[quote]]` -> `quote_ts` (`Some("")` resolves to trigger `source_ts`)
+/// - `[[react:<emoji>]]` -> `reactions` (backward-compatible trigger reactions)
+/// - `[[react:<emoji>@<ts>]]` -> `targeted_reactions` (`(emoji, target_ts)`)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlackReplyDirectives {
+    pub text: String,
+    pub reply_to_ts: Option<String>,
+    pub quote_ts: Option<String>,
+    pub reactions: Vec<String>,
+    pub targeted_reactions: Vec<(String, String)>,
+}
+
+/// Validate a Slack message timestamp (`<digits>.<digits>`, e.g. `1733000100.000200`).
+pub fn is_valid_slack_ts(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((secs, frac)) = trimmed.split_once('.') else {
+        return false;
+    };
+    !secs.is_empty()
+        && secs.len() <= 20
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && !frac.is_empty()
+        && frac.len() <= 20
+        && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_directive_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn tidy_stripped_text(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let mut out: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Parse and strip `[[reply:<ts>]]`, `[[quote:<ts>]]` / `[[quote]]`, and
+/// `[[react:<emoji>]]` / `[[react:<emoji>@<ts>]]` directives from a Moss reply,
+/// leaving all other markers (`[[silent]]`, `[[buttons:...]]`, `[[say:...]]`, etc.)
+/// untouched for downstream parsers.
+pub fn parse_slack_reply_directives(reply: &str) -> SlackReplyDirectives {
+    let mut out = SlackReplyDirectives::default();
+    let mut text = String::new();
+    let mut rest = reply;
+    while let Some(open) = rest.find("[[") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("]]").filter(|c| !after[..*c].contains('\n')) else {
+            text.push_str(&rest[..open + 2]);
+            rest = after;
+            continue;
+        };
+        let inner = after[..close].trim();
+        let handled = if let Some(ts_raw) = strip_directive_prefix_ci(inner, "reply:") {
+            let ts = ts_raw.trim();
+            if is_valid_slack_ts(ts) {
+                out.reply_to_ts = Some(ts.to_string());
+            }
+            true
+        } else if inner.eq_ignore_ascii_case("quote") {
+            out.quote_ts = Some(String::new());
+            true
+        } else if let Some(ts_raw) = strip_directive_prefix_ci(inner, "quote:") {
+            let ts = ts_raw.trim();
+            if ts.is_empty() {
+                out.quote_ts = Some(String::new());
+            } else if is_valid_slack_ts(ts) {
+                out.quote_ts = Some(ts.to_string());
+            }
+            true
+        } else if let Some(list) = strip_directive_prefix_ci(inner, "react:") {
+            for raw in list.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((emoji_part, ts_part)) = raw.split_once('@') {
+                    if out.targeted_reactions.len() < markers::MAX_REACTIONS {
+                        let ts = ts_part.trim();
+                        if is_valid_slack_ts(ts) {
+                            if let Some(emoji) = markers::normalize_emoji_name(emoji_part) {
+                                let pair = (emoji, ts.to_string());
+                                if !out.targeted_reactions.contains(&pair) {
+                                    out.targeted_reactions.push(pair);
+                                }
+                            }
+                        }
+                    }
+                } else if out.reactions.len() < markers::MAX_REACTIONS {
+                    if let Some(emoji) = markers::normalize_emoji_name(raw) {
+                        if !out.reactions.iter().any(|r| r == &emoji) {
+                            out.reactions.push(emoji);
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        if handled {
+            text.push_str(&rest[..open]);
+            let mut next = &after[close + 2..];
+            if text.ends_with(' ') && next.starts_with(' ') {
+                next = &next[1..];
+            }
+            rest = next;
+        } else {
+            text.push_str(&rest[..open + 2 + close + 2]);
+            rest = &after[close + 2..];
+        }
+    }
+    text.push_str(rest);
+    out.text = tidy_stripped_text(&text);
+    out
+}
+
+/// Encode parsed Slack reply directives into `chat::Line.reactions` while keeping
+/// plain emoji shortcodes 100% backward-compatible.
+pub fn encode_reply_directives_into_reactions(directives: &SlackReplyDirectives) -> Vec<String> {
+    let mut out = directives.reactions.clone();
+    for (emoji, ts) in &directives.targeted_reactions {
+        let token = format!("{emoji}@{ts}");
+        if !out.contains(&token) {
+            out.push(token);
+        }
+    }
+    if let Some(ref ts) = directives.reply_to_ts {
+        out.push(format!("@reply:{ts}"));
+    }
+    if let Some(ref ts) = directives.quote_ts {
+        out.push(format!("@quote:{ts}"));
+    }
+    out
+}
+
+/// Decode Slack reply directives from BOTH `chat::Line.text` (for workers/direct lines
+/// that did not pre-strip them) and `chat::Line.reactions` (pre-encoded by `moss_talk`).
+pub fn decode_reply_directives_from_chat_line(
+    raw_text: &str,
+    stored_reactions: &[String],
+) -> SlackReplyDirectives {
+    let mut out = parse_slack_reply_directives(raw_text);
+    for entry in stored_reactions {
+        let trimmed = entry.trim();
+        if let Some(ts) = trimmed.strip_prefix("@reply:") {
+            let ts = ts.trim();
+            if out.reply_to_ts.is_none() && is_valid_slack_ts(ts) {
+                out.reply_to_ts = Some(ts.to_string());
+            }
+        } else if let Some(ts) = trimmed.strip_prefix("@quote:") {
+            let ts = ts.trim();
+            if out.quote_ts.is_none() && (ts.is_empty() || is_valid_slack_ts(ts)) {
+                out.quote_ts = Some(ts.to_string());
+            }
+        } else if let Some((emoji_part, ts_part)) = trimmed.split_once('@') {
+            if out.targeted_reactions.len() < markers::MAX_REACTIONS {
+                let ts = ts_part.trim();
+                if is_valid_slack_ts(ts) {
+                    if let Some(emoji) = markers::normalize_emoji_name(emoji_part) {
+                        let pair = (emoji, ts.to_string());
+                        if !out.targeted_reactions.contains(&pair) {
+                            out.targeted_reactions.push(pair);
+                        }
+                    }
+                }
+            }
+        } else if out.reactions.len() < markers::MAX_REACTIONS {
+            if let Some(emoji) = markers::normalize_emoji_name(trimmed) {
+                if !out.reactions.iter().any(|r| r == &emoji) {
+                    out.reactions.push(emoji);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3299,5 +3492,57 @@ mod tests {
         assert_eq!(says[0].1.channel_id, "D0OWNERDM01");
         assert_eq!(says[0].1.thread_ts, "1733000100.000100");
         assert!(says[0].1.text.contains("缓存未命中已经修好了"));
+    }
+
+    #[test]
+    fn slack_reply_directives_parse_validate_strip_and_roundtrip() {
+        let raw = concat!(
+            "好的，按这个方案推进。",
+            " [[reply:1733000100.000200]]",
+            " [[quote:1733000090.000100]]",
+            " [[react: :eyes:@1733000090.000100 | white_check_mark | bad/emoji@1733000090.000100 | rocket@not-a-ts | rocket@1733000095.000300]]",
+            " [[buttons: 确认 | 暂缓]]"
+        );
+        let d = parse_slack_reply_directives(raw);
+        assert_eq!(d.text, "好的，按这个方案推进。 [[buttons: 确认 | 暂缓]]");
+        assert_eq!(d.reply_to_ts.as_deref(), Some("1733000100.000200"));
+        assert_eq!(d.quote_ts.as_deref(), Some("1733000090.000100"));
+        assert_eq!(d.reactions, vec!["white_check_mark"]);
+        assert_eq!(
+            d.targeted_reactions,
+            vec![
+                ("eyes".to_string(), "1733000090.000100".to_string()),
+                ("rocket".to_string(), "1733000095.000300".to_string()),
+            ]
+        );
+
+        // Bare `[[quote]]` resolves to `Some("")` (trigger source_ts), and invalid ts markers still strip cleanly.
+        let bare =
+            parse_slack_reply_directives("收到 [[quote]] [[reply:../bad]] [[quote:invalid]]");
+        assert_eq!(bare.text, "收到");
+        assert_eq!(bare.reply_to_ts, None);
+        assert_eq!(bare.quote_ts.as_deref(), Some(""));
+
+        // Full Talk::reply_line strips directives from visible prose and roundtrips via chat::Line.reactions.
+        let dir = tempfile::tempdir().unwrap();
+        let talk = Talk::new(dir.path());
+        let line = talk.reply_line(&sent_by_you(), raw, 42);
+        assert_eq!(line.text.as_deref(), Some("好的，按这个方案推进。"));
+        assert_eq!(line.buttons, vec!["确认", "暂缓"]);
+        let decoded = decode_reply_directives_from_chat_line(
+            line.text.as_deref().unwrap_or(""),
+            &line.reactions,
+        );
+        assert_eq!(decoded.text, "好的，按这个方案推进。");
+        assert_eq!(decoded.reply_to_ts.as_deref(), Some("1733000100.000200"));
+        assert_eq!(decoded.quote_ts.as_deref(), Some("1733000090.000100"));
+        assert_eq!(decoded.reactions, vec!["white_check_mark"]);
+        assert_eq!(
+            decoded.targeted_reactions,
+            vec![
+                ("eyes".to_string(), "1733000090.000100".to_string()),
+                ("rocket".to_string(), "1733000095.000300".to_string()),
+            ]
+        );
     }
 }

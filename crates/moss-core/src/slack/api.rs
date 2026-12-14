@@ -501,6 +501,16 @@ pub trait SlackApi: Send + Sync {
     ) -> Result<(), SlackApiError> {
         Ok(())
     }
+    /// Retrieve a permalink URL for a specific message (`chat.getPermalink`, GET + Bearer).
+    /// Default returns `unimplemented` so existing test mocks remain source-compatible.
+    fn chat_get_permalink(
+        &self,
+        _bot_token: &str,
+        _channel_id: &str,
+        _message_ts: &str,
+    ) -> Result<String, SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
     fn views_open(
         &self,
         bot_token: &str,
@@ -757,6 +767,33 @@ impl HttpSlackApi {
     ) -> Result<Value, SlackApiError> {
         self.post_form_with_scopes(method, token, params)
             .map(|(val, _)| val)
+    }
+
+    /// GET with URL-encoded query parameters + `Authorization: Bearer` (e.g. `chat.getPermalink`).
+    fn get_query(
+        &self,
+        method: &str,
+        token: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Value, SlackApiError> {
+        let mut url = self.endpoint(method);
+        if !params.is_empty() {
+            url.push('?');
+            for (i, (k, v)) in params.iter().enumerate() {
+                if i > 0 {
+                    url.push('&');
+                }
+                url.push_str(&percent_encode(k));
+                url.push('=');
+                url.push_str(&percent_encode(v));
+            }
+        }
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .call();
+        parse_response(resp)
     }
 
     /// POST with `Content-Type: application/json; charset=utf-8` (for `chat.*`, `views.open`).
@@ -1448,6 +1485,21 @@ impl SlackApi for HttpSlackApi {
             Err(SlackApiError::SlackErrorCode(ref code)) if code == "message_not_found" => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    fn chat_get_permalink(
+        &self,
+        bot_token: &str,
+        channel_id: &str,
+        message_ts: &str,
+    ) -> Result<String, SlackApiError> {
+        let v = self.get_query(
+            "chat.getPermalink",
+            bot_token,
+            &[("channel", channel_id), ("message_ts", message_ts)],
+        )?;
+        clean_opt(v.get("permalink").and_then(Value::as_str))
+            .ok_or_else(|| SlackApiError::Decode("chat.getPermalink missing permalink".into()))
     }
 
     fn views_open(
@@ -3200,5 +3252,50 @@ mod tests {
         let m1 = &page.messages[1];
         assert_eq!(m1.bot_id.as_deref(), Some("B01234567"));
         assert_eq!(m1.subtype.as_deref(), Some("bot_message"));
+    }
+
+    #[test]
+    fn chat_get_permalink_sends_get_query_and_decodes_url() {
+        const RESP_BODY: &str = r#"{
+            "ok": true,
+            "channel": "C0123456789",
+            "permalink": "https://example.slack.com/archives/C0123456789/p1733000500000100"
+        }"#;
+        let (base, handle) = spawn_single_response_server(RESP_BODY);
+        let api = HttpSlackApi::new(base);
+        let link = api
+            .chat_get_permalink(
+                concat!("xox", "b-1234567890-abcdef12345"),
+                "C0123456789",
+                "1733000500.000100",
+            )
+            .unwrap();
+        let (req_line, _content_type, _body) = handle.join().unwrap();
+        assert!(
+            req_line.starts_with(
+                "GET /chat.getPermalink?channel=C0123456789&message_ts=1733000500.000100 "
+            ),
+            "{req_line}"
+        );
+        assert_eq!(
+            link,
+            "https://example.slack.com/archives/C0123456789/p1733000500000100"
+        );
+
+        let (err_base, err_handle) =
+            spawn_single_response_server(r#"{"ok": false, "error": "message_not_found"}"#);
+        let err_api = HttpSlackApi::new(err_base);
+        let err = err_api
+            .chat_get_permalink(
+                concat!("xox", "b-1234567890-abcdef12345"),
+                "C0123456789",
+                "1733000500.000100",
+            )
+            .unwrap_err();
+        let _ = err_handle.join();
+        assert_eq!(
+            err,
+            SlackApiError::SlackErrorCode("message_not_found".into())
+        );
     }
 }

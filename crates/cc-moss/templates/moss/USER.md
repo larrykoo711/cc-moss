@@ -1,6 +1,11 @@
 # About the user
 
-Nothing here yet. Moss adds what it learns about you (how you like to work, what you are working on) through
-/moss-profile, and you can tell it directly.
+<!-- Budget: <= 1375 chars. Keep concise, deduplicated facts only. Yours to change through /moss-profile; cc-moss never overwrites this file. -->
 
-<!-- Yours to change through /moss-profile. cc-moss never overwrites this file. -->
+## Identity & Role
+
+## Communication Preferences
+
+## Active Projects & Stack
+
+## Hard Rules & Boundaries

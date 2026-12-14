@@ -1504,17 +1504,34 @@ fn install_updates_managed_moss_files() {
     );
     h.write(&format!("{home}/SOUL.md"), "my own soul\n");
     install_mac(&h, &["install", "--yes", "--skip", "app"]);
-    assert_eq!(
-        h.read(&format!("{home}/CLAUDE.md")),
-        template("CLAUDE.md").replace("{{PERSONA_NAME}}", "Moss")
-    );
-    assert_eq!(
-        h.read(&format!("{home}/SECURITY.md")),
-        template("SECURITY.md")
-    );
+    let claude_md = h.read(&format!("{home}/CLAUDE.md"));
+    assert!(claude_md.contains("# Moss\n"), "{claude_md}");
+    assert!(claude_md.contains("@SECURITY.md"), "{claude_md}");
+    assert!(claude_md.contains("Steward mode"), "{claude_md}");
+    assert!(!claude_md.contains("{{"), "{claude_md}");
+    let security_md = h.read(&format!("{home}/SECURITY.md"));
+    assert!(security_md.contains("# Security\n"), "{security_md}");
+    assert!(security_md.contains("Steward mode"), "{security_md}");
+    assert!(!security_md.contains("{{"), "{security_md}");
     assert_eq!(
         h.read(&format!("{home}/.claude/skills/moss-profile/SKILL.md")),
         template("skills/moss-profile/SKILL.md")
+    );
+    assert_eq!(
+        h.read(&format!("{home}/.claude/skills/moss-evolve/SKILL.md")),
+        template("skills/moss-evolve/SKILL.md")
+    );
+    assert_eq!(
+        h.read(&format!(
+            "{home}/.claude/skills/moss-doctor/references/failure-reasons.md"
+        )),
+        template("skills/moss-doctor/references/failure-reasons.md")
+    );
+    assert_eq!(
+        h.read(&format!(
+            "{home}/.claude/skills/moss-sessions/references/team-governance.md"
+        )),
+        template("skills/moss-sessions/references/team-governance.md")
     );
     let settings: serde_json::Value =
         serde_json::from_str(&h.read(&format!("{home}/.claude/settings.json"))).unwrap();

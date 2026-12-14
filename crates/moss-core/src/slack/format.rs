@@ -30,6 +30,273 @@ pub const SLACK_MAX_BLOCKS_PER_MSG: usize = 50;
 /// Maximum length for notification `fallback_text` paired with `blocks`.
 const FALLBACK_TEXT_MAX_CHARS: usize = 12_000;
 
+/// Channel member identity target used by [`resolve_member_mentions`] to rewrite
+/// plain `@username` or `@DisplayName` references into native Slack `<@UID>` mentions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackMentionTarget {
+    pub uid: String,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// Rewrite plain `@username` / `@DisplayName` references in outbound Slack text
+/// into native Slack `<@UID>` mentions.
+///
+/// Guarantees:
+/// - Never modifies fenced code blocks (`` ``` `` / `~~~`), inline code spans (`` `...` ``),
+///   existing Slack angle-bracket tokens (`<@...>`, `<http...>`, `<#...>`, `<!...>`),
+///   or bare `http://` / `https://` URLs.
+/// - Case-insensitive matching with word/punctuation boundary checks (never mangles emails
+///   like `user@alice.com` or partial identifiers like `@alice_smith`).
+/// - Prefers longer names first to avoid prefix collisions (e.g. `@Alice Chen` before `@Alice`,
+///   `@张三丰` before `@张三`).
+/// - Skips ambiguous duplicate names shared by distinct user IDs so the wrong person is never pinged.
+/// - NEVER resolves `@channel`, `@here`, or `@everyone` (they remain neutralized by `sanitize_outbound`).
+pub fn resolve_member_mentions(text: &str, members: &[SlackMentionTarget]) -> String {
+    if text.is_empty() || members.is_empty() {
+        return text.to_string();
+    }
+
+    let mut name_to_uid: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for m in members {
+        let uid = m.uid.trim();
+        if uid.is_empty()
+            || !uid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        for raw_name in [m.username.as_deref(), m.display_name.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let trimmed = raw_name.trim().trim_start_matches('@').trim();
+            if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            if matches!(lower.as_str(), "channel" | "here" | "everyone") {
+                continue;
+            }
+            match name_to_uid.get_mut(&lower) {
+                Some(slot) => {
+                    if slot.as_deref() != Some(uid) {
+                        // Ambiguous duplicate across distinct UIDs: never guess.
+                        *slot = None;
+                    }
+                }
+                None => {
+                    name_to_uid.insert(lower, Some(uid.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(Vec<char>, String)> = name_to_uid
+        .into_iter()
+        .filter_map(|(name, uid)| uid.map(|u| (name.chars().collect::<Vec<char>>(), u)))
+        .collect();
+    if candidates.is_empty() {
+        return text.to_string();
+    }
+    candidates.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let normalized = text.replace("\r\n", "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for line in normalized.split('\n') {
+        if let Some((ch, len)) = in_fence {
+            out_lines.push(line.to_string());
+            if is_fence_close(line, ch, len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = detect_fence_open(line) {
+            in_fence = Some(fence);
+            out_lines.push(line.to_string());
+            continue;
+        }
+        out_lines.push(resolve_mentions_in_line(line, &candidates));
+    }
+
+    out_lines.join("\n")
+}
+
+fn resolve_mentions_in_line(line: &str, candidates: &[(Vec<char>, String)]) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prose = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let search_start = i + tick_len;
+            if let Some(close_end) = find_closing_backticks(bytes, search_start, tick_len) {
+                if !prose.is_empty() {
+                    out.push_str(&replace_mentions_in_prose(&prose, candidates));
+                    prose.clear();
+                }
+                out.push_str(&line[i..close_end]);
+                i = close_end;
+                continue;
+            }
+            for _ in 0..tick_len {
+                prose.push('`');
+            }
+            i += tick_len;
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            let rest = &line[i..];
+            let is_slack_token = rest.starts_with("<@")
+                || rest.starts_with("<!")
+                || rest.starts_with("<#")
+                || rest.starts_with("<http://")
+                || rest.starts_with("<https://")
+                || rest.starts_with("<mailto:")
+                || rest.starts_with("<slack://");
+            if is_slack_token {
+                if let Some(rel_end) = rest.find('>') {
+                    if !prose.is_empty() {
+                        out.push_str(&replace_mentions_in_prose(&prose, candidates));
+                        prose.clear();
+                    }
+                    let token_end = i + rel_end + 1;
+                    out.push_str(&line[i..token_end]);
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'h'
+            && (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
+        {
+            if !prose.is_empty() {
+                out.push_str(&replace_mentions_in_prose(&prose, candidates));
+                prose.clear();
+            }
+            let rest = &line[i..];
+            let url_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..url_len]);
+            i += url_len;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        prose.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !prose.is_empty() {
+        out.push_str(&replace_mentions_in_prose(&prose, candidates));
+    }
+    out
+}
+
+fn is_ascii_ident_before_at(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | '+' | '@')
+}
+
+fn match_prefix_ci(haystack: &str, needle_lower: &[char]) -> Option<usize> {
+    let mut h_iter = haystack.char_indices();
+    let mut n_idx = 0usize;
+    let mut end_byte = 0usize;
+    while n_idx < needle_lower.len() {
+        let (byte_pos, h_ch) = h_iter.next()?;
+        for lc in h_ch.to_lowercase() {
+            if n_idx >= needle_lower.len() || needle_lower[n_idx] != lc {
+                return None;
+            }
+            n_idx += 1;
+        }
+        end_byte = byte_pos + h_ch.len_utf8();
+    }
+    Some(end_byte)
+}
+
+fn is_valid_mention_end_boundary(matched: &str, tail: &str) -> bool {
+    let Some(next_ch) = tail.chars().next() else {
+        return true;
+    };
+    let last_ch = matched.chars().next_back();
+    let ends_ascii_ident = last_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ends_ascii_ident {
+        return true;
+    }
+    if next_ch.is_ascii_alphanumeric() || matches!(next_ch, '_' | '-') {
+        return false;
+    }
+    if next_ch == '.' {
+        let after_dot = &tail[next_ch.len_utf8()..];
+        if after_dot
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn replace_mentions_in_prose(segment: &str, candidates: &[(Vec<char>, String)]) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let bytes = segment.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'@' {
+            let left_ok = pos == 0
+                || segment[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| !is_ascii_ident_before_at(prev));
+            if left_ok {
+                let after = &segment[pos + 1..];
+                let mut matched_target: Option<(usize, &str)> = None;
+                for (needle, uid) in candidates {
+                    if let Some(mlen) = match_prefix_ci(after, needle) {
+                        let matched = &after[..mlen];
+                        let tail = &after[mlen..];
+                        if is_valid_mention_end_boundary(matched, tail) {
+                            matched_target = Some((mlen, uid.as_str()));
+                            break;
+                        }
+                    }
+                }
+                if let Some((mlen, uid)) = matched_target {
+                    out.push_str("<@");
+                    out.push_str(uid);
+                    out.push('>');
+                    pos += 1 + mlen;
+                    continue;
+                }
+            }
+            out.push('@');
+            pos += 1;
+        } else {
+            let ch = segment[pos..].chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// One ready-to-post Slack message produced by [`render_reply_messages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedSlackMessage {
@@ -1258,5 +1525,100 @@ Alert <!everyone> with xap", "p-1-A01234567-1234567890-secretsecret
                 "tiny chunk exceeded limit 5: {chunk:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_member_mentions_handles_code_cjk_boundaries_broadcasts_and_collisions() {
+        let members = vec![
+            SlackMentionTarget {
+                uid: "U01ALICE01".into(),
+                username: Some("alice".into()),
+                display_name: Some("Alice".into()),
+            },
+            SlackMentionTarget {
+                uid: "U02ALICEC2".into(),
+                username: Some("alice.chen".into()),
+                display_name: Some("Alice Chen".into()),
+            },
+            SlackMentionTarget {
+                uid: "U03ZHANG03".into(),
+                username: Some("zhangsan".into()),
+                display_name: Some("张三".into()),
+            },
+            SlackMentionTarget {
+                uid: "U04ZHANGF4".into(),
+                username: Some("zhangsanfeng".into()),
+                display_name: Some("张三丰".into()),
+            },
+            // Ambiguous duplicate display name across two distinct UIDs -> must NOT guess!
+            SlackMentionTarget {
+                uid: "U05DUPONE5".into(),
+                username: Some("alex_a".into()),
+                display_name: Some("Alex".into()),
+            },
+            SlackMentionTarget {
+                uid: "U06DUPTWO6".into(),
+                username: Some("alex_b".into()),
+                display_name: Some("Alex".into()),
+            },
+            // Broadcast names must be ignored even if passed in roster.
+            SlackMentionTarget {
+                uid: "U07BCAST07".into(),
+                username: Some("here".into()),
+                display_name: Some("channel".into()),
+            },
+            SlackMentionTarget {
+                uid: "U08HER0008".into(),
+                username: Some("her".into()),
+                display_name: None,
+            },
+        ];
+
+        // 1. Prefix collision (longer name wins) + case-insensitivity + sentence punctuation.
+        let r1 = resolve_member_mentions(
+            "Hey @ALICE CHEN and @alice. Please check @alice.chen's PR!",
+            &members,
+        );
+        assert_eq!(
+            r1,
+            "Hey <@U02ALICEC2> and <@U01ALICE01>. Please check <@U02ALICEC2>'s PR!"
+        );
+
+        // 2. CJK display names with no trailing spaces + prefix collision (`@张三丰` vs `@张三`).
+        let r2 =
+            resolve_member_mentions("请@张三丰和@张三看一下这个方案，谢谢@zhangsan！", &members);
+        assert_eq!(
+            r2,
+            "请<@U04ZHANGF4>和<@U03ZHANG03>看一下这个方案，谢谢<@U03ZHANG03>！"
+        );
+
+        // 3. Code block, inline code, existing Slack tokens, emails, and URLs stay untouched.
+        let r3 = resolve_member_mentions(
+            concat!(
+                "Ping @alice, keep `@alice` and <@U01ALICE01> and <https://example.com/@alice|link> ",
+                "and https://medium.com/@alice/post and ops@alice.com and @alice_other and @alice-dev.\n",
+                "```txt\n",
+                "@alice @Alice Chen @张三\n",
+                "```\n",
+                "After fence: @alice"
+            ),
+            &members,
+        );
+        assert!(r3.starts_with("Ping <@U01ALICE01>, keep `@alice` and <@U01ALICE01>"));
+        assert!(r3.contains("<https://example.com/@alice|link>"));
+        assert!(r3.contains("https://medium.com/@alice/post"));
+        assert!(r3.contains("ops@alice.com"));
+        assert!(r3.contains("@alice_other"));
+        assert!(r3.contains("@alice-dev"));
+        assert!(r3.contains("```txt\n@alice @Alice Chen @张三\n```"));
+        assert!(r3.ends_with("After fence: <@U01ALICE01>"));
+
+        // 4. Broadcast mentions NEVER resolve (and `@her` does not partially match `@here`).
+        let r4 = resolve_member_mentions("Alert @here @channel @everyone and @her.", &members);
+        assert_eq!(r4, "Alert @here @channel @everyone and <@U08HER0008>.");
+
+        // 5. Ambiguous duplicate display name `@Alex` stays unresolved, while unique handles resolve.
+        let r5 = resolve_member_mentions("Ask @Alex or @alex_a and @alex_b.", &members);
+        assert_eq!(r5, "Ask @Alex or <@U05DUPONE5> and <@U06DUPTWO6>.");
     }
 }
