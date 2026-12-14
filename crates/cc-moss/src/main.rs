@@ -185,6 +185,9 @@ enum Command {
         /// Only install/update (or with --uninstall, remove) the bundled `cc-moss-toolkit` skill.
         #[arg(long, conflicts_with_all = ["settings", "zshrc"])]
         skills_only: bool,
+        /// Post-upgrade idempotent reconciliation of managed hooks, toolkit skill, and stale alias links.
+        #[arg(long, conflicts_with_all = ["uninstall", "skills_only", "zshrc"])]
+        reconcile: bool,
     },
     /// Set up the terminal: hooks, skills, tmux, starship and shell blocks, then the tools they need (and the menubar app on macOS).
     Install {
@@ -345,6 +348,9 @@ enum Command {
         /// Every running session (agy or claude) executing an outdated or unlinked binary.
         #[arg(long)]
         stale_binary: bool,
+        /// With --stale-binary: also include sessions that have active in-memory cron jobs (skipped by default).
+        #[arg(long, requires = "stale_binary")]
+        include_cron: bool,
         /// Restart a busy session right away; its current turn is lost.
         #[arg(long)]
         now: bool,
@@ -1815,6 +1821,7 @@ fn main() -> std::process::ExitCode {
             names,
             stale,
             stale_binary,
+            include_cron,
             now,
             yes,
             json,
@@ -1829,6 +1836,7 @@ fn main() -> std::process::ExitCode {
             yes,
             stale,
             stale_binary,
+            include_cron,
             json,
         })),
         Command::LaunchMode { args } => {
@@ -2571,6 +2579,7 @@ fn main() -> std::process::ExitCode {
             zshrc,
             no_skills,
             skills_only,
+            reconcile,
         } => report(cmd::setup::run(cmd::setup::Options {
             dry_run,
             yes,
@@ -2580,6 +2589,7 @@ fn main() -> std::process::ExitCode {
             zshrc,
             no_skills,
             skills_only,
+            reconcile,
             quiet: false,
         })),
     }

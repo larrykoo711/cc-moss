@@ -126,6 +126,11 @@ const TEXT: &[(&str, &str, &str)] = &[
         "只同步（或配合 --uninstall 移除）内置的 `cc-moss-toolkit` skill",
     ),
     (
+        "setup",
+        "reconcile",
+        "升级后幂等对账：仅刷新已安装的过期钩子、托管 skill 与失效别名软链，不改 shell 配置",
+    ),
+    (
         "install",
         "",
         "一次装好终端：钩子、skill、tmux、starship、shell 区块，以及它们需要的工具（macOS 上还有状态栏 App）",
@@ -272,6 +277,11 @@ const TEXT: &[(&str, &str, &str)] = &[
         "restart",
         "stale_binary",
         "所有正在运行旧版或已删除二进制（agy / claude）的会话",
+    ),
+    (
+        "restart",
+        "include_cron",
+        "配合 --stale-binary：同时纳入含内存定时任务的会话（默认跳过以防丢失定时任务）",
     ),
     ("restart", "now", "忙着的会话也立刻重开；这一轮会丢"),
     ("restart", "yes", "配合 --now：不再问"),

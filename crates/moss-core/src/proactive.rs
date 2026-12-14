@@ -1751,6 +1751,7 @@ pub enum ProactiveNoticeKind {
     SessionStuck,
     QuotaWarning,
     SessionArchived,
+    StaleBinary,
     Heartbeat,
     Cron,
 }

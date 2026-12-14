@@ -165,8 +165,9 @@ pub fn scan_all() -> RuntimeBinaryReport {
     scan_slots_and_tmux(&slots, &expected)
 }
 
-/// Scan `slots` and active `tmux` servers using pre-resolved `expected` paths.
-pub fn scan_slots_and_tmux(slots: &[Slot], expected: &ExpectedBinaries) -> RuntimeBinaryReport {
+/// Scan `slots` only (skipping tmux server subprocess probes) using pre-resolved `expected` paths.
+/// Used by the 60s background binary-drift patrol so idle/isolated runs never spawn `tmux`.
+pub fn scan_slots_only(slots: &[Slot], expected: &ExpectedBinaries) -> Vec<SessionBinaryStatus> {
     let mut sessions = Vec::new();
     for slot in slots {
         if slot.is_archived() {
@@ -190,6 +191,12 @@ pub fn scan_slots_and_tmux(slots: &[Slot], expected: &ExpectedBinaries) -> Runti
             expected_path: obs.expected_path,
         });
     }
+    sessions
+}
+
+/// Scan `slots` and active `tmux` servers using pre-resolved `expected` paths.
+pub fn scan_slots_and_tmux(slots: &[Slot], expected: &ExpectedBinaries) -> RuntimeBinaryReport {
+    let sessions = scan_slots_only(slots, expected);
     let tmux_servers = inspect_tmux_servers(expected);
     let unlinked_count = sessions
         .iter()

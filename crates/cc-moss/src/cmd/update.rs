@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use moss_core::update::{self, Version};
 
-use super::{app, confirm, daemon, skills};
+use super::{app, confirm, daemon, setup};
 
 /// `cc-moss update` asks for the latest version with this much patience.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -280,7 +280,7 @@ pub fn run(args: UpdateArgs) -> Result<()> {
             installed
         }
     };
-    skills::follow_update(upgraded_exe.as_deref());
+    setup::follow_update(upgraded_exe.as_deref());
     daemon::follow_update();
     println!(
         "{}",

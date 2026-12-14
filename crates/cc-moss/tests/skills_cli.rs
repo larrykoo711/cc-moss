@@ -695,4 +695,49 @@ fn skills_json_single_source_and_zero_bak_on_managed_upgrade() {
         bak_files.is_empty(),
         "managed cc-moss-toolkit upgrade must not pile up .bak files, found: {bak_files:?}"
     );
+
+    // 4. Dotfiles symlink inside $HOME (`~/.gemini/config/skills.json -> ~/.claude/skills/_host-config/gemini/skills.json`)
+    //    must work identically to a regular file; a symlink escaping $HOME must be rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let host_cfg_dir = claude_skills.join("_host-config/gemini");
+        fs::create_dir_all(&host_cfg_dir).unwrap();
+        let target_cfg = host_cfg_dir.join("skills.json");
+        fs::write(
+            &target_cfg,
+            serde_json::json!({
+                "entries": [{ "path": claude_skills.display().to_string() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let skills_json_link = gemini_cfg_dir.join("skills.json");
+        fs::remove_file(&skills_json_link).unwrap();
+        symlink(&target_cfg, &skills_json_link).unwrap();
+
+        let st_link: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+        assert_eq!(st_link["healthy"], true);
+        assert_eq!(st_link["targets"][1]["state"], "current");
+        assert!(!h.path(".gemini/skills").exists());
+
+        // Escaping symlink outside $HOME must fail closed (falls back to ~/.gemini/skills -> missing).
+        let outside = tempfile::tempdir().unwrap();
+        let outside_cfg = outside.path().join("skills.json");
+        fs::write(
+            &outside_cfg,
+            serde_json::json!({
+                "entries": [{ "path": claude_skills.display().to_string() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::remove_file(&skills_json_link).unwrap();
+        symlink(&outside_cfg, &skills_json_link).unwrap();
+
+        let st_escape: serde_json::Value =
+            serde_json::from_str(&assert_ok(&h.run(&["skill", "status", "--json"]))).unwrap();
+        assert_eq!(st_escape["targets"][1]["state"], "missing");
+    }
 }

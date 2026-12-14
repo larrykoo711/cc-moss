@@ -31,10 +31,12 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use moss_core::active_tasks;
+use moss_core::active_tasks::{self, ActiveTasks};
 use moss_core::agent::agy::AgySummarySnapshot;
 use moss_core::config::Config;
+use moss_core::host::BackendKind;
 use moss_core::moss;
+use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::moss::grants::{GrantCapability, GrantStore};
 use moss_core::moss::inbox;
 use moss_core::moss::orchestrator::{
@@ -52,6 +54,7 @@ use moss_core::registry::Registry;
 use moss_core::slack::policy::sanitize_outbound;
 use moss_core::slack::step_up::{StepUpActionKind, StepUpStore};
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
+use moss_core::stale_binary::BinaryState;
 use moss_core::transcript::{self, Speaker};
 use serde_json::json;
 
@@ -64,6 +67,8 @@ const PATROL_STATUS_HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
 const CRON_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// Cadence for pruning expired ephemeral per-session grants.
 const GRANT_PRUNE_EVERY: Duration = Duration::from_secs(300);
+/// Cadence for 0-Token runtime binary drift (`unlinked` / `outdated`) self-healing & alerting.
+const BINARY_DRIFT_EVERY: Duration = Duration::from_secs(60);
 /// Filename of the Owner-only heartbeat checklist under `<state>/moss/`.
 const HEARTBEAT_FILE: &str = "HEARTBEAT.md";
 /// Maximum bytes read from `HEARTBEAT.md`.
@@ -114,6 +119,7 @@ pub struct ProactiveRunner {
     last_cron_tick: Option<Instant>,
     last_cron_minute_slot: Option<i64>,
     last_grant_prune: Option<Instant>,
+    last_binary_drift_tick: Option<Instant>,
     last_heartbeat_slot: Option<i64>,
     last_event_seq: Option<i64>,
     pane_cache: HashMap<String, PaneSampleCache>,
@@ -266,6 +272,7 @@ impl ProactiveRunner {
             last_cron_tick: None,
             last_cron_minute_slot: None,
             last_grant_prune: None,
+            last_binary_drift_tick: None,
             last_heartbeat_slot: None,
             last_event_seq: None,
             pane_cache: HashMap::new(),
@@ -382,6 +389,22 @@ impl ProactiveRunner {
                 say,
             );
             reconcile_terminal_delegations(&self.state, &slots, now_ms, say);
+            if self
+                .last_binary_drift_tick
+                .is_none_or(|last| now.duration_since(last) >= BINARY_DRIFT_EVERY)
+            {
+                self.last_binary_drift_tick = Some(now);
+                run_binary_drift_patrol(
+                    &self.state,
+                    &mut self.dedup,
+                    &slots,
+                    &snapshots,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    cfg.slack.enabled,
+                    say,
+                );
+            }
             for action in &actions {
                 match action {
                     CorePatrolAction::SessionCompleted { .. }
@@ -675,6 +698,308 @@ fn collect_patrol_inputs(
         .collect();
 
     (slots, snapshots, quota_samples)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BinaryDriftDecision {
+    Ignore,
+    /// `moss` itself is running an unlinked binary: schedule a graceful post-turn self-restart.
+    ScheduleMossSelfRestart,
+    /// Idle non-Moss tmux session with zero active tasks (`cron==0`, `bg==0`, `subagent==0`,
+    /// `!busy`, `!in_turn`, `!has_open_ask`) on an unlinked binary: auto-queue safe in-place restart.
+    AutoQueueRestart,
+    /// Active/cron/busy/non-tmux session on an unlinked binary: NEVER auto-kill; send urgent alert.
+    UrgentAlert {
+        reason: String,
+    },
+    /// Running an outdated (`.old` still on disk) binary: collect for deduped summary notice.
+    OutdatedSummary,
+}
+
+fn classify_binary_drift(
+    obs: &super::runtime_binaries::SessionBinaryStatus,
+    slot: &Slot,
+    active: ActiveTasks,
+    in_turn: bool,
+    has_open_ask: bool,
+) -> BinaryDriftDecision {
+    match obs.state {
+        BinaryState::Current | BinaryState::Unknown => BinaryDriftDecision::Ignore,
+        BinaryState::Outdated => {
+            if obs.is_moss {
+                BinaryDriftDecision::Ignore
+            } else {
+                BinaryDriftDecision::OutdatedSummary
+            }
+        }
+        BinaryState::Unlinked => {
+            if obs.is_moss {
+                return BinaryDriftDecision::ScheduleMossSelfRestart;
+            }
+            let mut blockers = Vec::new();
+            if active.cron > 0 {
+                blockers.push(format!("{} 个内存 cron", active.cron));
+            }
+            if active.background > 0 {
+                blockers.push(format!("{} 个后台任务", active.background));
+            }
+            if active.subagent > 0 {
+                blockers.push(format!("{} 个子代理", active.subagent));
+            }
+            if slot.busy || in_turn {
+                blockers.push("正在执行回合".to_string());
+            }
+            if has_open_ask {
+                blockers.push("有待处理授权/提问".to_string());
+            }
+            if slot.backend != BackendKind::Tmux || slot.tmux.is_none() {
+                blockers.push(format!("非 tmux 托管（{}）", slot.backend.as_str()));
+            }
+            if blockers.is_empty() {
+                BinaryDriftDecision::AutoQueueRestart
+            } else {
+                BinaryDriftDecision::UrgentAlert {
+                    reason: blockers.join("、"),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_binary_drift_patrol(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    slots: &[Slot],
+    snapshots: &[SessionSnapshot],
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    slack_enabled: bool,
+    say: &dyn Fn(&str),
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let expected = super::runtime_binaries::ExpectedBinaries::detect();
+    let observations = super::runtime_binaries::scan_slots_only(slots, &expected);
+    if observations.is_empty() {
+        return;
+    }
+    let proc_table = moss_core::proc::process_table();
+    let mut agy_summaries = None;
+    let mut active_by_slot: HashMap<String, ActiveTasks> = HashMap::new();
+    for obs in &observations {
+        if !obs.state.is_stale() {
+            continue;
+        }
+        if let Some(slot) = slots.iter().find(|s| s.slot_id == obs.slot_id) {
+            let tasks = active_tasks::detect_for_slot(
+                slot,
+                Status::Running,
+                now_ms,
+                &proc_table,
+                &mut agy_summaries,
+            );
+            active_by_slot.insert(slot.slot_id.clone(), tasks);
+        }
+    }
+    handle_binary_drift_observations(
+        state,
+        dedup,
+        slots,
+        snapshots,
+        &observations,
+        &active_by_slot,
+        now_ms,
+        home_channel_id,
+        slack_enabled,
+        say,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_binary_drift_observations(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    slots: &[Slot],
+    snapshots: &[SessionSnapshot],
+    observations: &[super::runtime_binaries::SessionBinaryStatus],
+    active_by_slot: &HashMap<String, ActiveTasks>,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    slack_enabled: bool,
+    say: &dyn Fn(&str),
+) {
+    let snap_by_slot: HashMap<&str, &SessionSnapshot> =
+        snapshots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    let already_queued: HashSet<String> = super::provider::queued(state).into_iter().collect();
+
+    let mut outdated_agy = 0usize;
+    let mut outdated_claude = 0usize;
+    let mut outdated_names: Vec<String> = Vec::new();
+
+    for obs in observations {
+        let Some(slot) = slots.iter().find(|s| s.slot_id == obs.slot_id) else {
+            continue;
+        };
+        let snap = snap_by_slot.get(slot.slot_id.as_str()).copied();
+        let in_turn = snap.is_some_and(|s| s.in_turn);
+        let has_open_ask = snap.is_some_and(|s| s.has_open_ask);
+        let active = active_by_slot
+            .get(&slot.slot_id)
+            .copied()
+            .unwrap_or_default();
+        let display_name = obs
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| slot.slot_id.chars().take(8).collect());
+
+        match classify_binary_drift(obs, slot, active, in_turn, has_open_ask) {
+            BinaryDriftDecision::Ignore => {}
+            BinaryDriftDecision::ScheduleMossSelfRestart => {
+                let dedup_key = format!("binary-unlinked-moss:{}", obs.pid);
+                if dedup.check_and_record(&dedup_key, &format!("moss-{}", obs.pid), now_ms) {
+                    say(&format!(
+                        "proactive: moss (PID {}) is running an unlinked binary; scheduling graceful self-restart",
+                        obs.pid
+                    ));
+                    if let Err(e) = super::update::schedule_upgrade_in(
+                        state,
+                        None,
+                        None,
+                        Some("unlinked-binary-self-heal".into()),
+                        now_ms,
+                        false,
+                    ) {
+                        say(&format!(
+                            "proactive: failed scheduling moss self-restart for unlinked binary: {e:#}"
+                        ));
+                    }
+                }
+            }
+            BinaryDriftDecision::AutoQueueRestart => {
+                if already_queued.contains(&slot.slot_id)
+                    || super::provider::queue_claimed(state, &slot.slot_id)
+                {
+                    continue;
+                }
+                match super::provider::enqueue_policy(state, &slot.slot_id, false, false) {
+                    Ok(()) => {
+                        say(&format!(
+                            "proactive: auto-queued idle unlinked session `{display_name}` (PID {}) for safe binary restart",
+                            obs.pid
+                        ));
+                        let audit_line = json!({
+                            "schema": 1,
+                            "at": rfc3339(now_ms),
+                            "by": "patrol",
+                            "action": "binary_drift_auto_queued",
+                            "args": [display_name, obs.agent, obs.pid],
+                            "outcome": "done",
+                            "message": format!(
+                                "空闲会话 `{display_name}`（{} PID {}）运行已删除二进制，已自动排队安全重启以消除 macOS tccd 缓存毒化风险",
+                                obs.agent, obs.pid
+                            ),
+                        });
+                        let _ = append_audit(&audit_path(state), &audit_line.to_string());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        say(&format!(
+                            "proactive: failed queuing unlinked session `{display_name}`: {e}"
+                        ));
+                    }
+                }
+            }
+            BinaryDriftDecision::UrgentAlert { reason } => {
+                let dedup_key = format!("binary-unlinked:{}:{}", obs.slot_id, obs.pid);
+                let body = sanitize_outbound(&format!(
+                    "会话 `{display_name}`（{} · PID {}）正在运行磁盘上已删除的旧版二进制（`unlinked`），可能触发 macOS `tccd` 路径校验失败并连带毒化同 tmux 服务的 `~/Documents` 权限缓存。\n\
+                     • 暂未自动重启原因：{reason}\n\
+                     • 建议操作：核对并记录该会话内存定时任务/在途工作后，执行 `cc-moss restart {display_name}` 完成热重启（重启后会自动提示重挂 cron）。",
+                    obs.agent, obs.pid
+                ));
+                if dedup.check_and_record(&dedup_key, &body, now_ms) {
+                    say(&format!(
+                        "proactive: unlinked session `{display_name}` (PID {}) blocked from auto-restart ({reason}); alerting Owner",
+                        obs.pid
+                    ));
+                    if slack_enabled {
+                        let notice = ProactiveNotice {
+                            schema: PROACTIVE_NOTICE_SCHEMA,
+                            id: new_notice_id(now_ms),
+                            kind: ProactiveNoticeKind::StaleBinary,
+                            title: format!("高危：会话运行已删除二进制（{display_name}）"),
+                            body,
+                            target_channel: home_channel_id.map(str::to_string),
+                            target_thread_ts: None,
+                            dedup_key: Some(dedup_key),
+                            created_at_ms: now_ms,
+                        };
+                        if let Err(e) = enqueue_notice(state, &notice) {
+                            say(&format!(
+                                "proactive: error enqueueing stale-binary notice: {e:#}"
+                            ));
+                        }
+                    }
+                }
+            }
+            BinaryDriftDecision::OutdatedSummary => {
+                if obs.agent == "agy" {
+                    outdated_agy += 1;
+                } else {
+                    outdated_claude += 1;
+                }
+                outdated_names.push(format!("{display_name}({})", obs.agent));
+            }
+        }
+    }
+
+    let outdated_total = outdated_agy + outdated_claude;
+    if outdated_total > 0 && slack_enabled {
+        outdated_names.sort();
+        let preview = if outdated_names.len() > 5 {
+            format!(
+                "{} 等共 {} 个",
+                outdated_names[..5].join("、"),
+                outdated_total
+            )
+        } else {
+            outdated_names.join("、")
+        };
+        let mut breakdown = Vec::new();
+        if outdated_agy > 0 {
+            breakdown.push(format!("agy×{outdated_agy}"));
+        }
+        if outdated_claude > 0 {
+            breakdown.push(format!("claude×{outdated_claude}"));
+        }
+        let fingerprint = outdated_names.join(",");
+        let body = sanitize_outbound(&format!(
+            "检测到 {outdated_total} 个会话仍在运行旧版 `.old` 二进制（{}）：{preview}。\n\
+             当前尚未触发 `unlinked` 风险，但下次原地更新清理 `.old` 时可能失效；可在空闲窗口执行 `cc-moss restart --stale-binary`（默认自动跳过含内存 cron 的会话）。",
+            breakdown.join("、")
+        ));
+        if dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms) {
+            let notice = ProactiveNotice {
+                schema: PROACTIVE_NOTICE_SCHEMA,
+                id: new_notice_id(now_ms),
+                kind: ProactiveNoticeKind::StaleBinary,
+                title: format!("提示：{outdated_total} 个会话仍在运行旧版二进制"),
+                body,
+                target_channel: home_channel_id.map(str::to_string),
+                target_thread_ts: None,
+                dedup_key: Some("binary-outdated-summary".to_string()),
+                created_at_ms: now_ms,
+            };
+            if let Err(e) = enqueue_notice(state, &notice) {
+                say(&format!(
+                    "proactive: error enqueueing outdated-binary summary: {e:#}"
+                ));
+            }
+        }
+    }
 }
 
 fn capture_slot_pane_redacted(slot: &Slot) -> Option<String> {
@@ -3120,5 +3445,150 @@ mod tests {
             "spoofed boundary marker inside delegation excerpt must be neutralized: {}",
             msg.text
         );
+    }
+
+    #[test]
+    fn binary_drift_patrol_auto_queues_idle_unlinked_and_alerts_cron_or_outdated() {
+        use super::super::runtime_binaries::SessionBinaryStatus;
+        use moss_core::event::TmuxLoc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_200_000_000;
+
+        let mk_slot = |id: &str, name: &str, agent: &str, busy: bool| Slot {
+            slot_id: id.into(),
+            session_id: format!("sess-{id}"),
+            session_ids: vec![format!("sess-{id}")],
+            agent: agent.into(),
+            name: Some(name.into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(99999),
+            pid_start: None,
+            tmux: Some(TmuxLoc {
+                socket: "/tmp/tmux-test".into(),
+                session_id: Some("$1".into()),
+                session_name: Some(name.into()),
+                pane_id: "%1".into(),
+            }),
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 60_000,
+            last_active_at_ms: now - 10_000,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        };
+
+        let s_idle = mk_slot("slot-idle", "worker-idle", "agy", false);
+        let s_cron = mk_slot("slot-cron", "watchdog-cron", "agy", false);
+        let s_outdated = mk_slot("slot-old", "claude-old", "claude", false);
+        let slots = vec![s_idle.clone(), s_cron.clone(), s_outdated.clone()];
+
+        let observations = vec![
+            SessionBinaryStatus {
+                slot_id: s_idle.slot_id.clone(),
+                name: s_idle.name.clone(),
+                agent: "agy".into(),
+                is_moss: false,
+                pid: 1001,
+                state: BinaryState::Unlinked,
+                running_path: None,
+                expected_path: Some("/usr/local/bin/agy".into()),
+            },
+            SessionBinaryStatus {
+                slot_id: s_cron.slot_id.clone(),
+                name: s_cron.name.clone(),
+                agent: "agy".into(),
+                is_moss: false,
+                pid: 1002,
+                state: BinaryState::Unlinked,
+                running_path: None,
+                expected_path: Some("/usr/local/bin/agy".into()),
+            },
+            SessionBinaryStatus {
+                slot_id: s_outdated.slot_id.clone(),
+                name: s_outdated.name.clone(),
+                agent: "claude".into(),
+                is_moss: false,
+                pid: 1003,
+                state: BinaryState::Outdated,
+                running_path: Some("/usr/local/bin/claude.old".into()),
+                expected_path: Some("/usr/local/bin/claude".into()),
+            },
+        ];
+
+        let mut active_by_slot = HashMap::new();
+        active_by_slot.insert(s_idle.slot_id.clone(), ActiveTasks::default());
+        active_by_slot.insert(
+            s_cron.slot_id.clone(),
+            ActiveTasks {
+                background: 0,
+                subagent: 0,
+                cron: 3,
+            },
+        );
+        active_by_slot.insert(s_outdated.slot_id.clone(), ActiveTasks::default());
+
+        let mut dedup = SemanticDedupCache::default();
+        handle_binary_drift_observations(
+            state,
+            &mut dedup,
+            &slots,
+            &[],
+            &observations,
+            &active_by_slot,
+            now,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+
+        // 1. Idle unlinked session with cron==0 was auto-queued for restart; cron>0 & outdated were NOT.
+        let queued = super::super::provider::queued(state);
+        assert_eq!(queued, vec!["slot-idle".to_string()]);
+
+        // 2. Two StaleBinary proactive notices emitted: urgent alert for cron>0 unlinked + summary for outdated.
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(notices.len(), 2, "expected 2 notices: {notices:?}");
+        assert!(notices
+            .iter()
+            .all(|n| n.kind == ProactiveNoticeKind::StaleBinary));
+        assert!(notices
+            .iter()
+            .any(|n| n.body.contains("watchdog-cron") && n.body.contains("3 个内存 cron")));
+        assert!(notices
+            .iter()
+            .any(|n| n.body.contains("claude-old") && n.body.contains("--stale-binary")));
+
+        // 3. Re-running with identical state produces ZERO duplicate notices or queue entries.
+        handle_binary_drift_observations(
+            state,
+            &mut dedup,
+            &slots,
+            &[],
+            &observations,
+            &active_by_slot,
+            now + 60_000,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        assert_eq!(list_pending_notices(state).unwrap().len(), 2);
+        assert_eq!(super::super::provider::queued(state), vec!["slot-idle"]);
     }
 }

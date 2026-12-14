@@ -36,6 +36,10 @@ pub struct Options {
     pub no_skills: bool,
     /// Only install/update (or uninstall) the bundled `cc-moss-toolkit` skill.
     pub skills_only: bool,
+    /// Post-upgrade idempotent reconciliation: refresh outdated/broken cc-moss hooks,
+    /// managed `cc-moss-toolkit` skill, and stale alias links without touching shell rc
+    /// files or creating configs for agents that are not installed.
+    pub reconcile: bool,
     /// Say nothing when there is nothing to do (`install --dry-run --json`).
     pub quiet: bool,
 }
@@ -82,6 +86,9 @@ pub fn run(opts: Options) -> Result<()> {
             super::skills::prune_empty_dirs(&changes);
         }
         return Ok(());
+    }
+    if opts.reconcile {
+        return run_reconcile(opts);
     }
     let do_claude = opts.agent != SetupAgent::Agy;
     let do_agy = opts.agent != SetupAgent::Claude;
@@ -141,6 +148,118 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Post-upgrade idempotent reconciliation (`cc-moss setup --reconcile --yes`):
+/// - Refreshes Claude hooks only if `~/.claude/settings.json` already exists.
+/// - Refreshes AGY hooks only if AGY is detected or `~/.gemini/config/hooks.json` exists.
+/// - Syncs managed `cc-moss-toolkit` skill (respecting `skills.json` single-source, zero `.bak`).
+/// - Repairs stale/broken cc-moss alias links (`t -> cc-moss`) without touching foreign links
+///   or shell rc files.
+fn run_reconcile(opts: Options) -> Result<()> {
+    let mut changes = Vec::new();
+    let mut notes = Vec::new();
+    let do_claude = opts.agent != SetupAgent::Agy;
+    let do_agy = opts.agent != SetupAgent::Claude;
+
+    if do_claude {
+        if let Ok(path) = settings_path(opts.settings.as_deref()) {
+            if path.exists() {
+                if let Some(c) = settings_change(&opts)? {
+                    changes.push(c);
+                }
+            }
+        }
+    }
+    if do_agy {
+        let agy_present = super::launch::agy_bin().is_ok()
+            || agy_hooks_json::hooks_path().is_some_and(|p| p.exists());
+        if agy_present {
+            if let Some(c) = agy_hooks_change(&opts)? {
+                changes.push(c);
+            }
+        }
+    }
+    if !opts.no_skills && opts.settings.is_none() {
+        let (skill_changes, skill_notes) = super::skills::install_changes(opts.agent)?;
+        changes.extend(skill_changes);
+        notes.extend(skill_notes);
+    }
+
+    let applied = if changes.is_empty() {
+        true
+    } else {
+        files::apply(
+            &changes,
+            &notes,
+            opts.dry_run,
+            opts.yes,
+            "setup --reconcile",
+        )?
+    };
+
+    if applied && !opts.dry_run {
+        if do_claude && !changes.is_empty() {
+            settle_owned(&changes, opts.settings.as_deref())?;
+        }
+        // Repair stale/broken managed alias links (`t -> cc-moss` etc.).
+        if let (Ok(place), Ok(config)) = (
+            super::alias::Place::detect(),
+            moss_core::config::Config::load(),
+        ) {
+            for line in super::alias::fix_links(&place, &config) {
+                if !opts.quiet {
+                    println!("{line}");
+                }
+            }
+        }
+    } else if changes.is_empty() && !opts.quiet {
+        for n in &notes {
+            println!("{n}");
+        }
+    }
+    Ok(())
+}
+
+/// Post-update hook/skill/alias reconciliation called by `cc-moss update`.
+/// Invokes `<new_exe> setup --reconcile --yes` when available, falling back to
+/// `skills::follow_update` for older binaries that predate `--reconcile`.
+pub fn follow_update(new_exe: Option<&std::path::Path>) {
+    if let Some(exe) = new_exe.filter(|p| p.exists()) {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["setup", "--reconcile", "--yes"]);
+        if let Ok(out) =
+            moss_core::command::run_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
+        {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        println!("{t}");
+                    }
+                }
+                return;
+            }
+        }
+    }
+    // Fallback for older upgraded binaries or in-process sync.
+    if run_reconcile(Options {
+        dry_run: false,
+        yes: true,
+        uninstall: false,
+        agent: SetupAgent::All,
+        settings: None,
+        zshrc: None,
+        no_skills: false,
+        skills_only: false,
+        reconcile: true,
+        quiet: true,
+    })
+    .is_err()
+    {
+        super::skills::follow_update(new_exe);
+    }
 }
 
 /// The settings.json at `settings` (default: Claude Code's), through any symlink.

@@ -151,23 +151,32 @@ fn claude_skills_dir(home: &Path) -> PathBuf {
 /// and return deduplicated canonical directory roots contained inside `$HOME`
 /// (or matching `CLAUDE_CONFIG_DIR/skills`).
 ///
-/// Fails closed on symlinks at `skills.json`, oversized files, invalid JSON,
+/// Allows `skills.json` itself to be a dotfiles symlink (for example
+/// `~/.gemini/config/skills.json -> ~/.claude/skills/_host-config/gemini/skills.json`)
+/// as long as its canonical target is a regular file contained strictly inside `$HOME`.
+/// Fails closed on symlinks escaping `$HOME`, dangling links, oversized files, invalid JSON,
 /// relative paths, `..` traversal, or directories outside `$HOME`.
 pub(crate) fn agy_configured_skills_roots(home: &Path) -> Vec<PathBuf> {
     let cfg_path = gemini_skills_config_path(home);
-    let Ok(meta) = std::fs::symlink_metadata(&cfg_path) else {
+    let Ok(canon_home) = std::fs::canonicalize(home) else {
         return Vec::new();
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let Ok(canon_cfg) = std::fs::canonicalize(&cfg_path) else {
+        return Vec::new();
+    };
+    if !canon_cfg.starts_with(&canon_home) || !canon_cfg.is_file() {
         return Vec::new();
     }
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&cfg_path)
+        .open(&canon_cfg)
     else {
         return Vec::new();
     };
+    if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return Vec::new();
+    }
     const MAX_CFG_BYTES: u64 = 64 * 1024;
     let mut bytes = Vec::new();
     if file
@@ -184,7 +193,6 @@ pub(crate) fn agy_configured_skills_roots(home: &Path) -> Vec<PathBuf> {
     let Some(entries) = val.get("entries").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let canon_home = std::fs::canonicalize(home).ok();
     let canon_claude = std::fs::canonicalize(claude_skills_dir(home)).ok();
 
     let mut out = Vec::new();
@@ -216,7 +224,7 @@ pub(crate) fn agy_configured_skills_roots(home: &Path) -> Vec<PathBuf> {
         if !canon.is_dir() {
             continue;
         }
-        let inside_home = canon_home.as_ref().is_some_and(|h| canon.starts_with(h));
+        let inside_home = canon.starts_with(&canon_home);
         let matches_claude = canon_claude.as_ref().is_some_and(|c| *c == canon);
         if !inside_home && !matches_claude {
             continue;

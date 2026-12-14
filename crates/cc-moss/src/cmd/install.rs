@@ -275,6 +275,7 @@ fn gather(opts: &Options, paths: &Paths, quiet: bool) -> Result<Gathered> {
             zshrc: None,
             no_skills: true,
             skills_only: false,
+            reconcile: false,
             quiet,
         };
         changes.extend(tag(Part::Hooks, setup::settings_change(&setup_opts)?));
@@ -922,6 +923,7 @@ pub fn uninstall(opts: &Options) -> Result<()> {
         zshrc: None,
         no_skills: true,
         skills_only: false,
+        reconcile: false,
         quiet: false,
     };
     changes.extend(setup::settings_change(&setup_opts)?);

@@ -64,6 +64,7 @@ pub struct RestartArgs {
     pub yes: bool,
     pub stale: bool,
     pub stale_binary: bool,
+    pub include_cron: bool,
     pub json: bool,
     pub provider_default: bool,
     pub cancel: bool,
@@ -547,8 +548,10 @@ pub fn run(args: RestartArgs) -> Result<bool> {
             }
         }
     }
+    let mut outcomes = Vec::new();
     if args.stale_binary {
         let expected = super::runtime_binaries::ExpectedBinaries::detect();
+        let now = now_ms();
         for slot in &slots {
             if slot.is_moss() || slot.is_archived() {
                 continue;
@@ -560,11 +563,31 @@ pub fn run(args: RestartArgs) -> Result<bool> {
                 .iter()
                 .any(|(_, s, _)| s.as_ref().is_some_and(|s| s.slot_id == slot.slot_id));
             if is_stale_bin && !listed {
+                let cron_count = detect_slot_cron_count(slot, now);
+                if cron_count > 0 && !args.include_cron {
+                    let display = super::restore::display_name(slot);
+                    outcomes.push(Outcome {
+                        name: display.clone(),
+                        session_id: Some(slot.session_id.clone()),
+                        result: "skipped",
+                        reason: Some("has-active-cron"),
+                        message: tr!(
+                            format!(
+                                "{display} has {cron_count} in-memory cron job(s); skipped by `--stale-binary` to avoid dropping them. Re-run with `--include-cron` or restart `{display}` by name after reviewing its crons."
+                            ),
+                            format!(
+                                "{display} 有 {cron_count} 个内存定时任务，`--stale-binary` 默认跳过以防丢失；确认后可加 `--include-cron` 或点名重启 `{display}`。"
+                            )
+                        ),
+                        candidates: Vec::new(),
+                        rebuild_identity: None,
+                    });
+                    continue;
+                }
                 targets.push((super::restore::display_name(slot), Some(slot.clone()), None));
             }
         }
     }
-    let mut outcomes = Vec::new();
     for (name, slot, why) in targets {
         let Some(slot) = slot else {
             let u = why.expect("an unresolved name says why");
@@ -595,6 +618,12 @@ pub fn run(args: RestartArgs) -> Result<bool> {
         }
     }
     Ok(outcomes.iter().all(|o| o.result != "refused"))
+}
+
+fn detect_slot_cron_count(slot: &Slot, now_ms: i64) -> u32 {
+    let mut agy_summaries = None;
+    moss_core::active_tasks::detect_for_slot(slot, Status::Running, now_ms, &[], &mut agy_summaries)
+        .cron
 }
 
 fn refused(name: &str, slot: Option<&Slot>, reason: &'static str, message: String) -> Outcome {
@@ -992,6 +1021,7 @@ fn restart_one(
             ),
         });
     }
+    let pre_restart_cron_count = detect_slot_cron_count(slot, now_ms());
     match in_place(
         registry,
         slot,
@@ -1007,6 +1037,22 @@ fn restart_one(
                 super::provider::dequeue(&state, &slot.slot_id)?;
             }
             drop(direct_execution);
+            if confirmed && pre_restart_cron_count > 0 {
+                let reminder = tr!(
+                    format!(
+                        "[cc-moss restart notice] This session was restarted in place onto the updated runtime binary. {pre_restart_cron_count} in-memory cron job(s) from before the restart were cleared with the old process — please verify and re-register any recurring schedules you still need."
+                    ),
+                    format!(
+                        "[cc-moss 重启提醒] 本会话刚刚完成原地热重启以切换至新版运行时二进制。重启前检测到 {pre_restart_cron_count} 个内存定时任务已随旧进程清空，请核对并按需重新注册你的定时任务。"
+                    )
+                );
+                if let Ok(Some(fresh_slot)) = registry
+                    .slots()
+                    .map(|all| all.into_iter().find(|s| s.slot_id == slot.slot_id))
+                {
+                    let _ = super::send::send_to_slot(&state, &fresh_slot, &reminder);
+                }
+            }
             registry.record(
                 &slot.slot_id,
                 if confirmed {
@@ -1014,7 +1060,7 @@ fn restart_one(
                 } else {
                     "restart-starting"
                 },
-                &json!({ "now": args.now }),
+                &json!({ "now": args.now, "pre_restart_cron_count": pre_restart_cron_count }),
                 now_ms(),
             )?;
             Ok(Outcome {
