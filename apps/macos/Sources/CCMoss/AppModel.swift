@@ -365,6 +365,8 @@ final class AppModel {
     var newDraft = NewDraft()
     /// Settings › General: default assistant for new sessions (`sessions.default_agent`).
     var defaultAgent: AgentKind = .claude
+    /// Settings › General: default reasoning effort for new sessions (`sessions.default_effort`).
+    var defaultEffort: SessionEffort = .auto
     /// "Stop reminding" waits for a second, deliberate click.
     var closeGate = Confirmation<[Session]>()
     /// Actions that didn't work, newest shown at the bottom of the panel (F25).
@@ -675,7 +677,10 @@ final class AppModel {
             }
         }
         refresh()
-        Task { await loadDefaultAgent() }
+        Task {
+            await loadDefaultAgent()
+            await loadDefaultEffort()
+        }
     }
 
     /// Reads `sessions.default_agent` from the CLI; falls back cleanly to `.claude`.
@@ -691,6 +696,21 @@ final class AppModel {
         }
         try await client.setDefaultAgent(agent)
         defaultAgent = agent
+    }
+
+    /// Reads `sessions.default_effort` from the CLI; falls back cleanly to `.auto`.
+    func loadDefaultEffort() async {
+        guard let client else { return }
+        defaultEffort = await client.defaultEffort()
+    }
+
+    /// Writes `sessions.default_effort` through the CLI and updates the cached default.
+    func saveDefaultEffort(_ effort: SessionEffort) async throws {
+        guard let client else {
+            throw MossClient.Failure.command(L.t("cc-moss not found", "没找到 cc-moss"))
+        }
+        try await client.setDefaultEffort(effort)
+        defaultEffort = effort
     }
 
     private(set) var switchingDefaultAgent = false

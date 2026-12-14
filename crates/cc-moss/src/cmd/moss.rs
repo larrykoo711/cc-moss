@@ -2314,6 +2314,10 @@ pub fn blocked_words(kind: &str, backend: AgentKind) -> (String, String) {
             ),
             format!("{name} 在问要不要信任 Moss 的文件夹，cc-moss 没能替它选上 Yes")
         ),
+        "onboarding" => tr!(
+            format!("Moss's {name} is waiting on its first-time welcome setup"),
+            format!("Moss 的 {name} 停在首次欢迎配置界面，等待你完成引导")
+        ),
         _ => tr!(
             "Moss is stopped on a question in its window",
             "Moss 停在它窗口里的一个问题上"
@@ -3192,6 +3196,7 @@ impl Looker {
         let watching = self.watch_until.is_some_and(|until| now < until)
             || self.dialog.is_some()
             || moss::blocked_path(&self.state).exists()
+            || self.talk.is_waiting_reply()
             || inbox::count(&moss::home_dir(&self.state)) > 0;
         if !trusting && !watching {
             return;

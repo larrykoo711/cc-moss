@@ -16,6 +16,9 @@ import type {
   OverviewResponse,
   PatchSwitchesInput,
   PatchTodoInput,
+  RuntimeDispatchUpgradeResponse,
+  RuntimeReconcileResponse,
+  RuntimeWatchResponse,
   SkillCheckUpdatesResponse,
   SkillDetailResponse,
   SkillDispatchUpgradeResponse,
@@ -526,6 +529,49 @@ export const api = {
     return requestJson<SkillDispatchUpgradeResponse>('/api/v1/skills/dispatch-upgrade', {
       method: 'POST',
       body: skills && skills.length > 0 ? { skills } : {},
+    })
+  },
+
+  async getRuntimeWatch(signal?: AbortSignal): Promise<RuntimeWatchResponse> {
+    if (isDemoMode()) return demoApi.getRuntimeWatch()
+    return requestJson<RuntimeWatchResponse>('/api/v1/runtime/watch', { signal })
+  },
+
+  async checkRuntimeWatch(): Promise<RuntimeWatchResponse> {
+    if (isDemoMode()) return demoApi.getRuntimeWatch()
+    return requestJson<RuntimeWatchResponse>('/api/v1/runtime/check', { method: 'POST' })
+  },
+
+  async reconcileRuntimeEnv(): Promise<RuntimeReconcileResponse> {
+    if (isDemoMode()) {
+      return {
+        ok: true,
+        updated_count: 0,
+        updated: [],
+        message: 'Hooks、t 别名与内置技能均已是最新。',
+      }
+    }
+    return requestJson<RuntimeReconcileResponse>('/api/v1/runtime/reconcile', {
+      method: 'POST',
+    })
+  },
+
+  async dispatchRuntimeUpgrade(
+    target: 'all' | 'claude' | 'agy' = 'all',
+  ): Promise<RuntimeDispatchUpgradeResponse> {
+    if (isDemoMode()) {
+      return {
+        ok: true,
+        queued: true,
+        id: 'demo-rt-upgrade-1',
+        target,
+        command: target === 'all' ? '%runtime-upgrade' : `%runtime-upgrade ${target}`,
+        message: '已向 Moss 派发 %runtime-upgrade 指令。',
+      }
+    }
+    return requestJson<RuntimeDispatchUpgradeResponse>('/api/v1/runtime/dispatch-upgrade', {
+      method: 'POST',
+      body: { target },
     })
   },
 

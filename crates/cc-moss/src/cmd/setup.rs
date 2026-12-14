@@ -221,6 +221,60 @@ fn run_reconcile(opts: Options) -> Result<()> {
     Ok(())
 }
 
+/// Quiet in-process idempotent reconciliation for Web Console & background Watch.
+/// Returns the list of paths/actions updated.
+pub fn reconcile_quiet() -> Result<Vec<String>> {
+    let opts = Options {
+        dry_run: false,
+        yes: true,
+        uninstall: false,
+        agent: SetupAgent::All,
+        settings: None,
+        zshrc: None,
+        no_skills: false,
+        skills_only: false,
+        reconcile: true,
+        quiet: true,
+    };
+    let mut changes = Vec::new();
+    let mut updated = Vec::new();
+    if let Ok(path) = settings_path(None) {
+        if path.exists() {
+            if let Some(c) = settings_change(&opts)? {
+                updated.push(c.path.display().to_string());
+                changes.push(c);
+            }
+        }
+    }
+    let agy_present = super::launch::agy_bin().is_ok()
+        || agy_hooks_json::hooks_path().is_some_and(|p| p.exists());
+    if agy_present {
+        if let Some(c) = agy_hooks_change(&opts)? {
+            updated.push(c.path.display().to_string());
+            changes.push(c);
+        }
+    }
+    if let Ok((skill_changes, _)) = super::skills::install_changes(SetupAgent::All) {
+        for c in &skill_changes {
+            updated.push(c.path.display().to_string());
+        }
+        changes.extend(skill_changes);
+    }
+    if !changes.is_empty() {
+        files::apply_quiet(&changes)?;
+        settle_owned(&changes, None)?;
+    }
+    if let (Ok(place), Ok(config)) = (
+        super::alias::Place::detect(),
+        moss_core::config::Config::load(),
+    ) {
+        for line in super::alias::fix_links(&place, &config) {
+            updated.push(line);
+        }
+    }
+    Ok(updated)
+}
+
 /// Post-update hook/skill/alias reconciliation called by `cc-moss update`.
 /// Invokes `<new_exe> setup --reconcile --yes` when available, falling back to
 /// `skills::follow_update` for older binaries that predate `--reconcile`.

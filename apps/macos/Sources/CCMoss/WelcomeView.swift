@@ -34,7 +34,7 @@ struct WelcomeView: View {
     private enum Subflow: Equatable {
         case none
         case hostSetup
-        case slackSetup(initialOwnerId: String?)
+        case slackSetup(initialOwnerId: String?, returnToHost: Bool)
     }
     @State private var subflow: Subflow
     @State private var subflowForward = true
@@ -50,6 +50,8 @@ struct WelcomeView: View {
     @State private var connectProblem: String?
     @State private var selectedAgent: AgentKind
     @State private var userPickedAgent = false
+    @State private var selectedEffort: SessionEffort = .auto
+    @State private var userPickedEffort = false
     @State private var selectedMode: MossMode
     @State private var userPickedMode = false
     @State private var preventSleep = false
@@ -128,15 +130,7 @@ struct WelcomeView: View {
     }
 
     private var subflowTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-        let insertionEdge: Edge = subflowForward ? .trailing : .leading
-        let removalEdge: Edge = subflowForward ? .leading : .trailing
-        return .asymmetric(
-            insertion: .move(edge: insertionEdge).combined(with: .opacity),
-            removal: .move(edge: removalEdge).combined(with: .opacity)
-        )
+        .calmPageSlide(forward: subflowForward, distance: 24, reduceMotion: reduceMotion)
     }
 
     private var activeMood: WelcomeMood {
@@ -189,7 +183,7 @@ struct WelcomeView: View {
                     refreshToken: hostRefreshTick,
                     hostWindowProvider: { WelcomeWindow.currentWindow },
                     onOpenSlack: { ownerId in
-                        enterSubflow(.slackSetup(initialOwnerId: ownerId), forward: true)
+                        enterSubflow(.slackSetup(initialOwnerId: ownerId, returnToHost: true), forward: true)
                     },
                     onCancel: {
                         exitToWelcome()
@@ -208,18 +202,28 @@ struct WelcomeView: View {
                 .frame(width: Self.size.width, height: Self.size.height)
                 .transition(subflowTransition)
 
-            case let .slackSetup(initialOwnerId):
+            case let .slackSetup(initialOwnerId, returnToHost):
                 SlackSetupWizardView(
                     model: model,
                     initialOwnerId: initialOwnerId,
-                    embeddedBreadcrumbTitle: L.t("Host Mode", "开启主人模式"),
+                    embeddedBreadcrumbTitle: returnToHost
+                        ? L.t("Host Mode", "开启主人模式")
+                        : L.t("Welcome", "欢迎引导"),
                     wideCanvas: true,
                     hostWindowProvider: { WelcomeWindow.currentWindow },
                     onCancel: {
-                        returnToHostFromSlack(refresh: false)
+                        if returnToHost {
+                            returnToHostFromSlack(refresh: false)
+                        } else {
+                            exitToWelcome()
+                        }
                     },
                     onReady: {
-                        returnToHostFromSlack(refresh: true)
+                        if returnToHost {
+                            returnToHostFromSlack(refresh: true)
+                        } else {
+                            exitToWelcome()
+                        }
                     }
                 )
                 .frame(width: Self.size.width, height: Self.size.height)
@@ -990,6 +994,22 @@ struct WelcomeView: View {
                             .fixedSize()
                         }
                     }
+                    Divider().opacity(0.45).padding(.vertical, 2)
+                    HStack(spacing: 8) {
+                        Text(L.t("Effort", "推理强度"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Spacer(minLength: 6)
+                        SlidingPicker(
+                            selection: Binding(
+                                get: { selectedEffort.rawValue },
+                                set: { chooseEffort(SessionEffort(rawValue: $0) ?? .auto) }
+                            ),
+                            options: SessionEffort.allCases.map { ($0.rawValue, $0.label()) }
+                        )
+                    }
                 }
             }
             ChoiceCard {
@@ -1336,6 +1356,16 @@ struct WelcomeView: View {
         }
     }
 
+    private func chooseEffort(_ next: SessionEffort) {
+        userPickedEffort = true
+        selectedEffort = next
+        model.defaultEffort = next
+        guard live, let client = model.client else { return }
+        Task {
+            try? await client.setDefaultEffort(next)
+        }
+    }
+
     private func chooseMode(_ next: MossMode) {
         if next == .host, selectedMode != .host, live {
             openHostSetupWindow()
@@ -1375,9 +1405,9 @@ struct WelcomeView: View {
         }
         persistWelcomeCheckpoint(withHostSetup: next != .none)
         subflowForward = forward
-        // Single fixed window size (Raycast standard): transition cleanly in-place
-        // without resizing the NSWindow, eliminating AppKit/SwiftUI coordinate jitter.
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+        // Single fixed window size (Raycast standard): calm 24pt glide + crossfade
+        // in-place without resizing the NSWindow or sweeping a 960px frame at high speed.
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
             subflow = next
         }
     }
@@ -1424,6 +1454,11 @@ struct WelcomeView: View {
             selectedAgent = saved
             model.defaultAgent = saved
             userPickedAgent = true
+        }
+        if !userPickedEffort {
+            let loadedEffort = await client.defaultEffort()
+            selectedEffort = loadedEffort
+            model.defaultEffort = loadedEffort
         }
         if !userPickedMode {
             let loadedMode = await client.mossMode()
@@ -1686,10 +1721,7 @@ struct WelcomeView: View {
     }
 
     private func openSlackWizard() {
-        SlackSetupWindow.show(model: model) {
-            Task { await model.refreshMossStatus() }
-        }
-        close(openPanel: false)
+        enterSubflow(.slackSetup(initialOwnerId: slackOwnerId, returnToHost: false), forward: true)
     }
 
     private var primaryTitle: String {
@@ -1814,6 +1846,40 @@ struct WelcomeView: View {
 }
 
 // MARK: - Motion
+
+private struct CalmPageSlideModifier: ViewModifier {
+    let xOffset: CGFloat
+    let scale: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: xOffset)
+            .scaleEffect(scale)
+            .opacity(opacity)
+    }
+}
+
+extension AnyTransition {
+    /// Calm Raycast-grade page transition: short directional glide (24pt default) + subtle depth scale
+    /// + opacity crossfade. Avoids full-width `.move(edge:)` which sweeps a 960pt window across the
+    /// screen at high speed and reads like a harsh flash.
+    static func calmPageSlide(forward: Bool, distance: CGFloat = 24, reduceMotion: Bool = false) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        let enterOffset: CGFloat = forward ? distance : -distance
+        let exitOffset: CGFloat = forward ? -distance * 0.65 : distance * 0.65
+        return .asymmetric(
+            insertion: .modifier(
+                active: CalmPageSlideModifier(xOffset: enterOffset, scale: 0.988, opacity: 0),
+                identity: CalmPageSlideModifier(xOffset: 0, scale: 1.0, opacity: 1)
+            ),
+            removal: .modifier(
+                active: CalmPageSlideModifier(xOffset: exitOffset, scale: 0.988, opacity: 0),
+                identity: CalmPageSlideModifier(xOffset: 0, scale: 1.0, opacity: 1)
+            )
+        )
+    }
+}
 
 private extension View {
     /// Rises in from below and the side you're going, after `order` beats.

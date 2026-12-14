@@ -2474,3 +2474,71 @@ fn channel_roles_api_assigns_persists_and_enforces_invariants() {
     assert_eq!(no_owner["owner_in_channel"], false);
     assert_eq!(no_owner["channel_active"], false);
 }
+
+#[test]
+fn web_runtime_watch_snapshot_and_dispatch_upgrade_e2e() {
+    let mut tc = TestConsole::new_unstarted();
+    tc.start();
+    let (cookie, csrf) = tc.authenticate_cookie();
+
+    // 1. GET /api/v1/runtime/watch returns 4 runtimes, 5 watch modules, disk, hygiene, policy.
+    let res = tc.authed_get("/api/v1/runtime/watch", &cookie);
+    assert_eq!(res.status, 200, "watch get failed: {}", res.text());
+    let body = res.json();
+    assert_eq!(body["auto_upgrade"], "notify");
+    let runtimes = body["runtimes"].as_array().expect("runtimes array");
+    assert_eq!(runtimes.len(), 4);
+    assert!(runtimes.iter().any(|r| r["id"] == "cc-moss"));
+    assert!(runtimes.iter().any(|r| r["id"] == "claude"));
+    assert!(runtimes.iter().any(|r| r["id"] == "agy"));
+    assert!(runtimes.iter().any(|r| r["id"] == "tmux"));
+    let watches = body["watches"].as_array().expect("watches array");
+    assert_eq!(watches.len(), 5);
+    assert!(body["disk"]["total_gib"].as_f64().is_some());
+    assert!(body["hygiene"]["status"].as_str().is_some());
+
+    // 2. POST /api/v1/runtime/dispatch-upgrade rejects invalid target with 400.
+    let bad = tc.authed_mutate(
+        "POST",
+        "/api/v1/runtime/dispatch-upgrade",
+        &cookie,
+        &csrf,
+        Some(json!({ "target": "../rm -rf" })),
+    );
+    assert_eq!(bad.status, 400);
+
+    // 3. Valid dispatch enqueues to moss-kube inbox with from="web-console" (NEVER FROM_YOU).
+    let ok = tc.authed_mutate(
+        "POST",
+        "/api/v1/runtime/dispatch-upgrade",
+        &cookie,
+        &csrf,
+        Some(json!({ "target": "agy" })),
+    );
+    assert_eq!(ok.status, 202, "dispatch failed: {}", ok.text());
+    let dispatched = ok.json();
+    assert_eq!(dispatched["queued"], true);
+    assert_eq!(dispatched["command"], "%runtime-upgrade agy");
+
+    let inbox_dir = tc.moss_home().join("inbox");
+    let mut found_web_console_msg = false;
+    for entry in std::fs::read_dir(&inbox_dir).unwrap().flatten() {
+        let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        if content.contains("%runtime-upgrade") && content.contains("agy") {
+            assert!(
+                content.contains("\"from\": \"web-console\"")
+                    || content.contains("\"from\":\"web-console\""),
+                "must use from=web-console, never FROM_YOU: {content}"
+            );
+            assert!(
+                !content.contains("user-say"),
+                "must never impersonate user-say: {content}"
+            );
+            found_web_console_msg = true;
+        }
+    }
+    assert!(
+        found_web_console_msg,
+        "expected runtime-upgrade inbox entry"
+    );
+}

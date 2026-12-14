@@ -132,13 +132,7 @@ private struct HostModeSetupWindowContainer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var pushTransition: AnyTransition {
-        if reduceMotion { return .opacity }
-        let insertionEdge: Edge = showingSlack ? .trailing : .leading
-        let removalEdge: Edge = showingSlack ? .leading : .trailing
-        return .asymmetric(
-            insertion: .move(edge: insertionEdge).combined(with: .opacity),
-            removal: .move(edge: removalEdge).combined(with: .opacity)
-        )
+        .calmPageSlide(forward: showingSlack, distance: 24, reduceMotion: reduceMotion)
     }
 
     var body: some View {
@@ -168,7 +162,7 @@ private struct HostModeSetupWindowContainer: View {
                     hostWindowProvider: { HostModeSetupWindow.currentWindow },
                     onOpenSlack: { ownerId in
                         slackInitialOwnerId = ownerId
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
                             showingSlack = true
                         }
                     },
@@ -185,7 +179,7 @@ private struct HostModeSetupWindowContainer: View {
 
     private func returnToHostSetup() {
         HostModeSetupWindow.currentWindow?.level = .normal
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
             showingSlack = false
         }
     }

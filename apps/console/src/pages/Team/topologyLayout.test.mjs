@@ -5,9 +5,11 @@ import {
   buildTopologyGraph,
   channelNodeId,
   colleagueNodeId,
+  fitFleetContainerToChildren,
   makeSquadFleetId,
   NODE_DIMENSIONS,
   normalizeSquadKey,
+  pickAdaptiveGridCols,
   reconcileNodesIncremental,
   sessionNodeId,
   SLACK_AGENTS_GROUP_ID,
@@ -525,4 +527,127 @@ test('sessionStatusMeta gates attention on running status', () => {
   const liveMeta = sessionStatusMeta(runningWithAttention)
   assert.equal(liveMeta.label, '等你确认')
   assert.equal(liveMeta.live, true)
+})
+
+test('wrapped org-tree caps fan-out to 2-4 columns with zero overlaps and draggable squad frames', () => {
+  assert.equal(pickAdaptiveGridCols(1), 1)
+  assert.equal(pickAdaptiveGridCols(2), 2)
+  assert.equal(pickAdaptiveGridCols(3), 3)
+  assert.equal(pickAdaptiveGridCols(4), 4)
+  assert.equal(pickAdaptiveGridCols(5), 3)
+  assert.equal(pickAdaptiveGridCols(6), 3)
+  assert.equal(pickAdaptiveGridCols(7), 4)
+  assert.equal(pickAdaptiveGridCols(9), 3)
+  assert.equal(pickAdaptiveGridCols(10), 4)
+
+  const leader = makeSession({
+    slot_id: 'lead-1',
+    name: 'lead-1',
+    enrolled: true,
+    org_role: 'leader',
+    team_group: 'alpha-squad',
+  })
+  const workers = Array.from({ length: 5 }, (_, i) =>
+    makeSession({
+      slot_id: `w-${i + 1}`,
+      name: `w-${i + 1}`,
+      enrolled: true,
+      parent_slot_id: 'lead-1',
+      org_role: 'worker',
+      team_group: 'alpha-squad',
+    }),
+  )
+  const solo = makeSession({
+    slot_id: 'solo-1',
+    name: 'solo-1',
+    enrolled: true,
+    org_role: 'leader',
+    team_group: 'solo-space',
+  })
+
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [leader, ...workers, solo] }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+
+  const fleetId = makeSquadFleetId(normalizeSquadKey('alpha-squad'))
+  const fleet = built.nodes.find((n) => n.id === fleetId)
+  assert.ok(fleet, 'alpha-squad >= 2 gets a squad frame')
+  assert.equal(fleet.draggable, true, 'squad frame must be draggable')
+  assert.equal(fleet.dragHandle, '.moss-fleet-drag-handle')
+
+  // 5 subordinates must wrap 3+2 (compact width < 1050px, NOT ~1570px 1x5 line)
+  assert.ok(fleet.width < 1050, `expected wrapped width < 1050, got ${fleet.width}`)
+
+  // Single-session workspace stays standalone card (no squad frame)
+  const soloFleet = built.nodes.find((n) => n.id === makeSquadFleetId(normalizeSquadKey('solo-space')))
+  assert.equal(soloFleet, undefined, 'single-session workspace must stay standalone card')
+
+  // Zero overlap across all 6 session cards inside alpha-squad
+  const childCards = built.nodes.filter((n) => n.parentId === fleetId)
+  assert.equal(childCards.length, 6)
+  for (let i = 0; i < childCards.length; i++) {
+    for (let j = i + 1; j < childCards.length; j++) {
+      const a = childCards[i]
+      const b = childCards[j]
+      const overlapX =
+        a.position.x < b.position.x + NODE_DIMENSIONS.session.width &&
+        a.position.x + NODE_DIMENSIONS.session.width > b.position.x
+      const overlapY =
+        a.position.y < b.position.y + NODE_DIMENSIONS.session.height &&
+        a.position.y + NODE_DIMENSIONS.session.height > b.position.y
+      assert.equal(overlapX && overlapY, false, `overlap between ${a.id} and ${b.id}`)
+    }
+  }
+
+  // selectedSquads filter isolates only the chosen squad
+  const filtered = buildTopologyGraph({
+    data: makeTopology({ nodes: [leader, ...workers, solo] }),
+    scope: 'local',
+    activeOnly: false,
+    selectedSquads: ['solo-space'],
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  const filteredSessions = filtered.nodes.filter((n) => n.type === 'session')
+  assert.deepEqual(
+    filteredSessions.map((n) => n.id),
+    [sessionNodeId('solo-1')],
+  )
+})
+
+test('fitFleetContainerToChildren expands squad frame cleanly after dragging a child card', () => {
+  const s1 = makeSession({ slot_id: 'a1', enrolled: true, team_group: 'drag-team' })
+  const s2 = makeSession({ slot_id: 'a2', enrolled: true, team_group: 'drag-team' })
+  const built = buildTopologyGraph({
+    data: makeTopology({ nodes: [s1, s2] }),
+    scope: 'local',
+    activeOnly: false,
+    searchQuery: '',
+    enrollingSlotIds: new Set(),
+    onQuickEnroll: () => {},
+    nowMs: NOW_MS,
+  })
+  const fleetId = makeSquadFleetId('drag-team')
+  const origFleet = built.nodes.find((n) => n.id === fleetId)
+  assert.ok(origFleet)
+
+  // Simulate dragging child a2 300px further right and 180px further down
+  const dragged = built.nodes.map((n) =>
+    n.id === sessionNodeId('a2')
+      ? { ...n, position: { x: n.position.x + 300, y: n.position.y + 180 } }
+      : n,
+  )
+  const fitted = fitFleetContainerToChildren(dragged, fleetId)
+  const nextFleet = fitted.find((n) => n.id === fleetId)
+  assert.ok(nextFleet)
+  assert.ok(nextFleet.width > origFleet.width, 'container width expanded to fit dragged child')
+  assert.ok(nextFleet.height > origFleet.height, 'container height expanded to fit dragged child')
 })

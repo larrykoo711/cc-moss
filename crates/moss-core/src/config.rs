@@ -19,6 +19,7 @@ pub struct Config {
     pub multiplexer: MultiplexerConfig,
     pub ui: UiConfig,
     pub update: UpdateConfig,
+    pub runtime: RuntimeConfig,
     pub ask: AskConfig,
     pub moss: MossConfig,
     pub host: HostConfig,
@@ -141,6 +142,60 @@ pub struct UpdateConfig {
 impl Default for UpdateConfig {
     fn default() -> Self {
         UpdateConfig { check: true }
+    }
+}
+
+/// `[runtime] auto_upgrade`: policy for managed CLI (`claude` / `agy`) upgrades.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeAutoUpgradeMode {
+    /// Proactively detect upstream updates and notify Owner in Slack (default).
+    #[default]
+    Notify,
+    /// Automatically upgrade inside `maintenance_window` ONLY when 0 sessions are busy
+    /// and 0 sessions hold active in-memory cron jobs (`active_tasks.cron == 0`).
+    Window,
+    /// Manual only (`cc-moss runtime upgrade` / `%runtime-upgrade`).
+    Off,
+}
+
+impl RuntimeAutoUpgradeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Window => "window",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// `[runtime]`: runtime binary governance (`claude` / `agy` / `tmux`) and watch thresholds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// `notify` (default), `window` (semi-auto maintenance window), or `off`.
+    pub auto_upgrade: RuntimeAutoUpgradeMode,
+    /// Local `HH:MM-HH:MM` maintenance window used when `auto_upgrade = "window"`
+    /// (default `"03:00-05:00"`).
+    pub maintenance_window: Option<String>,
+    /// When true, injects `DISABLE_AUTOUPDATER=1` into managed Claude Code spawns
+    /// so `cc-moss` controls upgrade timing and prevents surprise `.old -> unlinked` drift.
+    pub disable_claude_autoupdater: bool,
+    /// Root disk free-space warning threshold in GiB (default 15 GiB).
+    pub disk_warn_gib: u64,
+    /// Root disk free-space urgent threshold in GiB (default 8 GiB).
+    pub disk_urgent_gib: u64,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            auto_upgrade: RuntimeAutoUpgradeMode::Notify,
+            maintenance_window: Some("03:00-05:00".to_string()),
+            disable_claude_autoupdater: false,
+            disk_warn_gib: 15,
+            disk_urgent_gib: 8,
+        }
     }
 }
 
@@ -370,15 +425,32 @@ pub struct RestoreConfig {
 pub struct SessionsConfig {
     /// Default agent for `cc-moss new` when `--agent` is omitted.
     pub default_agent: AgentKind,
+    /// Optional default reasoning effort for new sessions (`auto` | `low` | `medium` | `high` | `xhigh` | `max`).
+    /// `"auto"` / `None` omits `--effort` and inherits the agent's own default.
+    #[serde(deserialize_with = "opt_non_empty_string")]
+    pub default_effort: Option<String>,
     /// Archive sessions that are not running and were last active this
     /// many days ago, at the daemon's daily tidy-up; 0 never does.
     pub archive_after_days: u32,
+}
+
+impl SessionsConfig {
+    /// Resolved `--effort` CLI value for `cc-moss new`, or `None` when set to `"auto"` / unset.
+    pub fn resolved_default_effort(&self) -> Option<&str> {
+        let raw = self.default_effort.as_deref()?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(raw)
+        }
+    }
 }
 
 impl Default for SessionsConfig {
     fn default() -> Self {
         SessionsConfig {
             default_agent: AgentKind::Claude,
+            default_effort: None,
             archive_after_days: crate::archive::DEFAULT_AFTER_DAYS,
         }
     }
@@ -765,6 +837,7 @@ pub const KEYS: &[&str] = &[
     "host.auto_restore_on_boot",
     "host.auto_restore_limit",
     "sessions.default_agent",
+    "sessions.default_effort",
     "sessions.archive_after_days",
     "slack.enabled",
     "slack.owner_user_id",
@@ -804,6 +877,9 @@ pub const PERMISSION_MODES: &[&str] = &["bypass", "default"];
 
 /// What `sessions.default_agent` / `moss.backend` may be set to.
 pub const AGENTS: &[&str] = &["claude", "agy"];
+
+/// What `sessions.default_effort` may be set to.
+pub const SESSION_EFFORTS: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
 
 /// What `moss.mode` may be set to.
 pub const MOSS_MODES: &[&str] = &["steward", "host"];
@@ -1077,6 +1153,7 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         "ui.language" => LANGUAGES,
         "claude.permission_mode" | "agy.permission_mode" => PERMISSION_MODES,
         "sessions.default_agent" | "moss.backend" => AGENTS,
+        "sessions.default_effort" => SESSION_EFFORTS,
         "moss.mode" => MOSS_MODES,
         "moss.effort" => MOSS_EFFORTS,
         "restore.bypass_policy" => BYPASS_POLICIES,
@@ -1142,6 +1219,13 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "host.auto_restore_on_boot" => Ok(config.host.auto_restore_on_boot.to_string()),
         "host.auto_restore_limit" => Ok(config.host.auto_restore_limit.to_string()),
         "sessions.default_agent" => Ok(config.sessions.default_agent.as_str().into()),
+        "sessions.default_effort" => Ok(config
+            .sessions
+            .default_effort
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "auto".into())),
         "sessions.archive_after_days" => Ok(config.sessions.archive_after_days.to_string()),
         "slack.enabled" => Ok(config.slack.enabled.to_string()),
         "slack.owner_user_id" => Ok(config.slack.owner_user_id.clone().unwrap_or_default()),
@@ -1562,5 +1646,29 @@ mod tests {
         assert_eq!(inherit_cfg.moss.resolved_agy_effort(), None);
         assert_eq!(inherit_cfg.moss.resolved_agy_worker_effort(), None);
         assert_eq!(inherit_cfg.moss.resolved_model(), None);
+    }
+
+    #[test]
+    fn sessions_default_effort_validation_and_roundtrip() {
+        let def = Config::default();
+        assert_eq!(
+            get_setting(&def, "sessions.default_effort"),
+            Ok("auto".into())
+        );
+        assert_eq!(def.sessions.resolved_default_effort(), None);
+
+        assert_eq!(
+            check_setting("sessions.default_effort", "HIGH"),
+            Ok("high".into())
+        );
+        assert!(check_setting("sessions.default_effort", "turbo").is_err());
+
+        let text = set_in_text("", "sessions.default_effort", "xhigh").unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.sessions.resolved_default_effort(), Some("xhigh"));
+        assert_eq!(
+            get_setting(&parsed, "sessions.default_effort"),
+            Ok("xhigh".into())
+        );
     }
 }

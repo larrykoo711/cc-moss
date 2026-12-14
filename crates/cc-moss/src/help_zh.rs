@@ -956,6 +956,44 @@ const TEXT: &[(&str, &str, &str)] = &[
         "机器可读的输出（schema 1）；需配合 --yes 或 --dry-run",
     ),
     (
+        "runtime",
+        "",
+        "检查并安全升级受托管代理运行时（claude、agy、tmux）及环境健康状态",
+    ),
+    (
+        "runtime check",
+        "",
+        "检查运行时版本、会话漂移、磁盘空间与环境卫生状态",
+    ),
+    (
+        "runtime check",
+        "refresh",
+        "同时查询上游仓库/Homebrew 获取最新可用版本",
+    ),
+    ("runtime check", "json", "机器可读的输出（schema 1）"),
+    (
+        "runtime upgrade",
+        "",
+        "安全升级 claude/agy、校验 codesign 并按需滚动重启空闲会话（自动跳过含内存 cron 会话）",
+    ),
+    (
+        "runtime upgrade",
+        "target",
+        "要升级的目标运行时：all（默认）、claude 或 agy",
+    ),
+    (
+        "runtime upgrade",
+        "restart_idle",
+        "验证升级通过后自动重启空闲旧版会话（跳过含内存 cron 会话）",
+    ),
+    ("runtime upgrade", "dry_run", "仅预演升级计划，不实际执行"),
+    (
+        "runtime upgrade",
+        "yes",
+        "不询问直接执行（配合 --json 且未指定 --dry-run 时必填）",
+    ),
+    ("runtime upgrade", "json", "机器可读的输出（schema 1）"),
+    (
         "skill status",
         "",
         "查看各代理目标的 `cc-moss-toolkit` 技能五态（current|outdated|missing|foreign|unsupported）",

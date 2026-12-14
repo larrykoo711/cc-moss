@@ -8,6 +8,7 @@ public struct MossBlocked: Equatable, Sendable {
         case bypassWarning = "bypass_warning"
         case login
         case trustFolder = "trust_folder"
+        case onboarding
         case unknownDialog = "unknown_dialog"
     }
 
@@ -54,6 +55,11 @@ extension MossStatus {
             (t("\(name) asks whether to trust Moss's folder", "\(name) 在问要不要信任 Moss 的文件夹"),
              t("Open its window and pick Yes, I trust this folder.", "打开它的窗口，选 Yes, I trust this folder。") + after,
              t("Open Moss's window", "打开 Moss 的窗口"))
+        case .onboarding:
+            (t("Finish \(name)'s first-time welcome setup", "需要先完成 \(name) 的首次欢迎配置"),
+             t("Moss is waiting on \(name)'s initial setup wizard in its terminal. Open Terminal to complete it once.",
+               "Moss 当前停在 \(name) 的首次欢迎/引导界面，无法自动跳过。点击打开终端完成一次配置即可。") + after,
+             t("Open in Terminal", "打开终端完成配置"))
         case .unknownDialog:
             (t("Moss stopped on a question in its window", "Moss 停在它窗口里的一个问题上"),
              t("Open its window to see what it's asking.", "打开它的窗口，看看它在问什么。") + after,

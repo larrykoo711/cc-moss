@@ -127,6 +127,7 @@ mod setting {
                 "host.auto_restore_on_boot",
                 "host.auto_restore_limit",
                 "sessions.default_agent",
+                "sessions.default_effort",
                 "sessions.archive_after_days",
                 "slack.enabled",
                 "slack.owner_user_id",

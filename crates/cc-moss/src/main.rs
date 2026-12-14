@@ -481,6 +481,11 @@ enum Command {
         #[command(subcommand)]
         action: HostCommand,
     },
+    /// Inspect and safely upgrade managed agent runtimes (`claude`, `agy`, `tmux`) and environment health.
+    Runtime {
+        #[command(subcommand)]
+        action: RuntimeCommand,
+    },
     /// Entry point for agent hooks. Always exits 0.
     #[command(hide = true)]
     Hook {
@@ -1126,6 +1131,37 @@ enum GrantCommand {
         /// Revoke all active grants for this slot (mutually exclusive with --grant-id).
         #[arg(long, conflicts_with = "grant_id")]
         all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RuntimeCommand {
+    /// Inspect installed runtime versions, drift, disk space, and environment hygiene.
+    Check {
+        /// Also query upstream registries/Homebrew for newer runtime versions.
+        #[arg(long)]
+        refresh: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely upgrade `claude` and/or `agy`, verify codesign, and optionally recycle idle sessions (skipping active crons).
+    Upgrade {
+        /// Which runtime to upgrade: all (default), claude, or agy.
+        #[arg(value_enum, default_value_t = cmd::runtime::RuntimeTarget::All)]
+        target: cmd::runtime::RuntimeTarget,
+        /// After verified upgrade, recycle idle stale-binary sessions (automatically skips sessions with active crons).
+        #[arg(long)]
+        restart_idle: bool,
+        /// Show what would be upgraded without executing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without asking (required with --json unless --dry-run is set).
+        #[arg(long)]
+        yes: bool,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2536,6 +2572,24 @@ fn main() -> std::process::ExitCode {
             HostCommand::Check { json } => cmd::host::check(json),
             HostCommand::Tune { print } => cmd::host::tune(print),
         }),
+        Command::Runtime { action } => report(cmd::runtime::run_cli(match action {
+            RuntimeCommand::Check { refresh, json } => {
+                cmd::runtime::RuntimeAction::Check { json, refresh }
+            }
+            RuntimeCommand::Upgrade {
+                target,
+                restart_idle,
+                dry_run,
+                yes,
+                json,
+            } => cmd::runtime::RuntimeAction::Upgrade {
+                target,
+                restart_idle,
+                dry_run,
+                yes,
+                json,
+            },
+        })),
         Command::Note {
             name,
             goal,

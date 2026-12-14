@@ -586,6 +586,9 @@ pub enum PercentCommand {
     /// `%skills-upgrade [skill|repo]` / `%skill-upgrade [skill|repo]`: ask `moss-kube` to
     /// inspect updatable/drifted skills, security-audit diffs, and safely upgrade them.
     SkillsUpgrade(String),
+    /// `%runtime-upgrade [claude|agy|all]` / `%upgrade-runtime [target]`: ask `moss-kube`
+    /// to check runtime versions, verify codesign, upgrade safely, and recycle idle sessions.
+    RuntimeUpgrade(String),
 }
 
 impl PercentCommand {
@@ -619,6 +622,9 @@ impl PercentCommand {
             "skills-upgrade" | "skill-upgrade" | "upgrade-skills" => {
                 Some(PercentCommand::SkillsUpgrade(raw_rest.to_string()))
             }
+            "runtime-upgrade" | "upgrade-runtime" => {
+                Some(PercentCommand::RuntimeUpgrade(raw_rest.to_string()))
+            }
             _ => None,
         }
     }
@@ -651,6 +657,7 @@ impl PercentCommand {
                 | PercentCommand::Brief
                 | PercentCommand::Check(_)
                 | PercentCommand::SkillsUpgrade(_)
+                | PercentCommand::RuntimeUpgrade(_)
         )
     }
 }
@@ -1073,6 +1080,17 @@ mod tests {
         assert!(PercentCommand::SkillsUpgrade(String::new()).is_owner_only());
         assert!(!PercentCommand::SkillsUpgrade(String::new()).is_fast_path());
         assert!(PercentCommand::SkillsUpgrade(String::new()).has_sensitive_output());
+        assert_eq!(
+            PercentCommand::parse("%runtime-upgrade"),
+            Some(PercentCommand::RuntimeUpgrade(String::new()))
+        );
+        assert_eq!(
+            PercentCommand::parse("％runtime-upgrade agy"),
+            Some(PercentCommand::RuntimeUpgrade("agy".into()))
+        );
+        assert!(PercentCommand::RuntimeUpgrade(String::new()).is_owner_only());
+        assert!(!PercentCommand::RuntimeUpgrade(String::new()).is_fast_path());
+        assert!(PercentCommand::RuntimeUpgrade(String::new()).has_sensitive_output());
         assert_eq!(
             PercentCommand::parse("%check api-gateway"),
             Some(PercentCommand::Check("api-gateway".into()))

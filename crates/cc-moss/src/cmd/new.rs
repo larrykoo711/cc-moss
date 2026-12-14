@@ -1310,6 +1310,12 @@ fn spawn_session_inner(
 const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 
 #[allow(clippy::too_many_arguments)]
+fn has_effort_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--effort" || a.starts_with("--effort="))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_agent_args(
     argv: &mut Vec<String>,
     agent: AgentKind,
@@ -1320,6 +1326,7 @@ fn append_agent_args(
     config: &Config,
     args: &NewArgs,
 ) {
+    let default_effort = config.sessions.resolved_default_effort();
     match agent {
         AgentKind::Claude => {
             argv.extend([
@@ -1330,6 +1337,14 @@ fn append_agent_args(
             ]);
             if bypass {
                 argv.push(BYPASS_FLAG.into());
+            }
+            if let Some(effort) = default_effort {
+                if !has_effort_flag(&config.claude.default_args)
+                    && !has_effort_flag(&args.claude_args)
+                {
+                    argv.push("--effort".into());
+                    argv.push(effort.to_string());
+                }
             }
             if args.safe {
                 argv.extend(without_permissions(&config.claude.default_args));
@@ -1342,6 +1357,13 @@ fn append_agent_args(
             argv.push(bin.to_string());
             if bypass {
                 argv.push(BYPASS_FLAG.into());
+            }
+            if let Some(effort) = default_effort {
+                if !has_effort_flag(&config.agy.default_args) && !has_effort_flag(&args.claude_args)
+                {
+                    argv.push("--effort".into());
+                    argv.push(effort.to_string());
+                }
             }
             if args.safe {
                 argv.extend(without_permissions(&config.agy.default_args));

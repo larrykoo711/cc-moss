@@ -4,6 +4,7 @@ import '../../styles/react-flow-theme.css'
 import {
   RiCloseLine,
   RiFocus3Line,
+  RiFolder3Line,
   RiGroupLine,
   RiHashtag,
   RiLayoutGridLine,
@@ -27,18 +28,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   AdaptiveTabSwitch,
+  FacetedFilter,
   HeaderSearch,
   MossTooltip,
   StatusPill,
   useComposedInput,
   type AdaptiveTabItem,
+  type FacetedFilterOption,
 } from '../../components/larry-ui'
 import type { TeamTopologyResponse } from '../../lib/types'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { NodeInspectorDrawer } from './NodeInspectorDrawer'
 import {
   buildTopologyGraph,
+  fitFleetContainerToChildren,
   isSessionRecentlyActive,
+  normalizeSquadKey,
   reconcileEdgesIncremental,
   reconcileNodesIncremental,
   type TopologyNode,
@@ -172,6 +177,11 @@ function OrgTopologyCanvasInner({
     false,
     { validate: isBoolean },
   )
+  const [squadFilter, setSquadFilter] = usePersistedState<string>(
+    'team.topology.squadFilter',
+    'all',
+    { validate: (v): v is string => typeof v === 'string' && v.length > 0 },
+  )
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
@@ -186,6 +196,41 @@ function OrgTopologyCanvasInner({
     [onEnroll],
   )
 
+  const squadOptions: readonly FacetedFilterOption<string>[] = useMemo(() => {
+    const defaultLabel = `${data.moss_kube.name || 'moss-kube'} 直属`
+    const counts = new Map<string, { label: string; count: number }>()
+    for (const s of data.nodes) {
+      if (!s.enrolled) continue
+      const label = s.team_group?.trim() || defaultLabel
+      const key = normalizeSquadKey(label)
+      const prev = counts.get(key)
+      if (prev) prev.count += 1
+      else counts.set(key, { label, count: 1 })
+    }
+    const sorted = [...counts.entries()].sort((a, b) => {
+      if (b[1].count !== a[1].count) return b[1].count - a[1].count
+      return a[0].localeCompare(b[0])
+    })
+    return [
+      { value: 'all', label: '全部编队', count: data.stats.managed },
+      ...sorted.map(([key, info]) => ({
+        value: key,
+        label: info.count >= 2 ? `${info.label} 编队` : info.label,
+        count: info.count,
+      })),
+    ]
+  }, [data.nodes, data.moss_kube.name, data.stats.managed])
+
+  const effectiveSquadFilter = useMemo(
+    () => (squadOptions.some((o) => o.value === squadFilter) ? squadFilter : 'all'),
+    [squadOptions, squadFilter],
+  )
+
+  const selectedSquads = useMemo(
+    () => (effectiveSquadFilter === 'all' ? undefined : [effectiveSquadFilter]),
+    [effectiveSquadFilter],
+  )
+
   const built = useMemo(
     () =>
       buildTopologyGraph({
@@ -194,11 +239,22 @@ function OrgTopologyCanvasInner({
         activeOnly,
         showSlackTopics,
         showColleagues,
+        selectedSquads,
         searchQuery,
         enrollingSlotIds,
         onQuickEnroll: handleQuickEnroll,
       }),
-    [data, scope, activeOnly, showSlackTopics, showColleagues, searchQuery, enrollingSlotIds, handleQuickEnroll],
+    [
+      data,
+      scope,
+      activeOnly,
+      showSlackTopics,
+      showColleagues,
+      selectedSquads,
+      searchQuery,
+      enrollingSlotIds,
+      handleQuickEnroll,
+    ],
   )
 
   const followedColleagueCount = useMemo(
@@ -211,6 +267,7 @@ function OrgTopologyCanvasInner({
     !activeOnly ||
     !showSlackTopics ||
     showColleagues ||
+    effectiveSquadFilter !== 'all' ||
     searchQuery.trim() !== '' ||
     searchInput.draft.trim() !== ''
 
@@ -219,9 +276,10 @@ function OrgTopologyCanvasInner({
     setActiveOnly(true)
     setShowSlackTopics(true)
     setShowColleagues(false)
+    setSquadFilter('all')
     searchInput.clear()
     setSearchQuery('')
-  }, [setScope, setActiveOnly, setShowSlackTopics, setShowColleagues, searchInput])
+  }, [setScope, setActiveOnly, setShowSlackTopics, setShowColleagues, setSquadFilter, searchInput])
 
   const handleToggleSlackTopics = useCallback(() => {
     if (scope === 'local') {
@@ -294,7 +352,7 @@ function OrgTopologyCanvasInner({
 
   // Smooth fit ONLY when the user explicitly toggles scope / activeOnly / Slack layer filter (NOT on SSE/auto-refresh!)
   // Wait for React Flow nodesInitialized + next frame so newly un-hidden sessions/groups are measured first.
-  const filterKey = `${scope}:${activeOnly}:${showSlackTopics}:${showColleagues}`
+  const filterKey = `${scope}:${activeOnly}:${showSlackTopics}:${showColleagues}:${effectiveSquadFilter}`
   const prevFilterKeyRef = useRef(filterKey)
   const pendingFilterFitRef = useRef(false)
   useEffect(() => {
@@ -405,8 +463,24 @@ function OrgTopologyCanvasInner({
             </button>
           </MossTooltip>
 
-          {/* Compact Icon-Only Slack Layer Toggles (Lit / Dim) */}
+          {/* Compact Icon-Only Layer & Squad Filters (Lit / Dim) */}
           <div className="flex shrink-0 items-center gap-1">
+            {squadOptions.length > 1 && (
+              <FacetedFilter
+                compact="lit"
+                align="start"
+                label="项目编队筛选"
+                value={effectiveSquadFilter}
+                allValue="all"
+                onChange={(next) => {
+                  if (scope === 'slack' && next !== 'all') setScope('all')
+                  setSquadFilter(next)
+                }}
+                options={squadOptions}
+                icon={<RiFolder3Line className="size-3.5 shrink-0" aria-hidden="true" />}
+              />
+            )}
+
             <MossTooltip
               content={
                 showSlackTopics && scope !== 'local'
@@ -599,6 +673,11 @@ function OrgTopologyCanvasInner({
             nodeTypes={TOPOLOGY_NODE_TYPES}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
+            onNodeDragStop={(_event, node) => {
+              if (node.parentId && node.parentId.startsWith('direct-fleet:')) {
+                setNodes((prev) => fitFleetContainerToChildren(prev, node.parentId!))
+              }
+            }}
             onNodeClick={(_event, node) => setSelectedNodeId(node.id)}
             onPaneClick={() => setSelectedNodeId(null)}
             nodesDraggable

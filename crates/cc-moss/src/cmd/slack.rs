@@ -5728,6 +5728,33 @@ pub(crate) fn build_skills_upgrade_prompt(
     )
 }
 
+/// Shared structured prompt builder for `%runtime-upgrade` (invoked both from Slack
+/// `%runtime-upgrade` and Web Console `POST /api/v1/runtime/dispatch-upgrade`).
+pub(crate) fn build_runtime_upgrade_prompt(
+    origin: &str,
+    target_filter: Option<&str>,
+    summary_lines: &[String],
+) -> String {
+    let scope_desc = match target_filter {
+        Some(t) if !t.trim().is_empty() => format!("指定目标：`{}`", t.trim()),
+        _ => "范围：全部检测到需要升级或存在旧版会话的运行时（claude / agy）".to_string(),
+    };
+    let manifest = if summary_lines.is_empty() {
+        "请先运行 `cc-moss runtime check --refresh --json` 核查当前本机 `claude` / `agy` / `tmux` 版本、旧版会话与含内存 cron 受保护会话。".to_string()
+    } else {
+        format!("当前控制台采集的运行时状态：\n{}", summary_lines.join("\n"))
+    };
+    format!(
+        "[{origin} %runtime-upgrade 运行时受控升级]\n\
+         Owner 触发了运行时安全升级指令（{scope_desc}）。请严格按以下规范执行，并在 Slack 私信汇报简洁结果：\n\
+         1. 预检：`cc-moss runtime check --refresh --json` 核对当前版本、目标版本与在忙/含内存 cron 会话数量。\n\
+         2. 安全升级：运行 `cc-moss runtime upgrade <target> --yes --json`（内部会自动校验 macOS codesign 与 `--version`，验签失败即刻中止）。\n\
+         3. 分级重启：仅对空闲且 `cron==0` 的旧版会话执行 `cc-moss restart --stale-binary`（绝不静默强杀正在执行回合或含内存 cron 的会话）；对含内存 cron 的会话单列清单请 Owner 确认后再点名重启。\n\
+         4. 环境对账：升级后运行 `cc-moss setup --reconcile --yes` 与 `cc-moss doctor --json` 确认 0 FAIL。\n\n\
+         {manifest}"
+    )
+}
+
 fn format_percent_help(for_owner_dm: bool) -> String {
     if for_owner_dm {
         tr!(
@@ -5742,6 +5769,7 @@ fn format_percent_help(for_owner_dm: bool) -> String {
              • `%learn <rule>` — save a durable Owner preference/rule\n\
              • `%new <dir> [task]` — launch a managed team session\n\
              • `%skills-upgrade [name]` — audit & upgrade outdated/drifted skills\n\
+             • `%runtime-upgrade [claude|agy]` — safely upgrade claude/agy & recycle idle sessions\n\
              • `%help` (`%h`) — show this guide",
             "*Moss `%` 指令速查*（同时兼容中文全角 `％`）\n\
              • `%status`（`%s`）— 本机 moss-kube 与会话状态快照（秒回）\n\
@@ -5754,6 +5782,7 @@ fn format_percent_help(for_owner_dm: bool) -> String {
              • `%learn <规矩/偏好>` — 沉淀长期工作偏好与约束\n\
              • `%new <目录> [任务]` — 按组织规范派发新子会话\n\
              • `%skills-upgrade [技能名]` — 智能核查、安全预检并升级过期/漂移技能\n\
+             • `%runtime-upgrade [claude|agy]` — 安全升级运行时并滚动重启空闲会话（保护内存 cron）\n\
              • `%help`（`%h`）— 显示本说明"
         )
         .to_string()
@@ -6112,6 +6141,24 @@ fn handle_percent_command(
                 format!("%skills-upgrade {trimmed}")
             };
             let prompt = build_skills_upgrade_prompt(
+                "Slack",
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                },
+                &[],
+            );
+            (summary, prompt)
+        }
+        PercentCommand::RuntimeUpgrade(ref target) => {
+            let trimmed = target.trim();
+            let summary = if trimmed.is_empty() {
+                "%runtime-upgrade".to_string()
+            } else {
+                format!("%runtime-upgrade {trimmed}")
+            };
+            let prompt = build_runtime_upgrade_prompt(
                 "Slack",
                 if trimmed.is_empty() {
                     None

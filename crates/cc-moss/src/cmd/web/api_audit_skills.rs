@@ -1785,16 +1785,18 @@ pub fn handle_skills_sync_builtin(ctx: &WebContext) -> WebResponse {
     }))
 }
 
-/// `POST /api/v1/skills/check-updates`
+/// Read-only upstream HEAD refresh for third-party skills tracked in
+/// `~/.agents/.skill-lock.json`, caching results under
+/// `<state_dir>/daemon/skill-updates-cache.json`.
 ///
-/// Strictly read-only upstream HEAD lookup for third-party skills tracked in
-/// `~/.agents/.skill-lock.json` via `git ls-remote -- <github_url> HEAD`,
-/// caching results under `<state_dir>/daemon/skill-updates-cache.json`.
-pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
+/// Shared by `POST /api/v1/skills/check-updates` and the daemon's 24h Watch.
+/// Returns `Some((unique_repos_len, checked_repos, failed_repos, checked_at))`
+/// or `None` when `HOME` is unavailable.
+pub fn refresh_skill_updates_cache_for_state(
+    state_dir: &Path,
+) -> Option<(usize, usize, usize, String)> {
     let checked_at = rfc3339(now_ms());
-    let Ok(user_home) = global_skills::home_dir() else {
-        return ctx.json_error(500, "home_unavailable", "HOME is not set");
-    };
+    let user_home = global_skills::home_dir().ok()?;
     let lockfile = read_skill_lockfile(&user_home);
 
     // Collect deduplicated valid GitHub repos (capped at 32 repos per check).
@@ -1813,7 +1815,7 @@ pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
     }
     unique_repos.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut existing = read_skill_updates_cache(&ctx.state_dir).repos;
+    let mut existing = read_skill_updates_cache(state_dir).repos;
     let mut checked_repos = 0usize;
     let mut failed_repos = 0usize;
 
@@ -1851,10 +1853,25 @@ pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
         "checked_at": checked_at,
         "repos": repos_obj,
     });
-    let cache_path = skill_updates_cache_path(&ctx.state_dir);
+    let cache_path = skill_updates_cache_path(state_dir);
     if let Ok(bytes) = serde_json::to_vec_pretty(&cache_payload) {
         let _ = crate::cmd::files::write_atomically(&cache_path, &bytes);
     }
+
+    Some((unique_repos.len(), checked_repos, failed_repos, checked_at))
+}
+
+/// `POST /api/v1/skills/check-updates`
+///
+/// Strictly read-only upstream HEAD lookup for third-party skills tracked in
+/// `~/.agents/.skill-lock.json` via `git ls-remote -- <github_url> HEAD`,
+/// caching results under `<state_dir>/daemon/skill-updates-cache.json`.
+pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
+    let Some((unique_repos_len, checked_repos, failed_repos, checked_at)) =
+        refresh_skill_updates_cache_for_state(&ctx.state_dir)
+    else {
+        return ctx.json_error(500, "home_unavailable", "HOME is not set");
+    };
 
     let all_after = scan_all_skills(ctx);
     let updates_available = all_after.iter().filter(|s| s.update_available).count();
@@ -1863,7 +1880,7 @@ pub fn handle_skills_check_updates(ctx: &WebContext) -> WebResponse {
         .filter(|s| s.consistency_status.as_deref() == Some("version_drift"))
         .count();
 
-    let message = if unique_repos.is_empty() {
+    let message = if unique_repos_len == 0 {
         if updates_available > 0 {
             format!(
                 "未检测到第三方锁文件；发现 {} 项内置技能可更新。",

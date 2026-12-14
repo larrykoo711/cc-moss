@@ -303,12 +303,6 @@ private struct MossCard: View {
                 }
             }
             permissionModeRow
-            CardRow(title: L.t("Talk to Moss", "和 Moss 聊聊"),
-                    detail: L.t("Ask it something, or try a quick action.", "问它点什么，或者试试快捷动作。")) {
-                SoftButton(title: L.t("Open", "打开"), icon: "bubble.left.and.text.bubble.right") {
-                    if demo == nil { AppDelegate.show(.moss) }
-                }
-            }
             CardRow(title: L.t("Moss's folder", "Moss 的文件夹"),
                     detail: folderDetail,
                     divider: false) {

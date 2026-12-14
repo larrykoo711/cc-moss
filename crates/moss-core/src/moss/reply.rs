@@ -644,6 +644,9 @@ pub enum Dialog {
     /// The folder-trust question, still there after the daemon's window
     /// to answer it ([`trust_dialog`]).
     TrustFolder,
+    /// First-run welcome / theme / setup wizard (AGY or Claude Code) shown
+    /// before the prompt input box is available.
+    Onboarding,
     /// Any other choice in its place.
     Unknown,
 }
@@ -655,6 +658,7 @@ impl Dialog {
             Dialog::BypassWarning => "bypass_warning",
             Dialog::Login => "login",
             Dialog::TrustFolder => "trust_folder",
+            Dialog::Onboarding => "onboarding",
             Dialog::Unknown => "unknown_dialog",
         }
     }
@@ -690,11 +694,42 @@ pub fn blocking_dialog(screen: &str) -> Option<Dialog> {
     if text.contains("Bypass Permissions mode") && text.contains("Yes, I accept") {
         return Some(Dialog::BypassWarning);
     }
-    if text.contains("Select login method") || text.contains("Paste code here") {
+    let lower = text.to_lowercase();
+    if text.contains("Select login method")
+        || text.contains("Paste code here")
+        || lower.contains("sign in with google")
+        || lower.contains("sign in to ")
+        || lower.contains("enter authorization code")
+        || lower.contains("opening browser")
+        || lower.contains("login required")
+        || lower.contains("please log in")
+        || lower.contains("authenticate with")
+    {
         return Some(Dialog::Login);
     }
+    if lower.contains("welcome to antigravity")
+        || lower.contains("welcome to gemini")
+        || lower.contains("welcome to claude")
+        || lower.contains("choose the text style")
+        || lower.contains("choose your theme")
+        || lower.contains("select a theme")
+        || lower.contains("select theme")
+        || lower.contains("first-time setup")
+        || lower.contains("initial setup")
+        || lower.contains("let's get you set up")
+        || lower.contains("terms of service")
+        || lower.contains("privacy notice")
+        || lower.contains("press enter to continue")
+        || (lower.contains("get started") && (lower.contains("enter") || lower.contains("select")))
+    {
+        return Some(Dialog::Onboarding);
+    }
     let choice = bottom.iter().any(|l| inbox::prompt_line(l));
-    (choice && text.contains("Enter to confirm")).then_some(Dialog::Unknown)
+    (choice
+        && (text.contains("Enter to confirm")
+            || lower.contains("press enter")
+            || lower.contains("to select")))
+    .then_some(Dialog::Unknown)
 }
 
 /// Claude Code or Antigravity working on a turn.
@@ -1613,5 +1648,18 @@ mod tests {
             matches!(verdict, Verdict::Received(ref why) if why.starts_with(BACKEND_ERROR_PREFIX) && why.contains("NOT_FOUND")),
             "expected fast backend error verdict within 6s, got: {verdict:?}"
         );
+    }
+
+    #[test]
+    fn blocking_dialog_detects_agy_first_run_onboarding_and_google_login() {
+        let agy_welcome = "Welcome to Antigravity CLI\nLet's get you set up.\nChoose your theme:\n❯ Dark\n  Light\nPress Enter to continue\n";
+        assert_eq!(blocking_dialog(agy_welcome), Some(Dialog::Onboarding));
+        assert_eq!(Dialog::Onboarding.as_str(), "onboarding");
+
+        let agy_login = "Antigravity\nSign in with Google to continue\nOpening browser...\n";
+        assert_eq!(blocking_dialog(agy_login), Some(Dialog::Login));
+
+        let ready = "──────────────────────────────\n> \n──────────────────────────────\n";
+        assert_eq!(blocking_dialog(ready), None);
     }
 }

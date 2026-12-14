@@ -463,6 +463,11 @@ impl Talk {
         self.tick_pane(&mut pane, backend, now, now_ms, log);
     }
 
+    /// True while a pasted message is actively awaiting a reply from Moss.
+    pub fn is_waiting_reply(&self) -> bool {
+        self.claim.is_some()
+    }
+
     fn tick_pane(
         &mut self,
         pane: &mut dyn Pane,
@@ -581,6 +586,17 @@ impl Talk {
         // Claude Moss waits for its boot transcript; AGY Moss has no boot turn
         // and creates its conversation transcript on the first message.
         if !ready_to_send_for(backend, self.transcript.as_deref(), turn) {
+            return;
+        }
+        // Never paste a user message into a first-run onboarding/login/bypass dialog:
+        // hold it safely in inbox so `watch_screen` marks Moss blocked and auto-delivers
+        // as soon as the user finishes setup in Moss's terminal.
+        if pane
+            .screen()
+            .ok()
+            .and_then(|s| reply::blocking_dialog(&s))
+            .is_some()
+        {
             return;
         }
         // A silent memoryFlush or slash command at the head of the queue.

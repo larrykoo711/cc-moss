@@ -4,6 +4,7 @@ import {
   RiEqualizerLine,
   RiFolderOpenLine,
   RiKanbanView2,
+  RiRadarLine,
   RiShieldCheckLine,
   RiSparkling2Line,
   RiTeamLine,
@@ -43,9 +44,10 @@ import { OverviewPage } from './pages/Overview/OverviewPage'
 import { SkillsPage } from './pages/Skills/SkillsPage'
 import { TeamPage, type TeamTab } from './pages/Team/TeamPage'
 import { TodosPage, type TodosSubView } from './pages/Todos/TodosPage'
+import { WatchPage } from './pages/Watch/WatchPage'
 
 interface ParsedRoute {
-  path: '/' | '/todos' | '/knowledge' | '/team' | '/audit' | '/skills'
+  path: '/' | '/todos' | '/knowledge' | '/team' | '/audit' | '/skills' | '/watch'
   search: string
 }
 
@@ -56,6 +58,7 @@ const VALID_PATHS = new Set<ParsedRoute['path']>([
   '/team',
   '/audit',
   '/skills',
+  '/watch',
 ])
 
 function parseLocationHref(raw: string): ParsedRoute {
@@ -93,6 +96,7 @@ const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
   '/team': '团队',
   '/audit': '审计',
   '/skills': '技能',
+  '/watch': '巡检',
 }
 
 const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
@@ -102,6 +106,7 @@ const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
   '/team': '团队与协作',
   '/audit': '安全审计',
   '/skills': '技能库',
+  '/watch': '运行巡检',
 }
 
 const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
@@ -111,6 +116,7 @@ const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
   '/team': 3,
   '/audit': 4,
   '/skills': 5,
+  '/watch': 6,
 }
 
 function ConsoleAppInner() {
@@ -141,6 +147,7 @@ function ConsoleAppInner() {
 
   const [activeTodosCount, setActiveTodosCount] = useState<number | null>(null)
   const [skillsCount, setSkillsCount] = useState<number | null>(null)
+  const [watchAlertCount, setWatchAlertCount] = useState<number>(0)
   const [slackPendingCount, setSlackPendingCount] = useState<number>(0)
   const [stepUpSec, setStepUpSec] = useState<number | null>(null)
   const [recoverySeq, setRecoverySeq] = useState<number>(0)
@@ -438,6 +445,13 @@ function ConsoleAppInner() {
         })
         .catch(() => {})
 
+      api
+        .getRuntimeWatch(controller.signal)
+        .then((res) => {
+          if (active && !controller.signal.aborted) setWatchAlertCount(res.alert_count)
+        })
+        .catch(() => {})
+
       if (active) {
         await loadOverview()
       }
@@ -491,10 +505,18 @@ function ConsoleAppInner() {
             badge: skillsCount !== null && skillsCount > 0 ? skillsCount : undefined,
             badgeTone: 'neutral',
           },
+          {
+            id: 'watch',
+            title: '巡检',
+            href: '/watch',
+            icon: RiRadarLine,
+            badge: watchAlertCount > 0 ? watchAlertCount : undefined,
+            badgeTone: 'amber',
+          },
         ],
       },
     ],
-    [activeTodosCount, slackPendingCount, skillsCount],
+    [activeTodosCount, slackPendingCount, skillsCount, watchAlertCount],
   )
 
   const mobileTabs: readonly MobileNavTab[] = useMemo(
@@ -811,6 +833,9 @@ function ConsoleAppInner() {
             <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
           )}
           {route.path === '/skills' && <SkillsPage onSkillsCountChange={setSkillsCount} />}
+          {route.path === '/watch' && (
+            <WatchPage botName={botName} onAlertCountChange={setWatchAlertCount} />
+          )}
         </div>
       </ConsoleShell>
 

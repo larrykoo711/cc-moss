@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::active_tasks::{self, ActiveTasks};
 use moss_core::agent::agy::AgySummarySnapshot;
-use moss_core::config::Config;
+use moss_core::config::{Config, RuntimeAutoUpgradeMode, RuntimeConfig};
 use moss_core::host::BackendKind;
 use moss_core::moss;
 use moss_core::moss::act::{append_audit, audit_path};
@@ -45,10 +45,11 @@ use moss_core::moss::orchestrator::{
 use moss_core::proactive::{
     ack_notice, enqueue_notice, has_actionable_heartbeat, is_heartbeat_ok_or_silent,
     list_pending_notices, minute_slot, new_notice_id, read_patrol_status, should_run_heartbeat,
-    write_patrol_status, CronDateTime, CronJob, CronMode, CronSchedule, CronStore,
-    PatrolAction as CorePatrolAction, PatrolConfig, PatrolEngine, PatrolStatusSnapshot,
+    write_patrol_status, write_watch_status, CronDateTime, CronJob, CronMode, CronSchedule,
+    CronStore, PatrolAction as CorePatrolAction, PatrolConfig, PatrolEngine, PatrolStatusSnapshot,
     ProactiveNotice, ProactiveNoticeKind, QuietHours, QuotaFailureSample, SemanticDedupCache,
-    SessionSnapshot, NO_AGENT_MAX_OUTPUT_BYTES, NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA,
+    SessionSnapshot, WatchModuleStatus, WatchStatusSnapshot, NO_AGENT_MAX_OUTPUT_BYTES,
+    NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
 };
 use moss_core::registry::Registry;
 use moss_core::slack::policy::sanitize_outbound;
@@ -69,6 +70,16 @@ const CRON_CHECK_EVERY: Duration = Duration::from_secs(30);
 const GRANT_PRUNE_EVERY: Duration = Duration::from_secs(300);
 /// Cadence for 0-Token runtime binary drift (`unlinked` / `outdated`) self-healing & alerting.
 const BINARY_DRIFT_EVERY: Duration = Duration::from_secs(60);
+/// Cadence for 0-Token environment hygiene (hooks / `t` alias / toolkit / TCC) watch.
+const ENV_HYGIENE_EVERY: Duration = Duration::from_secs(600);
+/// Cadence for 0-Token disk space threshold watch.
+const DISK_CHECK_EVERY: Duration = Duration::from_secs(600);
+/// Cadence for read-only upstream runtime version check & maintenance-window evaluation.
+const UPSTREAM_RUNTIME_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Cadence for daily read-only third-party skills upstream cache refresh.
+const SKILLS_CACHE_REFRESH_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Minimum interval between `watch-status.json` snapshot writes.
+const WATCH_STATUS_WRITE_EVERY: Duration = Duration::from_secs(60);
 /// Filename of the Owner-only heartbeat checklist under `<state>/moss/`.
 const HEARTBEAT_FILE: &str = "HEARTBEAT.md";
 /// Maximum bytes read from `HEARTBEAT.md`.
@@ -120,6 +131,13 @@ pub struct ProactiveRunner {
     last_cron_minute_slot: Option<i64>,
     last_grant_prune: Option<Instant>,
     last_binary_drift_tick: Option<Instant>,
+    last_env_hygiene_tick: Option<Instant>,
+    last_disk_check_tick: Option<Instant>,
+    last_upstream_runtime_tick: Option<Instant>,
+    last_skills_cache_tick: Option<Instant>,
+    last_watch_write: Option<Instant>,
+    last_env_hygiene: Option<super::runtime::EnvHygiene>,
+    last_disk_health: Option<super::runtime::DiskHealth>,
     last_heartbeat_slot: Option<i64>,
     last_event_seq: Option<i64>,
     pane_cache: HashMap<String, PaneSampleCache>,
@@ -223,6 +241,7 @@ fn worker_with_config(
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("cc-moss-proactive".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let paths = moss_core::daemon::Paths::new(&state);
             let say = |line: &str| {
@@ -273,6 +292,13 @@ impl ProactiveRunner {
             last_cron_minute_slot: None,
             last_grant_prune: None,
             last_binary_drift_tick: None,
+            last_env_hygiene_tick: None,
+            last_disk_check_tick: None,
+            last_upstream_runtime_tick: None,
+            last_skills_cache_tick: None,
+            last_watch_write: None,
+            last_env_hygiene: None,
+            last_disk_health: None,
             last_heartbeat_slot: None,
             last_event_seq: None,
             pane_cache: HashMap::new(),
@@ -353,6 +379,118 @@ impl ProactiveRunner {
         }
     }
 
+    fn persist_watch_status(
+        &mut self,
+        now: Instant,
+        now_ms: i64,
+        cfg: &Config,
+        tracked_sessions: usize,
+        say: &dyn Fn(&str),
+    ) {
+        if !self.state.is_absolute() {
+            return;
+        }
+        let due = self
+            .last_watch_write
+            .is_none_or(|prev| now.duration_since(prev) >= WATCH_STATUS_WRITE_EVERY);
+        if !due {
+            return;
+        }
+        let now_iso = rfc3339(now_ms);
+        let hygiene = self.last_env_hygiene.as_ref();
+        let disk = self.last_disk_health.as_ref();
+        let modules = vec![
+            WatchModuleStatus {
+                id: "session_lifecycle".to_string(),
+                label: "会话生命周期巡检".to_string(),
+                cadence: "5s".to_string(),
+                status: "ok".to_string(),
+                last_run_at: Some(now_iso.clone()),
+                summary: format!(
+                    "跟踪 {tracked_sessions} 个会话 · 提醒 {} 次 · 自动归档 {} 次",
+                    self.nudged_count, self.archived_count
+                ),
+                detail: Some("5s 回合完成去抖 · 5m 卡死检测 · 2h 离线自动归档".to_string()),
+            },
+            WatchModuleStatus {
+                id: "runtime_binary".to_string(),
+                label: "运行时二进制与版本巡检".to_string(),
+                cadence: "60s / 6h".to_string(),
+                status: "ok".to_string(),
+                last_run_at: Some(now_iso.clone()),
+                summary: format!(
+                    "策略：{} · 维护窗：{}",
+                    cfg.runtime.auto_upgrade.as_str(),
+                    cfg.runtime
+                        .maintenance_window
+                        .as_deref()
+                        .unwrap_or("未设置")
+                ),
+                detail: None,
+            },
+            WatchModuleStatus {
+                id: "env_hygiene".to_string(),
+                label: "环境卫生与权限巡检".to_string(),
+                cadence: "10m".to_string(),
+                status: hygiene
+                    .map(|h| h.status.clone())
+                    .unwrap_or_else(|| "ok".to_string()),
+                last_run_at: self.last_env_hygiene_tick.map(|_| now_iso.clone()),
+                summary: hygiene
+                    .map(|h| {
+                        if h.issues.is_empty() {
+                            "Hooks、t 别名、单源 skills.json 与 TCC 正常".to_string()
+                        } else {
+                            format!("发现 {} 项环境问题：{}", h.issues.len(), h.issues[0])
+                        }
+                    })
+                    .unwrap_or_else(|| "等待下次 10m 环境巡检".to_string()),
+                detail: None,
+            },
+            WatchModuleStatus {
+                id: "disk_resource".to_string(),
+                label: "磁盘与资源预警巡检".to_string(),
+                cadence: "10m".to_string(),
+                status: disk
+                    .map(|d| match d.level.as_str() {
+                        "urgent" => "alert".to_string(),
+                        "warn" => "warn".to_string(),
+                        _ => "ok".to_string(),
+                    })
+                    .unwrap_or_else(|| "ok".to_string()),
+                last_run_at: self.last_disk_check_tick.map(|_| now_iso.clone()),
+                summary: disk
+                    .map(|d| d.summary.clone())
+                    .unwrap_or_else(|| "等待磁盘探针".to_string()),
+                detail: disk.and_then(|d| d.hint.clone()),
+            },
+            WatchModuleStatus {
+                id: "quota_skills".to_string(),
+                label: "配额限流与技能更新巡检".to_string(),
+                cadence: "5m / 24h".to_string(),
+                status: "ok".to_string(),
+                last_run_at: Some(now_iso.clone()),
+                summary: "API 限流监听中 · 第三方技能每日自动核查".to_string(),
+                detail: None,
+            },
+        ];
+        let snap = WatchStatusSnapshot {
+            schema: WATCH_STATUS_SCHEMA,
+            updated_at: now_iso,
+            mode: cfg.moss.mode.as_str().to_string(),
+            auto_upgrade: cfg.runtime.auto_upgrade.as_str().to_string(),
+            maintenance_window: cfg.runtime.maintenance_window.clone(),
+            modules,
+        };
+        if let Err(e) = write_watch_status(&self.state, &snap) {
+            say(&format!(
+                "proactive: failed writing watch-status.json: {e:#}"
+            ));
+        } else {
+            self.last_watch_write = Some(now);
+        }
+    }
+
     /// Run scheduled background checks due at `now`.
     #[allow(dead_code)]
     pub fn tick(&mut self, now: Instant, say: &dyn Fn(&str)) {
@@ -389,6 +527,9 @@ impl ProactiveRunner {
                 say,
             );
             reconcile_terminal_delegations(&self.state, &slots, now_ms, say);
+            let test_isolated =
+                cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
+            let now_dt = CronDateTime::from_local_unix_ms(now_ms);
             if self
                 .last_binary_drift_tick
                 .is_none_or(|last| now.duration_since(last) >= BINARY_DRIFT_EVERY)
@@ -405,6 +546,74 @@ impl ProactiveRunner {
                     say,
                 );
             }
+            if !test_isolated
+                && self
+                    .last_env_hygiene_tick
+                    .is_none_or(|last| now.duration_since(last) >= ENV_HYGIENE_EVERY)
+            {
+                self.last_env_hygiene_tick = Some(now);
+                let hygiene = super::runtime::probe_env_hygiene();
+                handle_env_hygiene_observation(
+                    &self.state,
+                    &mut self.dedup,
+                    &hygiene,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    cfg.slack.enabled,
+                    say,
+                );
+                self.last_env_hygiene = Some(hygiene);
+            }
+            if self
+                .last_disk_check_tick
+                .is_none_or(|last| now.duration_since(last) >= DISK_CHECK_EVERY)
+            {
+                self.last_disk_check_tick = Some(now);
+                let disk = super::runtime::probe_disk_space(&cfg.runtime);
+                handle_disk_health_observation(
+                    &self.state,
+                    &mut self.dedup,
+                    &disk,
+                    now_ms,
+                    cfg.slack.home_channel_id.as_deref(),
+                    cfg.slack.enabled,
+                    say,
+                );
+                self.last_disk_health = Some(disk);
+            }
+            if !test_isolated
+                && self
+                    .last_upstream_runtime_tick
+                    .is_none_or(|last| now.duration_since(last) >= UPSTREAM_RUNTIME_CHECK_EVERY)
+            {
+                self.last_upstream_runtime_tick = Some(now);
+                run_runtime_upgrade_watch(
+                    &self.state,
+                    &mut self.dedup,
+                    &cfg,
+                    now_ms,
+                    now_dt,
+                    &slots,
+                    &snapshots,
+                    say,
+                );
+            }
+            if !test_isolated
+                && self
+                    .last_skills_cache_tick
+                    .is_none_or(|last| now.duration_since(last) >= SKILLS_CACHE_REFRESH_EVERY)
+            {
+                self.last_skills_cache_tick = Some(now);
+                if let Some((total, ok, failed, _)) =
+                    super::web::api_audit_skills::refresh_skill_updates_cache_for_state(&self.state)
+                {
+                    if total > 0 {
+                        say(&format!(
+                            "proactive: daily skills upstream cache refreshed ({ok}/{total} repos ok, {failed} failed)"
+                        ));
+                    }
+                }
+            }
             for action in &actions {
                 match action {
                     CorePatrolAction::SessionCompleted { .. }
@@ -417,7 +626,6 @@ impl ProactiveRunner {
                     CorePatrolAction::QuotaWarning { .. } => {}
                 }
             }
-            let now_dt = CronDateTime::from_local_unix_ms(now_ms);
             let quiet_hours_active = cfg
                 .slack
                 .quiet_hours
@@ -426,6 +634,7 @@ impl ProactiveRunner {
                 .is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute));
             self.record_hourly_activity(now_ms, actions.len() as u32);
             self.persist_patrol_status(now, now_ms, quiet_hours_active, snapshots.len(), say);
+            self.persist_watch_status(now, now_ms, &cfg, snapshots.len(), say);
         }
 
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -781,7 +990,17 @@ fn run_binary_drift_patrol(
         return;
     }
     let expected = super::runtime_binaries::ExpectedBinaries::detect();
-    let observations = super::runtime_binaries::scan_slots_only(slots, &expected);
+    let report = super::runtime_binaries::scan_slots_and_tmux(slots, &expected);
+    handle_stale_tmux_servers(
+        state,
+        dedup,
+        &report.tmux_servers,
+        now_ms,
+        home_channel_id,
+        slack_enabled,
+        say,
+    );
+    let observations = report.sessions;
     if observations.is_empty() {
         return;
     }
@@ -997,6 +1216,423 @@ fn handle_binary_drift_observations(
                 say(&format!(
                     "proactive: error enqueueing outdated-binary summary: {e:#}"
                 ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_stale_tmux_servers(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    tmux_servers: &[super::runtime_binaries::TmuxServerStatus],
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    slack_enabled: bool,
+    say: &dyn Fn(&str),
+) {
+    if !slack_enabled {
+        return;
+    }
+    for srv in tmux_servers {
+        if !srv.state.is_stale() {
+            continue;
+        }
+        let dedup_key = format!("binary-stale-tmux:{}:{}", srv.label, srv.pid);
+        let severity = if srv.state == BinaryState::Unlinked {
+            "高危：tmux 服务端运行已删除二进制"
+        } else {
+            "提示：tmux 服务端运行旧版二进制"
+        };
+        let fda_note = if srv.macos_tcc_regrant_needed {
+            "\n• 注意：当前 tmux 来自 Homebrew Cellar，重启切到新版本路径后，macOS 隐私设置中的“完全磁盘访问权限”可能需重新勾选新路径。"
+        } else {
+            ""
+        };
+        let body = sanitize_outbound(&format!(
+            "`{}`（PID {}）正在运行 {:?} 状态的旧版 `tmux` 二进制。{fda_note}\n\
+             • 建议操作：在全部会话空闲后重启该 tmux 服务端（避免中途强杀在途会话）。",
+            srv.label, srv.pid, srv.state
+        ));
+        if dedup.check_and_record(&dedup_key, &body, now_ms) {
+            say(&format!(
+                "proactive: stale tmux server `{}` (PID {}, state={:?}); alerting Owner",
+                srv.label, srv.pid, srv.state
+            ));
+            let notice = ProactiveNotice {
+                schema: PROACTIVE_NOTICE_SCHEMA,
+                id: new_notice_id(now_ms),
+                kind: ProactiveNoticeKind::StaleBinary,
+                title: format!("{severity}（{}）", srv.label),
+                body,
+                target_channel: home_channel_id.map(str::to_string),
+                target_thread_ts: None,
+                dedup_key: Some(dedup_key),
+                created_at_ms: now_ms,
+            };
+            if let Err(e) = enqueue_notice(state, &notice) {
+                say(&format!(
+                    "proactive: error enqueueing stale-tmux notice: {e:#}"
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_env_hygiene_observation(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    hygiene: &super::runtime::EnvHygiene,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    slack_enabled: bool,
+    say: &dyn Fn(&str),
+) {
+    if hygiene.status == "ok" || hygiene.issues.is_empty() || !slack_enabled {
+        return;
+    }
+    let fingerprint = hygiene.issues.join(" | ");
+    let dedup_key = format!("env-hygiene:{}", hygiene.status);
+    if !dedup.check_and_record(&dedup_key, &fingerprint, now_ms) {
+        return;
+    }
+    let title = if !hygiene.tcc_documents_ok {
+        "高危：macOS ~/Documents 访问权限异常".to_string()
+    } else if hygiene.status == "alert" {
+        "环境异常：Hook 或关键运行配置损坏".to_string()
+    } else {
+        "环境漂移提醒：建议执行一键对账".to_string()
+    };
+    let bullets = hygiene
+        .issues
+        .iter()
+        .take(5)
+        .map(|i| format!("• {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = sanitize_outbound(&format!(
+        "{bullets}\n• 建议修复：运行 `cc-moss setup --reconcile --yes` 或在 Web 控制台「巡检」页点击一键对账。"
+    ));
+    say(&format!(
+        "proactive: env hygiene status={} ({} issues); alerting Owner",
+        hygiene.status,
+        hygiene.issues.len()
+    ));
+    let notice = ProactiveNotice {
+        schema: PROACTIVE_NOTICE_SCHEMA,
+        id: new_notice_id(now_ms),
+        kind: ProactiveNoticeKind::EnvHygiene,
+        title,
+        body,
+        target_channel: home_channel_id.map(str::to_string),
+        target_thread_ts: None,
+        dedup_key: Some(dedup_key),
+        created_at_ms: now_ms,
+    };
+    if let Err(e) = enqueue_notice(state, &notice) {
+        say(&format!(
+            "proactive: error enqueueing env-hygiene notice: {e:#}"
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_disk_health_observation(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    disk: &super::runtime::DiskHealth,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    slack_enabled: bool,
+    say: &dyn Fn(&str),
+) {
+    if disk.level == "ok" || !slack_enabled {
+        return;
+    }
+    let dedup_key = format!("disk-health:{}", disk.level);
+    let bucket_gib = disk.avail_gib.floor() as u64;
+    let fingerprint = format!("{}:{}", disk.level, bucket_gib);
+    if !dedup.check_and_record(&dedup_key, &fingerprint, now_ms) {
+        return;
+    }
+    let title = if disk.level == "urgent" {
+        format!("紧急：磁盘空间告急（仅余 {:.1} GiB）", disk.avail_gib)
+    } else {
+        format!("预警：磁盘剩余空间偏低（{:.1} GiB）", disk.avail_gib)
+    };
+    let hint = disk
+        .hint
+        .as_deref()
+        .unwrap_or("建议清理 Rust target/ 缓存、旧构建产物或无用容器镜像。");
+    let body = sanitize_outbound(&format!("{}\n• {hint}", disk.summary));
+    say(&format!(
+        "proactive: disk level={} avail={:.1}GiB; alerting Owner",
+        disk.level, disk.avail_gib
+    ));
+    let notice = ProactiveNotice {
+        schema: PROACTIVE_NOTICE_SCHEMA,
+        id: new_notice_id(now_ms),
+        kind: ProactiveNoticeKind::DiskWarning,
+        title,
+        body,
+        target_channel: home_channel_id.map(str::to_string),
+        target_thread_ts: None,
+        dedup_key: Some(dedup_key),
+        created_at_ms: now_ms,
+    };
+    if let Err(e) = enqueue_notice(state, &notice) {
+        say(&format!("proactive: error enqueueing disk notice: {e:#}"));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuntimeUpgradePlan {
+    None,
+    AutoUpgradeNow {
+        targets: Vec<String>,
+    },
+    NotifyOnly {
+        targets: Vec<String>,
+        defer_reason: Option<String>,
+    },
+}
+
+/// Pure decision function for proactive runtime governance:
+/// - `Off` => never notify or auto-upgrade
+/// - `Notify` => notify Owner with `%runtime-upgrade` recommendation
+/// - `Window` => auto-upgrade ONLY inside `maintenance_window` when ZERO non-Moss
+///   running sessions are busy/in-turn/awaiting-ask AND ZERO hold in-memory cron jobs
+///   (`active_tasks.cron == 0`; persistent `moss cron` on disk does NOT block).
+fn plan_runtime_upgrade(
+    cfg: &RuntimeConfig,
+    runtimes: &[super::runtime::RuntimeItem],
+    now_dt: CronDateTime,
+    slots: &[Slot],
+    snapshots: &[SessionSnapshot],
+    active_by_slot: &HashMap<String, ActiveTasks>,
+) -> RuntimeUpgradePlan {
+    if cfg.auto_upgrade == RuntimeAutoUpgradeMode::Off {
+        return RuntimeUpgradePlan::None;
+    }
+    let targets: Vec<String> = runtimes
+        .iter()
+        .filter(|r| (r.id == "claude" || r.id == "agy") && r.installed && r.update_available)
+        .map(|r| r.id.clone())
+        .collect();
+    if targets.is_empty() {
+        return RuntimeUpgradePlan::None;
+    }
+
+    match cfg.auto_upgrade {
+        RuntimeAutoUpgradeMode::Off => RuntimeUpgradePlan::None,
+        RuntimeAutoUpgradeMode::Notify => RuntimeUpgradePlan::NotifyOnly {
+            targets,
+            defer_reason: None,
+        },
+        RuntimeAutoUpgradeMode::Window => {
+            let in_window = cfg
+                .maintenance_window
+                .as_deref()
+                .and_then(|raw| QuietHours::parse(raw).ok())
+                .is_some_and(|w| w.contains_hhmm(now_dt.hour, now_dt.minute));
+            if !in_window {
+                return RuntimeUpgradePlan::NotifyOnly {
+                    targets,
+                    defer_reason: Some(format!(
+                        "当前不在维护窗（{}），将在维护窗且 0 忙碌 & 0 内存 cron 时自动升级",
+                        cfg.maintenance_window.as_deref().unwrap_or("未配置")
+                    )),
+                };
+            }
+
+            let snap_by_slot: HashMap<&str, &SessionSnapshot> =
+                snapshots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+            let mut busy_count = 0usize;
+            let mut cron_count = 0usize;
+            for slot in slots {
+                if slot.is_moss() || slot.is_archived() || slot.status != Status::Running {
+                    continue;
+                }
+                let snap = snap_by_slot.get(slot.slot_id.as_str()).copied();
+                if slot.busy || snap.is_some_and(|s| s.in_turn || s.has_open_ask) {
+                    busy_count += 1;
+                }
+                if active_by_slot
+                    .get(&slot.slot_id)
+                    .is_some_and(|a| a.cron > 0)
+                {
+                    cron_count += 1;
+                }
+            }
+
+            if busy_count == 0 && cron_count == 0 {
+                RuntimeUpgradePlan::AutoUpgradeNow { targets }
+            } else {
+                let mut reasons = Vec::new();
+                if busy_count > 0 {
+                    reasons.push(format!("{busy_count} 个会话忙碌/待批"));
+                }
+                if cron_count > 0 {
+                    reasons.push(format!("{cron_count} 个会话含内存 cron"));
+                }
+                RuntimeUpgradePlan::NotifyOnly {
+                    targets,
+                    defer_reason: Some(format!(
+                        "维护窗自动升级已顺延（{}）；也可手动执行 `%runtime-upgrade`",
+                        reasons.join("、")
+                    )),
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_runtime_upgrade_watch(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    cfg: &Config,
+    now_ms: i64,
+    now_dt: CronDateTime,
+    slots: &[Slot],
+    snapshots: &[SessionSnapshot],
+    say: &dyn Fn(&str),
+) {
+    let _ = super::runtime::refresh_upstream_version_cache(state);
+    let (runtimes, _) = super::runtime::probe_runtime_inventory(state);
+
+    let proc_table = moss_core::proc::process_table();
+    let mut agy_summaries = None;
+    let mut active_by_slot: HashMap<String, ActiveTasks> = HashMap::new();
+    for slot in slots {
+        if slot.is_moss() || slot.is_archived() || slot.status != Status::Running {
+            continue;
+        }
+        let tasks = active_tasks::detect_for_slot(
+            slot,
+            Status::Running,
+            now_ms,
+            &proc_table,
+            &mut agy_summaries,
+        );
+        active_by_slot.insert(slot.slot_id.clone(), tasks);
+    }
+
+    match plan_runtime_upgrade(
+        &cfg.runtime,
+        &runtimes,
+        now_dt,
+        slots,
+        snapshots,
+        &active_by_slot,
+    ) {
+        RuntimeUpgradePlan::None => {}
+        RuntimeUpgradePlan::NotifyOnly {
+            targets,
+            defer_reason,
+        } => {
+            if !cfg.slack.enabled {
+                return;
+            }
+            let summary_lines: Vec<String> = targets
+                .iter()
+                .filter_map(|id| runtimes.iter().find(|r| &r.id == id))
+                .map(|r| {
+                    format!(
+                        "• `{}`：{} → {}",
+                        r.label,
+                        r.version.as_deref().unwrap_or("?"),
+                        r.latest_version.as_deref().unwrap_or("?")
+                    )
+                })
+                .collect();
+            let fingerprint = summary_lines.join("|");
+            if dedup.check_and_record("runtime-upstream-update", &fingerprint, now_ms) {
+                let extra = defer_reason
+                    .map(|r| format!("\n• 状态：{r}"))
+                    .unwrap_or_default();
+                let target_arg = if targets.len() == 1 {
+                    targets[0].as_str()
+                } else {
+                    "all"
+                };
+                let body = sanitize_outbound(&format!(
+                    "检测到以下运行时有上游新版本：\n{}{extra}\n• 一键升级：回复 `%runtime-upgrade {target_arg}`，或本机运行 `cc-moss runtime upgrade {target_arg} --restart-idle`。",
+                    summary_lines.join("\n")
+                ));
+                let notice = ProactiveNotice {
+                    schema: PROACTIVE_NOTICE_SCHEMA,
+                    id: new_notice_id(now_ms),
+                    kind: ProactiveNoticeKind::StaleBinary,
+                    title: format!("运行时新版本可用（{}）", targets.join(" / ")),
+                    body,
+                    target_channel: cfg.slack.home_channel_id.clone(),
+                    target_thread_ts: None,
+                    dedup_key: Some("runtime-upstream-update".to_string()),
+                    created_at_ms: now_ms,
+                };
+                if let Err(e) = enqueue_notice(state, &notice) {
+                    say(&format!(
+                        "proactive: error enqueueing runtime-update notice: {e:#}"
+                    ));
+                }
+            }
+        }
+        RuntimeUpgradePlan::AutoUpgradeNow { targets } => {
+            let mut lines = Vec::new();
+            let mut upgraded_any = false;
+            for rt in &targets {
+                let outcome = super::runtime::upgrade_one_runtime(rt, false, true);
+                if outcome.status == "upgraded" {
+                    upgraded_any = true;
+                }
+                lines.push(format!(
+                    "• `{}` [{}] {}",
+                    outcome.runtime, outcome.status, outcome.message
+                ));
+            }
+            if upgraded_any {
+                for slot in slots {
+                    if slot.is_moss()
+                        || slot.is_archived()
+                        || slot.status != Status::Running
+                        || slot.backend != BackendKind::Tmux
+                    {
+                        continue;
+                    }
+                    if targets.iter().any(|t| t == &slot.agent) {
+                        let _ = super::provider::enqueue_policy(state, &slot.slot_id, false, false);
+                    }
+                }
+            }
+            let audit_line = json!({
+                "schema": 1,
+                "at": rfc3339(now_ms),
+                "by": "patrol",
+                "action": "runtime_window_auto_upgrade",
+                "args": targets,
+                "outcome": if upgraded_any { "done" } else { "noop" },
+                "message": lines.join(" ; "),
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            if cfg.slack.enabled {
+                let body = sanitize_outbound(&format!(
+                    "维护窗自动升级已执行（满足 0 忙碌 & 0 内存 cron 门禁）：\n{}\n• 涉及的空闲会话已自动排队安全平滑重启。",
+                    lines.join("\n")
+                ));
+                let notice = ProactiveNotice {
+                    schema: PROACTIVE_NOTICE_SCHEMA,
+                    id: new_notice_id(now_ms),
+                    kind: ProactiveNoticeKind::StaleBinary,
+                    title: "维护窗运行时自动升级回执".to_string(),
+                    body,
+                    target_channel: cfg.slack.home_channel_id.clone(),
+                    target_thread_ts: None,
+                    dedup_key: Some(format!("runtime-window-receipt:{}", now_ms / 3_600_000)),
+                    created_at_ms: now_ms,
+                };
+                let _ = enqueue_notice(state, &notice);
             }
         }
     }
@@ -3590,5 +4226,260 @@ mod tests {
         );
         assert_eq!(list_pending_notices(state).unwrap().len(), 2);
         assert_eq!(super::super::provider::queued(state), vec!["slot-idle"]);
+    }
+
+    #[test]
+    fn stale_tmux_server_emits_deduped_notice_with_fda_hint() {
+        use super::super::runtime_binaries::TmuxServerStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_210_000_000;
+        let servers = vec![TmuxServerStatus {
+            label: "tmux (default)".into(),
+            socket: None,
+            pid: 43210,
+            state: BinaryState::Unlinked,
+            running_path: None,
+            expected_path: Some("/opt/homebrew/Cellar/tmux/3.5a/bin/tmux".into()),
+            macos_tcc_regrant_needed: true,
+        }];
+        let mut dedup = SemanticDedupCache::default();
+        handle_stale_tmux_servers(
+            state,
+            &mut dedup,
+            &servers,
+            now,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, ProactiveNoticeKind::StaleBinary);
+        assert!(notices[0].body.contains("完全磁盘访问权限"));
+
+        // Second call deduplicated
+        handle_stale_tmux_servers(
+            state,
+            &mut dedup,
+            &servers,
+            now + 60_000,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        assert_eq!(list_pending_notices(state).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn env_hygiene_and_disk_watch_emit_deduped_notices() {
+        use super::super::runtime::{DiskHealth, EnvHygiene};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_220_000_000;
+        let mut dedup = SemanticDedupCache::default();
+
+        let hygiene = EnvHygiene {
+            claude_hooks: "outdated".into(),
+            agy_hooks: "ok".into(),
+            toolkit_healthy: true,
+            toolkit_detail: "ok".into(),
+            t_alias_ok: false,
+            t_alias_detail: "stale".into(),
+            tcc_documents_ok: true,
+            tcc_detail: "ok".into(),
+            status: "warn".into(),
+            issues: vec!["Claude Code hooks 缺失或过期".into()],
+        };
+        handle_env_hygiene_observation(
+            state,
+            &mut dedup,
+            &hygiene,
+            now,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        handle_env_hygiene_observation(
+            state,
+            &mut dedup,
+            &hygiene,
+            now + 600_000,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+
+        let disk = DiskHealth {
+            avail_gib: 6.4,
+            total_gib: 460.0,
+            used_pct: 98,
+            level: "urgent".into(),
+            summary: "根卷剩余 6.4 GiB / 460 GiB（已用 98%）".into(),
+            hint: Some("清理 target/ 缓存".into()),
+        };
+        handle_disk_health_observation(
+            state,
+            &mut dedup,
+            &disk,
+            now,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        handle_disk_health_observation(
+            state,
+            &mut dedup,
+            &disk,
+            now + 600_000,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(notices.len(), 2);
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == ProactiveNoticeKind::EnvHygiene));
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == ProactiveNoticeKind::DiskWarning));
+    }
+
+    #[test]
+    fn runtime_upgrade_window_requires_zero_busy_and_zero_in_memory_cron() {
+        use super::super::runtime::RuntimeItem;
+
+        let rt = vec![RuntimeItem {
+            id: "agy".into(),
+            label: "Antigravity (agy)".into(),
+            installed: true,
+            path: Some("/usr/local/bin/agy".into()),
+            version: Some("v1.5.30".into()),
+            latest_version: Some("v1.5.31".into()),
+            status: "update_available".into(),
+            status_label: "有新版本".into(),
+            update_available: true,
+            stale_sessions: 0,
+            unlinked_sessions: 0,
+            cron_protected_sessions: 0,
+            codesign_ok: Some(true),
+            repair_hint: None,
+        }];
+        let mut cfg = RuntimeConfig {
+            auto_upgrade: RuntimeAutoUpgradeMode::Window,
+            maintenance_window: Some("03:00-05:00".into()),
+            ..Default::default()
+        };
+        let in_win = CronDateTime {
+            month: 12,
+            dom: 14,
+            dow: 1,
+            hour: 3,
+            minute: 30,
+        };
+        let out_win = CronDateTime { hour: 14, ..in_win };
+
+        let slot = Slot {
+            slot_id: "s1".into(),
+            session_id: "sess-1".into(),
+            session_ids: vec!["sess-1".into()],
+            agent: "agy".into(),
+            name: Some("worker-1".into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(1234),
+            pid_start: None,
+            tmux: None,
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: 0,
+            last_active_at_ms: 0,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        };
+
+        // 1. Outside maintenance window -> deferred NotifyOnly
+        let p_out = plan_runtime_upgrade(
+            &cfg,
+            &rt,
+            out_win,
+            std::slice::from_ref(&slot),
+            &[],
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            p_out,
+            RuntimeUpgradePlan::NotifyOnly {
+                defer_reason: Some(_),
+                ..
+            }
+        ));
+
+        // 2. Inside window, but running session holds in-memory cron -> deferred NotifyOnly
+        let mut cron_active = HashMap::new();
+        cron_active.insert(
+            "s1".to_string(),
+            ActiveTasks {
+                background: 0,
+                subagent: 0,
+                cron: 2,
+            },
+        );
+        let p_cron = plan_runtime_upgrade(
+            &cfg,
+            &rt,
+            in_win,
+            std::slice::from_ref(&slot),
+            &[],
+            &cron_active,
+        );
+        assert!(
+            matches!(p_cron, RuntimeUpgradePlan::NotifyOnly { defer_reason: Some(ref r), .. } if r.contains("内存 cron"))
+        );
+
+        // 3. Inside window, 0 busy AND 0 in-memory cron -> AutoUpgradeNow!
+        let p_ok = plan_runtime_upgrade(
+            &cfg,
+            &rt,
+            in_win,
+            std::slice::from_ref(&slot),
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            p_ok,
+            RuntimeUpgradePlan::AutoUpgradeNow {
+                targets: vec!["agy".to_string()]
+            }
+        );
+
+        // 4. Default Notify mode -> NotifyOnly without defer_reason
+        cfg.auto_upgrade = RuntimeAutoUpgradeMode::Notify;
+        let p_notify = plan_runtime_upgrade(&cfg, &rt, in_win, &[slot], &[], &HashMap::new());
+        assert_eq!(
+            p_notify,
+            RuntimeUpgradePlan::NotifyOnly {
+                targets: vec!["agy".to_string()],
+                defer_reason: None,
+            }
+        );
     }
 }

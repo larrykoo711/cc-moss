@@ -69,6 +69,10 @@ pub const PATROL_STATUS_FILE: &str = "patrol-status.json";
 pub const WORKERS_STATUS_SCHEMA: u32 = 1;
 /// Filename for the daemon-persisted warm channel worker pool snapshot under `<state>/daemon/`.
 pub const WORKERS_STATUS_FILE: &str = "workers-status.json";
+/// JSON schema version for `<state>/daemon/watch-status.json`.
+pub const WATCH_STATUS_SCHEMA: u32 = 1;
+/// Filename for the daemon-persisted unified 5-Watch snapshot under `<state>/daemon/`.
+pub const WATCH_STATUS_FILE: &str = "watch-status.json";
 
 const CRON_LOCK_FILENAME: &str = ".lock";
 const CRON_JOBS_FILENAME: &str = "jobs.json";
@@ -1752,6 +1756,8 @@ pub enum ProactiveNoticeKind {
     QuotaWarning,
     SessionArchived,
     StaleBinary,
+    EnvHygiene,
+    DiskWarning,
     Heartbeat,
     Cron,
 }
@@ -2040,6 +2046,60 @@ pub fn read_patrol_status(state: &Path) -> Option<PatrolStatusSnapshot> {
     }
     let daemon_dir = verify_existing_dir_chain(state, &["daemon"]).ok()??;
     let path = daemon_dir.join(PATROL_STATUS_FILE);
+    let raw = read_regular_no_follow(&path, MAX_STATUS_FILE_BYTES).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persisted status entry for one Watch module inside `<state>/daemon/watch-status.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchModuleStatus {
+    pub id: String,
+    pub label: String,
+    pub cadence: String,
+    /// `"ok"` | `"warn"` | `"alert"` | `"idle"`
+    pub status: String,
+    pub last_run_at: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Persisted snapshot of all 5 unified 0-Token Watch modules under `<state>/daemon/watch-status.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchStatusSnapshot {
+    pub schema: u32,
+    pub updated_at: String,
+    pub mode: String,
+    pub auto_upgrade: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_window: Option<String>,
+    #[serde(default)]
+    pub modules: Vec<WatchModuleStatus>,
+}
+
+/// `<state>/daemon/watch-status.json`.
+pub fn watch_status_path(state: &Path) -> PathBuf {
+    crate::daemon::Paths::new(state).dir.join(WATCH_STATUS_FILE)
+}
+
+/// Atomically persist [`WatchStatusSnapshot`] to `<state>/daemon/watch-status.json`
+/// with `0o600` permissions, `O_NOFOLLOW`, `fsync`, and symlink refusal.
+pub fn write_watch_status(state: &Path, snap: &WatchStatusSnapshot) -> Result<()> {
+    let daemon_dir = ensure_daemon_dir_no_symlink(state)?;
+    let mut payload = snap.clone();
+    payload.schema = WATCH_STATUS_SCHEMA;
+    let mut text = serde_json::to_string_pretty(&payload).context("serialize watch-status JSON")?;
+    text.push('\n');
+    write_atomic_file_no_follow(&daemon_dir, WATCH_STATUS_FILE, text.as_bytes())
+}
+
+/// Read `<state>/daemon/watch-status.json` without following symlinks.
+pub fn read_watch_status(state: &Path) -> Option<WatchStatusSnapshot> {
+    if !state.is_absolute() {
+        return None;
+    }
+    let daemon_dir = verify_existing_dir_chain(state, &["daemon"]).ok()??;
+    let path = daemon_dir.join(WATCH_STATUS_FILE);
     let raw = read_regular_no_follow(&path, MAX_STATUS_FILE_BYTES).ok()??;
     serde_json::from_str(&raw).ok()
 }

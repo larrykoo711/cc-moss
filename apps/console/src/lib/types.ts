@@ -631,6 +631,87 @@ export interface SkillDetailResponse {
   }
 }
 
+/* ── 07 Runtime & 5-Watch Patrol ──────────────────────────────────────── */
+
+export interface RuntimeItem {
+  id: 'cc-moss' | 'claude' | 'agy' | 'tmux' | string
+  label: string
+  installed: boolean
+  path?: string | null
+  version?: string | null
+  latest_version?: string | null
+  status: 'ok' | 'update_available' | 'outdated_sessions' | 'unlinked_sessions' | 'missing' | string
+  status_label: string
+  update_available: boolean
+  stale_sessions: number
+  unlinked_sessions: number
+  cron_protected_sessions: number
+  codesign_ok?: boolean | null
+  repair_hint?: string | null
+}
+
+export interface DiskHealth {
+  avail_gib: number
+  total_gib: number
+  used_pct: number
+  level: 'ok' | 'warn' | 'urgent' | string
+  summary: string
+  hint?: string | null
+}
+
+export interface EnvHygiene {
+  claude_hooks: string
+  agy_hooks: string
+  toolkit_healthy: boolean
+  toolkit_detail: string
+  t_alias_ok: boolean
+  t_alias_detail: string
+  tcc_documents_ok: boolean
+  tcc_detail: string
+  status: 'ok' | 'warn' | 'alert' | string
+  issues: string[]
+}
+
+export interface WatchModuleStatus {
+  id: string
+  label: string
+  cadence: string
+  status: 'ok' | 'warn' | 'alert' | 'idle' | string
+  last_run_at?: string | null
+  summary: string
+  detail?: string | null
+}
+
+export interface RuntimeWatchResponse {
+  updated_at: string
+  checked_at?: string | null
+  auto_upgrade: 'notify' | 'window' | 'off' | string
+  maintenance_window?: string | null
+  disable_claude_autoupdater: boolean
+  alert_count: number
+  runtimes: RuntimeItem[]
+  disk: DiskHealth
+  hygiene: EnvHygiene
+  watches: WatchModuleStatus[]
+  message?: string
+}
+
+export interface RuntimeReconcileResponse {
+  ok: boolean
+  updated_count: number
+  updated: string[]
+  message: string
+}
+
+export interface RuntimeDispatchUpgradeResponse {
+  ok: boolean
+  queued: boolean
+  id: string
+  target: string
+  command: string
+  message: string
+}
+
 /* ── Footer Exclusive Switches & SSE ──────────────────────────────────── */
 
 export interface CronJobSwitch {

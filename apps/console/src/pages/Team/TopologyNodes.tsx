@@ -5,6 +5,7 @@ import {
   RiArrowRightSLine,
   RiArrowUpLine,
   RiCheckDoubleLine,
+  RiDraggable,
   RiFireFill,
   RiFlashlightFill,
   RiFolder3Fill,
@@ -221,42 +222,6 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           ? 'busy'
           : 'idle'
 
-  const cardSurfaceStyle: CSSProperties = (() => {
-    switch (visualState) {
-      case 'busy':
-        return {
-          backgroundColor: 'color-mix(in oklab, var(--primary) 5.5%, var(--card))',
-          borderColor: selected || highlighted ? 'var(--primary)' : 'color-mix(in oklab, var(--primary) 42%, var(--border))',
-          boxShadow: selected || highlighted
-            ? 'var(--shadow-hover)'
-            : '0 3px 12px -4px color-mix(in oklab, var(--primary) 24%, transparent), 0 0 0 1px color-mix(in oklab, var(--primary) 8%, transparent)',
-        }
-      case 'attention':
-        return {
-          backgroundColor: 'color-mix(in oklab, var(--amber) 7%, var(--card))',
-          borderColor: selected || highlighted ? 'var(--amber)' : 'color-mix(in oklab, var(--amber) 55%, var(--border))',
-          boxShadow: selected || highlighted
-            ? 'var(--shadow-hover)'
-            : '0 3px 12px -4px color-mix(in oklab, var(--amber) 28%, transparent)',
-        }
-      case 'interrupted':
-        return {
-          backgroundColor: 'color-mix(in oklab, var(--crimson) 4.5%, var(--surface-stage))',
-          borderColor: selected || highlighted ? 'var(--crimson)' : 'var(--crimson-border)',
-        }
-      case 'orphan':
-        return {
-          backgroundColor: 'color-mix(in oklab, var(--amber) 5.5%, var(--card))',
-          borderColor: selected || highlighted ? 'var(--amber)' : 'var(--amber-border)',
-        }
-      default:
-        return {
-          backgroundColor: 'var(--card)',
-          borderColor: selected || highlighted ? 'var(--primary)' : 'var(--border-control)',
-        }
-    }
-  })()
-
   const railColor =
     visualState === 'busy'
       ? 'var(--primary)'
@@ -267,6 +232,49 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           : visualState === 'orphan'
             ? 'var(--amber)'
             : 'var(--moss)'
+
+  const isSelectedOrHit = Boolean(selected || highlighted)
+
+  const cardSurfaceStyle: CSSProperties = (() => {
+    const selectedShadow = `0 0 0 3.5px color-mix(in oklab, ${railColor} 24%, transparent), 0 10px 24px -8px color-mix(in oklab, ${railColor} 34%, rgb(17 19 24 / 0.16))`
+    if (isSelectedOrHit) {
+      return {
+        backgroundColor: `color-mix(in oklab, ${railColor} 6.5%, var(--card))`,
+        borderColor: railColor,
+        boxShadow: selectedShadow,
+      }
+    }
+    switch (visualState) {
+      case 'busy':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--primary) 5.5%, var(--card))',
+          borderColor: 'color-mix(in oklab, var(--primary) 42%, var(--border))',
+          boxShadow:
+            '0 3px 12px -4px color-mix(in oklab, var(--primary) 24%, transparent), 0 0 0 1px color-mix(in oklab, var(--primary) 8%, transparent)',
+        }
+      case 'attention':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--amber) 7%, var(--card))',
+          borderColor: 'color-mix(in oklab, var(--amber) 55%, var(--border))',
+          boxShadow: '0 3px 12px -4px color-mix(in oklab, var(--amber) 28%, transparent)',
+        }
+      case 'interrupted':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--crimson) 4.5%, var(--surface-stage))',
+          borderColor: 'var(--crimson-border)',
+        }
+      case 'orphan':
+        return {
+          backgroundColor: 'color-mix(in oklab, var(--amber) 5.5%, var(--card))',
+          borderColor: 'var(--amber-border)',
+        }
+      default:
+        return {
+          backgroundColor: 'var(--card)',
+          borderColor: 'var(--border-control)',
+        }
+    }
+  })()
 
   const activeTaskPills = (() => {
     const t = session.active_tasks
@@ -320,10 +328,10 @@ export const SessionAgentNode = memo(function SessionAgentNode({
       data-visual-state={visualState}
       style={cardSurfaceStyle}
       className={[
-        'group relative flex min-h-[156px] w-[280px] cursor-pointer flex-col rounded-[var(--r-card)] border pl-4 pr-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,opacity] duration-150',
+        'group relative flex min-h-[156px] w-[280px] cursor-pointer flex-col rounded-[var(--r-card)] pl-4 pr-3 py-2.5 shadow-[var(--shadow-card)] transition-[transform,box-shadow,border-color,background-color,opacity] duration-150',
+        isSelectedOrHit ? 'border-[1.5px] -translate-y-[1px]' : 'border hover:shadow-[var(--shadow-hover)]',
         isOrphan || isInterrupted ? 'border-dashed' : 'border-solid',
-        selected || highlighted ? 'ring-2 ring-primary/25' : 'hover:shadow-[var(--shadow-hover)]',
-        (isInterrupted || isClosed) && !selected && !highlighted && 'opacity-82 saturate-[0.82]',
+        (isInterrupted || isClosed) && !isSelectedOrHit && 'opacity-82 saturate-[0.82]',
         dimmed && 'opacity-30',
       ]
         .filter(Boolean)
@@ -355,7 +363,8 @@ export const SessionAgentNode = memo(function SessionAgentNode({
         aria-hidden="true"
         style={{ backgroundColor: railColor }}
         className={[
-          'pointer-events-none absolute inset-y-0 left-0 w-[4px] overflow-hidden rounded-l-[calc(var(--r-card)-1px)]',
+          'pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-l-[calc(var(--r-card)-1.5px)] transition-[width] duration-150',
+          isSelectedOrHit ? 'w-[5px]' : 'w-[4px]',
           isAttention && 'moss-attention-pulse',
         ]
           .filter(Boolean)
@@ -701,6 +710,7 @@ export const SlackColleagueNode = memo(function SlackColleagueNode({
 
 export const DirectFleetNode = memo(function DirectFleetNode({
   data,
+  selected,
 }: NodeProps & { data: DirectFleetNodeData }) {
   const {
     squadTitle,
@@ -718,8 +728,12 @@ export const DirectFleetNode = memo(function DirectFleetNode({
   const trayStyle: CSSProperties = {
     backgroundColor:
       squadTheme?.surface ?? `color-mix(in oklab, ${accent} 5.5%, var(--surface-stage))`,
-    borderColor: squadTheme?.border ?? `color-mix(in oklab, ${accent} 34%, var(--border))`,
-    boxShadow: `0 6px 24px -10px color-mix(in oklab, ${accent} 22%, rgb(17 19 24 / 0.14)), inset 0 1px 0 var(--glass-highlight)`,
+    borderColor: selected
+      ? accent
+      : (squadTheme?.border ?? `color-mix(in oklab, ${accent} 34%, var(--border))`),
+    boxShadow: selected
+      ? `0 0 0 3px color-mix(in oklab, ${accent} 22%, transparent), 0 10px 28px -10px color-mix(in oklab, ${accent} 34%, rgb(17 19 24 / 0.18)), inset 0 1px 0 var(--glass-highlight)`
+      : `0 6px 24px -10px color-mix(in oklab, ${accent} 22%, rgb(17 19 24 / 0.14)), inset 0 1px 0 var(--glass-highlight)`,
   }
   const headerStyle: CSSProperties = {
     backgroundColor: `color-mix(in oklab, ${accent} 11%, var(--card))`,
@@ -763,9 +777,11 @@ export const DirectFleetNode = memo(function DirectFleetNode({
 
       <div
         style={headerStyle}
-        className="flex h-[52px] items-center justify-between gap-2 border-b px-3.5 pt-[2px]"
+        title="按住标题栏可整组拖动编队"
+        className="moss-fleet-drag-handle flex h-[52px] cursor-grab items-center justify-between gap-2 border-b px-3.5 pt-[2px] active:cursor-grabbing"
       >
         <div className="flex min-w-[112px] flex-1 items-center gap-2">
+          <RiDraggable className="size-3.5 shrink-0 text-muted-foreground/65" aria-hidden="true" />
           <span
             style={badgeStyle}
             className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-[7px] shadow-xs"

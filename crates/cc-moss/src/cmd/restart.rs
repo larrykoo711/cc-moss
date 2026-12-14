@@ -929,6 +929,9 @@ fn restart_one(
         env_index,
         format!("HOME={}", working.target_home().display()),
     );
+    if !is_agy && config.runtime.disable_claude_autoupdater {
+        argv.insert(env_index, "DISABLE_AUTOUPDATER=1".to_string());
+    }
     let operation_identity = match super::process_identity::verify(registry, slot) {
         Ok(identity) => identity,
         Err(error) => {
@@ -1037,7 +1040,12 @@ fn restart_one(
                 super::provider::dequeue(&state, &slot.slot_id)?;
             }
             drop(direct_execution);
-            if confirmed && pre_restart_cron_count > 0 {
+            if pre_restart_cron_count > 0 && (confirmed || is_agy) {
+                if !confirmed && is_agy {
+                    // `agy --resume` does not fire `SessionStart` until the first prompt;
+                    // wait briefly for the freshly spawned TUI pane to settle before reminding.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
                 let reminder = tr!(
                     format!(
                         "[cc-moss restart notice] This session was restarted in place onto the updated runtime binary. {pre_restart_cron_count} in-memory cron job(s) from before the restart were cleared with the old process — please verify and re-register any recurring schedules you still need."

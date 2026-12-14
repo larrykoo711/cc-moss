@@ -118,6 +118,7 @@ struct SlackSetupWizardView: View {
     private static let slackAppsURL = URL(string: "https://api.slack.com/apps?new_app=1")!
 
     @State private var step: SlackSetupStep
+    @State private var stepForward = true
     @State private var draft: SlackSetupDraft
     @State private var submittedOwnerId: String
     @State private var step2Error: String?
@@ -135,6 +136,18 @@ struct SlackSetupWizardView: View {
     @State private var celebratedReady = false
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var stepTransition: AnyTransition {
+        .calmPageSlide(forward: stepForward, distance: 18, reduceMotion: reduceMotion)
+    }
+
+    private func transitionStep(to next: SlackSetupStep) {
+        stepForward = next.rawValue >= step.rawValue
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.90)) {
+            step = next
+        }
+    }
 
     init(
         model: AppModel,
@@ -237,10 +250,13 @@ struct SlackSetupWizardView: View {
                         step3Verify
                     }
                 }
+                .id(step)
+                .transition(stepTransition)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
                 .frame(width: SlackSetupWindow.size.width, alignment: .leading)
             }
+            .clipped()
             .scrollIndicators(.never)
 
             Rectangle()
@@ -302,9 +318,12 @@ struct SlackSetupWizardView: View {
                                     step3Verify
                                 }
                             }
+                            .id(step)
+                            .transition(stepTransition)
                             .padding(22)
                             .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                         }
+                        .clipped()
                         .scrollIndicators(.never)
 
                         Rectangle()
@@ -334,9 +353,7 @@ struct SlackSetupWizardView: View {
                 Button {
                     guard canJumpBack else { return }
                     step2Error = nil
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-                        step = item
-                    }
+                    transitionStep(to: item)
                 } label: {
                     HStack(spacing: 10) {
                         ZStack {
@@ -522,7 +539,7 @@ struct SlackSetupWizardView: View {
                 Button {
                     guard canJumpBack else { return }
                     step2Error = nil
-                    withAnimation(.easeOut(duration: 0.18)) { step = item }
+                    transitionStep(to: item)
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -1199,13 +1216,13 @@ struct SlackSetupWizardView: View {
                     prominent: true
                 ) {
                     step2Error = nil
-                    step = .credentials
+                    transitionStep(to: .credentials)
                 }
 
             case .credentials:
                 SoftButton(title: L.t("Back", "上一步"), icon: "arrow.left") {
                     step2Error = nil
-                    step = .createApp
+                    transitionStep(to: .createApp)
                 }
                 Spacer(minLength: 8)
                 SoftButton(
@@ -1307,7 +1324,7 @@ struct SlackSetupWizardView: View {
         verifiedStatus = nil
         checklist = .initial()
         verifyNeedsSave = true
-        step = .verify
+        transitionStep(to: .verify)
         verifyRunID += 1
     }
 
@@ -1315,7 +1332,7 @@ struct SlackSetupWizardView: View {
         step2Error = nil
         checklist = .initial()
         verifiedStatus = nil
-        step = .credentials
+        transitionStep(to: .credentials)
     }
 
     private func retryConnectionCheck() {

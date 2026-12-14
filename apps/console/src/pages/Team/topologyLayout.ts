@@ -251,10 +251,104 @@ export interface BuildTopologyGraphOptions {
   showSlackTopics?: boolean
   /** Show followed human & agent colleague group frames (defaults to false). */
   showColleagues?: boolean
+  /** Optional normalized `team_group` keys to filter local squads (empty = show all). */
+  selectedSquads?: readonly string[]
   searchQuery: string
   enrollingSlotIds: ReadonlySet<string>
   onQuickEnroll: (slotId: string) => void
   nowMs?: number
+}
+
+/**
+ * Adaptive 2–4 column grid picker for wrapped org-tree subordinates and squad grids:
+ * - 1..4: fits cleanly in 1 balanced row (1, 2, 3, 4)
+ * - 5, 6, 9: wraps cleanly into 3 columns (3+2, 3+3, 3+3+3 — no single-card orphan tails)
+ * - 7, 8, 10+: caps at 4 columns (4+3, 4+4, 4+4+2...) so horizontal canvas width stays compact
+ */
+export function pickAdaptiveGridCols(count: number): number {
+  if (count <= 1) return 1
+  if (count === 2) return 2
+  if (count === 3) return 3
+  if (count === 4) return 4
+  if (count === 5 || count === 6 || count === 9) return 3
+  return 4
+}
+
+export const FLEET_CONTAINER_HEADER_H = 52
+export const FLEET_CONTAINER_HEADER_GAP = 18
+export const FLEET_CONTAINER_PAD_X = 26
+export const FLEET_CONTAINER_PAD_BOTTOM = 24
+export const FLEET_CONTAINER_MIN_W = 460
+
+/**
+ * Recalculates a `directFleet` container's position & dimensions after a child session card
+ * is dragged inside it, shifting child relative offsets cleanly if a card was dragged past
+ * the top/left padding so the container always wraps all members with zero clipping.
+ */
+export function fitFleetContainerToChildren(
+  nodes: TopologyNode[],
+  fleetId: string,
+): TopologyNode[] {
+  const fleet = nodes.find((n) => n.id === fleetId && n.type === 'directFleet')
+  if (!fleet) return nodes
+  const children = nodes.filter((n) => n.parentId === fleetId)
+  if (children.length === 0) return nodes
+
+  const cardW = NODE_DIMENSIONS.session.width
+  const cardH = NODE_DIMENSIONS.session.height
+  const minChildTop = FLEET_CONTAINER_HEADER_H + FLEET_CONTAINER_HEADER_GAP
+
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const c of children) {
+    const w = c.width ?? c.initialWidth ?? cardW
+    const h = c.height ?? c.initialHeight ?? cardH
+    minX = Math.min(minX, c.position.x)
+    minY = Math.min(minY, c.position.y)
+    maxX = Math.max(maxX, c.position.x + w)
+    maxY = Math.max(maxY, c.position.y + h)
+  }
+
+  const shiftX = minX - FLEET_CONTAINER_PAD_X
+  const shiftY = minY - minChildTop
+  const innerW = maxX - minX
+  const nextW = Math.max(FLEET_CONTAINER_MIN_W, Math.round(innerW + FLEET_CONTAINER_PAD_X * 2))
+  const nextH = Math.round(minChildTop + (maxY - minY) + FLEET_CONTAINER_PAD_BOTTOM)
+  const nextFleetX = Math.round(fleet.position.x + shiftX)
+  const nextFleetY = Math.round(fleet.position.y + shiftY)
+
+  const unchanged =
+    shiftX === 0 &&
+    shiftY === 0 &&
+    fleet.width === nextW &&
+    fleet.height === nextH
+  if (unchanged) return nodes
+
+  return nodes.map((n) => {
+    if (n.id === fleetId) {
+      return {
+        ...n,
+        position: { x: nextFleetX, y: nextFleetY },
+        width: nextW,
+        height: nextH,
+        initialWidth: nextW,
+        initialHeight: nextH,
+        style: { ...(n.style ?? {}), width: nextW, height: nextH },
+      }
+    }
+    if (n.parentId === fleetId) {
+      return {
+        ...n,
+        position: {
+          x: Math.round(n.position.x - shiftX),
+          y: Math.round(n.position.y - shiftY),
+        },
+      }
+    }
+    return n
+  })
 }
 
 export interface BuiltTopologyGraph {
@@ -308,6 +402,7 @@ export function buildTopologyGraph({
   activeOnly,
   showSlackTopics = true,
   showColleagues = false,
+  selectedSquads,
   searchQuery,
   enrollingSlotIds,
   onQuickEnroll,
@@ -406,17 +501,27 @@ export function buildTopologyGraph({
     sessionBySlot.set(s.slot_id, s)
   }
 
+  const selectedSquadSet = new Set(
+    (selectedSquads ?? []).map(normalizeSquadKey).filter(Boolean),
+  )
+  const hasSquadFilter = selectedSquadSet.size > 0
+  const defaultSquadKey = normalizeSquadKey(`${data.moss_kube.name || 'moss-kube'} 直属`)
+
   const visibleMap = new Map<string, TeamSessionNode>()
   if (includeLocal) {
     const baseVisible = activeOnly
       ? data.nodes.filter((n) => isSessionRecentlyActive(n, nowMs))
       : data.nodes
     for (const s of baseVisible) {
+      if (hasSquadFilter) {
+        if (!s.enrolled) continue
+        const key = normalizeSquadKey(s.team_group?.trim() || defaultSquadKey)
+        if (!selectedSquadSet.has(key)) continue
+      }
       visibleMap.set(s.slot_id, s)
     }
-    // When activeOnly is enabled, preserve enrolled ancestors of visible enrolled sessions
-    // so active workers never get orphaned/broken parent edges or fake moss-kube edges.
-    if (activeOnly) {
+    // Preserve enrolled ancestors of visible enrolled sessions when activeOnly (and not cross-squad filtered)
+    if (activeOnly && !hasSquadFilter) {
       const queue = [...visibleMap.values()]
       while (queue.length > 0) {
         const cur = queue.pop()!
@@ -544,14 +649,18 @@ export function buildTopologyGraph({
   // under moss-kube. Each squad renders its internal pyramid tree(s) cleanly above any
   // same-group direct leaves, with ZERO edges slicing across cards!
   if (includeLocal && managedSessions.length > 0) {
-    const FLEET_HEADER_H = 52
-    const FLEET_PAD_X = 26
-    const FLEET_PAD_BOTTOM = 24
-    const FLEET_HEADER_GAP = 18
+    const FLEET_HEADER_H = FLEET_CONTAINER_HEADER_H
+    const FLEET_PAD_X = FLEET_CONTAINER_PAD_X
+    const FLEET_PAD_BOTTOM = FLEET_CONTAINER_PAD_BOTTOM
+    const FLEET_HEADER_GAP = FLEET_CONTAINER_HEADER_GAP
     const TREE_TO_LEAF_GAP = 48
+    const TREE_RANK_GAP_Y = 66
+    const TREE_WRAP_GAP_Y = 44
+    const TREE_SUBTREE_GAP_X = 44
+    const TREE_MAX_ROW_W = 1280
     const SQUAD_GAP_X = 44
-    const SQUAD_GAP_Y = 38
-    const MAX_ROW_WIDTH = 2680
+    const SQUAD_GAP_Y = 42
+    const MAX_ROW_WIDTH = 2480
     const cardW = NODE_DIMENSIONS.session.width
     const cardH = NODE_DIMENSIONS.session.height
 
@@ -587,6 +696,7 @@ export function buildTopologyGraph({
       attentionCount: number
       interruptedCount: number
       placements: BuiltSquadPlacement[]
+      wrappedChildRowBySlot: Map<string, number>
       internalEdges: Array<{ sourceSlot: string; targetSlot: string; child: TeamSessionNode }>
     }
 
@@ -652,69 +762,205 @@ export function buildTopologyGraph({
             attentionCount,
             interruptedCount,
             placements: [{ session: members[0]!, relX: 0, relY: 0 }],
+            wrappedChildRowBySlot: new Map(),
             internalEdges,
           }
         }
 
-        // 1. Lay out internal pyramid tree(s) with a local Dagre TB graph
+        // 1. Lay out internal pyramid tree(s) with a Smart Wrapped Org-Tree algorithm:
+        //    - Direct leaf subordinates wrap cleanly into 2–4 balanced columns (`pickAdaptiveGridCols`)
+        //      instead of stretching infinitely across a single horizontal line.
+        //    - Multi-level branch subtrees arrange side-by-side and wrap cleanly if exceeding TREE_MAX_ROW_W.
+        //    - Zero overlap guaranteed mathematically by bounding-box composition.
         const treeCoords = new Map<string, { x: number; y: number }>()
+        const wrappedChildRowBySlot = new Map<string, number>()
         let treeW = 0
         let treeH = 0
         if (treeMembers.length > 0) {
-          const sub = new dagre.graphlib.Graph({ compound: false })
-          sub.setDefaultEdgeLabel(() => ({}))
-          sub.setGraph({
-            rankdir: 'TB',
-            nodesep: 42,
-            ranksep: 74,
-            edgesep: 26,
-            marginx: 0,
-            marginy: 0,
-          })
+          const childrenByParent = new Map<string, TeamSessionNode[]>()
           for (const tm of treeMembers) {
-            sub.setNode(tm.slot_id, freshDim('session'))
+            const p = inGroupParent.get(tm.slot_id)
+            if (p) {
+              const list = childrenByParent.get(p) ?? []
+              list.push(tm)
+              childrenByParent.set(p, list)
+            }
           }
-          for (const edge of internalEdges) {
-            sub.setEdge(edge.sourceSlot, edge.targetSlot)
-          }
-          dagre.layout(sub)
+          const roots = treeMembers.filter((tm) => !inGroupParent.has(tm.slot_id))
+          const visitedTree = new Set<string>()
 
-          let minX = Infinity
-          let minY = Infinity
-          let maxX = -Infinity
-          let maxY = -Infinity
-          for (const tm of treeMembers) {
-            const p = sub.node(tm.slot_id) as { x?: number; y?: number } | undefined
-            const x = Math.round((p?.x ?? 0) - cardW / 2)
-            const y = Math.round((p?.y ?? 0) - cardH / 2)
-            treeCoords.set(tm.slot_id, { x, y })
-            minX = Math.min(minX, x)
-            minY = Math.min(minY, y)
-            maxX = Math.max(maxX, x + cardW)
-            maxY = Math.max(maxY, y + cardH)
+          interface SubtreeBox {
+            w: number
+            h: number
+            coords: Array<{ slotId: string; x: number; y: number }>
           }
-          for (const tm of treeMembers) {
-            const c = treeCoords.get(tm.slot_id)!
-            treeCoords.set(tm.slot_id, { x: c.x - minX, y: c.y - minY })
+
+          const layoutSubtree = (root: TeamSessionNode): SubtreeBox => {
+            visitedTree.add(root.slot_id)
+            const directChildren = (childrenByParent.get(root.slot_id) ?? []).filter(
+              (c) => !visitedTree.has(c.slot_id),
+            )
+            if (directChildren.length === 0) {
+              return { w: cardW, h: cardH, coords: [{ slotId: root.slot_id, x: 0, y: 0 }] }
+            }
+
+            const branchChildren = directChildren.filter(
+              (c) => (childrenByParent.get(c.slot_id)?.length ?? 0) > 0,
+            )
+            const leafChildren = directChildren.filter(
+              (c) => (childrenByParent.get(c.slot_id)?.length ?? 0) === 0,
+            )
+
+            // Layout nested branch subtrees (wrapping into balanced rows if wide)
+            let branchesW = 0
+            let branchesH = 0
+            const branchCoords: Array<{ slotId: string; x: number; y: number }> = []
+            if (branchChildren.length > 0) {
+              const boxes = branchChildren.map((bc) => layoutSubtree(bc))
+              const rows: SubtreeBox[][] = []
+              let curRow: SubtreeBox[] = []
+              let curW = 0
+              for (const b of boxes) {
+                const addW = curRow.length === 0 ? b.w : TREE_SUBTREE_GAP_X + b.w
+                if (curRow.length > 0 && curW + addW > TREE_MAX_ROW_W) {
+                  rows.push(curRow)
+                  curRow = [b]
+                  curW = b.w
+                } else {
+                  curRow.push(b)
+                  curW += addW
+                }
+              }
+              if (curRow.length > 0) rows.push(curRow)
+
+              const rowWidths = rows.map(
+                (r) => r.reduce((s, b) => s + b.w, 0) + Math.max(0, r.length - 1) * TREE_SUBTREE_GAP_X,
+              )
+              branchesW = Math.max(...rowWidths)
+              let yCur = 0
+              rows.forEach((r, rIdx) => {
+                const rW = rowWidths[rIdx]!
+                let xCur = Math.round((branchesW - rW) / 2)
+                let rH = 0
+                for (const b of r) {
+                  for (const pt of b.coords) {
+                    branchCoords.push({ slotId: pt.slotId, x: xCur + pt.x, y: yCur + pt.y })
+                  }
+                  xCur += b.w + TREE_SUBTREE_GAP_X
+                  rH = Math.max(rH, b.h)
+                }
+                yCur += rH + (rIdx < rows.length - 1 ? TREE_WRAP_GAP_Y : 0)
+              })
+              branchesH = yCur
+            }
+
+            // Layout direct leaf subordinates in a smart 2–4 column wrapped grid
+            let leavesW = 0
+            let leavesH = 0
+            const leafCoords: Array<{ slotId: string; x: number; y: number }> = []
+            if (leafChildren.length > 0) {
+              const cols = pickAdaptiveGridCols(leafChildren.length)
+              const totalRows = Math.ceil(leafChildren.length / cols)
+              leavesW = cols * cardW + (cols - 1) * GRID_GAP_X
+              leavesH = totalRows * cardH + (totalRows - 1) * TREE_WRAP_GAP_Y
+              for (let r = 0; r < totalRows; r++) {
+                const rowSlice = leafChildren.slice(r * cols, (r + 1) * cols)
+                const rowW = rowSlice.length * cardW + (rowSlice.length - 1) * GRID_GAP_X
+                const rowStartX = Math.round((leavesW - rowW) / 2)
+                const rowY = r * (cardH + TREE_WRAP_GAP_Y)
+                rowSlice.forEach((child, cIdx) => {
+                  visitedTree.add(child.slot_id)
+                  wrappedChildRowBySlot.set(child.slot_id, r)
+                  leafCoords.push({
+                    slotId: child.slot_id,
+                    x: rowStartX + cIdx * (cardW + GRID_GAP_X),
+                    y: rowY,
+                  })
+                })
+              }
+            }
+
+            const totalW = Math.max(cardW, branchesW, leavesW)
+            const coords: Array<{ slotId: string; x: number; y: number }> = [
+              { slotId: root.slot_id, x: Math.round((totalW - cardW) / 2), y: 0 },
+            ]
+            let yCursor = cardH + TREE_RANK_GAP_Y
+            if (branchCoords.length > 0) {
+              const bx = Math.round((totalW - branchesW) / 2)
+              for (const pt of branchCoords) {
+                coords.push({ slotId: pt.slotId, x: bx + pt.x, y: yCursor + pt.y })
+              }
+              yCursor += branchesH + (leafCoords.length > 0 ? TREE_WRAP_GAP_Y : 0)
+            }
+            if (leafCoords.length > 0) {
+              const lx = Math.round((totalW - leavesW) / 2)
+              for (const pt of leafCoords) {
+                coords.push({ slotId: pt.slotId, x: lx + pt.x, y: yCursor + pt.y })
+              }
+              yCursor += leavesH
+            }
+            return { w: totalW, h: yCursor, coords }
           }
-          treeW = Math.max(cardW, maxX - minX)
-          treeH = Math.max(cardH, maxY - minY)
+
+          const rootBoxes = roots.map((r) => layoutSubtree(r))
+          // Safety net for any cycle/disconnected node not reached from roots
+          for (const tm of treeMembers) {
+            if (!visitedTree.has(tm.slot_id)) {
+              rootBoxes.push(layoutSubtree(tm))
+            }
+          }
+
+          // Wrap multiple independent leader roots inside the same squad cleanly
+          const rootRows: SubtreeBox[][] = []
+          let curRow: SubtreeBox[] = []
+          let curW = 0
+          for (const rb of rootBoxes) {
+            const addW = curRow.length === 0 ? rb.w : TREE_SUBTREE_GAP_X + rb.w
+            if (curRow.length > 0 && curW + addW > TREE_MAX_ROW_W) {
+              rootRows.push(curRow)
+              curRow = [rb]
+              curW = rb.w
+            } else {
+              curRow.push(rb)
+              curW += addW
+            }
+          }
+          if (curRow.length > 0) rootRows.push(curRow)
+
+          const rowWidths = rootRows.map(
+            (r) => r.reduce((s, b) => s + b.w, 0) + Math.max(0, r.length - 1) * TREE_SUBTREE_GAP_X,
+          )
+          treeW = Math.max(cardW, ...rowWidths)
+          let yCur = 0
+          rootRows.forEach((r, rIdx) => {
+            const rW = rowWidths[rIdx]!
+            let xCur = Math.round((treeW - rW) / 2)
+            let rH = 0
+            for (const b of r) {
+              for (const pt of b.coords) {
+                treeCoords.set(pt.slotId, { x: xCur + pt.x, y: yCur + pt.y })
+              }
+              xCur += b.w + TREE_SUBTREE_GAP_X
+              rH = Math.max(rH, b.h)
+            }
+            yCur += rH + (rIdx < rootRows.length - 1 ? TREE_WRAP_GAP_Y : 0)
+          })
+          treeH = Math.max(cardH, yCur)
         }
 
-        // 2. Lay out same-group direct leaf members in a balanced grid below tree(s)
+        // 2. Lay out same-group direct leaf members in a balanced 2–4 column grid below tree(s)
         let leafW = 0
         let leafH = 0
         let leafCols = 1
         if (leafMembers.length > 0) {
+          leafCols = pickAdaptiveGridCols(leafMembers.length)
           if (treeW > 0) {
             const fitCols = Math.max(
               2,
               Math.min(4, Math.floor((treeW + GRID_GAP_X) / (cardW + GRID_GAP_X))),
             )
-            leafCols = Math.min(leafMembers.length, Math.max(3, fitCols))
-          } else {
-            leafCols = leafMembers.length <= 4 ? 2 : leafMembers.length <= 9 ? 3 : 4
-            leafCols = Math.min(leafCols, leafMembers.length)
+            leafCols = Math.min(leafMembers.length, Math.max(leafCols, fitCols))
+            leafCols = Math.min(4, leafCols)
           }
           const leafRows = Math.ceil(leafMembers.length / leafCols)
           leafW = leafCols * cardW + (leafCols - 1) * GRID_GAP_X
@@ -727,7 +973,7 @@ export function buildTopologyGraph({
           (treeH > 0 && leafH > 0 ? TREE_TO_LEAF_GAP : 0) +
           (leafH > 0 ? leafH : 0)
         // Guarantee comfortable header breathing room for narrow 2-member vertical squads
-        const boxW = Math.max(460, innerW + FLEET_PAD_X * 2)
+        const boxW = Math.max(FLEET_CONTAINER_MIN_W, innerW + FLEET_PAD_X * 2)
         const boxH = FLEET_HEADER_H + FLEET_HEADER_GAP + innerH + FLEET_PAD_BOTTOM
 
         const placements: BuiltSquadPlacement[] = []
@@ -742,18 +988,20 @@ export function buildTopologyGraph({
           })
         }
 
-        const leafStartX = Math.round((boxW - leafW) / 2)
-        const leafStartY =
-          treeStartY + (treeH > 0 ? treeH + TREE_TO_LEAF_GAP : 0)
-        leafMembers.forEach((lm, idx) => {
-          const col = idx % leafCols
-          const r = Math.floor(idx / leafCols)
-          placements.push({
-            session: lm,
-            relX: leafStartX + col * (cardW + GRID_GAP_X),
-            relY: leafStartY + r * (cardH + GRID_GAP_Y),
+        const leafStartY = treeStartY + (treeH > 0 ? treeH + TREE_TO_LEAF_GAP : 0)
+        const totalLeafRows = leafMembers.length > 0 ? Math.ceil(leafMembers.length / leafCols) : 0
+        for (let r = 0; r < totalLeafRows; r++) {
+          const rowSlice = leafMembers.slice(r * leafCols, (r + 1) * leafCols)
+          const rowW = rowSlice.length * cardW + (rowSlice.length - 1) * GRID_GAP_X
+          const rowStartX = Math.round((boxW - rowW) / 2)
+          rowSlice.forEach((lm, col) => {
+            placements.push({
+              session: lm,
+              relX: rowStartX + col * (cardW + GRID_GAP_X),
+              relY: leafStartY + r * (cardH + GRID_GAP_Y),
+            })
           })
-        })
+        }
 
         return {
           normalizedKey,
@@ -768,6 +1016,7 @@ export function buildTopologyGraph({
           attentionCount,
           interruptedCount,
           placements,
+          wrappedChildRowBySlot,
           internalEdges,
         }
       })
@@ -858,7 +1107,6 @@ export function buildTopologyGraph({
               id,
               type: 'session',
               parentId: fleetId,
-              extent: 'parent',
               zIndex: 10,
               position: { x: p.relX, y: p.relY },
               initialWidth: cardW,
@@ -877,8 +1125,9 @@ export function buildTopologyGraph({
             initialHeight: sq.boxH,
             style: { width: sq.boxW, height: sq.boxH },
             zIndex: 0,
-            draggable: false,
-            selectable: false,
+            draggable: true,
+            dragHandle: '.moss-fleet-drag-handle',
+            selectable: true,
             data: {
               kind: 'directFleet',
               squadTitle: `${sq.groupName} 编队`,
@@ -923,6 +1172,7 @@ export function buildTopologyGraph({
             const srcId = sessionNodeId(edge.sourceSlot)
             const dstId = sessionNodeId(edge.targetSlot)
             const isBusy = edge.child.status === 'running' && edge.child.busy
+            const wrappedRow = sq.wrappedChildRowBySlot.get(edge.targetSlot) ?? 0
             const strokeColor = isBusy
               ? 'var(--primary)'
               : edge.child.status === 'interrupted'
@@ -935,12 +1185,13 @@ export function buildTopologyGraph({
               sourceHandle: 'bottom',
               targetHandle: 'top',
               type: 'smoothstep',
-              pathOptions: { borderRadius: 12, offset: 26 },
-              zIndex: 15,
+              pathOptions: { borderRadius: 12, offset: wrappedRow > 0 ? 18 : 26 },
+              zIndex: wrappedRow > 0 ? 5 : 15,
               animated: isBusy,
               style: {
                 stroke: strokeColor,
-                strokeWidth: isBusy ? 2 : 1.6,
+                strokeWidth: isBusy ? 2 : 1.5,
+                opacity: wrappedRow > 0 ? 0.78 : 1,
               },
               markerEnd: {
                 type: MarkerType.ArrowClosed,

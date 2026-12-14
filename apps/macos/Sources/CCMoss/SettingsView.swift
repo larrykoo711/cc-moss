@@ -543,6 +543,7 @@ struct GeneralSettings: View {
     @State private var bypass = true
     @State private var bypassError: String?
     @State private var defaultAgentError: String?
+    @State private var defaultEffortError: String?
 
     var body: some View {
         SettingsCard(title: L.t("Startup", "启动")) {
@@ -608,6 +609,20 @@ struct GeneralSettings: View {
                 )
             }
             CardRow(
+                title: L.t("Reasoning effort", "默认推理强度 (Effort)"),
+                detail: defaultEffortError ?? L.t("Default --effort level passed to Claude / AGY new sessions.",
+                                                  "新建 Claude / AGY 会话时默认传入的 --effort 档位。"),
+                divider: true
+            ) {
+                SlidingPicker(
+                    selection: Binding(
+                        get: { model.defaultEffort.rawValue },
+                        set: { setDefaultEffort(SessionEffort(rawValue: $0) ?? .auto) }
+                    ),
+                    options: SessionEffort.allCases.map { ($0.rawValue, $0.label()) }
+                )
+            }
+            CardRow(
                 title: L.t("Let it work on its own", "直接放手干"),
                 detail: bypassError ?? L.t("New sessions don't stop to ask for permission (bypass).",
                                            "新会话不再逐条问你权限（bypass）。"),
@@ -625,6 +640,7 @@ struct GeneralSettings: View {
         .task {
             await loadPermissionMode()
             await model.loadDefaultAgent()
+            await model.loadDefaultEffort()
         }
         SettingsCard(title: L.t("Workspace", "工作区")) {
             WorkspaceRow(model: model)
@@ -643,6 +659,21 @@ struct GeneralSettings: View {
             } catch {
                 model.defaultAgent = previous
                 defaultAgentError = L.t("Couldn't save it: \(error)", "没存上：\(error)")
+            }
+        }
+    }
+
+    private func setDefaultEffort(_ next: SessionEffort) {
+        let previous = model.defaultEffort
+        guard next != previous else { return }
+        model.defaultEffort = next
+        Task {
+            do {
+                try await model.saveDefaultEffort(next)
+                defaultEffortError = nil
+            } catch {
+                model.defaultEffort = previous
+                defaultEffortError = L.t("Couldn't save it: \(error)", "没存上：\(error)")
             }
         }
     }

@@ -12,6 +12,7 @@
 pub mod api_audit_skills;
 pub mod api_knowledge_contacts;
 pub mod api_overview_todos;
+pub mod api_runtime_watch;
 pub mod api_switches_sse;
 pub mod api_team;
 pub mod assets;
@@ -316,6 +317,7 @@ pub fn spawn_server(
         let worker_ctx = Arc::clone(&ctx);
         match std::thread::Builder::new()
             .name(format!("moss-web-http-{idx}"))
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || run_accept_loop(srv, worker_ctx))
         {
             Ok(handle) => workers.push(handle),
@@ -832,6 +834,16 @@ fn route_api(
         }
         (Method::Post, "/api/v1/skills/dispatch-upgrade") => {
             api_audit_skills::handle_skills_dispatch_upgrade(ctx, body)
+        }
+
+        // 07 Runtime & 5-Watch Patrol Inspector
+        (Method::Get, "/api/v1/runtime/watch") => api_runtime_watch::handle_runtime_watch(ctx),
+        (Method::Post, "/api/v1/runtime/check") => api_runtime_watch::handle_runtime_check(ctx),
+        (Method::Post, "/api/v1/runtime/reconcile") => {
+            api_runtime_watch::handle_runtime_reconcile(ctx)
+        }
+        (Method::Post, "/api/v1/runtime/dispatch-upgrade") => {
+            api_runtime_watch::handle_runtime_dispatch_upgrade(ctx, body)
         }
 
         // Footer 3 Exclusive Runtime Switches
