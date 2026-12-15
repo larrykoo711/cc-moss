@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MossKit
 import SwiftUI
@@ -1709,3 +1710,4 @@ private struct BrandIconShowcase: View {
 
 /// Takes the keyboard like the real panel (`KeyPanel`), so a probe's clicks and root shortcuts land.
 private final class ProbeWindow: KeyPanel {}
+#endif

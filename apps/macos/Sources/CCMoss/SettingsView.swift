@@ -919,9 +919,9 @@ struct AppIconTile: View {
                         .strokeBorder(Color.white.opacity(0.08))
                 )
                 .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-            if animated {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-                    Continuum(phase: reduceMotion ? 0.25 : (context.date.timeIntervalSince(start) / 3).truncatingRemainder(dividingBy: 1))
+            if animated && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    Continuum(phase: (context.date.timeIntervalSince(start) / 3).truncatingRemainder(dividingBy: 1))
                         .stroke(style: StrokeStyle(lineWidth: size * 0.07, lineCap: .round, lineJoin: .round))
                         .foregroundStyle(Theme.brand)
                         .frame(width: size * 0.75, height: size * 0.75)
@@ -1081,7 +1081,7 @@ struct AboutSettings: View {
     private var updateDetail: String? {
         if let problem { return problem }
         switch update {
-        case .idle: return L.t("Checks automatically once a day.", "每天自动检查一次。")
+        case .idle: return L.t("Checks automatically every 6 hours.", "每 6 小时自动检查一次。")
         case .checking: return nil
         case .current(let v): return L.t("Version \(v)", "当前版本 \(v)")
         case .available(let info):

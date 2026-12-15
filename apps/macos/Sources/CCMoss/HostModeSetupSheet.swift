@@ -100,10 +100,6 @@ enum HostModeSetupWindow {
         bringForward()
     }
 
-    static func resize(to targetSize: CGSize, animated: Bool = true) {
-        PermissionWindowArranger.resizeCentered(window, to: targetSize, animated: animated)
-    }
-
     static func bringForward() {
         guard let window else { return }
         NSApp.activate(ignoringOtherApps: true)

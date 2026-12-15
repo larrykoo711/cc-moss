@@ -27,6 +27,27 @@ use crate::slack::redact_text;
 pub const DEFAULT_API_BASE: &str = "https://slack.com/api";
 /// Debug-only environment variable overriding the Slack API base URL for loopback mock tests.
 pub const TEST_API_BASE_ENV: &str = "CC_MOSS_SLACK_API_BASE";
+/// Maximum `Retry-After` delay (seconds) honored automatically on transient HTTP 429
+/// for idempotent read endpoints; larger delays surface immediately to caller backoff.
+const MAX_429_RETRY_AFTER_SECS: u64 = 10;
+/// Maximum automatic retry attempts on transient HTTP 429 for idempotent read endpoints.
+const MAX_429_READ_RETRIES: usize = 2;
+
+fn is_idempotent_read_method(method: &str) -> bool {
+    matches!(
+        method,
+        "auth.test"
+            | "users.info"
+            | "users.list"
+            | "conversations.list"
+            | "conversations.info"
+            | "conversations.members"
+            | "conversations.replies"
+            | "conversations.history"
+            | "conversations.open"
+            | "chat.getPermalink"
+    )
+}
 
 /// Result of `auth.test`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -732,6 +753,9 @@ impl HttpSlackApi {
 
     /// POST with `Content-Type: application/x-www-form-urlencoded` and return both the
     /// parsed JSON payload and normalized `X-OAuth-Scopes` header entries.
+    ///
+    /// Automatically retries idempotent read endpoints on transient HTTP 429 when
+    /// `Retry-After <= MAX_429_RETRY_AFTER_SECS` (up to `MAX_429_READ_RETRIES` times).
     fn post_form_with_scopes(
         &self,
         method: &str,
@@ -747,13 +771,34 @@ impl HttpSlackApi {
             encoded.push('=');
             encoded.push_str(&percent_encode(v));
         }
-        let resp = self
-            .agent
-            .post(&self.endpoint(method))
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/x-www-form-urlencoded")
-            .send_string(&encoded);
-        parse_response_with_scopes(resp)
+        let max_attempts = if is_idempotent_read_method(method) {
+            1 + MAX_429_READ_RETRIES
+        } else {
+            1
+        };
+        let url = self.endpoint(method);
+        let auth = format!("Bearer {token}");
+        for attempt in 0..max_attempts {
+            let resp = self
+                .agent
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(&encoded);
+            match parse_response_with_scopes(resp) {
+                Err(SlackApiError::RateLimited { retry_after_secs })
+                    if attempt + 1 < max_attempts
+                        && retry_after_secs <= MAX_429_RETRY_AFTER_SECS =>
+                {
+                    if retry_after_secs > 0 {
+                        std::thread::sleep(Duration::from_secs(retry_after_secs));
+                    }
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("max_attempts is always >= 1")
     }
 
     /// POST with `Content-Type: application/x-www-form-urlencoded` (MANDATORY for
@@ -770,6 +815,9 @@ impl HttpSlackApi {
     }
 
     /// GET with URL-encoded query parameters + `Authorization: Bearer` (e.g. `chat.getPermalink`).
+    ///
+    /// Automatically retries idempotent GET read endpoints on transient HTTP 429 when
+    /// `Retry-After <= MAX_429_RETRY_AFTER_SECS`.
     fn get_query(
         &self,
         method: &str,
@@ -788,12 +836,28 @@ impl HttpSlackApi {
                 url.push_str(&percent_encode(v));
             }
         }
-        let resp = self
-            .agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .call();
-        parse_response(resp)
+        let max_attempts = if is_idempotent_read_method(method) {
+            1 + MAX_429_READ_RETRIES
+        } else {
+            1
+        };
+        let auth = format!("Bearer {token}");
+        for attempt in 0..max_attempts {
+            let resp = self.agent.get(&url).set("Authorization", &auth).call();
+            match parse_response(resp) {
+                Err(SlackApiError::RateLimited { retry_after_secs })
+                    if attempt + 1 < max_attempts
+                        && retry_after_secs <= MAX_429_RETRY_AFTER_SECS =>
+                {
+                    if retry_after_secs > 0 {
+                        std::thread::sleep(Duration::from_secs(retry_after_secs));
+                    }
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("max_attempts is always >= 1")
     }
 
     /// POST with `Content-Type: application/json; charset=utf-8` (for `chat.*`, `views.open`).
@@ -3383,5 +3447,113 @@ mod tests {
         assert!(!body3.contains("secretvalue999"), "{body3}");
         assert!(!body3.contains("<!channel>"), "{body3}");
         assert!(body3.contains("[REDACTED]"), "{body3}");
+    }
+
+    fn spawn_sequence_server(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut served = 0usize;
+            for (status, extra_headers, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                served += 1;
+            }
+            served
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn http_429_retries_idempotent_reads_bounded_and_surfaces_on_post_or_large_delay() {
+        let bot_tok = concat!("xox", "b-1234567890-abcdef12345");
+
+        // 1. Idempotent GET (`chat.getPermalink`) retries transient 429 (Retry-After: 0) and succeeds.
+        let (base1, h1) = spawn_sequence_server(vec![
+            (
+                "429 Too Many Requests",
+                "Retry-After: 0\r\n",
+                r#"{"ok":false,"error":"ratelimited"}"#,
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"ok":true,"permalink":"https://demo.slack.com/archives/D0123456789/p1733000500000100"}"#,
+            ),
+        ]);
+        let link = HttpSlackApi::new(base1)
+            .chat_get_permalink(bot_tok, "D0123456789", "1733000500.000100")
+            .unwrap();
+        assert!(link.contains("p1733000500000100"));
+        assert_eq!(h1.join().unwrap(), 2);
+
+        // 2. Idempotent form read (`users.info`) retries transient 429 (Retry-After: 0) and succeeds.
+        let (base2, h2) = spawn_sequence_server(vec![
+            (
+                "429 Too Many Requests",
+                "Retry-After: 0\r\n",
+                r#"{"ok":false,"error":"ratelimited"}"#,
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"ok":true,"user":{"id":"U0123456789","name":"alice","profile":{"display_name":"Alice"}}}"#,
+            ),
+        ]);
+        let info = HttpSlackApi::new(base2)
+            .users_info(bot_tok, "U0123456789")
+            .unwrap();
+        assert_eq!(info.display_name.as_deref(), Some("Alice"));
+        assert_eq!(h2.join().unwrap(), 2);
+
+        // 3. Large Retry-After (> 10s cap) surfaces immediately without sleeping or retrying.
+        let (base3, h3) = spawn_sequence_server(vec![(
+            "429 Too Many Requests",
+            "Retry-After: 30\r\n",
+            r#"{"ok":false,"error":"ratelimited"}"#,
+        )]);
+        let err3 = HttpSlackApi::new(base3)
+            .users_info(bot_tok, "U0123456789")
+            .unwrap_err();
+        assert_eq!(
+            err3,
+            SlackApiError::RateLimited {
+                retry_after_secs: 30
+            }
+        );
+        assert_eq!(h3.join().unwrap(), 1);
+
+        // 4. Non-idempotent POST (`chat.postMessage`) NEVER auto-retries 429 (surfaces cleanly).
+        let (base4, h4) = spawn_sequence_server(vec![(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            r#"{"ok":false,"error":"ratelimited"}"#,
+        )]);
+        let err4 = HttpSlackApi::new(base4)
+            .chat_post_message(
+                bot_tok,
+                &PostMessageRequest {
+                    channel: "D0123456789".into(),
+                    text: "hello".into(),
+                    thread_ts: None,
+                    blocks: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err4,
+            SlackApiError::RateLimited {
+                retry_after_secs: 0
+            }
+        );
+        assert_eq!(h4.join().unwrap(), 1);
     }
 }

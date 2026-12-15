@@ -74,6 +74,8 @@ struct WelcomeView: View {
     @State private var checkingLaunch = false
     @State private var launching = false
     @State private var launchProblem: String?
+    @State private var autoEnableLoginApplied = false
+    @State private var transitioningStep = false
     @AppStorage(PetController.enabledKey) private var moEnabled = false
     @State private var moWasAlreadyEnabled = false
     @Environment(\.colorScheme) private var scheme
@@ -662,6 +664,7 @@ struct WelcomeView: View {
             StartupChoice(
                 live: live,
                 autoEnableLoginOnAppear: firstRunLocked && !isRestartRepair,
+                autoEnableLoginApplied: $autoEnableLoginApplied,
                 isHostMode: selectedMode == .host,
                 fullDiskAccess: fullDiskAccess,
                 cliPath: model.cliPath ?? model.client?.executable,
@@ -1682,6 +1685,7 @@ struct WelcomeView: View {
                 .buttonStyle(PressStyle())
                 .focusable(false)
                 .handCursor()
+                .disabled(transitioningStep)
             }
 
             if flow.step == .done, !primaryStepBlocked {
@@ -1706,6 +1710,7 @@ struct WelcomeView: View {
                 .buttonStyle(PressStyle())
                 .focusable(false)
                 .handCursor()
+                .disabled(transitioningStep)
             }
 
             if flow.step == .done, selectedMode == .host, !firstRunLocked, slackStatus?.connected != true {
@@ -1718,6 +1723,7 @@ struct WelcomeView: View {
                 Button(L.t("Later", "以后再说")) { move(forward: true) { $0.skipStep() } }
                     .buttonStyle(.plain)
                     .focusable(false)
+                    .disabled(transitioningStep)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
@@ -1745,7 +1751,7 @@ struct WelcomeView: View {
                     move(forward: true) { $0.next() }
                 }
             }
-            .disabled(connecting || asking || launching || primaryStepBlocked)
+            .disabled(connecting || asking || launching || transitioningStep || primaryStepBlocked)
             .keyboardShortcut(.defaultAction)
         }
     }
@@ -1782,6 +1788,8 @@ struct WelcomeView: View {
     }
 
     private func move(forward: Bool, _ change: @escaping (inout WelcomeFlow) -> Void) {
+        guard !transitioningStep else { return }
+        transitioningStep = true
         self.forward = forward
         moveGeneration &+= 1
         let generation = moveGeneration
@@ -1791,7 +1799,10 @@ struct WelcomeView: View {
         let exitDuration = reduceMotion ? 0.08 : 0.11
         withAnimation(.easeOut(duration: exitDuration)) { stepPhase = .exiting }
         DispatchQueue.main.asyncAfter(deadline: .now() + exitDuration + 0.01) {
-            guard moveGeneration == generation else { return }
+            guard moveGeneration == generation else {
+                transitioningStep = false
+                return
+            }
             var tx = Transaction(animation: nil)
             tx.disablesAnimations = true
             withTransaction(tx) {
@@ -1801,8 +1812,12 @@ struct WelcomeView: View {
             WelcomeWindow.currentStep = flow.step
             persistWelcomeCheckpoint(withHostSetup: subflow != .none)
             DispatchQueue.main.async {
-                guard moveGeneration == generation else { return }
+                guard moveGeneration == generation else {
+                    transitioningStep = false
+                    return
+                }
                 enter()
+                transitioningStep = false
             }
         }
     }
@@ -1982,35 +1997,6 @@ enum WelcomeSound {
 }
 
 // MARK: - Pieces
-
-/// The main button: tall, in the brand colour, with a gentle press.
-private struct BigButton: View {
-    let title: String
-    let icon: String
-    var busy = false
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                if busy { ProgressView().controlSize(.small) }
-                Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1).fixedSize()
-                if !busy { Image(systemName: icon).font(.system(size: 12, weight: .bold)) }
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(Capsule().fill(Theme.brand.opacity(hovering ? 0.9 : 1)))
-            .shadow(color: Theme.brand.opacity(0.35), radius: hovering ? 10 : 6, y: 3)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(PressStyle())
-        .focusable(false)
-        .handCursor()
-        .delayedHover { inside in withAnimation(.easeOut(duration: 0.15)) { hovering = inside } }
-    }
-}
 
 /// A tactile glass choice card adapted for the atmospheric Welcome canvas.
 private struct ChoiceCard<Content: View>: View {
@@ -2242,6 +2228,7 @@ private struct ShortcutChoice: View {
 private struct StartupChoice: View {
     let live: Bool
     var autoEnableLoginOnAppear: Bool
+    @Binding var autoEnableLoginApplied: Bool
     var isHostMode: Bool
     var fullDiskAccess: Grant
     var cliPath: String?
@@ -2261,6 +2248,7 @@ private struct StartupChoice: View {
     init(
         live: Bool,
         autoEnableLoginOnAppear: Bool = false,
+        autoEnableLoginApplied: Binding<Bool> = .constant(true),
         isHostMode: Bool = false,
         fullDiskAccess: Grant = .unknown,
         cliPath: String? = nil,
@@ -2272,6 +2260,7 @@ private struct StartupChoice: View {
     ) {
         self.live = live
         self.autoEnableLoginOnAppear = autoEnableLoginOnAppear
+        self._autoEnableLoginApplied = autoEnableLoginApplied
         self.isHostMode = isHostMode
         self.fullDiskAccess = fullDiskAccess
         self.cliPath = cliPath
@@ -2416,9 +2405,13 @@ private struct StartupChoice: View {
         .onAppear {
             guard live else { return }
             openAtLogin = LoginItem.isEnabled
+            let shouldAutoEnable = autoEnableLoginOnAppear && !autoEnableLoginApplied
+            if shouldAutoEnable {
+                autoEnableLoginApplied = true
+            }
             Task {
                 let current = await LoginItem.refresh()
-                if !current && autoEnableLoginOnAppear {
+                if !current && shouldAutoEnable {
                     try? await LoginItem.set(true)
                 }
                 openAtLogin = LoginItem.isEnabled
@@ -2429,6 +2422,7 @@ private struct StartupChoice: View {
 
     private func apply(_ on: Bool) {
         guard live, on != LoginItem.isEnabled, !loginBusy else { return }
+        autoEnableLoginApplied = true
         loginBusy = true
         Task {
             try? await LoginItem.set(on)
@@ -2500,34 +2494,6 @@ private struct MoChoice: View {
 
     private func changed() {
         NotificationCenter.default.post(name: PetController.settingsChanged, object: nil)
-    }
-}
-
-/// Raycast-grade segmented step progress bar across the top of Welcome's left pane.
-/// Each step is a clean slim capsule: completed steps softly filled, the active step
-/// lit in brand coral, and upcoming steps quiet hairlines.
-private struct WelcomeSegmentedProgress: View {
-    let flow: WelcomeFlow
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(WelcomeFlow.Step.allCases, id: \.self) { s in
-                Capsule()
-                    .fill(fill(s))
-                    .frame(height: s == flow.step ? 4 : 3)
-            }
-        }
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: flow.step)
-        .accessibilityLabel(L.t("Step \(flow.progress.0) of \(flow.progress.1)", "第 \(flow.progress.0) 步，共 \(flow.progress.1) 步"))
-    }
-
-    private func fill(_ s: WelcomeFlow.Step) -> Color {
-        if s == flow.step { return Theme.brand }
-        if s.rawValue < flow.step.rawValue {
-            return Theme.brand.opacity(scheme == .dark ? 0.45 : 0.38)
-        }
-        return Color.primary.opacity(scheme == .dark ? 0.12 : 0.10)
     }
 }
 
@@ -2633,10 +2599,6 @@ enum WelcomeWindow {
         bring(w)
     }
 
-    static func resize(to targetSize: CGSize, animated: Bool = true) {
-        PermissionWindowArranger.resizeCentered(window, to: targetSize, animated: animated)
-    }
-
     /// Back in front, e.g. after allowing something in System Settings.
     static func bringForward() {
         if let window { bring(window) }
@@ -2656,6 +2618,7 @@ enum WelcomeWindow {
 /// terminal's cc-moss, which shares the setting) right away.
 private struct LanguageSwitch: View {
     let client: MossClient?
+    @State private var switching = false
     @Environment(\.colorScheme) private var scheme
     private var lang: Lang { LanguageState.shared.lang }
 
@@ -2672,8 +2635,12 @@ private struct LanguageSwitch: View {
     private func item(_ title: String, _ target: Lang) -> some View {
         let on = lang == target
         return Button {
-            guard !on else { return }
-            Task { try? await LanguageState.shared.choose(target == .zh ? .zh : .en, client: client) }
+            guard !on, !switching else { return }
+            switching = true
+            Task { @MainActor in
+                defer { switching = false }
+                try? await LanguageState.shared.choose(target == .zh ? .zh : .en, client: client)
+            }
         } label: {
             Text(title)
                 .font(.system(size: 11, weight: on ? .semibold : .regular))

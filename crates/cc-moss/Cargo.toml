@@ -20,11 +20,11 @@ crossterm.workspace = true
 moss-core = { path = "../moss-core" }
 nucleo-matcher.workspace = true
 ratatui.workspace = true
-unicode-width = "0.2"
+unicode-width.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-libc = "0.2"
-signal-hook = "0.4"
+libc.workspace = true
+signal-hook.workspace = true
 tiny_http.workspace = true
 rust-embed.workspace = true
 uuid.workspace = true
@@ -32,6 +32,5 @@ uuid.workspace = true
 [dev-dependencies]
 moss-core = { path = "../moss-core", features = ["test-permits"] }
 rusqlite.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tungstenite.workspace = true

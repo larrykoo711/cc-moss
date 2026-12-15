@@ -721,6 +721,7 @@ public enum SlackManifestFallback {
           - message.groups
           - message.im
           - message.mpim
+          - reaction_added
       interactivity:
         is_enabled: true
       is_mcp_enabled: false

@@ -297,6 +297,233 @@ fn replace_mentions_in_prose(segment: &str, candidates: &[(Vec<char>, String)]) 
     out
 }
 
+/// Normalize `**...**` bold delimiter boundaries for CJK text and Unicode/fullwidth
+/// punctuation so CommonMark / Slack native `markdown` blocks never render raw `**`
+/// due to flanking failures (e.g. `**白屏问题（已修）**：` or `这是**「重点」**内容`).
+///
+/// Guarantees:
+/// - Never modifies fenced code blocks (`` ``` `` / `~~~`), inline code spans (`` `...` ``),
+///   Slack angle-bracket tokens (`<@...>`, `<http...>`, `<#...>`, `<!...>`), or bare URLs.
+/// - Idempotent: already-spaced spans remain unchanged.
+pub fn normalize_cjk_bold(text: &str) -> String {
+    if !text.contains("**") {
+        return text.to_string();
+    }
+    let normalized = text.replace("\r\n", "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for line in normalized.split('\n') {
+        if let Some((ch, len)) = in_fence {
+            out_lines.push(line.to_string());
+            if is_fence_close(line, ch, len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = detect_fence_open(line) {
+            in_fence = Some(fence);
+            out_lines.push(line.to_string());
+            continue;
+        }
+        out_lines.push(normalize_cjk_bold_in_line(line));
+    }
+
+    out_lines.join("\n")
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+fn is_fullwidth_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '：' | '，'
+            | '。'
+            | '、'
+            | '；'
+            | '！'
+            | '？'
+            | '（'
+            | '）'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '《'
+            | '》'
+            | '【'
+            | '】'
+            | '〈'
+            | '〉'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '—'
+            | '…'
+            | '～'
+            | '·'
+    ) || matches!(
+        ch as u32,
+        0x3000..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65
+    )
+}
+
+fn is_cjk_or_fullwidth_punct(ch: char) -> bool {
+    is_cjk_char(ch) || is_fullwidth_cjk_punct(ch)
+}
+
+fn is_unicode_punct(ch: char) -> bool {
+    ch.is_ascii_punctuation() || is_fullwidth_cjk_punct(ch)
+}
+
+fn normalize_cjk_bold_in_line(line: &str) -> String {
+    if !line.contains("**") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut prose = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let search_start = i + tick_len;
+            if let Some(close_end) = find_closing_backticks(bytes, search_start, tick_len) {
+                if !prose.is_empty() {
+                    out.push_str(&normalize_cjk_bold_in_prose(&prose));
+                    prose.clear();
+                }
+                out.push_str(&line[i..close_end]);
+                i = close_end;
+                continue;
+            }
+            for _ in 0..tick_len {
+                prose.push('`');
+            }
+            i += tick_len;
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            let rest = &line[i..];
+            let is_slack_token = rest.starts_with("<@")
+                || rest.starts_with("<!")
+                || rest.starts_with("<#")
+                || rest.starts_with("<http://")
+                || rest.starts_with("<https://")
+                || rest.starts_with("<mailto:")
+                || rest.starts_with("<slack://");
+            if is_slack_token {
+                if let Some(rel_end) = rest.find('>') {
+                    if !prose.is_empty() {
+                        out.push_str(&normalize_cjk_bold_in_prose(&prose));
+                        prose.clear();
+                    }
+                    let token_end = i + rel_end + 1;
+                    out.push_str(&line[i..token_end]);
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'h'
+            && (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
+        {
+            if !prose.is_empty() {
+                out.push_str(&normalize_cjk_bold_in_prose(&prose));
+                prose.clear();
+            }
+            let rest = &line[i..];
+            let url_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..url_len]);
+            i += url_len;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        prose.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !prose.is_empty() {
+        out.push_str(&normalize_cjk_bold_in_prose(&prose));
+    }
+    out
+}
+
+fn normalize_cjk_bold_in_prose(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len() + 8);
+    let mut rest = segment;
+
+    while let Some(start) = rest.find("**") {
+        let after_start = &rest[start + 2..];
+        // Skip runs of 3+ asterisks (`***`) verbatim so italic+bold or horizontal rules are untouched.
+        if after_start.starts_with('*') {
+            let run = rest[start..].bytes().take_while(|&b| b == b'*').count();
+            out.push_str(&rest[..start + run]);
+            rest = &rest[start + run..];
+            continue;
+        }
+        if let Some(end) = after_start.find("**") {
+            let inner = &after_start[..end];
+            let valid_inner = !inner.is_empty()
+                && !inner.starts_with(char::is_whitespace)
+                && !inner.ends_with(char::is_whitespace)
+                && !inner.starts_with('*')
+                && !inner.ends_with('*');
+            if valid_inner {
+                out.push_str(&rest[..start]);
+                let prev_ch = out.chars().next_back();
+                let first_ch = inner.chars().next();
+                let last_ch = inner.chars().next_back();
+                let tail = &after_start[end + 2..];
+                let next_ch = tail.chars().next();
+
+                let need_leading_space = prev_ch.is_some_and(|p| {
+                    !p.is_whitespace() && (is_cjk_or_fullwidth_punct(p) || p.is_alphanumeric())
+                }) && first_ch.is_some_and(is_unicode_punct);
+                if need_leading_space {
+                    out.push(' ');
+                }
+                out.push_str("**");
+                out.push_str(inner);
+                out.push_str("**");
+
+                let need_trailing_space = last_ch.is_some_and(is_unicode_punct)
+                    && next_ch.is_some_and(|n| {
+                        !n.is_whitespace() && (is_cjk_or_fullwidth_punct(n) || n.is_alphanumeric())
+                    });
+                if need_trailing_space {
+                    out.push(' ');
+                }
+
+                rest = tail;
+                continue;
+            }
+        }
+        out.push_str(&rest[..start + 2]);
+        rest = after_start;
+    }
+
+    out.push_str(rest);
+    out
+}
+
 /// One ready-to-post Slack message produced by [`render_reply_messages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedSlackMessage {
@@ -323,7 +550,7 @@ pub fn render_reply_messages(
         max_markdown_chars.min(SLACK_MARKDOWN_BLOCK_CHAR_LIMIT)
     };
 
-    let sanitized = sanitize_outbound(raw_markdown).replace("\r\n", "\n");
+    let sanitized = normalize_cjk_bold(&sanitize_outbound(raw_markdown).replace("\r\n", "\n"));
     if sanitized.trim().is_empty() {
         return Vec::new();
     }
@@ -1081,6 +1308,43 @@ fn convert_inline_outside_code(line: &str, strip_bold_stars: bool) -> String {
                 prose.push('`');
             }
             i += tick_len;
+        } else if bytes[i] == b'<' {
+            let rest = &line[i..];
+            let is_slack_token = rest.starts_with("<@")
+                || rest.starts_with("<!")
+                || rest.starts_with("<#")
+                || rest.starts_with("<http://")
+                || rest.starts_with("<https://")
+                || rest.starts_with("<mailto:")
+                || rest.starts_with("<slack://");
+            if is_slack_token {
+                if let Some(rel_end) = rest.find('>') {
+                    if !prose.is_empty() {
+                        out.push_str(&convert_prose_segment(&prose, strip_bold_stars));
+                        prose.clear();
+                    }
+                    let token_end = i + rel_end + 1;
+                    out.push_str(&line[i..token_end]);
+                    i = token_end;
+                    continue;
+                }
+            }
+            prose.push('<');
+            i += 1;
+        } else if bytes[i] == b'h'
+            && !prose.ends_with("](")
+            && (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
+        {
+            if !prose.is_empty() {
+                out.push_str(&convert_prose_segment(&prose, strip_bold_stars));
+                prose.clear();
+            }
+            let rest = &line[i..];
+            let url_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..url_len]);
+            i += url_len;
         } else {
             let ch = line[i..].chars().next().unwrap();
             prose.push(ch);
@@ -1164,9 +1428,14 @@ fn convert_markdown_links(input: &str) -> String {
 }
 
 /// Replace matched paired delimiters like `**bold**` -> `*bold*` or `~~strike~~` -> `~strike~`.
+///
+/// When emitting legacy Slack `mrkdwn` bold (`replacement == "*"`), inserts minimal
+/// whitespace boundaries if adjacent to CJK characters or full-width punctuation
+/// (`：`, `，`, `。`, etc.) so Slack parses bold instead of showing literal asterisks.
 fn convert_delimited_spans(input: &str, open_close: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    let pad_cjk_bold = replacement == "*";
 
     while let Some(start) = rest.find(open_close) {
         let after_start = &rest[start + open_close.len()..];
@@ -1174,10 +1443,22 @@ fn convert_delimited_spans(input: &str, open_close: &str, replacement: &str) -> 
             let inner = &after_start[..end];
             if !inner.is_empty() && !inner.trim().is_empty() {
                 out.push_str(&rest[..start]);
+                if pad_cjk_bold
+                    && out
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_cjk_or_fullwidth_punct)
+                {
+                    out.push(' ');
+                }
                 out.push_str(replacement);
                 out.push_str(inner);
                 out.push_str(replacement);
-                rest = &after_start[end + open_close.len()..];
+                let tail = &after_start[end + open_close.len()..];
+                if pad_cjk_bold && tail.chars().next().is_some_and(is_cjk_or_fullwidth_punct) {
+                    out.push(' ');
+                }
+                rest = tail;
                 continue;
             }
         }
@@ -1620,5 +1901,77 @@ Alert <!everyone> with xap", "p-1-A01234567-1234567890-secretsecret
         // 5. Ambiguous duplicate display name `@Alex` stays unresolved, while unique handles resolve.
         let r5 = resolve_member_mentions("Ask @Alex or @alex_a and @alex_b.", &members);
         assert_eq!(r5, "Ask @Alex or <@U05DUPONE5> and <@U06DUPTWO6>.");
+    }
+
+    #[test]
+    fn normalize_cjk_bold_fixes_flanking_and_preserves_code_links_and_urls() {
+        // 1. CommonMark flanking failures with CJK + fullwidth punctuation.
+        assert_eq!(
+            normalize_cjk_bold("**白屏问题（已修）**：查看详情"),
+            "**白屏问题（已修）** ：查看详情"
+        );
+        assert_eq!(
+            normalize_cjk_bold("这是**「重点」**内容"),
+            "这是 **「重点」** 内容"
+        );
+        // Idempotent when already spaced.
+        assert_eq!(
+            normalize_cjk_bold("这是 **「重点」** 内容"),
+            "这是 **「重点」** 内容"
+        );
+        // Normal ASCII bold + colon untouched.
+        assert_eq!(normalize_cjk_bold("**Status**: green"), "**Status**: green");
+
+        // 2. Inline code, fenced code blocks, Slack tokens, and URLs remain untouched.
+        let mixed = concat!(
+            "说明：**白屏问题（已修）**：保留 `**「内联代码」**内容` 和 ",
+            "<https://example.com|**「链接」**内容> 与 https://example.com/**白屏（已修）**：x\n",
+            "```md\n",
+            "这是**「代码块」**内容\n",
+            "**白屏问题（已修）**：不变\n",
+            "```\n",
+            "结尾：这是**「重点」**内容"
+        );
+        let out = normalize_cjk_bold(mixed);
+        assert!(out.contains("**白屏问题（已修）** ：保留"), "{out}");
+        assert!(out.contains("`**「内联代码」**内容`"), "{out}");
+        assert!(
+            out.contains("<https://example.com|**「链接」**内容>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("https://example.com/**白屏（已修）**：x"),
+            "{out}"
+        );
+        assert!(
+            out.contains("```md\n这是**「代码块」**内容\n**白屏问题（已修）**：不变\n```"),
+            "{out}"
+        );
+        assert!(out.ends_with("结尾：这是 **「重点」** 内容"), "{out}");
+
+        // 3. `render_reply_messages` applies `normalize_cjk_bold` to markdown blocks
+        //    and `to_legacy_mrkdwn` pads `*中文*` boundaries next to CJK / fullwidth punct.
+        let rendered =
+            render_reply_messages("**白屏问题（已修）**：这是**重点**内容，已完成。", 12_000);
+        assert_eq!(rendered.len(), 1);
+        let md_text = rendered[0].blocks[0]["text"].as_str().unwrap();
+        assert!(md_text.contains("**白屏问题（已修）** ："), "{md_text}");
+        let legacy = &rendered[0].fallback_text;
+        assert!(legacy.contains("*白屏问题（已修）* ："), "{legacy}");
+        assert!(legacy.contains("这是 *重点* 内容"), "{legacy}");
+
+        let legacy_direct = to_legacy_mrkdwn(
+            "请看**核心结论**，另外**Status**: ok 和 `**不改**` 与 https://a.test/**b**。",
+        );
+        assert!(
+            legacy_direct.contains("请看 *核心结论* ，"),
+            "{legacy_direct}"
+        );
+        assert!(legacy_direct.contains("*Status*: ok"), "{legacy_direct}");
+        assert!(legacy_direct.contains("`**不改**`"), "{legacy_direct}");
+        assert!(
+            legacy_direct.contains("https://a.test/**b**"),
+            "{legacy_direct}"
+        );
     }
 }

@@ -16,7 +16,7 @@ test-permits = []
 
 [dependencies]
 anyhow.workspace = true
-libc = "0.2"
+libc.workspace = true
 native-tls.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

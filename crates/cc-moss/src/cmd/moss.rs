@@ -51,6 +51,8 @@ pub(crate) const VOICE_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-voice/SKILL.md");
 pub(crate) const EVOLVE_SKILL: &str =
     include_str!("../../templates/moss/skills/moss-evolve/SKILL.md");
+pub(crate) const SLACK_CHAT_SKILL: &str =
+    include_str!("../../templates/moss/skills/moss-slack-chat/SKILL.md");
 
 /// What the guard hook is called as: `cc-moss hook moss-guard`.
 pub const GUARD_EVENT: &str = "moss-guard";
@@ -164,6 +166,7 @@ fn files_in_for_mode(
                 managed(".claude/skills/moss-brain/SKILL.md", BRAIN_SKILL),
                 managed(".claude/skills/moss-voice/SKILL.md", VOICE_SKILL),
                 managed(".claude/skills/moss-evolve/SKILL.md", EVOLVE_SKILL),
+                managed(".claude/skills/moss-slack-chat/SKILL.md", SLACK_CHAT_SKILL),
                 user("IDENTITY.md", &default_identity),
                 user("SOUL.md", SOUL_MD),
                 user("USER.md", USER_MD),
@@ -197,6 +200,7 @@ fn files_in_for_mode(
                 managed(".agents/skills/moss-brain/SKILL.md", BRAIN_SKILL),
                 managed(".agents/skills/moss-voice/SKILL.md", VOICE_SKILL),
                 managed(".agents/skills/moss-evolve/SKILL.md", EVOLVE_SKILL),
+                managed(".agents/skills/moss-slack-chat/SKILL.md", SLACK_CHAT_SKILL),
                 user("IDENTITY.md", &default_identity),
                 user("SOUL.md", SOUL_MD),
                 user("USER.md", USER_MD),
@@ -221,6 +225,8 @@ const SHELL_READ_ONLY: &[&str] = &[
     "HEARTBEAT.md",
     "cron",
     "skills-user",
+    "skill-overrides",
+    "upgrade-ideas",
 ];
 
 /// Where Claude Code and Antigravity keep every session's transcript, and their
@@ -316,6 +322,7 @@ pub const PROVIDER_FILE: &str = ".claude/settings.local.json";
 const PROFILE_COMMAND: &str = "cc-moss moss profile *";
 const SKILL_PROPOSE_COMMAND: &str = "cc-moss moss skill propose *";
 const SKILL_PATCH_COMMAND: &str = "cc-moss moss skill patch *";
+const EVOLVE_PROPOSE_COMMAND: &str = "cc-moss moss evolve propose *";
 
 /// Moss's project settings.
 ///
@@ -406,7 +413,8 @@ fn settings_json_for_mode(
                     "excludedCommands": [
                         PROFILE_COMMAND,
                         SKILL_PROPOSE_COMMAND,
-                        SKILL_PATCH_COMMAND
+                        SKILL_PATCH_COMMAND,
+                        EVOLVE_PROPOSE_COMMAND
                     ],
                     "filesystem": {
                         "allowWrite": allow_write,
@@ -958,13 +966,6 @@ pub(crate) fn render_claude_md_for_mode(mode: MossMode, state: &Path, home: &Pat
     out
 }
 
-/// Render Owner `CLAUDE.md` using the current configured mode.
-#[allow(dead_code)]
-pub(crate) fn render_claude_md(state: &Path, home: &Path) -> String {
-    let mode = switches().map(|c| c.mode).unwrap_or(MossMode::Steward);
-    render_claude_md_for_mode(mode, state, home)
-}
-
 fn render_agy_agents_md_with_name_and_mode(
     mode: MossMode,
     home: &Path,
@@ -1000,14 +1001,6 @@ fn render_agy_agents_md_with_name_and_mode(
 pub(crate) fn render_agy_agents_md_for_mode(mode: MossMode, state: &Path, home: &Path) -> String {
     let name = resolve_persona_name(state, home);
     render_agy_agents_md_with_name_and_mode(mode, home, &name)
-}
-
-/// Render AGY's `AGENTS.md` with resolved persona name (Slack -> `IDENTITY.md` -> `"Moss"`)
-/// and embedded bootstrap context using the current configured mode.
-#[allow(dead_code)]
-pub(crate) fn render_agy_agents_md_for(state: &Path, home: &Path) -> String {
-    let mode = switches().map(|c| c.mode).unwrap_or(MossMode::Steward);
-    render_agy_agents_md_for_mode(mode, state, home)
 }
 
 /// Render AGY's `AGENTS.md` with `SECURITY.md`, `IDENTITY.md`, `SOUL.md`, and
@@ -2204,6 +2197,159 @@ fn slot_of_moss(state: &Path) -> Option<moss_core::slot::Slot> {
 
 // ---------------------------------------------------------------- say / chat
 
+/// Resolved caller identity for `cc-moss moss say`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SayCaller {
+    /// True Owner terminal (no agent slot/role or managed non-Moss pane context).
+    Owner,
+    /// Managed sub-session or agent caller (`from = "session:<name>"`).
+    Session(String),
+}
+
+fn sanitize_say_sender_label(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if clean.is_empty() {
+        return "agent".to_string();
+    }
+    // Shorten raw 26-char ULID slot IDs so chat labels stay human-readable.
+    if clean.len() == 26 && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+        clean[..8].to_string()
+    } else {
+        clean.chars().take(32).collect()
+    }
+}
+
+fn detect_say_caller_with(
+    state_dir: &Path,
+    env_slot: Option<&str>,
+    env_slot_id: Option<&str>,
+    env_role: Option<&str>,
+    probe: Option<&super::whoami::SelfProbe>,
+) -> SayCaller {
+    let db_path = state_dir.join("registry.db");
+    let slots = if db_path.exists() {
+        Registry::open_read_only(&db_path)
+            .ok()
+            .and_then(|r| r.slots().ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // 1. Check whether the current tmux pane / process matches a managed non-Moss slot.
+    if let Some(p) = probe {
+        if !slots.is_empty() {
+            if let Some((slot, _)) =
+                super::whoami::resolve_self(&slots, p, moss_core::proc::is_alive)
+            {
+                if !slot.is_moss() {
+                    let label = slot
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or(&slot.slot_id);
+                    return SayCaller::Session(sanitize_say_sender_label(label));
+                }
+            }
+        }
+    }
+
+    // 2. Explicit slot environment variables (`CC_MOSS_SLOT_ID` / `CC_MOSS_SLOT`).
+    for raw in [env_slot_id, env_slot].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(slot) = slots
+            .iter()
+            .find(|s| s.slot_id == trimmed || s.name.as_deref() == Some(trimmed))
+        {
+            let label = slot
+                .name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&slot.slot_id);
+            return SayCaller::Session(sanitize_say_sender_label(label));
+        }
+        return SayCaller::Session(sanitize_say_sender_label(trimmed));
+    }
+
+    // 3. Explicit agent role environment variable (`CC_MOSS_ROLE`).
+    if let Some(role) = env_role.map(str::trim).filter(|r| !r.is_empty()) {
+        return SayCaller::Session(sanitize_say_sender_label(role));
+    }
+
+    SayCaller::Owner
+}
+
+fn detect_say_caller(state_dir: &Path) -> SayCaller {
+    let env_slot = std::env::var("CC_MOSS_SLOT").ok();
+    let env_slot_id = std::env::var(moss_core::event::SLOT_ID_ENV).ok();
+    let env_role = std::env::var(moss::ROLE_ENV).ok();
+    let has_tmux_or_rex = std::env::var_os("TMUX_PANE").is_some()
+        || std::env::var_os("REX_BLOCK_ID").is_some()
+        || std::env::var_os("REX_SESSION_ID").is_some();
+    let probe = has_tmux_or_rex.then(super::whoami::probe_current_process);
+    detect_say_caller_with(
+        state_dir,
+        env_slot.as_deref(),
+        env_slot_id.as_deref(),
+        env_role.as_deref(),
+        probe.as_ref(),
+    )
+}
+
+fn say_with_caller(state_dir: &Path, text: &str, caller: &SayCaller) -> Result<inbox::Message> {
+    let home = moss::home_dir(state_dir);
+    let now = now_ms();
+    let (from, kind, route_owner_dm, is_owner) = match caller {
+        SayCaller::Owner => (chat::FROM_YOU.to_string(), None, false, true),
+        SayCaller::Session(sender) => (
+            format!("session:{sender}"),
+            Some(inbox::KIND_CALLBACK.to_string()),
+            true,
+            false,
+        ),
+    };
+    let message = inbox::Message {
+        schema: 1,
+        id: inbox::new_id(now),
+        at: rfc3339(now),
+        from: from.clone(),
+        text: text.to_string(),
+        kind,
+        route_owner_dm,
+        ..inbox::Message::default()
+    };
+    store_dir::ensure_private_dir(&home).with_context(|| format!("{}", home.display()))?;
+    if is_owner {
+        // Record genuine user-initiated message IDs in `<state>/daemon/user-say.txt`
+        // (outside Moss's workspace) so consent verification cannot be forged via
+        // `chat.jsonl`, and clear any Slack channel Brain scope ceiling on owner turns.
+        super::act::record_user_say(state_dir, &message.id);
+        super::brain::clear_active_scope(state_dir);
+    }
+    // The chat first: the daemon's "sent" for it never comes before it.
+    chat::append(
+        &home,
+        &chat::Line::message(&message.id, &message.at, &from, text),
+    )
+    .context("cannot write chat.jsonl")?;
+    if let Err(e) = inbox::put(&home, &message) {
+        let error = format!("{e}");
+        let _ = chat::append(
+            &home,
+            &chat::Line::state(&message.id, &message.at, "failed", Some(&error)),
+        );
+        return Err(e).context("cannot leave the message in Moss's inbox");
+    }
+    Ok(message)
+}
+
 /// `cc-moss moss say -- <text>`: leave a message for Moss. The daemon types
 /// it in when Moss is free; the reply lands in chat.jsonl.
 pub fn say(json: bool, text: &str) -> Result<()> {
@@ -2234,38 +2380,18 @@ pub fn say(json: bool, text: &str) -> Result<()> {
             "负责把消息转给 Moss 的 cc-moss 守护进程没在运行。启动它：cc-moss daemon start"
         ));
     }
-    let home = moss::home_dir(&state());
-    let now = now_ms();
-    let message = inbox::Message {
-        schema: 1,
-        id: inbox::new_id(now),
-        at: rfc3339(now),
-        from: chat::FROM_YOU.to_string(),
-        text: text.to_string(),
-        ..inbox::Message::default()
-    };
-    store_dir::ensure_private_dir(&home).with_context(|| format!("{}", home.display()))?;
-    // Record genuine user-initiated message IDs in `<state>/daemon/user-say.txt`
-    // (outside Moss's workspace) so consent verification cannot be forged via
-    // `chat.jsonl`, and clear any Slack channel Brain scope ceiling on owner turns.
-    super::act::record_user_say(&state(), &message.id);
-    super::brain::clear_active_scope(&state());
-    // The chat first: the daemon's "sent" for it never comes before it.
-    chat::append(
-        &home,
-        &chat::Line::message(&message.id, &message.at, chat::FROM_YOU, text),
-    )
-    .context("cannot write chat.jsonl")?;
-    if let Err(e) = inbox::put(&home, &message) {
-        let error = format!("{e}");
-        let _ = chat::append(
-            &home,
-            &chat::Line::state(&message.id, &message.at, "failed", Some(&error)),
-        );
-        return Err(e).context("cannot leave the message in Moss's inbox");
-    }
+    let state_dir = state();
+    let caller = detect_say_caller(&state_dir);
+    let message = say_with_caller(&state_dir, text, &caller)?;
     if json {
-        println!("{}", serde_json::json!({ "schema": 1, "id": message.id }));
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "id": message.id,
+                "from": message.from,
+            })
+        );
     }
     Ok(())
 }
@@ -2656,6 +2782,324 @@ pub fn profile(name: &str, from: Option<&Path>) -> Result<()> {
         "{}",
         tr!(format!("Saved {file}."), format!("已保存 {file}。"))
     );
+    Ok(())
+}
+
+/// `cc-moss moss profile rollback <user|soul|identity>`: restore the newest
+/// snapshot from `<moss_home>/.snapshots/` (Owner terminal only).
+pub fn profile_rollback(target: &str, json: bool) -> Result<()> {
+    let state_dir = state();
+    super::proactive::refuse_any_agent_role(&state_dir, "roll back Moss profile snapshots")?;
+    let home = moss::home_dir(&state_dir);
+    let file = moss::evolution::validate_profile_target(target)?;
+    let restored = moss::evolution::rollback_profile(&home, target)?;
+    propagate_persona_changes(&state_dir, &home);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "ok": true,
+                "file": file,
+                "restored_snapshot": restored,
+            })
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!("Restored {file} from snapshot {restored}."),
+                format!("已从快照 {restored} 恢复 {file}。")
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss skill override <builtin> --from <file>`: install or update an
+/// L1 hot-override under `<moss_home>/skill-overrides/<builtin>.md` (Owner terminal only).
+pub fn skill_override(name: &str, from: &Path, json: bool) -> Result<()> {
+    let state_dir = state();
+    super::proactive::refuse_any_agent_role(&state_dir, "modify built-in skill overrides")?;
+    let canonical = moss::evolution::validate_builtin_skill_name(name)?;
+    let content = std::fs::read_to_string(from)
+        .with_context(|| format!("cannot read override file {}", from.display()))?;
+    let home = moss::home_dir(&state_dir);
+    let snapshot_path = moss::evolution::write_override(&home, canonical, &content)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "ok": true,
+                "skill": canonical,
+                "snapshot_path": snapshot_path,
+            })
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!("Saved L1 override for `{canonical}`."),
+                format!("已保存 `{canonical}` 的 L1 热叠加覆写。")
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss skill override reset <builtin>`: snapshot and remove an L1
+/// override for `name` (Owner terminal only).
+pub fn skill_override_reset(name: &str, json: bool) -> Result<()> {
+    let state_dir = state();
+    super::proactive::refuse_any_agent_role(&state_dir, "reset built-in skill overrides")?;
+    let canonical = moss::evolution::validate_builtin_skill_name(name)?;
+    let home = moss::home_dir(&state_dir);
+    let reset = moss::evolution::reset_override(&home, canonical)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "ok": true,
+                "skill": canonical,
+                "reset": reset,
+            })
+        );
+    } else if reset {
+        println!(
+            "{}",
+            tr!(
+                format!("Reset L1 override for `{canonical}` back to built-in default."),
+                format!("已将 `{canonical}` 恢复为内置默认。")
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!("No active L1 override found for `{canonical}`."),
+                format!("`{canonical}` 当前没有生效的热叠加覆写。")
+            )
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- evolve (`%learn`)
+
+/// Arguments for `cc-moss moss evolve propose`.
+pub struct EvolveProposeArgs {
+    pub target: String,
+    pub summary: String,
+    pub from: Option<PathBuf>,
+    pub memory_note: Option<String>,
+    pub overlay_builtin: Option<String>,
+    pub overlay_from: Option<PathBuf>,
+    pub dev_session: Option<String>,
+    pub json: bool,
+}
+
+fn read_home_draft_file(home: &Path, path: &Path) -> Result<String> {
+    let rel = in_home(home, path).with_context(|| {
+        format!(
+            "{} is not in Moss's home; save the draft under drafts/ first",
+            path.display()
+        )
+    })?;
+    Dir::home(home)
+        .and_then(|d| d.read_at(&rel))
+        .with_context(|| format!("cannot read draft {}", path.display()))
+}
+
+/// `cc-moss moss evolve propose ...`: submit a `%learn` evolution proposal into
+/// `<state>/daemon/evolve-proposals/<ulid>.json` for 1-Tap Owner approval.
+pub fn evolve_propose(args: EvolveProposeArgs) -> Result<()> {
+    if super::moss_worker::is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot submit evolution proposals");
+    }
+    let state_dir = state();
+    let home = moss::home_dir(&state_dir);
+    let target_raw = args.target.trim();
+
+    let (overlay_builtin, overlay_draft) = match (&args.overlay_builtin, &args.overlay_from) {
+        (Some(b), Some(p)) => {
+            let valid = moss::evolution::validate_builtin_skill_name(b)?;
+            let body = read_home_draft_file(&home, p)?;
+            (Some(valid.to_string()), Some(body))
+        }
+        (None, None) => (None, None),
+        _ => bail!("`--overlay-builtin` and `--overlay-from` must be provided together"),
+    };
+
+    let target = if target_raw.eq_ignore_ascii_case("user") {
+        moss::evolution::EvolveTarget::User
+    } else if target_raw.eq_ignore_ascii_case("soul") {
+        moss::evolution::EvolveTarget::Soul
+    } else if target_raw.eq_ignore_ascii_case("memory") {
+        moss::evolution::EvolveTarget::Memory
+    } else if target_raw.eq_ignore_ascii_case("upgrade") {
+        moss::evolution::EvolveTarget::UpgradeIdea {
+            dev_session: args.dev_session.clone(),
+            overlay_builtin,
+            overlay_draft,
+        }
+    } else if let Some(builtin) = target_raw
+        .strip_prefix("override:")
+        .or_else(|| target_raw.strip_prefix("OVERRIDE:"))
+    {
+        let valid = moss::evolution::validate_builtin_skill_name(builtin)?;
+        moss::evolution::EvolveTarget::Override {
+            builtin: valid.to_string(),
+        }
+    } else {
+        bail!(
+            "invalid `--target {target_raw}`; expected `user`, `soul`, `memory`, `override:<builtin>`, or `upgrade`"
+        );
+    };
+
+    let draft_content = match &args.from {
+        Some(path) => read_home_draft_file(&home, path)?,
+        None => match target {
+            moss::evolution::EvolveTarget::Memory => args
+                .memory_note
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| args.summary.clone()),
+            _ => bail!("`--from <drafts/...>` is required for `--target {target_raw}`"),
+        },
+    };
+
+    let active_slack = moss::progress::read_active_target(&home);
+    let origin_channel = active_slack.as_ref().map(|t| t.channel_id.clone());
+    let origin_thread_ts = active_slack.as_ref().map(|t| t.thread_ts.clone());
+
+    let proposal = moss::evolution::propose(
+        &state_dir,
+        &home,
+        target,
+        &args.summary,
+        &draft_content,
+        args.memory_note.as_deref(),
+        origin_channel.as_deref(),
+        origin_thread_ts.as_deref(),
+    )?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&proposal)?);
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Submitted evolution proposal {} ({}) for Owner approval.",
+                    proposal.id, proposal.summary
+                ),
+                format!(
+                    "已提交进化提案 {}（{}），等待 Owner 审批。",
+                    proposal.id, proposal.summary
+                )
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss evolve list [--json]`: list pending evolution proposals.
+pub fn evolve_list(json: bool) -> Result<()> {
+    if super::moss_worker::is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot inspect Owner evolution proposals");
+    }
+    let pending = moss::evolution::list_pending(&state())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": 1,
+                "proposals": pending,
+            })
+        );
+    } else if pending.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                "No pending evolution proposals.",
+                "当前没有待审批的进化提案。"
+            )
+        );
+    } else {
+        for p in &pending {
+            println!("{}  {:?}  {}", p.id, p.target, p.summary);
+        }
+    }
+    Ok(())
+}
+
+/// `cc-moss moss evolve approve <id> [--mode apply|memory|upgrade_idea|dispatch_upgrade]`
+/// (Owner terminal only).
+pub fn evolve_approve(id: &str, mode: &str, json: bool) -> Result<()> {
+    let state_dir = state();
+    super::proactive::refuse_any_agent_role(&state_dir, "approve evolution proposals")?;
+    let decision = match mode.trim().to_ascii_lowercase().as_str() {
+        "apply" => moss::evolution::EvolveDecision::Apply,
+        "memory" | "save_memory" => moss::evolution::EvolveDecision::SaveMemory,
+        "upgrade_idea" | "save_upgrade_idea" => moss::evolution::EvolveDecision::SaveUpgradeIdea,
+        "dispatch_upgrade" => moss::evolution::EvolveDecision::DispatchUpgrade,
+        other => bail!(
+            "unknown `--mode {other}`; expected `apply`, `memory`, `upgrade_idea`, or `dispatch_upgrade`"
+        ),
+    };
+    let home = moss::home_dir(&state_dir);
+    let updated =
+        moss::evolution::apply_verified(&state_dir, &home, id, None, decision, "owner-cli")?;
+    if matches!(
+        updated.target,
+        moss::evolution::EvolveTarget::User | moss::evolution::EvolveTarget::Soul
+    ) && updated.status == moss::evolution::EvolveStatus::Applied
+    {
+        propagate_persona_changes(&state_dir, &home);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Approved evolution proposal {} ({:?}).",
+                    updated.id, updated.status
+                ),
+                format!("已批准进化提案 {}（{:?}）。", updated.id, updated.status)
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss evolve discard <id>` (Owner terminal only).
+pub fn evolve_discard(id: &str, json: bool) -> Result<()> {
+    let state_dir = state();
+    super::proactive::refuse_any_agent_role(&state_dir, "discard evolution proposals")?;
+    let home = moss::home_dir(&state_dir);
+    let updated = moss::evolution::apply_verified(
+        &state_dir,
+        &home,
+        id,
+        None,
+        moss::evolution::EvolveDecision::Discard,
+        "owner-cli",
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!("Discarded evolution proposal {}.", updated.id),
+                format!("已放弃进化提案 {}。", updated.id)
+            )
+        );
+    }
     Ok(())
 }
 
@@ -4873,7 +5317,8 @@ mod tests {
             serde_json::json!([
                 "cc-moss moss profile *",
                 "cc-moss moss skill propose *",
-                "cc-moss moss skill patch *"
+                "cc-moss moss skill patch *",
+                "cc-moss moss evolve propose *"
             ])
         );
         assert!(deny.contains(&"./input-busy".into()));
@@ -5167,6 +5612,7 @@ mod tests {
             ".claude/skills/moss-brain/SKILL.md",
             ".claude/skills/moss-voice/SKILL.md",
             ".claude/skills/moss-evolve/SKILL.md",
+            ".claude/skills/moss-slack-chat/SKILL.md",
         ] {
             assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
         }
@@ -5215,6 +5661,7 @@ mod tests {
             ".agents/skills/moss-brain/SKILL.md",
             ".agents/skills/moss-voice/SKILL.md",
             ".agents/skills/moss-evolve/SKILL.md",
+            ".agents/skills/moss-slack-chat/SKILL.md",
         ] {
             assert_eq!(kind(managed), Some(Kind::Managed), "{managed}");
         }
@@ -5673,6 +6120,7 @@ mod tests {
             ("BOOTSTRAP.md.tmpl", BOOTSTRAP_TMPL),
             ("SECURITY.md", SECURITY_MD),
             ("moss-evolve/SKILL.md", EVOLVE_SKILL),
+            ("moss-slack-chat/SKILL.md", SLACK_CHAT_SKILL),
         ] {
             for pat in forbidden_pii {
                 assert!(
@@ -6103,6 +6551,7 @@ mod tests {
                     "moss-profile",
                     "moss-voice",
                     "moss-evolve",
+                    "moss-slack-chat",
                 ] {
                     assert!(core.contains(skill), "missing pointer to {skill}");
                 }
@@ -6283,6 +6732,7 @@ mod tests {
             ("moss-brain", BRAIN_SKILL, 0, 0),
             ("moss-voice", VOICE_SKILL, 0, 0),
             ("moss-evolve", EVOLVE_SKILL, 0, 0),
+            ("moss-slack-chat", SLACK_CHAT_SKILL, 0, 0),
         ];
         for (name, body, ref_count, ref_bytes) in builtins {
             let warnings = moss_core::skills_user::lint_skill(name, body, ref_count, ref_bytes);
@@ -6296,5 +6746,75 @@ mod tests {
             "moss-voice/SKILL.md should be 35-42 lines, got {}",
             VOICE_SKILL.lines().count()
         );
+    }
+
+    #[test]
+    fn sub_session_say_never_spoofs_from_you_or_user_say_or_clears_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let daemon_dir = state_dir.join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+
+        // Seed active Slack channel brain scope ceiling before sub-session calls `say`.
+        let scope_file = daemon_dir.join("active-brain-scope");
+        std::fs::write(&scope_file, "channel:C0TEAM001\n").unwrap();
+
+        // 1. Sub-session caller MUST NOT write user-say.txt, MUST NOT clear brain scope,
+        //    and MUST stamp `from = "session:<name>"` + `kind = Some("callback")`.
+        let sub_msg = say_with_caller(
+            &state_dir,
+            "Build finished cleanly.",
+            &SayCaller::Session("worker-a".into()),
+        )
+        .unwrap();
+        assert_eq!(sub_msg.from, "session:worker-a");
+        assert_eq!(sub_msg.kind.as_deref(), Some(inbox::KIND_CALLBACK));
+        assert!(sub_msg.route_owner_dm);
+        assert!(
+            !daemon_dir.join("user-say.txt").exists(),
+            "sub-session say must NEVER write user-say.txt"
+        );
+        assert!(
+            scope_file.exists(),
+            "sub-session say must NEVER clear active-brain-scope"
+        );
+        let chat_lines =
+            std::fs::read_to_string(moss::home_dir(&state_dir).join("chat.jsonl")).unwrap();
+        assert!(chat_lines.contains("\"from\":\"session:worker-a\""));
+        assert!(!chat_lines.contains("\"from\":\"you\""));
+
+        // 2. Caller detection identifies CC_MOSS_SLOT, CC_MOSS_SLOT_ID, CC_MOSS_ROLE,
+        //    and leaves clean terminals as Owner.
+        assert_eq!(
+            detect_say_caller_with(&state_dir, Some("worker-b"), None, None, None),
+            SayCaller::Session("worker-b".into())
+        );
+        assert_eq!(
+            detect_say_caller_with(
+                &state_dir,
+                None,
+                Some("01JABCDEFGHJKMNPQRSTVWXYZ1"),
+                None,
+                None
+            ),
+            SayCaller::Session("01JABCDE".into())
+        );
+        assert_eq!(
+            detect_say_caller_with(&state_dir, None, None, Some("moss-worker"), None),
+            SayCaller::Session("moss-worker".into())
+        );
+        assert_eq!(
+            detect_say_caller_with(&state_dir, None, None, None, None),
+            SayCaller::Owner
+        );
+
+        // 3. True Owner terminal caller keeps FROM_YOU, records user-say.txt, and clears scope.
+        let owner_msg = say_with_caller(&state_dir, "Check deploy.", &SayCaller::Owner).unwrap();
+        assert_eq!(owner_msg.from, chat::FROM_YOU);
+        assert_eq!(owner_msg.kind, None);
+        assert!(!owner_msg.route_owner_dm);
+        let user_say = std::fs::read_to_string(daemon_dir.join("user-say.txt")).unwrap();
+        assert!(user_say.contains(&owner_msg.id));
+        assert!(!scope_file.exists());
     }
 }

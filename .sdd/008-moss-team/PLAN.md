@@ -1,6 +1,6 @@
 # 008-moss-team — 迭代计划与 Kanban 真相表
 
-> **总览**：6 Phase × 17 Task（P0 Round 1 `6/6 Done` · P1 Wave 1 `2/2 Done` · P2–P5 Round 2 `9/9 Backlog`，待 Owner 拍板 D1–D6 后依次推进）
+> **总览**：6 Phase × 17 Task（P0 Round 1 `6/6 Done` · P1 Wave 1 `2/2 Done` · P2–P3 Wave 2 `4/4 Done` · P4–P5 Wave 3 `5/5 Backlog`，D1–D6 全部按 Option A 定案）
 > **架构规格**：[DESIGN.md](DESIGN.md) · **交互评审与拍板台**：[playground.html](playground.html)
 
 ## 波次与发版路线图
@@ -9,8 +9,8 @@
 |---|---|---|---|
 | **P0** | Round 1 (`0.4.1-dev.10–dev.42`) | `moss-team` 组织树、双引擎 Hook 注入、Slack 保密防线、Web 拓扑画布与分层历史 | ✅ 已上线（6/6） |
 | **P1** | Wave 1 (`0.4.1-dev.43`) | 线上止血：P0 安全/Daemon/Proactive、Slack 独立 ACK 线程/RBAC/重连环与 macOS/Web P0 | ✅ 已上线 4/4 Mac（2/2） |
-| **P2** | Wave 2A (`0.4.1-dev.44`) | 底座瘦身（依赖/死代码清理 + HIG）+ `moss say` `FROM_YOU` 安全修补 + Slack 投递/审批/防串线 9 项硬修 | ⬜ 待拍板启动（0/2） |
-| **P3** | Wave 2B (`0.4.1-dev.44`) | 第 7 内置技能 `moss-slack-chat` + 三层热叠加层 + 升级版 `%learn` 1-Tap 闭环与自升级桥接 | ⬜ 待拍板启动（0/2） |
+| **P2** | Wave 2A (`0.4.1-dev.44`) | 底座瘦身（依赖/死代码清理 + HIG）+ `moss say` `FROM_YOU` 安全修补 + Slack 投递/审批/防串线 9 项硬修 | ✅ 已完成待签名发版（2/2） |
+| **P3** | Wave 2B (`0.4.1-dev.44`) | 第 7 内置技能 `moss-slack-chat` + 三层热叠加层 + 升级版 `%learn` 1-Tap 闭环与自升级桥接 | ✅ 已完成待签名发版（2/2） |
 | **P4** | Wave 3A (`0.4.1-dev.45`) | 全舰队 Per-Slot 持久化总线 + `SlotCourier` + 上级 `interrupt`/`compact` 看门狗 + 7 类 Hook | ⬜ 待拍板启动（0/3） |
 | **P5** | Wave 3B (`0.4.1-dev.45`) | 统一舰队持久化 Cron（一次性定时器 + Session 目标 + 1-Tap + Web CRUD）+ 深层结构重构 | ⬜ 待拍板启动（0/2） |
 
@@ -26,10 +26,10 @@
 | **T8.6** Slack 分层历史 L2 频道锁死深查 CLI（`cc-moss slack history`） | moss-core / cc-moss | T8.5 | ✅ Done | SDD-T8.6 | Plane B 跨频道 fail-closed 拒测 + 上限 30 条/8000 字单测全绿 |
 | **T8.7** P0 安全/Daemon/Proactive 加固与线上 6 项高频 Bug 修复 | moss-core / cc-moss | T8.6 | ✅ Done | SDD-T8.7 | `cargo test --all` + `clippy -D warnings` 全绿，6 项线上回归单测通过 |
 | **T8.8** Slack 独立 ACK 线程 + RBAC + ULID/DNS 重连环 + macOS/Web P0 | cc-moss / macOS / web | T8.7 | ✅ Done | SDD-T8.8 | 断网恢复无重连环、ULID 零泄漏、macOS/Web P0 验证通过 |
-| **T8.9** 全仓依赖清理、约 12k 行死代码清扫与 macOS/Web HIG 抛光 | workspace / web / macOS | T8.8 | ⬜ Backlog | SDD-T8.9 | 零新增警告，`cargo clippy`/`pnpm build`/`swift build` 全绿且死代码清零 |
-| **T8.10** `moss say` `FROM_YOU` 安全修补 + Slack 投递/审批/防串线 9 项硬修（DM 回流 / 自动引用 / CJK / `NO_REPLY` / Step-Up 续跑 / Canvas 解析 / 旧版子集防重 / 长回合续期 / 防跨线程串线） | moss-core / cc-moss | T8.8 | ⬜ Backlog | SDD-T8.10 | 子会话调 `moss say` 绝不写 `FROM_YOU`/`user-say.txt`；Step-Up 续跑、Canvas 转 Markdown、旧版子集防重、长回合续期防串线及 4 项 Slack UX 单测全绿 |
-| **T8.11** 第 7 内置技能 `moss-slack-chat` + `skill-overrides/` 热叠加层 + Owner CLI 与控制台覆写态 | moss-core / cc-moss / web | T8.10 | ⬜ Backlog | SDD-T8.11 | 启动对账保留叠加层、Agent 写 `skill-overrides/` 被 `guard.rs` 硬拦截、Web 一键恢复默认 |
-| **T8.12** 升级版 `%learn` 上下文复盘 + Daemon 提案 + 1-Tap 进化卡片 + `profile rollback` + 自升级工单桥接 | moss-core / cc-moss / web | T8.11 | ⬜ Backlog | SDD-T8.12 | 裸发 `%learn` 自动提炼 + SHA256 防篡改 + 4 类分流 1-Tap 审批 + 回滚闭环全测绿 |
+| **T8.9** 全仓依赖清理、约 12k 行死代码清扫与 macOS/Web HIG 抛光 | workspace / web / macOS | T8.8 | ✅ Done | SDD-T8.9 | 零新增警告，`cargo clippy`/`pnpm build`/`swift build` 全绿且死代码清零 |
+| **T8.10** `moss say` `FROM_YOU` 安全修补 + Slack 投递/审批/防串线 9 项硬修（DM 回流 / 自动引用 / CJK / `NO_REPLY` / Step-Up 续跑 / Canvas 解析 / 旧版子集防重 / 长回合续期 / 防跨线程串线） | moss-core / cc-moss | T8.8 | ✅ Done | SDD-T8.10 | 子会话调 `moss say` 绝不写 `FROM_YOU`/`user-say.txt`；Step-Up 续跑、Canvas 转 Markdown、旧版子集防重、长回合续期防串线及 4 项 Slack UX 单测全绿 |
+| **T8.11** 第 7 内置技能 `moss-slack-chat` + `skill-overrides/` 热叠加层 + Owner CLI 与控制台覆写态 | moss-core / cc-moss / web | T8.10 | ✅ Done | SDD-T8.11 | 启动对账保留叠加层、Agent 写 `skill-overrides/` 被 `guard.rs` 硬拦截、Web 一键恢复默认 |
+| **T8.12** 升级版 `%learn` 上下文复盘 + Daemon 提案 + 1-Tap 进化卡片 + `profile rollback` + 自升级工单桥接 | moss-core / cc-moss / web | T8.11 | ✅ Done | SDD-T8.12 | 裸发 `%learn` 自动提炼 + SHA256 防篡改 + 4 类分流 1-Tap 审批 + 回滚闭环全测绿 |
 | **T8.13** Per-Slot 持久化收件箱 + 统一 `SlotCourier`（4 道门禁）+ 可靠 `cc-moss send` | moss-core / cc-moss | T8.10 | ⬜ Backlog | SDD-T8.13 | `0o600`+`flock` 持久化、弹窗/busy/人类输入门禁拦截、回读校验与退避重试全绿 |
 | **T8.14** 上级 `cc-moss interrupt` 打断改派 + `cc-moss compact` 90s 卡死看门狗 | moss-core / cc-moss | T8.13 | ⬜ Backlog | SDD-T8.14 | 平级/下级调用硬拒 `forbidden`；`Escape` 停稳后注入新指令；90s `CompactHung` 触发上报 |
 | **T8.15** 7 类下级异常 & 50%/70%/85% `ContextPressure` Hook 路由器 + 拓扑卡片上下文占比 | moss-core / cc-moss / web | T8.13, T8.14 | ⬜ Backlog | SDD-T8.15 | 7 类事件均按 `parent_slot_id` 路由并带冷却/越级兜底；拓扑卡片实时显示 `context_usage` |
@@ -78,3 +78,4 @@
 - `2026-12-15`：启动 Round 2 升级规划（`T8.7`–`T8.17`），完成行业标杆对标、四大支柱架构设计与交互式拍板台 `playground.html`（待 Owner 拍板 D1–D6）。
 - `2026-12-15`：将 2 项生产实测缺口纳入 `T8.10`（Step-Up 批准后 `KIND_STEP_UP_RESUME` 自动续跑闭环、Slack Canvas/Huddle `quip` 转 Markdown 与受控 handoff 转交），同步更新 `DESIGN.md`、`gaps-and-anchors.md` 与 `playground.html`。
 - `2026-12-15`：`T8.7`/`T8.8` (`0.4.1-dev.43`) 全网 4/4 Mac 验收上线标 Done；将 3 项新增现场实证 Bug（旧版提醒子集缩减防重、长工具回合 60s 续期与人格名兜底、`active-slack-target` 超时清零防串线）补入 `T8.10`。
+- `2026-12-15`：D1–D6 全部按 Option A 拍板；Wave 2（`0.4.1-dev.44` · `T8.9`–`T8.12`）4 轨实施并全栈验绿（净删 16k+ 行死代码、568+439 Rust 单测、70/70 E2E、1,193 Swift 测试、8/8 `larry-ui`）。

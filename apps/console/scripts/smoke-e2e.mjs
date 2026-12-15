@@ -498,7 +498,7 @@ async function main() {
       }
       if (r.path === '/skills') {
         deep.skillsDiscoveredGlobal = await session.eval(`document.body.innerText.includes('demo-global-claude') && document.body.innerText.includes('release-checklist')`)
-        deep.skillsManualRefreshAndDistinctSync = await session.eval(`document.querySelector('[data-slot="header-refresh"]')?.getAttribute('data-mode') === 'manual' && Boolean(document.querySelector('[data-slot="sync-builtin-skills-btn"]'))`)
+        deep.skillsManualRefreshAndDistinctSync = await session.eval(`document.querySelector('[data-slot="header-refresh"]')?.getAttribute('data-mode') === 'manual' && Boolean(document.querySelector('[data-slot="skills-primary-action-btn"]'))`)
       }
     }
 

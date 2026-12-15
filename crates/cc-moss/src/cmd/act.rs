@@ -45,6 +45,28 @@ const CONSENT_MS: i64 = 10 * 60 * 1000;
 /// How long `--wait` waits for the daemon.
 const WAIT: Duration = Duration::from_secs(120);
 
+/// Marker filename inside `<home>/actions/` while a `moss act` request is actively executing
+/// in `Hands` (allowing `moss_talk` to extend long-turn timeouts while `act restart` runs).
+pub(crate) const ACTION_RUNNING_MARKER: &str = ".running";
+
+struct ActionRunningGuard {
+    path: PathBuf,
+}
+
+impl ActionRunningGuard {
+    fn start(home: &Path, id: &str) -> Self {
+        let path = dir(home).join(ACTION_RUNNING_MARKER);
+        let _ = std::fs::write(&path, format!("{id}\n"));
+        Self { path }
+    }
+}
+
+impl Drop for ActionRunningGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Maximum character length of a note set via `moss act note`.
 const NOTE_MAX_CHARS: usize = 240;
 
@@ -460,6 +482,17 @@ impl Action {
     fn requires_step_up_when_tainted(&self) -> bool {
         let _ = self;
         true
+    }
+
+    /// Owner Decision D1: read-only `inspect`/`find` and internal `send` follow-ups
+    /// are exempted from Step-Up ONLY when every taint source on the active turn is
+    /// strictly a local enrolled subordinate delegation/callback (never external/Slack).
+    /// Destructive, spawn, restart, adopt, config, and handoff actions stay strictly gated.
+    fn is_exempt_for_enrolled_local_taint(&self) -> bool {
+        matches!(
+            self,
+            Action::Inspect { .. } | Action::Find(_) | Action::Send(..)
+        )
     }
 
     fn session(&self) -> Option<&str> {
@@ -1435,6 +1468,8 @@ impl Hands {
                         .name("moss-act-worker".into())
                         .stack_size(8 * 1024 * 1024)
                         .spawn(move || {
+                            let _running_guard =
+                                ActionRunningGuard::start(&worker_hands.home, &worker_id);
                             let (outcome, message) = worker_hands.carry_out(&worker_req, mode);
                             let line = match Dir::open(&worker_hands.home, "actions") {
                                 Ok(dir) => Some(worker_hands.finish_request(
@@ -1481,6 +1516,7 @@ impl Hands {
                     }
                 }
                 Some(ref r) => {
+                    let _running_guard = ActionRunningGuard::start(&self.home, &id);
                     let (outcome, message) = self.carry_out(r, mode);
                     let line = self.finish_request(&actions, &id, Some(r), mode, outcome, &message);
                     log(&line);
@@ -1571,6 +1607,61 @@ impl Hands {
         let _ = moss_core::moss::act::append_audit(&audit_path(&self.state), &line.to_string());
     }
 
+    /// Owner Decision D1: returns `true` ONLY when `sources` is non-empty and
+    /// EVERY taint source is strictly a local enrolled subordinate delegation or
+    /// callback (never external Slack, channel, or unverified sources).
+    fn is_purely_enrolled_local_taint(&self, sources: &[String]) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
+        let db_path = self.state.join("registry.db");
+        let registry = db_path
+            .exists()
+            .then(|| Registry::open_read_only(&db_path).ok())
+            .flatten();
+        let delegations = DelegationRegistry::list_all(&self.state).ok();
+
+        let slot_is_enrolled = |slot_id: &str| -> bool {
+            let trimmed = slot_id.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            registry
+                .as_ref()
+                .and_then(|reg| reg.team_member(trimmed).ok().flatten())
+                .is_some_and(|m| m.enrolled)
+        };
+
+        sources.iter().all(|raw| {
+            let src = raw.trim();
+            if let Some(rest) = src.strip_prefix("enrolled_delegation:") {
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    return false;
+                }
+                if let Some((_, slot_id)) = rest.split_once(':') {
+                    if registry.is_some() {
+                        return slot_is_enrolled(slot_id);
+                    }
+                }
+                true
+            } else if let Some(slot_id) = src.strip_prefix("enrolled_session:") {
+                slot_is_enrolled(slot_id)
+            } else if let Some(del_id) = src.strip_prefix("delegation:") {
+                let del_id = del_id.trim();
+                if del_id.is_empty() {
+                    return false;
+                }
+                delegations
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|t| t.id == del_id))
+                    .is_some_and(|task| slot_is_enrolled(&task.slot_id))
+            } else {
+                false
+            }
+        })
+    }
+
     /// Enforce single-turn Step-Up approval for sensitive `moss act` operations
     /// when `OWNER_MAIN_PLANE`'s daemon turn taint marks the active turn tainted.
     fn check_step_up(
@@ -1593,6 +1684,11 @@ impl Hands {
                 ));
             }
         };
+        if action.is_exempt_for_enrolled_local_taint()
+            && self.is_purely_enrolled_local_taint(&taint.sources)
+        {
+            return Ok(());
+        }
         let now = now_ms();
         let canonical_payload = serde_json::json!({
             "action": r.action,
@@ -1636,6 +1732,23 @@ impl Hands {
                 let summary = format!("moss act {} {}", r.action, r.args.join(" "))
                     .trim()
                     .to_string();
+                let inherited_target = if delegation.origin_channel.is_none() {
+                    moss_core::moss::progress::read_active_target(&self.home)
+                } else {
+                    None
+                };
+                let eff_origin_channel = delegation.origin_channel.as_deref().or_else(|| {
+                    inherited_target
+                        .as_ref()
+                        .map(|t| t.channel_id.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
+                let eff_origin_thread = delegation.origin_thread.as_deref().or_else(|| {
+                    inherited_target
+                        .as_ref()
+                        .map(|t| t.thread_ts.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
                 match StepUpStore::create_request(
                     &self.state,
                     &taint.turn_id,
@@ -1643,8 +1756,8 @@ impl Hands {
                     &summary,
                     &canonical_payload,
                     taint.sources,
-                    delegation.origin_channel.as_deref(),
-                    delegation.origin_thread.as_deref(),
+                    eff_origin_channel,
+                    eff_origin_thread,
                     now,
                 ) {
                     Ok(req) => req.id,
@@ -1695,7 +1808,8 @@ impl Hands {
 
     /// Record a delegated task in `<state>/daemon/delegations.json` and enqueue
     /// a stage-progress notice back to the originating Slack thread when
-    /// `--origin-channel` was provided on `new`, `send`, or `restore`.
+    /// `--origin-channel` was provided on `new`, `send`, or `restore` — or
+    /// automatically inherited from `<moss_home>/active-slack-target.json`.
     fn record_delegation(
         &self,
         slot_id: &str,
@@ -1704,7 +1818,25 @@ impl Hands {
         action_label: &str,
         delegation: &DelegationMeta,
     ) -> Option<String> {
-        let origin_channel = delegation.origin_channel.as_deref()?;
+        let (origin_channel, origin_thread) = match delegation
+            .origin_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ch) => (ch.to_string(), delegation.origin_thread.clone()),
+            None => {
+                let target =
+                    moss_core::moss::progress::read_active_target(&moss::home_dir(&self.state))?;
+                let ch = target.channel_id.trim();
+                if ch.is_empty() {
+                    return None;
+                }
+                let th = (!target.thread_ts.trim().is_empty())
+                    .then(|| target.thread_ts.trim().to_string());
+                (ch.to_string(), th)
+            }
+        };
         let now = now_ms();
         let label = slot_name.as_deref().unwrap_or(slot_id);
         let summary = delegation
@@ -1715,7 +1847,7 @@ impl Hands {
             slot_id,
             slot_name,
             origin_channel,
-            delegation.origin_thread.clone(),
+            origin_thread,
             summary,
             now,
         )
@@ -4146,6 +4278,7 @@ mod tests {
             "moss-profile",
             "moss-voice",
             "moss-evolve",
+            "moss-slack-chat",
         ] {
             assert!(
                 bootstrap.contains(skill),
@@ -4296,5 +4429,246 @@ mod tests {
             "expected both actions logged: {:?}",
             logs.borrow()
         );
+    }
+
+    #[test]
+    fn record_delegation_auto_inherits_active_slack_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+        let hands = Hands::new(&state, "/nonexistent/cc-moss");
+
+        // Without active-slack-target and without explicit origin_channel -> returns None.
+        assert!(hands
+            .record_delegation(
+                "slot-01",
+                Some("worker-a".into()),
+                None,
+                "send",
+                &DelegationMeta::default(),
+            )
+            .is_none());
+
+        // Write active-slack-target.json -> record_delegation inherits channel + thread automatically.
+        moss_core::moss::progress::write_active_target(
+            &home,
+            &moss_core::moss::progress::ActiveSlackTarget {
+                schema: moss_core::moss::progress::PROGRESS_SCHEMA,
+                msg_id: "m-auto-1".into(),
+                channel_id: "D0OWNER01".into(),
+                thread_ts: "1733000111.000200".into(),
+                updated_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+        let del_id = hands
+            .record_delegation(
+                "slot-01",
+                Some("worker-a".into()),
+                Some("%7".into()),
+                "send",
+                &DelegationMeta::default(),
+            )
+            .expect("should auto-inherit active Slack target");
+        let tasks = DelegationRegistry::list_all(&state).unwrap();
+        let saved = tasks.iter().find(|t| t.id == del_id).unwrap();
+        assert_eq!(saved.origin_channel, "D0OWNER01");
+        assert_eq!(saved.origin_thread_ts.as_deref(), Some("1733000111.000200"));
+    }
+
+    #[test]
+    fn d1_enrolled_local_taint_exempts_inspect_find_send_while_blocking_destructive_and_external() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut registry = Registry::open(&state.join("registry.db")).unwrap();
+        let now = now_ms();
+        registry
+            .apply(
+                &moss_core::event::Event::Start {
+                    source: moss_core::event::StartSource::Startup,
+                    session_id: "sess-enrolled-1".into(),
+                    cwd: "/work/enrolled-1".into(),
+                    title: Some("worker-a".into()),
+                    transcript_path: None,
+                },
+                &moss_core::event::Context {
+                    now_ms: now,
+                    pid: Some(std::process::id()),
+                    pid_start: None,
+                    tmux: None,
+                    launch_args: None,
+                    provider: None,
+                },
+            )
+            .unwrap();
+        let enrolled_id = registry.slots().unwrap()[0].slot_id.clone();
+        registry
+            .team_enroll(
+                &enrolled_id,
+                Some("moss"),
+                Some("worker"),
+                Some("core"),
+                now,
+            )
+            .unwrap();
+        let hands = Hands::new(&state, "/nonexistent/cc-moss");
+
+        let mk_req = |action: &str, args: Vec<&str>| Request {
+            schema: 1,
+            id: "req-d1".into(),
+            at: rfc3339(now),
+            action: action.into(),
+            args: args.into_iter().map(String::from).collect(),
+            because: None,
+        };
+
+        let inspect_act = Action::Inspect {
+            session: "worker-a".into(),
+            lines: 20,
+        };
+        let find_act = Action::Find("panic".into());
+        let send_act = Action::Send("worker-a".into(), "status?".into());
+        let end_act = Action::End("worker-a".into());
+        let purge_act = Action::Purge("worker-a".into());
+
+        // 1. External Slack taint MUST STILL block Inspect, Find, Send, End, and Purge.
+        step_up::record_turn_taint_for_plane(
+            &state,
+            step_up::OWNER_MAIN_PLANE,
+            &step_up::TurnTaint {
+                turn_id: "turn-ext".into(),
+                plane: step_up::OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now,
+                sources: vec!["slack:C0TEAM001".into()],
+            },
+        )
+        .unwrap();
+        assert!(hands
+            .check_step_up(
+                &mk_req("inspect", vec!["worker-a"]),
+                &inspect_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+        assert!(hands
+            .check_step_up(
+                &mk_req("find", vec!["panic"]),
+                &find_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+        assert!(hands
+            .check_step_up(
+                &mk_req("send", vec!["worker-a", "status?"]),
+                &send_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+
+        // 2. Purely enrolled local delegation/session taint EXEMPTs Inspect, Find, and Send,
+        //    while STILL strictly Step-Up gating destructive End and Purge!
+        step_up::record_turn_taint_for_plane(
+            &state,
+            step_up::OWNER_MAIN_PLANE,
+            &step_up::TurnTaint {
+                turn_id: "turn-enrolled".into(),
+                plane: step_up::OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now,
+                sources: vec![
+                    format!("enrolled_delegation:del-1:{enrolled_id}"),
+                    format!("enrolled_session:{enrolled_id}"),
+                ],
+            },
+        )
+        .unwrap();
+        assert!(hands
+            .check_step_up(
+                &mk_req("inspect", vec!["worker-a"]),
+                &inspect_act,
+                &DelegationMeta::default()
+            )
+            .is_ok());
+        assert!(hands
+            .check_step_up(
+                &mk_req("find", vec!["panic"]),
+                &find_act,
+                &DelegationMeta::default()
+            )
+            .is_ok());
+        assert!(hands
+            .check_step_up(
+                &mk_req("send", vec!["worker-a", "status?"]),
+                &send_act,
+                &DelegationMeta::default()
+            )
+            .is_ok());
+        assert!(hands
+            .check_step_up(
+                &mk_req("end", vec!["worker-a"]),
+                &end_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+        assert!(hands
+            .check_step_up(
+                &mk_req("purge", vec!["worker-a"]),
+                &purge_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+
+        // 3. Mixed taint (enrolled local + external Slack) MUST remain fail-closed for Inspect & Send!
+        step_up::record_turn_taint_for_plane(
+            &state,
+            step_up::OWNER_MAIN_PLANE,
+            &step_up::TurnTaint {
+                turn_id: "turn-mixed".into(),
+                plane: step_up::OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now,
+                sources: vec![
+                    "enrolled_session:slot-enrolled-1".into(),
+                    "slack:C0TEAM001".into(),
+                ],
+            },
+        )
+        .unwrap();
+        assert!(hands
+            .check_step_up(
+                &mk_req("inspect", vec!["worker-a"]),
+                &inspect_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+        assert!(hands
+            .check_step_up(
+                &mk_req("send", vec!["worker-a", "status?"]),
+                &send_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
+
+        // 4. Unenrolled local session taint MUST NOT be exempted!
+        step_up::record_turn_taint_for_plane(
+            &state,
+            step_up::OWNER_MAIN_PLANE,
+            &step_up::TurnTaint {
+                turn_id: "turn-unenrolled".into(),
+                plane: step_up::OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now,
+                sources: vec!["enrolled_session:slot-unmanaged".into()],
+            },
+        )
+        .unwrap();
+        assert!(hands
+            .check_step_up(
+                &mk_req("inspect", vec!["worker-a"]),
+                &inspect_act,
+                &DelegationMeta::default()
+            )
+            .is_err());
     }
 }

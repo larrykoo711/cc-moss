@@ -23,7 +23,7 @@ export interface IdentityInfo {
 
 /* ── 01 Overview ──────────────────────────────────────────────────────── */
 
-export type VerdictLevel = 'ok' | 'warn' | 'critical'
+type VerdictLevel = 'ok' | 'warn' | 'critical'
 export type SignalHealth = 'ok' | 'warn' | 'err' | 'off'
 
 export interface OverviewSignal {
@@ -36,7 +36,7 @@ export interface OverviewSignal {
   target_hub: 'tasks' | 'audit'
 }
 
-export interface OverviewTrendPoint {
+interface OverviewTrendPoint {
   day: string
   done: number
   channel: number
@@ -60,7 +60,7 @@ export interface OverviewRecentAudit {
   result_label: string
 }
 
-export interface OverviewRecentDeliverable {
+interface OverviewRecentDeliverable {
   id: string
   name: string
   kind: 'html' | 'md' | 'canvas' | 'image' | string
@@ -151,7 +151,7 @@ export interface TodoItem {
   order: number
 }
 
-export interface TodosCounts {
+interface TodosCounts {
   backlog: number
   doing: number
   review: number
@@ -633,6 +633,9 @@ export interface SkillItem {
   update_available?: boolean
   consistency_status?: 'consistent' | 'version_drift' | 'update_available' | 'unpinned' | string
   consistency_detail?: string
+  override_active?: boolean
+  override_content?: string | null
+  override_updated_at?: string | null
 }
 
 export interface SkillsResponse {
@@ -674,6 +677,9 @@ export interface SkillDetailResponse {
   linter_findings: string[]
   guard_findings: string[]
   snapshots: { id: string; created_at: string }[]
+  override_active?: boolean
+  override_content?: string | null
+  override_updated_at?: string | null
   pending_proposal?: {
     id: string
     summary: string
@@ -701,7 +707,7 @@ export interface RuntimeItem {
   repair_hint?: string | null
 }
 
-export interface DiskHealth {
+interface DiskHealth {
   avail_gib: number
   total_gib: number
   used_pct: number
@@ -710,7 +716,7 @@ export interface DiskHealth {
   hint?: string | null
 }
 
-export interface EnvHygiene {
+interface EnvHygiene {
   claude_hooks: string
   agy_hooks: string
   toolkit_healthy: boolean
@@ -765,7 +771,7 @@ export interface RuntimeDispatchUpgradeResponse {
 
 /* ── Footer Exclusive Switches & SSE ──────────────────────────────────── */
 
-export interface CronJobSwitch {
+interface CronJobSwitch {
   id: string
   name: string
   schedule: string

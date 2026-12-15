@@ -1,70 +1,121 @@
 import AppKit
+import ImageIO
 import MossKit
+import Observation
 import SwiftUI
 
-/// Main-actor disk avatar image cache keyed by `(path, mtime)` so Slack avatars
-/// render instantaneously with zero main-thread re-decoding flicker.
-@MainActor
+/// Main-actor observable avatar image cache that moves all disk `stat` and image
+/// decoding onto detached background tasks so SwiftUI view bodies never block the main thread.
+@MainActor @Observable
 final class SlackAvatarCache {
     static let shared = SlackAvatarCache()
 
-    private struct CacheKey: Hashable {
-        let path: String
+    private struct Entry {
+        let image: NSImage
         let mtime: TimeInterval
     }
 
-    private var images: [CacheKey: NSImage] = [:]
-    private var latestMtimeByPath: [String: TimeInterval] = [:]
-    private let maxEntries = 256
-    private let maxBytes: UInt64 = 5 * 1024 * 1024
+    private enum LoadResult: Sendable {
+        case unchanged
+        case loaded(CGImage, TimeInterval)
+        case missing
+    }
+
+    private var entries: [String: Entry] = [:]
+    @ObservationIgnored private var lastCheckedAt: [String: TimeInterval] = [:]
+    @ObservationIgnored private var inflight: Set<String> = []
+    @ObservationIgnored private let maxEntries = 256
+    @ObservationIgnored private let maxBytes: UInt64 = 5 * 1024 * 1024
+    @ObservationIgnored private let recheckInterval: TimeInterval = 5
 
     private init() {}
 
-    func image(for rawPath: String?) -> NSImage? {
+    /// Pure in-memory lookup safe to call from `View.body` with zero disk I/O.
+    func cachedImage(for rawPath: String?) -> NSImage? {
+        guard let path = normalizedPath(rawPath) else { return nil }
+        return entries[path]?.image
+    }
+
+    /// Triggers an asynchronous background `stat` + file read if the path has not
+    /// been checked recently, updating `@Observable` state once decoded.
+    func loadIfNeeded(for rawPath: String?) {
+        guard let path = normalizedPath(rawPath) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let checked = lastCheckedAt[path], now - checked < recheckInterval, entries[path] != nil {
+            return
+        }
+        guard !inflight.contains(path) else { return }
+        inflight.insert(path)
+        let knownMtime = entries[path]?.mtime
+        let byteLimit = maxBytes
+
+        Task.detached(priority: .utility) {
+            let outcome = Self.readFromDisk(path: path, knownMtime: knownMtime, maxBytes: byteLimit)
+            await MainActor.run {
+                self.finishLoad(path: path, outcome: outcome)
+            }
+        }
+    }
+
+    private func finishLoad(path: String, outcome: LoadResult) {
+        inflight.remove(path)
+        lastCheckedAt[path] = ProcessInfo.processInfo.systemUptime
+        switch outcome {
+        case .unchanged:
+            break
+        case .missing:
+            entries.removeValue(forKey: path)
+        case .loaded(let cgImage, let mtime):
+            guard cgImage.width > 0, cgImage.height > 0 else {
+                entries.removeValue(forKey: path)
+                return
+            }
+            let image = NSImage(
+                cgImage: cgImage,
+                size: NSSize(width: cgImage.width, height: cgImage.height)
+            )
+            if entries.count >= maxEntries {
+                entries.removeAll(keepingCapacity: true)
+                lastCheckedAt.removeAll(keepingCapacity: true)
+            }
+            entries[path] = Entry(image: image, mtime: mtime)
+        }
+    }
+
+    private func normalizedPath(_ rawPath: String?) -> String? {
         guard let rawPath else { return nil }
         let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return nil }
+        return path.isEmpty ? nil : path
+    }
 
+    private nonisolated static func readFromDisk(
+        path: String,
+        knownMtime: TimeInterval?,
+        maxBytes: UInt64
+    ) -> LoadResult {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let type = attrs[.type] as? FileAttributeType,
               type == .typeRegular
         else {
-            evict(path: path)
-            return nil
+            return .missing
         }
-
         if let size = (attrs[.size] as? NSNumber)?.uint64Value, size == 0 || size > maxBytes {
-            evict(path: path)
-            return nil
+            return .missing
         }
-
         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
-        let key = CacheKey(path: path, mtime: mtime)
-        if let cached = images[key] {
-            return cached
+        if let knownMtime, knownMtime == mtime {
+            return .unchanged
         }
-
-        guard let loaded = NSImage(contentsOfFile: path), loaded.isValid, loaded.size.width > 0, loaded.size.height > 0 else {
-            evict(path: path)
-            return nil
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              cgImage.width > 0,
+              cgImage.height > 0
+        else {
+            return .missing
         }
-
-        if let oldMtime = latestMtimeByPath[path], oldMtime != mtime {
-            images.removeValue(forKey: CacheKey(path: path, mtime: oldMtime))
-        }
-        if images.count >= maxEntries {
-            images.removeAll(keepingCapacity: true)
-            latestMtimeByPath.removeAll(keepingCapacity: true)
-        }
-        images[key] = loaded
-        latestMtimeByPath[path] = mtime
-        return loaded
-    }
-
-    private func evict(path: String) {
-        if let oldMtime = latestMtimeByPath.removeValue(forKey: path) {
-            images.removeValue(forKey: CacheKey(path: path, mtime: oldMtime))
-        }
+        return .loaded(cgImage, mtime)
     }
 }
 
@@ -115,7 +166,7 @@ struct SlackAvatarImage: View {
     }
 
     var body: some View {
-        let cached = SlackAvatarCache.shared.image(for: path)
+        let cached = SlackAvatarCache.shared.cachedImage(for: path)
         let badgeSize = max(12, round(size * 0.44))
 
         ZStack(alignment: .bottomTrailing) {
@@ -167,6 +218,9 @@ struct SlackAvatarImage: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+        .task(id: path) {
+            SlackAvatarCache.shared.loadIfNeeded(for: path)
+        }
     }
 }
 
@@ -361,60 +415,6 @@ struct SlackChannelChip: View {
         )
         .frame(maxWidth: 185, alignment: .trailing)
         .tip(tooltipText)
-    }
-}
-
-/// Displays up to 2 resolved `#channel` pills plus a `+N` overflow capsule and full tooltip.
-struct SlackChannelChipList: View {
-    let channelIds: [String]
-    let directory: SlackDirectory?
-    var maxVisible: Int = 2
-
-    @Environment(\.colorScheme) private var scheme
-
-    private func resolved(_ id: String) -> (name: String?, isPrivate: Bool) {
-        if let ch = directory?.channel(for: id) {
-            return (ch.name, ch.isPrivate)
-        }
-        return (nil, id.hasPrefix("G"))
-    }
-
-    private var fullTooltip: String {
-        channelIds.map { id in
-            if let ch = directory?.channel(for: id) {
-                return "#\(ch.name) (\(id))"
-            }
-            return id
-        }.joined(separator: ", ")
-    }
-
-    var body: some View {
-        let visible = Array(channelIds.prefix(maxVisible))
-        let overflow = max(0, channelIds.count - visible.count)
-
-        HStack(spacing: 5) {
-            ForEach(visible, id: \.self) { id in
-                let info = resolved(id)
-                SlackChannelChip(channelId: id, name: info.name, isPrivate: info.isPrivate)
-            }
-            if overflow > 0 {
-                Text("+\(overflow)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Capsule()
-                            .fill(scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.09 : 0.07), lineWidth: 0.5)
-                    )
-                    .tip(fullTooltip)
-            }
-        }
     }
 }
 

@@ -11,8 +11,8 @@ import {
   RiListUnordered,
 } from '@remixicon/react'
 import { useCallback, useRef, useState, type KeyboardEvent } from 'react'
-import { AdaptiveTabSwitch, type AdaptiveTabItem } from './AdaptiveTabSwitch'
-import { isComposingKey } from './ime'
+import { AdaptiveTabSwitch, type AdaptiveTabItem } from '../../larry-ui/console/adaptive-tab-switch'
+import { isComposingKey } from '../../larry-ui/hooks/ime'
 import { MarkdownView } from './MarkdownView'
 import { MossTooltip } from './Tooltip'
 

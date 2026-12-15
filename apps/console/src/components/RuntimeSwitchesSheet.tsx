@@ -16,6 +16,7 @@ import { api } from '../lib/api'
 import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
+import { useActionCooldown } from '../lib/useActionCooldown'
 import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
 
 export interface RuntimeSwitchesSheetProps {
@@ -192,8 +193,10 @@ export function RuntimeSwitchesSheet({
     }
   }
 
+  const rotateCooldown = useActionCooldown('switches:rotate-token', 30)
+
   const handleRotateToken = async () => {
-    if (savingRef.current) return
+    if (savingRef.current || rotateCooldown.active) return
     savingRef.current = true
     loadSeqRef.current += 1
     loadAbortRef.current?.abort()
@@ -204,6 +207,7 @@ export function RuntimeSwitchesSheet({
     })
     try {
       await api.rotateWebToken()
+      rotateCooldown.trigger()
       reconnectMossEvents()
       setRotatedAtLabel(formatClock(new Date()))
       pending.settle.success('访问令牌已轮换', {
@@ -456,11 +460,17 @@ export function RuntimeSwitchesSheet({
                   trigger={
                     <button
                       type="button"
-                      disabled={rotating || saving || loading}
+                      disabled={rotating || saving || loading || rotateCooldown.active}
                       className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <RiKey2Line className="size-3.5" aria-hidden="true" />
-                      <span>{rotating ? '轮换中…' : '轮换'}</span>
+                      <span className="font-mono tabular-nums">
+                        {rotating
+                          ? '轮换中…'
+                          : rotateCooldown.active
+                            ? `已轮换 ${rotateCooldown.remainingSec}s`
+                            : '轮换'}
+                      </span>
                     </button>
                   }
                 />

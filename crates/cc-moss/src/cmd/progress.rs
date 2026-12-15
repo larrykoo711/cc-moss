@@ -183,11 +183,18 @@ fn run_in(
 
     let now = now_ms();
     let cur_progress = progress::read(target_home);
-    let active_target = progress::read_active_target(target_home);
+    let cur_agent_status = progress::read_agent_status(target_home);
+    let raw_active_target = progress::read_active_target(target_home);
+    let valid_active_target = validate_active_target(
+        raw_active_target.as_ref(),
+        cur_progress.as_ref(),
+        cur_agent_status.as_ref(),
+        now,
+    );
     let active_msg_id = cur_progress
         .as_ref()
         .map(|p| p.active_msg_id.clone())
-        .or_else(|| active_target.as_ref().map(|t| t.msg_id.clone()));
+        .or_else(|| valid_active_target.map(|t| t.msg_id.clone()));
 
     if say_clean.is_none() && active_msg_id.is_none() {
         bail!("no active Slack turn found to update loading status");
@@ -204,12 +211,11 @@ fn run_in(
             .filter(|s| !s.is_empty())
         {
             Some(c) => c.to_string(),
-            None => active_target
-                .as_ref()
+            None => valid_active_target
                 .map(|t| t.channel_id.clone())
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "no active Slack turn target found; pass --channel <C...|D...> explicitly"
+                        "no active Slack turn target found (or target is stale/mismatched); pass --channel <C...|D...> explicitly"
                     )
                 })?,
         };
@@ -234,8 +240,7 @@ fn run_in(
                     .map_err(|e| anyhow::anyhow!("invalid --thread `{t}`: {e}"))?;
                 t.to_string()
             }
-            None => active_target
-                .as_ref()
+            None => valid_active_target
                 .filter(|t| t.channel_id == ch)
                 .map(|t| t.thread_ts.clone())
                 .unwrap_or_default(),
@@ -249,6 +254,7 @@ fn run_in(
             text: say_text.clone(),
             created_at_ms: now,
             is_delegation: false,
+            route_owner_dm: false,
         };
         progress::enqueue_progress_say(target_home, &item)
             .context("failed to enqueue mid-turn progress message")?;
@@ -319,6 +325,40 @@ fn run_in(
         channel: resolved_channel,
         thread: resolved_thread,
     })
+}
+
+/// Maximum age (30 minutes) of `active-slack-target.json` before it is treated as stale
+/// and refused for implicit `thread_ts` reuse.
+const ACTIVE_TARGET_MAX_AGE_MS: i64 = 30 * 60 * 1000;
+
+/// Validate `active-slack-target.json` against the currently executing turn
+/// (`turn-progress.json` / `agent-status.json`) and freshness window so a stale or
+/// mismatched `thread_ts` from a completed/timed-out turn can never bleed into a new turn.
+fn validate_active_target<'a>(
+    active_target: Option<&'a progress::ActiveSlackTarget>,
+    cur_progress: Option<&progress::TurnProgress>,
+    cur_agent_status: Option<&AgentStatus>,
+    now_ms: i64,
+) -> Option<&'a progress::ActiveSlackTarget> {
+    let target = active_target?;
+    if target.msg_id.trim().is_empty() || target.channel_id.trim().is_empty() {
+        return None;
+    }
+    if target.updated_at_ms <= 0
+        || now_ms.saturating_sub(target.updated_at_ms) > ACTIVE_TARGET_MAX_AGE_MS
+    {
+        return None;
+    }
+    if let Some(prog) = cur_progress {
+        if target.msg_id != prog.active_msg_id {
+            return None;
+        }
+    } else if let Some(agent_st) = cur_agent_status {
+        if target.msg_id != agent_st.msg_id {
+            return None;
+        }
+    }
+    Some(target)
 }
 
 fn resolve_progress_home() -> Result<(PathBuf, Option<String>)> {
@@ -621,5 +661,94 @@ mod tests {
         assert_eq!(plan.tasks[2].task_id, "t3");
         assert!(plan.tasks[2].title.contains("[REDACTED]"));
         assert!(!plan.tasks[2].title.contains(concat!("xox", "b-1234567890")));
+    }
+
+    #[test]
+    fn stale_or_mismatched_active_target_never_bleeds_thread_ts() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+
+        // 1. Mismatched msg_id between turn-progress.json ("m-new") and active-slack-target.json ("m-old"):
+        //    omitting --channel fails, and passing explicit --channel MUST NOT reuse old thread_ts!
+        progress::write(
+            dir.path(),
+            &TurnProgress {
+                schema: PROGRESS_SCHEMA,
+                updated_at_ms: now,
+                active_msg_id: "m-new".into(),
+                phase: TurnPhase::Tool,
+                tool_name: Some("Bash".into()),
+                dispatched_at_ms: now - 500,
+                last_progress_at_ms: now,
+                error_hint: None,
+                custom_status: None,
+                agent_progress_at_ms: None,
+                agent_say_at_ms: None,
+            },
+        )
+        .unwrap();
+        progress::write_active_target(
+            dir.path(),
+            &ActiveSlackTarget {
+                schema: PROGRESS_SCHEMA,
+                msg_id: "m-old".into(),
+                channel_id: "D0OWNERDM01".into(),
+                thread_ts: "1733000001.000100".into(),
+                updated_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        assert!(run_in(
+            ProgressArgs {
+                say: Some("daily digest".into()),
+                ..mk_args()
+            },
+            false,
+            dir.path(),
+            None,
+        )
+        .is_err());
+
+        let explicit = run_in(
+            ProgressArgs {
+                say: Some("daily digest".into()),
+                channel: Some("D0OWNERDM01".into()),
+                ..mk_args()
+            },
+            false,
+            dir.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit.channel.as_deref(), Some("D0OWNERDM01"));
+        assert_eq!(
+            explicit.thread, None,
+            "mismatched active-slack-target must NEVER bleed stale thread_ts"
+        );
+
+        // 2. Expired active-slack-target (>30m old) without turn-progress.json MUST also be ignored.
+        progress::clear(dir.path());
+        progress::write_active_target(
+            dir.path(),
+            &ActiveSlackTarget {
+                schema: PROGRESS_SCHEMA,
+                msg_id: "m-stale".into(),
+                channel_id: "D0OWNERDM01".into(),
+                thread_ts: "1733000002.000200".into(),
+                updated_at_ms: now - ACTIVE_TARGET_MAX_AGE_MS - 60_000,
+            },
+        )
+        .unwrap();
+        assert!(run_in(
+            ProgressArgs {
+                say: Some("new message".into()),
+                ..mk_args()
+            },
+            false,
+            dir.path(),
+            None,
+        )
+        .is_err());
     }
 }

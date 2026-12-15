@@ -54,6 +54,7 @@ import type {
   TodoStep,
 } from '../../lib/types'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { InboxPanel } from './InboxPanel'
 import { KanbanBoard, TODO_COLUMN_LABEL } from './KanbanBoard'
 import { OutboxGallery } from './OutboxGallery'
@@ -689,11 +690,17 @@ export function TodosPage({
     [flushDeferredRefresh],
   )
 
+  const dispatchCooldown = useActionCooldown('todos:dispatch-moss', 15)
+
   const handleCreateSubmit = async (e?: FormEvent) => {
     e?.preventDefault()
     if (creating) return
 
     if (createMode === 'moss') {
+      if (dispatchCooldown.active) {
+        notify.warning(`请 ${dispatchCooldown.remainingSec} 秒后再派单`)
+        return
+      }
       const trimmedPrompt = dispatchPrompt.trim()
       if (!trimmedPrompt) {
         notify.warning(`请先告诉 ${botName} 要办什么`)
@@ -703,6 +710,7 @@ export function TodosPage({
       const pending = notify.loading(`正在派单给 ${botName}…`, { id: 'moss-todo-dispatch' })
       try {
         await api.dispatchTodoToMoss(trimmedPrompt)
+        dispatchCooldown.trigger()
         setDispatchPrompt('')
         setCreateOpen(false)
         pending.settle.success(`已交给 ${botName} 编排`, {
@@ -1352,14 +1360,22 @@ export function TodosPage({
                     type="submit"
                     disabled={
                       creating ||
-                      (createMode === 'moss' ? !dispatchPrompt.trim() : !title.trim())
+                      (createMode === 'moss'
+                        ? !dispatchPrompt.trim() || dispatchCooldown.active
+                        : !title.trim())
                     }
                     className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {createMode === 'moss' ? (
                       <>
                         <RiSendPlane2Line className="size-3.5" aria-hidden="true" />
-                        <span>{creating ? '发送中…' : `交给 ${botName} 编排`}</span>
+                        <span className="font-mono tabular-nums">
+                          {creating
+                            ? '发送中…'
+                            : dispatchCooldown.active
+                              ? `已派单 ${dispatchCooldown.remainingSec}s`
+                              : `交给 ${botName} 编排`}
+                        </span>
                       </>
                     ) : (
                       <>

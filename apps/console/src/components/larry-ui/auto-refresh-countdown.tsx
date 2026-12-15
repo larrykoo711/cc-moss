@@ -1330,7 +1330,7 @@ export function AutoRefreshCountdown({
           disabled={isRefreshing}
           aria-label={labels.refreshNow}
           className={joinClass(
-            'relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-l-full outline-none transition-[color,background-color,transform] enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-65',
+            'relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full sm:rounded-l-full sm:rounded-r-none outline-none transition-[color,background-color,transform] enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-65',
             justDone && !isRefreshing
               ? 'bg-moss-soft text-moss-ink'
               : 'text-muted-foreground enabled:hover:bg-primary-soft enabled:hover:text-primary-ink',
@@ -1351,7 +1351,7 @@ export function AutoRefreshCountdown({
         </button>
       </MossTooltip>
 
-      <span aria-hidden="true" className="w-px self-stretch bg-border/80" />
+      <span aria-hidden="true" className="hidden w-px self-stretch bg-border/80 sm:inline-block" />
 
       {/* Right segment: circular countdown ring + fixed-width countdown + interval popover */}
       <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
@@ -1365,7 +1365,7 @@ export function AutoRefreshCountdown({
               aria-label={labels.settingsAria}
               aria-expanded={menuOpen}
               className={joinClass(
-                'relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-r-full text-xs outline-none transition-[color,background-color,transform] hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50',
+                'relative hidden shrink-0 cursor-pointer items-center gap-1.5 rounded-r-full text-xs outline-none transition-[color,background-color,transform] hover:bg-primary-soft hover:text-primary-ink enabled:active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 sm:inline-flex',
                 enabled || status === 'error' || status === 'capped' || status === 'offline'
                   ? 'pr-2.5 pl-2'
                   : 'px-2 text-muted-foreground',

@@ -12,8 +12,8 @@ import {
   type NavProgressVariant,
 } from './nav-progress'
 import { MossTooltip } from './Tooltip'
-import { isComposingKey } from './use-composed-input'
-import { BREAKPOINTS, useMediaQuery } from './use-media-query'
+import { isComposingKey } from '../../larry-ui/hooks/use-composed-input'
+import { BREAKPOINTS, useMediaQuery } from '../../larry-ui/hooks/use-media-query'
 
 const DRAWER_FOCUSABLE_SELECTOR =
   'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'

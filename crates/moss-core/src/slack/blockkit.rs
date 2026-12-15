@@ -27,6 +27,12 @@ pub const ACTION_REPLY_CONFIRM_PREFIX: &str = "moss_reply_confirm:";
 /// Action ID prefixes for `skills-user/` Owner Diff approval cards.
 pub const ACTION_SKILL_APPROVE_PREFIX: &str = "moss_skill_approve:";
 pub const ACTION_SKILL_REJECT_PREFIX: &str = "moss_skill_reject:";
+/// Action ID prefixes for `%learn` 1-Tap Evolution Proposal cards (T8.12).
+pub const ACTION_EVOLVE_APPLY_PREFIX: &str = "moss_evolve_apply:";
+pub const ACTION_EVOLVE_MEMORY_PREFIX: &str = "moss_evolve_memory:";
+pub const ACTION_EVOLVE_UPGRADE_SAVE_PREFIX: &str = "moss_evolve_upgrade_save:";
+pub const ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX: &str = "moss_evolve_upgrade_dispatch:";
+pub const ACTION_EVOLVE_DISCARD_PREFIX: &str = "moss_evolve_discard:";
 /// Action ID prefixes for single-turn Step-Up approval cards.
 pub const ACTION_STEP_UP_APPROVE_PREFIX: &str = "moss_stepup_approve:";
 pub const ACTION_STEP_UP_DENY_PREFIX: &str = "moss_stepup_deny:";
@@ -2612,6 +2618,525 @@ pub fn render_plan_fallback_mrkdwn(title: &str, tasks: &[PlanTask]) -> String {
     lines.join("\n")
 }
 
+// ---------------------------------------------------------------- `%learn` 1-Tap Evolution Cards (T8.12)
+
+/// Parsed click on a Slack `%learn` Evolution Proposal button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvolveInteraction {
+    pub proposal_id: String,
+    pub expected_sha256: String,
+    pub decision: crate::moss::evolution::EvolveDecision,
+    pub user_id: String,
+    pub channel_id: String,
+    pub message_ts: String,
+    pub is_ext_shared_channel: bool,
+}
+
+fn evolve_header_text(target: &crate::moss::evolution::EvolveTarget, zh: bool) -> String {
+    use crate::moss::evolution::EvolveTarget;
+    let raw = match target {
+        EvolveTarget::User => {
+            if zh {
+                "✨ 进化提案 · USER.md".to_string()
+            } else {
+                "✨ Evolution Proposal · USER.md".to_string()
+            }
+        }
+        EvolveTarget::Soul => {
+            if zh {
+                "✨ 进化提案 · SOUL.md".to_string()
+            } else {
+                "✨ Evolution Proposal · SOUL.md".to_string()
+            }
+        }
+        EvolveTarget::Override { builtin } => {
+            let safe = sanitize_outbound(builtin);
+            if zh {
+                format!("✨ 进化提案 · 热叠加 {safe}")
+            } else {
+                format!("✨ Evolution Proposal · Override {safe}")
+            }
+        }
+        EvolveTarget::Memory => {
+            if zh {
+                "✨ 进化提案 · 长期记忆".to_string()
+            } else {
+                "✨ Evolution Proposal · Long-term Memory".to_string()
+            }
+        }
+        EvolveTarget::UpgradeIdea { .. } => {
+            if zh {
+                "✨ 进化提案 · cc-moss 自升级建议".to_string()
+            } else {
+                "✨ Evolution Proposal · cc-moss Upgrade Idea".to_string()
+            }
+        }
+    };
+    clip(&raw, HEADER_MAX)
+}
+
+fn evolve_context_line(proposal: &crate::moss::evolution::EvolveProposal, zh: bool) -> String {
+    use crate::moss::evolution::EvolveTarget;
+    let short_id: String = proposal.id.chars().take(10).collect();
+    let draft_chars = proposal.draft_content.chars().count();
+    let draft_bytes = proposal.draft_content.len();
+    let target_desc = match &proposal.target {
+        EvolveTarget::User => {
+            if zh {
+                format!("目标：`USER.md`  ·  字数预算：`{draft_chars} / 1375` 字符")
+            } else {
+                format!("Target: `USER.md`  ·  Budget: `{draft_chars} / 1375` chars")
+            }
+        }
+        EvolveTarget::Soul => {
+            if zh {
+                format!("目标：`SOUL.md`  ·  字数预算：`{draft_chars} / 1500` 字符")
+            } else {
+                format!("Target: `SOUL.md`  ·  Budget: `{draft_chars} / 1500` chars")
+            }
+        }
+        EvolveTarget::Override { builtin } => {
+            let safe = sanitize_outbound(builtin);
+            if zh {
+                format!("目标：`skill-overrides/{safe}.md`  ·  大小：`{draft_bytes} B / 32 KiB`")
+            } else {
+                format!("Target: `skill-overrides/{safe}.md`  ·  Size: `{draft_bytes} B / 32 KiB`")
+            }
+        }
+        EvolveTarget::Memory => {
+            if zh {
+                format!("目标：`memory/learned.md`  ·  长度：`{draft_chars}` 字符")
+            } else {
+                format!("Target: `memory/learned.md`  ·  Length: `{draft_chars}` chars")
+            }
+        }
+        EvolveTarget::UpgradeIdea {
+            dev_session,
+            overlay_builtin,
+            ..
+        } => {
+            let mut parts = vec![if zh {
+                "目标：`upgrade-ideas/`".to_string()
+            } else {
+                "Target: `upgrade-ideas/`".to_string()
+            }];
+            if let Some(dev) = dev_session.as_deref().filter(|s| !s.trim().is_empty()) {
+                let safe_dev = sanitize_outbound(dev);
+                parts.push(if zh {
+                    format!("开发会话：`{safe_dev}`")
+                } else {
+                    format!("Dev session: `{safe_dev}`")
+                });
+            }
+            if let Some(ov) = overlay_builtin.as_deref().filter(|s| !s.trim().is_empty()) {
+                let safe_ov = sanitize_outbound(ov);
+                parts.push(if zh {
+                    format!("临时热叠加：`{safe_ov}`")
+                } else {
+                    format!("Temp overlay: `{safe_ov}`")
+                });
+            }
+            parts.join("  ·  ")
+        }
+    };
+    let tail = if zh {
+        format!("仅 Owner 可确认  ·  编号 `{short_id}`")
+    } else {
+        format!("Owner only  ·  ID `{short_id}`")
+    };
+    clip(&format!("{target_desc}  ·  {tail}"), SECTION_TEXT_MAX)
+}
+
+/// Fallback plain text (for Slack push notifications) paired with
+/// [`render_evolve_proposal_blocks`].
+pub fn evolve_proposal_fallback_text(
+    proposal: &crate::moss::evolution::EvolveProposal,
+    zh: bool,
+) -> String {
+    let header = evolve_header_text(&proposal.target, zh);
+    clip(&format!("{header}: {}", proposal.summary), 200)
+}
+
+/// Render a native Slack Block Kit 1-Tap approval card for a pending `%learn`
+/// [`crate::moss::evolution::EvolveProposal`].
+pub fn render_evolve_proposal_blocks(
+    proposal: &crate::moss::evolution::EvolveProposal,
+    zh: bool,
+) -> Vec<Value> {
+    use crate::moss::evolution::EvolveTarget;
+
+    let mut blocks = Vec::new();
+    blocks.push(json!({
+        "type": "header",
+        "text": {
+            "type": "plain_text",
+            "text": evolve_header_text(&proposal.target, zh),
+            "emoji": true
+        }
+    }));
+
+    blocks.push(json!({
+        "type": "context",
+        "elements": [{
+            "type": "mrkdwn",
+            "text": evolve_context_line(proposal, zh)
+        }]
+    }));
+
+    let summary_label = if zh { "摘要" } else { "Summary" };
+    let safe_summary = clip(&proposal.summary, 400);
+    blocks.push(json!({
+        "type": "section",
+        "text": {
+            "type": "mrkdwn",
+            "text": format!("*{summary_label}*：{safe_summary}")
+        }
+    }));
+
+    // Bounded, sanitized diff preview inside a fenced code block (escape embedded ```).
+    let raw_diff = if proposal.diff_preview.trim().is_empty() {
+        proposal.draft_content.as_str()
+    } else {
+        proposal.diff_preview.as_str()
+    };
+    let safe_diff = sanitize_outbound(raw_diff).replace("```", "'''");
+    let bounded_diff = clip_raw(safe_diff.trim(), 2_200);
+    if !bounded_diff.is_empty() {
+        blocks.push(json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": format!("```diff\n{bounded_diff}\n```")
+            }
+        }));
+    }
+
+    let safe_id: String = proposal
+        .id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let sha_prefix: String = proposal
+        .content_sha256
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(16)
+        .collect();
+    let button_value = format!("{safe_id}:{sha_prefix}");
+
+    let make_btn = |prefix: &str, label: &str, style: Option<&str>| -> Value {
+        let mut btn = json!({
+            "type": "button",
+            "text": {
+                "type": "plain_text",
+                "text": clip(label, BUTTON_TEXT_MAX),
+                "emoji": true
+            },
+            "action_id": format!("{prefix}{safe_id}"),
+            "value": button_value,
+        });
+        if let Some(st) = style {
+            btn["style"] = json!(st);
+        }
+        btn
+    };
+
+    let buttons: Vec<Value> = match &proposal.target {
+        EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. } => vec![
+            make_btn(
+                ACTION_EVOLVE_APPLY_PREFIX,
+                if zh { "应用生效" } else { "Apply" },
+                Some("primary"),
+            ),
+            make_btn(
+                ACTION_EVOLVE_MEMORY_PREFIX,
+                if zh {
+                    "仅记入记忆"
+                } else {
+                    "Save to Memory"
+                },
+                None,
+            ),
+            make_btn(
+                ACTION_EVOLVE_DISCARD_PREFIX,
+                if zh { "放弃" } else { "Discard" },
+                Some("danger"),
+            ),
+        ],
+        EvolveTarget::Memory => vec![
+            make_btn(
+                ACTION_EVOLVE_APPLY_PREFIX,
+                if zh {
+                    "写入长期记忆"
+                } else {
+                    "Save to Memory"
+                },
+                Some("primary"),
+            ),
+            make_btn(
+                ACTION_EVOLVE_DISCARD_PREFIX,
+                if zh { "放弃" } else { "Discard" },
+                Some("danger"),
+            ),
+        ],
+        EvolveTarget::UpgradeIdea {
+            dev_session,
+            overlay_builtin,
+            ..
+        } => {
+            let mut elems = vec![make_btn(
+                ACTION_EVOLVE_UPGRADE_SAVE_PREFIX,
+                if zh {
+                    "记入升级清单"
+                } else {
+                    "Save Upgrade Idea"
+                },
+                Some("primary"),
+            )];
+            if dev_session.is_some() || overlay_builtin.is_some() {
+                elems.push(make_btn(
+                    ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX,
+                    if zh {
+                        "热叠加止血 + 派给开发会话"
+                    } else {
+                        "Overlay + Dispatch to Dev"
+                    },
+                    None,
+                ));
+            }
+            elems.push(make_btn(
+                ACTION_EVOLVE_DISCARD_PREFIX,
+                if zh { "忽略" } else { "Ignore" },
+                Some("danger"),
+            ));
+            elems
+        }
+    };
+
+    blocks.push(json!({
+        "type": "actions",
+        "block_id": format!("moss_evolve:{safe_id}"),
+        "elements": buttons
+    }));
+
+    blocks
+}
+
+/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
+/// accessories) replacing an evolution proposal card via `chat.update`.
+pub fn render_evolve_resolved_blocks(
+    proposal: &crate::moss::evolution::EvolveProposal,
+    zh: bool,
+) -> Vec<Value> {
+    use crate::moss::evolution::EvolveStatus;
+
+    let actor = format_step_up_actor(proposal.decided_by.as_deref().unwrap_or("Owner"));
+    let short_id: String = proposal.id.chars().take(10).collect();
+    let header = evolve_header_text(&proposal.target, zh);
+    let badge = match proposal.status {
+        EvolveStatus::Applied => {
+            if zh {
+                "✅ 已应用生效"
+            } else {
+                "✅ Applied"
+            }
+        }
+        EvolveStatus::SavedMemory => {
+            if zh {
+                "📝 已写入长期记忆"
+            } else {
+                "📝 Saved to Long-term Memory"
+            }
+        }
+        EvolveStatus::SavedUpgradeIdea => {
+            if zh {
+                "📌 已记入自升级清单"
+            } else {
+                "📌 Saved to Upgrade Ideas"
+            }
+        }
+        EvolveStatus::DispatchedUpgrade => {
+            if zh {
+                "🚀 已记录并派发自升级"
+            } else {
+                "🚀 Saved & Dispatched Upgrade"
+            }
+        }
+        EvolveStatus::Discarded => {
+            if zh {
+                "❌ 已放弃"
+            } else {
+                "❌ Discarded"
+            }
+        }
+        EvolveStatus::Pending => {
+            if zh {
+                "⏳ 待处理"
+            } else {
+                "⏳ Pending"
+            }
+        }
+    };
+
+    let mut lines = vec![format!("*{badge}*\n{}", clip(&proposal.summary, 400))];
+    if let Some(ref snap) = proposal.snapshot_path {
+        let safe_snap = clip(snap, 200);
+        if zh {
+            lines.push(format!("• 快照备份：`{safe_snap}`"));
+        } else {
+            lines.push(format!("• Snapshot backup: `{safe_snap}`"));
+        }
+    }
+    if let Some(ref idea) = proposal.upgrade_idea_path {
+        let safe_idea = clip(idea, 200);
+        if zh {
+            lines.push(format!("• 升级提案文件：`{safe_idea}`"));
+        } else {
+            lines.push(format!("• Upgrade idea file: `{safe_idea}`"));
+        }
+    }
+    let footer = if zh {
+        format!("处理人：{actor} · 编号 `{short_id}` · 此提案卡片已锁定")
+    } else {
+        format!("By {actor} · ID `{short_id}` · Locked receipt")
+    };
+
+    vec![
+        json!({
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": header,
+                "emoji": true
+            }
+        }),
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": clip(&lines.join("\n"), SECTION_TEXT_MAX)
+            }
+        }),
+        json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": clip(&footer, SECTION_TEXT_MAX)
+            }]
+        }),
+    ]
+}
+
+/// Standalone fail-closed parser for Slack `%learn` Evolution Proposal button
+/// interactions (`moss_evolve_*:*`).
+///
+/// Returns `None` for unrelated interactions or any malformed/tampered payload.
+pub fn parse_evolve_interaction(payload: &Value) -> Option<EvolveInteraction> {
+    use crate::moss::evolution::{EvolveDecision, SHA256_PREFIX_MIN_LEN};
+
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return None;
+    }
+    let action = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let action_id = action.get("action_id").and_then(Value::as_str)?;
+
+    let (decision, suffix) = if let Some(rest) = action_id.strip_prefix(ACTION_EVOLVE_APPLY_PREFIX)
+    {
+        (EvolveDecision::Apply, rest.trim())
+    } else if let Some(rest) = action_id.strip_prefix(ACTION_EVOLVE_MEMORY_PREFIX) {
+        (EvolveDecision::SaveMemory, rest.trim())
+    } else if let Some(rest) = action_id.strip_prefix(ACTION_EVOLVE_UPGRADE_SAVE_PREFIX) {
+        (EvolveDecision::SaveUpgradeIdea, rest.trim())
+    } else if let Some(rest) = action_id.strip_prefix(ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX) {
+        (EvolveDecision::DispatchUpgrade, rest.trim())
+    } else {
+        let rest = action_id.strip_prefix(ACTION_EVOLVE_DISCARD_PREFIX)?;
+        (EvolveDecision::Discard, rest.trim())
+    };
+
+    let user_id = payload
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let channel_id = payload
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+
+    let message_ts = payload
+        .get("message")
+        .and_then(|m| m.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+
+    let raw_value = action.get("value").and_then(Value::as_str)?.trim();
+    let (val_id_raw, val_sha_raw) = raw_value.split_once(':')?;
+    let val_id = val_id_raw.trim();
+    let val_sha = val_sha_raw.trim();
+
+    if val_id.is_empty()
+        || val_id.len() > 64
+        || !val_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    if val_sha.len() < SHA256_PREFIX_MIN_LEN
+        || val_sha.len() > 64
+        || !val_sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let expected_sha256 = val_sha.to_ascii_lowercase();
+
+    // Fail-closed consistency check between action_id suffix (`<id>` or `<id>:<sha>`) and value.
+    if !suffix.is_empty() {
+        if let Some((suf_id, suf_sha)) = suffix.split_once(':') {
+            if suf_id.trim() != val_id || !suf_sha.trim().eq_ignore_ascii_case(&expected_sha256) {
+                return None;
+            }
+        } else if suffix != val_id {
+            return None;
+        }
+    }
+
+    let is_ext_shared_channel = payload
+        .get("is_ext_shared_channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("channel")
+            .and_then(|c| c.get("is_ext_shared"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    Some(EvolveInteraction {
+        proposal_id: val_id.to_string(),
+        expected_sha256,
+        decision,
+        user_id,
+        channel_id,
+        message_ts,
+        is_ext_shared_channel,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3955,5 +4480,141 @@ mod tests {
         assert!(fallback.contains("*排查同步延迟*"));
         assert!(fallback.contains("● 核查日志"));
         assert!(fallback.contains("◐ 跑回归测试"));
+    }
+
+    #[test]
+    fn evolve_proposal_cards_render_all_targets_parse_actions_and_render_receipts() {
+        use crate::moss::evolution::{
+            compute_proposal_sha256, EvolveDecision, EvolveProposal, EvolveStatus, EvolveTarget,
+        };
+
+        let make_prop = |target: EvolveTarget, draft: &str| -> EvolveProposal {
+            let sha = compute_proposal_sha256(&target, draft);
+            EvolveProposal {
+                schema: 1,
+                id: "01JEVOLVE0001".into(),
+                target,
+                summary: "Prefer conclusion-first concise replies".into(),
+                draft_content: draft.into(),
+                content_sha256: sha,
+                diff_preview: "--- a/USER.md\n+++ b/USER.md\n+Always lead with conclusion.\n"
+                    .into(),
+                memory_fallback_note: Some("Lead with conclusion".into()),
+                origin_channel: Some("D0123456789".into()),
+                origin_thread_ts: None,
+                created_at_ms: NOW,
+                status: EvolveStatus::Pending,
+                decided_by: None,
+                decided_at_ms: None,
+                snapshot_path: None,
+                upgrade_idea_path: None,
+            }
+        };
+
+        // 1. User proposal renders Apply / Save to Memory / Discard.
+        let user_prop = make_prop(EvolveTarget::User, "# User\nAlways lead with conclusion.\n");
+        let blocks = render_evolve_proposal_blocks(&user_prop, true);
+        assert_eq!(blocks[0]["type"], "header");
+        assert!(blocks[0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("USER.md"));
+        let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(
+            actions[0]["action_id"],
+            format!("{ACTION_EVOLVE_APPLY_PREFIX}01JEVOLVE0001")
+        );
+        assert_eq!(actions[0]["style"], "primary");
+        assert_eq!(
+            actions[1]["action_id"],
+            format!("{ACTION_EVOLVE_MEMORY_PREFIX}01JEVOLVE0001")
+        );
+        assert_eq!(
+            actions[2]["action_id"],
+            format!("{ACTION_EVOLVE_DISCARD_PREFIX}01JEVOLVE0001")
+        );
+        assert_eq!(actions[2]["style"], "danger");
+
+        // Parse interaction round-trip for Apply.
+        let click_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": "1733000100.000200" },
+            "actions": [{
+                "action_id": actions[0]["action_id"],
+                "value": actions[0]["value"],
+            }]
+        });
+        let parsed = parse_evolve_interaction(&click_payload).expect("valid apply click");
+        assert_eq!(parsed.proposal_id, "01JEVOLVE0001");
+        assert_eq!(parsed.decision, EvolveDecision::Apply);
+        assert_eq!(parsed.expected_sha256.len(), 16);
+        assert!(user_prop
+            .content_sha256
+            .starts_with(&parsed.expected_sha256));
+
+        // 2. UpgradeIdea with dev_session renders D4 dispatch button too.
+        let upg_prop = make_prop(
+            EvolveTarget::UpgradeIdea {
+                dev_session: Some("cc-moss-dev".into()),
+                overlay_builtin: Some("moss-slack-chat".into()),
+                overlay_draft: Some("# Temp workaround\n".into()),
+            },
+            "# Upgrade Idea\nAdd retry.\n",
+        );
+        let upg_blocks = render_evolve_proposal_blocks(&upg_prop, true);
+        let upg_actions = upg_blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
+            .as_array()
+            .unwrap();
+        assert_eq!(upg_actions.len(), 3);
+        assert_eq!(
+            upg_actions[0]["action_id"],
+            format!("{ACTION_EVOLVE_UPGRADE_SAVE_PREFIX}01JEVOLVE0001")
+        );
+        assert_eq!(
+            upg_actions[1]["action_id"],
+            format!("{ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX}01JEVOLVE0001")
+        );
+        let dispatch_click = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": "1733000100.000300" },
+            "actions": [{
+                "action_id": upg_actions[1]["action_id"],
+                "value": upg_actions[1]["value"],
+            }]
+        });
+        let parsed_dispatch = parse_evolve_interaction(&dispatch_click).unwrap();
+        assert_eq!(parsed_dispatch.decision, EvolveDecision::DispatchUpgrade);
+
+        // 3. Tampered/short digest or mismatched ID fails closed.
+        let bad_sha = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "actions": [{
+                "action_id": format!("{ACTION_EVOLVE_APPLY_PREFIX}01JEVOLVE0001"),
+                "value": "01JEVOLVE0001:deadbeef"
+            }]
+        });
+        assert!(parse_evolve_interaction(&bad_sha).is_none());
+
+        // 4. Read-only receipt has zero interactive elements and displays snapshot/idea paths.
+        let mut resolved = upg_prop;
+        resolved.status = EvolveStatus::DispatchedUpgrade;
+        resolved.decided_by = Some("U0123456789".into());
+        resolved.snapshot_path = Some("/tmp/moss/.snapshots/OVERRIDE-MOSS-SLACK-CHAT.md".into());
+        resolved.upgrade_idea_path = Some("/tmp/moss/upgrade-ideas/01JEVOLVE0001.md".into());
+        let receipt = render_evolve_resolved_blocks(&resolved, true);
+        assert!(receipt
+            .iter()
+            .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        assert!(receipt_json.contains("OVERRIDE-MOSS-SLACK-CHAT.md"));
+        assert!(receipt_json.contains("upgrade-ideas/01JEVOLVE0001.md"));
     }
 }

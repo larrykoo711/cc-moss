@@ -403,7 +403,49 @@ pub fn parse(reply: &str) -> Parsed {
     }
     text.push_str(rest);
     out.text = tidy(&text);
+    if is_bare_no_reply(&out.text) {
+        out.silent = true;
+        out.text.clear();
+    }
     out
+}
+
+/// Returns `true` when `text` is a bare `NO_REPLY` sentinel (ASCII case-insensitive),
+/// stripping optional surrounding whitespace, backticks, quotes, Markdown emphasis,
+/// and trailing/surrounding punctuation (`.`, `。`, `!`, `！`, etc.).
+pub fn is_bare_no_reply(text: &str) -> bool {
+    let stripped = text.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\''
+                    | '"'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '「'
+                    | '」'
+                    | '*'
+                    | '_'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '.'
+                    | '。'
+                    | '!'
+                    | '！'
+                    | '…'
+                    | ','
+                    | '，'
+                    | ':'
+                    | ';'
+                    | '-'
+                    | '—'
+            )
+    });
+    stripped.eq_ignore_ascii_case("NO_REPLY")
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -741,5 +783,36 @@ mod tests {
             assert_eq!(yes_label(action, &["api".into()], true), zh_want);
             assert_eq!(yes_label(action, &["api".into()], false), en_want);
         }
+    }
+
+    #[test]
+    fn reply_markers_bare_no_reply_variants_become_silent_and_empty() {
+        for raw in [
+            "NO_REPLY",
+            "no_reply",
+            "  `NO_REPLY`  ",
+            "NO_REPLY.",
+            "no_reply。",
+            "NO_REPLY!",
+            "\"NO_REPLY\"",
+            "“NO_REPLY”。",
+            "[[silent]] `NO_REPLY`.",
+            "NO_REPLY [[react: eyes]]",
+        ] {
+            let p = parse(raw);
+            assert!(p.silent, "expected silent for `{raw}`, got: {p:?}");
+            assert!(
+                p.text.is_empty(),
+                "expected empty text for `{raw}`, got: `{}`",
+                p.text
+            );
+        }
+        // Real replies mentioning NO_REPLY in prose must remain visible and non-silent.
+        let prose = parse("Please do not output NO_REPLY when reporting failures.");
+        assert!(!prose.silent);
+        assert_eq!(
+            prose.text,
+            "Please do not output NO_REPLY when reporting failures."
+        );
     }
 }

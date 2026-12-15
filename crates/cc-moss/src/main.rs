@@ -830,14 +830,25 @@ enum MossCommand {
         limit: usize,
     },
     /// Replace Moss's identity, soul or notes about you with new text (from
-    /// standard input or --from; what /moss-profile uses).
+    /// standard input or --from; what /moss-profile uses), or roll back a snapshot
+    /// (`cc-moss moss profile rollback <user|soul|identity>`).
     #[command(hide = true)]
     Profile {
-        /// identity | soul | user
+        /// `identity` | `soul` | `user` | `rollback`
         name: String,
+        /// Target file (`user` | `soul` | `identity`) when `name` is `rollback`.
+        target: Option<String>,
         /// Read the new text from this file instead of standard input.
         #[arg(long)]
         from: Option<std::path::PathBuf>,
+        /// Machine-readable output (schema 1, used with `rollback`).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit or manage `%learn` 1-Tap evolution proposals (`evolve-proposals/`).
+    Evolve {
+        #[command(subcommand)]
+        action: EvolveCommand,
     },
     /// Moss's 4-pillar brain: persona/roles, scoped FTS5 memory, knowledge base, and contacts.
     Brain {
@@ -1333,6 +1344,76 @@ enum SkillCommand {
     Rollback {
         /// Skill slug to roll back.
         name: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage L1 hot-overrides for built-in skills (`skill-overrides/<builtin>.md`; Owner terminal only).
+    /// Use `override <builtin> --from <file>` or `override reset <builtin>`.
+    Override {
+        /// Built-in skill name, or `reset` followed by the built-in skill name.
+        target: String,
+        /// Built-in skill name when `target` is `reset`.
+        reset_target: Option<String>,
+        /// Read override Markdown from this file (required unless resetting).
+        #[arg(long, value_name = "PATH")]
+        from: Option<std::path::PathBuf>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvolveCommand {
+    /// Propose a 1-Tap evolution update (persona, built-in skill override, memory, or cc-moss upgrade idea).
+    Propose {
+        /// Target: `user`, `soul`, `memory`, `override:<builtin>`, or `upgrade`.
+        #[arg(long)]
+        target: String,
+        /// Concise summary shown on the Slack 1-Tap approval card.
+        #[arg(long)]
+        summary: String,
+        /// Draft file under `drafts/` containing the proposed content.
+        #[arg(long, value_name = "PATH")]
+        from: Option<std::path::PathBuf>,
+        /// Optional fallback memory note when Owner chooses "Save to Memory Only".
+        #[arg(long)]
+        memory_note: Option<String>,
+        /// Optional built-in skill name for an immediate temporary override (`--target upgrade`).
+        #[arg(long)]
+        overlay_builtin: Option<String>,
+        /// Optional draft file under `drafts/` for the temporary override (`--overlay-builtin`).
+        #[arg(long, value_name = "PATH")]
+        overlay_from: Option<std::path::PathBuf>,
+        /// Optional target development session name or ID (`--target upgrade`).
+        #[arg(long)]
+        dev_session: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pending evolution proposals.
+    List {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a pending evolution proposal (Owner terminal only).
+    Approve {
+        /// Proposal ID.
+        proposal_id: String,
+        /// Decision mode: `apply`, `memory`, `upgrade_idea`, or `dispatch_upgrade`.
+        #[arg(long, default_value = "apply")]
+        mode: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard a pending evolution proposal (Owner terminal only).
+    Discard {
+        /// Proposal ID.
+        proposal_id: String,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2146,7 +2227,53 @@ fn main() -> std::process::ExitCode {
             } => cmd::moss::inspect(&session, json, lines),
             MossCommand::Say { json, text } => cmd::moss::say(json, &text.join(" ")),
             MossCommand::Chat { json, limit } => cmd::moss::chat(json, limit),
-            MossCommand::Profile { name, from } => cmd::moss::profile(&name, from.as_deref()),
+            MossCommand::Profile {
+                name,
+                target,
+                from,
+                json,
+            } => {
+                if name.eq_ignore_ascii_case("rollback") {
+                    match target.as_deref() {
+                        Some(t) => cmd::moss::profile_rollback(t, json),
+                        None => Err(anyhow::anyhow!(
+                            "missing rollback target; usage: `cc-moss moss profile rollback <user|soul|identity>`"
+                        )),
+                    }
+                } else {
+                    cmd::moss::profile(&name, from.as_deref())
+                }
+            }
+            MossCommand::Evolve { action } => match action {
+                EvolveCommand::Propose {
+                    target,
+                    summary,
+                    from,
+                    memory_note,
+                    overlay_builtin,
+                    overlay_from,
+                    dev_session,
+                    json,
+                } => cmd::moss::evolve_propose(cmd::moss::EvolveProposeArgs {
+                    target,
+                    summary,
+                    from,
+                    memory_note,
+                    overlay_builtin,
+                    overlay_from,
+                    dev_session,
+                    json,
+                }),
+                EvolveCommand::List { json } => cmd::moss::evolve_list(json),
+                EvolveCommand::Approve {
+                    proposal_id,
+                    mode,
+                    json,
+                } => cmd::moss::evolve_approve(&proposal_id, &mode, json),
+                EvolveCommand::Discard { proposal_id, json } => {
+                    cmd::moss::evolve_discard(&proposal_id, json)
+                }
+            },
             MossCommand::Brain { action } => cmd::brain::run(match action {
                 BrainCommand::Init { json } => cmd::brain::Action::Init { json },
                 BrainCommand::Status { json } => cmd::brain::Action::Status { json },
@@ -2294,53 +2421,80 @@ fn main() -> std::process::ExitCode {
                 thread,
                 json,
             }),
-            MossCommand::Skill { action } => cmd::skill::run(match action {
-                SkillCommand::Propose {
-                    name,
-                    summary,
-                    body,
+            MossCommand::Skill { action } => match action {
+                SkillCommand::Override {
+                    target,
+                    reset_target,
                     from,
                     json,
-                } => cmd::skill::SkillAction::Propose {
-                    name,
-                    summary,
-                    body,
-                    from,
-                    json,
-                },
-                SkillCommand::Patch {
-                    name,
-                    summary,
-                    body,
-                    from,
-                    json,
-                } => cmd::skill::SkillAction::Patch {
-                    name,
-                    summary,
-                    body,
-                    from,
-                    json,
-                },
-                SkillCommand::List { index, json } => cmd::skill::SkillAction::List { index, json },
-                SkillCommand::Show {
-                    name,
-                    reference,
-                    json,
-                } => cmd::skill::SkillAction::Show {
-                    name,
-                    reference,
-                    json,
-                },
-                SkillCommand::Approve { proposal_id, json } => {
-                    cmd::skill::SkillAction::Approve { proposal_id, json }
+                } => {
+                    if target.eq_ignore_ascii_case("reset") {
+                        match reset_target.as_deref() {
+                            Some(skill_name) => cmd::moss::skill_override_reset(skill_name, json),
+                            None => Err(anyhow::anyhow!(
+                                "missing built-in skill name; usage: `cc-moss moss skill override reset <builtin>`"
+                            )),
+                        }
+                    } else {
+                        match from.as_deref() {
+                            Some(path) => cmd::moss::skill_override(&target, path, json),
+                            None => Err(anyhow::anyhow!(
+                                "missing `--from <file>`; usage: `cc-moss moss skill override <builtin> --from <file>`"
+                            )),
+                        }
+                    }
                 }
-                SkillCommand::Reject { proposal_id, json } => {
-                    cmd::skill::SkillAction::Reject { proposal_id, json }
-                }
-                SkillCommand::Rollback { name, json } => {
-                    cmd::skill::SkillAction::Rollback { name, json }
-                }
-            }),
+                other => cmd::skill::run(match other {
+                    SkillCommand::Propose {
+                        name,
+                        summary,
+                        body,
+                        from,
+                        json,
+                    } => cmd::skill::SkillAction::Propose {
+                        name,
+                        summary,
+                        body,
+                        from,
+                        json,
+                    },
+                    SkillCommand::Patch {
+                        name,
+                        summary,
+                        body,
+                        from,
+                        json,
+                    } => cmd::skill::SkillAction::Patch {
+                        name,
+                        summary,
+                        body,
+                        from,
+                        json,
+                    },
+                    SkillCommand::List { index, json } => {
+                        cmd::skill::SkillAction::List { index, json }
+                    }
+                    SkillCommand::Show {
+                        name,
+                        reference,
+                        json,
+                    } => cmd::skill::SkillAction::Show {
+                        name,
+                        reference,
+                        json,
+                    },
+                    SkillCommand::Approve { proposal_id, json } => {
+                        cmd::skill::SkillAction::Approve { proposal_id, json }
+                    }
+                    SkillCommand::Reject { proposal_id, json } => {
+                        cmd::skill::SkillAction::Reject { proposal_id, json }
+                    }
+                    SkillCommand::Rollback { name, json } => {
+                        cmd::skill::SkillAction::Rollback { name, json }
+                    }
+                    SkillCommand::Override { .. } => unreachable!(),
+                }),
+            },
             MossCommand::Cron { action } => cmd::proactive::run_cron(match action {
                 CronCommand::List { json } => cmd::proactive::CronAction::List { json },
                 CronCommand::Add {

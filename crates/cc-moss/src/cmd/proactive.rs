@@ -1315,6 +1315,7 @@ fn handle_binary_drift_observations(
     let mut outdated_agy = 0usize;
     let mut outdated_claude = 0usize;
     let mut outdated_names: Vec<String> = Vec::new();
+    let mut outdated_slot_keys: Vec<String> = Vec::new();
 
     for obs in observations {
         let Some(slot) = slots.iter().find(|s| s.slot_id == obs.slot_id) else {
@@ -1427,6 +1428,8 @@ fn handle_binary_drift_observations(
                     outdated_claude += 1;
                 }
                 outdated_names.push(format!("{display_name}({})", obs.agent));
+                let ver_tag = obs.running_path.as_deref().unwrap_or(obs.agent.as_str());
+                outdated_slot_keys.push(format!("{}:{ver_tag}", obs.slot_id));
             }
         }
     }
@@ -1434,6 +1437,8 @@ fn handle_binary_drift_observations(
     let outdated_total = outdated_agy + outdated_claude;
     if outdated_total > 0 && slack_enabled && !outdated_quiet_hours_active {
         outdated_names.sort();
+        outdated_slot_keys.sort();
+        outdated_slot_keys.dedup();
         let preview = if outdated_names.len() > 5 {
             format!(
                 "{} 等共 {} 个",
@@ -1455,7 +1460,7 @@ fn handle_binary_drift_observations(
             "{}（{preview}），空时回「平滑重启旧版会话」即可安全切换。",
             breakdown.join("、")
         ));
-        if should_notify_outdated_summary(state, &fingerprint, now_ms)
+        if should_notify_outdated_summary(state, &outdated_slot_keys, &fingerprint, now_ms)
             && dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms)
         {
             let notice = ProactiveNotice {
@@ -1787,6 +1792,11 @@ struct RuntimeUpdateNotifiedState {
     outdated_summary_fingerprint: String,
     #[serde(default)]
     outdated_summary_notified_at_ms: i64,
+    /// Canonical `<slot_id>:<binary_version_or_path>` keys already notified within
+    /// the current 24h cooldown window so subset shrinks (e.g. `{A,B,C}` -> `{A}`)
+    /// never trigger repeat spam.
+    #[serde(default)]
+    outdated_notified_slots: Vec<String>,
 }
 
 fn runtime_update_notified_path(state: &Path) -> PathBuf {
@@ -1847,18 +1857,65 @@ fn should_notify_runtime_update(state: &Path, fingerprint: &str, now_ms: i64) ->
     true
 }
 
-/// Returns `true` and persists `(outdated_summary_fingerprint, now_ms)` when a non-urgent
-/// outdated-session summary should fire; suppresses identical outdated session sets for
-/// 24 hours even across daemon restarts.
-fn should_notify_outdated_summary(state: &Path, fingerprint: &str, now_ms: i64) -> bool {
+/// Returns `true` and persists `(outdated_notified_slots, outdated_summary_fingerprint, now_ms)`
+/// when a non-urgent outdated-session summary should fire:
+/// - Within 24h of the last summary, suppresses whenever the current outdated set is a
+///   **subset** of already-notified slots (e.g. restarting 2 of 3 sessions leaves `{A}` ⊆ `{A,B,C}`).
+/// - Re-notifies within 24h ONLY when a genuinely **new** unnotified outdated session appears.
+/// - Re-notifies after 24h cooldown expires even for the same set.
+fn should_notify_outdated_summary(
+    state: &Path,
+    outdated_keys: &[String],
+    fingerprint: &str,
+    now_ms: i64,
+) -> bool {
     let mut current = read_runtime_update_notified_state(state);
-    if !current.outdated_summary_fingerprint.is_empty()
-        && current.outdated_summary_fingerprint == fingerprint
+    let within_cooldown = current.outdated_summary_notified_at_ms > 0
         && now_ms.saturating_sub(current.outdated_summary_notified_at_ms)
-            < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
-    {
-        return false;
+            < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS;
+    if within_cooldown {
+        if !current.outdated_notified_slots.is_empty() {
+            let is_subset = !outdated_keys.is_empty()
+                && outdated_keys
+                    .iter()
+                    .all(|k| current.outdated_notified_slots.iter().any(|prev| prev == k));
+            if is_subset {
+                return false;
+            }
+        } else if !current.outdated_summary_fingerprint.is_empty() {
+            // Backward-compatible subset check for legacy files without `outdated_notified_slots`.
+            let prev_parts: Vec<&str> = current
+                .outdated_summary_fingerprint
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let cur_parts: Vec<&str> = fingerprint
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !prev_parts.is_empty()
+                && !cur_parts.is_empty()
+                && cur_parts.iter().all(|c| prev_parts.contains(c))
+            {
+                return false;
+            }
+        }
     }
+
+    let mut next_slots: Vec<String> = if within_cooldown {
+        current
+            .outdated_notified_slots
+            .into_iter()
+            .chain(outdated_keys.iter().cloned())
+            .collect()
+    } else {
+        outdated_keys.to_vec()
+    };
+    next_slots.sort();
+    next_slots.dedup();
+    current.outdated_notified_slots = next_slots;
     current.outdated_summary_fingerprint = fingerprint.to_string();
     current.outdated_summary_notified_at_ms = now_ms;
     write_runtime_update_notified_state(state, &current);
@@ -2300,9 +2357,22 @@ fn enqueue_delegation_notices(
             // System-only cancellation/failure notices carry zero untrusted worker
             // output, so do not taint the Moss turn (which would block read-only
             // follow-up actions like `inspect`). Any Completed delegation or notice
-            // carrying worker text retains taint tracking.
+            // carrying worker text retains taint tracking; local enrolled subordinates
+            // are tagged `enrolled_delegation:<id>:<slot_id>` for Owner Decision D1.
             if !system_only {
-                msg = msg.with_taint_sources(vec![format!("delegation:{}", task.id)]);
+                let db_path = state.join("registry.db");
+                let is_enrolled = db_path
+                    .exists()
+                    .then(|| Registry::open_read_only(&db_path).ok())
+                    .flatten()
+                    .and_then(|reg| reg.team_member(&task.slot_id).ok().flatten())
+                    .is_some_and(|m| m.enrolled);
+                let source_tag = if is_enrolled {
+                    format!("enrolled_delegation:{}:{}", task.id, task.slot_id)
+                } else {
+                    format!("delegation:{}", task.id)
+                };
+                msg = msg.with_taint_sources(vec![source_tag]);
             }
             if inbox::put(&moss_home, &msg).is_ok() {
                 continue;
@@ -2827,7 +2897,7 @@ fn execute_cron_job(
                             report.suppressed_silent += 1;
                             return;
                         }
-                    } else if is_heartbeat_ok_or_silent(trimmed) {
+                    } else if is_silent_proactive_reply(trimmed) {
                         report.suppressed_silent += 1;
                         return;
                     }
@@ -2959,6 +3029,13 @@ pub fn run_no_agent_command(
     max_output_bytes: usize,
 ) -> Result<String> {
     run_no_agent_command_with_stop(command, timeout_secs, max_output_bytes, None)
+}
+
+/// Three-layer `NO_REPLY` / `HEARTBEAT_OK` / `[[silent]]` suppression check for proactive outputs.
+fn is_silent_proactive_reply(raw: &str) -> bool {
+    is_heartbeat_ok_or_silent(raw)
+        || moss_core::brain::snapshot::is_no_reply(raw)
+        || moss_core::moss::markers::is_bare_no_reply(raw)
 }
 
 /// Like [`run_no_agent_command`], but checks `stop` every 20ms and immediately
@@ -5885,5 +5962,144 @@ mod tests {
             "completed worker notice MUST remain tainted"
         );
         assert!(m_worker_ok.text.contains("<<<EXTERNAL_UNTRUSTED_CONTENT"));
+    }
+
+    #[test]
+    fn outdated_summary_suppresses_subset_shrink_notifies_new_slot_and_resets_after_24h() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let t0 = 1_796_700_000_000i64;
+
+        let abc = vec![
+            "slot-a:/old/claude-1".to_string(),
+            "slot-b:/old/claude-1".to_string(),
+            "slot-c:/old/agy-1".to_string(),
+        ];
+        assert!(
+            should_notify_outdated_summary(state, &abc, "a(claude),b(claude),c(agy)", t0),
+            "initial {{A, B, C}} must notify"
+        );
+
+        // 2 minutes later: B and C restarted, only subset {A} remains -> MUST BE SUPPRESSED!
+        let only_a = vec!["slot-a:/old/claude-1".to_string()];
+        assert!(
+            !should_notify_outdated_summary(state, &only_a, "a(claude)", t0 + 120_000),
+            "subset shrink {{A,B,C}} -> {{A}} within 2 minutes must be suppressed"
+        );
+
+        // 5 minutes later: genuinely NEW outdated session D appears ({A, D}) -> MUST NOTIFY!
+        let ad = vec![
+            "slot-a:/old/claude-1".to_string(),
+            "slot-d:/old/claude-1".to_string(),
+        ];
+        assert!(
+            should_notify_outdated_summary(state, &ad, "a(claude),d(claude)", t0 + 300_000),
+            "new unnotified session D must trigger notification"
+        );
+
+        // Next minute: D restarts leaving {A} again -> still subset of {A,B,C,D} -> SUPPRESSED!
+        assert!(
+            !should_notify_outdated_summary(state, &only_a, "a(claude)", t0 + 360_000),
+            "subset shrink after D restarts must still be suppressed"
+        );
+
+        // After 24h cooldown expires -> {A} notifies again!
+        assert!(
+            should_notify_outdated_summary(
+                state,
+                &only_a,
+                "a(claude)",
+                t0 + 300_000 + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS + 1_000
+            ),
+            "{{A}} must notify again after 24h cooldown"
+        );
+    }
+
+    #[test]
+    fn silent_proactive_reply_catches_no_reply_variants_and_enrolled_delegation_tags_d1() {
+        for raw in [
+            "NO_REPLY",
+            "`NO_REPLY`",
+            "NO_REPLY.",
+            "no_reply。",
+            "“NO_REPLY”!",
+            "HEARTBEAT_OK",
+        ] {
+            assert!(
+                is_silent_proactive_reply(raw),
+                "expected silent for `{raw}`"
+            );
+        }
+        assert!(!is_silent_proactive_reply("Alert: disk 95% full"));
+
+        // Verify enrolled subordinate delegation gets `enrolled_delegation:<id>:<slot_id>` tag.
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(moss_home.join("inbox")).unwrap();
+        let status_file = moss::status_path(state);
+        std::fs::create_dir_all(status_file.parent().unwrap()).unwrap();
+        moss::write(
+            &status_file,
+            &moss::Stored {
+                schema: 1,
+                started_ms: 1_796_700_000_000,
+                restarts: 0,
+                session_id: "moss-test".into(),
+                backend: moss_core::agent::AgentKind::Claude,
+                mode: moss_core::config::MossMode::Steward,
+            },
+        )
+        .unwrap();
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+        reg.apply(
+            &moss_core::event::Event::Start {
+                source: moss_core::event::StartSource::Startup,
+                session_id: "sess-enrolled-d1".into(),
+                cwd: "/work/worker-d1".into(),
+                title: Some("worker-d1".into()),
+                transcript_path: None,
+            },
+            &moss_core::event::Context {
+                now_ms: 1_796_700_000_000,
+                pid: Some(std::process::id()),
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+            },
+        )
+        .unwrap();
+        let enrolled_id = reg.slots().unwrap()[0].slot_id.clone();
+        reg.team_enroll(
+            &enrolled_id,
+            Some("moss"),
+            Some("worker"),
+            Some("core"),
+            1_796_700_000_000,
+        )
+        .unwrap();
+
+        let task = DelegatedTask {
+            id: "del-d1-ok".into(),
+            slot_id: enrolled_id.clone(),
+            slot_name: Some("worker-d1".into()),
+            tmux_pane_id: None,
+            origin_channel: "D0OWNER01".into(),
+            origin_thread_ts: Some("1733000100.000100".into()),
+            summary: "run checks".into(),
+            status: DelegationStatus::Completed,
+            dispatched_at_ms: 1_796_700_000_000,
+            completed_at_ms: Some(1_796_700_010_000),
+            result_excerpt: Some("all checks green".into()),
+        };
+        enqueue_delegation_notices(state, vec![task], "fallback", 1_796_700_010_000, &|_| {});
+        let waiting = inbox::waiting(&moss_home);
+        assert_eq!(waiting.len(), 1);
+        let msg = waiting[0].1.as_ref().unwrap();
+        assert_eq!(
+            msg.taint_sources,
+            Some(vec![format!("enrolled_delegation:del-d1-ok:{enrolled_id}")])
+        );
     }
 }

@@ -7,10 +7,10 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use moss_core::brain::scope::parse_frontmatter;
-use moss_core::config::Config;
 use moss_core::moss::act::{
     append_audit, audit_path, read_audit_entries, rotated_audit_path, AuditEntry,
 };
+use moss_core::moss::evolution;
 use moss_core::moss::{chat, inbox};
 use moss_core::skills_user::{
     self, lint_skill, list_pending_proposals, list_skills, quarantine_dir, read_skill, scan_skill,
@@ -855,6 +855,9 @@ struct ScannedSkill {
     update_available: bool,
     consistency_status: Option<String>,
     consistency_detail: Option<String>,
+    override_active: bool,
+    override_content: Option<String>,
+    override_updated_at: Option<String>,
 }
 
 impl ScannedSkill {
@@ -899,6 +902,15 @@ impl ScannedSkill {
         }
         if let Some(ref detail) = self.consistency_detail {
             obj["consistency_detail"] = json!(detail);
+        }
+        if self.track == "builtin" {
+            obj["override_active"] = json!(self.override_active);
+            if let Some(ref content) = self.override_content {
+                obj["override_content"] = json!(content);
+            }
+            if let Some(ref updated_at) = self.override_updated_at {
+                obj["override_updated_at"] = json!(updated_at);
+            }
         }
         obj
     }
@@ -1168,6 +1180,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                         update_available: true,
                         consistency_status: Some("update_available".to_string()),
                         consistency_detail: Some("当前代理未安装托管技能，建议同步安装。".to_string()),
+                        override_active: false,
+                        override_content: None,
+                        override_updated_at: None,
                     });
                 } else {
                     let resolved_root = t
@@ -1274,6 +1289,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             update_available: is_outdated,
                             consistency_status,
                             consistency_detail,
+                            override_active: false,
+                            override_content: None,
+                            override_updated_at: None,
                         });
                     } else {
                         let body = format!(
@@ -1316,6 +1334,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                             update_available: false,
                             consistency_status: None,
                             consistency_detail: None,
+                            override_active: false,
+                            override_content: None,
+                            override_updated_at: None,
                         });
                     }
                 }
@@ -1543,6 +1564,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 update_available: upstream_update,
                 consistency_status,
                 consistency_detail,
+                override_active: false,
+                override_content: None,
+                override_updated_at: None,
             });
         }
     }
@@ -1609,6 +1633,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                 update_available: false,
                 consistency_status: None,
                 consistency_detail: None,
+                override_active: false,
+                override_content: None,
+                override_updated_at: None,
             });
         }
     }
@@ -1662,6 +1689,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             update_available: false,
             consistency_status: None,
             consistency_detail: None,
+            override_active: false,
+            override_content: None,
+            override_updated_at: None,
         });
     }
 
@@ -1724,12 +1754,15 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     update_available: false,
                     consistency_status: None,
                     consistency_detail: None,
+                    override_active: false,
+                    override_content: None,
+                    override_updated_at: None,
                 });
             }
         }
     }
 
-    // 5. Built-in managed Moss skills (`moss-voice`, `moss-brain`, `moss-profile`, `moss-sessions`, `moss-doctor`, `moss-evolve`).
+    // 5. Built-in managed Moss skills (`moss-voice`, `moss-brain`, `moss-profile`, `moss-sessions`, `moss-doctor`, `moss-evolve`, `moss-slack-chat`).
     let builtin_defs = [
         ("moss-voice", crate::cmd::moss::VOICE_SKILL),
         ("moss-brain", crate::cmd::moss::BRAIN_SKILL),
@@ -1737,6 +1770,7 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
         ("moss-sessions", crate::cmd::moss::SESSIONS_SKILL),
         ("moss-doctor", crate::cmd::moss::DOCTOR_SKILL),
         ("moss-evolve", crate::cmd::moss::EVOLVE_SKILL),
+        ("moss-slack-chat", crate::cmd::moss::SLACK_CHAT_SKILL),
     ];
     for (name, template) in builtin_defs {
         let on_disk = [home.join(".claude/skills"), home.join(".agents/skills")]
@@ -1781,6 +1815,16 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
                     .collect(),
             )
         };
+        let (override_active, override_content, override_updated_at) =
+            match evolution::read_override(&home, name) {
+                Some((ov_body, ov_mtime)) => (true, Some(scrub_secrets(&ov_body, &tok)), ov_mtime),
+                None => (false, None, None),
+            };
+        let status_label = if override_active {
+            "已覆写".to_string()
+        } else {
+            "内置".to_string()
+        };
         out.push(ScannedSkill {
             id: format!("builtin:{name}"),
             name: name.to_string(),
@@ -1789,7 +1833,7 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             target: "Moss 内置".to_string(),
             version: format!("v{}", env!("CARGO_PKG_VERSION")),
             status: "builtin".to_string(),
-            status_label: "内置".to_string(),
+            status_label,
             linter,
             guard,
             guard_label,
@@ -1812,6 +1856,9 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
             update_available: false,
             consistency_status: None,
             consistency_detail: None,
+            override_active,
+            override_content,
+            override_updated_at,
         });
     }
 
@@ -1899,59 +1946,34 @@ pub fn handle_skill_detail(ctx: &WebContext, id: &str) -> WebResponse {
     ctx.json_ok(found.to_detail_json(&tok))
 }
 
-/// `POST /api/v1/skills/sync-builtin`
-pub fn handle_skills_sync_builtin(ctx: &WebContext) -> WebResponse {
-    let mut updated_paths = Vec::new();
-
-    // 1. Refresh global `cc-moss-toolkit` skill files (respecting HOME / CLAUDE_CONFIG_DIR).
-    if let Ok((changes, _notes)) = global_skills::install_changes(SetupAgent::All) {
-        if !changes.is_empty() {
-            for c in &changes {
-                updated_paths.push(c.path.display().to_string());
-            }
-            if let Err(e) = crate::cmd::files::apply_quiet(&changes) {
-                return ctx.json_error(500, "sync_failed", &format!("{e:#}"));
-            }
-        }
-    }
-
-    // 2. Refresh Moss's own managed built-in skills if `<state>/moss/` exists.
+/// `POST /api/v1/skills/builtin/:name/override/reset`
+pub fn handle_skill_builtin_override_reset(ctx: &WebContext, name: &str) -> WebResponse {
+    let canonical = match evolution::validate_builtin_skill_name(name) {
+        Ok(valid) => valid,
+        Err(e) => return ctx.json_error(400, "invalid_skill", &format!("{e}")),
+    };
     let home = ctx.moss_home();
-    if std::fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir()) {
-        let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "cc-moss".to_string());
-        let files =
-            crate::cmd::moss::files_for_mode(cfg.moss.backend, cfg.moss.mode, &exe, &ctx.state_dir);
-        if let Ok(outcome) = moss_core::moss::home::lay_out_for(&home, cfg.moss.backend, &files) {
-            for p in outcome.updated {
-                updated_paths.push(p.display().to_string());
-            }
-        }
-    }
-
+    let reset = match evolution::reset_override(&home, canonical) {
+        Ok(v) => v,
+        Err(e) => return ctx.json_error(500, "override_reset_failed", &format!("{e:#}")),
+    };
     let audit_line = json!({
         "schema": 1,
         "at": rfc3339(now_ms()),
         "by": "web-console",
-        "action": "sync_builtin_skills",
-        "args": [],
+        "action": "reset_builtin_override",
+        "args": [canonical],
         "outcome": "done",
-        "message": format!("同步内置托管技能完成（更新 {} 项）", updated_paths.len()),
+        "message": if reset {
+            format!("已恢复内置技能 `{canonical}` 为默认版本（原覆写已备份至 .snapshots/）。")
+        } else {
+            format!("内置技能 `{canonical}` 无生效覆写，保持默认版本。")
+        },
     });
     let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
-
-    let message = if updated_paths.is_empty() {
-        "内置托管技能已是最新状态。".to_string()
-    } else {
-        format!("已同步更新 {} 个内置托管技能文件。", updated_paths.len())
-    };
     ctx.json_ok(json!({
-        "synced": true,
-        "message": message,
-        "updated_paths": updated_paths,
+        "ok": true,
+        "reset": reset,
     }))
 }
 

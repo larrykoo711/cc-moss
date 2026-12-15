@@ -614,15 +614,14 @@ export const api = {
     })
   },
 
-  async syncBuiltinSkills(): Promise<{
-    synced: boolean
-    message: string
-    updated_paths: string[]
-  }> {
+  async resetBuiltinSkillOverride(name: string): Promise<{ ok: boolean; reset: boolean }> {
     if (import.meta.env.DEV && isDemoMode()) {
-      return { synced: true, message: '内置技能已对齐最新', updated_paths: [] }
+      return { ok: true, reset: true }
     }
-    return requestJson('/api/v1/skills/sync-builtin', { method: 'POST' })
+    return requestJson<{ ok: boolean; reset: boolean }>(
+      `/api/v1/skills/builtin/${encodeURIComponent(name)}/override/reset`,
+      { method: 'POST' },
+    )
   },
 
   async checkSkillUpdates(): Promise<SkillCheckUpdatesResponse> {

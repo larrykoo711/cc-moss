@@ -31,6 +31,7 @@ struct CCMossApp: App {
 @main
 enum Main {
     static func main() {
+#if DEBUG
         // `--render out.png` draws the panel from demo data and exits:
         // screenshots for the README and for visual review, no menu bar needed.
         // `--preview --demo file.json`: the panel in an ordinary window, for
@@ -73,6 +74,7 @@ enum Main {
             Render.run(out: CommandLine.arguments[i + 1], args: CommandLine.arguments)
             return
         }
+#endif
         CCMossApp.main()
     }
 }

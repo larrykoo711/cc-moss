@@ -18,6 +18,7 @@ import {
 import { api } from '../../lib/api'
 import { notify } from '../../lib/notify'
 import type { TodoColumn, TodoItem, TodoStep } from '../../lib/types'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { TODO_COLUMN_LABEL } from './KanbanBoard'
 
 export interface TodoDetailSheetProps {
@@ -145,6 +146,7 @@ export function TodoDetailSheet({
   const [busy, setBusy] = useState(false)
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>('advance')
   const ime = useComposingKeyGuard()
+  const dispatchCooldown = useActionCooldown(`todos:dispatch-item:${todo?.id ?? 'none'}`, 30)
 
   useEffect(() => {
     setNewStepText('')
@@ -217,6 +219,7 @@ export function TodoDetailSheet({
   }
 
   const handleDispatchToAgent = async () => {
+    if (dispatchCooldown.active) return
     const modeLabel = dispatchMode === 'decompose' ? '拆解子步骤' : '推进当前进度'
     const toastHandle = notify.loading(`正在交给 ${botName} ${modeLabel}…`, {
       id: `todo-dispatch-${todo.id}`,
@@ -224,6 +227,7 @@ export function TodoDetailSheet({
     })
     try {
       const ack = await api.dispatchTodoItem(todo.id, dispatchMode)
+      dispatchCooldown.trigger()
       toastHandle.settle.success(`已派发给 ${ack.bot_name ?? botName}`, {
         description: ack.message || `${todo.id} 将按「${modeLabel}」自动更新看板`,
       })
@@ -275,13 +279,17 @@ export function TodoDetailSheet({
             trigger={
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || dispatchCooldown.active}
                 aria-label="让分身拆解或推进任务"
                 className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">
-                  {todo.steps.length === 0 ? '让分身拆解' : '让分身推进'}
+                <span className="hidden font-mono tabular-nums sm:inline">
+                  {dispatchCooldown.active
+                    ? `已派发 ${dispatchCooldown.remainingSec}s`
+                    : todo.steps.length === 0
+                      ? '让分身拆解'
+                      : '让分身推进'}
                 </span>
               </button>
             }

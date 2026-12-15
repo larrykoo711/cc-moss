@@ -343,62 +343,6 @@ fn scan_pipe_table(lines: &[&str], start_idx: usize) -> Option<(usize, usize, us
     Some((j, 1 + data_rows, max_cols))
 }
 
-/// Return `true` if `text` contains at least one GFM pipe table outside code fences.
-pub(crate) fn has_pipe_table(text: &str) -> bool {
-    let normalized = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut in_fence: Option<(char, usize)> = None;
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((ch, min_len)) = in_fence {
-            if is_fence_close(line, ch, min_len) {
-                in_fence = None;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = detect_fence_open(line) {
-            in_fence = Some((ch, len));
-            i += 1;
-            continue;
-        }
-        if scan_pipe_table(&lines, i).is_some() {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Count ATX headings (`# `..`###### `) outside fenced code blocks.
-pub(crate) fn count_atx_headings(text: &str) -> usize {
-    let normalized = text.replace("\r\n", "\n");
-    let mut in_fence: Option<(char, usize)> = None;
-    let mut count = 0usize;
-    for line in normalized.split('\n') {
-        if let Some((ch, min_len)) = in_fence {
-            if is_fence_close(line, ch, min_len) {
-                in_fence = None;
-            }
-            continue;
-        }
-        if let Some((ch, len, _)) = detect_fence_open(line) {
-            in_fence = Some((ch, len));
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) {
-            let rest = &trimmed[hashes..];
-            if (rest.starts_with(' ') || rest.starts_with('\t')) && !rest.trim().is_empty() {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 fn try_downgrade_heading(line: &str) -> Option<String> {
     let mut rest = line.trim_start();
     let mut quote_depth = 0usize;

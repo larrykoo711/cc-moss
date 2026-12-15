@@ -532,6 +532,7 @@ export function InboxPanel({
   }, [])
 
   const cleanupCooldown = useActionCooldown('inbox:cleanup-cache', 60)
+  const inspectCooldown = useActionCooldown('inbox:inspect-items', 30)
 
   const handleCleanupCache = useCallback(async () => {
     const toastHandle = notify.loading(`正在通知 ${botName} 清理旧缓存…`, {
@@ -554,6 +555,10 @@ export function InboxPanel({
   const handleInspectItems = useCallback(
     async (itemsToInspect: readonly InboxMediaItem[]) => {
       if (itemsToInspect.length === 0) return
+      if (inspectCooldown.active) {
+        notify.warning(`请 ${inspectCooldown.remainingSec} 秒后再派发读取分析`)
+        return
+      }
       const primary = itemsToInspect[0]!
       const label =
         itemsToInspect.length === 1
@@ -566,6 +571,7 @@ export function InboxPanel({
       try {
         const joinedPaths = itemsToInspect.map((i) => i.rel_path).join('\n')
         const ack = await api.dispatchInboxAction('inspect', joinedPaths)
+        inspectCooldown.trigger()
         toastHandle.settle.success(`已交给 ${ack.bot_name ?? botName} 读取分析`, {
           description: ack.message || label,
         })
@@ -576,7 +582,7 @@ export function InboxPanel({
         throw err
       }
     },
-    [botName],
+    [botName, inspectCooldown],
   )
 
   const toggleSelect = useCallback((id: string, e?: MouseEvent) => {
@@ -1107,14 +1113,14 @@ export function InboxPanel({
                       <div className="relative">
                         <DriveThumbnail item={item} kind={kind} />
 
-                        {/* Selection Checkbox */}
+                        {/* Selection Checkbox (expanded 40px invisible touch hit-area) */}
                         <button
                           type="button"
                           aria-label={selected ? `取消选中 ${item.filename}` : `选中 ${item.filename}`}
                           aria-pressed={selected}
                           onClick={(e) => toggleSelect(item.id, e)}
                           className={[
-                            'absolute top-2 left-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border bg-card/90 shadow-xs backdrop-blur-xs transition-opacity duration-150',
+                            'absolute top-2 left-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border bg-card/90 shadow-xs backdrop-blur-xs transition-opacity duration-150 after:absolute after:-inset-1.5 after:content-[""]',
                             selected
                               ? 'border-primary text-primary opacity-100'
                               : 'border-border text-muted-foreground opacity-0 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100',
@@ -1127,7 +1133,7 @@ export function InboxPanel({
                           )}
                         </button>
 
-                        {/* Hover Quick Look Pill */}
+                        {/* Hover Quick Look Pill (expanded invisible touch hit-area) */}
                         <button
                           type="button"
                           aria-label={`快速查看 ${item.filename}`}
@@ -1135,20 +1141,20 @@ export function InboxPanel({
                             e.stopPropagation()
                             openQuickLookById(item.id)
                           }}
-                          className="absolute right-2 bottom-2 inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card/92 px-2 text-[11px] font-semibold text-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
+                          className="absolute right-2 bottom-2 inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card/92 px-2.5 text-[11px] font-semibold text-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 after:absolute after:-inset-1.5 after:content-[''] group-hover:opacity-100 group-hover:delay-[120ms] hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
                         >
                           <RiEyeLine className="size-3" aria-hidden="true" />
                           <span>预览</span>
                         </button>
 
-                        {/* Action Menu Trigger */}
+                        {/* Action Menu Trigger (expanded invisible touch hit-area) */}
                         <DropdownMenuPrimitive.Root>
                           <DropdownMenuPrimitive.Trigger asChild>
                             <button
                               type="button"
                               aria-label={`${item.filename} 更多操作`}
                               onClick={(e) => e.stopPropagation()}
-                              className="absolute top-2 right-2 inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card/92 text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border-control hover:text-foreground focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
+                              className="absolute top-2 right-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card/92 text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 after:absolute after:-inset-1.5 after:content-[''] group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border-control hover:text-foreground focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
                             >
                               <RiMore2Fill className="size-3.5" aria-hidden="true" />
                             </button>
@@ -1310,8 +1316,9 @@ export function InboxPanel({
                             <button
                               type="button"
                               aria-label={selected ? `取消选中 ${item.filename}` : `选中 ${item.filename}`}
+                              aria-pressed={selected}
                               onClick={(e) => toggleSelect(item.id, e)}
-                              className="inline-flex cursor-pointer items-center text-muted-foreground hover:text-foreground"
+                              className="touch-target-44 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground hover:text-foreground"
                             >
                               {selected ? (
                                 <RiCheckboxFill className="size-4 text-primary" aria-hidden="true" />
@@ -1481,10 +1488,16 @@ export function InboxPanel({
             trigger={
               <button
                 type="button"
-                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-primary px-3 font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+                disabled={inspectCooldown.active}
+                aria-label="让分身读取分析所选资料"
+                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full bg-primary px-3 font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
               >
                 <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-                <span>让分身读取分析</span>
+                <span className="font-mono tabular-nums">
+                  {inspectCooldown.active
+                    ? `已派发 ${inspectCooldown.remainingSec}s`
+                    : '让分身读取分析'}
+                </span>
               </button>
             }
           />
@@ -1497,7 +1510,7 @@ export function InboxPanel({
                 setSelectedIds(new Set())
                 setActiveId(null)
               }}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
+              className="touch-target-44 inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
             >
               <RiCloseLine className="size-4" aria-hidden="true" />
             </button>
@@ -1550,10 +1563,16 @@ export function InboxPanel({
                 trigger={
                   <button
                     type="button"
-                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-primary-border bg-primary-soft px-3 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground"
+                    disabled={inspectCooldown.active}
+                    aria-label={`让 ${botName} 读取并总结 ${activeItem.filename}`}
+                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-primary-border bg-primary-soft px-3 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-                    <span>让分身读取总结</span>
+                    <span className="font-mono tabular-nums">
+                      {inspectCooldown.active
+                        ? `已派发 ${inspectCooldown.remainingSec}s`
+                        : '让分身读取总结'}
+                    </span>
                   </button>
                 }
               />

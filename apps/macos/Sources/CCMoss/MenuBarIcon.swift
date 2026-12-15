@@ -185,7 +185,7 @@ final class MenuBarIcon {
 
     private let animator: IconAnimator
     private var badge: Int?
-    private var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var screensOff = false
     private var locked = false
 
@@ -198,6 +198,21 @@ final class MenuBarIcon {
         redraw(animator.frame)
         syncMotion()
         watchSystem()
+    }
+
+    deinit {
+        for (center, observer) in observers {
+            center.removeObserver(observer)
+        }
+    }
+
+    /// Stops notification observers and icon animation ticks cleanly.
+    func stop() {
+        for (center, observer) in observers {
+            center.removeObserver(observer)
+        }
+        observers.removeAll()
+        animator.screensAsleep = true
     }
 
     /// The "Motion" setting: off keeps the icon still (one picture per state,
@@ -255,9 +270,10 @@ final class MenuBarIcon {
         let ws = NSWorkspace.shared.notificationCenter
         let dist = DistributedNotificationCenter.default()
         func on(_ center: NotificationCenter, _ name: Notification.Name, _ body: @escaping @MainActor (MenuBarIcon) -> Void) {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { if let self { body(self) } }
-            })
+            }
+            observers.append((center, token))
         }
         on(ws, NSWorkspace.screensDidSleepNotification) { $0.screensOff = true; $0.syncSleep() }
         on(ws, NSWorkspace.screensDidWakeNotification) { $0.screensOff = false; $0.syncSleep() }

@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MossKit
 import SwiftUI
@@ -196,3 +197,4 @@ private struct Scenes {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
+#endif

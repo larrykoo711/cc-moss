@@ -7,7 +7,7 @@ import {
   type BorderBeamColor,
   type BorderBeamPreset,
 } from './border-beam-model'
-import { usePrefersReducedMotion } from './use-media-query'
+import { usePrefersReducedMotion } from '../../larry-ui/hooks/use-media-query'
 
 export type NavProgressVariant = BeamStyleMode
 export type NavProgressScope = 'component' | 'page'

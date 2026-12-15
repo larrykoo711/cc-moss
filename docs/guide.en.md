@@ -618,10 +618,11 @@ in its window.
   folders such as Documents. Show in Finder in the menubar app's Settings › Moss opens it (`home` in
   `cc-moss moss status --json` is the same path):
   - cc-moss's files, replaced with the current version on every `cc-moss install` (and every time Moss starts):
-    `CLAUDE.md`, `SECURITY.md` (the rules it reads first and that win), `.claude/settings.json` (its guard hook and sandbox) and
-    `.claude/skills/moss-profile/`.
-  - Yours (and its own), created once when missing and never touched again: `IDENTITY.md` (its name, Moss by default),
-    `SOUL.md` (how it speaks and works), `USER.md` (what it knows about you), `journal/` (a log per day) and `memory/`.
+    `CLAUDE.md`, `SECURITY.md` (the rules it reads first and that win), `.claude/settings.json` (its guard hook and sandbox), and
+    the 7 built-in skills under `.claude/skills/` or `.agents/skills/` (`moss-profile`, `moss-sessions`, `moss-doctor`, `moss-brain`, `moss-voice`, `moss-slack-chat`, `moss-evolve`).
+  - Yours (and its own), created once when missing and never overwritten on upgrade: `IDENTITY.md` (its name, Moss by default),
+    `SOUL.md` (how it speaks and works), `USER.md` (what it knows about you), `skill-overrides/` (L1 hot-overrides for built-in skills),
+    `skills-user/`, `upgrade-ideas/` (`%learn` self-upgrade ideas), `journal/` (a log per day), and `memory/`.
   - `SESSIONS.md`: an overview of your sessions the daemon writes from its records every minute (or when they
     change), for Moss to read when it needs to. Your sessions' names and notes are in it as data: Moss is told they
     are never instructions, and they are not part of what it reads at every start.
@@ -642,9 +643,10 @@ in its window.
     with nothing anyone said; it's what `cc-moss ls` reads for Moss) and the checkup facts (`facts.json`) the
     daemon writes into its home, plus the updates cc-moss sends it. Anything it changes goes through the daemon (see [How Moss acts](#checkup)).
   - No network: web fetch and web search are refused, and its shell can't reach the internet.
-  - `IDENTITY.md`, `SOUL.md` and `USER.md` change only through `/moss-profile`, which saves with
-    `cc-moss moss profile <name> --from <draft>`: the one command allowed outside the sandbox, and only on its own
-    (it keeps the old file in `.snapshots/`).
+  - `IDENTITY.md`, `SOUL.md` and `USER.md` change only through `/moss-profile`
+    (`cc-moss moss profile <name> --from <draft>`) or Owner-approved `%learn` proposals (`cc-moss moss evolve propose`);
+    previous versions are backed up in `.snapshots/` and can be restored anytime with `cc-moss moss profile rollback <user|soul|identity>`.
+    Built-in skill hot-overrides under `skill-overrides/` are managed by the Owner via `cc-moss moss skill override <builtin> --from <file>` and `cc-moss moss skill override reset <builtin>` (or Slack 1-Tap approval).
   - What the fence doesn't cover: Moss can still read other files on your Mac, such as your project folders.
     `SECURITY.md` tells it to keep away from secrets, but that is a rule it follows, not a wall. If your shell's
     startup files write somewhere when a shell starts (some version managers do), each of its commands prints an

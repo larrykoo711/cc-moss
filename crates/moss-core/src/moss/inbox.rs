@@ -65,6 +65,18 @@ pub struct Message {
     /// Optional title for proactive (`heartbeat` / `cron`) reply notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proactive_title: Option<String>,
+    /// When `true`, deliver Moss's completion reply back to the Owner's Slack DM
+    /// even when `target_channel` is omitted (e.g. `KIND_CALLBACK` / `KIND_STEP_UP_RESUME`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_owner_dm: bool,
+    /// Optional approved Step-Up action digest carried by `KIND_STEP_UP_RESUME` so
+    /// `moss_talk` does not re-taint the turn for an action the Owner already approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_step_up_digest: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One change a news line tells: `<slot id>/<kind>`, and its words
@@ -90,6 +102,15 @@ pub const KIND_CRON: &str = "cron";
 /// [`Message::kind`] of a delegated teammate completion handoff routed back to Moss
 /// so Moss summarizes and replies to the original Slack thread in its own human voice.
 pub const KIND_DELEGATION: &str = "delegation";
+
+/// [`Message::kind`] of a local sub-session callback message (e.g. `cc-moss moss say`
+/// from a subordinate session) whose completion summary should route back to Owner DM.
+pub const KIND_CALLBACK: &str = "callback";
+
+/// [`Message::kind`] of a high-priority system resume turn enqueued after the Owner
+/// approves a Step-Up card so Moss immediately finishes the approved action without
+/// re-triggering turn taint.
+pub const KIND_STEP_UP_RESUME: &str = "step_up_resume";
 
 /// Session news older than this is not told any more (F60).
 pub const NEWS_STALE_MS: i64 = 6 * 60 * 60 * 1000;
@@ -149,6 +170,64 @@ impl Message {
             proactive_title: None,
             ..Self::default()
         }
+    }
+
+    /// Construct a `KIND_CALLBACK` message from a subordinate session whose
+    /// reply routes back to Owner's Slack DM by default.
+    pub fn callback(
+        id: impl Into<String>,
+        at: impl Into<String>,
+        from: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema: 1,
+            id: id.into(),
+            at: at.into(),
+            from: from.into(),
+            text: text.into(),
+            kind: Some(KIND_CALLBACK.into()),
+            route_owner_dm: true,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a high-priority `KIND_STEP_UP_RESUME` message enqueued after
+    /// Owner Step-Up approval so Moss resumes the approved action cleanly.
+    pub fn step_up_resume(
+        id: impl Into<String>,
+        at: impl Into<String>,
+        text: impl Into<String>,
+        target_channel: Option<String>,
+        target_thread_ts: Option<String>,
+        approved_step_up_digest: Option<String>,
+    ) -> Self {
+        let route_owner_dm = target_channel.is_none();
+        Self {
+            schema: 1,
+            id: id.into(),
+            at: at.into(),
+            from: "events".into(),
+            text: text.into(),
+            kind: Some(KIND_STEP_UP_RESUME.into()),
+            target_channel,
+            target_thread_ts,
+            route_owner_dm,
+            approved_step_up_digest,
+            ..Self::default()
+        }
+    }
+
+    /// Configure whether Moss's completion reply should route to the Owner's Slack DM.
+    pub fn with_route_owner_dm(mut self, route_owner_dm: bool) -> Self {
+        self.route_owner_dm = route_owner_dm;
+        self
+    }
+
+    /// Attach an already-approved Step-Up action digest for `KIND_STEP_UP_RESUME`.
+    pub fn with_approved_step_up_digest(mut self, digest: Option<String>) -> Self {
+        self.approved_step_up_digest = digest;
+        self
     }
 
     /// Attach untrusted taint provenance sources to activate at dispatch time.
@@ -320,6 +399,7 @@ pub fn waiting(home: &Path) -> Vec<(PathBuf, Option<Message>)> {
     // Stable: each group keeps its time order.
     all.sort_by_key(|(_, m)| match m {
         Some(m) if m.kind.as_deref() == Some(KIND_MEMORY_FLUSH) => 0u8,
+        Some(m) if m.kind.as_deref() == Some(KIND_STEP_UP_RESUME) => 1u8,
         Some(m) if m.from == "events" => 2u8,
         _ => 1u8,
     });
@@ -841,6 +921,10 @@ pub struct InFlight {
     pub target_thread_ts: Option<String>,
     /// Optional title for proactive (`heartbeat` / `cron`) reply notices.
     pub proactive_title: Option<String>,
+    /// Whether the completion reply should route back to the Owner's Slack DM.
+    pub route_owner_dm: bool,
+    /// Optional approved Step-Up action digest for `KIND_STEP_UP_RESUME`.
+    pub approved_step_up_digest: Option<String>,
 }
 
 /// What became of one message.
@@ -1078,6 +1162,8 @@ impl Courier {
                         target_channel: message.target_channel,
                         target_thread_ts: message.target_thread_ts,
                         proactive_title: message.proactive_title,
+                        route_owner_dm: message.route_owner_dm,
+                        approved_step_up_digest: message.approved_step_up_digest,
                     };
                     self.in_flight = Some(sent.clone());
                     out.push(Outcome::Sent(sent));
@@ -2092,5 +2178,79 @@ mod tests {
         );
         assert_eq!(sent.target_channel.as_deref(), Some("C0OPS123456"));
         assert_eq!(sent.proactive_title.as_deref(), Some("Cron Alert"));
+    }
+
+    #[test]
+    fn callback_and_step_up_resume_messages_roundtrip_and_prioritize() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+
+        let news = Message {
+            schema: 1,
+            id: "0000000000001-news01".into(),
+            at: "t".into(),
+            from: "events".into(),
+            text: "[Update] worker finished".into(),
+            ..Message::default()
+        };
+        let cb = Message::callback(
+            "0000000000002-cb0001",
+            "t",
+            "session:worker-a",
+            "Finished build",
+        );
+        let resume = Message::step_up_resume(
+            "0000000000003-res001",
+            "t",
+            "Owner approved step-up req-1",
+            Some("D0OWNER01".into()),
+            Some("1733000100.000100".into()),
+            Some("sha256:abc123".into()),
+        )
+        .with_route_owner_dm(true);
+
+        put(h, &news).unwrap();
+        put(h, &cb).unwrap();
+        put(h, &resume).unwrap();
+
+        let waited = waiting(h);
+        let ordered: Vec<&str> = waited
+            .iter()
+            .filter_map(|(_, m)| m.as_ref().map(|m| m.id.as_str()))
+            .collect();
+        // Both callback (from session:*) and step_up_resume sort ahead of routine events.
+        assert_eq!(
+            ordered,
+            vec![
+                "0000000000002-cb0001",
+                "0000000000003-res001",
+                "0000000000001-news01",
+            ]
+        );
+        let loaded_cb = waited[0].1.as_ref().unwrap();
+        assert_eq!(loaded_cb.kind.as_deref(), Some(KIND_CALLBACK));
+        assert!(loaded_cb.route_owner_dm);
+        assert_eq!(loaded_cb.approved_step_up_digest, None);
+
+        let loaded_resume = waited[1].1.as_ref().unwrap();
+        assert_eq!(loaded_resume.kind.as_deref(), Some(KIND_STEP_UP_RESUME));
+        assert!(loaded_resume.route_owner_dm);
+        assert_eq!(
+            loaded_resume.approved_step_up_digest.as_deref(),
+            Some("sha256:abc123")
+        );
+        assert_eq!(loaded_resume.target_channel.as_deref(), Some("D0OWNER01"));
+        assert_eq!(
+            loaded_resume.target_thread_ts.as_deref(),
+            Some("1733000100.000100")
+        );
+
+        // Legacy JSON without `route_owner_dm` or `approved_step_up_digest` deserializes cleanly.
+        let legacy: Message = serde_json::from_str(
+            r#"{"schema":1,"id":"0000000000009-legacy","at":"t","from":"you","text":"hi"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.route_owner_dm);
+        assert_eq!(legacy.approved_step_up_digest, None);
     }
 }

@@ -2,7 +2,6 @@
 //! - Canonical `ChatKey` (`slack:<team>:<channel>[:<thread_ts>]`) addressing with strict validation.
 //! - Physical plane classification (`OwnerMain` vs `ChannelWorker`).
 //! - `TurnOrigin` (`User` vs `Internal`) outbound mute gate (`[[say:<chatKey>]]`).
-//! - Per-session FIFO `LaneScheduler` with 15-second bounded Owner foreground preemption.
 //! - Bounded TTL `ActiveThreadTracker` for thread follow-ups without re-`@mention`.
 //! - `ThreadCommand` (`!stop`, `!approve [ask_id]`, `!deny [ask_id]`) parser.
 
@@ -18,10 +17,6 @@ use crate::slack::policy::ChannelKind;
 
 /// Session lane key for the Owner's main brain (`<state>/moss/`).
 pub const OWNER_MAIN_LANE: &str = "owner-main";
-
-/// Maximum duration an `Internal` turn in `owner-main` may be preempted by
-/// foreground `User` turns before anti-starvation guarantees its dispatch.
-pub const PREEMPT_BOUND: Duration = Duration::from_secs(15);
 
 /// Default capacity of [`ActiveThreadTracker`].
 pub const ACTIVE_THREAD_CAPACITY: usize = 1024;
@@ -175,7 +170,7 @@ pub enum ExecutionPlane {
 }
 
 impl ExecutionPlane {
-    /// Per-session lane key for [`LaneScheduler`].
+    /// Per-session key for this execution plane.
     pub fn session_key(&self) -> String {
         match self {
             ExecutionPlane::OwnerMain => OWNER_MAIN_LANE.to_string(),
@@ -274,143 +269,6 @@ pub fn evaluate_outbound_gate(
                 text: body.to_string(),
             }
         }
-    }
-}
-
-/// One queued or in-flight turn tracked by [`LaneScheduler`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaneTurn<T> {
-    pub id: String,
-    pub origin: TurnOrigin,
-    pub enqueued_at: Instant,
-    pub payload: T,
-}
-
-#[derive(Debug)]
-struct Lane<T> {
-    in_flight: Option<LaneTurn<T>>,
-    queue: VecDeque<LaneTurn<T>>,
-}
-
-impl<T> Default for Lane<T> {
-    fn default() -> Self {
-        Self {
-            in_flight: None,
-            queue: VecDeque::new(),
-        }
-    }
-}
-
-/// Per-`session_key` serial FIFO scheduler with bounded Owner foreground preemption.
-///
-/// Guarantees:
-/// - At most 1 in-flight turn per `session_key` (`"owner-main"` or `"channel:<cid>"`).
-/// - Independent lanes run concurrently across different `session_key`s.
-/// - In `"owner-main"`, a queued `TurnOrigin::User` turn may jump ahead of queued
-///   `TurnOrigin::Internal` turns ONLY while the oldest queued `Internal` turn has waited
-///   strictly less than `preempt_bound` (default [`PREEMPT_BOUND`] = 15s). Once an `Internal`
-///   turn has waited `>= preempt_bound`, anti-starvation dispatches it next without preemption.
-#[derive(Debug)]
-pub struct LaneScheduler<T> {
-    lanes: HashMap<String, Lane<T>>,
-    preempt_bound: Duration,
-}
-
-impl<T> Default for LaneScheduler<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> LaneScheduler<T> {
-    pub fn new() -> Self {
-        Self::with_preempt_bound(PREEMPT_BOUND)
-    }
-
-    pub fn with_preempt_bound(preempt_bound: Duration) -> Self {
-        Self {
-            lanes: HashMap::new(),
-            preempt_bound,
-        }
-    }
-
-    /// Append a turn to the FIFO queue for `session_key`.
-    pub fn enqueue(
-        &mut self,
-        session_key: &str,
-        id: impl Into<String>,
-        origin: TurnOrigin,
-        payload: T,
-        now: Instant,
-    ) {
-        let lane = self.lanes.entry(session_key.to_string()).or_default();
-        lane.queue.push_back(LaneTurn {
-            id: id.into(),
-            origin,
-            enqueued_at: now,
-            payload,
-        });
-    }
-
-    /// Dispatch the next eligible turn for `session_key` if no turn is currently in-flight.
-    pub fn try_start_next(&mut self, session_key: &str, now: Instant) -> Option<&LaneTurn<T>> {
-        let lane = self.lanes.get_mut(session_key)?;
-        if lane.in_flight.is_some() {
-            return None;
-        }
-        let front = lane.queue.front()?;
-        let next = if session_key == OWNER_MAIN_LANE
-            && front.origin == TurnOrigin::Internal
-            && now.saturating_duration_since(front.enqueued_at) < self.preempt_bound
-        {
-            if let Some(user_idx) = lane.queue.iter().position(|t| t.origin == TurnOrigin::User) {
-                lane.queue.remove(user_idx)?
-            } else {
-                lane.queue.pop_front()?
-            }
-        } else {
-            lane.queue.pop_front()?
-        };
-        lane.in_flight = Some(next);
-        lane.in_flight.as_ref()
-    }
-
-    /// Mark the in-flight turn with `id` complete, freeing the lane for the next queued turn.
-    pub fn complete(&mut self, session_key: &str, id: &str) -> Option<LaneTurn<T>> {
-        let lane = self.lanes.get_mut(session_key)?;
-        if lane.in_flight.as_ref().is_some_and(|t| t.id == id) {
-            lane.in_flight.take()
-        } else {
-            None
-        }
-    }
-
-    /// Complete whatever turn is currently in-flight on `session_key`.
-    pub fn complete_current(&mut self, session_key: &str) -> Option<LaneTurn<T>> {
-        self.lanes.get_mut(session_key)?.in_flight.take()
-    }
-
-    /// Inspect the currently in-flight turn for `session_key`.
-    pub fn in_flight(&self, session_key: &str) -> Option<&LaneTurn<T>> {
-        self.lanes.get(session_key)?.in_flight.as_ref()
-    }
-
-    /// Number of turns waiting in `session_key`'s queue (excluding any in-flight turn).
-    pub fn queued_len(&self, session_key: &str) -> usize {
-        self.lanes.get(session_key).map_or(0, |l| l.queue.len())
-    }
-
-    /// Cancel queued turns in `session_key` matching `predicate`. Returns count removed.
-    pub fn cancel_queued<F>(&mut self, session_key: &str, mut predicate: F) -> usize
-    where
-        F: FnMut(&LaneTurn<T>) -> bool,
-    {
-        let Some(lane) = self.lanes.get_mut(session_key) else {
-            return 0;
-        };
-        let before = lane.queue.len();
-        lane.queue.retain(|t| !predicate(t));
-        before - lane.queue.len()
     }
 }
 
@@ -579,7 +437,8 @@ pub enum PercentCommand {
     Brief,
     /// `%check <target>` / `%inspect <target>`: ask `moss-kube` to check a session/topic.
     Check(String),
-    /// `%learn <preference/rule>` / `%mem <preference/rule>`: teach `moss-kube` a durable rule.
+    /// `%learn [preference/rule]` / `%mem [preference/rule]`: teach `moss-kube` a durable rule,
+    /// or (when bare/empty) retroactively review the last 5–10 turns & recent corrections and propose evolution.
     Learn(String),
     /// `%new <dir> [task]` / `%spawn <dir> [task]`: ask `moss-kube` to launch a team session.
     New(String),
@@ -852,118 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn lane_scheduler_enforces_per_session_fifo_and_max_one_in_flight() {
-        let t0 = Instant::now();
-        let mut sched: LaneScheduler<&str> = LaneScheduler::new();
-
-        sched.enqueue("channel:C0123456789", "m1", TurnOrigin::User, "first", t0);
-        sched.enqueue(
-            "channel:C0123456789",
-            "m2",
-            TurnOrigin::User,
-            "second",
-            t0 + Duration::from_secs(1),
-        );
-        sched.enqueue(OWNER_MAIN_LANE, "o1", TurnOrigin::User, "owner-turn", t0);
-
-        // Channel lane starts m1; second start on same lane returns None while m1 is in-flight.
-        let first = sched.try_start_next("channel:C0123456789", t0).unwrap();
-        assert_eq!(first.id, "m1");
-        assert!(sched.try_start_next("channel:C0123456789", t0).is_none());
-
-        // Independent owner-main lane CAN run concurrently!
-        let owner = sched.try_start_next(OWNER_MAIN_LANE, t0).unwrap();
-        assert_eq!(owner.id, "o1");
-
-        // Completing m1 unlocks m2 in strict FIFO order.
-        let done = sched.complete("channel:C0123456789", "m1").unwrap();
-        assert_eq!(done.payload, "first");
-        let second = sched
-            .try_start_next("channel:C0123456789", t0 + Duration::from_secs(2))
-            .unwrap();
-        assert_eq!(second.id, "m2");
-        assert_eq!(sched.queued_len("channel:C0123456789"), 0);
-    }
-
-    #[test]
-    fn lane_scheduler_bounds_foreground_preemption_at_15s() {
-        let t0 = Instant::now();
-        let mut sched: LaneScheduler<&str> = LaneScheduler::new();
-
-        // Owner turn U0 currently in-flight.
-        sched.enqueue(OWNER_MAIN_LANE, "u0", TurnOrigin::User, "active", t0);
-        assert_eq!(sched.try_start_next(OWNER_MAIN_LANE, t0).unwrap().id, "u0");
-
-        // At t=1s an Internal turn arrives; at t=2s foreground User U1 arrives.
-        sched.enqueue(
-            OWNER_MAIN_LANE,
-            "i1",
-            TurnOrigin::Internal,
-            "heartbeat",
-            t0 + Duration::from_secs(1),
-        );
-        sched.enqueue(
-            OWNER_MAIN_LANE,
-            "u1",
-            TurnOrigin::User,
-            "owner-q1",
-            t0 + Duration::from_secs(2),
-        );
-
-        // U0 completes at t=5s -> I1 has waited 4s (< 15s) -> U1 preempts I1!
-        sched.complete(OWNER_MAIN_LANE, "u0");
-        let picked = sched
-            .try_start_next(OWNER_MAIN_LANE, t0 + Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(
-            picked.id, "u1",
-            "User turn should preempt Internal waited < 15s"
-        );
-
-        // Another User turn U2 arrives at t=10s; U1 completes at t=15s (I1 waited 14s < 15s) -> U2 still preempts.
-        sched.enqueue(
-            OWNER_MAIN_LANE,
-            "u2",
-            TurnOrigin::User,
-            "owner-q2",
-            t0 + Duration::from_secs(10),
-        );
-        sched.complete(OWNER_MAIN_LANE, "u1");
-        let picked2 = sched
-            .try_start_next(OWNER_MAIN_LANE, t0 + Duration::from_secs(15))
-            .unwrap();
-        assert_eq!(
-            picked2.id, "u2",
-            "User turn should still preempt at 14s (< 15s)"
-        );
-
-        // User turn U3 arrives at t=15s; U2 completes at t=16s -> I1 has waited 15s (>= 15s)!
-        // Anti-starvation MUST dispatch I1 next instead of letting U3 starve it forever.
-        sched.enqueue(
-            OWNER_MAIN_LANE,
-            "u3",
-            TurnOrigin::User,
-            "owner-q3",
-            t0 + Duration::from_secs(15),
-        );
-        sched.complete(OWNER_MAIN_LANE, "u2");
-        let picked3 = sched
-            .try_start_next(OWNER_MAIN_LANE, t0 + Duration::from_secs(16))
-            .unwrap();
-        assert_eq!(
-            picked3.id, "i1",
-            "Internal turn waited >= 15s MUST NOT be preempted again"
-        );
-
-        // After I1 finishes, U3 runs next.
-        sched.complete(OWNER_MAIN_LANE, "i1");
-        let picked4 = sched
-            .try_start_next(OWNER_MAIN_LANE, t0 + Duration::from_secs(17))
-            .unwrap();
-        assert_eq!(picked4.id, "u3");
-    }
-
-    #[test]
     fn active_thread_tracker_enforces_ttl_capacity_and_deactivate() {
         let t0 = Instant::now();
         let mut tracker = ActiveThreadTracker::new(2, Duration::from_secs(60));
@@ -1064,6 +811,19 @@ mod tests {
         assert_eq!(
             PercentCommand::parse("％learn 回复一律结论先行"),
             Some(PercentCommand::Learn("回复一律结论先行".into()))
+        );
+        // Bare `%learn` / `％learn` / `%mem` triggers retroactive review of recent turns.
+        assert_eq!(
+            PercentCommand::parse("%learn"),
+            Some(PercentCommand::Learn(String::new()))
+        );
+        assert_eq!(
+            PercentCommand::parse("％learn   "),
+            Some(PercentCommand::Learn(String::new()))
+        );
+        assert_eq!(
+            PercentCommand::parse("%mem"),
+            Some(PercentCommand::Learn(String::new()))
         );
         assert_eq!(
             PercentCommand::parse("%skills-upgrade"),

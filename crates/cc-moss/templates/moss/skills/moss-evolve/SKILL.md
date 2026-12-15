@@ -12,19 +12,20 @@ Turn real corrections and recurring workflows into durable, low-token improvemen
 ## 1. Feedback & `%learn` Signals
 
 - Inspect recent Owner thumbs-up/down trends in Owner DM via `cc-moss moss feedback summary` (never read or mention feedback logs in shared Slack channels).
-- When `[Slack %learn ...]` arrives, distill the lesson into its proper store below, deduplicate against existing entries, and confirm in one short line without echoing scaffolding.
+- When `[Slack %learn ...]` arrives (including bare `%learn` with no extra text), retroactively review the last 5–10 turns for corrections, repeated friction, or formatting misses. Distill the root lesson, deduplicate against existing stores, write the draft under `drafts/`, and submit a **1-Tap Slack approval proposal** via `cc-moss moss evolve propose` (or `moss skill propose` for reusable workflows).
 
 ## 2. Routing Rules
 
 | Signal Type | Destination | Command |
 |---|---|---|
-| User identity, style, personal boundaries (`<= 1375` chars) | `USER.md` | `cc-moss moss profile user --from drafts/user.md` |
-| Evergreen cross-session operating facts (`<= 2200` chars, Owner L0) | `MEMORY.md` | `cc-moss moss brain curated --target memory --body "..."` |
-| Architectural / product choices & rationale | `decisions/YYYY-MM.md` | `cc-moss moss brain record --kind decision --body "..."` |
-| Domain notes / channel public conclusions | `memory/<topic>.md` | `cc-moss moss brain record --kind memory --topic <slug> --scope <scope> --body "..."` |
+| User identity, style, boundaries (`<= 1375` chars) | `USER.md` / `SOUL.md` (1-Tap) | `cc-moss moss evolve propose --target user\|soul --summary "..." --from drafts/<file>.md [--memory-note "..."]` |
+| Built-in skill tweak (preserved across upgrades) | `skill-overrides/<builtin>.md` (L1) | `cc-moss moss evolve propose --target override:<builtin> --summary "..." --from drafts/<file>.md` |
+| Evergreen operating note (memory only) | `memory/learned.md` / `MEMORY.md` | `cc-moss moss evolve propose --target memory --summary "..." --from drafts/<file>.md` or `cc-moss moss brain curated --target memory --body "..."` |
 | Reusable multi-step workflow (recurred >= 2 times) | `skills-user/<name>/SKILL.md` | `cc-moss moss skill propose\|patch <name> --summary "..." --from drafts/<name>.md` |
+| `cc-moss` codebase gap (self-upgrade bridge) | `upgrade-ideas/<id>.md` (+ optional L1 band-aid) | `cc-moss moss evolve propose --target upgrade --summary "..." --from drafts/<file>.md [--overlay-builtin <name> --overlay-from drafts/ov.md] [--dev-session <name>]` |
+| Architectural / domain / channel decisions | `decisions/` or `memory/<topic>.md` | `cc-moss moss brain record --kind decision\|memory ...` |
 
-Never edit `skills-user/` directly or alter managed system files (`SECURITY.md`, `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.agents/`). Every `skills-user/` proposal waits for Owner approval (`cc-moss moss skill approve` or Slack card); once approved, L0 index refreshes automatically.
+Never edit `skills-user/`, `skill-overrides/`, `upgrade-ideas/`, `evolve-proposals/`, or managed system files (`SECURITY.md`, `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.agents/`) directly. Every evolution or skill proposal waits for Owner 1-Tap approval in Slack (or Owner terminal CLI). Owner can roll back anytime via `cc-moss moss profile rollback <user|soul|identity>` or `cc-moss moss skill override reset <builtin>`.
 
 ## 3. `lint_skill` Hygiene
 

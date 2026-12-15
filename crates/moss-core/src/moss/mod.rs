@@ -7,6 +7,7 @@ pub mod act;
 pub mod chat;
 pub mod digest;
 pub mod dir;
+pub mod evolution;
 pub mod feedback;
 pub mod grants;
 pub mod guard;

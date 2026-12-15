@@ -64,11 +64,6 @@ extension MossClient {
         }
     }
 
-    /// What `cc-moss update --check` says, in its own words.
-    public func updateCheck() async throws -> String {
-        try await plain(["update", "--check"], timeout: 20)
-    }
-
     /// A setting the CLI owns (`cc-moss config get <key> --json`), e.g. `ui.language`.
     public func config(_ key: String) async throws -> String {
         try ConfigValue.decode(Data(try await plain(["config", "get", key, "--json"]).utf8))

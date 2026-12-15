@@ -27,7 +27,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { isComposingKey } from './use-composed-input'
+import { isComposingKey } from '../../larry-ui/hooks/use-composed-input'
 
 export interface MossTableColumnMeta {
   align?: 'left' | 'right' | 'center'

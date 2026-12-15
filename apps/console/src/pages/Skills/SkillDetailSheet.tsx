@@ -13,6 +13,7 @@ import {
   RiLoader4Line,
   RiLockLine,
   RiRefreshLine,
+  RiRestartLine,
   RiShieldCheckLine,
   RiShieldFlashLine,
   RiSlackLine,
@@ -37,6 +38,7 @@ export interface SkillDetailSheetProps {
   skill: SkillItem | null
   open: boolean
   onOpenChange: (open: boolean) => void
+  onOverrideReset?: () => void
   refreshKey?: number
 }
 
@@ -164,6 +166,7 @@ export function SkillDetailSheet({
   skill,
   open,
   onOpenChange,
+  onOverrideReset,
   refreshKey = 0,
 }: Readonly<SkillDetailSheetProps>) {
   const [detail, setDetail] = useState<SkillDetailResponse | null>(null)
@@ -175,6 +178,7 @@ export function SkillDetailSheet({
   const [copiedSnapId, setCopiedSnapId] = useState<string | null>(null)
   const [markdownViewMode, setMarkdownViewMode] = useState<MarkdownViewMode>('preview')
   const [dispatchingUpgrade, setDispatchingUpgrade] = useState(false)
+  const [resettingOverride, setResettingOverride] = useState(false)
   const [retryNonce, setRetryNonce] = useState(0)
 
   const pathCopyTimerRef = useRef<number | null>(null)
@@ -311,6 +315,35 @@ export function SkillDetailSheet({
     }
   }, [activeItem?.name, skillUpgradeCooldown])
 
+  const handleResetBuiltinOverride = useCallback(async () => {
+    const name = activeItem?.name
+    if (!name || resettingOverride) return
+    setResettingOverride(true)
+    const pending = notify.loading(`正在恢复 ${name} 官方默认规则…`, {
+      id: `moss-skill-override-reset-${name}`,
+    })
+    try {
+      const res = await api.resetBuiltinSkillOverride(name)
+      pending.settle.success(
+        res.reset ? `已恢复 ${name} 官方默认` : `${name} 当前已是官方默认`,
+        {
+          description: res.reset
+            ? 'L1 热叠加覆写层已移除（历史快照已留档），内置底座立即生效'
+            : undefined,
+        },
+      )
+      setRetryNonce((n) => n + 1)
+      onOverrideReset?.()
+    } catch (err) {
+      pending.settle.error(`恢复 ${name} 官方默认失败`, {
+        description: err instanceof Error ? err.message : '请确认守护进程在线后重试',
+      })
+      throw err
+    } finally {
+      setResettingOverride(false)
+    }
+  }, [activeItem?.name, onOverrideReset, resettingOverride])
+
   const markdownBody = detail?.body_markdown ?? ''
   const parsedMarkdown = useMemo(() => splitSkillFrontmatter(markdownBody), [markdownBody])
 
@@ -326,6 +359,16 @@ export function SkillDetailSheet({
   const guardFindings = detail?.guard_findings ?? []
   const snapshots = detail?.snapshots ?? []
   const pendingProposal = detail?.pending_proposal
+  const overrideActive = Boolean(
+    detail?.item?.override_active ?? detail?.override_active ?? activeItem.override_active,
+  )
+  const overrideContent =
+    detail?.item?.override_content ?? detail?.override_content ?? activeItem.override_content ?? null
+  const overrideUpdatedAt =
+    detail?.item?.override_updated_at ??
+    detail?.override_updated_at ??
+    activeItem.override_updated_at ??
+    null
   const isQuarantined = activeItem.status === 'quarantine' || activeItem.guard === 'dangerous'
   const isCaution = !isQuarantined && activeItem.guard === 'caution'
   const isPending = activeItem.status === 'pending' || Boolean(pendingProposal)
@@ -387,6 +430,11 @@ export function SkillDetailSheet({
             ·
           </span>
           <span className="text-[11px] text-muted-foreground">{activeItem.target}</span>
+          {overrideActive && (
+            <StatusPill tone="primary" size="xs">
+              已覆写
+            </StatusPill>
+          )}
         </>
       }
       title={<span className="font-mono">{activeItem.name}</span>}
@@ -558,6 +606,60 @@ export function SkillDetailSheet({
                   </div>
                   <UnifiedDiffPreview diff={pendingProposal.diff_preview} />
                 </div>
+              )}
+            </section>
+          )}
+
+          {/* L1 Hot-Overlay Override Section (Built-In Skills) */}
+          {overrideActive && (
+            <section
+              data-slot="skill-override-section"
+              className="space-y-2.5 rounded-[var(--r-control)] border border-primary-border bg-primary-soft/55 p-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-primary-ink">
+                  <RiSparkling2Fill className="size-4 shrink-0" aria-hidden="true" />
+                  <span>热叠加规则（L1 覆写 · 优先于底座）</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {overrideUpdatedAt && (
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      {overrideUpdatedAt.replace('T', ' ').slice(0, 16)}
+                    </span>
+                  )}
+                  <PopConfirm
+                    side="bottom"
+                    align="end"
+                    destructive
+                    mask
+                    title={`恢复 ${activeItem.name} 官方默认？`}
+                    description="将移除本地 L1 热叠加覆写文件并自动保留备份快照，内置底座规则会立即恢复生效。"
+                    confirmLabel="确认恢复"
+                    confirmingLabel="恢复中…"
+                    onConfirm={handleResetBuiltinOverride}
+                    trigger={
+                      <button
+                        type="button"
+                        data-slot="skill-override-reset-btn"
+                        disabled={resettingOverride}
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary-border bg-card px-2.5 text-[11px] font-semibold text-primary-ink transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-55"
+                      >
+                        <RiRestartLine className="size-3.5 shrink-0" aria-hidden="true" />
+                        <span>{resettingOverride ? '恢复中…' : '恢复官方默认'}</span>
+                      </button>
+                    }
+                  />
+                </div>
+              </div>
+
+              {overrideContent && overrideContent.trim().length > 0 ? (
+                <div className="max-h-72 overflow-y-auto overscroll-contain rounded-[var(--r-control-sm)] border border-primary-border/60 bg-card px-3.5 py-2.5">
+                  <MarkdownView content={overrideContent} />
+                </div>
+              ) : (
+                <p className="m-0 text-xs text-muted-foreground">
+                  已启用本地热叠加覆写层，发版更新内置底座时不会覆盖该覆写规则。
+                </p>
               )}
             </section>
           )}

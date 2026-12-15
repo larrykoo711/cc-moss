@@ -2,7 +2,7 @@ import { RiCheckLine, RiCloseLine, RiFilter3Line, RiSearchLine } from '@remixico
 import { Command } from 'cmdk'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useRef, useState, type ReactNode } from 'react'
-import { isComposingKey } from './ime'
+import { isComposingKey } from '../../larry-ui/hooks/ime'
 import { MossTooltip } from './Tooltip'
 
 export interface FacetedFilterOption<T extends string = string> {

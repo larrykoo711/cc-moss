@@ -226,6 +226,12 @@ impl WorkspaceContextCache {
         self.users.get(user_id)
     }
 
+    /// Resolve a cached Slack user ID into a concise display name for Slack Canvas
+    /// mention cleanup (`@U...` -> `@DisplayName`).
+    pub fn resolve_user_display_name(&self, user_id: &str) -> Option<String> {
+        self.users.get(user_id).map(CachedUser::short_name)
+    }
+
     /// Snapshot `(user_id, avatar_url)` pairs for cached workspace members that have an avatar URL.
     pub fn cached_user_avatars(&self) -> Vec<(String, String)> {
         self.users
@@ -495,10 +501,15 @@ impl WorkspaceContextCache {
                 let mut meta = summary_to_meta(&summary, &updated_at);
                 let cid = meta.channel_id.clone();
                 // For channels the bot is actually a member of, sync channel members
-                // (`conversations.members`, capped at 3 pages) so Owner presence and
-                // Web Console channel role assignment stay accurate.
+                // (`conversations.members`, paginated up to `DEFAULT_CHANNEL_MEMBERS_MAX_PAGES`)
+                // so Owner presence and Web Console channel role assignment stay accurate even in >600-member channels.
                 if meta.is_member == Some(true) {
-                    let members = fetch_channel_members_bounded(api, bot_token, &cid, 3);
+                    let members = fetch_channel_members_bounded(
+                        api,
+                        bot_token,
+                        &cid,
+                        DEFAULT_CHANNEL_MEMBERS_MAX_PAGES,
+                    );
                     if !members.is_empty() {
                         meta.member_ids = members;
                     }
@@ -710,6 +721,50 @@ impl WorkspaceContextCache {
             },
         );
         Some(meta)
+    }
+
+    /// Handle a `member_left_channel` (or `channel_leave` / `group_leave`) event:
+    /// - Evict `user_id` from in-memory and Brain-persisted `member_ids`.
+    /// - If `is_bot`, mark `is_member = Some(false)` and clear backfilled thread state.
+    /// - If `is_owner`, clear backfilled thread state so channel RBAC fails closed immediately.
+    pub fn handle_member_left_channel(
+        &mut self,
+        brain: Option<&Brain>,
+        channel_id: &str,
+        user_id: &str,
+        is_bot: bool,
+        is_owner: bool,
+    ) {
+        let mut updated_meta: Option<ChannelMeta> = None;
+        if let Some(cached) = self.channels.get_mut(channel_id) {
+            cached.meta.member_ids.retain(|u| u != user_id);
+            if is_bot {
+                cached.meta.is_member = Some(false);
+            }
+            cached.meta.updated_at = rfc3339(now_ms());
+            updated_meta = Some(cached.meta.clone());
+        } else if let Some(b) = brain {
+            let scope = CallerScope::OwnerPrivate;
+            if let Ok(Some(mut existing)) = b.get_channel_meta(channel_id, &scope) {
+                existing.member_ids.retain(|u| u != user_id);
+                if is_bot {
+                    existing.is_member = Some(false);
+                }
+                existing.updated_at = rfc3339(now_ms());
+                updated_meta = Some(existing);
+            }
+        }
+        if let (Some(b), Some(meta)) = (brain, updated_meta.as_ref()) {
+            let mut to_save = meta.clone();
+            if let Ok(Some(ex)) = b.get_channel_meta(channel_id, &CallerScope::OwnerPrivate) {
+                to_save.role_members = ex.role_members;
+                to_save.role_reviewers = ex.role_reviewers;
+            }
+            let _ = b.upsert_channel_meta(&to_save);
+        }
+        if is_bot || is_owner {
+            self.clear_backfilled_threads_for_channel(channel_id);
+        }
     }
 
     /// Deduplicate join-intro posts per channel over [`JOIN_INTRO_COOLDOWN`] so duplicate
@@ -1638,6 +1693,10 @@ fn parse_attachment_source(section: &str) -> UntrustedSource {
     };
     UntrustedSource::SlackAttachment { filename, mime }
 }
+
+/// Default upper bound on `conversations.members` pages (`25 * 200 = 5,000` members)
+/// so large channels (>600 members) do not silently drop the Owner from membership checks.
+pub const DEFAULT_CHANNEL_MEMBERS_MAX_PAGES: usize = 25;
 
 pub fn fetch_channel_members_bounded(
     api: &dyn SlackApi,

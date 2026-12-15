@@ -35,28 +35,13 @@ struct Payload {
     #[serde(default)]
     invocation_num: Option<u64>,
     #[serde(default)]
-    #[allow(dead_code)]
-    step_idx: Option<u64>,
-    #[serde(default)]
     tool_call: Option<ToolCall>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    error: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    termination_reason: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    fully_idle: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct ToolCall {
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    id: Option<String>,
     #[serde(default)]
     args: serde_json::Value,
 }

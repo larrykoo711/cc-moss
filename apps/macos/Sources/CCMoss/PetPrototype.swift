@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MossKit
 import SwiftUI
@@ -744,37 +745,6 @@ struct BubblesSheet: View {
 
 // MARK: - Rendering
 
-/// The real pet's layers as a still picture, posed at one moment.
-struct LayerPet: View {
-    let pose: PetPose
-    /// The prototype's size (Mo's body is 78% of it).
-    var size: CGFloat = 96
-    var dark = false
-    var phase = 0.32
-    var blink = 1.0
-    /// Nil: the moment the prototype shows (mid-hop, mid-wave).
-    var hop: CGFloat?
-    var presence = 1.0
-
-    var body: some View {
-        Image(nsImage: picture()).frame(width: size * 1.3, height: size * 1.3)
-    }
-
-    @MainActor private func picture() -> NSImage {
-        let view = PetView(body: (size * 0.78).rounded())
-        view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        view.viewDidChangeEffectiveAppearance()
-        let moment: (hop: CGFloat, wave: Double) = switch pose {
-        case .needsYou: (-0.10, 28)
-        case .happy: (-0.07, 0)
-        default: (0, 0)
-        }
-        view.apply(PetLook.of(pose), animated: false, phase: phase, blink: blink, hop: hop ?? moment.hop, wave: moment.wave)
-        view.setPresence(presence, animated: false)
-        return view.snapshot()
-    }
-}
-
 /// Prototype and real layers side by side, and the layers at rest (55%).
 struct CompareSheet: View {
     let dark: Bool
@@ -850,3 +820,4 @@ enum PetSheets {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 }
+#endif

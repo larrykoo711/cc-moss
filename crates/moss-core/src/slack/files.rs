@@ -281,6 +281,766 @@ fn sanitize_file_id(raw: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------- Slack Canvas / Quip Markdown cleaner
+
+/// Detect whether an inbound Slack file is a Slack Canvas / Huddle AI Notes document
+/// (`filetype == "quip"`, `mimetype == "application/vnd.slack-docs"`, or raw HTML
+/// containing Slack's `quip-canvas-content` wrapper).
+pub fn is_slack_canvas_doc(
+    filetype: Option<&str>,
+    mimetype: Option<&str>,
+    raw_bytes: &[u8],
+) -> bool {
+    if filetype.is_some_and(|ft| ft.trim().eq_ignore_ascii_case("quip")) {
+        return true;
+    }
+    if mimetype.is_some_and(|mt| {
+        mt.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/vnd.slack-docs")
+    }) {
+        return true;
+    }
+    if raw_bytes.is_empty() {
+        return false;
+    }
+    let sample_len = raw_bytes.len().min(4096);
+    let head = String::from_utf8_lossy(&raw_bytes[..sample_len]);
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<div class=\"quip-canvas-content\"")
+        || lower.starts_with("<div class='quip-canvas-content'")
+        || lower.contains("quip-canvas-content")
+}
+
+/// Produce a readable, sanitized `.md` filename `<safe_file_id>-<clean-title>.md`
+/// for a parsed Slack Canvas / Huddle AI Notes document (never `attachment.bin`).
+pub fn readable_canvas_filename(
+    file_id: &str,
+    title: Option<&str>,
+    fallback_name: Option<&str>,
+) -> String {
+    let safe_id = sanitize_file_id(file_id);
+
+    let clean_stem = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(FALLBACK_FILENAME) {
+            return None;
+        }
+        // Strip known extensions before sanitizing so we don't emit `.bin.md` or `.md.md`.
+        let mut without_ext = trimmed;
+        for ext in [".md", ".markdown", ".html", ".htm", ".bin", ".quip"] {
+            if let Some(prefix) = strip_suffix_ci(without_ext, ext) {
+                without_ext = prefix;
+                break;
+            }
+        }
+        let mut buf = String::with_capacity(without_ext.len());
+        for ch in without_ext.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                buf.push('-');
+            } else {
+                buf.push(ch);
+            }
+        }
+        while buf.contains("..") {
+            buf = buf.replace("..", ".");
+        }
+        // Collapse repeated spaces and dashes cleanly.
+        let mut collapsed = String::with_capacity(buf.len());
+        let mut prev_ws = false;
+        let mut prev_dash = false;
+        for ch in buf.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    collapsed.push(' ');
+                }
+                prev_ws = true;
+                prev_dash = false;
+            } else if ch == '-' {
+                if !prev_dash {
+                    collapsed.push('-');
+                }
+                prev_dash = true;
+                prev_ws = false;
+            } else {
+                collapsed.push(ch);
+                prev_ws = false;
+                prev_dash = false;
+            }
+        }
+        let final_stem = collapsed
+            .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-')
+            .to_string();
+        if final_stem.is_empty() || final_stem.eq_ignore_ascii_case("attachment") {
+            None
+        } else {
+            Some(final_stem)
+        }
+    };
+
+    let stem = title
+        .and_then(clean_stem)
+        .or_else(|| fallback_name.and_then(clean_stem))
+        .unwrap_or_else(|| "canvas".to_string());
+
+    // Reserve bytes/chars for `<safe_id>-` and `.md` within safe NAME_MAX bounds.
+    let overhead_chars = safe_id.chars().count() + 1 + 3;
+    let overhead_bytes = safe_id.len() + 1 + 3;
+    let keep_chars = MAX_SANITIZED_FILENAME_CHARS
+        .saturating_sub(overhead_chars)
+        .max(16);
+    let keep_bytes = MAX_SANITIZED_FILENAME_BYTES
+        .saturating_sub(overhead_bytes)
+        .max(24);
+    let capped = truncate_str_chars_and_bytes(&stem, keep_chars, keep_bytes)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    let final_stem = if capped.is_empty() { "canvas" } else { capped };
+    format!("{safe_id}-{final_stem}.md")
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() < suffix.len() {
+        return None;
+    }
+    let split = s.len() - suffix.len();
+    if !s.is_char_boundary(split) {
+        return None;
+    }
+    s[split..]
+        .eq_ignore_ascii_case(suffix)
+        .then_some(&s[..split])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasListKind {
+    Unordered,
+    Ordered(usize),
+}
+
+struct CanvasLinkState {
+    href: Option<String>,
+    text: String,
+    from_control: bool,
+}
+
+/// Parse Slack Canvas / Huddle AI Notes HTML (`<div class="quip-canvas-content">...`)
+/// into `(Option<title>, structured_markdown)`:
+/// - Extracts clean title from the first `<h1>...</h1>` when present.
+/// - Converts headings (`h1`–`h6`), paragraphs, lists (`ul`/`ol`/`li`), bold, italic,
+///   strikethrough, inline `code`, fenced `pre`, blockquotes, and links to Markdown.
+/// - Strips `<control>`, `<img>`, `<svg>`, `<script>`, `<style>` noise and decodes HTML entities.
+/// - Resolves `<control><a>@U...</a></control>` and bare `@U[A-Z0-9]+` user mentions
+///   via `resolve_user`.
+pub fn clean_slack_canvas_to_markdown(
+    raw_html: &str,
+    resolve_user: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, String) {
+    let mut out = String::with_capacity(raw_html.len());
+    let mut title: Option<String> = None;
+    let mut in_h1 = false;
+    let mut h1_plain = String::new();
+    let mut skip_depth: usize = 0;
+    let mut in_pre = false;
+    let mut in_code = false;
+    let mut in_control: usize = 0;
+    let mut in_blockquote: usize = 0;
+    let mut list_stack: Vec<CanvasListKind> = Vec::new();
+    let mut link_stack: Vec<CanvasLinkState> = Vec::new();
+
+    let push_text = |text: &str,
+                     out: &mut String,
+                     in_h1: bool,
+                     h1_plain: &mut String,
+                     link_stack: &mut [CanvasLinkState]| {
+        if let Some(link) = link_stack.last_mut() {
+            link.text.push_str(text);
+        } else {
+            out.push_str(text);
+        }
+        if in_h1 {
+            h1_plain.push_str(text);
+        }
+    };
+
+    let bytes = raw_html.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Skip HTML comments `<!-- ... -->`.
+            if raw_html[i..].starts_with("<!--") {
+                if let Some(end) = raw_html[i + 4..].find("-->") {
+                    i = i + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if let Some(rel_end) = find_html_tag_end(&raw_html[i..]) {
+                let tag_body = &raw_html[i + 1..i + rel_end];
+                i += rel_end + 1;
+                let trimmed = tag_body.trim();
+                if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('?') {
+                    continue;
+                }
+                let closing = trimmed.starts_with('/');
+                let self_closing = trimmed.ends_with('/');
+                let inner = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+                let name_end = inner
+                    .find(|c: char| c.is_whitespace() || c == '/')
+                    .unwrap_or(inner.len());
+                let tag_name = inner[..name_end].to_ascii_lowercase();
+                let raw_attrs = &inner[name_end..];
+
+                if matches!(tag_name.as_str(), "script" | "style" | "head" | "svg") {
+                    if closing {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    } else if !self_closing {
+                        skip_depth += 1;
+                    }
+                    continue;
+                }
+                if skip_depth > 0 {
+                    continue;
+                }
+
+                match tag_name.as_str() {
+                    "img" | "meta" | "link" | "input" | "button" | "source" => {}
+                    "control" => {
+                        if closing {
+                            in_control = in_control.saturating_sub(1);
+                        } else if !self_closing {
+                            in_control += 1;
+                        }
+                    }
+                    "br" => {
+                        if link_stack.is_empty() {
+                            out.push('\n');
+                            if in_blockquote > 0 {
+                                out.push_str(&"> ".repeat(in_blockquote));
+                            }
+                        }
+                    }
+                    "hr" => {
+                        ensure_blank_line(&mut out);
+                        out.push_str("---\n\n");
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = tag_name.as_bytes()[1].saturating_sub(b'0') as usize;
+                        if closing {
+                            if tag_name == "h1" && in_h1 {
+                                in_h1 = false;
+                                if title.is_none() {
+                                    let clean_t: String =
+                                        h1_plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                                    if !clean_t.is_empty() {
+                                        title = Some(clean_t);
+                                    }
+                                }
+                                h1_plain.clear();
+                            }
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_blank_line(&mut out);
+                            for _ in 0..level {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                            if tag_name == "h1" && title.is_none() {
+                                in_h1 = true;
+                                h1_plain.clear();
+                            }
+                        }
+                    }
+                    "p" | "section" | "article" | "header" | "footer" => {
+                        if closing || (!out.is_empty() && !out.ends_with('\n')) {
+                            ensure_blank_line(&mut out);
+                        }
+                    }
+                    "div" => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    "blockquote" => {
+                        if closing {
+                            in_blockquote = in_blockquote.saturating_sub(1);
+                            ensure_blank_line(&mut out);
+                        } else {
+                            in_blockquote += 1;
+                            ensure_blank_line(&mut out);
+                            out.push_str(&"> ".repeat(in_blockquote));
+                        }
+                    }
+                    "ul" => {
+                        if closing {
+                            list_stack.pop();
+                            if list_stack.is_empty() {
+                                ensure_blank_line(&mut out);
+                            }
+                        } else {
+                            if list_stack.is_empty() {
+                                ensure_blank_line(&mut out);
+                            } else if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            list_stack.push(CanvasListKind::Unordered);
+                        }
+                    }
+                    "ol" => {
+                        if closing {
+                            list_stack.pop();
+                            if list_stack.is_empty() {
+                                ensure_blank_line(&mut out);
+                            }
+                        } else {
+                            if list_stack.is_empty() {
+                                ensure_blank_line(&mut out);
+                            } else if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            list_stack.push(CanvasListKind::Ordered(0));
+                        }
+                    }
+                    "li" => {
+                        if closing {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        } else {
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            let depth = list_stack.len().saturating_sub(1);
+                            for _ in 0..depth {
+                                out.push_str("  ");
+                            }
+                            match list_stack.last_mut() {
+                                Some(CanvasListKind::Ordered(n)) => {
+                                    *n += 1;
+                                    out.push_str(&format!("{}. ", *n));
+                                }
+                                _ => {
+                                    out.push_str("- ");
+                                }
+                            }
+                        }
+                    }
+                    "b" | "strong" => {
+                        if !in_pre && !in_code {
+                            if let Some(link) = link_stack.last_mut() {
+                                link.text.push_str("**");
+                            } else {
+                                out.push_str("**");
+                            }
+                        }
+                    }
+                    "i" | "em" => {
+                        if !in_pre && !in_code {
+                            if let Some(link) = link_stack.last_mut() {
+                                link.text.push('*');
+                            } else {
+                                out.push('*');
+                            }
+                        }
+                    }
+                    "del" | "s" | "strike" => {
+                        if !in_pre && !in_code {
+                            if let Some(link) = link_stack.last_mut() {
+                                link.text.push_str("~~");
+                            } else {
+                                out.push_str("~~");
+                            }
+                        }
+                    }
+                    "pre" => {
+                        if closing {
+                            if in_pre {
+                                if !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                out.push_str("```\n\n");
+                                in_pre = false;
+                            }
+                        } else {
+                            ensure_blank_line(&mut out);
+                            out.push_str("```\n");
+                            in_pre = true;
+                        }
+                    }
+                    "code" => {
+                        if !in_pre {
+                            if closing {
+                                if in_code {
+                                    if let Some(link) = link_stack.last_mut() {
+                                        link.text.push('`');
+                                    } else {
+                                        out.push('`');
+                                    }
+                                    in_code = false;
+                                }
+                            } else if !in_code {
+                                if let Some(link) = link_stack.last_mut() {
+                                    link.text.push('`');
+                                } else {
+                                    out.push('`');
+                                }
+                                in_code = true;
+                            }
+                        }
+                    }
+                    "a" => {
+                        if closing {
+                            if let Some(link) = link_stack.pop() {
+                                let label = link.text.trim();
+                                let rendered = if link.from_control
+                                    || label.starts_with('@')
+                                    || link.href.as_deref().is_none_or(|h| h.is_empty())
+                                {
+                                    label.to_string()
+                                } else if let Some(href) = link.href.as_deref() {
+                                    let valid_scheme = href.starts_with("https://")
+                                        || href.starts_with("http://")
+                                        || href.starts_with("mailto:")
+                                        || href.starts_with("slack://");
+                                    if !valid_scheme {
+                                        label.to_string()
+                                    } else if label.is_empty() || label == href {
+                                        href.to_string()
+                                    } else {
+                                        format!("[{label}]({href})")
+                                    }
+                                } else {
+                                    label.to_string()
+                                };
+                                if let Some(parent) = link_stack.last_mut() {
+                                    parent.text.push_str(&rendered);
+                                } else {
+                                    out.push_str(&rendered);
+                                }
+                            }
+                        } else if !self_closing {
+                            let href = extract_html_attr(raw_attrs, "href")
+                                .map(|h| decode_html_entities(&h).trim().to_string())
+                                .filter(|h| !h.is_empty());
+                            link_stack.push(CanvasLinkState {
+                                href,
+                                text: String::new(),
+                                from_control: in_control > 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+
+        // Plain text run until next `<`.
+        let next_tag = raw_html[i..]
+            .find('<')
+            .map_or(raw_html.len(), |rel| i + rel);
+        let chunk = &raw_html[i..next_tag];
+        i = next_tag;
+
+        if skip_depth > 0 || chunk.is_empty() {
+            continue;
+        }
+
+        let decoded = decode_html_entities(chunk);
+        if in_pre {
+            push_text(&decoded, &mut out, in_h1, &mut h1_plain, &mut link_stack);
+        } else {
+            let collapsed = collapse_html_whitespace(&decoded);
+            if collapsed.is_empty() {
+                continue;
+            }
+            // Avoid leading spaces right after a newline or list bullet/heading prefix.
+            let text_to_push = if collapsed == " "
+                && (out.is_empty()
+                    || out.ends_with('\n')
+                    || out.ends_with(' ')
+                    || out.ends_with("# "))
+                && link_stack.is_empty()
+            {
+                String::new()
+            } else {
+                let resolved = if in_code {
+                    collapsed
+                } else {
+                    resolve_canvas_user_mentions(&collapsed, &resolve_user)
+                };
+                if (out.is_empty() || out.ends_with('\n')) && link_stack.is_empty() {
+                    resolved.trim_start().to_string()
+                } else {
+                    resolved
+                }
+            };
+            if !text_to_push.is_empty() {
+                push_text(
+                    &text_to_push,
+                    &mut out,
+                    in_h1,
+                    &mut h1_plain,
+                    &mut link_stack,
+                );
+            }
+        }
+    }
+
+    // Flush any unclosed link buffer.
+    for link in link_stack {
+        if !link.text.trim().is_empty() {
+            out.push_str(link.text.trim());
+        }
+    }
+
+    let cleaned_md = tidy_canvas_markdown(&out);
+    (title, cleaned_md)
+}
+
+fn ensure_blank_line(out: &mut String) {
+    let trimmed_end = out.trim_end_matches(' ');
+    if trimmed_end.len() != out.len() {
+        out.truncate(trimmed_end.len());
+    }
+    if out.is_empty() {
+        return;
+    }
+    if out.ends_with("\n\n") {
+        return;
+    }
+    if out.ends_with('\n') {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+}
+
+fn find_html_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+fn extract_html_attr(raw_attrs: &str, target: &str) -> Option<String> {
+    let bytes = raw_attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &raw_attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip `=`
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let val = &raw_attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            val
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &raw_attrs[val_start..i]
+        };
+        if name.eq_ignore_ascii_case(target) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&pos| pos <= 12) {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'.to_string()),
+                "lt" => Some('<'.to_string()),
+                "gt" => Some('>'.to_string()),
+                "quot" => Some('"'.to_string()),
+                "apos" => Some('\''.to_string()),
+                "nbsp" => Some(' '.to_string()),
+                "mdash" => Some('—'.to_string()),
+                "ndash" => Some('–'.to_string()),
+                "hellip" => Some('…'.to_string()),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(&ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse_html_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn resolve_canvas_user_mentions(
+    text: &str,
+    resolve_user: &impl Fn(&str) -> Option<String>,
+) -> String {
+    if !text.contains('@') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let left_ok = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')));
+            if left_ok {
+                let after = &text[i + 1..];
+                let uid_len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    .count();
+                if uid_len >= 7
+                    && matches!(after.as_bytes().first(), Some(b'U' | b'W'))
+                    && after[uid_len..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                {
+                    let uid = &after[..uid_len];
+                    if let Some(display) = resolve_user(uid)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if display.starts_with('@') {
+                            out.push_str(&display);
+                        } else {
+                            out.push('@');
+                            out.push_str(&display);
+                        }
+                        i += 1 + uid_len;
+                        continue;
+                    }
+                }
+            }
+            out.push('@');
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn tidy_canvas_markdown(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    let mut in_fence = false;
+    for line in raw.replace("\r\n", "\n").split('\n') {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.starts_with("```") {
+            in_fence = !in_fence;
+            blank_run = 0;
+            out.push(trimmed_end.to_string());
+            continue;
+        }
+        if in_fence {
+            out.push(trimmed_end.to_string());
+            continue;
+        }
+        if trimmed_end.is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                out.push(String::new());
+                blank_run += 1;
+            }
+        } else {
+            blank_run = 0;
+            out.push(trimmed_end.to_string());
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
 // ---------------------------------------------------------------- Atomic Outbox
 
 /// How the Slack bridge should deliver a staged outbox artifact (extensible by T2.2).
@@ -652,6 +1412,8 @@ pub struct InboundSlackFile {
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimetype: Option<String>,
     pub size: u64,
     pub download_url: String,
@@ -691,11 +1453,13 @@ pub fn extract_inbound_files(event: &Value) -> Vec<InboundSlackFile> {
                     .or_else(|| entry.get("title").and_then(Value::as_str)),
             )
             .unwrap_or_else(|| FALLBACK_FILENAME.to_string());
+            let filetype = clean_opt(entry.get("filetype").and_then(Value::as_str));
             let mimetype = clean_opt(entry.get("mimetype").and_then(Value::as_str));
             let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
             out.push(InboundSlackFile {
                 id,
                 name,
+                filetype,
                 mimetype,
                 size,
                 download_url,
@@ -765,7 +1529,12 @@ pub fn save_inbound_attachment(
     let inbox_dir = ensure_real_dir_chain(target_home, &[MEDIA_INBOX_DIR])?;
     let safe_id = sanitize_file_id(file_id);
     let safe_name = sanitize_filename(filename);
-    let final_name = format!("{safe_id}-{safe_name}");
+    let prefix = format!("{safe_id}-");
+    let final_name = if safe_name.starts_with(&prefix) {
+        safe_name
+    } else {
+        format!("{prefix}{safe_name}")
+    };
     let final_path = inbox_dir.join(&final_name);
 
     // Refuse if a directory already occupies the target name.
@@ -1372,5 +2141,87 @@ mod tests {
         let evicted = prune_media_inbox_lru(&media_inbox_dir(&home), 10, Some(&p4)).unwrap();
         assert!(p4.is_file(), "kept file must survive LRU prune");
         assert!(evicted <= 2);
+    }
+
+    #[test]
+    fn slack_canvas_detection_markdown_cleaning_and_readable_filename() {
+        // 1. Detection covers filetype=quip, mimetype=application/vnd.slack-docs, and raw HTML.
+        assert!(is_slack_canvas_doc(Some("quip"), None, b""));
+        assert!(is_slack_canvas_doc(Some("QUIP"), None, b""));
+        assert!(is_slack_canvas_doc(
+            None,
+            Some("application/vnd.slack-docs; charset=utf-8"),
+            b""
+        ));
+        assert!(is_slack_canvas_doc(
+            None,
+            Some("text/html"),
+            b"<div class=\"quip-canvas-content\"><h1>Notes</h1></div>"
+        ));
+        assert!(!is_slack_canvas_doc(
+            Some("pdf"),
+            Some("application/pdf"),
+            b"%PDF-1.7"
+        ));
+
+        // 2. Anonymized Quip Canvas / Huddle AI Notes HTML fixture -> clean Markdown + resolved users.
+        let html = r#"
+<div class="quip-canvas-content">
+  <style>.hidden { display: none; }</style>
+  <h1>Weekly Sync &amp; Huddle Notes: <control><a href="https://workspace.slack.com/team/U0123456789">@U0123456789</a></control></h1>
+  <p>Attendees: <control><a>@U0123456789</a></control> and <control><a>@U0987654321</a></control>. <img src="https://files.slack.com/icon.png" alt="noise"/></p>
+  <h2>Action Items</h2>
+  <ul>
+    <li><b>@U0123456789</b>: finalize <code>config.toml</code> &mdash; due Friday</li>
+    <li>Review <a href="https://docs.example.com/rfc-42">RFC 42</a> with <i>platform team</i></li>
+  </ul>
+  <ol>
+    <li>Run checks</li>
+    <li>Deploy canary</li>
+  </ol>
+  <pre><code>cargo test -p moss-core</code></pre>
+</div>
+"#;
+        let resolve = |uid: &str| match uid {
+            "U0123456789" => Some("Alice".to_string()),
+            "U0987654321" => Some("@Bob".to_string()),
+            _ => None,
+        };
+        let (title, md) = clean_slack_canvas_to_markdown(html, resolve);
+        assert_eq!(title.as_deref(), Some("Weekly Sync & Huddle Notes: @Alice"));
+        assert!(md.contains("# Weekly Sync & Huddle Notes: @Alice"), "{md}");
+        assert!(md.contains("Attendees: @Alice and @Bob."), "{md}");
+        assert!(md.contains("## Action Items"), "{md}");
+        assert!(
+            md.contains("- **@Alice**: finalize `config.toml` — due Friday"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- Review [RFC 42](https://docs.example.com/rfc-42) with *platform team*"),
+            "{md}"
+        );
+        assert!(md.contains("1. Run checks\n2. Deploy canary"), "{md}");
+        assert!(md.contains("```\ncargo test -p moss-core\n```"), "{md}");
+        assert!(!md.contains("quip-canvas-content"), "{md}");
+        assert!(!md.contains("<control>"), "{md}");
+        assert!(!md.contains("display: none"), "{md}");
+        assert!(!md.contains("U0123456789"), "{md}");
+
+        // 3. Readable canvas filename never produces `attachment.bin`.
+        let fn1 = readable_canvas_filename("F0CANVAS1", title.as_deref(), Some("attachment.bin"));
+        assert_eq!(fn1, "F0CANVAS1-Weekly Sync & Huddle Notes- @Alice.md");
+        assert!(!fn1.contains("attachment.bin"));
+
+        let fn2 = readable_canvas_filename("F0CANVAS2", None, Some("attachment.bin"));
+        assert_eq!(fn2, "F0CANVAS2-canvas.md");
+
+        let fn3 = readable_canvas_filename("F0CANVAS3", Some("周会纪要 / 架构评审.md"), None);
+        assert_eq!(fn3, "F0CANVAS3-周会纪要 - 架构评审.md");
+
+        let long_cjk = "深度复盘纪要".repeat(30);
+        let fn4 = readable_canvas_filename("F0CANVAS4", Some(&long_cjk), None);
+        assert!(fn4.starts_with("F0CANVAS4-"));
+        assert!(fn4.ends_with(".md"));
+        assert!(fn4.len() <= MAX_SANITIZED_FILENAME_BYTES);
     }
 }

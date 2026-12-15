@@ -54,7 +54,8 @@ final class PetController {
     private var locked = false
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var timers: [String: Timer] = [:]
-    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private nonisolated(unsafe) var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private nonisolated(unsafe) var settingsObserver: NSObjectProtocol?
     private var watching = 0
     private var openSettings: OpenWindowAction?
     private var placement = PetPlacement()
@@ -78,10 +79,28 @@ final class PetController {
         self.defaults = defaults
         self.offScreen = offScreen
         self.voice = voice ?? Speaker.shared
-        NotificationCenter.default.addObserver(forName: Self.settingsChanged, object: nil, queue: .main) { [weak self] _ in
+        settingsObserver = NotificationCenter.default.addObserver(forName: Self.settingsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.sync() }
         }
         sync()
+    }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
+        for (center, observer) in observers {
+            center.removeObserver(observer)
+        }
+    }
+
+    /// Stops all timers, windows, and notification observers cleanly.
+    func stop() {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+            self.settingsObserver = nil
+        }
+        teardown()
     }
 
     var isShown: Bool { window != nil }

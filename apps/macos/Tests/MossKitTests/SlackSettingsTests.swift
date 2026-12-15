@@ -321,7 +321,7 @@ private actor StdinRecordingRunner: CommandRunner {
         #expect(channels.invalid.isEmpty)
 
         // Fallback manifest matches canonical Rust manifest.rs (17 sorted bot scopes,
-        // modern agent_view, is_mcp_enabled: false, and 7 sorted bot_events).
+        // modern agent_view, is_mcp_enabled: false, and 10 sorted bot_events).
         let yaml = SlackManifestFallback.yaml
         #expect(yaml.contains("display_name: Moss"))
         #expect(yaml.contains("messages_tab_enabled: true"))
@@ -371,8 +371,9 @@ private actor StdinRecordingRunner: CommandRunner {
             "message.groups",
             "message.im",
             "message.mpim",
+            "reaction_added",
         ]
-        #expect(expectedBotEvents.count == 9)
+        #expect(expectedBotEvents.count == 10)
         for event in expectedBotEvents {
             #expect(yaml.contains("      - \(event)"))
         }

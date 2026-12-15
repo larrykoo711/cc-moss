@@ -164,7 +164,7 @@ pub struct ActiveSlackTarget {
 }
 
 /// One agent-authored mid-turn Slack update queued in `<home>/progress-say/`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressSay {
     pub schema: u32,
     pub id: String,
@@ -172,10 +172,19 @@ pub struct ProgressSay {
     pub thread_ts: String,
     pub text: String,
     pub created_at_ms: i64,
-    /// `true` when produced by a `KIND_DELEGATION` reply completion (rendered as full
-    /// Slack Markdown with chunking); `false` for mid-turn `moss progress --say`.
+    /// `true` when produced by a `KIND_DELEGATION` / `KIND_CALLBACK` / `KIND_STEP_UP_RESUME`
+    /// reply completion (rendered as full Slack Markdown with chunking); `false` for mid-turn
+    /// `moss progress --say`.
     #[serde(default)]
     pub is_delegation: bool,
+    /// When `true`, deliver to the Owner's Slack DM even if `channel_id` is empty
+    /// (resolved dynamically by the Slack bridge).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_owner_dm: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 pub fn path(home: &Path) -> PathBuf {
@@ -421,7 +430,10 @@ pub fn list_progress_says(home: &Path) -> Vec<(String, ProgressSay)> {
             .ok()
             .and_then(|raw| serde_json::from_str::<ProgressSay>(&raw).ok())
         {
-            Some(item) if !item.channel_id.is_empty() && !item.text.trim().is_empty() => {
+            Some(item)
+                if (!item.channel_id.is_empty() || item.route_owner_dm)
+                    && !item.text.trim().is_empty() =>
+            {
                 out.push((name, item));
             }
             _ => {
@@ -710,6 +722,7 @@ mod tests {
             text: "Checking status now.".into(),
             created_at_ms: 1_796_695_000_002,
             is_delegation: false,
+            route_owner_dm: false,
         };
         enqueue_progress_say(dir.path(), &empty_id_say).unwrap();
 
@@ -759,10 +772,35 @@ mod tests {
             text: "先查到一半，再核对下配置马上回你。".into(),
             created_at_ms: 1_796_695_000_001,
             is_delegation: false,
+            route_owner_dm: false,
         };
         enqueue_progress_say(dir.path(), &say).unwrap();
         assert_eq!(take_progress_says(dir.path()), vec![say]);
         assert!(take_progress_says(dir.path()).is_empty());
+
+        // `route_owner_dm: true` allows empty `channel_id` and roundtrips cleanly.
+        let dm_cb = ProgressSay {
+            schema: PROGRESS_SCHEMA,
+            id: "1796695000002-cb".into(),
+            channel_id: String::new(),
+            thread_ts: String::new(),
+            text: "子会话已完成并同步。".into(),
+            created_at_ms: 1_796_695_000_002,
+            is_delegation: true,
+            route_owner_dm: true,
+        };
+        enqueue_progress_say(dir.path(), &dm_cb).unwrap();
+        assert_eq!(take_progress_says(dir.path()), vec![dm_cb]);
+
+        // Legacy ProgressSay JSON without `route_owner_dm` deserializes with `false`.
+        let legacy: ProgressSay = serde_json::from_str(
+            r#"{"schema":1,"id":"x","channel_id":"D0123456789","thread_ts":"","text":"hi","created_at_ms":1}"#,
+        )
+        .unwrap();
+        assert!(!legacy.route_owner_dm);
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("route_owner_dm"));
     }
 
     #[test]

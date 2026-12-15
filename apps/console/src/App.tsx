@@ -23,12 +23,11 @@ import {
   MossToaster,
   MossTooltip,
   MossTooltipProvider,
-  runDirectionalViewTransition,
+  runViewTransition,
   shouldAnimatePathChange,
   useDashboardRefreshState,
   type ConsoleNavGroup,
   type MobileNavTab,
-  type NavTransitionDirection,
 } from './components/larry-ui'
 import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
 import { StatusCapsule } from './components/StatusCapsule'
@@ -158,6 +157,30 @@ const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
   '/audit': 4,
   '/skills': 5,
   '/watch': 6,
+}
+
+type NavTransitionDirection = 'forward' | 'backward' | 'fade'
+
+let activeNavTransitionSeq = 0
+
+async function runDirectionalViewTransition(
+  direction: NavTransitionDirection,
+  update: () => void | Promise<void>,
+): Promise<boolean> {
+  const root = typeof document !== 'undefined' ? document.documentElement : null
+  const seq = ++activeNavTransitionSeq
+  if (root) {
+    root.dataset.vtActive = 'true'
+    root.dataset.navDir = direction
+  }
+  try {
+    return await runViewTransition(update)
+  } finally {
+    if (root && activeNavTransitionSeq === seq) {
+      delete root.dataset.vtActive
+      delete root.dataset.navDir
+    }
+  }
 }
 
 function ConsoleAppInner() {
@@ -817,7 +840,7 @@ function ConsoleAppInner() {
             {hasGlobalRefresh && (
               <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
-            <div className="hidden items-center sm:flex">
+            <div className="flex items-center">
               <HeaderRefresh
                 intervals={[10, 30, 60, 300]}
                 defaultInterval={30}

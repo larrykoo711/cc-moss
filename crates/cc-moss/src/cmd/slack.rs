@@ -22,6 +22,7 @@ use moss_core::config::{
 };
 use moss_core::daemon::{self as core_daemon, Paths};
 use moss_core::moss::act::{append_audit, audit_path};
+use moss_core::moss::evolution::{self, EvolveProposal, EvolveStatus, EvolveTarget};
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive;
 use moss_core::registry::Registry;
@@ -36,8 +37,8 @@ use moss_core::slack::app_home::{
     MAX_HOME_TODOS,
 };
 use moss_core::slack::blockkit::{
-    self, PlanTask, PlanTaskStatus, ResolvedStatus, SlackAskAction, SlackFeedbackInteraction,
-    SlackReplyButtonAction, SlackSkillAction, StepUpInteraction,
+    self, EvolveInteraction, PlanTask, PlanTaskStatus, ResolvedStatus, SlackAskAction,
+    SlackFeedbackInteraction, SlackReplyButtonAction, SlackSkillAction, StepUpInteraction,
 };
 use moss_core::slack::burst::{self, BurstBuffer, BurstItem, BurstKey};
 use moss_core::slack::canvas;
@@ -1549,7 +1550,12 @@ fn refresh_slack_directory_live(
                 continue;
             }
             let member_ids = if summary.is_member == Some(true) {
-                context::fetch_channel_members_bounded(api, bot_token, &summary.id, 3)
+                context::fetch_channel_members_bounded(
+                    api,
+                    bot_token,
+                    &summary.id,
+                    context::DEFAULT_CHANNEL_MEMBERS_MAX_PAGES,
+                )
             } else {
                 Vec::new()
             };
@@ -1585,7 +1591,12 @@ fn refresh_slack_directory_live(
             if let Ok(info) = api.conversations_info(bot_token, cid) {
                 refreshed = true;
                 let member_ids = if info.is_member == Some(true) {
-                    context::fetch_channel_members_bounded(api, bot_token, &info.id, 3)
+                    context::fetch_channel_members_bounded(
+                        api,
+                        bot_token,
+                        &info.id,
+                        context::DEFAULT_CHANNEL_MEMBERS_MAX_PAGES,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -2647,6 +2658,45 @@ struct PushedSkillCard {
     skill_name: String,
 }
 
+struct PushedEvolveCard {
+    channel: String,
+    ts: String,
+}
+
+/// Apply `±20%` random jitter to a Socket Mode reconnect backoff delay to avoid
+/// synchronized thundering-herd reconnect storms after transient outages.
+fn jittered_backoff(base: Duration) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX).max(200);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entropy = RandomState::new().hash_one(seq);
+    // Map uniform 64-bit entropy into `[80, 120]` percent (41 buckets).
+    let pct = 80 + (entropy % 41);
+    let jittered_ms = base_ms.saturating_mul(pct) / 100;
+    Duration::from_millis(jittered_ms.max(200))
+}
+
+/// Record the newest top-level Owner DM message timestamp per DM channel so
+/// out-of-order replies to older DM turns can automatically quote the original message.
+fn record_latest_dm_inbound_ts(
+    latest_dm_inbound_ts: &mut HashMap<String, String>,
+    channel_id: &str,
+    ts: &str,
+) {
+    let trimmed = ts.trim();
+    if channel_id.is_empty() || trimmed.is_empty() {
+        return;
+    }
+    let should_update = latest_dm_inbound_ts
+        .get(channel_id)
+        .is_none_or(|prev| ts_sort_tuple(trimmed) > ts_sort_tuple(prev));
+    if should_update {
+        latest_dm_inbound_ts.insert(channel_id.to_string(), trimmed.to_string());
+    }
+}
+
 struct PendingReply {
     worker_home: PathBuf,
     chat_key: ChatKey,
@@ -3034,7 +3084,9 @@ fn run_bridge(
     let mut burst_state = BurstState::from_env();
     let mut pushed_asks: HashMap<String, PushedAsk> = HashMap::new();
     let mut pushed_skills: HashMap<String, PushedSkillCard> = HashMap::new();
+    let mut pushed_evolves: HashMap<String, PushedEvolveCard> = HashMap::new();
     let mut pending_replies: HashMap<String, PendingReply> = HashMap::new();
+    let mut latest_dm_inbound_ts: HashMap<String, String> = HashMap::new();
     let restored_pending = restore_pending_replies(state, &mut pending_replies);
     if restored_pending > 0 {
         log_daemon(
@@ -3048,6 +3100,7 @@ fn run_bridge(
     let mut outbox_backoff = RetryBackoff::default();
     let mut asks_backoff = RetryBackoff::default();
     let mut skills_backoff = RetryBackoff::default();
+    let mut evolve_backoff = RetryBackoff::default();
     let mut outbox_progress: HashMap<String, OutboxPartialProgress> = HashMap::new();
     let mut fatal_auth_pause: Option<FatalAuthPause> = None;
     let mut last_flushed_sentinel_id: Option<String> = None;
@@ -3094,7 +3147,7 @@ fn run_bridge(
                     paths,
                     "Keychain is locked (exit 36); keeping saved credentials and retrying later",
                 );
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
                 continue;
             }
@@ -3104,7 +3157,7 @@ fn run_bridge(
             }
             Err(SecretError::Io(msg)) => {
                 log_daemon(paths, &format!("keychain error: {msg}"));
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
                 continue;
             }
@@ -3119,7 +3172,7 @@ fn run_bridge(
                     fatal_auth_pause = Some(FatalAuthPause::capture(state, Some(&tokens)));
                     continue;
                 }
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
                 continue;
             }
@@ -3134,7 +3187,7 @@ fn run_bridge(
                     fatal_auth_pause = Some(FatalAuthPause::capture(state, Some(&tokens)));
                     continue;
                 }
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
                 continue;
             }
@@ -3247,7 +3300,7 @@ fn run_bridge(
                             );
                         }
                     }
-                    handle_socket_frame_with_dm_guard(
+                    handle_socket_frame_full(
                         state,
                         paths,
                         api,
@@ -3262,9 +3315,11 @@ fn run_bridge(
                         &mut burst_state,
                         &mut pushed_asks,
                         &mut pushed_skills,
+                        &mut pushed_evolves,
                         &mut pending_replies,
                         &mut owner_dm_cache,
                         &mut non_owner_dm_guard,
+                        &mut latest_dm_inbound_ts,
                         Instant::now(),
                     );
                     IdleAction::Continue
@@ -3352,6 +3407,7 @@ fn run_bridge(
                         &mut pending_replies,
                         Some(&context_cache),
                         Some(&bot_user_id),
+                        Some(&latest_dm_inbound_ts),
                     );
                     flush_progress_says(
                         state,
@@ -3426,6 +3482,16 @@ fn run_bridge(
                         &mut pushed_skills,
                         &mut owner_dm_cache,
                         &mut skills_backoff,
+                    );
+                    sync_evolve_proposals(
+                        state,
+                        paths,
+                        api,
+                        &tokens.bot_token,
+                        &active_cfg,
+                        &mut pushed_evolves,
+                        &mut owner_dm_cache,
+                        &mut evolve_backoff,
                     );
                     sync_step_up_requests(
                         state,
@@ -3504,14 +3570,14 @@ fn run_bridge(
                 let clean = socket::strip_ws_query_strings(&reason);
                 log_daemon(paths, &format!("socket closed: {clean}"));
                 update_bridge_error(state, &clean);
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
             }
             Err(err) => {
                 let clean = socket::strip_ws_query_strings(&err);
                 log_daemon(paths, &format!("socket connect error: {clean}"));
                 update_bridge_error(state, &clean);
-                sleep_interruptible(stop, backoff);
+                sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
             }
         }
@@ -3631,6 +3697,7 @@ fn handle_socket_frame_with_skills(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn handle_socket_frame_with_dm_guard(
     state: &Path,
@@ -3650,6 +3717,55 @@ fn handle_socket_frame_with_dm_guard(
     pending_replies: &mut HashMap<String, PendingReply>,
     owner_dm_cache: &mut Option<(String, String)>,
     non_owner_dm_guard: &mut NonOwnerDmGuard,
+    now: Instant,
+) {
+    let mut pushed_evolves = HashMap::new();
+    let mut latest_dm_inbound_ts = HashMap::new();
+    handle_socket_frame_full(
+        state,
+        paths,
+        api,
+        bot_token,
+        cfg,
+        bot_user_id,
+        team_id,
+        frame,
+        dedup,
+        active_threads,
+        context_cache,
+        burst_state,
+        pushed_asks,
+        pushed_skills,
+        &mut pushed_evolves,
+        pending_replies,
+        owner_dm_cache,
+        non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_socket_frame_full(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    bot_user_id: &str,
+    team_id: &str,
+    frame: SocketFrame,
+    dedup: &mut EventDedup,
+    active_threads: &mut ActiveThreadTracker,
+    context_cache: &mut WorkspaceContextCache,
+    burst_state: &mut BurstState,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    owner_dm_cache: &mut Option<(String, String)>,
+    non_owner_dm_guard: &mut NonOwnerDmGuard,
+    latest_dm_inbound_ts: &mut HashMap<String, String>,
     now: Instant,
 ) {
     // Bounded TTL `envelope_id` deduplication across BOTH `EventsApi` and `Interactive`
@@ -3688,6 +3804,19 @@ fn handle_socket_frame_with_dm_guard(
                     event,
                     is_ext_shared,
                     now,
+                    context_cache,
+                );
+                return;
+            }
+
+            if ev_type == "member_left_channel" {
+                handle_member_left_channel_event(
+                    state,
+                    paths,
+                    cfg,
+                    bot_user_id,
+                    event,
+                    is_ext_shared,
                     context_cache,
                 );
                 return;
@@ -3835,6 +3964,22 @@ fn handle_socket_frame_with_dm_guard(
                     event,
                     is_ext_shared,
                     now,
+                    context_cache,
+                );
+                return;
+            }
+
+            // Bot/member leave notification delivered via `message.channels` / `message.groups`.
+            if ev_type == "message"
+                && matches!(subtype.as_deref(), Some("channel_leave" | "group_leave"))
+            {
+                handle_member_left_channel_event(
+                    state,
+                    paths,
+                    cfg,
+                    bot_user_id,
+                    event,
+                    is_ext_shared,
                     context_cache,
                 );
                 return;
@@ -4000,7 +4145,7 @@ fn handle_socket_frame_with_dm_guard(
                                         api,
                                         bot_token,
                                         &channel_id,
-                                        3,
+                                        context::DEFAULT_CHANNEL_MEMBERS_MAX_PAGES,
                                     );
                                     if !fetched.is_empty() {
                                         meta.member_ids = fetched;
@@ -4050,6 +4195,14 @@ fn handle_socket_frame_with_dm_guard(
             if !dedup.check_and_insert(&channel_id, &dedup_ts, now) {
                 return;
             }
+
+            let is_owner_top_level_dm = inbound.channel_kind == ChannelKind::Dm
+                && from_owner
+                && inbound
+                    .thread_ts
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|t| t.is_empty() || t == ts.as_str());
 
             let content_event = if is_edited_rerun {
                 event.get("message").unwrap_or(event)
@@ -4112,6 +4265,9 @@ fn handle_socket_frame_with_dm_guard(
             // or burst buffering: fast-path Daemon commands reply in <200ms, orchestration
             // commands dispatch immediately with Plane B DM-redirect privacy guard.
             if let Some(pcmd) = PercentCommand::parse(&clean_text) {
+                if is_owner_top_level_dm {
+                    record_latest_dm_inbound_ts(latest_dm_inbound_ts, &channel_id, &ts);
+                }
                 if inbound.channel_kind == ChannelKind::Dm
                     && from_owner
                     && !matches!(pcmd, PercentCommand::Stop)
@@ -4299,6 +4455,9 @@ fn handle_socket_frame_with_dm_guard(
                     .extend(inbound_files);
             }
             if outcome.opened_bucket {
+                if is_owner_top_level_dm {
+                    record_latest_dm_inbound_ts(latest_dm_inbound_ts, &channel_id, &ts);
+                }
                 let (eyes_attached, status_active) = acknowledge_inbound(
                     paths,
                     api,
@@ -4354,6 +4513,19 @@ fn handle_socket_frame_with_dm_guard(
                     );
                     return;
                 }
+            }
+
+            if let Some(evolve_action) = blockkit::parse_evolve_interaction(&payload) {
+                handle_evolve_interaction(
+                    state,
+                    paths,
+                    api,
+                    bot_token,
+                    cfg,
+                    evolve_action,
+                    pushed_evolves,
+                );
+                return;
             }
 
             if let Some(step_up_action) = blockkit::parse_step_up_interaction(&payload) {
@@ -4509,7 +4681,12 @@ fn handle_bot_joined_channel(
             ..Default::default()
         });
     refreshed.is_member = Some(true);
-    let members = context::fetch_channel_members_bounded(api, bot_token, channel_id, 3);
+    let members = context::fetch_channel_members_bounded(
+        api,
+        bot_token,
+        channel_id,
+        context::DEFAULT_CHANNEL_MEMBERS_MAX_PAGES,
+    );
     if !members.is_empty() {
         refreshed.member_ids = members;
     }
@@ -4543,6 +4720,55 @@ fn handle_bot_joined_channel(
                 &format!("failed to post join intro in {channel_id}: {e}"),
             );
         }
+    }
+}
+
+fn handle_member_left_channel_event(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    bot_user_id: &str,
+    event: &Value,
+    is_ext_shared: bool,
+    context_cache: &mut WorkspaceContextCache,
+) {
+    if is_ext_shared {
+        return;
+    }
+    let channel_id = event
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !is_valid_slack_home_channel_id(channel_id) {
+        return;
+    }
+    let user_id = event
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if user_id.is_empty() {
+        return;
+    }
+    let is_bot = !bot_user_id.is_empty() && user_id == bot_user_id;
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|owner| !owner.is_empty() && owner == user_id);
+    let moss_home = moss::home_dir(state);
+    let brain = moss_core::brain::Brain::open(&moss_home).ok();
+    context_cache.handle_member_left_channel(brain.as_ref(), channel_id, user_id, is_bot, is_owner);
+    if is_bot || is_owner {
+        log_daemon(
+            paths,
+            &format!(
+                "channel {channel_id} marked inactive after {} left",
+                if is_bot { "bot" } else { "owner" }
+            ),
+        );
     }
 }
 
@@ -6809,19 +7035,20 @@ fn handle_percent_command(
             )
         }
         PercentCommand::Learn(ref rule) => {
-            if rule.trim().is_empty() {
-                post_here(tr!(
-                    "Usage: `%learn <preference or durable rule>`",
-                    "用法：`%learn <要沉淀的长期偏好或工作规矩>`"
-                ));
-                return;
+            let trimmed = rule.trim();
+            if trimmed.is_empty() {
+                (
+                    "%learn".to_string(),
+                    "[Slack %learn 复盘进化]\nOwner 触发了无参 `%learn` 回顾复盘：请回顾最近 5–10 轮对话与近期的纠正、报错或偏好反馈，提炼最值得长期固化的一条改进，按类型路由后**先写草稿到 `drafts/`，再发起 1-Tap 进化提案卡片让 Owner 确认**（严禁未经确认直接覆盖 `USER.md` / `SOUL.md` / `skill-overrides/`）：\n- 长期偏好 / 沟通风格 → 写完整草稿至 `drafts/user.md`（总长 ≤1375 字符），执行 `cc-moss moss evolve propose --target user --summary \"...\" --from drafts/user.md`；\n- 人设 / 语气 / 原则 → 写至 `drafts/soul.md`（总长 ≤1500 字符），执行 `cc-moss moss evolve propose --target soul --summary \"...\" --from drafts/soul.md`；\n- 内置技能微调（热叠加） → 写至 `drafts/override.md`，执行 `cc-moss moss evolve propose --target override:<skill> --summary \"...\" --from drafts/override.md`；\n- 长期项目事实 / 架构结论 → 写至 `drafts/memory.md`，执行 `cc-moss moss evolve propose --target memory --summary \"...\" --from drafts/memory.md`；\n- 属于 `cc-moss` 本体代码/能力缺口 → 写至 `drafts/upgrade-idea.md`，执行 `cc-moss moss evolve propose --target upgrade --summary \"...\" --from drafts/upgrade-idea.md`（如有对应开发会话可附 `--dev-session <name>`，如需临时止血可附 `--overlay-builtin <skill> --overlay-from drafts/overlay.md`）；\n- 可复用操作手册 / SOP → 执行 `cc-moss moss skill propose` 提议沉淀为技能。\n完成后用 1–2 句话告诉 Owner 已生成进化提案卡片，等待一键确认。".to_string(),
+                )
+            } else {
+                (
+                    format!("%learn {trimmed}"),
+                    format!(
+                        "[Slack %learn 长期偏好与进化沉淀]\nOwner 要求记住以下规则或复盘改进（如表述较简短请结合最近 5–10 轮上下文补全细节）。请先判断归属类型，**将完整草稿写入 `drafts/` 后通过 `cc-moss moss evolve propose` 发起 1-Tap 确认卡片**（严禁未经确认直接覆写 `USER.md` / `SOUL.md` / `skill-overrides/`）：\n- 偏好 / 沟通风格 / 协作边界 → 精炼写入 `drafts/user.md`（总长 ≤1375 字符），执行 `cc-moss moss evolve propose --target user --summary \"...\" --from drafts/user.md`；\n- 人设 / 语气 / 原则 → 写入 `drafts/soul.md`（总长 ≤1500 字符），执行 `cc-moss moss evolve propose --target soul --summary \"...\" --from drafts/soul.md`；\n- 内置技能微调（热叠加） → 写入 `drafts/override.md`，执行 `cc-moss moss evolve propose --target override:<skill> --summary \"...\" --from drafts/override.md`；\n- 长期项目事实 / 架构结论 / 环境约束 → 写入 `drafts/memory.md`，执行 `cc-moss moss evolve propose --target memory --summary \"...\" --from drafts/memory.md`；\n- `cc-moss` 本体代码/能力缺口 → 写入 `drafts/upgrade-idea.md`，执行 `cc-moss moss evolve propose --target upgrade --summary \"...\" --from drafts/upgrade-idea.md`；\n- 可复用流程 / SOP / 操作清单 → 执行 `cc-moss moss skill propose` 提议沉淀为技能。\n\n内容：{trimmed}"
+                    ),
+                )
             }
-            (
-                format!("%learn {rule}"),
-                format!(
-                    "[Slack %learn 长期偏好沉淀]\nOwner 明确要求记住以下长期偏好/规矩，请按内容类型路由并去重沉淀，完成后简短确认已记住：\n- 偏好 / 沟通风格 / 协作边界 → 精炼写入 `drafts/user.md`（总长 ≤1375 字符），再执行 `cc-moss moss profile user --from drafts/user.md` 生效；\n- 长期项目事实 / 架构结论 / 环境约束 → 执行 `cc-moss moss brain curated --target memory` 写入精选记忆；\n- 可复用流程 / SOP / 操作清单 → 执行 `cc-moss moss skill propose` 提议沉淀为技能。\n\n内容：{rule}"
-                ),
-            )
         }
         PercentCommand::New(ref spec) => {
             if spec.trim().is_empty() {
@@ -7137,7 +7364,7 @@ fn flush_due_bursts(
     let due = burst_state.buffer.drain_due(now);
     for flushed in due {
         let ind = burst_state.indicators.remove(&flushed.key);
-        let burst_files = burst_state.files.remove(&flushed.key).unwrap_or_default();
+        let mut burst_files = burst_state.files.remove(&flushed.key).unwrap_or_default();
         let source_ts = ind
             .as_ref()
             .map(|i| i.source_ts.clone())
@@ -7223,7 +7450,15 @@ fn flush_due_bursts(
         let attachments = if burst_files.is_empty() {
             Vec::new()
         } else {
-            download_inbound_attachments(state, &worker_home, paths, api, bot_token, &burst_files)
+            download_inbound_attachments(
+                state,
+                &worker_home,
+                paths,
+                api,
+                bot_token,
+                &mut burst_files,
+                Some(context_cache),
+            )
         };
         let prompt_body = flushed.merged_text;
 
@@ -7990,9 +8225,10 @@ fn flush_moss_replies(
     bot_token: &str,
     pending_replies: &mut HashMap<String, PendingReply>,
 ) {
-    flush_moss_replies_with_context(paths, api, bot_token, pending_replies, None, None);
+    flush_moss_replies_with_context(paths, api, bot_token, pending_replies, None, None, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_moss_replies_with_context(
     paths: &Paths,
     api: &dyn SlackApi,
@@ -8000,6 +8236,7 @@ fn flush_moss_replies_with_context(
     pending_replies: &mut HashMap<String, PendingReply>,
     context_cache: Option<&WorkspaceContextCache>,
     bot_user_id: Option<&str>,
+    latest_dm_inbound_ts: Option<&HashMap<String, String>>,
 ) {
     if pending_replies.is_empty() {
         return;
@@ -8149,36 +8386,60 @@ fn flush_moss_replies_with_context(
                     } else {
                         text
                     };
-                    // Apply explicit `[[quote:<ts>]]` / `[[quote]]` (scoped to same channel).
+                    // Apply explicit `[[quote:<ts>]]` / `[[quote]]` (scoped to same channel),
+                    // or automatically quote the trigger message when an Owner top-level DM
+                    // reply arrives out-of-order (strictly older than the latest inbound DM ts).
                     if post_channel == target.channel && !outbound_text.trim().is_empty() {
-                        if let Some(ref raw_qts) = directives.quote_ts {
-                            let effective_qts = if raw_qts.trim().is_empty() {
-                                target.source_ts.as_deref().filter(|s| !s.trim().is_empty())
-                            } else {
-                                Some(raw_qts.trim())
-                            };
-                            if let Some(qts) = effective_qts {
-                                let fallback_src = target
+                        let effective_qts: Option<&str> =
+                            if let Some(ref raw_qts) = directives.quote_ts {
+                                if raw_qts.trim().is_empty() {
+                                    target.source_ts.as_deref().filter(|s| !s.trim().is_empty())
+                                } else {
+                                    Some(raw_qts.trim())
+                                }
+                            } else if is_owner_dm && target.top_level_dm && post_thread.is_none() {
+                                let src_ts = target
                                     .source_ts
                                     .as_deref()
-                                    .filter(|src| *src == qts)
-                                    .and_then(|_| {
-                                        lines
-                                            .iter()
-                                            .rev()
-                                            .find(|l| l.state.is_none() && l.id == *msg_id)
-                                            .and_then(|l| l.text.as_deref())
-                                    });
-                                if let Some(prefix) = build_quote_prefix(
-                                    api,
-                                    bot_token,
-                                    &post_channel,
-                                    qts,
-                                    fallback_src,
-                                    zh,
-                                ) {
-                                    outbound_text = format!("{prefix}\n\n{outbound_text}");
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let latest_ts = latest_dm_inbound_ts
+                                    .and_then(|m| m.get(&post_channel))
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                match (src_ts, latest_ts) {
+                                    (Some(src), Some(latest))
+                                        if ts_sort_tuple(src) < ts_sort_tuple(latest) =>
+                                    {
+                                        Some(src)
+                                    }
+                                    _ => None,
                                 }
+                            } else {
+                                None
+                            };
+                        if let Some(qts) = effective_qts {
+                            let fallback_src = target
+                                .source_ts
+                                .as_deref()
+                                .filter(|src| *src == qts)
+                                .and_then(|_| {
+                                    lines
+                                        .iter()
+                                        .rev()
+                                        .find(|l| l.state.is_none() && l.id == *msg_id)
+                                        .and_then(|l| l.text.as_deref())
+                                });
+                            if let Some(prefix) = build_quote_prefix(
+                                api,
+                                bot_token,
+                                &post_channel,
+                                qts,
+                                fallback_src,
+                                zh,
+                            ) {
+                                outbound_text = format!("{prefix}\n\n{outbound_text}");
                             }
                         }
                     }
@@ -8784,70 +9045,122 @@ fn flush_progress_says(
                 retries.remove(&retry_key);
             };
 
-            if routing::validate_channel_id(&item.channel_id).is_err() {
-                log_daemon(
+            let auto_owner_dm =
+                is_owner_main && item.route_owner_dm && item.channel_id.trim().is_empty();
+            let (effective_channel, is_owner_dm) = if auto_owner_dm {
+                if !cfg.slack.enabled
+                    || !cfg
+                        .slack
+                        .owner_user_id
+                        .as_deref()
+                        .is_some_and(is_valid_slack_user_id)
+                {
+                    log_daemon(
+                        paths,
+                        &format!(
+                            "dropped route_owner_dm progress-say {} (Slack disabled or invalid owner_user_id)",
+                            item.id
+                        ),
+                    );
+                    drop_item(retries);
+                    continue;
+                }
+                match resolve_owner_dm_channel_res(
                     paths,
-                    &format!(
-                        "dropped progress-say with invalid channel_id `{}`",
-                        redact_text(&item.channel_id)
-                    ),
+                    api,
+                    bot_token,
+                    cfg,
+                    owner_dm_cache,
+                    "owner-dm callback",
+                ) {
+                    Ok(Some(dm_ch)) => (dm_ch, true),
+                    Ok(None) => {
+                        drop_item(retries);
+                        continue;
+                    }
+                    Err(_) => {
+                        let entry = retries.entry(retry_key.clone()).or_default();
+                        entry.attempts = entry.attempts.saturating_add(1);
+                        let expired =
+                            now_epoch.saturating_sub(item.created_at_ms) > PROGRESS_SAY_MAX_AGE_MS;
+                        if entry.attempts >= PROGRESS_SAY_MAX_RETRIES || expired {
+                            log_daemon(
+                                paths,
+                                &format!(
+                                    "dropping route_owner_dm progress-say {} after DM resolve limit/expiry",
+                                    item.id
+                                ),
+                            );
+                            drop_item(retries);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                if routing::validate_channel_id(&item.channel_id).is_err() {
+                    log_daemon(
+                        paths,
+                        &format!(
+                            "dropped progress-say with invalid channel_id `{}`",
+                            redact_text(&item.channel_id)
+                        ),
+                    );
+                    drop_item(retries);
+                    continue;
+                }
+                let (verdict, is_dm) = authorize_progress_say_target(
+                    is_owner_main,
+                    bound_cid.as_deref(),
+                    &item.channel_id,
+                    cfg,
+                    api,
+                    bot_token,
+                    owner_dm_cache,
+                    paths,
                 );
-                drop_item(retries);
-                continue;
-            }
+                match verdict {
+                    OutboxAuthVerdict::Allowed => (item.channel_id.clone(), is_dm),
+                    OutboxAuthVerdict::Rejected(reason) => {
+                        log_daemon(
+                            paths,
+                            &format!(
+                                "dropped unauthorized progress-say from {plane_key} targeting {}: {reason}",
+                                item.channel_id
+                            ),
+                        );
+                        drop_item(retries);
+                        continue;
+                    }
+                    OutboxAuthVerdict::Defer | OutboxAuthVerdict::DeferRateLimited(_) => {
+                        let entry = retries.entry(retry_key.clone()).or_default();
+                        entry.attempts = entry.attempts.saturating_add(1);
+                        let expired =
+                            now_epoch.saturating_sub(item.created_at_ms) > PROGRESS_SAY_MAX_AGE_MS;
+                        if entry.attempts >= PROGRESS_SAY_MAX_RETRIES || expired {
+                            log_daemon(
+                                paths,
+                                &format!(
+                                    "dropping progress-say {} after deferred auth limit/expiry",
+                                    item.id
+                                ),
+                            );
+                            drop_item(retries);
+                        }
+                        continue;
+                    }
+                }
+            };
             let trimmed_thread = item.thread_ts.trim();
             if !trimmed_thread.is_empty() && routing::validate_thread_ts(trimmed_thread).is_err() {
                 log_daemon(
                     paths,
                     &format!(
                         "dropped progress-say for {} with invalid thread_ts",
-                        item.channel_id
+                        effective_channel
                     ),
                 );
                 drop_item(retries);
                 continue;
-            }
-
-            let (verdict, is_owner_dm) = authorize_progress_say_target(
-                is_owner_main,
-                bound_cid.as_deref(),
-                &item.channel_id,
-                cfg,
-                api,
-                bot_token,
-                owner_dm_cache,
-                paths,
-            );
-            match verdict {
-                OutboxAuthVerdict::Allowed => {}
-                OutboxAuthVerdict::Rejected(reason) => {
-                    log_daemon(
-                        paths,
-                        &format!(
-                            "dropped unauthorized progress-say from {plane_key} targeting {}: {reason}",
-                            item.channel_id
-                        ),
-                    );
-                    drop_item(retries);
-                    continue;
-                }
-                OutboxAuthVerdict::Defer | OutboxAuthVerdict::DeferRateLimited(_) => {
-                    let entry = retries.entry(retry_key.clone()).or_default();
-                    entry.attempts = entry.attempts.saturating_add(1);
-                    let expired =
-                        now_epoch.saturating_sub(item.created_at_ms) > PROGRESS_SAY_MAX_AGE_MS;
-                    if entry.attempts >= PROGRESS_SAY_MAX_RETRIES || expired {
-                        log_daemon(
-                            paths,
-                            &format!(
-                                "dropping progress-say {} after deferred auth limit/expiry",
-                                item.id
-                            ),
-                        );
-                        drop_item(retries);
-                    }
-                    continue;
-                }
             }
 
             // Plane A taint containment: while OwnerMain is tainted, non-delegation
@@ -8855,16 +9168,17 @@ fn flush_progress_says(
             // (blocking prompt-injected cross-channel exfiltration via `--channel <OTHER>`).
             if is_owner_main
                 && !item.is_delegation
+                && !auto_owner_dm
                 && is_turn_tainted_for_plane(state, OWNER_MAIN_PLANE)
             {
                 let active_matches = progress::read_active_target(&home)
-                    .is_some_and(|t| t.channel_id == item.channel_id);
+                    .is_some_and(|t| t.channel_id == effective_channel);
                 if !active_matches {
                     log_daemon(
                         paths,
                         &format!(
                             "blocked tainted Plane A progress-say targeting cross-channel {}",
-                            item.channel_id
+                            effective_channel
                         ),
                     );
                     drop_item(retries);
@@ -8873,7 +9187,7 @@ fn flush_progress_says(
             }
 
             let sanitized = policy::sanitize_outbound(&item.text);
-            let sanitized = if !is_owner_main || !item.channel_id.starts_with('D') {
+            let sanitized = if !is_owner_main || !effective_channel.starts_with('D') {
                 policy::scrub_channel_leakage(&sanitized)
             } else {
                 sanitized
@@ -8882,7 +9196,7 @@ fn flush_progress_says(
                 .chars()
                 .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
                 .collect();
-            let safe_text = if item.is_delegation {
+            let safe_text = if item.is_delegation || auto_owner_dm {
                 clean.trim().to_string()
             } else {
                 clean
@@ -8899,7 +9213,7 @@ fn flush_progress_says(
             }
 
             let initial_thread = (!trimmed_thread.is_empty()).then(|| trimmed_thread.to_string());
-            let delivery_res: Result<(), SlackApiError> = if item.is_delegation {
+            let delivery_res: Result<(), SlackApiError> = if item.is_delegation || auto_owner_dm {
                 let chunks = format::render_reply_messages(
                     &safe_text,
                     format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
@@ -8918,7 +9232,7 @@ fn flush_progress_says(
                             paths,
                             api,
                             bot_token,
-                            &item.channel_id,
+                            &effective_channel,
                             is_owner_dm,
                             cur_thread.clone(),
                             chunk,
@@ -8943,7 +9257,7 @@ fn flush_progress_says(
                     paths,
                     api,
                     bot_token,
-                    &item.channel_id,
+                    &effective_channel,
                     safe_text,
                     None,
                     initial_thread,
@@ -8953,7 +9267,7 @@ fn flush_progress_says(
                 api.chat_post_message(
                     bot_token,
                     &PostMessageRequest {
-                        channel: item.channel_id.clone(),
+                        channel: effective_channel.clone(),
                         text: safe_text,
                         thread_ts: initial_thread,
                         blocks: None,
@@ -9237,10 +9551,11 @@ fn download_inbound_attachments(
     paths: &Paths,
     api: &dyn SlackApi,
     bot_token: &str,
-    inbound_files: &[InboundSlackFile],
+    inbound_files: &mut [InboundSlackFile],
+    context_cache: Option<&WorkspaceContextCache>,
 ) -> Vec<String> {
     let mut lines = Vec::with_capacity(inbound_files.len());
-    for (idx, file) in inbound_files.iter().enumerate() {
+    for (idx, file) in inbound_files.iter_mut().enumerate() {
         let display_name = files::sanitize_filename(&file.name);
         if idx >= files::MAX_INBOUND_FILES_PER_MESSAGE {
             lines.push(format!(
@@ -9276,29 +9591,74 @@ fn download_inbound_attachments(
         ) {
             Ok(bytes) => {
                 set_file_scopes_ready(state, true);
-                match files::save_inbound_attachment(
-                    worker_home,
-                    &file.id,
-                    &file.name,
+                let is_canvas = files::is_slack_canvas_doc(
+                    file.filetype.as_deref(),
+                    file.mimetype.as_deref(),
                     &bytes,
-                    files::INBOUND_CACHE_MAX_BYTES,
-                ) {
-                    Ok(saved_path) => {
-                        let mime = sanitize_mimetype(file.mimetype.as_deref());
-                        lines.push(format!(
-                            "- {display_name} ({mime}, {} bytes): {}",
-                            bytes.len(),
-                            saved_path.display()
-                        ));
+                );
+                if is_canvas {
+                    let raw_html = String::from_utf8_lossy(&bytes);
+                    let (title, cleaned_md) =
+                        files::clean_slack_canvas_to_markdown(&raw_html, |uid| {
+                            context_cache.and_then(|c| c.resolve_user_display_name(uid))
+                        });
+                    let readable_name = files::readable_canvas_filename(
+                        &file.id,
+                        title.as_deref(),
+                        Some(&file.name),
+                    );
+                    let md_bytes = cleaned_md.as_bytes();
+                    match files::save_inbound_attachment(
+                        worker_home,
+                        &file.id,
+                        &readable_name,
+                        md_bytes,
+                        files::INBOUND_CACHE_MAX_BYTES,
+                    ) {
+                        Ok(saved_path) => {
+                            file.name = readable_name.clone();
+                            file.mimetype = Some("text/markdown".to_string());
+                            lines.push(format!(
+                                "- {readable_name} (text/markdown, {} bytes): {}",
+                                md_bytes.len(),
+                                saved_path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            log_daemon(
+                                paths,
+                                &format!("failed to save cleaned Slack Canvas {}: {e}", file.id),
+                            );
+                            lines.push(format!(
+                                "[Attachment skipped: {readable_name} (save failed)]"
+                            ));
+                        }
                     }
-                    Err(e) => {
-                        log_daemon(
-                            paths,
-                            &format!("failed to save inbound attachment {}: {e}", file.id),
-                        );
-                        lines.push(format!(
-                            "[Attachment skipped: {display_name} (save failed)]"
-                        ));
+                } else {
+                    match files::save_inbound_attachment(
+                        worker_home,
+                        &file.id,
+                        &file.name,
+                        &bytes,
+                        files::INBOUND_CACHE_MAX_BYTES,
+                    ) {
+                        Ok(saved_path) => {
+                            let mime = sanitize_mimetype(file.mimetype.as_deref());
+                            lines.push(format!(
+                                "- {display_name} ({mime}, {} bytes): {}",
+                                bytes.len(),
+                                saved_path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            log_daemon(
+                                paths,
+                                &format!("failed to save inbound attachment {}: {e}", file.id),
+                            );
+                            lines.push(format!(
+                                "[Attachment skipped: {display_name} (save failed)]"
+                            ));
+                        }
                     }
                 }
             }
@@ -12239,6 +12599,429 @@ fn handle_skill_approval_interaction(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sync_evolve_proposals(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    owner_dm_cache: &mut Option<(String, String)>,
+    backoff: &mut RetryBackoff,
+) {
+    if !backoff.is_due(Instant::now()) {
+        return;
+    }
+    let Some(owner_id) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        backoff.reset();
+        return;
+    };
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let mut saw_error: Option<Option<u64>> = None;
+
+    // 1. Update any previously pushed evolution cards that were resolved out-of-band (e.g. via CLI).
+    let mut resolved = Vec::new();
+    for (prop_id, card) in pushed_evolves.iter() {
+        match evolution::load(state, prop_id) {
+            Ok(p) if p.status == EvolveStatus::Pending => {}
+            Ok(p) => {
+                let blocks = blockkit::render_evolve_resolved_blocks(&p, zh);
+                let text = blockkit::evolve_proposal_fallback_text(&p, zh);
+                if let Err(e) = api.chat_update(
+                    bot_token,
+                    &UpdateMessageRequest {
+                        channel: card.channel.clone(),
+                        ts: card.ts.clone(),
+                        text,
+                        blocks: Some(blocks),
+                    },
+                ) {
+                    log_daemon(
+                        paths,
+                        &format!("failed to update resolved evolve card {prop_id}: {e}"),
+                    );
+                    saw_error = Some(rate_limit_retry_after(&e));
+                    if matches!(e, SlackApiError::RateLimited { .. }) {
+                        break;
+                    }
+                }
+                resolved.push(prop_id.clone());
+            }
+            Err(_) => {
+                resolved.push(prop_id.clone());
+            }
+        }
+    }
+    for id in resolved {
+        pushed_evolves.remove(&id);
+    }
+    if let Some(retry_after) = saw_error {
+        backoff.record_failure(Instant::now(), retry_after);
+        return;
+    }
+
+    // 2. Push any newly created Pending evolution proposals to origin_channel/origin_thread_ts
+    //    (defaulting to Owner DM).
+    let Ok(pending) = evolution::list_pending(state) else {
+        backoff.reset();
+        return;
+    };
+    for p in pending {
+        if pushed_evolves.contains_key(&p.id) {
+            continue;
+        }
+        let blocks = blockkit::render_evolve_proposal_blocks(&p, zh);
+        let fallback = blockkit::evolve_proposal_fallback_text(&p, zh);
+        let origin_ch = p
+            .origin_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| routing::validate_channel_id(c).is_ok());
+        let origin_thread = p
+            .origin_thread_ts
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && routing::validate_thread_ts(t).is_ok())
+            .map(str::to_string);
+
+        // Resolve Owner DM once when needed so DM posts always honor Owner DM routing.
+        let owner_dm_ch = if origin_ch.is_none() || origin_ch.is_some_and(|c| c.starts_with('D')) {
+            match owner_dm_cache {
+                Some((cached_owner, ch)) if cached_owner == owner_id => Some(ch.clone()),
+                _ => match api.conversations_open(bot_token, owner_id) {
+                    Ok(resp) => {
+                        *owner_dm_cache = Some((owner_id.to_string(), resp.channel_id.clone()));
+                        Some(resp.channel_id)
+                    }
+                    Err(e) => {
+                        log_daemon(paths, &format!("conversations.open failed for evolve: {e}"));
+                        backoff.record_failure(Instant::now(), rate_limit_retry_after(&e));
+                        return;
+                    }
+                },
+            }
+        } else {
+            None
+        };
+
+        let post_result: Result<(String, String), SlackApiError> = match origin_ch {
+            Some(ch) if owner_dm_ch.as_deref() == Some(ch) => post_to_owner_dm(
+                paths,
+                api,
+                bot_token,
+                ch,
+                fallback,
+                Some(blocks),
+                origin_thread,
+            )
+            .map(|r| (r.response.channel, r.response.ts)),
+            Some(ch) if !ch.starts_with('D') => api
+                .chat_post_message(
+                    bot_token,
+                    &PostMessageRequest {
+                        channel: ch.to_string(),
+                        text: fallback,
+                        thread_ts: origin_thread,
+                        blocks: Some(blocks),
+                    },
+                )
+                .map(|r| (r.channel, r.ts)),
+            _ => {
+                let Some(dm_ch) = owner_dm_ch else {
+                    continue;
+                };
+                post_to_owner_dm(
+                    paths,
+                    api,
+                    bot_token,
+                    &dm_ch,
+                    fallback,
+                    Some(blocks),
+                    origin_thread,
+                )
+                .map(|r| (r.response.channel, r.response.ts))
+            }
+        };
+
+        match post_result {
+            Ok((channel, ts)) => {
+                pushed_evolves.insert(p.id.clone(), PushedEvolveCard { channel, ts });
+            }
+            Err(e) => {
+                log_daemon(
+                    paths,
+                    &format!("failed to push evolve proposal card {}: {e}", p.id),
+                );
+                backoff.record_failure(Instant::now(), rate_limit_retry_after(&e));
+                return;
+            }
+        }
+    }
+    backoff.reset();
+}
+
+/// Dispatch a saved `cc-moss` self-upgrade brief to a bound running dev session (D4).
+fn dispatch_upgrade_idea_to_dev_session(
+    state: &Path,
+    paths: &Paths,
+    dev_session: &str,
+    proposal: &EvolveProposal,
+) -> bool {
+    let target_name = dev_session.trim();
+    if target_name.is_empty() {
+        return false;
+    }
+    let Ok(reg) = Registry::open_read_only(&state.join("registry.db")) else {
+        log_daemon(
+            paths,
+            &format!("upgrade-idea dispatch skipped: cannot open registry for `{target_name}`"),
+        );
+        return false;
+    };
+    let Ok(slots) = reg.slots() else {
+        return false;
+    };
+    let Some(slot) = slots.into_iter().find(|s| {
+        !s.is_moss() && (s.name.as_deref() == Some(target_name) || s.slot_id == target_name)
+    }) else {
+        log_daemon(
+            paths,
+            &format!(
+                "upgrade-idea {} saved, but dev session `{target_name}` was not found",
+                proposal.id
+            ),
+        );
+        return false;
+    };
+    if crate::reconcile::slot_effective_status(&slot) != SlotStatus::Running {
+        log_daemon(
+            paths,
+            &format!(
+                "upgrade-idea {} saved, but dev session `{target_name}` is offline",
+                proposal.id
+            ),
+        );
+        return false;
+    }
+    let idea_path = proposal
+        .upgrade_idea_path
+        .as_deref()
+        .unwrap_or("(saved under upgrade-ideas/)");
+    let brief = format!(
+        "[Moss %learn 自升级建议 · {}]\n摘要：{}\n提案文件：{idea_path}\n\n{}\n",
+        proposal.id,
+        proposal.summary,
+        proposal.draft_content.trim()
+    );
+    match super::send::send_to_slot(state, &slot, &brief) {
+        Ok(()) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "dispatched upgrade-idea {} to running dev session `{target_name}`",
+                    proposal.id
+                ),
+            );
+            true
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "upgrade-idea {} saved, but dispatch to `{target_name}` failed: {}",
+                    proposal.id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_evolve_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: EvolveInteraction,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied evolve proposal action from externally shared channel",
+        );
+        return;
+    }
+    if !policy::authorize_ask_interaction(&cfg.slack, &action.user_id) {
+        log_daemon(paths, "denied evolve proposal action from non-owner user");
+        return;
+    }
+
+    let home = moss::home_dir(state);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let outcome = evolution::apply_verified(
+        state,
+        &home,
+        &action.proposal_id,
+        Some(&action.expected_sha256),
+        action.decision,
+        &action.user_id,
+    );
+
+    match outcome {
+        Ok(decided) => {
+            let mut dispatch_note: Option<String> = None;
+            match decided.status {
+                EvolveStatus::Applied => {
+                    if matches!(
+                        decided.target,
+                        EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. }
+                    ) {
+                        super::moss::propagate_persona_changes(state, &home);
+                        if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                            let _ = brain.reindex();
+                        }
+                    }
+                }
+                EvolveStatus::SavedMemory => {
+                    if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                        let _ = brain.reindex();
+                    }
+                }
+                EvolveStatus::DispatchedUpgrade => {
+                    if let EvolveTarget::UpgradeIdea {
+                        ref dev_session,
+                        ref overlay_builtin,
+                        ref overlay_draft,
+                    } = decided.target
+                    {
+                        if overlay_builtin.is_some() && overlay_draft.is_some() {
+                            super::moss::propagate_persona_changes(state, &home);
+                            if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                                let _ = brain.reindex();
+                            }
+                        }
+                        if let Some(dev_name) = dev_session.as_deref() {
+                            if !dispatch_upgrade_idea_to_dev_session(
+                                state, paths, dev_name, &decided,
+                            ) {
+                                let safe_dev = policy::sanitize_outbound(dev_name);
+                                dispatch_note = Some(if zh {
+                                    format!("⚠️ 开发会话 `{safe_dev}` 当前不在线，升级建议已保留在 `upgrade-ideas/`。")
+                                } else {
+                                    format!("⚠️ Dev session `{safe_dev}` is offline; upgrade idea was saved under `upgrade-ideas/`.")
+                                });
+                            }
+                        }
+                    }
+                }
+                EvolveStatus::SavedUpgradeIdea
+                | EvolveStatus::Discarded
+                | EvolveStatus::Pending => {}
+            }
+
+            let saved = pushed_evolves.remove(&action.proposal_id);
+            let channel = if !action.channel_id.is_empty() {
+                action.channel_id
+            } else {
+                saved
+                    .as_ref()
+                    .map(|c| c.channel.clone())
+                    .unwrap_or_default()
+            };
+            let ts = if !action.message_ts.is_empty() {
+                action.message_ts
+            } else {
+                saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+            };
+            if !channel.is_empty() && !ts.is_empty() {
+                let mut blocks = blockkit::render_evolve_resolved_blocks(&decided, zh);
+                if let Some(note) = dispatch_note {
+                    blocks.push(json!({
+                        "type": "context",
+                        "elements": [{
+                            "type": "mrkdwn",
+                            "text": note
+                        }]
+                    }));
+                }
+                let text = blockkit::evolve_proposal_fallback_text(&decided, zh);
+                if let Err(e) = api.chat_update(
+                    bot_token,
+                    &UpdateMessageRequest {
+                        channel,
+                        ts,
+                        text,
+                        blocks: Some(blocks),
+                    },
+                ) {
+                    log_daemon(
+                        paths,
+                        &format!("failed to update evolve proposal card: {e}"),
+                    );
+                }
+            }
+            log_daemon(
+                paths,
+                &format!(
+                    "evolve proposal {} decided ({:?} -> {:?}) by Owner",
+                    decided.id, action.decision, decided.status
+                ),
+            );
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "evolve proposal {} action failed: {}",
+                    action.proposal_id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(existing) = evolution::load(state, &action.proposal_id) {
+                if existing.status != EvolveStatus::Pending {
+                    let saved = pushed_evolves.remove(&action.proposal_id);
+                    let channel = if !action.channel_id.is_empty() {
+                        action.channel_id
+                    } else {
+                        saved
+                            .as_ref()
+                            .map(|c| c.channel.clone())
+                            .unwrap_or_default()
+                    };
+                    let ts = if !action.message_ts.is_empty() {
+                        action.message_ts
+                    } else {
+                        saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+                    };
+                    if !channel.is_empty() && !ts.is_empty() {
+                        let blocks = blockkit::render_evolve_resolved_blocks(&existing, zh);
+                        let _ = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel,
+                                ts,
+                                text: blockkit::evolve_proposal_fallback_text(&existing, zh),
+                                blocks: Some(blocks),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum StepUpMatch {
     Found(String),
     Ambiguous(Vec<String>),
@@ -12586,11 +13369,10 @@ fn sync_step_up_requests(
     }
 }
 
-/// When the Owner approves a `MossAct` Step-Up card AFTER Moss's original
-/// tainted turn has already ended (so `turn_taint` was cleared or moved on),
-/// wake Moss with a verified Owner-authorized inbox turn so Moss immediately
-/// executes the approved `moss act` without requiring the Owner to paste CLI
-/// commands or send a follow-up message.
+/// Reliably enqueue a high-priority `KIND_STEP_UP_RESUME` inbox turn into OwnerMain
+/// whenever the Owner approves a Step-Up card (EVEN IF the originally blocked turn
+/// is still finishing or already exited), carrying `approved_step_up_digest` and
+/// origin routing so Moss immediately executes the approved action without stalling.
 fn maybe_wake_moss_after_step_up_approval(
     state: &Path,
     paths: &Paths,
@@ -12598,42 +13380,29 @@ fn maybe_wake_moss_after_step_up_approval(
     updated: &StepUpRequest,
     now: i64,
 ) {
-    if !cfg.is_moss_kube_enabled()
-        || updated.action_kind != moss_core::slack::step_up::StepUpActionKind::MossAct
-    {
+    if !cfg.is_moss_kube_enabled() || updated.status != StepUpStatus::Approved {
         return;
     }
     let home = moss::home_dir(state);
-    if !home.join("inbox").is_dir() {
-        return;
-    }
-    let same_turn_still_active =
-        moss_core::slack::step_up::read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.turn_id == updated.turn_id);
-    if same_turn_still_active {
-        return;
-    }
+    let summary = policy::sanitize_outbound(updated.action_summary.trim());
     let text = format!(
-        "[Step-Up 已批准 · {}] Owner 已在 Slack 确认批准操作：{}\n\
-         请立即执行对应 `cc-moss {} --wait` 并向 Owner 简短回执结果。",
-        updated.id, updated.action_summary, updated.action_summary
+        "[Step-Up 已批准 · {}] Owner 已确认批准原轮次 `{}` 中被拦截的操作：{summary}\n\
+         请立即执行该已批准操作（如为 `moss act`，请直接执行对应 `cc-moss {} --wait`），完成后向 Owner 简短汇报结果。",
+        updated.id, updated.turn_id, summary
     );
-    let msg = inbox::Message {
-        schema: 1,
-        id: inbox::new_id(now),
-        at: rfc3339(now),
-        from: "you".to_string(),
-        kind: Some("step-up-approved".to_string()),
+    let msg = inbox::Message::step_up_resume(
+        inbox::new_id(now),
+        rfc3339(now),
         text,
-        ..inbox::Message::default()
-    };
+        updated.origin_channel.clone(),
+        updated.origin_thread_ts.clone(),
+        Some(updated.action_digest.clone()),
+    );
     if let Err(e) = inbox::put(&home, &msg) {
         log_daemon(
             paths,
             &format!(
-                "step-up request {} approved wake-up enqueue failed: {}",
+                "step-up request {} approved auto-resume enqueue failed: {}",
                 updated.id,
                 redact_text(&e.to_string())
             ),
@@ -16821,9 +17590,10 @@ mod tests {
         )
         .unwrap();
 
-        let file = InboundSlackFile {
+        let mut file = InboundSlackFile {
             id: "F0DLTEST1".into(),
             name: "spec.txt".into(),
+            filetype: None,
             mimetype: Some("text/plain".into()),
             size: 11,
             download_url: "https://files.slack.com/files-pri/T0123-F0DLTEST1/spec.txt".into(),
@@ -16840,7 +17610,8 @@ mod tests {
             &paths,
             &api,
             concat!("xox", "b-test-token-12345"),
-            std::slice::from_ref(&file),
+            std::slice::from_mut(&mut file),
+            None,
         );
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("- spec.txt (text/plain, 11 bytes): "));
@@ -16858,7 +17629,8 @@ mod tests {
             &paths,
             &api,
             concat!("xox", "b-test-token-12345"),
-            std::slice::from_ref(&file),
+            std::slice::from_mut(&mut file),
+            None,
         );
         assert_eq!(err_lines.len(), 1);
         assert!(err_lines[0].contains("missing files:read scope"));
@@ -17209,6 +17981,7 @@ mod tests {
                 text: "先查到一半，再核对一下配置。".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17222,6 +17995,7 @@ mod tests {
                 text: "spoofed dm".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17463,6 +18237,7 @@ mod tests {
                 text: "must never be read via symlink".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17489,6 +18264,7 @@ mod tests {
                 text: "exfil to unlisted channel".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17502,6 +18278,7 @@ mod tests {
                 text: "exfil to non-owner dm".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17515,6 +18292,7 @@ mod tests {
                 text: "revoked channel worker".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17566,6 +18344,7 @@ mod tests {
                 text: "secret exfil".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17579,6 +18358,7 @@ mod tests {
                 text: "safe update in same channel".into(),
                 created_at_ms: now_ms(),
                 is_delegation: false,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -17617,6 +18397,7 @@ mod tests {
                 text: long_md,
                 created_at_ms: now_ms(),
                 is_delegation: true,
+                route_owner_dm: false,
             },
         )
         .unwrap();
@@ -20931,6 +21712,7 @@ mod tests {
             &mut pending,
             Some(&cache),
             Some("U0BOTUSER01"),
+            None,
         );
 
         // Both plain trigger reaction and targeted reaction were applied strictly in C01ALLOWED.
@@ -21273,15 +22055,48 @@ mod tests {
         let prompt = &queued[0].1.as_ref().unwrap().text;
         assert!(prompt.contains("drafts/user.md"), "{prompt}");
         assert!(
-            prompt.contains("cc-moss moss profile user --from drafts/user.md"),
+            prompt.contains("cc-moss moss evolve propose --target user"),
             "{prompt}"
         );
         assert!(prompt.contains("1375"), "{prompt}");
         assert!(
-            prompt.contains("cc-moss moss brain curated --target memory"),
+            prompt.contains("cc-moss moss evolve propose --target memory"),
             "{prompt}"
         );
         assert!(prompt.contains("cc-moss moss skill propose"), "{prompt}");
+
+        // Bare `%learn` (empty body) must enqueue a retroactive 5-10 turn review prompt (not a usage error).
+        let bare_inbound = InboundMessage {
+            text: "%learn".into(),
+            ts: "1733010201.000100".into(),
+            ..inbound
+        };
+        handle_percent_command(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "T01",
+            &bare_inbound,
+            "1733010201.000100",
+            true,
+            PercentCommand::Learn(String::new()),
+            Instant::now(),
+            &mut active_threads,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+        );
+        let queued2 = inbox::waiting(&home);
+        assert_eq!(queued2.len(), 2);
+        let bare_prompt = &queued2[1].1.as_ref().unwrap().text;
+        assert!(bare_prompt.contains("5–10"), "{bare_prompt}");
+        assert!(
+            bare_prompt.contains("cc-moss moss evolve propose"),
+            "{bare_prompt}"
+        );
     }
 
     #[test]
@@ -21983,5 +22798,485 @@ mod tests {
                 "failed WS connect must never write connected: true"
             );
         }
+    }
+
+    #[test]
+    fn dm_out_of_order_reply_auto_quotes_older_message_and_skips_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+        let api = MockSlackApi::default();
+        let now = now_ms();
+
+        // Two top-level Owner DM turns: older m-old (ts .100) and newer m-new (ts .200).
+        let mut latest_dm = HashMap::new();
+        record_latest_dm_inbound_ts(&mut latest_dm, "D0OWNERDM01", "1733000100.000100");
+        record_latest_dm_inbound_ts(&mut latest_dm, "D0OWNERDM01", "1733000200.000100");
+        assert_eq!(
+            latest_dm.get("D0OWNERDM01").map(String::as_str),
+            Some("1733000200.000100")
+        );
+
+        let _ = chat::append(
+            &main_home,
+            &chat::Line::message(
+                "m-old",
+                &rfc3339(now),
+                chat::FROM_SLACK_OWNER,
+                "first question about billing",
+            ),
+        );
+        let _ = chat::append(
+            &main_home,
+            &chat::Line {
+                reply_to: Some("m-old".into()),
+                ..chat::Line::message(
+                    "r-old",
+                    &rfc3339(now),
+                    chat::FROM_MOSS,
+                    "Here is the billing answer.",
+                )
+            },
+        );
+        let _ = chat::append(
+            &main_home,
+            &chat::Line::message(
+                "m-new",
+                &rfc3339(now),
+                chat::FROM_SLACK_OWNER,
+                "second question about deploy",
+            ),
+        );
+        let _ = chat::append(
+            &main_home,
+            &chat::Line {
+                reply_to: Some("m-new".into()),
+                ..chat::Line::message("r-new", &rfc3339(now), chat::FROM_MOSS, "Deploy is green.")
+            },
+        );
+
+        let mut pending = HashMap::new();
+        pending.insert(
+            "m-old".into(),
+            PendingReply {
+                worker_home: main_home.clone(),
+                chat_key: ChatKey::new(
+                    "T0123456789",
+                    "D0OWNERDM01",
+                    Some("1733000100.000100".into()),
+                )
+                .unwrap(),
+                origin: TurnOrigin::User,
+                channel: "D0OWNERDM01".into(),
+                thread_ts: "1733000100.000100".into(),
+                top_level_dm: true,
+                source_ts: Some("1733000100.000100".into()),
+                eyes_attached: false,
+                status_active: false,
+                queued_at: Instant::now(),
+                queued_at_ms: now,
+                sla: SlaTracker::new(now),
+            },
+        );
+        pending.insert(
+            "m-new".into(),
+            PendingReply {
+                worker_home: main_home.clone(),
+                chat_key: ChatKey::new(
+                    "T0123456789",
+                    "D0OWNERDM01",
+                    Some("1733000200.000100".into()),
+                )
+                .unwrap(),
+                origin: TurnOrigin::User,
+                channel: "D0OWNERDM01".into(),
+                thread_ts: "1733000200.000100".into(),
+                top_level_dm: true,
+                source_ts: Some("1733000200.000100".into()),
+                eyes_attached: false,
+                status_active: false,
+                queued_at: Instant::now(),
+                queued_at_ms: now,
+                sla: SlaTracker::new(now),
+            },
+        );
+
+        flush_moss_replies_with_context(
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &mut pending,
+            None,
+            None,
+            Some(&latest_dm),
+        );
+
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 2);
+        let old_post = posted
+            .iter()
+            .find(|p| p.text.contains("billing answer"))
+            .expect("old reply posted");
+        assert!(
+            old_post.text.starts_with("> "),
+            "out-of-order older DM reply must auto-quote original message: {}",
+            old_post.text
+        );
+        let new_post = posted
+            .iter()
+            .find(|p| p.text.contains("Deploy is green"))
+            .expect("new reply posted");
+        assert!(
+            !new_post.text.starts_with("> "),
+            "latest DM reply must NOT be auto-quoted: {}",
+            new_post.text
+        );
+    }
+
+    #[test]
+    fn flush_progress_says_auto_routes_owner_dm_callback_via_delegation_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let main_home = moss::home_dir(state);
+        std::fs::create_dir_all(&main_home).unwrap();
+
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let mut owner_dm_cache = None;
+        let mut retries = HashMap::new();
+
+        progress::enqueue_progress_say(
+            &main_home,
+            &progress::ProgressSay {
+                schema: progress::PROGRESS_SCHEMA,
+                id: "p-cb-dm".into(),
+                channel_id: String::new(),
+                thread_ts: String::new(),
+                text: "## Callback Done\n\nSubordinate build succeeded cleanly.".into(),
+                created_at_ms: now_ms(),
+                is_delegation: false,
+                route_owner_dm: true,
+            },
+        )
+        .unwrap();
+
+        flush_progress_says(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut owner_dm_cache,
+            &mut retries,
+        );
+
+        assert!(progress::list_progress_says(&main_home).is_empty());
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].channel, "D0123456789");
+        assert!(posted[0].text.contains("Subordinate build succeeded"));
+        assert!(posted[0].blocks.is_some());
+    }
+
+    #[test]
+    fn step_up_approval_enqueues_step_up_resume_even_while_turn_taint_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let api = MockSlackApi::default();
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        cfg.moss.enabled = true;
+        let now = now_ms();
+
+        // Keep original turn_taint active on OwnerMain to verify resume STILL enqueues.
+        moss_core::slack::step_up::record_turn_taint_for_plane(
+            state,
+            OWNER_MAIN_PLANE,
+            &moss_core::slack::step_up::TurnTaint {
+                turn_id: "turn-live-99".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: now,
+                sources: vec!["slack:attachment".into()],
+            },
+        )
+        .unwrap();
+
+        let req = StepUpStore::create_request(
+            state,
+            "turn-live-99",
+            moss_core::slack::step_up::StepUpActionKind::MossAct,
+            "moss act restart api",
+            r#"{"action":"restart","target":"api"}"#,
+            vec!["slack:attachment".into()],
+            Some("D0OWNERDM01"),
+            Some("1733000500.000100"),
+            now,
+        )
+        .unwrap();
+        StepUpStore::mark_pushed(state, &req.id, "D0OWNERDM01", "1733000500.000200").unwrap();
+
+        let interaction = StepUpInteraction {
+            request_id: req.id.clone(),
+            digest_prefix: req.digest_prefix(),
+            approve: true,
+            user_id: "U0123456789".into(),
+            channel_id: Some("D0OWNERDM01".into()),
+            message_ts: Some("1733000500.000200".into()),
+            is_ext_shared_channel: false,
+        };
+        handle_step_up_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &interaction,
+        );
+
+        let waiting = inbox::waiting(&home);
+        assert_eq!(waiting.len(), 1);
+        let msg = waiting[0].1.as_ref().expect("valid inbox message");
+        assert_eq!(msg.kind.as_deref(), Some(inbox::KIND_STEP_UP_RESUME));
+        assert_eq!(
+            msg.approved_step_up_digest.as_deref(),
+            Some(req.action_digest.as_str())
+        );
+        assert_eq!(msg.target_channel.as_deref(), Some("D0OWNERDM01"));
+        assert_eq!(msg.target_thread_ts.as_deref(), Some("1733000500.000100"));
+        assert!(msg.text.contains(&req.id));
+        assert!(msg.text.contains("moss act restart api"));
+    }
+
+    #[test]
+    fn download_inbound_attachments_cleans_slack_canvas_html_to_readable_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let worker_home = moss::home_dir(state);
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let mut cache = WorkspaceContextCache::new();
+        cache.insert_user(CachedUser {
+            id: "U0ALICE001".into(),
+            username: Some("alice".into()),
+            display_name: Some("Alice".into()),
+            real_name: Some("Alice Smith".into()),
+            title: None,
+            timezone: None,
+            avatar_url: None,
+        });
+
+        let canvas_html = r#"<div class="quip-canvas-content"><h1>Weekly Sync Notes</h1><p>Owner: <control><a>@U0ALICE001</a></control></p><ul><li>Ship Wave 2</li></ul></div>"#;
+        api.download_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(canvas_html.as_bytes().to_vec()));
+
+        let mut files_vec = vec![InboundSlackFile {
+            id: "F0CANVAS99".into(),
+            name: "attachment.bin".into(),
+            filetype: Some("quip".into()),
+            mimetype: Some("application/vnd.slack-docs".into()),
+            size: canvas_html.len() as u64,
+            download_url: "https://files.slack.com/files-pri/T0123-F0CANVAS99/download".into(),
+        }];
+
+        let lines = download_inbound_attachments(
+            state,
+            &worker_home,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &mut files_vec,
+            Some(&cache),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("F0CANVAS99-Weekly Sync Notes.md"),
+            "unexpected attachment line: {}",
+            lines[0]
+        );
+        assert!(lines[0].contains("text/markdown"), "{}", lines[0]);
+        assert_eq!(files_vec[0].name, "F0CANVAS99-Weekly Sync Notes.md");
+        assert_eq!(files_vec[0].mimetype.as_deref(), Some("text/markdown"));
+
+        let saved_file = worker_home
+            .join(files::MEDIA_INBOX_DIR)
+            .join("F0CANVAS99-Weekly Sync Notes.md");
+        assert!(saved_file.is_file(), "expected {}", saved_file.display());
+        let saved_md = std::fs::read_to_string(&saved_file).unwrap();
+        assert!(saved_md.contains("# Weekly Sync Notes"), "{saved_md}");
+        assert!(saved_md.contains("@Alice"), "{saved_md}");
+        assert!(saved_md.contains("- Ship Wave 2"), "{saved_md}");
+        assert!(!saved_md.contains("<div"), "{saved_md}");
+    }
+
+    #[test]
+    fn evolve_proposal_sync_and_1tap_interaction_applies_memory_and_d4_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+
+        // 1. Create a pending USER.md proposal and sync it to Owner DM.
+        let prop = evolution::propose(
+            state,
+            &home,
+            EvolveTarget::User,
+            "Always keep summaries under 5 lines",
+            "# User Preferences\n- Always keep summaries under 5 lines.\n",
+            Some("Keep summaries short"),
+            Some("D0123456789"),
+            None,
+        )
+        .unwrap();
+        let mut pushed_evolves = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0123456789".to_string()));
+        let mut backoff = RetryBackoff::default();
+        sync_evolve_proposals(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut pushed_evolves,
+            &mut owner_dm_cache,
+            &mut backoff,
+        );
+        assert_eq!(pushed_evolves.len(), 1);
+        let posted = api.posted.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1);
+        let actions = posted[0]
+            .blocks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "actions")
+            .unwrap()["elements"]
+            .as_array()
+            .unwrap();
+        let apply_action_id = actions[0]["action_id"].as_str().unwrap().to_string();
+        let apply_value = actions[0]["value"].as_str().unwrap().to_string();
+
+        // 2. Non-owner click fails closed.
+        let non_owner_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0222222222" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": pushed_evolves[&prop.id].ts },
+            "actions": [{ "action_id": apply_action_id, "value": apply_value }]
+        });
+        let non_owner_act = blockkit::parse_evolve_interaction(&non_owner_payload).unwrap();
+        handle_evolve_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            non_owner_act,
+            &mut pushed_evolves,
+        );
+        assert_eq!(
+            evolution::load(state, &prop.id).unwrap().status,
+            EvolveStatus::Pending
+        );
+
+        // 3. Owner Apply click writes USER.md, updates card in place with read-only receipt.
+        let owner_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": pushed_evolves[&prop.id].ts },
+            "actions": [{ "action_id": apply_action_id, "value": apply_value }]
+        });
+        let owner_act = blockkit::parse_evolve_interaction(&owner_payload).unwrap();
+        handle_evolve_interaction(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            owner_act,
+            &mut pushed_evolves,
+        );
+        assert_eq!(
+            evolution::load(state, &prop.id).unwrap().status,
+            EvolveStatus::Applied
+        );
+        assert!(std::fs::read_to_string(home.join("USER.md"))
+            .unwrap()
+            .contains("Always keep summaries under 5 lines"));
+        assert!(pushed_evolves.is_empty());
+        assert_eq!(api.updated.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn member_left_channel_evicts_user_and_marks_channel_inactive_for_bot_or_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+
+        let brain = moss_core::brain::Brain::open(&home).unwrap();
+        brain
+            .upsert_channel_meta(&moss_core::brain::ChannelMeta {
+                channel_id: "C0123456789".into(),
+                name: "eng".into(),
+                is_member: Some(true),
+                member_ids: vec![
+                    "U0123456789".into(),
+                    "U0222222222".into(),
+                    "U0BOT12345".into(),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cache = WorkspaceContextCache::new();
+        cache.mark_thread_backfilled("C0123456789", "1733000001.000100");
+
+        // Regular member leaves -> evicted from member_ids, bot stays member.
+        handle_member_left_channel_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOT12345",
+            &json!({"type": "member_left_channel", "channel": "C0123456789", "user": "U0222222222"}),
+            false,
+            &mut cache,
+        );
+        let meta1 = brain
+            .get_channel_meta("C0123456789", &moss_core::brain::CallerScope::OwnerPrivate)
+            .unwrap()
+            .unwrap();
+        assert!(!meta1.member_ids.contains(&"U0222222222".to_string()));
+        assert_eq!(meta1.is_member, Some(true));
+        assert!(cache.has_backfilled_thread("C0123456789", "1733000001.000100"));
+
+        // Bot leaves -> is_member becomes false and backfilled threads are cleared.
+        handle_member_left_channel_event(
+            state,
+            &paths,
+            &cfg,
+            "U0BOT12345",
+            &json!({"type": "member_left_channel", "channel": "C0123456789", "user": "U0BOT12345"}),
+            false,
+            &mut cache,
+        );
+        let meta2 = brain
+            .get_channel_meta("C0123456789", &moss_core::brain::CallerScope::OwnerPrivate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta2.is_member, Some(false));
+        assert!(!cache.has_backfilled_thread("C0123456789", "1733000001.000100"));
     }
 }

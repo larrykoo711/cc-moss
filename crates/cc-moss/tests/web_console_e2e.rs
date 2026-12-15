@@ -1030,9 +1030,9 @@ fn web_skills_exposes_five_state_toolkit_including_missing_and_foreign() {
     assert!(a1["installed_version"].is_null());
     assert_eq!(a1["expected_version"], expected_ver);
 
-    // 2. Sync built-in skills installs both and transitions both to `current`.
-    let sync1 = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
-    assert_eq!(sync1.status, 200, "sync failed: {}", sync1.text());
+    // 2. Runtime reconcile installs built-in skills and transitions both to `current`.
+    let sync1 = tc.authed_mutate("POST", "/api/v1/runtime/reconcile", &cookie, &csrf, None);
+    assert_eq!(sync1.status, 200, "reconcile failed: {}", sync1.text());
 
     let res2 = tc.authed_get("/api/v1/skills", &cookie);
     assert_eq!(res2.status, 200);
@@ -1084,8 +1084,8 @@ fn web_skills_exposes_five_state_toolkit_including_missing_and_foreign() {
     assert_eq!(a3["status_label"], "自定义（保留）");
     assert!(a3["installed_version"].is_null());
 
-    // 4. Re-sync updates outdated claude only; foreign agy stays untouched.
-    let sync2 = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
+    // 4. Reconcile updates outdated claude only; foreign agy stays untouched.
+    let sync2 = tc.authed_mutate("POST", "/api/v1/runtime/reconcile", &cookie, &csrf, None);
     assert_eq!(sync2.status, 200);
     assert_eq!(std::fs::read_to_string(&agy_path).unwrap(), custom_agy);
 
@@ -1211,9 +1211,9 @@ fn web_skills_blocks_symlink_escape_formats_unversioned_outdated_and_abbreviates
         detail.text()
     );
 
-    // Sync updates outdated claude only and never modifies external symlink target.
-    let sync = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
-    assert_eq!(sync.status, 200, "sync failed: {}", sync.text());
+    // Reconcile updates outdated claude only and never modifies external symlink target.
+    let sync = tc.authed_mutate("POST", "/api/v1/runtime/reconcile", &cookie, &csrf, None);
+    assert_eq!(sync.status, 200, "reconcile failed: {}", sync.text());
     assert_eq!(std::fs::read_to_string(&ext_secret).unwrap(), secret_body);
     assert!(std::fs::symlink_metadata(agy_toolkit_dir.join("SKILL.md"))
         .unwrap()
@@ -1332,9 +1332,9 @@ fn web_skills_tracks_skills_json_single_source_third_party_updates_and_drift() {
     tc.start();
     let (cookie, csrf) = tc.authenticate_cookie();
 
-    // Sync built-in toolkit: must install ONLY into ~/.claude/skills (zero copy under ~/.gemini/skills).
-    let sync = tc.authed_mutate("POST", "/api/v1/skills/sync-builtin", &cookie, &csrf, None);
-    assert_eq!(sync.status, 200, "sync failed: {}", sync.text());
+    // Reconcile built-in toolkit: must install ONLY into ~/.claude/skills (zero copy under ~/.gemini/skills).
+    let sync = tc.authed_mutate("POST", "/api/v1/runtime/reconcile", &cookie, &csrf, None);
+    assert_eq!(sync.status, 200, "reconcile failed: {}", sync.text());
     assert!(claude_skills.join("cc-moss-toolkit/SKILL.md").is_file());
     assert!(!gemini_skills.join("cc-moss-toolkit").exists());
 
@@ -2897,4 +2897,62 @@ fn overview_audit_todos_deliverables_and_inbox_upgrades_and_safe_dispatches() {
         count >= 4,
         "expected at least 4 queued dispatches, got {count}"
     );
+}
+
+#[test]
+fn web_skills_builtin_override_reset_snapshots_and_restores_default() {
+    let tc = TestConsole::spawn();
+    let (cookie, csrf) = tc.authenticate_cookie();
+    let home = tc.state().join("moss");
+
+    // 1. Write an L1 built-in skill override for `moss-slack-chat`.
+    moss_core::moss::evolution::write_override(
+        &home,
+        "moss-slack-chat",
+        "# Custom Slack Override\nAlways prefer compact tables.\n",
+    )
+    .unwrap();
+    assert!(moss_core::moss::evolution::read_override(&home, "moss-slack-chat").is_some());
+
+    // 2. Reject unknown built-in skill names with 400.
+    let bad = tc.authed_mutate(
+        "POST",
+        "/api/v1/skills/builtin/unknown-skill/override/reset",
+        &cookie,
+        &csrf,
+        None,
+    );
+    assert_eq!(bad.status, 400);
+
+    // 3. Reset removes active override and archives a snapshot under `.snapshots/`.
+    let res1 = tc.authed_mutate(
+        "POST",
+        "/api/v1/skills/builtin/moss-slack-chat/override/reset",
+        &cookie,
+        &csrf,
+        None,
+    );
+    assert_eq!(res1.status, 200, "override reset failed: {}", res1.text());
+    let j1 = res1.json();
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["reset"], true);
+    assert!(moss_core::moss::evolution::read_override(&home, "moss-slack-chat").is_none());
+
+    let snap_dir = home.join(".snapshots");
+    let has_snap = std::fs::read_dir(&snap_dir).unwrap().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        n.starts_with("OVERRIDE-MOSS-SLACK-CHAT-") && n.ends_with(".md")
+    });
+    assert!(has_snap, "expected override backup snapshot in .snapshots/");
+
+    // 4. Second reset is idempotent (`reset: false`).
+    let res2 = tc.authed_mutate(
+        "POST",
+        "/api/v1/skills/builtin/moss-slack-chat/override/reset",
+        &cookie,
+        &csrf,
+        None,
+    );
+    assert_eq!(res2.status, 200);
+    assert_eq!(res2.json()["reset"], false);
 }

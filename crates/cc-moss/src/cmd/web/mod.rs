@@ -549,44 +549,6 @@ impl WebConsoleSupervisor {
     }
 }
 
-/// Start the daemon's embedded Web Console when `moss-kube` (`moss.enabled && moss.mode == host`)
-/// and `[web] enabled = true` are active.
-/// Never fails or crashes the daemon if the configured port is busy; logs clearly instead.
-#[allow(dead_code)]
-pub fn start_for_daemon(
-    state_dir: PathBuf,
-    cfg_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    log_fn: &dyn Fn(&str),
-) -> Option<WebServerHandle> {
-    let cfg = Config::load_from(&cfg_path).unwrap_or_default();
-    if let Some(reason) = web_disabled_reason(&cfg) {
-        log_fn(&format!("web console disabled ({reason})"));
-        return None;
-    }
-    match spawn_server(state_dir.clone(), cfg_path, cfg.web.port, stop) {
-        Ok(handle) => {
-            log_fn(&format!(
-                "web console listening on http://127.0.0.1:{}",
-                handle.port
-            ));
-            if cfg.web.auto_open {
-                if let Ok(token) = ensure_web_token(&state_dir) {
-                    let url = format!("http://127.0.0.1:{}/auth?token={token}", handle.port);
-                    let _ = open_in_browser(&url);
-                }
-            }
-            Some(handle)
-        }
-        Err(e) => {
-            log_fn(&format!(
-                "error: web console failed to start (daemon continues): {e:#}"
-            ));
-            None
-        }
-    }
-}
-
 fn run_accept_loop(server: Arc<Server>, ctx: Arc<WebContext>, body_read_active: Arc<AtomicUsize>) {
     while !ctx.should_stop() {
         match server.recv_timeout(Duration::from_millis(200)) {
@@ -907,11 +869,8 @@ fn route_api(
             api_audit_skills::handle_audit_dispatch_triage(ctx, body)
         }
 
-        // 06 Skills (Read-Only + Built-in Sync only; ZERO proposal approve/deny routes)
+        // 06 Skills (Read-Only + Override Reset + Upgrade Dispatch; ZERO proposal approve/deny routes)
         (Method::Get, "/api/v1/skills") => api_audit_skills::handle_skills(ctx, query),
-        (Method::Post, "/api/v1/skills/sync-builtin") => {
-            api_audit_skills::handle_skills_sync_builtin(ctx)
-        }
         (Method::Post, "/api/v1/skills/check-updates") => {
             api_audit_skills::handle_skills_check_updates(ctx)
         }
@@ -1020,6 +979,19 @@ fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8])
                 return api_audit_skills::handle_audit_detail(ctx, &id);
             }
             return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+        }
+    }
+
+    // `/api/v1/skills/builtin/:name/override/reset`
+    if let Some(rest) = path.strip_prefix("/api/v1/skills/builtin/") {
+        if let Some(raw_name) = rest.strip_suffix("/override/reset") {
+            if !raw_name.contains('/') && !raw_name.is_empty() {
+                if *method == Method::Post {
+                    let name = percent_decode_path(raw_name);
+                    return api_audit_skills::handle_skill_builtin_override_reset(ctx, &name);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
         }
     }
 
@@ -1333,12 +1305,6 @@ pub(crate) fn read_regular_text_no_follow(path: &Path, max_bytes: usize) -> Opti
     let mut bytes = Vec::new();
     file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// Expose `DaemonPaths` check for tests/callers.
-#[allow(dead_code)]
-pub fn daemon_dir(state_dir: &Path) -> PathBuf {
-    DaemonPaths::new(state_dir).dir
 }
 
 #[cfg(test)]

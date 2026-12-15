@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MossKit
 
@@ -143,3 +144,4 @@ private final class ClickLog: NSView {
         dirtyRect.fill()
     }
 }
+#endif

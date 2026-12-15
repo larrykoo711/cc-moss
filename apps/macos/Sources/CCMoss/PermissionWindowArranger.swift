@@ -81,27 +81,6 @@ enum PermissionWindowArranger {
         NSWorkspace.shared.open(url)
     }
 
-    /// Resizes a window smoothly around its current center point (clamped inside
-    /// the active display's visible frame) for single-window wizard transitions.
-    static func resizeCentered(_ window: NSWindow?, to targetSize: CGSize, animated: Bool = true) {
-        guard let target = resolveMovableWindow(window) else { return }
-        guard let screen = target.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
-        let frame = PermissionWindowLayout.centeredResizeFrame(
-            currentFrame: target.frame,
-            targetSize: targetSize,
-            visibleFrame: screen.visibleFrame
-        )
-        // Ensure NSHostingView's min/max content size constraints never clamp programmatic
-        // single-window transitions (e.g., 500×630 Host Setup → 560×656 Slack Setup).
-        target.contentMinSize = NSSize(width: min(frame.width, 320), height: min(frame.height, 320))
-        target.contentMaxSize = NSSize(width: max(frame.width, 2000), height: max(frame.height, 2000))
-        guard abs(target.frame.width - frame.width) > 0.5
-            || abs(target.frame.height - frame.height) > 0.5
-            || abs(target.frame.origin.x - frame.origin.x) > 1
-            || abs(target.frame.origin.y - frame.origin.y) > 1 else { return }
-        target.setFrame(frame, display: true, animate: animated)
-    }
-
     static func resetDockState() {
         snapTask?.cancel()
         snapTask = nil

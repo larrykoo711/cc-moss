@@ -356,19 +356,20 @@ pub fn build_memory_flush_prompt(zh: bool) -> String {
     }
 }
 
-/// Returns `true` if `raw` is empty, `NO_REPLY`, `[[silent]]`, or a combination thereof
-/// (case-insensitive), meaning zero outbound message should be emitted.
+/// Returns `true` if `raw` is empty, `NO_REPLY` (including backtick/quote/punctuation
+/// variants such as `` `NO_REPLY` ``, `NO_REPLY.`, `no_reply。`), `[[silent]]`, or a
+/// combination thereof (case-insensitive), meaning zero outbound message should be emitted.
 pub fn is_no_reply(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+        || crate::moss::markers::is_bare_no_reply(trimmed)
         || trimmed.eq_ignore_ascii_case("[[silent]]")
     {
         return true;
     }
     let stripped = strip_silent_markers(trimmed);
     let rest = stripped.trim();
-    rest.is_empty() || rest.eq_ignore_ascii_case("NO_REPLY")
+    rest.is_empty() || crate::moss::markers::is_bare_no_reply(rest)
 }
 
 fn strip_silent_markers(raw: &str) -> String {
@@ -879,7 +880,13 @@ mod tests {
         assert!(is_no_reply("[[SILENT]]"));
         assert!(is_no_reply("NO_REPLY [[silent]]"));
         assert!(is_no_reply("[[silent]] NO_REPLY"));
+        assert!(is_no_reply("`NO_REPLY`"));
+        assert!(is_no_reply("NO_REPLY."));
+        assert!(is_no_reply("no_reply。"));
+        assert!(is_no_reply("\"NO_REPLY\"!"));
+        assert!(is_no_reply("[[silent]] `NO_REPLY`。"));
         assert!(!is_no_reply("Saved to journal."));
+        assert!(!is_no_reply("Never reply with NO_REPLY here."));
         assert!(!is_no_reply("[[buttons: Yes]]"));
 
         let policy = MemoryFlushPolicy::new(1_000);

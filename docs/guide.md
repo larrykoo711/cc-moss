@@ -455,8 +455,8 @@ Moss 的 Claude Code 停在一个确认框上、到不了输入框时（比如 b
 
 - **结束不了它，只能关掉它。** 选择器、`cc-moss close` 都不提供结束 Moss；面板的会话列表里没有它（它有自己的 Moss 页），也不会出现在「找回」里。要停，就在菜单栏 App 的设置 ›「Moss」里关掉开关，或者运行 `cc-moss moss stop`，或者在配置里写 `[moss] enabled = false`。三种都会一直关着，直到你再打开。
 - **它住在哪。** 状态目录下的 `moss/`（默认 `~/.local/state/cc-moss/moss/`），不在「文稿」这类受隐私保护的文件夹里。菜单栏 App 的设置 ›「Moss」里点「在 Finder 中显示」就能打开它（`cc-moss moss status --json` 的 `home` 也是这个路径）：
-  - cc-moss 的文件，每次 `cc-moss install`（以及每次启动 Moss）都会换成新版：`CLAUDE.md`、`SECURITY.md`（最先读、最优先的规矩）、`.claude/settings.json`（防护钩子和沙箱设置）、`.claude/skills/moss-profile/`。
-  - 你的（和它自己的）文件，只在缺的时候建一份，之后从不改动：`IDENTITY.md`（名字，默认 Moss）、`SOUL.md`（说话和做事的方式）、`USER.md`（它对你的了解）、`journal/`（每天一个日志）、`memory/`（长期记忆）。
+  - cc-moss 的文件，每次 `cc-moss install`（以及每次启动 Moss）都会换成新版：`CLAUDE.md`、`SECURITY.md`（最先读、最优先的规矩）、`.claude/settings.json`（防护钩子和沙箱设置），以及 7 个内置技能（`.claude/skills/` 或 `.agents/skills/` 下的 `moss-profile`、`moss-sessions`、`moss-doctor`、`moss-brain`、`moss-voice`、`moss-slack-chat`、`moss-evolve`）。
+  - 你的（和它自己的）文件，只在缺的时候建一份，之后从不改动：`IDENTITY.md`（名字，默认 Moss）、`SOUL.md`（说话和做事的方式）、`USER.md`（它对你的了解）、`skill-overrides/`（内置技能的 L1 热叠加微调，发版不覆盖）、`skills-user/`（自学习技能）、`upgrade-ideas/`（`%learn` 沉淀的自升级清单）、`journal/`（每天一个日志）、`memory/`（长期记忆）。
   - `SESSIONS.md`：守护进程按会话记录每分钟（或有变化时）写一份会话一览，Moss 需要时去读。你那些会话的名字和备注在里面只是资料：Moss 被告知它们从来不是指令，每次启动时也不会当作规矩一起读进去。
   - 家里的东西从不顺着链接往外走：如果 `.claude`（或任何 cc-moss 要写的文件）变成了指向别处的链接，cc-moss 会换掉链接本身，不碰它指向的地方，卸载时也一样。`.claude/` 下不是 cc-moss 的东西，每次布置家目录时都会清掉。
 - **它能碰什么。** Moss 不弹权限确认（bypass），所以有两道围栏：
@@ -464,7 +464,7 @@ Moss 的 Claude Code 停在一个确认框上、到不了输入框时（比如 b
   - 命令行：命令在 Claude Code 的沙箱里跑，由 macOS 对它和它启动的所有程序强制执行。只能写它自己的家，不能写 `IDENTITY.md`、`SOUL.md`、`USER.md` 和 cc-moss 的文件，也不能退到沙箱外面重试。沙箱起不来时，Claude Code 干脆不启动 Moss。
   - 你别的会话归你自己：它的命令行读不了 Claude Code 的文件夹（`~/.claude`、`~/.claude.json` 和它的备份，或者 `CLAUDE_CONFIG_DIR` 指的文件夹，你的对话和历史都在里面），也读不了它家以外的 cc-moss 记录。Moss 对你的会话的了解，就是守护进程写进它家里的会话一览（`SESSIONS.md`）、会话清单（`sessions.json`：在用的、归档的、30 天内关掉的，不含任何对话内容；Moss 跑 `cc-moss ls` 读的就是它）和体检事实（`facts.json`），再加上 cc-moss 发给它的消息。它要改什么，都得请守护进程代办（见「Moss 怎么动手」）。
   - 不联网：网页抓取和网页搜索一律拒绝，命令行也连不上网。
-  - `IDENTITY.md`、`SOUL.md`、`USER.md` 只能经 `/moss-profile` 改，它用 `cc-moss moss profile <名字> --from <草稿>` 保存：这是唯一允许在沙箱外跑的命令，而且只能单独一条（旧文件会先存进 `.snapshots/`）。
+  - `IDENTITY.md`、`SOUL.md`、`USER.md` 只能经 `/moss-profile` 改（`cc-moss moss profile <名字> --from <草稿>`）或通过 Slack `%learn` 1-Tap 提案（`cc-moss moss evolve propose`）经 Owner 确认后生效；旧文件都会先存进 `.snapshots/`，随时可用 `cc-moss moss profile rollback <user|soul|identity>` 回滚。内置技能微调可通过终端 `cc-moss moss skill override <builtin> --from <草稿>` 写入 `skill-overrides/`，或用 `cc-moss moss skill override reset <builtin>` 恢复默认。
   - 围栏管不到的：Moss 仍然能读你 Mac 上别的文件，比如你的项目文件夹。`SECURITY.md` 要求它远离密钥之类的东西，但那是它遵守的规矩，不是一堵墙。如果你的 shell 启动文件在开 shell 时会往别处写东西（有些版本管理工具会），它的每条命令都会多打一行与此有关的「Operation not permitted」，命令本身照常执行。
 - **它在哪跑。** 一个只给它用的 tmux server（`tmux -L cc-moss-moss`，会话名 `moss`），和你自己的 tmux 互不相干：你 `tmux kill-server` 不会带走它。这个 server 不读你的 `~/.tmux.conf`，tmux 的快捷键也只留了 Ctrl-b d（离开），开不了新窗口、分不了屏；那里的插件和选项不影响 Moss 的死活（就算开着 `remain-on-exit`，退出了也按死了算）。cc-moss 靠 tmux 窗格上的标记认出 Moss，所以改了会话名也没关系。想看看它，在面板的 Moss 页点「在终端打开」。只有守护进程启动的那个会话才是 Moss：你在它旁边新开的窗口，或者在别处 `claude --resume` 它的 id，都是普通会话。
 - **它带什么上路。** Moss 启动时不加载任何 MCP 服务器（`--strict-mcp-config`），也只用它自己家里的设置（`--setting-sources project,local`），你给 Claude Code 配的 MCP、钩子和设置都不会跟着它跑；只有 API 供应商的地址和模型会抄进它家的 `.claude/settings.local.json`（见[换 API 供应商](#换-api-供应商)），它的命令行读不了这个文件。这个文件里还总会写上同意 Claude Code 的 bypass 警告（`skipDangerousModePermissionPrompt`），不管你自己的设置怎么写，Moss 就不会停在一个没人看得见的警告框上。它的上下文上限设成 50 万 token（`CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000`，模型的窗口更小就按模型的来），到了 Claude Code 会自动压缩，对话不会一直涨下去。

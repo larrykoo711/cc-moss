@@ -1522,6 +1522,10 @@ fn install_updates_managed_moss_files() {
         template("skills/moss-evolve/SKILL.md")
     );
     assert_eq!(
+        h.read(&format!("{home}/.claude/skills/moss-slack-chat/SKILL.md")),
+        template("skills/moss-slack-chat/SKILL.md")
+    );
+    assert_eq!(
         h.read(&format!(
             "{home}/.claude/skills/moss-doctor/references/failure-reasons.md"
         )),

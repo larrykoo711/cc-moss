@@ -49,6 +49,48 @@ const ABORT_MAX_ESCAPES: u8 = 3;
 /// Grace period (15s) to wait for transcript/pane confirmation before releasing
 /// `aborting` (while keeping `turn-taint.json` armed if the backend turn is still open).
 const ABORT_GRACE_MS: i64 = 15_000;
+/// Timeout extension increment while a long-running tool / `moss act` is actively executing.
+const LONG_TURN_EXTEND_STEP: Duration = Duration::from_secs(60);
+/// Hard ceiling for `no_start` / long-turn timeout extensions (5 minutes).
+const LONG_TURN_EXTEND_CEILING: Duration = Duration::from_secs(5 * 60);
+/// Freshness window (60s) for treating `agent-status.json` / `turn-progress.json` as active progress.
+const LONG_TURN_ACTIVE_WINDOW_MS: i64 = 60_000;
+
+/// Extension state tracked alongside the active [`Claim`] so long-running tool turns
+/// (e.g. a 61s `act restart`) extend their deadline instead of cutting off mid-flight.
+#[derive(Debug, Clone)]
+struct ClaimExtState {
+    initial_from: u64,
+    current_timing: Timing,
+    last_screen_hash: Option<u64>,
+}
+
+fn hash_screen_plain(screen: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    inbox::plain(screen).hash(&mut h);
+    h.finish()
+}
+
+fn has_active_act_request(home: &Path) -> bool {
+    let actions_dir = moss_core::moss::act::dir(home);
+    if actions_dir
+        .join(super::act::ACTION_RUNNING_MARKER)
+        .is_file()
+    {
+        return true;
+    }
+    let Ok(dir) = moss_core::moss::dir::Dir::open(home, "actions") else {
+        return false;
+    };
+    dir.files("json")
+        .into_iter()
+        .any(|name| !name.ends_with(".result.json"))
+}
+
+fn is_extendable_timeout_reason(why: &str) -> bool {
+    why == "the message never showed up in Moss's transcript" || why == "no reply from Moss in time"
+}
 
 /// Active out-of-band abort unwind state: keeps `turn-taint.json` armed and
 /// blocks next-message dispatch until the backend turn actually closes/idles.
@@ -181,13 +223,15 @@ struct Compacting {
 /// The longest a `/compact` is waited for.
 const COMPACT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// Metadata tracked for an active `KIND_HEARTBEAT` / `KIND_CRON` / `KIND_DELEGATION` proactive turn.
+/// Metadata tracked for an active `KIND_HEARTBEAT` / `KIND_CRON` / `KIND_DELEGATION` /
+/// `KIND_CALLBACK` / `KIND_STEP_UP_RESUME` turn.
 #[derive(Debug, Clone)]
 struct ProactiveTurnMeta {
     kind: String,
     title: Option<String>,
     target_channel: Option<String>,
     target_thread_ts: Option<String>,
+    route_owner_dm: bool,
 }
 
 /// The conversation with one running Moss.
@@ -196,6 +240,7 @@ pub struct Talk {
     state: PathBuf,
     courier: inbox::Courier,
     claim: Option<(InFlight, Claim)>,
+    claim_ext: Option<ClaimExtState>,
     digest: Digest,
     timing: Timing,
     registry_every: Duration,
@@ -275,6 +320,7 @@ impl Talk {
             state: state.to_path_buf(),
             courier: inbox::Courier::default(),
             claim: None,
+            claim_ext: None,
             digest: Digest::new(window, digest::REPEAT),
             timing,
             registry_every: test_millis("CC_MOSS_MOSS_REGISTRY_MS").unwrap_or(REGISTRY_EVERY),
@@ -326,6 +372,7 @@ impl Talk {
             .or_else(|| self.aborting.take().map(|ab| ab.msg_id))
             .or_else(|| self.active_turn_id.take());
         self.courier.done();
+        self.claim_ext = None;
         self.compacting = None;
         self.aborting = None;
         self.flushed_for_compact = None;
@@ -342,6 +389,7 @@ impl Talk {
         progress::clear(&self.home);
         progress::clear_active_target(&self.home, None);
         progress::clear_agent_status(&self.home, None);
+        progress::clear_turn_plan(&self.home, None);
         self.show_waiting(false);
     }
 
@@ -350,6 +398,9 @@ impl Talk {
     pub fn recover(&self, log: &dyn Fn(&str)) {
         self.mark_legacy_checkups(log);
         progress::clear(&self.home);
+        progress::clear_active_target(&self.home, None);
+        progress::clear_agent_status(&self.home, None);
+        progress::clear_turn_plan(&self.home, None);
         for (id, from) in chat::unanswered_turns(&self.home) {
             let sent = InFlight {
                 id,
@@ -409,11 +460,13 @@ impl Talk {
             )
             .to_string()
         } else {
+            let persona = super::moss::resolve_persona_name(&self.state, &self.home);
             tr!(
-                "Moss got it (its reply could not be read back; see its terminal).",
-                "Moss 收到了（没能取回回复，去终端看）。"
+                format!(
+                    "{persona} is still working on this in the background and will follow up once done."
+                ),
+                format!("{persona} 仍在后台处理中，完成后会同步给你。")
             )
-            .to_string()
         };
         let line = Line {
             reply_to: Some(sent.id.clone()),
@@ -627,7 +680,13 @@ impl Talk {
         let outcomes = self
             .courier
             .step_with_hook(&self.home, pane, turn, now_ms, |msg| {
-                if let Some(sources) = msg.taint_sources.as_ref().filter(|s| !s.is_empty()) {
+                let is_step_up_resume = msg.kind.as_deref() == Some(inbox::KIND_STEP_UP_RESUME);
+                if is_step_up_resume {
+                    // Approved Step-Up resume turn: explicitly clear any lingering plane taint
+                    // so Moss immediately completes the approved action without re-tainting.
+                    let _ = clear_turn_taint_for_plane(state, OWNER_MAIN_PLANE, None);
+                    Ok(())
+                } else if let Some(sources) = msg.taint_sources.as_ref().filter(|s| !s.is_empty()) {
                     let taint = TurnTaint {
                         turn_id: msg.id.clone(),
                         plane: OWNER_MAIN_PLANE.into(),
@@ -681,8 +740,15 @@ impl Talk {
                         Some(
                             kind @ (inbox::KIND_HEARTBEAT
                             | inbox::KIND_CRON
-                            | inbox::KIND_DELEGATION),
+                            | inbox::KIND_DELEGATION
+                            | inbox::KIND_CALLBACK
+                            | inbox::KIND_STEP_UP_RESUME),
                         ) => {
+                            let route_owner_dm = sent.route_owner_dm
+                                || (matches!(
+                                    kind,
+                                    inbox::KIND_CALLBACK | inbox::KIND_STEP_UP_RESUME
+                                ) && sent.target_channel.is_none());
                             self.proactive_turns.insert(
                                 sent.id.clone(),
                                 ProactiveTurnMeta {
@@ -690,6 +756,7 @@ impl Talk {
                                     title: sent.proactive_title.clone(),
                                     target_channel: sent.target_channel.clone(),
                                     target_thread_ts: sent.target_thread_ts.clone(),
+                                    route_owner_dm,
                                 },
                             );
                         }
@@ -705,6 +772,11 @@ impl Talk {
                         sent.at_ms,
                         self.timing,
                     );
+                    self.claim_ext = Some(ClaimExtState {
+                        initial_from: from,
+                        current_timing: self.timing,
+                        last_screen_hash: pane.screen().ok().map(|s| hash_screen_plain(&s)),
+                    });
                     self.write_progress_snapshot(&sent, &claim, now_ms, true);
                     self.claim = Some((sent, claim));
                 }
@@ -712,6 +784,7 @@ impl Talk {
                 Outcome::Expired { .. } => {}
                 Outcome::Failed { id, from, error } => {
                     let _ = clear_turn_taint_for_plane(&self.state, OWNER_MAIN_PLANE, Some(&id));
+                    progress::clear_active_target(&self.home, Some(&id));
                     log(&format!("moss: error: message {id} did not go in: {error}"));
                     if chat::is_human_sender(&from) {
                         let line = Line::state(&id, &rfc3339(now_ms), "failed", Some(&error));
@@ -1013,10 +1086,12 @@ impl Talk {
                             sent.id
                         ));
                     }
+                    self.claim_ext = None;
                     self.last_progress_write_ms = 0;
                     progress::clear(&self.home);
-                    progress::clear_active_target(&self.home, Some(&sent.id));
-                    progress::clear_agent_status(&self.home, Some(&sent.id));
+                    progress::clear_active_target(&self.home, None);
+                    progress::clear_agent_status(&self.home, None);
+                    progress::clear_turn_plan(&self.home, None);
                     self.memory_flushes.remove(&sent.id);
                     self.quiet.remove(&sent.id);
                     self.proactive_turns.remove(&sent.id);
@@ -1058,6 +1133,8 @@ impl Talk {
         }
         let verdict = claim.tick(now_ms, stopped, pane);
         let waiting = claim.waiting();
+        let claim_last_progress_ms = claim.last_progress_ms();
+        let claim_transcript = claim.transcript().to_path_buf();
         let sent = sent.clone();
         let line = match verdict {
             Verdict::Wait => {
@@ -1070,6 +1147,24 @@ impl Talk {
             }
             Verdict::Reply { text, .. } => Some(self.reply_line(&sent, &text, now_ms)),
             Verdict::Received(why) => {
+                if is_extendable_timeout_reason(&why)
+                    && self.try_extend_active_turn(
+                        &sent,
+                        &claim_transcript,
+                        claim_last_progress_ms,
+                        &why,
+                        pane,
+                        now_ms,
+                        log,
+                    )
+                {
+                    let claim_snapshot = self.claim.as_ref().map(|(_, c)| c.clone());
+                    if let Some(c) = claim_snapshot {
+                        self.write_progress_snapshot(&sent, &c, now_ms, true);
+                    }
+                    self.show_waiting(false);
+                    return;
+                }
                 self.received(&sent, now_ms, &why, log);
                 None
             }
@@ -1080,11 +1175,18 @@ impl Talk {
                 self.transcript = Some(c.transcript().to_path_buf());
             }
         }
+        // Snapshot whether Moss already sent a mid-turn `progress --say` for this turn
+        // BEFORE clearing sidecars so `KIND_CALLBACK` / `KIND_DELEGATION` / `KIND_STEP_UP_RESUME`
+        // auto-dedup avoids sending a duplicate final message.
+        let agent_said_this_turn = progress::read_agent_status(&self.home)
+            .is_some_and(|st| st.msg_id == sent.id && st.agent_say_at_ms.is_some());
         self.claim = None;
+        self.claim_ext = None;
         self.last_progress_write_ms = 0;
         progress::clear(&self.home);
-        progress::clear_active_target(&self.home, Some(&sent.id));
-        progress::clear_agent_status(&self.home, Some(&sent.id));
+        progress::clear_active_target(&self.home, None);
+        progress::clear_agent_status(&self.home, None);
+        progress::clear_turn_plan(&self.home, None);
         if self.memory_flushes.remove(&sent.id) {
             if let Some(size) = self
                 .transcript
@@ -1103,23 +1205,31 @@ impl Talk {
                 if !is_heartbeat_ok_or_silent(raw_body) {
                     let body = sanitize_outbound(raw_body);
                     if !body.trim().is_empty() && !is_heartbeat_ok_or_silent(&body) {
-                        if meta.kind == inbox::KIND_DELEGATION {
-                            if let Some(ch) = meta.target_channel {
+                        if matches!(
+                            meta.kind.as_str(),
+                            inbox::KIND_DELEGATION
+                                | inbox::KIND_CALLBACK
+                                | inbox::KIND_STEP_UP_RESUME
+                        ) {
+                            if !agent_said_this_turn
+                                && (meta.target_channel.is_some() || meta.route_owner_dm)
+                            {
                                 let say_item = progress::ProgressSay {
                                     schema: PROGRESS_SCHEMA,
                                     id: inbox::new_id(now_ms),
-                                    channel_id: ch,
+                                    channel_id: meta.target_channel.unwrap_or_default(),
                                     thread_ts: meta.target_thread_ts.unwrap_or_default(),
                                     text: body,
                                     created_at_ms: now_ms,
                                     is_delegation: true,
+                                    route_owner_dm: meta.route_owner_dm,
                                 };
                                 if let Err(e) =
                                     progress::enqueue_progress_say(&self.home, &say_item)
                                 {
                                     log(&format!(
-                                        "moss: error enqueueing delegation reply for {}: {e:#}",
-                                        sent.id
+                                        "moss: error enqueueing {} reply for {}: {e:#}",
+                                        meta.kind, sent.id
                                     ));
                                 }
                             }
@@ -1171,6 +1281,116 @@ impl Talk {
         if let Some(line) = line {
             self.record(&line, log);
         }
+    }
+
+    /// Auto-extend a long-running turn's timeout in bounded increments (up to 5 min)
+    /// when active progress is observed: running/pending `moss act` in `<home>/actions/`,
+    /// fresh `agent-status.json` / `turn-progress.json` heartbeat, working terminal spinner,
+    /// or changing tmux pane output.
+    #[allow(clippy::too_many_arguments)]
+    fn try_extend_active_turn(
+        &mut self,
+        sent: &InFlight,
+        claim_transcript: &Path,
+        claim_last_progress_ms: i64,
+        why: &str,
+        pane: &mut dyn Pane,
+        now_ms: i64,
+        log: &dyn Fn(&str),
+    ) -> bool {
+        let Some(mut ext) = self.claim_ext.clone() else {
+            return false;
+        };
+
+        // Detect genuine active progress across action runner, progress sidecars, and pane.
+        let act_running = has_active_act_request(&self.home);
+        let fresh_agent_status = progress::read_agent_status(&self.home).is_some_and(|st| {
+            st.msg_id == sent.id
+                && now_ms.saturating_sub(st.updated_at_ms) <= LONG_TURN_ACTIVE_WINDOW_MS
+        });
+        let fresh_claim_progress = claim_last_progress_ms > sent.at_ms
+            && now_ms.saturating_sub(claim_last_progress_ms) <= LONG_TURN_ACTIVE_WINDOW_MS;
+        let fresh_turn_progress = progress::read(&self.home).is_some_and(|tp| {
+            tp.active_msg_id == sent.id
+                && tp.last_progress_at_ms > sent.at_ms
+                && now_ms.saturating_sub(tp.last_progress_at_ms) <= LONG_TURN_ACTIVE_WINDOW_MS
+        });
+        let (pane_working, pane_changed) = match pane.screen() {
+            Ok(screen) => {
+                let working = reply::working(&screen);
+                let hash = hash_screen_plain(&screen);
+                let changed = ext.last_screen_hash.is_some_and(|prev| prev != hash);
+                ext.last_screen_hash = Some(hash);
+                (working, changed)
+            }
+            Err(_) => (false, false),
+        };
+
+        let active = act_running
+            || fresh_agent_status
+            || fresh_claim_progress
+            || fresh_turn_progress
+            || pane_working
+            || pane_changed;
+        if !active {
+            self.claim_ext = Some(ext);
+            return false;
+        }
+
+        // Scale step & ceiling gracefully when tests configure short `no_start` timings.
+        let step = self
+            .timing
+            .no_start
+            .max(Duration::from_millis(100))
+            .min(LONG_TURN_EXTEND_STEP);
+        let extended = if why == "the message never showed up in Moss's transcript" {
+            let ceiling = (step * 5)
+                .min(LONG_TURN_EXTEND_CEILING)
+                .max(self.timing.no_start);
+            if ext.current_timing.no_start >= ceiling {
+                false
+            } else {
+                ext.current_timing.no_start = ext
+                    .current_timing
+                    .no_start
+                    .saturating_add(step)
+                    .min(ceiling);
+                true
+            }
+        } else {
+            let ceiling = self
+                .timing
+                .turn
+                .saturating_add((step * 5).min(LONG_TURN_EXTEND_CEILING))
+                .min(self.timing.late);
+            if ext.current_timing.turn >= ceiling {
+                false
+            } else {
+                ext.current_timing.turn = ext.current_timing.turn.saturating_add(step).min(ceiling);
+                true
+            }
+        };
+
+        if !extended {
+            self.claim_ext = Some(ext);
+            return false;
+        }
+
+        let new_claim = Claim::new(
+            claim_transcript.to_path_buf(),
+            ext.initial_from,
+            &sent.tail,
+            sent.at_ms,
+            ext.current_timing,
+        );
+        log(&format!(
+            "moss: extending timeout for {} (+{}ms, active tool/progress detected)",
+            sent.id,
+            step.as_millis()
+        ));
+        self.claim_ext = Some(ext);
+        self.claim = Some((sent.clone(), new_claim));
+        true
     }
 
     /// Moss's reply as a chat line, its markers read.
@@ -3544,5 +3764,305 @@ mod tests {
                 ("rocket".to_string(), "1733000095.000300".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn long_turn_timeout_extends_while_action_active_and_uses_persona_fallback_with_clean_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(moss_core::moss::act::dir(&home)).unwrap();
+        std::fs::write(home.join("IDENTITY.md"), "# Identity\nName: Atlas\n").unwrap();
+
+        let tp = dir.path().join("moss.jsonl");
+        std::fs::write(&tp, "").unwrap();
+
+        let mut talk = Talk::new(state);
+        talk.transcript = Some(tp.clone());
+        talk.timing = Timing {
+            settle: Duration::from_millis(50),
+            look_every: Duration::from_millis(50),
+            no_start: Duration::from_millis(200),
+            turn: Duration::from_millis(400),
+            late: Duration::from_millis(2_000),
+        };
+
+        let mut pane = TestPane::default();
+        let now = Instant::now();
+        let t0 = 1_796_700_000_000i64;
+        let msg = inbox::Message {
+            schema: 1,
+            id: inbox::new_id(t0),
+            at: rfc3339(t0),
+            from: chat::FROM_YOU.into(),
+            text: "restart outdated sessions".into(),
+            target_channel: Some("D0OWNER01".into()),
+            target_thread_ts: Some("1733000200.000100".into()),
+            ..inbox::Message::default()
+        };
+        inbox::put(&home, &msg).unwrap();
+
+        // Dispatch message: active-slack-target.json is written.
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0, &|_| {});
+        assert!(talk.has_in_flight());
+        assert!(progress::read_active_target(&home).is_some());
+
+        // Simulate an active long-running `act restart` via `.running` marker.
+        let running_marker =
+            moss_core::moss::act::dir(&home).join(crate::cmd::act::ACTION_RUNNING_MARKER);
+        std::fs::write(&running_marker, "act-1\n").unwrap();
+
+        // Past initial 200ms no_start deadline -> MUST extend instead of cutting off!
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 250, &|_| {});
+        assert!(
+            talk.has_in_flight(),
+            "turn with active act runner must extend deadline instead of timing out"
+        );
+        assert!(progress::read_active_target(&home).is_some());
+
+        // Once action finishes and no progress continues, hitting the extended deadline
+        // times out cleanly with persona-aware copy ("Atlas") and clears active-slack-target.json!
+        let _ = std::fs::remove_file(&running_marker);
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 1_500, &|_| {});
+        assert!(!talk.has_in_flight());
+        assert!(
+            progress::read_active_target(&home).is_none(),
+            "timeout exit MUST force-clear active-slack-target.json"
+        );
+        let lines = chat::lines(&home);
+        let fallback = lines
+            .iter()
+            .rev()
+            .find(|l| l.fallback)
+            .expect("fallback line");
+        let text = fallback.text.as_deref().unwrap_or("");
+        assert!(
+            text.contains("Atlas"),
+            "expected persona name Atlas in fallback: {text}"
+        );
+        assert!(
+            !text.contains("去终端看") && !text.contains("see its terminal"),
+            "fallback must not tell user to check terminal: {text}"
+        );
+    }
+
+    #[test]
+    fn callback_routes_to_owner_dm_with_progress_say_dedup_and_step_up_resume_skips_taint() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+        let tp = dir.path().join("moss.jsonl");
+        std::fs::write(&tp, "").unwrap();
+
+        let mut talk = Talk::new(state);
+        talk.transcript = Some(tp.clone());
+        let mut pane = TestPane::default();
+        let now = Instant::now();
+        let t0 = 1_796_700_100_000i64;
+
+        // 1. KIND_CALLBACK with route_owner_dm: true and no target_channel routes completion to ProgressSay.
+        let cb1 = inbox::Message::callback(
+            inbox::new_id(t0),
+            rfc3339(t0),
+            "session:worker-a",
+            "worker-a finished building",
+        );
+        inbox::put(&home, &cb1).unwrap();
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0, &|_| {});
+        assert!(talk.has_in_flight());
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": rfc3339(t0 + 100),
+                    "message": { "role": "user", "content": pane.submitted[0] }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": rfc3339(t0 + 200),
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "构建已经跑通了。" }]
+                    }
+                })
+            )
+            .unwrap();
+        }
+        moss_core::moss::reply::mark_stop(&home, t0 + 250).unwrap();
+        talk.tick_pane(&mut pane, AgentKind::Claude, now, t0 + 300, &|_| {});
+        assert!(!talk.has_in_flight());
+
+        let says = progress::take_progress_says(&home);
+        assert_eq!(says.len(), 1);
+        assert!(says[0].is_delegation);
+        assert!(says[0].route_owner_dm);
+        assert!(says[0].text.contains("构建已经跑通了"));
+
+        // 2. KIND_CALLBACK where Moss already ran `progress --say` mid-turn auto-dedups!
+        let t1 = t0 + 5_000;
+        let cb2 = inbox::Message::callback(
+            inbox::new_id(t1),
+            rfc3339(t1),
+            "session:worker-b",
+            "worker-b done",
+        );
+        let cb2_id = cb2.id.clone();
+        inbox::put(&home, &cb2).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            now + Duration::from_secs(5),
+            t1,
+            &|_| {},
+        );
+        progress::write_agent_status(
+            &home,
+            &progress::AgentStatus {
+                schema: PROGRESS_SCHEMA,
+                msg_id: cb2_id.clone(),
+                updated_at_ms: t1 + 50,
+                custom_status: None,
+                agent_status_at_ms: None,
+                agent_say_at_ms: Some(t1 + 50),
+            },
+        )
+        .unwrap();
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": rfc3339(t1 + 100),
+                    "message": { "role": "user", "content": pane.submitted[1] }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": rfc3339(t1 + 200),
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "重复汇总文本" }]
+                    }
+                })
+            )
+            .unwrap();
+        }
+        moss_core::moss::reply::mark_stop(&home, t1 + 250).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            now + Duration::from_secs(5),
+            t1 + 300,
+            &|_| {},
+        );
+        assert!(
+            progress::take_progress_says(&home).is_empty(),
+            "KIND_CALLBACK must auto-dedup when agent already ran progress --say mid-turn"
+        );
+
+        // 3. KIND_STEP_UP_RESUME clears lingering taint (never re-taints), sets active target,
+        //    and routes completion back to Owner's Slack thread.
+        let t2 = t1 + 5_000;
+        record_turn_taint_for_plane(
+            state,
+            OWNER_MAIN_PLANE,
+            &TurnTaint {
+                turn_id: "prior-tainted-turn".into(),
+                plane: OWNER_MAIN_PLANE.into(),
+                tainted_at_ms: t2 - 1_000,
+                sources: vec!["slack:C0TEAM001".into()],
+            },
+        )
+        .unwrap();
+        let resume = inbox::Message::step_up_resume(
+            inbox::new_id(t2),
+            rfc3339(t2),
+            "Step-up req-99 approved; continue executing.",
+            Some("D0OWNER01".into()),
+            Some("1733000300.000100".into()),
+            Some("digest-99".into()),
+        );
+        inbox::put(&home, &resume).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            now + Duration::from_secs(10),
+            t2,
+            &|_| {},
+        );
+        assert!(talk.has_in_flight());
+        assert!(
+            moss_core::slack::step_up::read_turn_taint_for_plane(state, OWNER_MAIN_PLANE)
+                .unwrap()
+                .is_none(),
+            "KIND_STEP_UP_RESUME must clear lingering plane taint without re-tainting"
+        );
+        let active = progress::read_active_target(&home).expect("active target during resume");
+        assert_eq!(active.channel_id, "D0OWNER01");
+        assert_eq!(active.thread_ts, "1733000300.000100");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": rfc3339(t2 + 100),
+                    "message": { "role": "user", "content": pane.submitted[2] }
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": rfc3339(t2 + 200),
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "已按批准完成重启。" }]
+                    }
+                })
+            )
+            .unwrap();
+        }
+        moss_core::moss::reply::mark_stop(&home, t2 + 250).unwrap();
+        talk.tick_pane(
+            &mut pane,
+            AgentKind::Claude,
+            now + Duration::from_secs(10),
+            t2 + 300,
+            &|_| {},
+        );
+        assert!(!talk.has_in_flight());
+        assert!(progress::read_active_target(&home).is_none());
+
+        let resume_says = progress::take_progress_says(&home);
+        assert_eq!(resume_says.len(), 1);
+        assert!(resume_says[0].is_delegation);
+        assert_eq!(resume_says[0].channel_id, "D0OWNER01");
+        assert_eq!(resume_says[0].thread_ts, "1733000300.000100");
+        assert!(resume_says[0].text.contains("已按批准完成重启"));
     }
 }

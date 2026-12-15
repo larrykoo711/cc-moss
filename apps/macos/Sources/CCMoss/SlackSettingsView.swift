@@ -560,7 +560,7 @@ struct SlackSettingsView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 10)
-            SoftButton(title: L.t("Start Setup", "开始连接"), icon: "link", prominent: true) {
+            SoftButton(title: L.t("Start Setup", "开始连接"), icon: "link") {
                 openSetupWizard()
             }
             .disabled((model.client == nil && demo == nil) || shownCheck == .checking)
@@ -639,6 +639,7 @@ struct SlackSettingsView: View {
                     get: { shownConfig.allowDm },
                     set: { next in
                         guard demo == nil, next != config.allowDm else { return }
+                        if !next { showAllowedMembersPicker = false }
                         saveBool(SlackConfigSnapshot.allowDmKey, next) { config.allowDm = next }
                     }
                 ))
@@ -662,7 +663,7 @@ struct SlackSettingsView: View {
                     ) {
                         showAllowedMembersPicker = true
                     }
-                    .disabled(demo != nil)
+                    .disabled(demo != nil || !shownConfig.allowDm)
                     .popover(isPresented: $showAllowedMembersPicker, arrowEdge: .bottom) {
                         SlackMemberPickerPopover(
                             title: L.t("Allowed DM members", "允许私信的成员"),
@@ -677,6 +678,7 @@ struct SlackSettingsView: View {
                     }
                 }
             }
+            .opacity(shownConfig.allowDm ? 1 : 0.45)
         }
     }
 

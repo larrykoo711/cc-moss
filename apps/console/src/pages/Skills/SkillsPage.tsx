@@ -452,11 +452,13 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         title: item.name,
         subtitle: item.description || item.path,
         group: 'skills',
-        badge: item.update_available
-          ? '有更新'
-          : item.consistency_status === 'version_drift'
-            ? '版本漂移'
-            : item.track_label,
+        badge: item.override_active
+          ? '已覆写'
+          : item.update_available
+            ? '有更新'
+            : item.consistency_status === 'version_drift'
+              ? '版本漂移'
+              : item.track_label,
         metaText: item.version || undefined,
         keywords: [item.track_label, item.path, item.description, item.source_repo ?? ''].filter(
           Boolean,
@@ -828,6 +830,22 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                 </strong>
                 {item.version && (
                   <span className="font-mono text-[10.5px] text-subtle">{item.version}</span>
+                )}
+                {item.override_active && (
+                  <MossTooltip
+                    content={
+                      item.override_updated_at
+                        ? `存在 L1 热叠加覆写规则（更新于 ${item.override_updated_at.replace('T', ' ').slice(0, 16)}），优先于内置底座生效`
+                        : '存在 L1 热叠加覆写规则，优先于内置底座生效'
+                    }
+                  >
+                    <span
+                      data-slot="skill-override-badge"
+                      className="inline-flex items-center rounded-full border border-primary-border bg-primary-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary-ink"
+                    >
+                      已覆写
+                    </span>
+                  </MossTooltip>
                 )}
                 {item.consistency_status === 'version_drift' ? (
                   <MossTooltip content={item.consistency_detail || '多端或同源仓库版本不一致'}>
@@ -1236,6 +1254,19 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         open={selectedSkill !== null}
         onOpenChange={(open) => {
           if (!open) setSelectedSkill(null)
+        }}
+        onOverrideReset={() => {
+          setSelectedSkill((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  override_active: false,
+                  override_content: null,
+                  override_updated_at: null,
+                }
+              : null,
+          )
+          void loadSkills(undefined, true)
         }}
         refreshKey={reloadNonce}
       />

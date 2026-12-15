@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MossKit
 import SwiftUI
@@ -63,3 +64,4 @@ enum WelcomeSheets {
         exit(0)
     }
 }
+#endif

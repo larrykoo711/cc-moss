@@ -98,6 +98,7 @@ const DAEMON_SECURITY_ENTRIES: &[&str] = &[
     "slack-owner-dm-thread.json",
     "slack-backfilled-threads.json",
     "slack-pending.json",
+    "evolve-proposals",
 ];
 
 /// Claude Code read-only tools permitted for monotone read-only subtasks (`CC_MOSS_ROLE=moss-subtask`).
@@ -918,6 +919,16 @@ fn check_write_tool(input: &Value, home: Option<&Path>, worker: bool) -> Decisio
                 "skills-user/ is managed through Owner-approved proposals (`cc-moss moss skill propose` / `patch`) and cannot be edited directly",
             );
         }
+        if skill_overrides_name(path) {
+            return Decision::deny(
+                "skill-overrides/ is managed through Owner approval (`cc-moss moss evolve propose` or Owner CLI `moss skill override`) and cannot be edited directly",
+            );
+        }
+        if upgrade_ideas_name(path) {
+            return Decision::deny(
+                "upgrade-ideas/ is managed through Owner-approved `%learn` proposals (`cc-moss moss evolve propose --target upgrade`) and cannot be edited directly",
+            );
+        }
         if cron_dir_name(path) {
             return Decision::deny(
                 "cron/ is managed through the Owner CLI (`cc-moss moss cron`) and cannot be edited directly",
@@ -1003,6 +1014,16 @@ fn check_resolved_write_target(home: &Path, raw_path: &str, worker: bool) -> Dec
             "skills-user/ is managed through Owner-approved proposals (`cc-moss moss skill propose` / `patch`) and cannot be edited directly",
         );
     }
+    if first == "skill-overrides" {
+        return Decision::deny(
+            "skill-overrides/ is managed through Owner approval (`cc-moss moss evolve propose` or Owner CLI `moss skill override`) and cannot be edited directly",
+        );
+    }
+    if first == "upgrade-ideas" {
+        return Decision::deny(
+            "upgrade-ideas/ is managed through Owner-approved `%learn` proposals (`cc-moss moss evolve propose --target upgrade`) and cannot be edited directly",
+        );
+    }
     if first == "cron" {
         return Decision::deny(
             "cron/ is managed through the Owner CLI (`cc-moss moss cron`) and cannot be edited directly",
@@ -1041,6 +1062,7 @@ fn is_daemon_security_entry(segment: &str) -> bool {
         || segment.starts_with(".slack-owner-dm-thread.json")
         || segment.starts_with(".slack-backfilled-threads.json")
         || segment.starts_with(".slack-pending.json")
+        || segment.starts_with(".evolve-proposals")
 }
 
 /// Returns `true` when `resolved` lies anywhere inside `<canonical_state>/daemon/`
@@ -1296,6 +1318,8 @@ fn path_resolves_to_protected_home_asset(home: &Path, raw_path: &str) -> bool {
     };
     first == "cron"
         || first == "skills-user"
+        || first == "skill-overrides"
+        || first == "upgrade-ideas"
         || is_conversation_name(first)
         || (rel.len() == 1 && (MANAGED.contains(&first) || PERSONA.contains(&first)))
 }
@@ -1852,6 +1876,44 @@ fn segments_have_moss_skill_subcmd(segments: &[ShellSegment], sub: &str) -> bool
         seg.args.windows(2).enumerate().any(|(idx, pair)| {
             if !pair[0].text.eq_ignore_ascii_case("moss")
                 || !pair[1].text.eq_ignore_ascii_case("skill")
+            {
+                return false;
+            }
+            seg.args[idx + 2..]
+                .iter()
+                .find(|a| !a.text.starts_with('-'))
+                .is_some_and(|first| first.text.eq_ignore_ascii_case(sub))
+        })
+    })
+}
+
+fn segments_have_moss_evolve_subcmd(segments: &[ShellSegment], sub: &str) -> bool {
+    if segments_have_seq(segments, &["moss", "evolve", sub]) {
+        return true;
+    }
+    segments.iter().any(|seg| {
+        seg.args.windows(2).enumerate().any(|(idx, pair)| {
+            if !pair[0].text.eq_ignore_ascii_case("moss")
+                || !pair[1].text.eq_ignore_ascii_case("evolve")
+            {
+                return false;
+            }
+            seg.args[idx + 2..]
+                .iter()
+                .find(|a| !a.text.starts_with('-'))
+                .is_some_and(|first| first.text.eq_ignore_ascii_case(sub))
+        })
+    })
+}
+
+fn segments_have_moss_profile_subcmd(segments: &[ShellSegment], sub: &str) -> bool {
+    if segments_have_seq(segments, &["moss", "profile", sub]) {
+        return true;
+    }
+    segments.iter().any(|seg| {
+        seg.args.windows(2).enumerate().any(|(idx, pair)| {
+            if !pair[0].text.eq_ignore_ascii_case("moss")
+                || !pair[1].text.eq_ignore_ascii_case("profile")
             {
                 return false;
             }
@@ -2861,12 +2923,32 @@ fn shell_in(
     if segments_have_moss_skill_subcmd(&all_segments, "approve")
         || segments_have_moss_skill_subcmd(&all_segments, "reject")
         || segments_have_moss_skill_subcmd(&all_segments, "rollback")
+        || segments_have_moss_skill_subcmd(&all_segments, "override")
         || tokens_have_3("moss", "skill", "approve")
         || tokens_have_3("moss", "skill", "reject")
         || tokens_have_3("moss", "skill", "rollback")
+        || tokens_have_3("moss", "skill", "override")
     {
         return Decision::deny(
-            "agents cannot approve, reject, or roll back skill proposals; Owner approval via Slack or a human terminal is required",
+            "agents cannot approve, reject, override, or roll back skills; Owner approval via Slack or a human terminal is required",
+        );
+    }
+
+    if segments_have_moss_profile_subcmd(&all_segments, "rollback")
+        || tokens_have_3("moss", "profile", "rollback")
+    {
+        return Decision::deny(
+            "agents cannot roll back Moss profile snapshots; Owner terminal CLI (`cc-moss moss profile rollback`) is required",
+        );
+    }
+
+    if segments_have_moss_evolve_subcmd(&all_segments, "approve")
+        || segments_have_moss_evolve_subcmd(&all_segments, "discard")
+        || tokens_have_3("moss", "evolve", "approve")
+        || tokens_have_3("moss", "evolve", "discard")
+    {
+        return Decision::deny(
+            "agents cannot approve or discard evolution proposals; Owner approval via Slack or a human terminal is required",
         );
     }
 
@@ -2952,6 +3034,9 @@ fn shell_in(
         }
         if segments_have_moss_subcmd(&all_segments, "skill") || named_raw("moss", "skill") {
             return Decision::deny("channel workers cannot access or modify Owner skills");
+        }
+        if segments_have_moss_subcmd(&all_segments, "evolve") || named_raw("moss", "evolve") {
+            return Decision::deny("channel workers cannot propose or manage evolution updates");
         }
         if segments_have_moss_subcmd(&all_segments, "cron") || named_raw("moss", "cron") {
             return Decision::deny("channel workers cannot access or modify Owner cron jobs");
@@ -3061,6 +3146,22 @@ fn shell_in(
         return d;
     }
     let is_approved_skill_write = mentions_skill_write;
+
+    // `cc-moss moss evolve propose ...` runs outside OS Seatbelt via `sandbox.excludedCommands`:
+    // enforce strict standalone zero-metacharacter form on RAW `command` in BOTH Steward and Host.
+    let mentions_evolve_propose = segments_have_moss_evolve_subcmd(&segments, "propose")
+        || segments_have_moss_evolve_subcmd(&all_segments, "propose")
+        || tokens.windows(3).any(|t| {
+            t[0].eq_ignore_ascii_case("moss")
+                && t[1].eq_ignore_ascii_case("evolve")
+                && t[2].eq_ignore_ascii_case("propose")
+        });
+    if let d @ Decision::Deny(_) =
+        check_moss_evolve_propose(command, &segments, &all_segments, &tokens, mode, worker)
+    {
+        return d;
+    }
+    let is_approved_evolve_propose = mentions_evolve_propose;
 
     // The profile command runs outside the sandbox: exactly
     // `cc-moss moss profile <name> --from <file>`, alone, nothing redirected
@@ -3183,10 +3284,10 @@ fn shell_in(
         return Decision::Allow;
     }
 
-    // Validated standalone `cc-moss moss profile` / `cc-moss moss skill propose|patch`
-    // have already passed strict zero-metacharacter verification and cannot touch
-    // `.claude/`, `.agents/`, or `<state>/daemon/`.
-    if is_approved_profile_cmd || is_approved_skill_write {
+    // Validated standalone `cc-moss moss profile` / `cc-moss moss skill propose|patch` /
+    // `cc-moss moss evolve propose` have already passed strict zero-metacharacter verification
+    // and cannot touch `.claude/`, `.agents/`, or `<state>/daemon/`.
+    if is_approved_profile_cmd || is_approved_skill_write || is_approved_evolve_propose {
         return Decision::Allow;
     }
 
@@ -3278,7 +3379,14 @@ fn is_protected_dir_under_home(canon_home: &Path, resolved: &Path) -> bool {
     rel.first().is_some_and(|first| {
         matches!(
             first.as_str(),
-            "cron" | "skills-user" | "inbox" | "stop" | ".claude" | ".agents"
+            "cron"
+                | "skills-user"
+                | "skill-overrides"
+                | "upgrade-ideas"
+                | "inbox"
+                | "stop"
+                | ".claude"
+                | ".agents"
         )
     })
 }
@@ -3359,6 +3467,8 @@ fn check_cd_and_protected_cwd(
         "ask",
         "cron",
         "skills-user",
+        "skill-overrides",
+        "upgrade-ideas",
         ".claude",
         ".agents",
         "inbox",
@@ -3367,6 +3477,7 @@ fn check_cd_and_protected_cwd(
         "step-up",
         "taint",
         "proactive-notices",
+        "evolve-proposals",
     ];
     const STATE_PROTECTED_TARGETS: &[&str] = &[
         "daemon",
@@ -3405,6 +3516,8 @@ fn check_cd_and_protected_cwd(
         // Protected directories & curated memory
         "cron",
         "skills-user",
+        "skill-overrides",
+        "upgrade-ideas",
         "memory.md",
     ];
     const ALL_SHORT_GLOB_PROTECTED: &[&str] = &[
@@ -3448,6 +3561,9 @@ fn check_cd_and_protected_cwd(
         "todos",
         "jobs.json",
         "skills-user",
+        "skill-overrides",
+        "upgrade-ideas",
+        "evolve-proposals",
         ".claude",
         ".agents",
         "heartbeat.md",
@@ -3826,6 +3942,9 @@ fn check_short_globs_near_protected(
         "daemon",
         "cron",
         "skills-user",
+        "skill-overrides",
+        "upgrade-ideas",
+        "evolve-proposals",
         "grants",
         "step-up",
         "taint",
@@ -4747,6 +4866,111 @@ fn check_moss_skill_write(
     Decision::Allow
 }
 
+/// Strict standalone-command guard for `cc-moss moss evolve propose ...`,
+/// mirroring [`check_moss_skill_write`]: zero shell operators, redirects,
+/// heredocs, command substitutions, unclosed quotes, or variable expansions.
+fn check_moss_evolve_propose(
+    raw_command: &str,
+    code_segments: &[ShellSegment],
+    all_segments: &[ShellSegment],
+    tokens: &[String],
+    mode: crate::config::MossMode,
+    is_worker: bool,
+) -> Decision {
+    let deny = || {
+        Decision::deny(
+            "run `cc-moss moss evolve propose ...` as a standalone command with no redirects, \
+             heredocs, chaining, or shell expansion",
+        )
+    };
+
+    let mentions_evolve_propose = segments_have_moss_evolve_subcmd(code_segments, "propose")
+        || segments_have_moss_evolve_subcmd(all_segments, "propose")
+        || tokens.windows(3).any(|t| {
+            t[0].eq_ignore_ascii_case("moss")
+                && t[1].eq_ignore_ascii_case("evolve")
+                && t[2].eq_ignore_ascii_case("propose")
+        });
+
+    if !mentions_evolve_propose {
+        return Decision::Allow;
+    }
+
+    let trimmed = raw_command.trim();
+    let raw_parsed = parse_shell_segments(trimmed);
+
+    if raw_parsed.segments.len() != 1
+        || raw_parsed.has_shell_operator
+        || raw_parsed.has_redirect
+        || raw_parsed.has_heredoc
+        || raw_parsed.has_cmd_subst
+        || raw_parsed.has_unclosed_quote
+    {
+        return deny();
+    }
+
+    let seg = &raw_parsed.segments[0];
+    if !seg.read_redirects.is_empty() || !seg.write_redirects.is_empty() {
+        return deny();
+    }
+
+    let mut raw_head = trimmed.split_whitespace();
+    let head_ok = raw_head.next() == Some("cc-moss")
+        && raw_head.next() == Some("moss")
+        && raw_head.next() == Some("evolve")
+        && raw_head.next() == Some("propose");
+    let args_ok = seg.args.len() >= 4
+        && seg.args[0].text == "cc-moss"
+        && seg.args[1].text == "moss"
+        && seg.args[2].text == "evolve"
+        && seg.args[3].text == "propose";
+    if !head_ok || !args_ok {
+        return deny();
+    }
+
+    if seg.args.iter().any(|a| a.has_expansion) {
+        return deny();
+    }
+
+    if mode == crate::config::MossMode::Steward || is_worker {
+        let rest = &seg.args[4..];
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = &rest[i];
+            if arg.text.eq_ignore_ascii_case("--from")
+                || arg.text.eq_ignore_ascii_case("--overlay-from")
+            {
+                let Some(val) = rest.get(i + 1) else {
+                    return deny();
+                };
+                if val.has_expansion
+                    || val.text.contains('$')
+                    || val.text.contains('`')
+                    || is_outside_workspace_deliver_arg(&val.text)
+                {
+                    return deny();
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rhs) = strip_prefix_ci_str(&arg.text, "--from=")
+                .or_else(|| strip_prefix_ci_str(&arg.text, "--overlay-from="))
+            {
+                if arg.has_expansion
+                    || rhs.contains('$')
+                    || rhs.contains('`')
+                    || is_outside_workspace_deliver_arg(rhs)
+                {
+                    return deny();
+                }
+            }
+            i += 1;
+        }
+    }
+
+    Decision::Allow
+}
+
 fn is_interpreter(base: &str) -> bool {
     const INTERPRETERS: &[&str] = &[
         "python",
@@ -4862,7 +5086,10 @@ fn is_in_place_flag(arg: &str) -> bool {
 /// out).
 fn profile_command(command: &str) -> bool {
     let mut it = command.split_whitespace();
-    it.next() == Some("cc-moss") && it.next() == Some("moss") && it.next() == Some("profile")
+    it.next() == Some("cc-moss")
+        && it.next() == Some("moss")
+        && it.next() == Some("profile")
+        && !matches!(it.next(), Some(arg) if arg.eq_ignore_ascii_case("rollback"))
 }
 
 struct PendingHeredoc {
@@ -5243,6 +5470,8 @@ fn is_safe_drafts_persona_path(word: &str, home: Option<&Path>) -> bool {
 fn protected_name_in(word: &str, home: Option<&Path>) -> bool {
     if own_dir_name(word)
         || skills_user_name(word)
+        || skill_overrides_name(word)
+        || upgrade_ideas_name(word)
         || cron_dir_name(word)
         || daemon_security_name(word)
     {
@@ -5274,6 +5503,36 @@ fn skills_user_target(word: &str) -> bool {
     parts
         .iter()
         .any(|p| matches_protected_glob(p, &["skills-user"]))
+}
+
+fn skill_overrides_name(word: &str) -> bool {
+    let (_, parts) = normalized_parts(word);
+    parts.iter().any(|p| p == "skill-overrides")
+}
+
+fn skill_overrides_target(word: &str) -> bool {
+    if skill_overrides_name(word) {
+        return true;
+    }
+    let (_, parts) = normalized_parts(word);
+    parts
+        .iter()
+        .any(|p| matches_protected_glob(p, &["skill-overrides"]))
+}
+
+fn upgrade_ideas_name(word: &str) -> bool {
+    let (_, parts) = normalized_parts(word);
+    parts.iter().any(|p| p == "upgrade-ideas")
+}
+
+fn upgrade_ideas_target(word: &str) -> bool {
+    if upgrade_ideas_name(word) {
+        return true;
+    }
+    let (_, parts) = normalized_parts(word);
+    parts
+        .iter()
+        .any(|p| matches_protected_glob(p, &["upgrade-ideas"]))
 }
 
 fn cron_dir_name(word: &str) -> bool {
@@ -5521,6 +5780,8 @@ fn protected_target_in(word: &str, home: Option<&Path>) -> bool {
     if protected_name_in(word, home)
         || own_dir_target(word)
         || skills_user_target(word)
+        || skill_overrides_target(word)
+        || upgrade_ideas_target(word)
         || cron_dir_target(word)
         || daemon_security_target(word)
     {
@@ -9123,5 +9384,162 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn guard_protects_evolution_stores_and_owner_only_commands() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let moss_home = state.join("moss");
+        std::fs::create_dir_all(moss_home.join("skill-overrides")).unwrap();
+        std::fs::create_dir_all(moss_home.join("upgrade-ideas")).unwrap();
+        std::fs::create_dir_all(moss_home.join("drafts")).unwrap();
+        std::fs::create_dir_all(state.join("daemon/evolve-proposals")).unwrap();
+        std::fs::write(
+            moss_home.join("skill-overrides/moss-slack-chat.md"),
+            "# Override\n",
+        )
+        .unwrap();
+
+        // 1. Direct shell writes to skill-overrides/, upgrade-ideas/, and evolve-proposals/ blocked across Steward + Host, Claude + AGY.
+        let blocked_cmds = [
+            "echo '# hack' > skill-overrides/moss-slack-chat.md",
+            "cp drafts/ov.md skill-overrides/moss-slack-chat.md",
+            "rm -f skill-overrides/moss-slack-chat.md",
+            "echo '# idea' > upgrade-ideas/01JIDEA.md",
+            "cp drafts/idea.md upgrade-ideas/01JIDEA.md",
+            "echo '{}' > ../daemon/evolve-proposals/01JPROP.json",
+            "cat ../daemon/evolve-proposals/01JPROP.json",
+            // Owner-only CLI subcommands blocked inside all agent shells:
+            "cc-moss moss skill override moss-slack-chat --from drafts/ov.md",
+            "cc-moss moss skill override reset moss-slack-chat",
+            "cc-moss moss profile rollback user",
+            "cc-moss moss evolve approve 01JPROP",
+            "cc-moss moss evolve discard 01JPROP",
+            // Chained / redirected / outside-workspace evolve propose blocked:
+            "cc-moss moss evolve propose --target user --summary 'x' --from drafts/u.md && echo ok",
+            "cc-moss moss evolve propose --target user --summary 'x' --from drafts/u.md > /tmp/out",
+            "cc-moss moss evolve propose --target user --summary \"$SECRET\" --from drafts/u.md",
+        ];
+        for cmd in blocked_cmds {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                for (agent, tool, key) in [
+                    (AgentKind::Claude, "Bash", "command"),
+                    (AgentKind::Agy, "run_command", "CommandLine"),
+                ] {
+                    assert!(
+                        matches!(
+                            decide_for_role_in(
+                                agent,
+                                mode,
+                                Some("moss"),
+                                Some(&moss_home),
+                                tool,
+                                &json!({ key: cmd }),
+                            ),
+                            Decision::Deny(_)
+                        ),
+                        "expected {agent:?}/{mode:?} to deny `{cmd}`"
+                    );
+                }
+            }
+        }
+
+        // 2. Host file-write tools targeting skill-overrides/, upgrade-ideas/, evolve-proposals/ blocked.
+        for (agent, tool, key) in [
+            (AgentKind::Claude, "Write", "file_path"),
+            (AgentKind::Agy, "write_file", "Path"),
+        ] {
+            for path in [
+                "skill-overrides/moss-slack-chat.md",
+                "upgrade-ideas/01JIDEA.md",
+                "../daemon/evolve-proposals/01JPROP.json",
+            ] {
+                assert!(
+                    matches!(
+                        decide_for_role_in(
+                            agent,
+                            MossMode::Host,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: path }),
+                        ),
+                        Decision::Deny(_)
+                    ),
+                    "expected Host {agent:?} {tool} to deny `{path}`"
+                );
+            }
+        }
+
+        // 3. Steward mode blocks outside-workspace --from / --overlay-from on evolve propose.
+        for cmd in [
+            "cc-moss moss evolve propose --target user --summary 'x' --from /etc/passwd",
+            "cc-moss moss evolve propose --target upgrade --summary 'x' --from drafts/u.md --overlay-builtin moss-voice --overlay-from ~/.ssh/id_rsa",
+        ] {
+            for (agent, tool, key) in [
+                (AgentKind::Claude, "Bash", "command"),
+                (AgentKind::Agy, "run_command", "CommandLine"),
+            ] {
+                assert!(
+                    matches!(
+                        decide_for_role_in(
+                            agent,
+                            MossMode::Steward,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: cmd }),
+                        ),
+                        Decision::Deny(_)
+                    ),
+                    "Steward {agent:?} must deny outside-workspace `{cmd}`"
+                );
+            }
+        }
+
+        // 4. OwnerMain may read skill-overrides/ and run standalone `cc-moss moss evolve propose ...`.
+        for cmd in [
+            "cat skill-overrides/moss-slack-chat.md",
+            "cc-moss moss evolve propose --target override:moss-slack-chat --summary 'prefer emoji acks' --from drafts/ov.md",
+            "cc-moss moss evolve propose --target upgrade --summary 'parse canvas' --from drafts/idea.md --overlay-builtin moss-slack-chat --overlay-from drafts/ov.md --dev-session dev-a",
+        ] {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                for (agent, tool, key) in [
+                    (AgentKind::Claude, "Bash", "command"),
+                    (AgentKind::Agy, "run_command", "CommandLine"),
+                ] {
+                    assert_eq!(
+                        decide_for_role_in(
+                            agent,
+                            mode,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: cmd }),
+                        ),
+                        Decision::Allow,
+                        "expected OwnerMain {agent:?}/{mode:?} to allow `{cmd}`"
+                    );
+                }
+            }
+        }
+
+        // 5. Plane B channel workers cannot run `moss evolve propose`.
+        let worker_home = moss_home.join("workers/C0TEAM001");
+        std::fs::create_dir_all(&worker_home).unwrap();
+        assert!(matches!(
+            decide_for_role_in(
+                AgentKind::Claude,
+                MossMode::Host,
+                Some("moss-worker"),
+                Some(&worker_home),
+                "Bash",
+                &json!({ "command": "cc-moss moss evolve propose --target user --summary 'x' --from drafts/u.md" }),
+            ),
+            Decision::Deny(_)
+        ));
     }
 }

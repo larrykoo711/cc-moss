@@ -154,6 +154,7 @@ final class PermissionCenter {
 struct PermissionsSettings: View {
     let model: AppModel
     var center: PermissionCenter = .shared
+    @State private var appActive = NSApp.isActive
 
     var body: some View {
         let isHost = model.mossDesk.status?.mode == .host
@@ -195,12 +196,19 @@ struct PermissionsSettings: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }
-        .task {
+        .task(id: appActive) {
+            guard appActive else { return }
             while !Task.isCancelled {
                 center.refresh(terminals: model.terminals, client: model.client)
                 if !center.pinned { await NotificationStatus.shared.refresh() }
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
         }
     }
 }

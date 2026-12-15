@@ -46,6 +46,7 @@ import type {
   TeamTopologyResponse,
 } from '../../lib/types'
 import { isBoolean, usePersistedState } from '../../lib/usePersistedState'
+import { useActionCooldown } from '../../lib/useActionCooldown'
 import { getRoleVisual } from './roleMeta'
 import { sessionStatusMeta, sortSessionsByStatus } from './sessionStatus'
 import {
@@ -176,6 +177,10 @@ export function NodeInspectorDrawer({
     'team.inspector.orphanShowInactive',
     false,
     { validate: isBoolean },
+  )
+  const syncCharterCooldown = useActionCooldown(
+    `team:sync-charter:${selectedSession?.slot_id ?? 'none'}`,
+    30,
   )
 
   useEffect(() => {
@@ -612,12 +617,20 @@ export function NodeInspectorDrawer({
               !selectedSession.attention && (
                 <button
                   type="button"
-                  disabled={mutating}
-                  onClick={() => void onSyncCharter(selectedSession.slot_id)}
+                  disabled={mutating || syncCharterCooldown.active}
+                  onClick={() => {
+                    if (syncCharterCooldown.active) return
+                    syncCharterCooldown.trigger()
+                    void onSyncCharter(selectedSession.slot_id)
+                  }}
                   className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-amber-border bg-card px-2.5 text-[11px] font-semibold text-amber-ink transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   <RiRefreshLine className="size-3" aria-hidden="true" />
-                  <span>立即同步</span>
+                  <span className="font-mono tabular-nums">
+                    {syncCharterCooldown.active
+                      ? `已同步 ${syncCharterCooldown.remainingSec}s`
+                      : '立即同步'}
+                  </span>
                 </button>
               )}
           </div>

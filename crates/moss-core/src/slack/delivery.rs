@@ -19,8 +19,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use crate::slack::canvas::{
-    count_atx_headings, detect_fence_open, has_pipe_table, is_delimiter_row, is_fence_close,
-    parse_pipe_row, sanitize_canvas_markdown, CanvasSanitized,
+    detect_fence_open, is_delimiter_row, is_fence_close, parse_pipe_row, sanitize_canvas_markdown,
+    CanvasSanitized,
 };
 use crate::slack::format::{split_markdown_chunks, SLACK_MARKDOWN_BLOCK_CHAR_LIMIT};
 use crate::slack::policy::sanitize_outbound;
@@ -310,46 +310,6 @@ impl DeliveryPlanner {
             Some("svg" | "svgz") => DeliveryKind::SvgVector,
             _ => DeliveryKind::VisualFile,
         }
-    }
-
-    /// Plan delivery for an in-memory Markdown/text response.
-    ///
-    /// Boundaries:
-    /// - `chars < 800` without pipe tables and `< 2` ATX headings → [`DeliveryPlan::ShortChat`].
-    /// - `chars <= 2000` (or `<= 2500` when structured with a pipe table, `< 3` headings, and
-    ///   no explicit document title) → [`DeliveryPlan::RichBlockKit`].
-    /// - Longer reports/docs (`> 2000`, or `> 2500` unconditionally) →
-    ///   - `can_canvas` → [`DeliveryPlan::CanvasWithMdFallback`]
-    ///   - else `can_upload_files` → [`DeliveryPlan::UploadMarkdown`]
-    ///   - else → [`DeliveryPlan::ChunkedTextFallback`] with scope reinstall hint.
-    pub fn plan_text(
-        markdown: &str,
-        title: Option<&str>,
-        explicit_teaser: Option<&str>,
-        caps: DeliveryCapabilities,
-    ) -> DeliveryPlan {
-        let sanitized = sanitize_outbound(markdown);
-        let char_count = sanitized.chars().count();
-        let has_table = has_pipe_table(&sanitized);
-        let headings = count_atx_headings(&sanitized);
-        let has_explicit_title = title.is_some_and(|t| !t.trim().is_empty());
-
-        if char_count < SHORT_CHAT_MAX_CHARS && !has_table && headings < 2 {
-            return DeliveryPlan::ShortChat { text: sanitized };
-        }
-
-        let stays_rich_blockkit = char_count <= LONG_DOC_THRESHOLD_CHARS
-            || (char_count <= RICH_BLOCKKIT_MAX_CHARS
-                && has_table
-                && headings < 3
-                && !has_explicit_title);
-        if stays_rich_blockkit {
-            return DeliveryPlan::RichBlockKit {
-                markdown: sanitized,
-            };
-        }
-
-        plan_long_markdown(&sanitized, title, explicit_teaser, None, caps)
     }
 
     /// Plan delivery for a local deliverable file.
@@ -974,44 +934,27 @@ mod tests {
     #[test]
     fn plans_all_five_content_routes_and_capability_fallbacks() {
         let full_caps = DeliveryCapabilities::default();
+        let dir = tempfile::tempdir().unwrap();
+        let raster_dir = dir.path().join("raster");
 
-        // 1. Short chat (< 800 chars, no table/multi-sections).
-        let short = DeliveryPlanner::plan_text(
-            "Build passed in 14s; ready to merge.",
-            None,
-            None,
-            full_caps,
-        );
-        assert!(matches!(short, DeliveryPlan::ShortChat { .. }));
-        assert_eq!(short.kind(), DeliveryKind::ShortChat);
-
-        // 2. Medium structured status (table or 800..=2000 chars) -> RichBlockKit.
-        let small_table = "| Check | State |\n| --- | --- |\n| fmt | pass |\n| clippy | pass |";
-        let med_table = DeliveryPlanner::plan_text(small_table, None, None, full_caps);
-        assert!(matches!(med_table, DeliveryPlan::RichBlockKit { .. }));
-        assert_eq!(med_table.kind(), DeliveryKind::RichBlockKit);
-
-        let med_text = "Status update line with concrete metrics.\n".repeat(30); // ~1260 chars
-        let med_plan = DeliveryPlanner::plan_text(&med_text, None, None, full_caps);
-        assert!(matches!(med_plan, DeliveryPlan::RichBlockKit { .. }));
-
-        // Structured status table between 2001..=2500 chars without multi-section headings stays RichBlockKit.
-        let mut mid_table =
-            String::from("Service snapshot:\n\n| Service | Latency |\n| --- | --- |\n");
-        while mid_table.chars().count() < 2200 {
-            mid_table.push_str("| worker-node-01 | 12ms p95 healthy |\n");
-        }
-        assert!((2001..=2500).contains(&mid_table.chars().count()));
-        let mid_table_plan = DeliveryPlanner::plan_text(&mid_table, None, None, full_caps);
-        assert!(matches!(mid_table_plan, DeliveryPlan::RichBlockKit { .. }));
-
-        // 3. Long report (> 2000 chars):
-        //    (a) full caps -> CanvasWithMdFallback (sanitized canvas + 3-line teaser)
+        // Long report file capability fallbacks:
+        // (a) full caps -> CanvasWithMdFallback (sanitized canvas + 3-line teaser)
         let mut long_doc = String::from("# Quarterly Architecture Audit\n\n#### Deep Finding\n\n");
         long_doc.push_str(&"Concrete observation line for capacity planning.\n".repeat(55));
         assert!(long_doc.chars().count() > LONG_DOC_THRESHOLD_CHARS);
+        let long_md_path = dir.path().join("quarterly-architecture-audit.md");
+        std::fs::write(&long_md_path, &long_doc).unwrap();
 
-        let canvas_plan = DeliveryPlanner::plan_text(&long_doc, None, None, full_caps);
+        let canvas_plan = DeliveryPlanner::plan_file(
+            &long_md_path,
+            None,
+            None,
+            None,
+            full_caps,
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
         match canvas_plan {
             DeliveryPlan::CanvasWithMdFallback {
                 title,
@@ -1029,12 +972,21 @@ mod tests {
             other => panic!("expected CanvasWithMdFallback, got {other:?}"),
         }
 
-        //    (b) can_canvas = false, can_upload_files = true -> UploadMarkdown
+        // (b) can_canvas = false, can_upload_files = true -> UploadMarkdown
         let md_only_caps = DeliveryCapabilities {
             can_canvas: false,
             can_upload_files: true,
         };
-        let md_plan = DeliveryPlanner::plan_text(&long_doc, None, None, md_only_caps);
+        let md_plan = DeliveryPlanner::plan_file(
+            &long_md_path,
+            None,
+            None,
+            None,
+            md_only_caps,
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
         match md_plan {
             DeliveryPlan::UploadMarkdown {
                 title,
@@ -1050,12 +1002,21 @@ mod tests {
             other => panic!("expected UploadMarkdown, got {other:?}"),
         }
 
-        //    (c) can_canvas = false, can_upload_files = false -> ChunkedTextFallback + reinstall hint
+        // (c) can_canvas = false, can_upload_files = false -> ChunkedTextFallback + reinstall hint
         let no_scope_caps = DeliveryCapabilities {
             can_canvas: false,
             can_upload_files: false,
         };
-        let chunk_plan = DeliveryPlanner::plan_text(&long_doc, None, None, no_scope_caps);
+        let chunk_plan = DeliveryPlanner::plan_file(
+            &long_md_path,
+            None,
+            None,
+            None,
+            no_scope_caps,
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
         match chunk_plan {
             DeliveryPlan::ChunkedTextFallback {
                 teaser,
@@ -1071,9 +1032,7 @@ mod tests {
             other => panic!("expected ChunkedTextFallback, got {other:?}"),
         }
 
-        // 4 & 5. File routes: .md, .png, .pdf, and empty/missing rejection.
-        let dir = tempfile::tempdir().unwrap();
-        let raster_dir = dir.path().join("raster");
+        // File routes: .md, .png, .pdf, and empty/missing rejection.
         let md_path = dir.path().join("audit.md");
         std::fs::write(&md_path, "# Audit\nAll clear.\n").unwrap();
         let file_md_plan = DeliveryPlanner::plan_file(

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "tw-animate-css";
 @import "../larry-ui/theme/larry-ui-entry.css";
 
 /* cc-moss semantic aliases layered cleanly over official larry-ui theme tokens (zero hardcoded hex) */
@@ -49,13 +48,6 @@
   --shadow-drawer: -16px 0 42px -16px rgb(17 19 24 / 0.18);
   --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.04);
   --shadow-md: 0 8px 24px -6px rgb(0 0 0 / 0.12), 0 1px 3px 0 rgb(0 0 0 / 0.05);
-
-  --dur-fast: var(--dl-dur-fast, 130ms);
-  --dur-base: var(--dl-dur-base, 190ms);
-  --dur-exit: var(--dl-dur-exit, 145ms);
-  --dur-enter: var(--dl-dur-enter, 220ms);
-  --dur-sweep: 900ms;
-  --dur-shimmer: 1650ms;
 }
 
 @theme inline {
@@ -300,6 +292,10 @@ html[data-nav-dir="fade"]::view-transition-new(larry-main) {
 
 @media (prefers-reduced-motion: reduce) {
   .dot-live,
+  .larry-page-enter-forward,
+  .larry-page-enter-backward,
+  .larry-page-enter-fade,
+  .larry-swap-in,
   .larry-title-swap-forward,
   .larry-title-swap-backward,
   .larry-chrome-fade,
