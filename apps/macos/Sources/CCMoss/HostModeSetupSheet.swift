@@ -132,7 +132,7 @@ private struct HostModeSetupWindowContainer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var pushTransition: AnyTransition {
-        .calmPageSlide(forward: showingSlack, distance: 24, reduceMotion: reduceMotion)
+        .calmPageSlide(forward: showingSlack, distance: 18, reduceMotion: reduceMotion)
     }
 
     var body: some View {
@@ -162,7 +162,7 @@ private struct HostModeSetupWindowContainer: View {
                     hostWindowProvider: { HostModeSetupWindow.currentWindow },
                     onOpenSlack: { ownerId in
                         slackInitialOwnerId = ownerId
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
+                        withAnimation(.easeOut(duration: 0.24)) {
                             showingSlack = true
                         }
                     },
@@ -179,7 +179,7 @@ private struct HostModeSetupWindowContainer: View {
 
     private func returnToHostSetup() {
         HostModeSetupWindow.currentWindow?.level = .normal
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
+        withAnimation(.easeOut(duration: 0.24)) {
             showingSlack = false
         }
     }
@@ -489,12 +489,14 @@ struct HostModeSetupSheet: View {
                                     loadingStageCard
                                 } else if let current = activeRequirement {
                                     activeStageCard(for: current)
+                                        .compositingGroup()
                                         .transition(.opacity)
                                     if current.id != .slackConnected, let connectedSlackIdentityStrip {
                                         connectedSlackIdentityStrip
                                     }
                                 } else {
                                     readyStageCard
+                                        .compositingGroup()
                                         .transition(.opacity)
                                 }
 
@@ -544,12 +546,14 @@ struct HostModeSetupSheet: View {
                 loadingStageCard
             } else if let current = activeRequirement {
                 activeStageCard(for: current)
+                    .compositingGroup()
                     .transition(.opacity)
                 if current.id != .slackConnected, let connectedSlackIdentityStrip {
                     connectedSlackIdentityStrip
                 }
             } else {
                 readyStageCard
+                    .compositingGroup()
                     .transition(.opacity)
             }
 
@@ -744,7 +748,8 @@ struct HostModeSetupSheet: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 36)
+                .padding(.vertical, 6)
+                .frame(minHeight: 42)
                 .background(isCurrent ? Theme.brand.opacity(scheme == .dark ? 0.08 : 0.05) : .clear)
 
                 if index < items.count - 1 {
@@ -1048,6 +1053,7 @@ struct HostModeSetupSheet: View {
                 Rectangle()
                     .fill(Color.green.opacity(scheme == .dark ? 0.22 : 0.16))
                     .frame(height: 1)
+                    .padding(.vertical, 2)
                 slackIdentityRow(status)
             }
         }
@@ -1181,6 +1187,7 @@ struct HostModeSetupSheet: View {
 
             if showAlwaysOnOptions {
                 alwaysOnSection
+                    .compositingGroup()
                     .transition(.opacity)
             }
         }
@@ -1247,7 +1254,7 @@ struct HostModeSetupSheet: View {
     }
 
     private func advisoryRow(_ advisory: HostModeGate.Advisory) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 10) {
             Circle()
                 .fill(Theme.amber.opacity(0.85))
                 .frame(width: 6, height: 6)
@@ -1268,6 +1275,7 @@ struct HostModeSetupSheet: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+        .frame(minHeight: 42)
     }
 
     // MARK: - Footer

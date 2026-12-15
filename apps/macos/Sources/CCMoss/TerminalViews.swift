@@ -155,6 +155,7 @@ struct TerminalSettings: View {
                               detail: L.t("Needs Accessibility for tabs; uses windows until then.",
                                           "需辅助功能权限，未开前用新窗口。"),
                               divider: prefs.ghosttyMissing)
+                    .compositingGroup()
                     .transition(.opacity)
             }
             if prefs.ghosttyMissing, let url = Terminal.ghostty.downloadURL {

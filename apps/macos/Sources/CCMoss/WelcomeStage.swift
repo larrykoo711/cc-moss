@@ -33,7 +33,7 @@ struct WelcomeStage: View {
     @State private var voiceSaidAt: Date?
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion || still != nil)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || still != nil)) { context in
             let t = still ?? (reduceMotion ? 2.0 : context.date.timeIntervalSince(start))
             let sinceHit = still != nil ? (hits > 0 ? 0.6 : .infinity)
                 : hitAt.map { context.date.timeIntervalSince($0) } ?? .infinity
@@ -155,6 +155,7 @@ struct WelcomeStage: View {
                             t: t
                         )
                     }
+                    .compositingGroup()
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 } else {
                     ZStack {
@@ -174,6 +175,7 @@ struct WelcomeStage: View {
                             t: t
                         )
                     }
+                    .compositingGroup()
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
             }
@@ -319,6 +321,7 @@ struct WelcomeStage: View {
                 miniPanel
                     .offset(y: 58)
                     .id(hits)
+                    .compositingGroup()
                     .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
             } else if double, yours {
                 Text(count % 2 == 1 ? L.t("Once more!", "再按一下！") : L.t("Tap \(tapKey!.glyph) twice", "连按两下 \(tapKey!.glyph)"))
@@ -470,6 +473,7 @@ struct WelcomeStage: View {
             VStack(alignment: .trailing, spacing: 2) {
                 moBubble(scene.2)
                     .id(scene.2)
+                    .compositingGroup()
                     .transition(.scale(scale: 0.72, anchor: .bottomTrailing).combined(with: .opacity))
                 Group {
                     if still != nil {
@@ -612,7 +616,7 @@ struct WelcomeStage: View {
 
     private var banner: some View {
         HStack(spacing: 10) {
-            AppIconTile(size: 32)
+            AppIconTile(size: 32, animated: false)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L.t("\(Self.demoNames[1]) needs you", "\(Self.demoNames[1]) 需要你确认")).font(.system(size: 12, weight: .semibold))
                 Text(L.t("It wants to do something and is waiting for your OK.", "它想做一件事，等你点头。"))

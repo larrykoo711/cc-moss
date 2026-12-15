@@ -151,6 +151,7 @@ struct SettingsView: View {
                     .padding(.bottom, 20)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .id(tab)
                 .scrollIndicators(.never)
             }
             .padding(.leading, 6)
@@ -903,7 +904,9 @@ struct ProgramRow: View {
 /// The app icon, drawn: the Continuum mark on the dark tile of docs/assets/icon.svg.
 struct AppIconTile: View {
     var size: CGFloat = 96
+    var animated: Bool = true
     @State private var start = Date()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -916,8 +919,15 @@ struct AppIconTile: View {
                         .strokeBorder(Color.white.opacity(0.08))
                 )
                 .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-            TimelineView(.animation) { context in
-                Continuum(phase: (context.date.timeIntervalSince(start) / 3).truncatingRemainder(dividingBy: 1))
+            if animated {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+                    Continuum(phase: reduceMotion ? 0.25 : (context.date.timeIntervalSince(start) / 3).truncatingRemainder(dividingBy: 1))
+                        .stroke(style: StrokeStyle(lineWidth: size * 0.07, lineCap: .round, lineJoin: .round))
+                        .foregroundStyle(Theme.brand)
+                        .frame(width: size * 0.75, height: size * 0.75)
+                }
+            } else {
+                Continuum(phase: 0.25)
                     .stroke(style: StrokeStyle(lineWidth: size * 0.07, lineCap: .round, lineJoin: .round))
                     .foregroundStyle(Theme.brand)
                     .frame(width: size * 0.75, height: size * 0.75)

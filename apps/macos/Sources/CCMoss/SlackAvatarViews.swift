@@ -514,11 +514,11 @@ struct SlackMemberPickerPopover: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             searchBar
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             memberList
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             manualSection
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             footer
         }
         .frame(width: 324)
@@ -960,11 +960,11 @@ struct SlackChannelPickerPopover: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             searchBar
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             channelList
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             manualSection
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             footer
         }
         .frame(width: 320)
@@ -1444,7 +1444,7 @@ struct SlackQuietHoursPopover: View {
                 presetButton(label: L.t("Off", "关闭"), raw: "")
             }
 
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
 
             // Structured start / end pickers
             VStack(spacing: 8) {
@@ -1466,7 +1466,7 @@ struct SlackQuietHoursPopover: View {
                     .foregroundStyle(Theme.amberText(scheme))
             }
 
-            Divider().opacity(0.5)
+            Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
 
             HStack(spacing: 8) {
                 if !currentValue.isEmpty {

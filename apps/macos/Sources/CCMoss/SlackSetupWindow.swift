@@ -144,7 +144,7 @@ struct SlackSetupWizardView: View {
 
     private func transitionStep(to next: SlackSetupStep) {
         stepForward = next.rawValue >= step.rawValue
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.90)) {
+        withAnimation(.easeOut(duration: 0.24)) {
             step = next
         }
     }
@@ -239,25 +239,28 @@ struct SlackSetupWizardView: View {
                 .fill(Theme.hairline(scheme))
                 .frame(height: 1)
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch step {
-                    case .createApp:
-                        step1CreateApp
-                    case .credentials:
-                        step2Credentials
-                    case .verify:
-                        step3Verify
+            ZStack(alignment: .top) {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch step {
+                        case .createApp:
+                            step1CreateApp
+                        case .credentials:
+                            step2Credentials
+                        case .verify:
+                            step3Verify
+                        }
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
+                    .frame(width: SlackSetupWindow.size.width, alignment: .leading)
                 }
+                .scrollIndicators(.never)
                 .id(step)
                 .transition(stepTransition)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 16)
-                .frame(width: SlackSetupWindow.size.width, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .clipped()
-            .scrollIndicators(.never)
 
             Rectangle()
                 .fill(Theme.hairline(scheme))
@@ -307,24 +310,27 @@ struct SlackSetupWizardView: View {
 
                 WelcomeGlassStageCard(accent: accent, cornerRadius: 20) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ScrollView(.vertical) {
-                            VStack(alignment: .leading, spacing: 14) {
-                                switch step {
-                                case .createApp:
-                                    step1CreateApp
-                                case .credentials:
-                                    step2Credentials
-                                case .verify:
-                                    step3Verify
+                        ZStack(alignment: .top) {
+                            ScrollView(.vertical) {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    switch step {
+                                    case .createApp:
+                                        step1CreateApp
+                                    case .credentials:
+                                        step2Credentials
+                                    case .verify:
+                                        step3Verify
+                                    }
                                 }
+                                .padding(22)
+                                .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                             }
+                            .scrollIndicators(.never)
                             .id(step)
                             .transition(stepTransition)
-                            .padding(22)
-                            .frame(width: WelcomeView.size.width - 32 - 344 - 16, alignment: .leading)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .clipped()
-                        .scrollIndicators(.never)
 
                         Rectangle()
                             .fill(Theme.hairline(scheme))
@@ -766,6 +772,7 @@ struct SlackSetupWizardView: View {
                     .fill(Theme.amber.opacity(scheme == .dark ? 0.16 : 0.10)))
                 .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.32 : 0.26), lineWidth: 1))
+                .compositingGroup()
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
@@ -1106,7 +1113,7 @@ struct SlackSetupWizardView: View {
                     .foregroundStyle(Theme.okText(scheme))
             }
 
-            VStack(spacing: 7) {
+            VStack(spacing: 9) {
                 summaryPair(L.t("Workspace", "工作区"), value: workspace)
                 HStack(spacing: 8) {
                     Text(L.t("Bot", "机器人"))
@@ -1125,6 +1132,7 @@ struct SlackSetupWizardView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .frame(minHeight: 26)
                 HStack(spacing: 8) {
                     Text("Owner")
                         .font(.system(size: 12))
@@ -1142,6 +1150,7 @@ struct SlackSetupWizardView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .frame(minHeight: 26)
                 summaryPair(L.t("File permissions", "文件权限"), value: files)
             }
         }
@@ -1169,6 +1178,7 @@ struct SlackSetupWizardView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+        .frame(minHeight: 26)
     }
 
     private var failureNoteCard: some View {

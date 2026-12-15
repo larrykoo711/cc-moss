@@ -26,8 +26,10 @@ struct PetSettings: View {
                     .onChange(of: interaction) { _, _ in changed() }
                 }
             }
+            .compositingGroup()
             .transition(.opacity)
             voiceCard
+                .compositingGroup()
                 .transition(.opacity)
         }
     }
@@ -54,10 +56,14 @@ struct PetSettings: View {
                         divider: false) {
                     SoftButton(title: L.t("Preview", "试听"), icon: "play.fill") { Speaker.shared.chime() }
                 }
+                .compositingGroup()
                 .transition(.opacity)
             case .speak:
-                voiceRows
-                    .transition(.opacity)
+                VStack(spacing: 0) {
+                    voiceRows
+                }
+                .compositingGroup()
+                .transition(.opacity)
             }
         }
     }

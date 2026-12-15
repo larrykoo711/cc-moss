@@ -174,32 +174,34 @@ struct PermissionsSettings: View {
                           documentsAccess: documentsAccess,
                           divider: false)
         }
-        SettingsCard(title: L.t("Automation", "自动化")) {
-            let targets = center.targets(model.terminals)
-            if targets.isEmpty {
-                let name = model.terminals.current?.terminal.displayName ?? L.t("Your terminal", "你的终端")
-                CardRow(title: L.t("\(name) needs no permission", "\(zhPad(name, leading: false))无需自动化权限"),
-                        detail: nil,
-                        divider: false) { EmptyView() }
-            } else {
-                ForEach(Array(targets.enumerated()), id: \.element) { i, target in
-                    PermissionRow(kind: .automation(target), divider: i < targets.count - 1)
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsCard(title: L.t("Automation", "自动化")) {
+                let targets = center.targets(model.terminals)
+                if targets.isEmpty {
+                    let name = model.terminals.current?.terminal.displayName ?? L.t("Your terminal", "你的终端")
+                    CardRow(title: L.t("\(name) needs no permission", "\(zhPad(name, leading: false))无需自动化权限"),
+                            detail: nil,
+                            divider: false) { EmptyView() }
+                } else {
+                    ForEach(Array(targets.enumerated()), id: \.element) { i, target in
+                        PermissionRow(kind: .automation(target), divider: i < targets.count - 1)
+                    }
                 }
+            }
+            Text(L.t("If a permission stops working after an update, toggle cc-moss off and on in System Settings.",
+                     "升级后权限若失效，在系统设置里重新开关一次即可。"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+        }
+        .task {
+            while !Task.isCancelled {
+                center.refresh(terminals: model.terminals, client: model.client)
+                if !center.pinned { await NotificationStatus.shared.refresh() }
+                try? await Task.sleep(for: .seconds(2))
             }
         }
-        Text(L.t("If a permission stops working after an update, toggle cc-moss off and on in System Settings.",
-                 "升级后权限若失效，在系统设置里重新开关一次即可。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .task {
-                while !Task.isCancelled {
-                    center.refresh(terminals: model.terminals, client: model.client)
-                    if !center.pinned { await NotificationStatus.shared.refresh() }
-                    try? await Task.sleep(for: .seconds(2))
-                }
-            }
     }
 }
 

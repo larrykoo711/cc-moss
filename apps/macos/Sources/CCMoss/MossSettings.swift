@@ -768,68 +768,72 @@ private struct HostReadinessCard: View {
     }
 
     var body: some View {
-        SettingsCard(title: L.t("Always-On Mac", "常开设备与重启恢复")) {
-            if !isVisible {
-                stewardDisclosure
-            } else {
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsCard(title: L.t("Always-On Mac", "常开设备与重启恢复")) {
                 if mode == .steward {
                     stewardDisclosure
-                    Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                    if isVisible {
+                        Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
+                    }
                 }
-                CardRow(
-                    title: L.t("Keep Mac awake", "防止 Mac 休眠"),
-                    detail: nil
-                ) {
-                    Toggle("", isOn: Binding(
-                        get: { preventSleep },
-                        set: { next in
-                            guard loadedFlags, !demo, next != preventSleep else { return }
-                            saveFlag(HostReadiness.preventSleepKey, next) { preventSleep = next }
+                if isVisible {
+                    VStack(spacing: 0) {
+                        CardRow(
+                            title: L.t("Keep Mac awake", "防止 Mac 休眠"),
+                            detail: nil
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { preventSleep },
+                                set: { next in
+                                    guard loadedFlags, !demo, next != preventSleep else { return }
+                                    saveFlag(HostReadiness.preventSleepKey, next) { preventSleep = next }
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .cursor(.pointingHand)
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.preventSleepKey))
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .cursor(.pointingHand)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.preventSleepKey))
-                }
-                CardRow(
-                    title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
-                    detail: L.t("Restores after you sign back in.",
-                                "重新登录后自动恢复。")
-                ) {
-                    Toggle("", isOn: Binding(
-                        get: { autoRestoreOnBoot },
-                        set: { next in
-                            guard loadedFlags, !demo, next != autoRestoreOnBoot else { return }
-                            saveFlag(HostReadiness.autoRestoreOnBootKey, next) { autoRestoreOnBoot = next }
+                        CardRow(
+                            title: L.t("Auto-restore after restart", "重启后自动恢复会话"),
+                            detail: L.t("Restores after you sign back in.",
+                                        "重新登录后自动恢复。")
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { autoRestoreOnBoot },
+                                set: { next in
+                                    guard loadedFlags, !demo, next != autoRestoreOnBoot else { return }
+                                    saveFlag(HostReadiness.autoRestoreOnBootKey, next) { autoRestoreOnBoot = next }
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .cursor(.pointingHand)
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.autoRestoreOnBootKey))
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .cursor(.pointingHand)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled((!loadedFlags && !demo) || savingFlags.contains(HostReadiness.autoRestoreOnBootKey))
+                        readinessSection
+                    }
+                    .compositingGroup()
+                    .transition(.opacity)
                 }
-                readinessSection
+            }
+            if let flagProblem, isVisible {
+                Text(flagProblem)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.amberText(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
             }
         }
-        if let flagProblem, isVisible {
-            Text(flagProblem)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.amberText(scheme))
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
+        .task(id: "\(model.cliPath ?? "")-\(mode.rawValue)-\(isVisible)") {
+            guard !demo, isVisible else { return }
+            await refresh()
         }
-        Color.clear
-            .frame(height: 0)
-            .task(id: "\(model.cliPath ?? "")-\(mode.rawValue)-\(isVisible)") {
-                guard !demo, isVisible else { return }
-                await refresh()
-            }
-            .onDisappear {
-                copyResetTask?.cancel()
-            }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
     }
 
     private var stewardDisclosure: some View {
@@ -893,12 +897,23 @@ private struct HostReadinessCard: View {
                     from: r,
                     liveFullDiskAccess: demo ? nil : PermissionCenter.shared.fullDiskAccess
                 )
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(items) { item in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         checkRow(item)
+                        if index < items.count - 1 {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.05))
+                                .frame(height: 1)
+                        }
                     }
                     if let recovery = r.lastBootRecovery {
+                        if !items.isEmpty {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.05))
+                                .frame(height: 1)
+                        }
                         bootRecoveryRow(recovery)
+                            .padding(.top, 4)
                     }
                 }
             } else if let checkError {
@@ -933,7 +948,8 @@ private struct HostReadinessCard: View {
                 checkActionButton(action)
             }
         }
-        .frame(minHeight: 24)
+        .padding(.vertical, 5)
+        .frame(minHeight: 40)
         .accessibilityElement(children: .contain)
     }
 
@@ -1139,26 +1155,28 @@ private struct MossSearchCard: View {
     }
 
     var body: some View {
-        SettingsCard(title: L.t("Conversations", "对话内容")) {
-            CardRow(title: L.t("Let Moss search conversations", "允许 Moss 搜索对话内容"),
-                    detail: nil,
-                    divider: false) {
-                Toggle("", isOn: $on)
-                    .toggleStyle(.switch)
-                    .cursor(.pointingHand)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled(!known && !demo)
-                    .onChange(of: on) { _, value in save(value) }
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsCard(title: L.t("Conversations", "对话内容")) {
+                CardRow(title: L.t("Let Moss search conversations", "允许 Moss 搜索对话内容"),
+                        detail: nil,
+                        divider: false) {
+                    Toggle("", isOn: $on)
+                        .toggleStyle(.switch)
+                        .cursor(.pointingHand)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .disabled(!known && !demo)
+                        .onChange(of: on) { _, value in save(value) }
+                }
             }
+            Text(problem ?? L.t("Matched snippets are sent to the model. Panel search stays local.",
+                                "匹配片段会发给模型；面板搜索仅在本机进行。"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
         }
-        Text(problem ?? L.t("Matched snippets are sent to the model. Panel search stays local.",
-                            "匹配片段会发给模型；面板搜索仅在本机进行。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .task(id: model.cliPath) { await load() }
+        .task(id: model.cliPath) { await load() }
     }
 
     private func load() async {
@@ -1237,22 +1255,24 @@ private struct MossCheckupCard: View {
     }
 
     var body: some View {
-        SettingsCard(title: L.t("Checkup", "体检")) {
-            CardRow(title: L.t("Daily checkup", "每天体检")) {
-                toggle($checkup, key: MossDaily.checkupKey)
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsCard(title: L.t("Checkup", "体检")) {
+                CardRow(title: L.t("Daily checkup", "每天体检")) {
+                    toggle($checkup, key: MossDaily.checkupKey)
+                }
+                CardRow(title: L.t("Daily brief", "每天发体检简报"), divider: false) {
+                    toggle($brief, key: MossDaily.briefKey)
+                        .disabled(!checkup)
+                }
             }
-            CardRow(title: L.t("Daily brief", "每天发体检简报"), divider: false) {
-                toggle($brief, key: MossDaily.briefKey)
-                    .disabled(!checkup)
-            }
+            Text(problem ?? L.t("Runs on your first panel open each day.",
+                                "每天首次打开面板时自动体检。"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
         }
-        Text(problem ?? L.t("Runs on your first panel open each day.",
-                            "每天首次打开面板时自动体检。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .task(id: model.cliPath) { await load() }
+        .task(id: model.cliPath) { await load() }
     }
 
     private func toggle(_ value: Binding<Bool>, key: String) -> some View {

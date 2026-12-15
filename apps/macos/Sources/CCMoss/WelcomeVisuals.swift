@@ -270,7 +270,8 @@ struct WelcomeAtmosphericBackdrop: View {
             // Cached micro film grain (0% idle CPU, eliminates banding)
             WelcomeGrainOverlay(opacity: dark ? 0.032 : 0.018)
         }
-        .animation(live && !reduceMotion ? .easeInOut(duration: 0.72) : nil, value: mood)
+        .drawingGroup()
+        .animation(live && !reduceMotion ? .easeInOut(duration: 0.32) : nil, value: mood)
         .ignoresSafeArea()
         .allowsHitTesting(false)
     }
@@ -609,7 +610,7 @@ struct WelcomeEmbeddedShowcaseRail<BodyContent: View>: View {
         WelcomeGlassStageCard(accent: glowColor, cornerRadius: 20) {
             VStack(alignment: .leading, spacing: 0) {
                 // Visual hero zone with subtle live floating motion
-                TimelineView(.animation(paused: reduceMotion)) { ctx in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { ctx in
                     let t = reduceMotion ? 0 : ctx.date.timeIntervalSince(start)
                     ZStack {
                         WelcomeTwinkleSparkles(tint: glowColor, t: t)

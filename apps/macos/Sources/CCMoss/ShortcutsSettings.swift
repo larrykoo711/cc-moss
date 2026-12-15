@@ -52,7 +52,9 @@ struct ShortcutsSettings: View {
                 HotKeyRecorder(onSave: { shortcut = $0 })
             }
             if needsTrust {
-                AccessibilityRow(shortcut: shortcut).transition(.opacity)
+                AccessibilityRow(shortcut: shortcut)
+                    .compositingGroup()
+                    .transition(.opacity)
             }
         }
     }
@@ -127,6 +129,7 @@ struct ShortcutsSettings: View {
                     }
                     .padding(12)
                 }
+                .compositingGroup()
                 .transition(.opacity)
             }
         }
@@ -433,7 +436,8 @@ private struct PanelKeys: View {
                         KeyCap(text: item.0)
                     }
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 42)
                     if i < keys.count - 1 {
                         Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
                     }
@@ -508,7 +512,8 @@ private struct CustomAliasRow: View {
                     .opacity(hovering ? 1 : 0)
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: 40)
+            .padding(.vertical, 8)
+            .frame(minHeight: 42)
             Rectangle().fill(Color.primary.opacity(0.05)).frame(height: 1).padding(.horizontal, 12)
         }
         .contentShape(Rectangle())

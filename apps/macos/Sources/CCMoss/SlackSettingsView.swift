@@ -249,7 +249,8 @@ struct SlackSettingsView: View {
                         "Paste when creating a Slack App.",
                         "新建 Slack 应用时粘贴。"
                     ),
-                    divider: showConnectionActionsRow
+                    divider: showConnectionActionsRow,
+                    iconColumnWidth: 32
                 ) {
                     HStack(spacing: 6) {
                         SoftButton(
@@ -441,7 +442,8 @@ struct SlackSettingsView: View {
             title: L.t("Files and documents", "文件与文档权限"),
             detail: status.fileScopesReady
                 ? nil
-                : L.t("Update app manifest and reinstall in Slack.", "更新模板并在 Slack 重装应用。")
+                : L.t("Update app manifest and reinstall in Slack.", "更新模板并在 Slack 重装应用。"),
+            iconColumnWidth: 32
         ) {
             if status.fileScopesReady {
                 statusPill(
@@ -476,7 +478,8 @@ struct SlackSettingsView: View {
             detail: L.t(
                 "Asks in Slack before risky actions.",
                 "新习惯与敏感操作先在此确认。"
-            )
+            ),
+            iconColumnWidth: 32
         ) {
             if total == 0 {
                 statusPill(
@@ -525,7 +528,8 @@ struct SlackSettingsView: View {
             colors: Self.connectionTileColors,
             title: L.t("Actions", "连接管理"),
             detail: nil,
-            divider: false
+            divider: false,
+            iconColumnWidth: 32
         ) {
             if testing || disconnecting {
                 ProgressView().controlSize(.small)
@@ -1051,11 +1055,13 @@ struct SlackSettingsView: View {
         title: String,
         detail: String? = nil,
         divider: Bool = true,
+        iconColumnWidth: CGFloat = 22,
         @ViewBuilder control: () -> Control
     ) -> some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 IconTile(symbol: symbol, colors: colors, size: 22)
+                    .frame(width: iconColumnWidth)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14))

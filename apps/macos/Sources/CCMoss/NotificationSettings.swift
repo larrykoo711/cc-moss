@@ -25,27 +25,29 @@ struct NotificationSettings: View {
         }
         .task { await status.refresh() }
         if let model { AnswerHereCard(model: model) }
-        SettingsCard(title: L.t("What to Tell You", "提醒哪些事")) {
-            KindRow(kind: .needsYou,
-                    title: L.t("Waiting for you", "在等你"),
-                    detail: L.t("Needs your approval or answer.", "需要确认或回答问题时。"))
-            KindRow(kind: .interrupted,
-                    title: L.t("Session stopped", "会话断了"),
-                    detail: L.t("Stopped unexpectedly; progress is safe.", "意外停下时提醒，进度都在。"))
-            KindRow(kind: .finished,
-                    title: L.t("Turn finished", "这一轮做完了"),
-                    detail: L.t("Fires after every reply; off by default.", "每轮都响，默认关闭。"))
-            KindRow(kind: .restored,
-                    title: L.t("Back again", "找回来了"),
-                    detail: nil,
-                    divider: false)
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsCard(title: L.t("What to Tell You", "提醒哪些事")) {
+                KindRow(kind: .needsYou,
+                        title: L.t("Waiting for you", "在等你"),
+                        detail: L.t("Needs your approval or answer.", "需要确认或回答问题时。"))
+                KindRow(kind: .interrupted,
+                        title: L.t("Session stopped", "会话断了"),
+                        detail: L.t("Stopped unexpectedly; progress is safe.", "意外停下时提醒，进度都在。"))
+                KindRow(kind: .finished,
+                        title: L.t("Turn finished", "这一轮做完了"),
+                        detail: L.t("Fires after every reply; off by default.", "每轮都响，默认关闭。"))
+                KindRow(kind: .restored,
+                        title: L.t("Back again", "找回来了"),
+                        detail: nil,
+                        divider: false)
+            }
+            Text(L.t("Repeats within 30s count once. Quiet while the panel is open.",
+                     "同会话 30 秒内只提醒一次；面板开着时不打扰。"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
         }
-        Text(L.t("Repeats within 30s count once. Quiet while the panel is open.",
-                 "同会话 30 秒内只提醒一次；面板开着时不打扰。"))
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
     }
 
     private var modeDetail: String? {

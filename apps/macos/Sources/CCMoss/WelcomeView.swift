@@ -40,8 +40,14 @@ struct WelcomeView: View {
     @State private var subflowForward = true
     @State private var celebratedDone = false
     @State private var hostRefreshTick = 0
-    /// Drives the staggered entrance; reset on every step change.
-    @State private var shown = false
+    /// Drives the staggered entrance and clean non-overlapping exit on step changes.
+    fileprivate enum StepPhase: Equatable {
+        case entering
+        case visible
+        case exiting
+    }
+    @State private var stepPhase: StepPhase
+    @State private var moveGeneration: UInt64 = 0
     @State private var appeared = false
     @State private var plan: InstallPlan?
     @State private var slackStatus: SlackStatus?
@@ -104,7 +110,7 @@ struct WelcomeView: View {
         _selectedMode = State(initialValue: mode ?? model.mossDesk.status?.mode ?? .steward)
         _fullDiskAccess = State(initialValue: fullDiskAccess)
         _shortcut = State(initialValue: live ? PanelShortcut.load(.standard) : .default)
-        _shown = State(initialValue: !live)
+        _stepPhase = State(initialValue: live ? .entering : .visible)
         _appeared = State(initialValue: !live)
         _moWasAlreadyEnabled = State(initialValue: live && start == .mo && UserDefaults.standard.bool(forKey: PetController.enabledKey))
     }
@@ -118,8 +124,8 @@ struct WelcomeView: View {
         "\(flow.step.rawValue)-\(selectedMode.rawValue)"
     }
 
-    private var isCompactStartup: Bool {
-        flow.step == .startup && selectedMode == .host
+    private var isStepVisible: Bool {
+        stepPhase == .visible
     }
 
     private func refreshFullDiskAccess() async {
@@ -130,7 +136,7 @@ struct WelcomeView: View {
     }
 
     private var subflowTransition: AnyTransition {
-        .calmPageSlide(forward: subflowForward, distance: 24, reduceMotion: reduceMotion)
+        .calmPageSlide(forward: subflowForward, distance: 18, reduceMotion: reduceMotion)
     }
 
     private var activeMood: WelcomeMood {
@@ -319,8 +325,10 @@ struct WelcomeView: View {
             Group {
                 if isCenteredHeroStep {
                     centeredHeroContent
+                        .transition(.identity)
                 } else {
                     splitStepContent
+                        .transition(.identity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -415,10 +423,12 @@ struct WelcomeView: View {
                 still: live ? nil : 2.0
             )
             .id(flow.step)
+            .transition(.identity)
             .frame(maxWidth: 680)
             .frame(height: flow.step == .welcome ? 254 : 244)
-            .scaleEffect(shown ? 1 : 0.92)
-            .opacity(shown ? 1 : 0)
+            .compositingGroup()
+            .scaleEffect(isStepVisible ? 1 : (reduceMotion ? 1 : 0.96))
+            .opacity(isStepVisible ? 1 : 0)
             .contentShape(Rectangle())
             .onTapGesture {
                 if live, flow.step == .done, !primaryStepBlocked {
@@ -435,14 +445,14 @@ struct WelcomeView: View {
                     .padding(.vertical, 4)
                     .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.16 : 0.10)))
                     .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.28), lineWidth: 0.6))
-                    .rise(shown, order: 0, forward: forward)
+                    .rise(stepPhase, order: 0, forward: forward, reduceMotion: reduceMotion)
 
                 Text(copy.title)
                     .font(.system(size: 31, weight: .bold))
                     .tracking(-0.4)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .rise(shown, order: 1, forward: forward)
+                    .rise(stepPhase, order: 1, forward: forward, reduceMotion: reduceMotion)
 
                 Text(copy.body)
                     .font(.system(size: 14))
@@ -451,20 +461,21 @@ struct WelcomeView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 540)
                     .fixedSize(horizontal: false, vertical: true)
-                    .rise(shown, order: 2, forward: forward)
+                    .rise(stepPhase, order: 2, forward: forward, reduceMotion: reduceMotion)
 
                 if flow.step == .welcome {
                     welcomeCapabilityStrip
                         .padding(.top, 8)
-                        .rise(shown, order: 3, forward: forward)
+                        .rise(stepPhase, order: 3, forward: forward, reduceMotion: reduceMotion)
                 } else {
                     doneSummary
                         .frame(maxWidth: 500)
                         .padding(.top, 6)
-                        .rise(shown, order: 3, forward: forward)
+                        .rise(stepPhase, order: 3, forward: forward, reduceMotion: reduceMotion)
                 }
             }
             .id(flow.step)
+            .transition(.identity)
             .padding(.horizontal, 36)
 
             Spacer(minLength: 14)
@@ -524,7 +535,7 @@ struct WelcomeView: View {
     private var splitStepContent: some View {
         HStack(spacing: 18) {
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: isCompactStartup ? 10 : 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text(copy.eyebrow)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.brand)
@@ -532,26 +543,27 @@ struct WelcomeView: View {
                         .padding(.vertical, 3.5)
                         .background(Capsule().fill(Theme.brand.opacity(scheme == .dark ? 0.16 : 0.10)))
                         .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.26), lineWidth: 0.5))
-                        .rise(shown, order: 0, forward: forward)
+                        .rise(stepPhase, order: 0, forward: forward, reduceMotion: reduceMotion)
 
                     Text(copy.title)
                         .font(.system(size: 25, weight: .bold))
                         .tracking(-0.3)
                         .fixedSize(horizontal: false, vertical: true)
-                        .rise(shown, order: 1, forward: forward)
+                        .rise(stepPhase, order: 1, forward: forward, reduceMotion: reduceMotion)
 
                     Text(copy.body)
                         .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
                         .lineSpacing(3.5)
                         .fixedSize(horizontal: false, vertical: true)
-                        .rise(shown, order: 2, forward: forward)
+                        .rise(stepPhase, order: 2, forward: forward, reduceMotion: reduceMotion)
 
                     controls
-                        .padding(.top, isCompactStartup ? 2 : 6)
-                        .rise(shown, order: 3, forward: forward)
+                        .padding(.top, 6)
+                        .rise(stepPhase, order: 3, forward: forward, reduceMotion: reduceMotion)
                 }
                 .id(flow.step)
+                .transition(.identity)
                 .padding(.vertical, 16)
                 .padding(.leading, 12)
                 .padding(.trailing, 8)
@@ -699,7 +711,7 @@ struct WelcomeView: View {
                                 .foregroundStyle(ready ? Theme.okText(scheme) : Color.secondary)
                         }
                     }
-                    .frame(width: 24, height: 24)
+                    .frame(width: 22, height: 22)
                     .animation(.spring(response: 0.35, dampingFraction: 0.6).delay(Double(i) * 0.08), value: ready)
                     Text(L.t(part.en, part.zh)).font(.system(size: 13))
                 }
@@ -961,44 +973,54 @@ struct WelcomeView: View {
 
     private var assistantControls: some View {
         VStack(spacing: 10) {
-            ChoiceCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text(L.t("Assistant", "默认助手"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                        Spacer(minLength: 6)
-                        AgentSlidingSwitch(
-                            selection: Binding(
-                                get: { selectedAgent },
-                                set: { chooseAgent($0) }
-                            ),
-                            style: .compact
-                        )
-                    }
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(assistantCaption)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.caption)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if selectedAssistantStatus?.isReady == true {
-                            Spacer(minLength: 4)
-                            HStack(spacing: 3) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(L.t("Ready", "已就绪"))
-                                    .font(.system(size: 10.5, weight: .semibold))
+            ChoiceCard(padding: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(L.t("Assistant", "默认助手"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                            Spacer(minLength: 6)
+                            AgentSlidingSwitch(
+                                selection: Binding(
+                                    get: { selectedAgent },
+                                    set: { chooseAgent($0) }
+                                ),
+                                style: .compact
+                            )
+                        }
+                        HStack(alignment: .center, spacing: 6) {
+                            Text(assistantCaption)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if selectedAssistantStatus?.isReady == true {
+                                Spacer(minLength: 4)
+                                HStack(spacing: 3) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(L.t("Ready", "已就绪"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                .foregroundStyle(Theme.okText(scheme))
+                                .fixedSize()
                             }
-                            .foregroundStyle(Theme.okText(scheme))
-                            .fixedSize()
                         }
                     }
-                    Divider().opacity(0.45).padding(.vertical, 2)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .frame(minHeight: 44)
+
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 1)
+                        .padding(.horizontal, 13)
+
                     HStack(spacing: 8) {
                         Text(L.t("Effort", "推理强度"))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                             .fixedSize()
                         Spacer(minLength: 6)
@@ -1010,6 +1032,9 @@ struct WelcomeView: View {
                             options: SessionEffort.allCases.map { ($0.rawValue, $0.label()) }
                         )
                     }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .frame(minHeight: 44)
                 }
             }
             ChoiceCard {
@@ -1405,9 +1430,9 @@ struct WelcomeView: View {
         }
         persistWelcomeCheckpoint(withHostSetup: next != .none)
         subflowForward = forward
-        // Single fixed window size (Raycast standard): calm 24pt glide + crossfade
+        // Single fixed window size (Raycast standard): calm 18pt glide + crossfade
         // in-place without resizing the NSWindow or sweeping a 960px frame at high speed.
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.92)) {
+        withAnimation(.easeOut(duration: 0.24)) {
             subflow = next
         }
     }
@@ -1758,19 +1783,33 @@ struct WelcomeView: View {
 
     private func move(forward: Bool, _ change: @escaping (inout WelcomeFlow) -> Void) {
         self.forward = forward
+        moveGeneration &+= 1
+        let generation = moveGeneration
         if forward { WelcomeSound.step() }
-        // Out quickly, swap, then rise in one by one.
-        withAnimation(.easeIn(duration: reduceMotion ? 0.1 : 0.14)) { shown = false }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.1 : 0.15)) {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { change(&flow) }
+        // Exit swiftly as a single composited layer, swap with zero animation so
+        // the old step is 100% gone, then rise the new step in cleanly.
+        let exitDuration = reduceMotion ? 0.08 : 0.11
+        withAnimation(.easeOut(duration: exitDuration)) { stepPhase = .exiting }
+        DispatchQueue.main.asyncAfter(deadline: .now() + exitDuration + 0.01) {
+            guard moveGeneration == generation else { return }
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                change(&flow)
+                stepPhase = .entering
+            }
             WelcomeWindow.currentStep = flow.step
             persistWelcomeCheckpoint(withHostSetup: subflow != .none)
-            enter()
+            DispatchQueue.main.async {
+                guard moveGeneration == generation else { return }
+                enter()
+            }
         }
     }
 
     private func enter() {
-        withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { shown = true }
+        let animation: Animation = reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.34, dampingFraction: 0.88)
+        withAnimation(animation) { stepPhase = .visible }
     }
 
     private func refreshLaunchReadiness() async {
@@ -1844,8 +1883,10 @@ struct WelcomeView: View {
                 still: live ? nil : 2.0
             )
             .id(flow.step)
-            .scaleEffect(shown ? 1 : 0.94)
-            .opacity(shown ? 1 : 0)
+            .transition(.identity)
+            .compositingGroup()
+            .scaleEffect(isStepVisible ? 1 : (reduceMotion ? 1 : 0.96))
+            .opacity(isStepVisible ? 1 : 0)
         }
     }
 }
@@ -1854,45 +1895,69 @@ struct WelcomeView: View {
 
 private struct CalmPageSlideModifier: ViewModifier {
     let xOffset: CGFloat
-    let scale: CGFloat
     let opacity: Double
 
     func body(content: Content) -> some View {
         content
+            .compositingGroup()
             .offset(x: xOffset)
-            .scaleEffect(scale)
             .opacity(opacity)
     }
 }
 
 extension AnyTransition {
-    /// Calm Raycast-grade page transition: short directional glide (24pt default) + subtle depth scale
-    /// + opacity crossfade. Avoids full-width `.move(edge:)` which sweeps a 960pt window across the
-    /// screen at high speed and reads like a harsh flash.
-    static func calmPageSlide(forward: Bool, distance: CGFloat = 24, reduceMotion: Bool = false) -> AnyTransition {
+    /// Calm Raycast-grade page transition: short directional glide (18pt default)
+    /// + opacity crossfade inside a single compositing group (no scaling blur or
+    /// border ghosting). Avoids full-width `.move(edge:)` which sweeps a 960pt
+    /// window across the screen at high speed.
+    static func calmPageSlide(forward: Bool, distance: CGFloat = 18, reduceMotion: Bool = false) -> AnyTransition {
         if reduceMotion { return .opacity }
         let enterOffset: CGFloat = forward ? distance : -distance
         let exitOffset: CGFloat = forward ? -distance * 0.65 : distance * 0.65
         return .asymmetric(
             insertion: .modifier(
-                active: CalmPageSlideModifier(xOffset: enterOffset, scale: 0.988, opacity: 0),
-                identity: CalmPageSlideModifier(xOffset: 0, scale: 1.0, opacity: 1)
+                active: CalmPageSlideModifier(xOffset: enterOffset, opacity: 0),
+                identity: CalmPageSlideModifier(xOffset: 0, opacity: 1)
             ),
             removal: .modifier(
-                active: CalmPageSlideModifier(xOffset: exitOffset, scale: 0.988, opacity: 0),
-                identity: CalmPageSlideModifier(xOffset: 0, scale: 1.0, opacity: 1)
+                active: CalmPageSlideModifier(xOffset: exitOffset, opacity: 0),
+                identity: CalmPageSlideModifier(xOffset: 0, opacity: 1)
             )
         )
     }
 }
 
 private extension View {
-    /// Rises in from below and the side you're going, after `order` beats.
-    func rise(_ shown: Bool, order: Int, forward: Bool) -> some View {
-        self
-            .opacity(shown ? 1 : 0)
-            .offset(x: shown ? 0 : (forward ? 18 : -18), y: shown ? 0 : 8)
-            .animation(.spring(response: 0.5, dampingFraction: 0.84).delay(shown ? Double(order) * 0.06 : 0), value: shown)
+    /// Rises in from below and the side you're going, after `order` beats;
+    /// exits rapidly in one composited group with zero delay so old/new steps never overlap.
+    func rise(_ phase: WelcomeView.StepPhase, order: Int, forward: Bool, reduceMotion: Bool = false) -> some View {
+        let isVisible = phase == .visible
+        let xOffset: CGFloat = {
+            if isVisible || reduceMotion { return 0 }
+            switch phase {
+            case .entering: return forward ? 14 : -14
+            case .exiting: return forward ? -10 : 10
+            case .visible: return 0
+            }
+        }()
+        let yOffset: CGFloat = (!isVisible && !reduceMotion && phase == .entering) ? 5 : 0
+        let animation: Animation? = {
+            switch phase {
+            case .entering:
+                return nil
+            case .exiting:
+                return .easeOut(duration: reduceMotion ? 0.08 : 0.11)
+            case .visible:
+                return reduceMotion
+                    ? .easeOut(duration: 0.12)
+                    : .spring(response: 0.34, dampingFraction: 0.88).delay(Double(order) * 0.035)
+            }
+        }()
+        return self
+            .compositingGroup()
+            .opacity(isVisible ? 1 : 0)
+            .offset(x: xOffset, y: yOffset)
+            .animation(animation, value: phase)
     }
 }
 
@@ -1995,7 +2060,7 @@ private struct WorkspaceChoice: View {
                 Image(systemName: workspace.isEmpty ? "folder" : "folder.fill")
                     .font(.system(size: 18))
                     .foregroundStyle(Theme.brand)
-                    .frame(width: 26)
+                    .frame(width: 22)
                 Text(workspace.isEmpty ? L.t("The folder I used last", "上次用的目录") : (workspace as NSString).lastPathComponent)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
@@ -2024,7 +2089,7 @@ private struct WorkspaceChoice: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.leading, 36)
+                .padding(.leading, 32)
             } else {
                 // The whole path on its own line: long ones wrap once, then
                 // lose their middle, never their ends.
@@ -2035,7 +2100,7 @@ private struct WorkspaceChoice: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 36)
+                    .padding(.leading, 32)
             }
 
             if let validationError {
@@ -2049,7 +2114,7 @@ private struct WorkspaceChoice: View {
                         .foregroundStyle(Theme.amberText(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.leading, 36)
+                .padding(.leading, 32)
                 .transition(.opacity)
             }
         }
@@ -2107,7 +2172,7 @@ private struct TerminalChoice: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "macwindow").font(.system(size: 16)).foregroundStyle(Theme.brand).frame(width: 26)
+            Image(systemName: "macwindow").font(.system(size: 16)).foregroundStyle(Theme.brand).frame(width: 22)
             Text(L.t("Open sessions in", "会话在这里打开")).font(.system(size: 13, weight: .semibold))
             Spacer(minLength: 6)
             TerminalPicker(prefs: prefs)
@@ -2149,6 +2214,7 @@ private struct ShortcutChoice: View {
                         dockSide: PermissionDockState.shared.side,
                         settingsAdjacent: PermissionDockState.shared.settingsAdjacent
                     )
+                        .compositingGroup()
                         .transition(.opacity)
                 } else {
                     Label(L.t("macOS asks you to allow this once.", "macOS 需要你允许一次，点下面的按钮就好。"),
@@ -2230,9 +2296,8 @@ private struct StartupChoice: View {
     }
 
     var body: some View {
-        let cardPadding: CGFloat = isHostMode ? 9 : 12
-        VStack(spacing: isHostMode ? 6 : 8) {
-            ChoiceCard(padding: cardPadding) {
+        VStack(spacing: 10) {
+            ChoiceCard(padding: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "power").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
@@ -2246,7 +2311,7 @@ private struct StartupChoice: View {
                         .onChange(of: openAtLogin) { _, on in apply(on) }
                 }
             }
-            ChoiceCard(padding: cardPadding) {
+            ChoiceCard(padding: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "bell.badge").foregroundStyle(Theme.brand).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
@@ -2274,21 +2339,21 @@ private struct StartupChoice: View {
                 .animation(.spring(response: 0.35, dampingFraction: 0.6), value: status.auth)
             }
             if isHostMode {
-                ChoiceCard(padding: cardPadding) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "internaldrive").foregroundStyle(Theme.brand).frame(width: 18)
+                ChoiceCard(padding: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "internaldrive").foregroundStyle(Theme.brand).frame(width: 22)
                             Text(L.t("Full Disk Access", "完全磁盘访问权限"))
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
                             Spacer(minLength: 4)
                             if fullDiskAccess == .allowed {
                                 HStack(spacing: 4) {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 12, weight: .semibold))
+                                        .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(Theme.okText(scheme))
                                     Text(L.t("Allowed", "已允许"))
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Theme.okText(scheme))
                                 }
                             } else {
                                 SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
@@ -2302,6 +2367,9 @@ private struct StartupChoice: View {
                                 .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
                             }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         if let fdaDragTarget {
                             DraggablePermissionTargetView(
                                 target: fdaDragTarget,
@@ -2309,32 +2377,42 @@ private struct StartupChoice: View {
                                 dockSide: PermissionDockState.shared.side,
                                 settingsAdjacent: PermissionDockState.shared.settingsAdjacent
                             )
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 10)
                         }
-                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
-                        HStack(spacing: 8) {
-                            Image(systemName: "cup.and.saucer").foregroundStyle(.secondary).frame(width: 18)
+                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1).padding(.horizontal, 12)
+                        HStack(spacing: 10) {
+                            Image(systemName: "cup.and.saucer").foregroundStyle(.secondary).frame(width: 22)
                             Text(L.t("Keep Mac awake", "防止 Mac 休眠"))
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13, weight: .semibold))
                             Spacer(minLength: 4)
                             Toggle("", isOn: $preventSleep)
-                                .toggleStyle(.switch).labelsHidden().controlSize(.mini).cursor(.pointingHand)
+                                .toggleStyle(.switch).labelsHidden().controlSize(.small).cursor(.pointingHand)
                                 .onChange(of: preventSleep) { _, on in onPreventSleep(on) }
                         }
-                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).frame(width: 18)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
+                        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1).padding(.horizontal, 12)
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary).frame(width: 22)
                             Text(L.t("Auto-restore after restart", "重启后自动恢复会话"))
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13, weight: .semibold))
                             Spacer(minLength: 4)
                             Toggle("", isOn: $autoRestoreOnBoot)
-                                .toggleStyle(.switch).labelsHidden().controlSize(.mini).cursor(.pointingHand)
+                                .toggleStyle(.switch).labelsHidden().controlSize(.small).cursor(.pointingHand)
                                 .onChange(of: autoRestoreOnBoot) { _, on in onAutoRestore(on) }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                     }
                 }
+                .compositingGroup()
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+        .animation(.easeOut(duration: 0.2), value: isHostMode)
         .onAppear {
             guard live else { return }
             openAtLogin = LoginItem.isEnabled
@@ -2393,6 +2471,7 @@ private struct MoChoice: View {
                         .onChange(of: voice) { _, _ in changed() }
                     }
                 }
+                .compositingGroup()
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
