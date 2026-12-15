@@ -184,6 +184,13 @@ fn get(key: &str, as_json: bool) -> Result<(), Failure> {
 }
 
 fn set(key: &str, value: &str, as_json: bool) -> Result<(), Failure> {
+    let state_dir = if std::env::var_os("CC_MOSS_STATE_DIR").is_some_and(|v| !v.is_empty()) {
+        moss_core::store_dir::state_dir()
+    } else {
+        super::daemon::state()
+    };
+    super::proactive::refuse_any_agent_role(&state_dir, "modify cc-moss config (`config set`)")
+        .map_err(|e| Failure::new("forbidden", format!("{e:#}")))?;
     let value = config::check_setting(key, value).map_err(|e| Failure::setting(e, key, value))?;
     // Through any symlink a dotfile manager made, as `alias add` does.
     let path = config_path();

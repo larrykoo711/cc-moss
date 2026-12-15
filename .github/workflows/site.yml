@@ -4,10 +4,10 @@ name: Site
 # to the Cloudflare Worker behind cc-moss.larrykoo.com and checked with real requests.
 on:
   pull_request:
-    paths: ["site/**", "docs/**", "Cargo.toml", ".github/workflows/site.yml"]
+    paths: ["site/**", "docs/**", "Cargo.toml", "CHANGELOG.md", ".github/workflows/site.yml"]
   push:
     branches: [main]
-    paths: ["site/**", "docs/**", "Cargo.toml", ".github/workflows/site.yml"]
+    paths: ["site/**", "docs/**", "Cargo.toml", "CHANGELOG.md", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:

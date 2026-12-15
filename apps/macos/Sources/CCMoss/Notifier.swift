@@ -41,8 +41,11 @@ final class SystemNotifier: NSObject, Notifier, UNUserNotificationCenterDelegate
     /// Only an app bundle can talk to Notification Center.
     static var available: Bool { Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app" }
 
-    func authorization() async -> NotificationAuth {
-        let settings = await center.notificationSettings()
+    /// Reads current authorization directly from `UNUserNotificationCenter` without
+    /// requiring `AlertCenter` to be running (e.g. during first-run onboarding).
+    static func currentAuthorization() async -> NotificationAuth {
+        guard available else { return .unavailable }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
         switch settings.authorizationStatus {
         case .notDetermined: return .notDetermined
         case .denied: return .denied
@@ -51,14 +54,26 @@ final class SystemNotifier: NSObject, Notifier, UNUserNotificationCenterDelegate
         }
     }
 
-    func requestAuthorization() async -> NotificationAuth {
+    /// Prompts macOS for notification permission directly via `UNUserNotificationCenter`.
+    static func requestSystemAuthorization() async -> NotificationAuth {
+        guard available else { return .unavailable }
         do {
-            return try await center.requestAuthorization(options: [.alert, .sound]) ? .allowed : .denied
+            let granted = try await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .sound, .badge])
+            return granted ? .allowed : .denied
         } catch {
             // UNErrorDomain 1: "Notifications are not allowed for this
             // application", which is what an app outside /Applications gets.
             return .unavailable
         }
+    }
+
+    func authorization() async -> NotificationAuth {
+        await Self.currentAuthorization()
+    }
+
+    func requestAuthorization() async -> NotificationAuth {
+        await Self.requestSystemAuthorization()
     }
 
     func post(_ note: AlertNote) async -> Bool {
@@ -110,14 +125,35 @@ final class SystemNotifier: NSObject, Notifier, UNUserNotificationCenterDelegate
     }
 }
 
-/// What the settings page shows about Notification Center, and its one button.
+/// What the settings page and onboarding show about Notification Center, and its
+/// permission action. Wired directly to `UNUserNotificationCenter` by default so
+/// Welcome Step 6 works before `AlertCenter` starts, and seamlessly bridged to
+/// `NotificationGate` once `AlertCenter` activates.
 @MainActor @Observable
 final class NotificationStatus {
     static let shared = NotificationStatus()
 
     var auth: NotificationAuth = .unknown
+    /// Screenshot rendering pins a synthetic state instead of querying macOS.
+    @ObservationIgnored var pinned = false
     @ObservationIgnored var request: () async -> Void = {}
     @ObservationIgnored var refresh: () async -> Void = {}
+
+    init() {
+        self.request = { [weak self] in
+            guard let self, !self.pinned else { return }
+            self.auth = await SystemNotifier.requestSystemAuthorization()
+        }
+        self.refresh = { [weak self] in
+            guard let self, !self.pinned else { return }
+            self.auth = await SystemNotifier.currentAuthorization()
+        }
+    }
+
+    func pin(_ auth: NotificationAuth) {
+        pinned = true
+        self.auth = auth
+    }
 
     /// System Settings › Notifications, at cc-moss's entry when it has one.
     static func openSystemSettings() {
@@ -155,11 +191,20 @@ final class AlertCenter {
         let gate = notifier.map(NotificationGate.init)
         self.gate = gate
         if let gate {
-            gate.onChange = { [weak status] in status?.auth = $0 }
-            status.request = { await gate.requestNow() }
-            status.refresh = { await gate.refresh() }
+            gate.onChange = { [weak status] next in
+                guard let status, !status.pinned else { return }
+                status.auth = next
+            }
+            status.request = { [weak status] in
+                guard status?.pinned != true else { return }
+                await gate.requestNow()
+            }
+            status.refresh = { [weak status] in
+                guard status?.pinned != true else { return }
+                await gate.refresh()
+            }
             Task { await gate.refresh() }
-        } else {
+        } else if !status.pinned {
             status.auth = .unavailable
         }
     }

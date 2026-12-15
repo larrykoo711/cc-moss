@@ -207,6 +207,9 @@ pub fn run() -> Result<bool> {
             next = Instant::now() + beat;
         }
     }
+    if let Some(moss) = moss.as_mut() {
+        moss.shutdown(&say);
+    }
     if let Some(pool) = worker_pool.as_mut() {
         pool.shutdown(&say);
     }

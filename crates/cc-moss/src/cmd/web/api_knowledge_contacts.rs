@@ -668,12 +668,22 @@ pub fn handle_knowledge_open_finder(ctx: &WebContext, body: &[u8]) -> WebRespons
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let spawn_res = Command::new("xdg-open").arg(&target).spawn();
 
-    if let Err(e) = spawn_res {
-        return ctx.json_error(
-            500,
-            "open_failed",
-            &format!("无法在系统文件管理器中打开目录：{e}"),
-        );
+    match spawn_res {
+        Ok(mut child) => {
+            // Reap the launcher process asynchronously so it never leaks a `<defunct>` zombie.
+            let _ = std::thread::Builder::new()
+                .name("moss-open-finder-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(e) => {
+            return ctx.json_error(
+                500,
+                "open_failed",
+                &format!("无法在系统文件管理器中打开目录：{e}"),
+            );
+        }
     }
 
     let audit_line = json!({

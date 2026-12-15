@@ -34,6 +34,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   BoardRechartsTooltip,
   CHART_PALETTE_SEQUENCE,
@@ -50,34 +51,17 @@ import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
 import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
 import type { RankingBarColumn } from '../../larry-ui/console/ranking-bar-table'
 import { api } from '../../lib/api'
+import {
+  readCachedAuditBoard,
+  writeCachedAuditBoard,
+  type AuditBoardRange,
+} from '../../lib/auditPrefetch'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditBoardResponse, AuditRow, AuditViewFilter } from '../../lib/types'
 import { planeDisplayLabel } from './AuditDetailSheet'
 
-export type AuditBoardRange = '24h' | '7d' | '30d'
-
-const AUDIT_BOARD_CACHE_TTL_MS = 15_000
-const auditBoardCache = new Map<
-  AuditBoardRange,
-  { data: AuditBoardResponse; fetchedAt: number }
->()
-
-export function readCachedAuditBoard(range: AuditBoardRange): AuditBoardResponse | null {
-  const entry = auditBoardCache.get(range)
-  if (!entry) return null
-  if (Date.now() - entry.fetchedAt > AUDIT_BOARD_CACHE_TTL_MS) return null
-  return entry.data
-}
-
-export async function prefetchAuditBoard(range: AuditBoardRange): Promise<void> {
-  if (readCachedAuditBoard(range)) return
-  try {
-    const res = await api.getAuditBoard(range)
-    auditBoardCache.set(range, { data: res, fetchedAt: Date.now() })
-  } catch {
-    // Non-fatal: AuditBoard will load and surface any real error on mount.
-  }
-}
+export type { AuditBoardRange }
+export { prefetchAuditBoard, readCachedAuditBoard } from '../../lib/auditPrefetch'
 
 export interface AuditDrillOptions {
   plane?: 'ALL' | 'Plane A' | 'Plane B' | 'Plane C' | 'Daemon'
@@ -294,7 +278,7 @@ export function AuditBoard({
       try {
         const res = await api.getAuditBoard(range, signal)
         if (!signal?.aborted) {
-          auditBoardCache.set(range, { data: res, fetchedAt: Date.now() })
+          writeCachedAuditBoard(range, res)
           setData(res)
           setError(null)
         }
@@ -564,7 +548,8 @@ export function AuditBoard({
       </section>
 
       {/* Row 2: 8-Col Stacked Trend Chart + 4-Col Outcome Posture Donut & Health Strip */}
-      <section className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <ErrorBoundary compact resetKey={range} title="审计图表渲染异常">
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Left 8 cols: Stacked Activity Trend */}
         <div className="flex flex-col rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5 xl:col-span-8">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -803,7 +788,8 @@ export function AuditBoard({
             </MossTooltip>
           </div>
         </div>
-      </section>
+        </section>
+      </ErrorBoundary>
 
       {/* Row 3: 5-Col Source & Actor Breakdown + 7-Col Interactive Recent Alerts Feed */}
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-12">

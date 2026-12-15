@@ -1228,6 +1228,12 @@ pub fn run(action: &str, args: &[String], because: Option<&str>, wait: bool) -> 
 
 // ---------------------------------------------------------------- the daemon
 
+type InFlightHandle = std::thread::JoinHandle<(Option<super::archive::Disposal>, Option<String>)>;
+
+/// Maximum time `Hands::shutdown` waits for an in-flight background action before
+/// detaching so daemon `SIGTERM` always finishes well inside launchd's 20s kill window.
+const HANDS_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// The daemon's side: one request at a time, in order.
 pub struct Hands {
     home: PathBuf,
@@ -1236,11 +1242,18 @@ pub struct Hands {
     next: Instant,
     /// Where purged transcripts go; none without a home folder.
     trash: Option<super::archive::Disposal>,
+    /// When `true` (daemon runtime), slow actions run on a single bounded worker
+    /// thread so the 100ms daemon event loop never stalls for 30–120s.
+    offload_to_worker: bool,
+    /// Currently executing background action worker (at most one at a time, preserving
+    /// strict FIFO ordering and idempotency).
+    in_flight: Option<InFlightHandle>,
     #[cfg(test)]
     mode_override: Option<MossMode>,
 }
 
 impl Hands {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(state: &Path, exe: &str) -> Hands {
         Hands {
             home: moss::home_dir(state),
@@ -1248,9 +1261,19 @@ impl Hands {
             exe: exe.to_string(),
             next: Instant::now(),
             trash: super::archive::Disposal::current(),
+            offload_to_worker: false,
+            in_flight: None,
             #[cfg(test)]
             mode_override: None,
         }
+    }
+
+    /// Daemon constructor: dispatches blocking `carry_out` work onto a single
+    /// bounded background thread so the 100ms main loop never stalls.
+    pub fn new_background(state: &Path, exe: &str) -> Hands {
+        let mut h = Self::new(state, exe);
+        h.offload_to_worker = true;
+        h
     }
 
     fn resolve_mode(&self) -> MossMode {
@@ -1261,8 +1284,88 @@ impl Hands {
         current_mode()
     }
 
+    /// Poll and reap a finished background worker without blocking the caller.
+    /// Returns `true` if a worker is still running in the background.
+    fn poll_in_flight(&mut self, log: &dyn Fn(&str)) -> bool {
+        let Some(ref handle) = self.in_flight else {
+            return false;
+        };
+        if !handle.is_finished() {
+            return true;
+        }
+        if let Some(handle) = self.in_flight.take() {
+            match handle.join() {
+                Ok((returned_trash, log_line)) => {
+                    self.trash = returned_trash;
+                    if let Some(line) = log_line {
+                        log(&line);
+                    }
+                }
+                Err(_) => {
+                    self.trash = super::archive::Disposal::current();
+                    log("moss: error: act worker thread panicked");
+                }
+            }
+        }
+        false
+    }
+
+    /// Finish executing one claimed request, writing `<id>.result.json` and auditing.
+    fn finish_request(
+        &self,
+        actions: &Dir,
+        id: &str,
+        request: Option<&Request>,
+        mode: MossMode,
+        outcome: &str,
+        message: &str,
+    ) -> String {
+        let out = Outcome {
+            schema: 1,
+            id: id.to_string(),
+            outcome: outcome.to_string(),
+            message: message.to_string(),
+        };
+        let _ = actions.write(
+            &format!("{id}.result.json"),
+            &serde_json::to_string(&out).unwrap_or_default(),
+        );
+        // What a search or inspect found is multi-line detail:
+        // audit records keep the summary line, not the full body.
+        let recorded = match request {
+            Some(r) if matches!(r.action.as_str(), "find" | "inspect") => {
+                message.lines().next().unwrap_or_default()
+            }
+            _ => message,
+        };
+        self.audit(id, request, mode, outcome, recorded);
+        format!(
+            "moss: act {}: {outcome}: {recorded}",
+            request.map_or("?", |r| r.action.as_str())
+        )
+    }
+
+    /// Wait briefly for any in-flight background action on daemon shutdown so
+    /// fast actions complete cleanly without blocking launchd's 20s stop window.
+    pub fn shutdown(&mut self, log: &dyn Fn(&str)) {
+        let deadline = Instant::now() + HANDS_SHUTDOWN_GRACE;
+        while self.poll_in_flight(log) {
+            if Instant::now() >= deadline {
+                log("moss: act worker still busy at shutdown; detaching cleanly");
+                self.in_flight = None;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Carry out what waits. `enabled` is `[moss] actions`.
     pub fn tick(&mut self, now: Instant, enabled: bool, log: &dyn Fn(&str)) {
+        // Always reap any finished background job first; if one is still running,
+        // return immediately to preserve strict 1-at-a-time ordering without blocking.
+        if self.poll_in_flight(log) {
+            return;
+        }
         if now < self.next {
             return;
         }
@@ -1291,37 +1394,98 @@ impl Hands {
                 .and_then(|t| serde_json::from_str::<Request>(&t).ok());
             let _ = actions.remove(&name);
             let mode = self.resolve_mode();
-            let (outcome, message) = match &request {
-                None => ("refused", "the request could not be read".to_string()),
-                Some(_) if !enabled => (
-                    "refused",
-                    "the user switched Moss's actions off ([moss] actions = false)".to_string(),
-                ),
-                Some(r) => self.carry_out(r, mode),
-            };
-            let out = Outcome {
-                schema: 1,
-                id: id.clone(),
-                outcome: outcome.to_string(),
-                message: message.clone(),
-            };
-            let _ = actions.write(
-                &format!("{id}.result.json"),
-                &serde_json::to_string(&out).unwrap_or_default(),
-            );
-            // What a search or inspect found is multi-line detail:
-            // audit records keep the summary line, not the full body.
-            let recorded = match &request {
-                Some(r) if matches!(r.action.as_str(), "find" | "inspect") => {
-                    message.lines().next().unwrap_or_default()
+            match request {
+                None => {
+                    let line = self.finish_request(
+                        &actions,
+                        &id,
+                        None,
+                        mode,
+                        "refused",
+                        "the request could not be read",
+                    );
+                    log(&line);
                 }
-                _ => message.as_str(),
-            };
-            self.audit(&id, request.as_ref(), mode, outcome, recorded);
-            log(&format!(
-                "moss: act {}: {outcome}: {recorded}",
-                request.as_ref().map_or("?", |r| r.action.as_str())
-            ));
+                Some(ref r) if !enabled => {
+                    let line = self.finish_request(
+                        &actions,
+                        &id,
+                        Some(r),
+                        mode,
+                        "refused",
+                        "the user switched Moss's actions off ([moss] actions = false)",
+                    );
+                    log(&line);
+                }
+                Some(req) if self.offload_to_worker => {
+                    let worker_hands = Hands {
+                        home: self.home.clone(),
+                        state: self.state.clone(),
+                        exe: self.exe.clone(),
+                        next: now,
+                        trash: self.trash.take(),
+                        offload_to_worker: false,
+                        in_flight: None,
+                        #[cfg(test)]
+                        mode_override: self.mode_override,
+                    };
+                    let worker_id = id.clone();
+                    let worker_req = req.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("moss-act-worker".into())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            let (outcome, message) = worker_hands.carry_out(&worker_req, mode);
+                            let line = match Dir::open(&worker_hands.home, "actions") {
+                                Ok(dir) => Some(worker_hands.finish_request(
+                                    &dir,
+                                    &worker_id,
+                                    Some(&worker_req),
+                                    mode,
+                                    outcome,
+                                    &message,
+                                )),
+                                Err(_) => {
+                                    worker_hands.audit(
+                                        &worker_id,
+                                        Some(&worker_req),
+                                        mode,
+                                        outcome,
+                                        &message,
+                                    );
+                                    Some(format!(
+                                        "moss: act {}: {outcome}: {message}",
+                                        worker_req.action
+                                    ))
+                                }
+                            };
+                            (worker_hands.trash, line)
+                        });
+                    match spawned {
+                        Ok(handle) => {
+                            self.in_flight = Some(handle);
+                        }
+                        Err(e) => {
+                            self.trash = super::archive::Disposal::current();
+                            let err_msg = format!("failed to spawn act worker thread: {e}");
+                            let line = self.finish_request(
+                                &actions,
+                                &id,
+                                Some(&req),
+                                mode,
+                                "failed",
+                                &err_msg,
+                            );
+                            log(&line);
+                        }
+                    }
+                }
+                Some(ref r) => {
+                    let (outcome, message) = self.carry_out(r, mode);
+                    let line = self.finish_request(&actions, &id, Some(r), mode, outcome, &message);
+                    log(&line);
+                }
+            }
         }
     }
 
@@ -4073,5 +4237,64 @@ mod tests {
             ]
         )
         .is_err());
+    }
+
+    #[test]
+    fn hands_background_offload_runs_off_main_loop_and_preserves_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let actions = moss::home_dir(&state).join("actions");
+        std::fs::create_dir_all(&actions).unwrap();
+
+        for id in ["0000000000001-bg01", "0000000000002-bg02"] {
+            std::fs::write(
+                actions.join(format!("{id}.json")),
+                format!(
+                    r#"{{"schema":1,"id":"{id}","at":"t","action":"forget","args":["nobody"]}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut hands = Hands::new_background(&state, "/nonexistent/cc-moss");
+        hands.mode_override = Some(MossMode::Host);
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let log_fn = |line: &str| logs.borrow_mut().push(line.to_string());
+
+        // First tick claims ONLY the first request and returns promptly.
+        let t0 = Instant::now();
+        hands.tick(t0, true, &log_fn);
+        assert!(!actions.join("0000000000001-bg01.json").exists());
+        assert!(actions.join("0000000000002-bg02.json").exists());
+
+        // Wait until the first worker finishes, then tick again to reap + dispatch the second.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !actions.join("0000000000001-bg01.result.json").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "first background action timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Reap #1 and dispatch #2.
+        hands.next = Instant::now();
+        let mut ticks = 0;
+        while !actions.join("0000000000002-bg02.result.json").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "second background action timed out"
+            );
+            hands.next = Instant::now();
+            hands.tick(Instant::now(), true, &log_fn);
+            ticks += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ticks >= 1);
+        hands.shutdown(&log_fn);
+        assert!(
+            logs.borrow().len() >= 2,
+            "expected both actions logged: {:?}",
+            logs.borrow()
+        );
     }
 }

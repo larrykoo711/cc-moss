@@ -45,6 +45,8 @@ use self::auth::{
 
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const HTTP_WORKER_THREADS: usize = 8;
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_BODY_READS: usize = 16;
 
 // ---------------------------------------------------------------- Shared Context & Response
 
@@ -229,6 +231,10 @@ pub struct WebServerHandle {
 }
 
 impl WebServerHandle {
+    pub fn has_dead_workers(&self) -> bool {
+        self.workers.iter().any(|h| h.is_finished())
+    }
+
     pub fn stop_and_join(&mut self) {
         self.web_stop.store(true, Ordering::SeqCst);
         let wakes = self.workers.len().max(1);
@@ -258,17 +264,22 @@ impl Drop for WebServerHandle {
 fn bind_loopback_listener(bind_addr: &str) -> Result<TcpListener> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| anyhow::anyhow!("cannot bind web console on {bind_addr}: {e}"))?;
-    let tv = libc::timeval {
+    let snd_tv = libc::timeval {
         tv_sec: 5,
         tv_usec: 0,
     };
-    // SAFETY: `listener` is a valid open socket fd and `tv` is an initialized `timeval`.
+    // SAFETY: `listener` is a valid open socket fd and `snd_tv` is an initialized `timeval`.
+    // Note: Do NOT set `SO_RCVTIMEO` on the listening socket because on Linux it causes
+    // `accept()` to time out with `EAGAIN`, which exits `tiny_http`'s internal accept loop,
+    // and on macOS `SO_RCVTIMEO` is not inherited by accepted connections. Non-SSE request
+    // body read timeouts (`HTTP_BODY_READ_TIMEOUT` = 10s) are enforced per request via
+    // `read_request_body_with_timeout` without disturbing long-lived SSE sockets.
     unsafe {
         let _ = libc::setsockopt(
             listener.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_SNDTIMEO,
-            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            (&snd_tv as *const libc::timeval).cast::<libc::c_void>(),
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
@@ -311,14 +322,16 @@ pub fn spawn_server(
         sse_workers: Arc::clone(&sse_workers),
     });
 
+    let body_read_active = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::with_capacity(HTTP_WORKER_THREADS);
     for idx in 0..HTTP_WORKER_THREADS {
         let srv = Arc::clone(&server);
         let worker_ctx = Arc::clone(&ctx);
+        let body_counter = Arc::clone(&body_read_active);
         match std::thread::Builder::new()
             .name(format!("moss-web-http-{idx}"))
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || run_accept_loop(srv, worker_ctx))
+            .spawn(move || run_accept_loop(srv, worker_ctx, body_counter))
         {
             Ok(handle) => workers.push(handle),
             Err(err) => {
@@ -394,6 +407,8 @@ pub struct WebConsoleSupervisor {
     daemon_stop: Arc<AtomicBool>,
     handle: Option<WebServerHandle>,
     configured_port: Option<u16>,
+    spawned_at: Option<Instant>,
+    respawn_backoff: Duration,
     next_check: Instant,
     retry_after: Option<Instant>,
     last_disabled_reason: Option<&'static str>,
@@ -401,6 +416,9 @@ pub struct WebConsoleSupervisor {
 
 const WEB_CONFIG_CHECK_EVERY: Duration = Duration::from_secs(2);
 const WEB_START_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+const WEB_RESPAWN_BACKOFF_MIN: Duration = Duration::from_secs(2);
+const WEB_RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(15);
+const WEB_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
 
 impl WebConsoleSupervisor {
     pub fn new(state_dir: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
@@ -410,6 +428,8 @@ impl WebConsoleSupervisor {
             daemon_stop,
             handle: None,
             configured_port: None,
+            spawned_at: None,
+            respawn_backoff: WEB_RESPAWN_BACKOFF_MIN,
             next_check: Instant::now(),
             retry_after: None,
             last_disabled_reason: None,
@@ -428,6 +448,8 @@ impl WebConsoleSupervisor {
                 let port = handle.port;
                 handle.stop_and_join();
                 self.configured_port = None;
+                self.spawned_at = None;
+                self.respawn_backoff = WEB_RESPAWN_BACKOFF_MIN;
                 self.retry_after = None;
                 log_fn(&format!(
                     "web console stopped on http://127.0.0.1:{port} ({reason})"
@@ -440,13 +462,36 @@ impl WebConsoleSupervisor {
         }
 
         self.last_disabled_reason = None;
-        if self.handle.is_some() && self.configured_port == Some(cfg.web.port) {
-            return;
+        if let Some(handle) = self.handle.as_ref() {
+            if self.configured_port == Some(cfg.web.port) {
+                if !handle.has_dead_workers() {
+                    if self.spawned_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) >= WEB_HEALTHY_RESET_AFTER
+                    }) {
+                        self.respawn_backoff = WEB_RESPAWN_BACKOFF_MIN;
+                    }
+                    return;
+                }
+                let mut dead = self.handle.take().unwrap();
+                let old_port = dead.port;
+                dead.stop_and_join();
+                self.configured_port = None;
+                self.spawned_at = None;
+                let wait = self.respawn_backoff;
+                self.respawn_backoff = (self.respawn_backoff * 2).min(WEB_RESPAWN_BACKOFF_MAX);
+                self.retry_after = Some(now + wait);
+                log_fn(&format!(
+                    "error: web console worker thread(s) exited on 127.0.0.1:{old_port}; scheduling restart in {}s",
+                    wait.as_secs()
+                ));
+                return;
+            }
         }
         if let Some(mut old) = self.handle.take() {
             let old_port = old.port;
             old.stop_and_join();
             self.configured_port = None;
+            self.spawned_at = None;
             log_fn(&format!(
                 "web console restarting after port change (was 127.0.0.1:{old_port})"
             ));
@@ -473,6 +518,7 @@ impl WebConsoleSupervisor {
                 }
                 self.handle = Some(handle);
                 self.configured_port = Some(cfg.web.port);
+                self.spawned_at = Some(now);
                 self.retry_after = None;
             }
             Err(e) => {
@@ -489,6 +535,7 @@ impl WebConsoleSupervisor {
             handle.stop_and_join();
         }
         self.configured_port = None;
+        self.spawned_at = None;
     }
 
     #[cfg(test)]
@@ -540,14 +587,26 @@ pub fn start_for_daemon(
     }
 }
 
-fn run_accept_loop(server: Arc<Server>, ctx: Arc<WebContext>) {
+fn run_accept_loop(server: Arc<Server>, ctx: Arc<WebContext>, body_read_active: Arc<AtomicUsize>) {
     while !ctx.should_stop() {
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(request)) => {
                 if ctx.should_stop() {
                     break;
                 }
-                handle_request(Arc::clone(&ctx), request);
+                let worker_ctx = Arc::clone(&ctx);
+                let counter = Arc::clone(&body_read_active);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    handle_request(worker_ctx, request, counter);
+                }));
+                if result.is_err() {
+                    let paths = DaemonPaths::new(&ctx.state_dir);
+                    let stamped = format!(
+                        "{} error: web console handler panicked; worker recovered",
+                        moss_core::slot::rfc3339(moss_core::slot::now_ms())
+                    );
+                    let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                }
             }
             Ok(None) => {}
             Err(_) => {
@@ -588,7 +647,7 @@ fn single_header_value<'a>(
     Ok(found)
 }
 
-fn handle_request(ctx: Arc<WebContext>, mut request: Request) {
+fn handle_request(ctx: Arc<WebContext>, request: Request, body_read_active: Arc<AtomicUsize>) {
     // 1. Strict Host allowlist on EVERY request (blocks DNS Rebinding and duplicate Host smuggling).
     let host_hdr = match single_header_value(&request, "Host") {
         Ok(v) => v,
@@ -728,19 +787,26 @@ fn handle_request(ctx: Arc<WebContext>, mut request: Request) {
             return;
         }
 
-        let body = if is_mutation {
-            match read_request_body(&mut request) {
-                Ok(b) => b,
-                Err(status) => {
-                    send_response(
-                        request,
-                        ctx.json_error(status, "body_error", "Request body invalid or too large"),
-                    );
+        let (request, body) = if is_mutation {
+            match read_request_body_with_timeout(request, &body_read_active, HTTP_BODY_READ_TIMEOUT)
+            {
+                BodyReadOutcome::Ready(req, b) => (req, b),
+                BodyReadOutcome::Error(req, status) => {
+                    let (code, msg) = match status {
+                        413 => ("payload_too_large", "Request body too large"),
+                        503 => ("busy", "Too many concurrent request body reads"),
+                        _ => ("body_error", "Request body invalid or too large"),
+                    };
+                    send_response(req, ctx.json_error(status, code, msg));
+                    return;
+                }
+                BodyReadOutcome::TimedOut => {
+                    // Request body stalled beyond `HTTP_BODY_READ_TIMEOUT`; worker is freed.
                     return;
                 }
             }
         } else {
-            Vec::new()
+            (request, Vec::new())
         };
 
         let resp = route_api(&ctx, &method, &path, query, &body, &session_auth);
@@ -1087,6 +1153,25 @@ fn open_in_browser(url: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- Shared HTTP Helpers
 
+struct BodyReadSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for BodyReadSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_body_read_slot(active: &Arc<AtomicUsize>) -> Option<BodyReadSlotGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    while cur < MAX_CONCURRENT_BODY_READS {
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(BodyReadSlotGuard(Arc::clone(active))),
+            Err(next) => cur = next,
+        }
+    }
+    None
+}
+
 fn read_request_body(request: &mut Request) -> Result<Vec<u8>, u16> {
     if let Some(len) = request.body_length() {
         if len > MAX_REQUEST_BODY_BYTES {
@@ -1103,6 +1188,48 @@ fn read_request_body(request: &mut Request) -> Result<Vec<u8>, u16> {
         return Err(413);
     }
     Ok(buf)
+}
+
+enum BodyReadOutcome {
+    Ready(Request, Vec<u8>),
+    Error(Request, u16),
+    TimedOut,
+}
+
+/// Read an HTTP request body with a hard wall-clock timeout so a stalled or half-open
+/// client cannot permanently pin one of the bounded HTTP worker threads.
+fn read_request_body_with_timeout(
+    mut request: Request,
+    active: &Arc<AtomicUsize>,
+    timeout: Duration,
+) -> BodyReadOutcome {
+    if let Some(len) = request.body_length() {
+        if len == 0 {
+            return BodyReadOutcome::Ready(request, Vec::new());
+        }
+        if len > MAX_REQUEST_BODY_BYTES {
+            return BodyReadOutcome::Error(request, 413);
+        }
+    }
+    let Some(guard) = try_acquire_body_read_slot(active) else {
+        return BodyReadOutcome::Error(request, 503);
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("moss-web-body-read".into())
+        .spawn(move || {
+            let _guard = guard;
+            let res = read_request_body(&mut request);
+            let _ = tx.send((request, res));
+        });
+    if spawned.is_err() {
+        return BodyReadOutcome::TimedOut;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok((req, Ok(body))) => BodyReadOutcome::Ready(req, body),
+        Ok((req, Err(status))) => BodyReadOutcome::Error(req, status),
+        Err(_) => BodyReadOutcome::TimedOut,
+    }
 }
 
 fn split_url(raw: &str) -> (&str, &str) {
@@ -1324,6 +1451,60 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        sup.stop_and_join();
+    }
+
+    #[test]
+    fn web_console_supervisor_detects_dead_worker_and_respawns_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[moss]\nenabled = true\nmode = \"host\"\n[web]\nenabled = true\nport = 0\n",
+        )
+        .unwrap();
+
+        let daemon_stop = Arc::new(AtomicBool::new(false));
+        let mut sup = WebConsoleSupervisor::new(
+            state_dir.clone(),
+            cfg_path.clone(),
+            Arc::clone(&daemon_stop),
+        );
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let log_fn = |line: &str| logs.borrow_mut().push(line.to_string());
+        let t0 = Instant::now();
+
+        sup.tick(t0, &log_fn);
+        assert!(sup.is_running());
+        assert!(!sup.handle.as_ref().unwrap().has_dead_workers());
+
+        // Simulate a worker thread exiting unexpectedly.
+        let dead_worker = std::thread::spawn(|| {});
+        while !dead_worker.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sup.handle.as_mut().unwrap().workers.push(dead_worker);
+        assert!(sup.handle.as_ref().unwrap().has_dead_workers());
+
+        // Next tick reaps the degraded server and schedules a backoff respawn.
+        sup.tick(t0 + Duration::from_secs(3), &log_fn);
+        assert!(!sup.is_running());
+        assert!(logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("worker thread(s) exited")));
+
+        // Before backoff elapses, supervisor waits.
+        sup.tick(t0 + Duration::from_secs(4), &log_fn);
+        assert!(!sup.is_running());
+
+        // Once backoff elapses, supervisor respawns cleanly.
+        sup.tick(t0 + Duration::from_secs(6), &log_fn);
+        assert!(sup.is_running());
+        assert!(!sup.handle.as_ref().unwrap().has_dead_workers());
+
         sup.stop_and_join();
     }
 }

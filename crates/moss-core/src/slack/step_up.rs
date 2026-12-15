@@ -37,6 +37,9 @@ use crate::slack::routing::{validate_channel_id, validate_thread_ts};
 pub const STEP_UP_TIMEOUT_SECS: i64 = 300;
 /// Fail-closed lifetime of a Step-Up request in milliseconds.
 pub const STEP_UP_TIMEOUT_MS: i64 = STEP_UP_TIMEOUT_SECS * 1000;
+/// Default retention window (24 hours) before terminal/expired `step-up/*.json`
+/// records are pruned from disk.
+pub const STEP_UP_TERMINAL_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 /// Subdirectory under `<state>/daemon/` holding Step-Up approval records.
 pub const STEP_UP_DIR: &str = "step-up";
 /// Subdirectory under `<state>/daemon/` holding per-plane turn taint ledgers.
@@ -592,11 +595,22 @@ impl StepUpStore {
     /// List all still-active `Pending` requests, automatically transitioning any
     /// request with `now_ms >= expires_at_ms` to [`StepUpStatus::Expired`] on disk.
     pub fn list_pending(state_dir: &Path, now_ms: i64) -> Result<Vec<StepUpRequest>> {
+        Self::list_pending_and_newly_expired(state_dir, now_ms).map(|(pending, _)| pending)
+    }
+
+    /// List all still-active `Pending` requests AND return any `Pending` requests
+    /// that transitioned to [`StepUpStatus::Expired`] during this scan so the Slack
+    /// bridge can refresh their approval cards via `chat.update` (removing stale buttons).
+    pub fn list_pending_and_newly_expired(
+        state_dir: &Path,
+        now_ms: i64,
+    ) -> Result<(Vec<StepUpRequest>, Vec<StepUpRequest>)> {
         let Some(dir) = verify_existing_step_up_dir(state_dir)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let _lock = acquire_dir_lock(&dir)?;
-        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        let mut newly_expired = Vec::new();
         for entry in std::fs::read_dir(&dir)
             .with_context(|| format!("read step-up directory {}", dir.display()))?
         {
@@ -637,16 +651,86 @@ impl StepUpStore {
                 req.decided_at_ms = Some(now_ms);
                 req.decision_reason = Some("expired".into());
                 write_request_json(&dir, &req)?;
+                newly_expired.push(req);
                 continue;
             }
-            out.push(req);
+            pending.push(req);
         }
-        out.sort_by(|a, b| {
+        pending.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(out)
+        newly_expired.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok((pending, newly_expired))
+    }
+
+    /// Delete terminal/expired `step-up/*.json` files whose resolution or expiry
+    /// timestamp is older than `retention_ms` before `now_ms`, keeping `<state>/daemon/step-up/`
+    /// bounded so periodic scans stay fast. Active non-expired `Pending`/`Approved`
+    /// records are never pruned.
+    pub fn prune_terminal(state_dir: &Path, now_ms: i64, retention_ms: i64) -> Result<usize> {
+        let Some(dir) = verify_existing_step_up_dir(state_dir)? else {
+            return Ok(0);
+        };
+        let _lock = acquire_dir_lock(&dir)?;
+        let retention = retention_ms.max(0);
+        let mut pruned = 0usize;
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("read step-up directory {}", dir.display()))?
+        {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("inspect {}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symbolic link in step-up store: {}",
+                    path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if validate_request_id(stem).is_err() {
+                continue;
+            }
+            let Some(req) = read_request_in_dir(&dir, stem)? else {
+                continue;
+            };
+            let is_terminal = match req.status {
+                StepUpStatus::Denied | StepUpStatus::Expired | StepUpStatus::Consumed => true,
+                StepUpStatus::Approved => req.is_expired(now_ms),
+                StepUpStatus::Pending => false,
+            };
+            if !is_terminal {
+                continue;
+            }
+            let terminal_ref_ms = req
+                .decided_at_ms
+                .unwrap_or(req.expires_at_ms)
+                .max(req.expires_at_ms);
+            if now_ms.saturating_sub(terminal_ref_ms) >= retention
+                && std::fs::remove_file(&path).is_ok()
+            {
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
     }
 
     /// Record the Slack channel and message timestamp where the Step-Up card was posted
@@ -1712,5 +1796,122 @@ mod tests {
             clear_turn_taint_for_plane(state, "channel-C0123456789", Some("turn-chan-1")).unwrap()
         );
         assert!(!is_turn_tainted_for_plane(state, "channel-C0123456789"));
+    }
+
+    #[test]
+    fn list_pending_reports_newly_expired_and_prune_terminal_removes_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        const T0: i64 = 1_760_000_000_000;
+
+        // 1. Old pending request that will expire at T0 + 300s.
+        let exp_req = StepUpStore::create_request(
+            state,
+            "turn-exp-1",
+            StepUpActionKind::MossAct,
+            "restart session",
+            "payload-1",
+            vec!["slack:channel".into()],
+            Some("C0123456789"),
+            None,
+            T0,
+        )
+        .unwrap();
+        StepUpStore::mark_pushed(state, &exp_req.id, "D0123456789", "1733000100.000100").unwrap();
+
+        // 2. Denied request at T0 + 10s.
+        let denied_req = StepUpStore::create_request(
+            state,
+            "turn-deny-1",
+            StepUpActionKind::MossAct,
+            "end session",
+            "payload-2",
+            vec![],
+            None,
+            None,
+            T0,
+        )
+        .unwrap();
+        StepUpStore::deny_request(
+            state,
+            &denied_req.id,
+            "U0123456789",
+            "U0123456789",
+            "no",
+            T0 + 10_000,
+        )
+        .unwrap();
+
+        // 3. Fresh active pending request created near expiration check.
+        let active_req = StepUpStore::create_request(
+            state,
+            "turn-active-1",
+            StepUpActionKind::MossAct,
+            "send msg",
+            "payload-3",
+            vec![],
+            None,
+            None,
+            T0 + STEP_UP_TIMEOUT_MS + 1_000,
+        )
+        .unwrap();
+
+        // Scan at T0 + 301s: exp_req transitions to Expired and is returned in `newly_expired`.
+        let scan_ts = T0 + STEP_UP_TIMEOUT_MS + 1_000;
+        let (pending, newly_expired) =
+            StepUpStore::list_pending_and_newly_expired(state, scan_ts).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, active_req.id);
+        assert_eq!(newly_expired.len(), 1);
+        assert_eq!(newly_expired[0].id, exp_req.id);
+        assert_eq!(newly_expired[0].status, StepUpStatus::Expired);
+        assert_eq!(
+            newly_expired[0].pushed_message_ts.as_deref(),
+            Some("1733000100.000100")
+        );
+
+        // Second scan at same timestamp does NOT re-emit already-expired request.
+        let (pending2, newly_expired2) =
+            StepUpStore::list_pending_and_newly_expired(state, scan_ts + 500).unwrap();
+        assert_eq!(pending2.len(), 1);
+        assert!(newly_expired2.is_empty());
+
+        // Prune before 24h retention: removes 0 files.
+        let pruned_early =
+            StepUpStore::prune_terminal(state, scan_ts + 60_000, STEP_UP_TERMINAL_RETENTION_MS)
+                .unwrap();
+        assert_eq!(pruned_early, 0);
+
+        // Create a brand new active request at +25h and prune: old expired & denied files removed,
+        // brand-new active request preserved.
+        let t_later = scan_ts + STEP_UP_TERMINAL_RETENTION_MS + 60_000;
+        let fresh_later = StepUpStore::create_request(
+            state,
+            "turn-fresh-later",
+            StepUpActionKind::MossAct,
+            "fresh",
+            "payload-4",
+            vec![],
+            None,
+            None,
+            t_later,
+        )
+        .unwrap();
+        // Expire `active_req` too? Leave `active_req` as Pending to confirm prune_terminal never deletes Pending.
+        let pruned =
+            StepUpStore::prune_terminal(state, t_later, STEP_UP_TERMINAL_RETENTION_MS).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(StepUpStore::load_request(state, &exp_req.id)
+            .unwrap()
+            .is_none());
+        assert!(StepUpStore::load_request(state, &denied_req.id)
+            .unwrap()
+            .is_none());
+        assert!(StepUpStore::load_request(state, &fresh_later.id)
+            .unwrap()
+            .is_some());
+        assert!(StepUpStore::load_request(state, &active_req.id)
+            .unwrap()
+            .is_some());
     }
 }

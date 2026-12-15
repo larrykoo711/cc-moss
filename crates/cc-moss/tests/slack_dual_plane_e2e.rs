@@ -102,6 +102,64 @@ impl MockSlackHttp {
                                     }
                                 }
                             }),
+                            "/users.list" => json!({
+                                "ok": true,
+                                "members": [],
+                                "response_metadata": {"next_cursor": ""}
+                            }),
+                            "/conversations.list" => json!({
+                                "ok": true,
+                                "channels": [{
+                                    "id": CHAN_ONE_ID,
+                                    "name": "ops-one",
+                                    "is_private": false,
+                                    "is_member": true,
+                                    "num_members": 4,
+                                    "topic": {"value": "Ops One"},
+                                    "purpose": {"value": "Ops One"}
+                                }],
+                                "response_metadata": {"next_cursor": ""}
+                            }),
+                            "/conversations.info" => {
+                                if req.body.contains(CHAN_ONE_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "channel": {
+                                            "id": CHAN_ONE_ID,
+                                            "name": "ops-one",
+                                            "is_private": false,
+                                            "is_member": true,
+                                            "num_members": 4,
+                                            "topic": {"value": "Ops One"},
+                                            "purpose": {"value": "Ops One"}
+                                        }
+                                    })
+                                } else {
+                                    json!({"ok": false, "error": "channel_not_found"})
+                                }
+                            }
+                            "/conversations.members" => {
+                                if req.body.contains(CHAN_ONE_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID, OWNER_ID, PEER_ID, STRANGER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                } else {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                }
+                            }
+                            "/conversations.replies" => json!({
+                                "ok": true,
+                                "messages": []
+                            }),
+                            "/reactions.add"
+                            | "/reactions.remove"
+                            | "/assistant.threads.setStatus" => json!({"ok": true}),
                             "/chat.postMessage" => {
                                 let ts = format!("1733000000.{post_seq:06}");
                                 post_seq += 1;
@@ -253,13 +311,25 @@ impl IsolatedDualEnv {
         serde_json::from_str(&stdout).unwrap()
     }
 
+    fn seed_channel_rbac(&self) {
+        let moss_home = moss::home_dir(&self.state());
+        moss_core::brain::channels::upsert_channel_roles(
+            &moss_home,
+            CHAN_ONE_ID,
+            &[PEER_ID.to_string()],
+            &[],
+            Some(OWNER_ID),
+        )
+        .unwrap();
+    }
+
     fn write_steward_slack_config(&self) {
         std::fs::write(
             self.config(),
             format!(
                 "[moss]\nenabled = false\nmode = \"steward\"\n\n\
                  [slack]\nenabled = true\nowner_user_id = \"{OWNER_ID}\"\n\
-                 allow_dm = true\nallowed_user_ids = [\"{PEER_ID}\"]\n\
+                 allow_dm = true\nallowed_user_ids = []\n\
                  allowed_channel_ids = [\"{CHAN_ONE_ID}\"]\n\
                  forward_ask = false\n"
             ),
@@ -274,6 +344,7 @@ impl IsolatedDualEnv {
             },
         )
         .unwrap();
+        self.seed_channel_rbac();
     }
 }
 
@@ -305,6 +376,7 @@ fn spawn_bridge_daemon(
     DaemonGuard,
 ) {
     let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = ws_listener.set_nonblocking(true);
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_url = format!("ws://{ws_addr}");
     let mock_http = MockSlackHttp::start(ws_url);
@@ -318,9 +390,20 @@ fn spawn_bridge_daemon(
     let ws_stop_bg = Arc::clone(&ws_stop);
 
     let ws_thread = std::thread::spawn(move || {
-        let Ok((stream, _)) = ws_listener.accept() else {
-            return;
+        let stream = loop {
+            if ws_stop_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            match ws_listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => return,
+            }
         };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let Ok(mut ws) = tungstenite::accept(stream) else {
             return;
         };
@@ -1756,7 +1839,7 @@ fn agy_worker_settings_denies_all_plane_a_sensitive_assets() {
         format!(
             "[moss]\nenabled = false\nmode = \"steward\"\nbackend = \"agy\"\n\n\
              [slack]\nenabled = true\nowner_user_id = \"{OWNER_ID}\"\n\
-             allow_dm = true\nallowed_user_ids = [\"{PEER_ID}\"]\n\
+             allow_dm = true\nallowed_user_ids = []\n\
              allowed_channel_ids = [\"{CHAN_ONE_ID}\"]\n\
              forward_ask = false\n"
         ),
@@ -1771,6 +1854,7 @@ fn agy_worker_settings_denies_all_plane_a_sensitive_assets() {
         },
     )
     .unwrap();
+    env.seed_channel_rbac();
 
     // Seed Plane A sensitive assets AND a sibling channel worker directory.
     let main_home = moss::home_dir(&env.state());

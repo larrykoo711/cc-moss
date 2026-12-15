@@ -37,9 +37,14 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             {
-              name: 'vendor-xyflow',
-              test: /node_modules\/(@xyflow|@dagrejs|zustand)\//,
-              priority: 22,
+              name: 'vendor-react',
+              test: /node_modules\/(react|react-dom|scheduler)\//,
+              priority: 30,
+            },
+            {
+              name: 'vendor-ui',
+              test: /node_modules\/(radix-ui|@radix-ui|@remixicon|sonner)\//,
+              priority: 25,
             },
             {
               name: 'vendor-recharts',
@@ -47,14 +52,14 @@ export default defineConfig({
               priority: 20,
             },
             {
-              name: 'vendor-react',
-              test: /node_modules\/(react|react-dom|scheduler)\//,
-              priority: 15,
+              name: 'vendor-table',
+              test: /node_modules\/@tanstack\//,
+              priority: 18,
             },
             {
-              name: 'vendor-ui',
-              test: /node_modules\/(radix-ui|@radix-ui|@remixicon|@tanstack|sonner)/,
-              priority: 10,
+              name: 'vendor-xyflow',
+              test: /node_modules\/(@xyflow|@dagrejs|zustand)\//,
+              priority: 15,
             },
           ],
         },

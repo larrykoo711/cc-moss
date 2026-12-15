@@ -9,10 +9,11 @@ import {
   RiSparkling2Line,
   RiTeamLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { CcMossIcon } from './components/CcMossIcon'
 import { ConsoleSpotlight, HeaderSpotlightTrigger } from './components/ConsoleSpotlight'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotContext'
 import { PageSearchProvider } from './components/PageSearchContext'
 import {
@@ -32,6 +33,7 @@ import {
 import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
 import { StatusCapsule } from './components/StatusCapsule'
 import { api, subscribeCsrfTokenChange } from './lib/api'
+import { prefetchAuditRoute } from './lib/auditPrefetch'
 import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
 import { useTheme } from './lib/theme'
@@ -41,13 +43,49 @@ import type {
   MossSseStatus,
   OverviewResponse,
 } from './lib/types'
-import { AuditPage, prefetchAuditRoute } from './pages/Audit/AuditPage'
-import { KnowledgePage } from './pages/Knowledge/KnowledgePage'
 import { OverviewPage } from './pages/Overview/OverviewPage'
-import { SkillsPage } from './pages/Skills/SkillsPage'
-import { TeamPage, type TeamTab } from './pages/Team/TeamPage'
-import { TodosPage, type TodosSubView } from './pages/Todos/TodosPage'
-import { WatchPage } from './pages/Watch/WatchPage'
+import type { TeamTab } from './pages/Team/TeamPage'
+import type { TodosSubView } from './pages/Todos/TodosPage'
+
+const loadTodosPage = () =>
+  import('./pages/Todos/TodosPage').then((m) => ({ default: m.TodosPage }))
+const loadKnowledgePage = () =>
+  import('./pages/Knowledge/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
+const loadTeamPage = () =>
+  import('./pages/Team/TeamPage').then((m) => ({ default: m.TeamPage }))
+const loadAuditPage = () =>
+  import('./pages/Audit/AuditPage').then((m) => ({ default: m.AuditPage }))
+const loadSkillsPage = () =>
+  import('./pages/Skills/SkillsPage').then((m) => ({ default: m.SkillsPage }))
+const loadWatchPage = () =>
+  import('./pages/Watch/WatchPage').then((m) => ({ default: m.WatchPage }))
+
+const TodosPage = lazy(loadTodosPage)
+const KnowledgePage = lazy(loadKnowledgePage)
+const TeamPage = lazy(loadTeamPage)
+const AuditPage = lazy(loadAuditPage)
+const SkillsPage = lazy(loadSkillsPage)
+const WatchPage = lazy(loadWatchPage)
+
+function RouteLoadingFallback() {
+  return (
+    <div
+      data-slot="route-loading-fallback"
+      aria-busy="true"
+      aria-label="页面加载中"
+      className="flex min-h-[260px] flex-1 flex-col gap-3"
+    >
+      <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+        <div className="larry-shimmer h-24 rounded-[var(--r-card)]" />
+      </div>
+      <div className="larry-shimmer min-h-[180px] flex-1 rounded-[var(--r-panel)]" />
+    </div>
+  )
+}
 
 interface ParsedRoute {
   path: '/' | '/todos' | '/knowledge' | '/team' | '/audit' | '/skills' | '/watch'
@@ -199,11 +237,11 @@ function ConsoleAppInner() {
         'function'
 
     void runDirectionalViewTransition(dir, async () => {
-      // Pre-warm Audit data (bounded to 150ms) before View Transition captures the
+      // Pre-warm Audit chunk + data (bounded to 150ms) before View Transition captures the
       // incoming frame so Overview security feed never flashes a skeleton list.
       if (parsed.path === '/audit') {
         await Promise.race([
-          prefetchAuditRoute(parsed.search),
+          Promise.all([loadAuditPage(), prefetchAuditRoute(parsed.search)]),
           new Promise<void>((resolve) => window.setTimeout(resolve, 150)),
         ])
       }
@@ -417,6 +455,18 @@ function ConsoleAppInner() {
     }
   })
 
+  const refreshIdentity = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const id = await api.getIdentity(signal)
+      if (!signal?.aborted) {
+        setIdentity(id)
+        setAvatarFailed(false)
+      }
+    } catch {
+      // Non-fatal: keep existing identity state
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     const controller = new AbortController()
@@ -428,15 +478,7 @@ function ConsoleAppInner() {
         // Handled per-page
       }
 
-      api
-        .getIdentity(controller.signal)
-        .then((id) => {
-          if (active && !controller.signal.aborted) {
-            setIdentity(id)
-            setAvatarFailed(false)
-          }
-        })
-        .catch(() => {})
+      void refreshIdentity(controller.signal)
 
       api
         .getTodos(controller.signal)
@@ -471,7 +513,7 @@ function ConsoleAppInner() {
       active = false
       controller.abort()
     }
-  }, [loadOverview])
+  }, [loadOverview, refreshIdentity])
 
   const hasLiveCountdown = slackPendingCount > 0 && stepUpSec !== null && stepUpSec > 0
   useEffect(() => {
@@ -814,41 +856,51 @@ function ConsoleAppInner() {
             .filter(Boolean)
             .join(' ') || undefined}
         >
-          {route.path === '/' && (
-            <OverviewPage
-              data={overview}
-              loading={overviewLoading}
-              error={overviewError}
-              stepUpSec={stepUpSec}
-              livePendingCount={slackPendingCount}
-              onRefresh={() => loadOverview()}
-              onNavigate={navigate}
-            />
-          )}
-          {route.path === '/todos' && (
-            <TodosPage
-              botName={botName}
-              initialView={todosInitialView}
-              refreshSeq={recoverySeq}
-              onTodosCountChange={setActiveTodosCount}
-            />
-          )}
-          {route.path === '/knowledge' && <KnowledgePage botName={botName} />}
-          {route.path === '/team' && (
-            <TeamPage
-              botName={botName}
-              initialTab={teamInitialTab}
-              refreshSeq={recoverySeq}
-              onTabChange={handleTeamTabChange}
-            />
-          )}
-          {route.path === '/audit' && (
-            <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
-          )}
-          {route.path === '/skills' && <SkillsPage onSkillsCountChange={setSkillsCount} />}
-          {route.path === '/watch' && (
-            <WatchPage botName={botName} onAlertCountChange={setWatchAlertCount} />
-          )}
+          <ErrorBoundary resetKey={`${route.path}${route.search}`} title="页面渲染异常">
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {route.path === '/' && (
+                <OverviewPage
+                  data={overview}
+                  loading={overviewLoading}
+                  error={overviewError}
+                  stepUpSec={stepUpSec}
+                  livePendingCount={slackPendingCount}
+                  onRefresh={() => loadOverview()}
+                  onNavigate={navigate}
+                />
+              )}
+              {route.path === '/todos' && (
+                <TodosPage
+                  botName={botName}
+                  initialView={todosInitialView}
+                  refreshSeq={recoverySeq}
+                  onTodosCountChange={setActiveTodosCount}
+                />
+              )}
+              {route.path === '/knowledge' && (
+                <KnowledgePage
+                  botName={botName}
+                  identity={identity}
+                  onRefreshIdentity={refreshIdentity}
+                />
+              )}
+              {route.path === '/team' && (
+                <TeamPage
+                  botName={botName}
+                  initialTab={teamInitialTab}
+                  refreshSeq={recoverySeq}
+                  onTabChange={handleTeamTabChange}
+                />
+              )}
+              {route.path === '/audit' && (
+                <AuditPage initialView={auditInitialView} refreshSeq={recoverySeq} />
+              )}
+              {route.path === '/skills' && <SkillsPage onSkillsCountChange={setSkillsCount} />}
+              {route.path === '/watch' && (
+                <WatchPage botName={botName} onAlertCountChange={setWatchAlertCount} />
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </ConsoleShell>
 

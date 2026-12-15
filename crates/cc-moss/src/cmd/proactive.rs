@@ -134,6 +134,8 @@ pub struct CronTickReport {
 /// `HEARTBEAT.md` + isolated Cron scheduler, and periodic session grant pruning.
 pub struct ProactiveRunner {
     state: PathBuf,
+    cfg_path: PathBuf,
+    daemon_stop: Option<Arc<AtomicBool>>,
     engine: PatrolEngine,
     dedup: SemanticDedupCache,
     last_patrol_tick: Option<Instant>,
@@ -145,6 +147,8 @@ pub struct ProactiveRunner {
     last_disk_check_tick: Option<Instant>,
     last_upstream_runtime_tick: Option<Instant>,
     last_skills_cache_tick: Option<Instant>,
+    upstream_runtime_job: Option<std::thread::JoinHandle<()>>,
+    skills_cache_job: Option<std::thread::JoinHandle<()>>,
     last_watch_write: Option<Instant>,
     last_env_hygiene: Option<super::runtime::EnvHygiene>,
     last_disk_health: Option<super::runtime::DiskHealth>,
@@ -169,11 +173,16 @@ pub struct ProactiveSupervisor {
     daemon_stop: Arc<AtomicBool>,
     worker_stop: Option<Arc<AtomicBool>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    spawned_at: Option<Instant>,
+    respawn_backoff: Duration,
     next_check: Instant,
     was_enabled: Option<bool>,
 }
 
 const PROACTIVE_CONFIG_CHECK_EVERY: Duration = Duration::from_secs(2);
+const PROACTIVE_RESPAWN_BACKOFF_MIN: Duration = Duration::from_secs(2);
+const PROACTIVE_RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const PROACTIVE_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
 
 impl ProactiveSupervisor {
     pub fn new(state: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
@@ -183,6 +192,8 @@ impl ProactiveSupervisor {
             daemon_stop,
             worker_stop: None,
             handle: None,
+            spawned_at: None,
+            respawn_backoff: PROACTIVE_RESPAWN_BACKOFF_MIN,
             next_check: Instant::now(),
             was_enabled: None,
         }
@@ -206,39 +217,65 @@ impl ProactiveSupervisor {
                 log_fn("proactive patrol not started (moss-kube inactive)");
             }
             self.was_enabled = Some(false);
+            self.respawn_backoff = PROACTIVE_RESPAWN_BACKOFF_MIN;
             return;
         }
 
         self.was_enabled = Some(true);
         if let Some(handle) = self.handle.as_ref() {
             if !handle.is_finished() {
+                if self.spawned_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= PROACTIVE_HEALTHY_RESET_AFTER
+                }) {
+                    self.respawn_backoff = PROACTIVE_RESPAWN_BACKOFF_MIN;
+                }
                 return;
             }
             let dead = self.handle.take().unwrap();
+            self.spawned_at = None;
             if let Some(ws) = self.worker_stop.take() {
                 ws.store(true, Ordering::SeqCst);
             }
             match dead.join() {
-                Ok(()) => log_fn("error: proactive patrol exited unexpectedly; respawning"),
-                Err(_) => log_fn("error: proactive patrol panicked; respawning"),
+                Ok(()) => log_fn("error: proactive patrol exited unexpectedly; scheduling restart"),
+                Err(_) => log_fn("error: proactive patrol panicked; scheduling automatic restart"),
             }
+            let wait = self.respawn_backoff;
+            self.respawn_backoff = (self.respawn_backoff * 2).min(PROACTIVE_RESPAWN_BACKOFF_MAX);
+            self.next_check = now + wait;
+            return;
         }
         let worker_stop = Arc::new(AtomicBool::new(false));
-        let handle = worker_with_config(
+        match worker_with_config(
             self.state.clone(),
             self.cfg_path.clone(),
             Arc::clone(&self.daemon_stop),
             Arc::clone(&worker_stop),
-        );
-        self.worker_stop = Some(worker_stop);
-        self.handle = Some(handle);
-        log_fn("proactive patrol started (moss-kube active)");
+        ) {
+            Ok(handle) => {
+                self.worker_stop = Some(worker_stop);
+                self.handle = Some(handle);
+                self.spawned_at = Some(now);
+                log_fn("proactive patrol started (moss-kube active)");
+            }
+            Err(e) => {
+                let wait = self.respawn_backoff;
+                self.respawn_backoff =
+                    (self.respawn_backoff * 2).min(PROACTIVE_RESPAWN_BACKOFF_MAX);
+                self.next_check = now + wait;
+                log_fn(&format!(
+                    "error: failed to spawn proactive patrol worker ({e}); retrying in {}s",
+                    wait.as_secs()
+                ));
+            }
+        }
     }
 
     pub fn stop_and_join(&mut self, log_fn: &dyn Fn(&str)) {
         if let Some(ws) = self.worker_stop.take() {
             ws.store(true, Ordering::SeqCst);
         }
+        self.spawned_at = None;
         if let Some(handle) = self.handle.take() {
             handle.thread().unpark();
             if handle.join().is_err() {
@@ -258,7 +295,7 @@ fn worker_with_config(
     cfg_path: PathBuf,
     daemon_stop: Arc<AtomicBool>,
     worker_stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("cc-moss-proactive".into())
         .stack_size(8 * 1024 * 1024)
@@ -268,7 +305,8 @@ fn worker_with_config(
                 let stamped = format!("{} {line}", rfc3339(now_ms()));
                 let _ = moss_core::daemon::append_log(&paths.log, &stamped);
             };
-            let mut runner = ProactiveRunner::new(state);
+            let mut runner =
+                ProactiveRunner::with_config(state, cfg_path.clone(), Arc::clone(&daemon_stop));
             let should_stop =
                 || daemon_stop.load(Ordering::Relaxed) || worker_stop.load(Ordering::Relaxed);
             while !should_stop() {
@@ -285,26 +323,36 @@ fn worker_with_config(
                 std::thread::park_timeout(Duration::from_secs(1));
             }
         })
-        .expect("spawn cc-moss-proactive worker")
 }
 
 /// Dedicated background thread running [`ProactiveRunner`] off the daemon's
 /// 100ms main loop so slow `--no-agent` commands or tmux probes never block
 /// heartbeats, Moss inbox delivery, or worker management.
 #[allow(dead_code)]
-pub fn worker(state: PathBuf, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+pub fn worker(state: PathBuf, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
     let cfg_path = moss_core::config::config_path();
     worker_with_config(state, cfg_path, Arc::clone(&stop), stop)
 }
 
 impl ProactiveRunner {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(state: PathBuf) -> Self {
+        Self::new_inner(state, moss_core::config::config_path(), None)
+    }
+
+    pub fn with_config(state: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
+        Self::new_inner(state, cfg_path, Some(daemon_stop))
+    }
+
+    fn new_inner(state: PathBuf, cfg_path: PathBuf, daemon_stop: Option<Arc<AtomicBool>>) -> Self {
         let prev = read_patrol_status(&state);
         let (nudged_count, archived_count, hourly_activity) = prev
             .map(|s| (s.nudged_count, s.archived_count, s.hourly_activity))
             .unwrap_or((0, 0, [0; 24]));
         Self {
             state,
+            cfg_path,
+            daemon_stop,
             engine: PatrolEngine::new(PatrolConfig::default()),
             dedup: SemanticDedupCache::default(),
             last_patrol_tick: None,
@@ -316,6 +364,8 @@ impl ProactiveRunner {
             last_disk_check_tick: None,
             last_upstream_runtime_tick: None,
             last_skills_cache_tick: None,
+            upstream_runtime_job: None,
+            skills_cache_job: None,
             last_watch_write: None,
             last_env_hygiene: None,
             last_disk_health: None,
@@ -328,6 +378,35 @@ impl ProactiveRunner {
             last_local_hour_slot: None,
             last_patrol_semantic: None,
             last_patrol_write: None,
+        }
+    }
+
+    fn is_stopped(&self, stop: Option<&AtomicBool>) -> bool {
+        stop.is_some_and(|s| s.load(Ordering::Relaxed))
+            || self
+                .daemon_stop
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn reap_finished_background_jobs(&mut self) {
+        if self
+            .upstream_runtime_job
+            .as_ref()
+            .is_some_and(|h| h.is_finished())
+        {
+            if let Some(h) = self.upstream_runtime_job.take() {
+                let _ = h.join();
+            }
+        }
+        if self
+            .skills_cache_job
+            .as_ref()
+            .is_some_and(|h| h.is_finished())
+        {
+            if let Some(h) = self.skills_cache_job.take() {
+                let _ = h.join();
+            }
         }
     }
 
@@ -520,13 +599,17 @@ impl ProactiveRunner {
     /// Run scheduled background checks due at `now`, honoring `stop` for prompt
     /// `<50ms` daemon shutdown even during a slow `--no-agent` Cron command.
     pub fn tick_with_stop(&mut self, now: Instant, stop: Option<&AtomicBool>, say: &dyn Fn(&str)) {
+        self.reap_finished_background_jobs();
+        if self.is_stopped(stop) {
+            return;
+        }
         if self
             .last_patrol_tick
             .is_none_or(|last| now.duration_since(last) >= PATROL_EVERY)
         {
             self.last_patrol_tick = Some(now);
             let now_ms = now_ms();
-            let cfg = Config::load().unwrap_or_default();
+            let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
             let finished_by_slot = harvest_finished_events(&self.state, &mut self.last_event_seq);
             let (slots, snapshots, quota_samples) = collect_patrol_inputs(
                 &self.state,
@@ -550,9 +633,12 @@ impl ProactiveRunner {
             let test_isolated =
                 cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
             let now_dt = CronDateTime::from_local_unix_ms(now_ms);
-            if self
-                .last_binary_drift_tick
-                .is_none_or(|last| now.duration_since(last) >= BINARY_DRIFT_EVERY)
+            let outdated_quiet_hours =
+                non_urgent_quiet_hours_active(cfg.slack.quiet_hours.as_deref(), now_dt);
+            if !self.is_stopped(stop)
+                && self
+                    .last_binary_drift_tick
+                    .is_none_or(|last| now.duration_since(last) >= BINARY_DRIFT_EVERY)
             {
                 self.last_binary_drift_tick = Some(now);
                 run_binary_drift_patrol(
@@ -561,12 +647,14 @@ impl ProactiveRunner {
                     &slots,
                     &snapshots,
                     now_ms,
+                    outdated_quiet_hours,
                     cfg.slack.home_channel_id.as_deref(),
                     cfg.slack.enabled,
                     say,
                 );
             }
             if !test_isolated
+                && !self.is_stopped(stop)
                 && self
                     .last_env_hygiene_tick
                     .is_none_or(|last| now.duration_since(last) >= ENV_HYGIENE_EVERY)
@@ -606,9 +694,10 @@ impl ProactiveRunner {
                 );
                 self.last_env_hygiene = Some(hygiene);
             }
-            if self
-                .last_disk_check_tick
-                .is_none_or(|last| now.duration_since(last) >= DISK_CHECK_EVERY)
+            if !self.is_stopped(stop)
+                && self
+                    .last_disk_check_tick
+                    .is_none_or(|last| now.duration_since(last) >= DISK_CHECK_EVERY)
             {
                 self.last_disk_check_tick = Some(now);
                 let disk = super::runtime::probe_disk_space(&cfg.runtime);
@@ -623,35 +712,103 @@ impl ProactiveRunner {
                 );
                 self.last_disk_health = Some(disk);
             }
+            // Offload heavy synchronous network fetches (upstream runtime checks & 48s
+            // third-party skills `git ls-remote` probes) onto separate low-priority
+            // background threads so the patrol thread stays responsive and daemon
+            // shutdown never blocks past launchd's 20s timeout.
             if !test_isolated
+                && !self.is_stopped(stop)
+                && self.upstream_runtime_job.is_none()
                 && self
                     .last_upstream_runtime_tick
                     .is_none_or(|last| now.duration_since(last) >= UPSTREAM_RUNTIME_CHECK_EVERY)
             {
                 self.last_upstream_runtime_tick = Some(now);
-                run_runtime_upgrade_watch(
-                    &self.state,
-                    &mut self.dedup,
-                    &cfg,
-                    now_ms,
-                    now_dt,
-                    &slots,
-                    &snapshots,
-                    say,
-                );
+                let job_state = self.state.clone();
+                let job_cfg_path = self.cfg_path.clone();
+                let job_slots = slots.clone();
+                let job_snapshots = snapshots.clone();
+                let job_stop = self.daemon_stop.clone();
+                match std::thread::Builder::new()
+                    .name("cc-moss-proactive-runtime".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        if job_stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            return;
+                        }
+                        let paths = moss_core::daemon::Paths::new(&job_state);
+                        let job_say = |line: &str| {
+                            let stamped = format!("{} {line}", rfc3339(now_ms));
+                            let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                        };
+                        let job_cfg = Config::load_from(&job_cfg_path).unwrap_or_default();
+                        let mut local_dedup = SemanticDedupCache::default();
+                        run_runtime_upgrade_watch(
+                            &job_state,
+                            &mut local_dedup,
+                            &job_cfg,
+                            now_ms,
+                            now_dt,
+                            &job_slots,
+                            &job_snapshots,
+                            &job_say,
+                        );
+                    }) {
+                    Ok(handle) => {
+                        self.upstream_runtime_job = Some(handle);
+                    }
+                    Err(e) => {
+                        say(&format!(
+                            "proactive: failed spawning runtime-upgrade background thread: {e}"
+                        ));
+                    }
+                }
             }
             if !test_isolated
+                && !self.is_stopped(stop)
+                && self.skills_cache_job.is_none()
                 && self
                     .last_skills_cache_tick
                     .is_none_or(|last| now.duration_since(last) >= SKILLS_CACHE_REFRESH_EVERY)
             {
                 self.last_skills_cache_tick = Some(now);
-                if let Some((total, ok, failed, _)) =
-                    super::web::api_audit_skills::refresh_skill_updates_cache_for_state(&self.state)
-                {
-                    if total > 0 {
+                let job_state = self.state.clone();
+                let job_stop = self.daemon_stop.clone();
+                match std::thread::Builder::new()
+                    .name("cc-moss-proactive-skills".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        if job_stop
+                            .as_ref()
+                            .is_some_and(|s| s.load(Ordering::Relaxed))
+                        {
+                            return;
+                        }
+                        if let Some((total, ok, failed, _)) =
+                            super::web::api_audit_skills::refresh_skill_updates_cache_for_state(
+                                &job_state,
+                            )
+                        {
+                            if total > 0
+                                && !job_stop
+                                    .as_ref()
+                                    .is_some_and(|s| s.load(Ordering::Relaxed))
+                            {
+                                let paths = moss_core::daemon::Paths::new(&job_state);
+                                let stamped = format!(
+                                    "{} proactive: daily skills upstream cache refreshed ({ok}/{total} repos ok, {failed} failed)",
+                                    rfc3339(now_ms)
+                                );
+                                let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                            }
+                        }
+                    }) {
+                    Ok(handle) => {
+                        self.skills_cache_job = Some(handle);
+                    }
+                    Err(e) => {
                         say(&format!(
-                            "proactive: daily skills upstream cache refreshed ({ok}/{total} repos ok, {failed} failed)"
+                            "proactive: failed spawning skills-cache background thread: {e}"
                         ));
                     }
                 }
@@ -679,7 +836,7 @@ impl ProactiveRunner {
             self.persist_watch_status(now, now_ms, &cfg, snapshots.len(), say);
         }
 
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if self.is_stopped(stop) {
             return;
         }
 
@@ -692,7 +849,7 @@ impl ProactiveRunner {
             let slot = minute_slot(now_ms);
             if self.last_cron_minute_slot != Some(slot) {
                 self.last_cron_minute_slot = Some(slot);
-                let cfg = Config::load().unwrap_or_default();
+                let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
                 let quiet = cfg
                     .slack
                     .quiet_hours
@@ -734,7 +891,7 @@ impl ProactiveRunner {
             }
         }
 
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if self.is_stopped(stop) {
             return;
         }
 
@@ -1017,6 +1174,17 @@ fn classify_binary_drift(
     }
 }
 
+/// Default quiet hours window for non-urgent routine notices (e.g. outdated-binary
+/// summaries) when `[slack] quiet_hours` is not explicitly configured.
+const DEFAULT_NON_URGENT_QUIET_HOURS: &str = "23:00-08:00";
+
+fn non_urgent_quiet_hours_active(quiet_hours_cfg: Option<&str>, now_dt: CronDateTime) -> bool {
+    let raw = quiet_hours_cfg.unwrap_or(DEFAULT_NON_URGENT_QUIET_HOURS);
+    QuietHours::parse(raw)
+        .ok()
+        .is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_binary_drift_patrol(
     state: &Path,
@@ -1024,6 +1192,7 @@ fn run_binary_drift_patrol(
     slots: &[Slot],
     snapshots: &[SessionSnapshot],
     now_ms: i64,
+    outdated_quiet_hours_active: bool,
     home_channel_id: Option<&str>,
     slack_enabled: bool,
     say: &dyn Fn(&str),
@@ -1072,6 +1241,7 @@ fn run_binary_drift_patrol(
         &observations,
         &active_by_slot,
         now_ms,
+        outdated_quiet_hours_active,
         home_channel_id,
         slack_enabled,
         say,
@@ -1133,6 +1303,7 @@ fn handle_binary_drift_observations(
     observations: &[super::runtime_binaries::SessionBinaryStatus],
     active_by_slot: &HashMap<String, ActiveTasks>,
     now_ms: i64,
+    outdated_quiet_hours_active: bool,
     home_channel_id: Option<&str>,
     slack_enabled: bool,
     say: &dyn Fn(&str),
@@ -1261,7 +1432,7 @@ fn handle_binary_drift_observations(
     }
 
     let outdated_total = outdated_agy + outdated_claude;
-    if outdated_total > 0 && slack_enabled {
+    if outdated_total > 0 && slack_enabled && !outdated_quiet_hours_active {
         outdated_names.sort();
         let preview = if outdated_names.len() > 5 {
             format!(
@@ -1284,7 +1455,9 @@ fn handle_binary_drift_observations(
             "{}（{preview}），空时回「平滑重启旧版会话」即可安全切换。",
             breakdown.join("、")
         ));
-        if dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms) {
+        if should_notify_outdated_summary(state, &fingerprint, now_ms)
+            && dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms)
+        {
             let notice = ProactiveNotice {
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
@@ -1606,43 +1779,43 @@ const RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 struct RuntimeUpdateNotifiedState {
+    #[serde(default)]
     fingerprint: String,
+    #[serde(default)]
     notified_at_ms: i64,
+    #[serde(default)]
+    outdated_summary_fingerprint: String,
+    #[serde(default)]
+    outdated_summary_notified_at_ms: i64,
 }
 
 fn runtime_update_notified_path(state: &Path) -> PathBuf {
     state.join("daemon").join("runtime-update-notified.json")
 }
 
-/// Returns `true` and persists `(fingerprint, now_ms)` when a routine runtime update
-/// reminder should fire; suppresses identical version reminders for 24 hours even
-/// across daemon restarts.
-fn should_notify_runtime_update(state: &Path, fingerprint: &str, now_ms: i64) -> bool {
+fn read_runtime_update_notified_state(state: &Path) -> RuntimeUpdateNotifiedState {
     let path = runtime_update_notified_path(state);
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(prev) = serde_json::from_str::<RuntimeUpdateNotifiedState>(&raw) {
-            if prev.fingerprint == fingerprint
-                && now_ms.saturating_sub(prev.notified_at_ms) < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
-            {
-                return false;
-            }
-        }
-    }
-    let next = RuntimeUpdateNotifiedState {
-        fingerprint: fingerprint.to_string(),
-        notified_at_ms: now_ms,
-    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RuntimeUpdateNotifiedState>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_runtime_update_notified_state(state: &Path, next: &RuntimeUpdateNotifiedState) {
+    let path = runtime_update_notified_path(state);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
         let tmp = parent.join(format!(
-            ".runtime-update-notified.{}.tmp",
-            std::process::id()
+            ".runtime-update-notified.{}.{}.tmp",
+            std::process::id(),
+            now_ms()
         ));
-        if let Ok(bytes) = serde_json::to_vec(&next) {
+        if let Ok(bytes) = serde_json::to_vec(next) {
             if let Ok(mut f) = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .mode(0o600)
                 .open(&tmp)
             {
@@ -1655,6 +1828,40 @@ fn should_notify_runtime_update(state: &Path, fingerprint: &str, now_ms: i64) ->
             }
         }
     }
+}
+
+/// Returns `true` and persists `(fingerprint, now_ms)` when a routine runtime update
+/// reminder should fire; suppresses identical version reminders for 24 hours even
+/// across daemon restarts.
+fn should_notify_runtime_update(state: &Path, fingerprint: &str, now_ms: i64) -> bool {
+    let mut current = read_runtime_update_notified_state(state);
+    if !current.fingerprint.is_empty()
+        && current.fingerprint == fingerprint
+        && now_ms.saturating_sub(current.notified_at_ms) < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
+    {
+        return false;
+    }
+    current.fingerprint = fingerprint.to_string();
+    current.notified_at_ms = now_ms;
+    write_runtime_update_notified_state(state, &current);
+    true
+}
+
+/// Returns `true` and persists `(outdated_summary_fingerprint, now_ms)` when a non-urgent
+/// outdated-session summary should fire; suppresses identical outdated session sets for
+/// 24 hours even across daemon restarts.
+fn should_notify_outdated_summary(state: &Path, fingerprint: &str, now_ms: i64) -> bool {
+    let mut current = read_runtime_update_notified_state(state);
+    if !current.outdated_summary_fingerprint.is_empty()
+        && current.outdated_summary_fingerprint == fingerprint
+        && now_ms.saturating_sub(current.outdated_summary_notified_at_ms)
+            < RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS
+    {
+        return false;
+    }
+    current.outdated_summary_fingerprint = fingerprint.to_string();
+    current.outdated_summary_notified_at_ms = now_ms;
+    write_runtime_update_notified_state(state, &current);
     true
 }
 
@@ -1960,6 +2167,23 @@ fn slot_match_keys(slot: &Slot) -> (Vec<String>, Option<String>) {
     (sids, pane)
 }
 
+fn is_live_non_archived_slot(slot: &Slot) -> bool {
+    !slot.is_archived()
+        && !matches!(
+            crate::reconcile::slot_effective_status(slot),
+            Status::Closed | Status::Interrupted
+        )
+}
+
+fn another_live_slot_owns_pane(slots: &[Slot], slot: &Slot, pane: &str) -> bool {
+    slots.iter().any(|other| {
+        !other.is_moss()
+            && other.slot_id != slot.slot_id
+            && is_live_non_archived_slot(other)
+            && other.tmux.as_ref().is_some_and(|loc| loc.pane_id == pane)
+    })
+}
+
 fn lookup_slot_match_keys(state: &Path, slot_id: &str) -> (Vec<String>, Option<String>) {
     let db = state.join("registry.db");
     if !db.exists() {
@@ -1971,10 +2195,44 @@ fn lookup_slot_match_keys(state: &Path, slot_id: &str) -> (Vec<String>, Option<S
     let Ok(slots) = registry.slots() else {
         return (Vec::new(), None);
     };
-    let Some(slot) = slots.into_iter().find(|s| s.slot_id == slot_id) else {
+    let Some(slot) = slots.iter().find(|s| s.slot_id == slot_id) else {
         return (Vec::new(), None);
     };
-    slot_match_keys(&slot)
+    let (session_ids, tmux_pane_id) = slot_match_keys(slot);
+    // Never propagate a recycled tmux pane ID from an archived slot or a pane
+    // currently owned by another live slot.
+    let safe_pane = tmux_pane_id
+        .filter(|pane| !slot.is_archived() && !another_live_slot_owns_pane(&slots, slot, pane));
+    (session_ids, safe_pane)
+}
+
+const SYSTEM_REASON_ARCHIVED: &str = "目标会话已归档，委托任务已取消。";
+const SYSTEM_REASON_INTERRUPTED: &str = "目标会话已中断退出，委托任务未能完成。";
+const SYSTEM_REASON_CLOSED_BY_USER: &str = "目标会话已被手动结束/关闭，委托任务已取消。";
+const SYSTEM_REASON_CLOSED: &str = "目标会话已关闭退出，委托任务未返回完成信号。";
+const SYSTEM_REASON_MISSING: &str = "目标会话已不存在或未能启动。";
+
+const SYSTEM_DELEGATION_REASONS: &[&str] = &[
+    SYSTEM_REASON_ARCHIVED,
+    SYSTEM_REASON_INTERRUPTED,
+    SYSTEM_REASON_CLOSED_BY_USER,
+    SYSTEM_REASON_CLOSED,
+    SYSTEM_REASON_MISSING,
+];
+
+/// Returns `true` when a delegation notice is purely a daemon-generated terminal
+/// status update (`Cancelled` or `Failed`) carrying NO untrusted worker output.
+fn is_system_only_delegation_notice(task: &DelegatedTask) -> bool {
+    if !matches!(
+        task.status,
+        DelegationStatus::Cancelled | DelegationStatus::Failed
+    ) {
+        return false;
+    }
+    match task.result_excerpt.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(reason) => SYSTEM_DELEGATION_REASONS.contains(&reason),
+    }
 }
 
 fn moss_online_for_delegation_handoff(state: &Path) -> bool {
@@ -2005,6 +2263,7 @@ fn enqueue_delegation_notices(
                 DelegationStatus::Cancelled => "已关闭或取消",
                 DelegationStatus::Running => continue,
             };
+            let system_only = is_system_only_delegation_notice(&task);
             let mut prompt_lines = vec![format!(
                 "[同事交接] 之前交出去跟进的事情（{label}）{outcome_word}。"
             )];
@@ -2014,26 +2273,37 @@ fn enqueue_delegation_notices(
             if let Some(ref ex) = task.result_excerpt {
                 let clean_ex = sanitize_outbound(ex);
                 if !clean_ex.trim().is_empty() {
-                    let source = moss_core::slack::untrusted::UntrustedSource::ExternalContent {
-                        label: format!("delegation:{}:{}", task.id, label),
-                    };
-                    let wrapped =
-                        moss_core::slack::untrusted::wrap_untrusted_content(&source, &clean_ex);
-                    prompt_lines.push(format!("结果摘要：\n{}", wrapped.wrapped));
+                    if system_only {
+                        prompt_lines.push(format!("状态说明：{}", clean_ex.trim()));
+                    } else {
+                        let source =
+                            moss_core::slack::untrusted::UntrustedSource::ExternalContent {
+                                label: format!("delegation:{}:{}", task.id, label),
+                            };
+                        let wrapped =
+                            moss_core::slack::untrusted::wrap_untrusted_content(&source, &clean_ex);
+                        prompt_lines.push(format!("结果摘要：\n{}", wrapped.wrapped));
+                    }
                 }
             }
             prompt_lines.push(
                 "请以真人同事的自然口吻直接把结果同步给对方（结论放第一句，简洁克制，绝对不要出现“委托任务已完成 / 后台会话 / 当前回合 / agent”等系统术语）。"
                     .into(),
             );
-            let msg = inbox::Message::delegation(
+            let mut msg = inbox::Message::delegation(
                 inbox::new_id(now_ms),
                 moss_core::slot::rfc3339(now_ms),
                 prompt_lines.join("\n"),
                 task.origin_channel.clone(),
                 task.origin_thread_ts.clone(),
-            )
-            .with_taint_sources(vec![format!("delegation:{}", task.id)]);
+            );
+            // System-only cancellation/failure notices carry zero untrusted worker
+            // output, so do not taint the Moss turn (which would block read-only
+            // follow-up actions like `inspect`). Any Completed delegation or notice
+            // carrying worker text retains taint tracking.
+            if !system_only {
+                msg = msg.with_taint_sources(vec![format!("delegation:{}", task.id)]);
+            }
             if inbox::put(&moss_home, &msg).is_ok() {
                 continue;
             }
@@ -2150,14 +2420,54 @@ fn handle_session_completed(
     }
 }
 
-fn delegation_matches_slot(task: &DelegatedTask, slot: &Slot) -> bool {
-    task.slot_id == slot.slot_id
-        || task.slot_id == slot.session_id
-        || slot.session_ids.iter().any(|sid| sid == &task.slot_id)
-        || task
-            .tmux_pane_id
-            .as_deref()
-            .is_some_and(|pane| slot.tmux.as_ref().is_some_and(|loc| loc.pane_id == pane))
+/// Resolve the target slot for a `Running` delegation with strict priority so
+/// recycled tmux pane IDs (`%N`) from historical archived slots can NEVER shadow
+/// a live session:
+/// 1. Exact `task.slot_id == slot.slot_id` (preferring non-archived/live first).
+/// 2. Exact `task.slot_id == slot.session_id` or `slot.session_ids` (preferring non-archived/live first).
+/// 3. Fallback to `tmux_pane_id` ONLY among non-archived slots (preferring live slots first,
+///    and never matching archived slots or historical slots that ended before `dispatched_at_ms`).
+fn resolve_delegation_target_slot<'a>(task: &DelegatedTask, slots: &'a [Slot]) -> Option<&'a Slot> {
+    let non_moss = || slots.iter().filter(|s| !s.is_moss());
+
+    // Priority 1: exact `slot_id` match (live/non-archived preferred).
+    if let Some(live) =
+        non_moss().find(|s| s.slot_id == task.slot_id && is_live_non_archived_slot(s))
+    {
+        return Some(live);
+    }
+    if let Some(exact) = non_moss().find(|s| s.slot_id == task.slot_id) {
+        return Some(exact);
+    }
+
+    // Priority 2: exact `session_id` / `session_ids` match (live/non-archived preferred).
+    let matches_session_id = |s: &Slot| {
+        task.slot_id == s.session_id || s.session_ids.iter().any(|sid| sid == &task.slot_id)
+    };
+    if let Some(live) = non_moss().find(|s| matches_session_id(s) && is_live_non_archived_slot(s)) {
+        return Some(live);
+    }
+    if let Some(exact) = non_moss().find(|s| matches_session_id(s)) {
+        return Some(exact);
+    }
+
+    // Priority 3: `tmux_pane_id` fallback ONLY among non-archived slots.
+    let pane = task.tmux_pane_id.as_deref()?;
+    if let Some(live) = non_moss().find(|s| {
+        is_live_non_archived_slot(s) && s.tmux.as_ref().is_some_and(|loc| loc.pane_id == pane)
+    }) {
+        return Some(live);
+    }
+    // No live slot holds `pane`; allow matching a non-archived terminal slot that was
+    // active at or after `task.dispatched_at_ms` (e.g. a crashed AGY slot whose synthetic
+    // delegation UUID differs from the registry slot_id).
+    non_moss()
+        .filter(|s| {
+            !s.is_archived()
+                && s.tmux.as_ref().is_some_and(|loc| loc.pane_id == pane)
+                && s.ended_at_ms.unwrap_or(s.last_active_at_ms) >= task.dispatched_at_ms
+        })
+        .max_by_key(|s| s.last_active_at_ms)
 }
 
 /// Reconcile any still-`Running` delegations whose target slot has reached a
@@ -2180,32 +2490,17 @@ fn reconcile_terminal_delegations(state: &Path, slots: &[Slot], now_ms: i64, say
         if handled_ids.contains(&task.id) {
             continue;
         }
-        if let Some(slot) = slots
-            .iter()
-            .find(|s| !s.is_moss() && delegation_matches_slot(&task, s))
-        {
+        if let Some(slot) = resolve_delegation_target_slot(&task, slots) {
             let effective = crate::reconcile::slot_effective_status(slot);
             let terminal = if slot.is_archived() {
-                Some((
-                    DelegationStatus::Cancelled,
-                    "目标会话已归档，委托任务已取消。",
-                ))
+                Some((DelegationStatus::Cancelled, SYSTEM_REASON_ARCHIVED))
             } else if effective == Status::Interrupted {
-                Some((
-                    DelegationStatus::Failed,
-                    "目标会话已中断退出，委托任务未能完成。",
-                ))
+                Some((DelegationStatus::Failed, SYSTEM_REASON_INTERRUPTED))
             } else if effective == Status::Closed {
                 if slot.end_reason.as_deref() == Some("closed-by-user") {
-                    Some((
-                        DelegationStatus::Cancelled,
-                        "目标会话已被手动结束/关闭，委托任务已取消。",
-                    ))
+                    Some((DelegationStatus::Cancelled, SYSTEM_REASON_CLOSED_BY_USER))
                 } else {
-                    Some((
-                        DelegationStatus::Failed,
-                        "目标会话已关闭退出，委托任务未返回完成信号。",
-                    ))
+                    Some((DelegationStatus::Failed, SYSTEM_REASON_CLOSED))
                 }
             } else {
                 None
@@ -2213,7 +2508,13 @@ fn reconcile_terminal_delegations(state: &Path, slots: &[Slot], now_ms: i64, say
             let Some((status, reason)) = terminal else {
                 continue;
             };
-            let (session_ids, tmux_pane_id) = slot_match_keys(slot);
+            let (session_ids, raw_pane) = slot_match_keys(slot);
+            // Never pass a recycled tmux pane ID from an archived slot or a pane
+            // owned by another live slot into `complete_matching`, which matches
+            // every Running delegation on that pane.
+            let safe_pane = raw_pane.filter(|pane| {
+                !slot.is_archived() && !another_live_slot_owns_pane(slots, slot, pane)
+            });
             let name = slot
                 .name
                 .clone()
@@ -2223,7 +2524,7 @@ fn reconcile_terminal_delegations(state: &Path, slots: &[Slot], now_ms: i64, say
                 state,
                 &slot.slot_id,
                 &session_ids,
-                tmux_pane_id.as_deref(),
+                safe_pane.as_deref(),
                 status,
                 Some(reason.into()),
                 now_ms,
@@ -2251,9 +2552,9 @@ fn reconcile_terminal_delegations(state: &Path, slots: &[Slot], now_ms: i64, say
                 state,
                 &task.slot_id,
                 &[],
-                task.tmux_pane_id.as_deref(),
+                None,
                 DelegationStatus::Failed,
-                Some("目标会话已不存在或未能启动。".into()),
+                Some(SYSTEM_REASON_MISSING.into()),
                 now_ms,
             ) {
                 Ok(done) if !done.is_empty() => {
@@ -4471,6 +4772,7 @@ mod tests {
         let moss_home = moss::home_dir(state);
         std::fs::create_dir_all(moss_home.join("inbox")).unwrap();
         std::fs::create_dir_all(state.join("daemon")).unwrap();
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
         moss::write(
             &moss::status_path(state),
             &moss::Stored {
@@ -4632,6 +4934,7 @@ mod tests {
             &observations,
             &active_by_slot,
             now,
+            false,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -4663,6 +4966,7 @@ mod tests {
             &observations,
             &active_by_slot,
             now + 60_000,
+            false,
             Some("C0HOME12345"),
             true,
             &|_| {},
@@ -5088,5 +5392,498 @@ mod tests {
             &|_| {}
         ));
         assert_eq!(inbox::waiting(&moss_home).len(), 1);
+    }
+
+    #[test]
+    fn outdated_summary_persists_24h_cooldown_and_respects_quiet_hours_while_urgent_stays_exempt() {
+        use super::super::runtime_binaries::SessionBinaryStatus;
+        use moss_core::event::TmuxLoc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = 1_797_300_000_000i64;
+
+        // Default quiet hours (23:00-08:00) suppress 07:34 and permit 08:05.
+        let dt_0734 = CronDateTime {
+            month: 12,
+            dom: 15,
+            dow: 2,
+            hour: 7,
+            minute: 34,
+        };
+        let dt_0805 = CronDateTime {
+            month: 12,
+            dom: 15,
+            dow: 2,
+            hour: 8,
+            minute: 5,
+        };
+        assert!(non_urgent_quiet_hours_active(None, dt_0734));
+        assert!(!non_urgent_quiet_hours_active(None, dt_0805));
+
+        let mk_slot = |id: &str, name: &str, agent: &str| Slot {
+            slot_id: id.into(),
+            session_id: format!("sess-{id}"),
+            session_ids: vec![format!("sess-{id}")],
+            agent: agent.into(),
+            name: Some(name.into()),
+            cwd: "/tmp/demo".into(),
+            pid: Some(99999),
+            pid_start: None,
+            tmux: Some(TmuxLoc {
+                socket: "/tmp/tmux-test".into(),
+                session_id: Some("$1".into()),
+                session_name: Some(name.into()),
+                pane_id: "%1".into(),
+            }),
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: now - 60_000,
+            last_active_at_ms: now - 10_000,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        };
+
+        let s_urgent = mk_slot("slot-urgent", "cron-worker", "agy");
+        let s_old = mk_slot("slot-old", "worker-old", "claude");
+        let slots = vec![s_urgent.clone(), s_old.clone()];
+
+        let observations = vec![
+            SessionBinaryStatus {
+                slot_id: s_urgent.slot_id.clone(),
+                name: s_urgent.name.clone(),
+                agent: "agy".into(),
+                is_moss: false,
+                pid: 2001,
+                state: BinaryState::Unlinked,
+                running_path: None,
+                expected_path: Some("/usr/local/bin/agy".into()),
+            },
+            SessionBinaryStatus {
+                slot_id: s_old.slot_id.clone(),
+                name: s_old.name.clone(),
+                agent: "claude".into(),
+                is_moss: false,
+                pid: 2002,
+                state: BinaryState::Outdated,
+                running_path: Some("/usr/local/bin/claude.old".into()),
+                expected_path: Some("/usr/local/bin/claude".into()),
+            },
+        ];
+
+        let mut active_by_slot = HashMap::new();
+        active_by_slot.insert(
+            s_urgent.slot_id.clone(),
+            ActiveTasks {
+                background: 0,
+                subagent: 0,
+                cron: 1,
+            },
+        );
+        active_by_slot.insert(s_old.slot_id.clone(), ActiveTasks::default());
+
+        // 1. During quiet hours (07:34): urgent `unlinked` alert fires, non-urgent
+        //    `OutdatedSummary` is suppressed (and NOT recorded on disk yet).
+        let mut dedup = SemanticDedupCache::default();
+        handle_binary_drift_observations(
+            state,
+            &mut dedup,
+            &slots,
+            &[],
+            &observations,
+            &active_by_slot,
+            now,
+            true,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        let notices = list_pending_notices(state).unwrap();
+        let outdated_count = |list: &[ProactiveNotice]| {
+            list.iter()
+                .filter(|n| n.dedup_key.as_deref() == Some("binary-outdated-summary"))
+                .count()
+        };
+        assert_eq!(
+            outdated_count(&notices),
+            0,
+            "outdated summary must be suppressed during quiet hours"
+        );
+        assert_eq!(
+            notices.len(),
+            1,
+            "only urgent unlinked alert should fire during quiet hours: {notices:?}"
+        );
+        assert!(notices[0].body.contains("cron-worker"));
+
+        // 2. After quiet hours end (08:05): `OutdatedSummary` fires once and persists on disk.
+        let t_morning = now + 31 * 60 * 1000;
+        handle_binary_drift_observations(
+            state,
+            &mut dedup,
+            &slots,
+            &[],
+            &observations,
+            &active_by_slot,
+            t_morning,
+            false,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        let notices = list_pending_notices(state).unwrap();
+        assert_eq!(
+            outdated_count(&notices),
+            1,
+            "outdated summary should deliver once after quiet hours"
+        );
+        assert!(notices
+            .iter()
+            .any(|n| n.title.contains("1 个会话还在旧版本")));
+        assert!(runtime_update_notified_path(state).is_file());
+
+        // 3. 35 minutes later WITH a fresh in-memory dedup cache (simulating TTL expiry or
+        //    daemon restart): disk-persisted 24h cooldown MUST suppress duplicate summary!
+        let mut fresh_dedup = SemanticDedupCache::default();
+        handle_binary_drift_observations(
+            state,
+            &mut fresh_dedup,
+            std::slice::from_ref(&s_old),
+            &[],
+            &observations[1..],
+            &active_by_slot,
+            t_morning + 35 * 60 * 1000,
+            false,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        assert_eq!(
+            outdated_count(&list_pending_notices(state).unwrap()),
+            1,
+            "35m later across restart must still be suppressed by 24h disk cooldown"
+        );
+
+        // 4. After 24h elapses: summary is allowed to fire again.
+        handle_binary_drift_observations(
+            state,
+            &mut fresh_dedup,
+            &[s_old],
+            &[],
+            &observations[1..],
+            &active_by_slot,
+            t_morning + RUNTIME_UPDATE_NOTIFY_COOLDOWN_MS + 1_000,
+            false,
+            Some("C0HOME12345"),
+            true,
+            &|_| {},
+        );
+        assert_eq!(
+            outdated_count(&list_pending_notices(state).unwrap()),
+            2,
+            "after 24h cooldown, outdated summary should fire again"
+        );
+    }
+
+    #[test]
+    fn reconcile_terminal_delegations_ignores_archived_slot_with_recycled_tmux_pane() {
+        use moss_core::event::TmuxLoc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let t0 = 1_765_500_000_000i64;
+        // Historical archived slot that previously used tmux pane `%65` (appears FIRST in `slots`).
+        let archived_slot = Slot {
+            slot_id: "01JARCHIVEDSLOT0000000065".into(),
+            agent: "claude".into(),
+            session_id: "old-session-65".into(),
+            session_ids: vec!["old-session-65".into()],
+            name: Some("old-worker".into()),
+            cwd: "/work/old".into(),
+            pid: None,
+            pid_start: None,
+            tmux: Some(TmuxLoc {
+                socket: "/tmp/tmux-test".into(),
+                session_id: Some("$10".into()),
+                session_name: Some("old-worker".into()),
+                pane_id: "%65".into(),
+            }),
+            status: Status::Closed,
+            end_reason: Some("closed-by-user".into()),
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: t0 - 3_600_000,
+            last_active_at_ms: t0 - 1_800_000,
+            ended_at_ms: Some(t0 - 1_800_000),
+            archived_at_ms: Some(t0 - 1_700_000),
+            archived_by: Some("user".into()),
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        };
+
+        // Live running slot `worker-alpha` now running on the recycled tmux pane `%65`.
+        let live_slot = Slot {
+            slot_id: "01JLIVESLOT00000000000065".into(),
+            agent: "agy".into(),
+            session_id: "live-session-65".into(),
+            session_ids: vec!["live-session-65".into()],
+            name: Some("worker-alpha".into()),
+            cwd: "/work/live".into(),
+            pid: Some(std::process::id()),
+            pid_start: None,
+            tmux: Some(TmuxLoc {
+                socket: "/tmp/tmux-test".into(),
+                session_id: Some("$20".into()),
+                session_name: Some("worker-alpha".into()),
+                pane_id: "%65".into(),
+            }),
+            status: Status::Running,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: vec![],
+            transcript_path: None,
+            busy: true,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: t0 - 10_000,
+            last_active_at_ms: t0,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+        };
+
+        // Delegation #1: live `worker-alpha` matched by exact `slot_id` + recycled `%65`.
+        let live_task_exact = DelegationRegistry::register(
+            &state,
+            DelegatedTask::new(
+                &live_slot.slot_id,
+                Some("worker-alpha".into()),
+                "C0TEAM12345",
+                Some("1765500000.000100".into()),
+                "Ship feature on live slot",
+                t0,
+            )
+            .with_tmux_pane_id(Some("%65".into())),
+        )
+        .unwrap();
+
+        // Delegation #2: live `worker-alpha` with synthetic AGY UUID + recycled `%65`.
+        let live_task_pane = DelegationRegistry::register(
+            &state,
+            DelegatedTask::new(
+                "synthetic-agy-live-65",
+                Some("worker-alpha".into()),
+                "C0TEAM12345",
+                Some("1765500000.000200".into()),
+                "Follow up via pane fallback",
+                t0,
+            )
+            .with_tmux_pane_id(Some("%65".into())),
+        )
+        .unwrap();
+
+        // Delegation #3: stale delegation genuinely targeting the archived slot's `slot_id`.
+        let archived_task = DelegationRegistry::register(
+            &state,
+            DelegatedTask::new(
+                &archived_slot.slot_id,
+                Some("old-worker".into()),
+                "C0TEAM12345",
+                Some("1765500000.000300".into()),
+                "Old archived work",
+                t0 - 2_000_000,
+            )
+            .with_tmux_pane_id(Some("%65".into())),
+        )
+        .unwrap();
+
+        reconcile_terminal_delegations(&state, &[archived_slot, live_slot], t0 + 60_000, &|_| {});
+
+        let all = DelegationRegistry::list_all(&state).unwrap();
+        let t1 = all.iter().find(|t| t.id == live_task_exact.id).unwrap();
+        let t2 = all.iter().find(|t| t.id == live_task_pane.id).unwrap();
+        let t3 = all.iter().find(|t| t.id == archived_task.id).unwrap();
+
+        assert_eq!(
+            t1.status,
+            DelegationStatus::Running,
+            "live delegation matched by slot_id must NOT be falsely cancelled"
+        );
+        assert_eq!(
+            t2.status,
+            DelegationStatus::Running,
+            "live delegation matched by recycled pane %65 must NOT be falsely cancelled by archived slot"
+        );
+        assert_eq!(
+            t3.status,
+            DelegationStatus::Cancelled,
+            "genuinely archived slot delegation should still cancel without collateral damage"
+        );
+    }
+
+    #[test]
+    fn enqueue_delegation_notices_omits_taint_for_system_only_cancellations_and_retains_for_worker_output(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let moss_home = moss::home_dir(state);
+        std::fs::create_dir_all(moss_home.join("inbox")).unwrap();
+        std::fs::create_dir_all(state.join("daemon")).unwrap();
+        moss::write(
+            &moss::status_path(state),
+            &moss::Stored {
+                schema: 1,
+                started_ms: 1_796_695_000_000,
+                restarts: 0,
+                session_id: "sess-moss".into(),
+                backend: moss_core::agent::AgentKind::Agy,
+                mode: moss_core::config::MossMode::Host,
+            },
+        )
+        .unwrap();
+
+        let sys_cancel = DelegatedTask {
+            id: "del-sys-cancel".into(),
+            slot_id: "slot-a".into(),
+            slot_name: Some("worker-a".into()),
+            tmux_pane_id: None,
+            origin_channel: "D0123456789".into(),
+            origin_thread_ts: Some("1733000001.000100".into()),
+            summary: "跟进构建".into(),
+            status: DelegationStatus::Cancelled,
+            dispatched_at_ms: 1_796_695_000_000,
+            completed_at_ms: Some(1_796_695_060_000),
+            result_excerpt: Some(SYSTEM_REASON_ARCHIVED.into()),
+        };
+
+        let sys_fail_empty = DelegatedTask {
+            id: "del-sys-fail".into(),
+            slot_id: "slot-b".into(),
+            slot_name: Some("worker-b".into()),
+            tmux_pane_id: None,
+            origin_channel: "D0123456789".into(),
+            origin_thread_ts: Some("1733000002.000100".into()),
+            summary: "跟进部署".into(),
+            status: DelegationStatus::Failed,
+            dispatched_at_ms: 1_796_695_000_000,
+            completed_at_ms: Some(1_796_695_060_000),
+            result_excerpt: None,
+        };
+
+        let worker_failed_with_output = DelegatedTask {
+            id: "del-worker-err".into(),
+            slot_id: "slot-c".into(),
+            slot_name: Some("worker-c".into()),
+            tmux_pane_id: None,
+            origin_channel: "D0123456789".into(),
+            origin_thread_ts: Some("1733000003.000100".into()),
+            summary: "运行测试".into(),
+            status: DelegationStatus::Failed,
+            dispatched_at_ms: 1_796_695_000_000,
+            completed_at_ms: Some(1_796_695_060_000),
+            result_excerpt: Some("Build failed: untrusted worker stderr output".into()),
+        };
+
+        let worker_completed = DelegatedTask {
+            id: "del-worker-ok".into(),
+            slot_id: "slot-d".into(),
+            slot_name: Some("worker-d".into()),
+            tmux_pane_id: None,
+            origin_channel: "D0123456789".into(),
+            origin_thread_ts: Some("1733000004.000100".into()),
+            summary: "检查日志".into(),
+            status: DelegationStatus::Completed,
+            dispatched_at_ms: 1_796_695_000_000,
+            completed_at_ms: Some(1_796_695_060_000),
+            result_excerpt: Some("日志正常，无异常报错。".into()),
+        };
+
+        enqueue_delegation_notices(
+            state,
+            vec![
+                sys_cancel,
+                sys_fail_empty,
+                worker_failed_with_output,
+                worker_completed,
+            ],
+            "fallback",
+            1_796_695_060_000,
+            &|_| {},
+        );
+
+        let waiting = inbox::waiting(&moss_home);
+        assert_eq!(waiting.len(), 4);
+
+        let find_by_label = |label: &str| {
+            waiting
+                .iter()
+                .filter_map(|(_, m)| m.as_ref())
+                .find(|m| m.text.contains(label))
+                .expect(label)
+        };
+
+        let m_cancel = find_by_label("worker-a");
+        assert_eq!(
+            m_cancel.taint_sources, None,
+            "system-only cancellation must NOT taint Moss turn"
+        );
+        assert!(!m_cancel.text.contains("EXTERNAL_UNTRUSTED_CONTENT"));
+
+        let m_fail_empty = find_by_label("worker-b");
+        assert_eq!(
+            m_fail_empty.taint_sources, None,
+            "system-only failure with no excerpt must NOT taint Moss turn"
+        );
+
+        let m_worker_err = find_by_label("worker-c");
+        assert_eq!(
+            m_worker_err.taint_sources,
+            Some(vec!["delegation:del-worker-err".to_string()]),
+            "failure carrying untrusted worker excerpt MUST remain tainted"
+        );
+        assert!(m_worker_err.text.contains("<<<EXTERNAL_UNTRUSTED_CONTENT"));
+
+        let m_worker_ok = find_by_label("worker-d");
+        assert_eq!(
+            m_worker_ok.taint_sources,
+            Some(vec!["delegation:del-worker-ok".to_string()]),
+            "completed worker notice MUST remain tainted"
+        );
+        assert!(m_worker_ok.text.contains("<<<EXTERNAL_UNTRUSTED_CONTENT"));
     }
 }

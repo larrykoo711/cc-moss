@@ -1184,7 +1184,10 @@ pub fn build_ask_answer(
 /// `[[buttons:]]`, `[[confirm:]]`) onto `blocks`, staying strictly within
 /// [`SLACK_MAX_BLOCKS_PER_MSG`] (50 blocks).
 ///
-/// - `line.sessions` -> compact `context` block listing referenced sessions & states.
+/// - `line.sessions` -> compact `context` block listing referenced sessions & states,
+///   resolving each slot ID through `session_names` to its human-readable display name
+///   and falling back to an 8-char prefix (`slot_id.chars().take(8)`) so raw 26-char
+///   ULIDs are never rendered to Slack users.
 /// - `line.buttons` / `line.proposals` -> interactive `actions` blocks (<= 5 buttons each):
 ///   - Labels matching a proposal's `yes` use `ACTION_REPLY_CONFIRM_PREFIX` with
 ///     `style: "danger"` for destructive actions (`purge`, `purge-archived`, `end`)
@@ -1195,6 +1198,7 @@ pub fn append_reply_marker_blocks(
     blocks: &mut Vec<Value>,
     line: &chat::Line,
     target_chat_key: &str,
+    session_names: &std::collections::HashMap<String, String>,
 ) {
     if blocks.len() >= SLACK_MAX_BLOCKS_PER_MSG {
         return;
@@ -1205,12 +1209,20 @@ pub fn append_reply_marker_blocks(
             .sessions
             .iter()
             .map(|slot_id| {
-                let safe_id = sanitize_outbound(slot_id);
+                let raw_label = session_names
+                    .get(slot_id)
+                    .map(|n| n.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| slot_id.trim().chars().take(8).collect());
+                let safe_label = sanitize_outbound(&raw_label)
+                    .replace('`', "'")
+                    .replace(['\r', '\n'], " ");
                 match line.session_states.get(slot_id) {
                     Some(state) if !state.trim().is_empty() => {
-                        format!("`{safe_id}` ({})", sanitize_outbound(state.trim()))
+                        format!("`{safe_label}` ({})", sanitize_outbound(state.trim()))
                     }
-                    _ => format!("`{safe_id}`"),
+                    _ => format!("`{safe_label}`"),
                 }
             })
             .collect();
@@ -2049,16 +2061,31 @@ pub fn build_step_up_receipt_blocks(
     let actor = format_step_up_actor(actor_label);
     let short_id: String = req.id.chars().take(10).collect();
     let (headline, _) = humanize_step_up_summary(req.action_kind, &req.action_summary);
-    let header = clip(
-        &format!("🛡️ 确认已处理 · {}", req.action_kind.label_zh()),
-        HEADER_MAX,
-    );
+    let is_expired = !approved && req.status == crate::slack::step_up::StepUpStatus::Expired;
+    let header = if is_expired {
+        clip(
+            &format!("⏱️ 确认已超时 · {}", req.action_kind.label_zh()),
+            HEADER_MAX,
+        )
+    } else {
+        clip(
+            &format!("🛡️ 确认已处理 · {}", req.action_kind.label_zh()),
+            HEADER_MAX,
+        )
+    };
     let badge = if approved {
         "✅ 已批准本次操作"
+    } else if is_expired {
+        "⏱️ 本次确认已超时失效"
     } else {
         "❌ 已拒绝本次操作"
     };
     let body = format!("*{badge}*\n{headline}");
+    let footer = if is_expired {
+        format!("状态：超时自动失效 · 编号 `{short_id}` · 如需继续请重新发起")
+    } else {
+        format!("处理人：{actor} · 编号 `{short_id}` · 单次确认不可重放")
+    };
     vec![
         json!({
             "type": "header",
@@ -2079,10 +2106,7 @@ pub fn build_step_up_receipt_blocks(
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": clip(
-                    &format!("处理人：{actor} · 编号 `{short_id}` · 单次确认不可重放"),
-                    SECTION_TEXT_MAX
-                )
+                "text": clip(&footer, SECTION_TEXT_MAX)
             }]
         }),
     ]
@@ -3061,10 +3085,12 @@ mod tests {
         };
 
         let mut blocks = vec![json!({ "type": "markdown", "text": "ok" })];
+        let empty_names = std::collections::HashMap::new();
         append_reply_marker_blocks(
             &mut blocks,
             &line,
             "slack:T0123456789:D0123456789:1700000000.000100",
+            &empty_names,
         );
 
         assert_eq!(blocks.len(), 3);
@@ -3168,7 +3194,13 @@ mod tests {
         };
 
         let mut blocks = Vec::new();
-        append_reply_marker_blocks(&mut blocks, &line, "slack:T0123456789:C0123456789");
+        let empty_names = std::collections::HashMap::new();
+        append_reply_marker_blocks(
+            &mut blocks,
+            &line,
+            "slack:T0123456789:C0123456789",
+            &empty_names,
+        );
         assert_eq!(blocks.len(), 2, "7 buttons split into 5 + 2 actions blocks");
         assert_eq!(blocks[0]["elements"].as_array().unwrap().len(), 5);
         assert_eq!(blocks[1]["elements"].as_array().unwrap().len(), 2);
@@ -3186,7 +3218,12 @@ mod tests {
         let mut near_full: Vec<Value> = (0..49)
             .map(|i| json!({ "type": "markdown", "text": format!("b{i}") }))
             .collect();
-        append_reply_marker_blocks(&mut near_full, &line, "slack:T0123456789:C0123456789");
+        append_reply_marker_blocks(
+            &mut near_full,
+            &line,
+            "slack:T0123456789:C0123456789",
+            &empty_names,
+        );
         assert_eq!(near_full.len(), SLACK_MAX_BLOCKS_PER_MSG);
 
         // Tampered confirm action_id with `"confirm": false` stays fail-closed `is_confirm == true`.
@@ -3218,10 +3255,12 @@ mod tests {
         };
 
         let mut blocks = Vec::new();
+        let empty_names = std::collections::HashMap::new();
         append_reply_marker_blocks(
             &mut blocks,
             &line,
             "slack:T0123456789:C0123456789:1700000000.000100",
+            &empty_names,
         );
         assert_eq!(blocks.len(), 1);
         let elems = blocks[0]["elements"].as_array().unwrap();
@@ -3736,6 +3775,52 @@ mod tests {
                 assert!(txt.contains("已拒绝本次操作"), "{txt}");
             }
         }
+
+        // Expired Step-Up receipt renders dedicated timeout badge with zero buttons.
+        let mut expired_req = req.clone();
+        expired_req.status = crate::slack::step_up::StepUpStatus::Expired;
+        let expired_receipt = build_step_up_receipt_blocks(&expired_req, false, "expired");
+        assert!(
+            expired_receipt
+                .iter()
+                .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
+            "expired receipt must have zero interactive elements: {expired_receipt:?}"
+        );
+        let expired_txt = serde_json::to_string(&expired_receipt).unwrap();
+        assert!(expired_txt.contains("本次确认已超时失效"), "{expired_txt}");
+    }
+
+    #[test]
+    fn reply_marker_sessions_resolve_ulids_to_display_names_and_short_prefix() {
+        let ulid_named = "01M9R0NQZ3WX96BDHAB8YR7Q9F";
+        let ulid_unnamed = "01M9R0NQZ3WX96BDHAB8YR7Q9Z";
+        let mut states = std::collections::BTreeMap::new();
+        states.insert(ulid_named.to_string(), "running".to_string());
+        states.insert(ulid_unnamed.to_string(), "idle".to_string());
+        let line = chat::Line {
+            sessions: vec![ulid_named.into(), ulid_unnamed.into()],
+            session_states: states,
+            ..chat::Line::message("m-ulid", "2026-12-15T00:00:00Z", chat::FROM_MOSS, "done")
+        };
+
+        let mut names = std::collections::HashMap::new();
+        names.insert(ulid_named.to_string(), "leader-beta".to_string());
+
+        let mut blocks = Vec::new();
+        append_reply_marker_blocks(
+            &mut blocks,
+            &line,
+            "slack:T0123456789:D0123456789:1700000000.000100",
+            &names,
+        );
+        assert_eq!(blocks.len(), 1);
+        let ctx_text = blocks[0]["elements"][0]["text"].as_str().unwrap();
+        assert!(ctx_text.contains("`leader-beta` (running)"), "{ctx_text}");
+        assert!(ctx_text.contains("`01M9R0NQ` (idle)"), "{ctx_text}");
+        assert!(
+            !ctx_text.contains(ulid_named) && !ctx_text.contains(ulid_unnamed),
+            "raw 26-char ULID must never appear in Slack sessions footer: {ctx_text}"
+        );
     }
 
     #[test]

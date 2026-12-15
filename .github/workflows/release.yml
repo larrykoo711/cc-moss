@@ -59,6 +59,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --prod --registry=https://registry.npmjs.org
       - run: pnpm lint:all
+      - run: pnpm test:unit
       - run: pnpm build
       - name: Collect third-party console licenses
         run: |

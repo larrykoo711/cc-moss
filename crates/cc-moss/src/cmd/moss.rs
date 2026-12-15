@@ -3346,7 +3346,7 @@ impl Looker {
             actions: true,
             daily: (true, true),
             next_daily: now,
-            hands: super::act::Hands::new(state, &exe),
+            hands: super::act::Hands::new_background(state, &exe),
             socket,
             state: state.to_path_buf(),
             exe,
@@ -3544,6 +3544,11 @@ impl Looker {
                     .tick(&self.socket, self.backend, now, self.digest, log);
             }
         }
+    }
+
+    /// Drain any in-flight background `Hands` worker cleanly on daemon shutdown.
+    pub fn shutdown(&mut self, log: &dyn Fn(&str)) {
+        self.hands.shutdown(log);
     }
 
     /// Inspect `<state>/daemon/restart-sentinel.json` and run the drained

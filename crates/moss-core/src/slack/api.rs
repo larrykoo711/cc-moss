@@ -1669,7 +1669,14 @@ impl SlackApi for HttpSlackApi {
         bot_token: &str,
         req: &StartStreamRequest,
     ) -> Result<StartStreamResponse, SlackApiError> {
-        let body = serde_json::to_value(req)
+        let sanitized = StartStreamRequest {
+            channel: req.channel.clone(),
+            thread_ts: req.thread_ts.clone(),
+            recipient_user_id: req.recipient_user_id.clone(),
+            recipient_team_id: req.recipient_team_id.clone(),
+            markdown_text: req.markdown_text.as_deref().map(sanitize_outbound),
+        };
+        let body = serde_json::to_value(&sanitized)
             .map_err(|e| SlackApiError::Decode(format!("encode chat.startStream: {e}")))?;
         let v = self.post_json("chat.startStream", bot_token, &body)?;
         let ts = clean_opt(v.get("ts").and_then(Value::as_str))
@@ -1684,7 +1691,12 @@ impl SlackApi for HttpSlackApi {
         bot_token: &str,
         req: &AppendStreamRequest,
     ) -> Result<(), SlackApiError> {
-        let body = serde_json::to_value(req)
+        let sanitized = AppendStreamRequest {
+            channel: req.channel.clone(),
+            ts: req.ts.clone(),
+            markdown_text: req.markdown_text.as_deref().map(sanitize_outbound),
+        };
+        let body = serde_json::to_value(&sanitized)
             .map_err(|e| SlackApiError::Decode(format!("encode chat.appendStream: {e}")))?;
         self.post_json("chat.appendStream", bot_token, &body)?;
         Ok(())
@@ -1695,7 +1707,13 @@ impl SlackApi for HttpSlackApi {
         bot_token: &str,
         req: &StopStreamRequest,
     ) -> Result<(), SlackApiError> {
-        let body = serde_json::to_value(req)
+        let sanitized = StopStreamRequest {
+            channel: req.channel.clone(),
+            ts: req.ts.clone(),
+            markdown_text: req.markdown_text.as_deref().map(sanitize_outbound),
+            blocks: req.blocks.clone(),
+        };
+        let body = serde_json::to_value(&sanitized)
             .map_err(|e| SlackApiError::Decode(format!("encode chat.stopStream: {e}")))?;
         self.post_json("chat.stopStream", bot_token, &body)?;
         Ok(())
@@ -3297,5 +3315,73 @@ mod tests {
             err,
             SlackApiError::SlackErrorCode("message_not_found".into())
         );
+    }
+
+    #[test]
+    fn chat_stream_methods_enforce_sanitize_outbound() {
+        let bot_tok = concat!("xox", "b-1234567890-abcdef12345");
+        let leaked = format!(
+            "Heads up <!here> <!channel> token={}",
+            concat!("xox", "b-9999999999-secretvalue999")
+        );
+
+        // 1. chat.startStream
+        let (base1, h1) = spawn_single_response_server(
+            r#"{"ok": true, "channel": "D0123456789", "ts": "1733000500.000100"}"#,
+        );
+        let api1 = HttpSlackApi::new(base1);
+        let resp = api1
+            .chat_start_stream(
+                bot_tok,
+                &StartStreamRequest {
+                    channel: "D0123456789".into(),
+                    thread_ts: Some("1733000500.000010".into()),
+                    recipient_user_id: None,
+                    recipient_team_id: None,
+                    markdown_text: Some(leaked.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.ts, "1733000500.000100");
+        let (_, _, body1) = h1.join().unwrap();
+        assert!(!body1.contains("secretvalue999"), "{body1}");
+        assert!(!body1.contains("<!here>"), "{body1}");
+        assert!(!body1.contains("<!channel>"), "{body1}");
+        assert!(body1.contains("[REDACTED]"), "{body1}");
+
+        // 2. chat.appendStream
+        let (base2, h2) = spawn_single_response_server(r#"{"ok": true}"#);
+        let api2 = HttpSlackApi::new(base2);
+        api2.chat_append_stream(
+            bot_tok,
+            &AppendStreamRequest {
+                channel: "D0123456789".into(),
+                ts: "1733000500.000100".into(),
+                markdown_text: Some(leaked.clone()),
+            },
+        )
+        .unwrap();
+        let (_, _, body2) = h2.join().unwrap();
+        assert!(!body2.contains("secretvalue999"), "{body2}");
+        assert!(!body2.contains("<!here>"), "{body2}");
+        assert!(body2.contains("[REDACTED]"), "{body2}");
+
+        // 3. chat.stopStream
+        let (base3, h3) = spawn_single_response_server(r#"{"ok": true}"#);
+        let api3 = HttpSlackApi::new(base3);
+        api3.chat_stop_stream(
+            bot_tok,
+            &StopStreamRequest {
+                channel: "D0123456789".into(),
+                ts: "1733000500.000100".into(),
+                markdown_text: Some(leaked),
+                blocks: None,
+            },
+        )
+        .unwrap();
+        let (_, _, body3) = h3.join().unwrap();
+        assert!(!body3.contains("secretvalue999"), "{body3}");
+        assert!(!body3.contains("<!channel>"), "{body3}");
+        assert!(body3.contains("[REDACTED]"), "{body3}");
     }
 }

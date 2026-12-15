@@ -1593,11 +1593,16 @@ struct WelcomeView: View {
                 if flow.step == .startup { move(forward: true) { $0.next() } }
             }
         case .accessibility:
-            HotKeyCenter.shared.askForAccessibility()
-            PermissionWindowArranger.openSettingsBesideCurrentWindow(
-                url: Opener.accessibilitySettings,
-                preferredWindow: WelcomeWindow.currentWindow
-            )
+            asking = true
+            let anchorWindow = WelcomeWindow.currentWindow
+            Task { @MainActor in
+                defer { asking = false }
+                guard await HotKeyCenter.shared.askForAccessibility() else { return }
+                PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                    url: Opener.accessibilitySettings,
+                    preferredWindow: anchorWindow
+                )
+            }
         }
     }
 

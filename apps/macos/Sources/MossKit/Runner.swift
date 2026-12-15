@@ -59,10 +59,21 @@ public func augmentedPath(
 }
 
 public struct ProcessRunner: CommandRunner {
-    public var environment: [String: String]
+    public static let defaultMaxOutputBytes = 4 * 1024 * 1024
+    public static let defaultKillGrace: TimeInterval = 0.35
 
-    public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+    public var environment: [String: String]
+    public var maxOutputBytes: Int
+    public var killGrace: TimeInterval
+
+    public init(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        maxOutputBytes: Int = ProcessRunner.defaultMaxOutputBytes,
+        killGrace: TimeInterval = ProcessRunner.defaultKillGrace
+    ) {
         self.environment = environment
+        self.maxOutputBytes = max(0, maxOutputBytes)
+        self.killGrace = max(0, killGrace)
     }
 
     public func run(_ executable: String, _ arguments: [String], timeout: Double) async throws -> CommandResult {
@@ -90,42 +101,74 @@ public struct ProcessRunner: CommandRunner {
             inputPipe = nil
         }
 
-        // Read both pipes while the process runs: a full pipe would block it.
-        // On threads of their own: a blocking read on Swift's few shared
-        // threads starves everything else, the timeout included (CI has three).
-        let outData = Once<Data>(), errData = Once<Data>()
-        Thread.detachNewThread { outData.fire(out.fileHandleForReading.readDataToEndOfFile()) }
-        Thread.detachNewThread { errData.fire(err.fileHandleForReading.readDataToEndOfFile()) }
         let exited = Once<Void>(), timedOut = Once<Void>()
         process.terminationHandler = { _ in exited.fire(()) }
         do {
             try process.run()
         } catch {
+            try? out.fileHandleForReading.close()
+            try? out.fileHandleForWriting.close()
+            try? err.fileHandleForReading.close()
+            try? err.fileHandleForWriting.close()
             try? inputPipe?.fileHandleForWriting.close()
             try? inputPipe?.fileHandleForReading.close()
             throw RunError.launchFailed("\(error.localizedDescription)")
         }
+
+        // Read both pipes on dedicated threads only after launch succeeds, so a
+        // spawn failure never leaks threads or leaves pipe descriptors open.
+        // Each reader owns its handle exclusively, drains to EOF (preventing
+        // full-pipe deadlocks), caps memory to `maxOutputBytes`, and uses
+        // throwing `read(upToCount:)` instead of crash-prone `readDataToEndOfFile()`.
+        let outData = Once<Data>(), errData = Once<Data>()
+        Self.drainPipe(out.fileHandleForReading, maxBytes: maxOutputBytes, into: outData)
+        Self.drainPipe(err.fileHandleForReading, maxBytes: maxOutputBytes, into: errData)
+
         if let stdin, let inputPipe {
+            let writeHandle = inputPipe.fileHandleForWriting
             Thread.detachNewThread {
-                try? inputPipe.fileHandleForWriting.write(contentsOf: stdin)
-                try? inputPipe.fileHandleForWriting.close()
+                defer { try? writeHandle.close() }
+                try? writeHandle.write(contentsOf: stdin)
             }
         }
-        // Too slow, or nobody wants the answer any more: stop the command, then
-        // still wait for it to end. Asking a running process for its exit
-        // status raises an exception that takes the whole app down.
-        let child = Child(process: process)
+        // Too slow, or nobody wants the answer any more: stop the command
+        // (SIGTERM, then SIGKILL after `killGrace`), then wait for it to end.
+        // Asking a running process for its exit status raises an exception that
+        // takes the whole app down.
+        let child = Child(process: process, exited: exited, killGrace: killGrace)
         let timer = DispatchWorkItem {
             if !exited.isSet { timedOut.fire(()); child.stop() }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + max(timeout, 0), execute: timer)
         await withTaskCancellationHandler { await exited.value() } onCancel: { child.stop() }
         timer.cancel()
-        let stdout = await outData.value()
-        let stderr = String(decoding: await errData.value(), as: UTF8.self)
         if timedOut.isSet { throw RunError.timedOut(seconds: timeout) }
         try Task.checkCancellation()
+        let stdout = await outData.value()
+        let stderr = String(decoding: await errData.value(), as: UTF8.self)
         return CommandResult(status: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
+
+    private static func drainPipe(
+        _ handle: FileHandle,
+        maxBytes: Int,
+        into result: Once<Data>
+    ) {
+        Thread.detachNewThread {
+            var collected = Data()
+            defer {
+                try? handle.close()
+                result.fire(collected)
+            }
+            while true {
+                guard let chunk = try? handle.read(upToCount: 16_384), !chunk.isEmpty else {
+                    break
+                }
+                if collected.count < maxBytes {
+                    collected.append(chunk.prefix(maxBytes - collected.count))
+                }
+            }
+        }
     }
 }
 
@@ -161,9 +204,42 @@ private final class Once<Value: Sendable>: @unchecked Sendable {
 }
 
 /// The running process, handed to the timer and the cancel handler.
-private struct Child: @unchecked Sendable {
-    let process: Process
-    func stop() { if process.isRunning { process.terminate() } }
+/// Escalates `SIGTERM` → `killGrace` → `SIGKILL` so stuck subprocesses never linger.
+private final class Child: @unchecked Sendable {
+    private let process: Process
+    private let pid: pid_t
+    private let exited: Once<Void>
+    private let killGrace: TimeInterval
+    private let lock = NSLock()
+    private var stopping = false
+
+    init(process: Process, exited: Once<Void>, killGrace: TimeInterval) {
+        self.process = process
+        self.pid = process.processIdentifier
+        self.exited = exited
+        self.killGrace = max(0, killGrace)
+    }
+
+    func stop() {
+        let shouldStop = lock.withLock { () -> Bool in
+            if stopping { return false }
+            stopping = true
+            return true
+        }
+        guard shouldStop, !exited.isSet else { return }
+        if process.isRunning {
+            process.terminate()
+        }
+        let pid = self.pid
+        let process = self.process
+        let exited = self.exited
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGrace) {
+            guard !exited.isSet else { return }
+            if process.isRunning, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
 }
 
 /// Synchronous subprocess runner with wall-clock timeout (`SIGTERM`, grace window, then `SIGKILL`)

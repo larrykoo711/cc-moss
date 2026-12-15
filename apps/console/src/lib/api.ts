@@ -1,4 +1,3 @@
-import { demoApi } from './demo-fallback'
 import type {
   AgentDispatchAck,
   AuditBoardResponse,
@@ -53,6 +52,19 @@ export function isDemoMode(): boolean {
   if (!import.meta.env.DEV) return false
   if (typeof window === 'undefined') return false
   return new URLSearchParams(window.location.search).get('demo') === '1'
+}
+
+type DemoApiModule = typeof import('./demo-fallback').demoApi
+let demoApiPromise: Promise<DemoApiModule> | null = null
+
+function loadDemoApi(): Promise<DemoApiModule> {
+  if (!import.meta.env.DEV) {
+    return Promise.reject(new Error('Demo fallback is unavailable in production builds'))
+  }
+  if (!demoApiPromise) {
+    demoApiPromise = import('./demo-fallback').then((mod) => mod.demoApi)
+  }
+  return demoApiPromise
 }
 
 export interface CsrfTokenChangeEvent {
@@ -178,8 +190,9 @@ async function requestJson<T>(
 
 export const api = {
   async getAuthSession(force = false): Promise<AuthSession> {
-    if (isDemoMode()) {
-      const s = demoApi.getSession()
+    if (import.meta.env.DEV && isDemoMode()) {
+      const demo = await loadDemoApi()
+      const s = demo.getSession()
       if (!cachedCsrfToken || force) {
         setCsrfToken(s.csrf_token, 'session')
       }
@@ -205,12 +218,12 @@ export const api = {
   },
 
   async getIdentity(signal?: AbortSignal): Promise<IdentityInfo> {
-    if (isDemoMode()) return demoApi.getIdentity()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getIdentity()
     return requestJson<IdentityInfo>('/api/v1/identity', { signal })
   },
 
   async getOverview(signal?: AbortSignal): Promise<OverviewResponse> {
-    if (isDemoMode()) return demoApi.getOverview()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getOverview()
     return requestJson<OverviewResponse>('/api/v1/overview', { signal })
   },
 
@@ -218,7 +231,7 @@ export const api = {
     stationId: string,
     stationName?: string,
   ): Promise<AgentDispatchAck> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-diag-${Date.now()}`, bot_name: 'Moss' }
     }
     return requestJson<AgentDispatchAck>('/api/v1/overview/dispatch-diagnose', {
@@ -228,17 +241,17 @@ export const api = {
   },
 
   async getTodos(signal?: AbortSignal): Promise<TodosResponse> {
-    if (isDemoMode()) return demoApi.getTodos()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getTodos()
     return requestJson<TodosResponse>('/api/v1/todos', { signal })
   },
 
   async createTodo(input: CreateTodoInput): Promise<TodoItem> {
-    if (isDemoMode()) return demoApi.createTodo(input)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).createTodo(input)
     return requestJson<TodoItem>('/api/v1/todos', { method: 'POST', body: input })
   },
 
   async dispatchTodoToMoss(prompt: string): Promise<{ ok: boolean; queued: boolean; id: string }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-${Date.now()}` }
     }
     return requestJson<{ ok: boolean; queued: boolean; id: string }>('/api/v1/todos/dispatch', {
@@ -248,7 +261,7 @@ export const api = {
   },
 
   async patchTodo(id: string, input: PatchTodoInput): Promise<TodoItem> {
-    if (isDemoMode()) return demoApi.patchTodo(id, input)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).patchTodo(id, input)
     return requestJson<TodoItem>(`/api/v1/todos/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: input,
@@ -256,7 +269,7 @@ export const api = {
   },
 
   async moveTodo(id: string, column: TodoColumn, order?: number): Promise<TodoItem> {
-    if (isDemoMode()) return demoApi.moveTodo(id, column, order)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).moveTodo(id, column, order)
     return requestJson<TodoItem>(`/api/v1/todos/${encodeURIComponent(id)}/move`, {
       method: 'POST',
       body: { column, ...(order !== undefined ? { order } : {}) },
@@ -264,7 +277,7 @@ export const api = {
   },
 
   async deleteTodo(id: string): Promise<{ deleted: boolean; id: string }> {
-    if (isDemoMode()) return demoApi.deleteTodo(id)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).deleteTodo(id)
     return requestJson<{ deleted: boolean; id: string }>(
       `/api/v1/todos/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
@@ -275,7 +288,7 @@ export const api = {
     id: string,
     mode: 'advance' | 'decompose' = 'advance',
   ): Promise<AgentDispatchAck> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-todo-${Date.now()}`, bot_name: 'Moss' }
     }
     return requestJson<AgentDispatchAck>(
@@ -288,7 +301,7 @@ export const api = {
     params?: { offset?: number; limit?: number } | AbortSignal,
     signal?: AbortSignal,
   ): Promise<DeliverablesResponse> {
-    if (isDemoMode()) return demoApi.getDeliverables()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getDeliverables()
     const isSignal = params instanceof AbortSignal
     const opts = isSignal ? undefined : params
     const sig = isSignal ? params : signal
@@ -305,7 +318,7 @@ export const api = {
     params?: { offset?: number; limit?: number } | AbortSignal,
     signal?: AbortSignal,
   ): Promise<InboxResponse> {
-    if (isDemoMode()) return demoApi.getInbox()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getInbox()
     const isSignal = params instanceof AbortSignal
     const opts = isSignal ? undefined : params
     const sig = isSignal ? params : signal
@@ -320,7 +333,7 @@ export const api = {
     action: 'inspect' | 'cleanup',
     relPath?: string,
   ): Promise<AgentDispatchAck> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-inbox-${Date.now()}`, bot_name: 'Moss' }
     }
     return requestJson<AgentDispatchAck>('/api/v1/inbox/dispatch-action', {
@@ -333,7 +346,9 @@ export const api = {
     params: { scope?: string; category?: string; q?: string } = {},
     signal?: AbortSignal,
   ): Promise<KnowledgeMemoryResponse> {
-    if (isDemoMode()) return demoApi.getKnowledgeMemory(params.scope)
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).getKnowledgeMemory(params.scope)
+    }
     const sp = new URLSearchParams()
     if (params.scope) sp.set('scope', params.scope)
     if (params.category) sp.set('category', params.category)
@@ -346,12 +361,12 @@ export const api = {
   },
 
   async getKnowledgePersona(signal?: AbortSignal): Promise<KnowledgePersonaResponse> {
-    if (isDemoMode()) return demoApi.getKnowledgePersona()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getKnowledgePersona()
     return requestJson<KnowledgePersonaResponse>('/api/v1/knowledge/persona', { signal })
   },
 
   async syncPersonaIdentity(force = true): Promise<SyncPersonaIdentityResponse> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { synced: true, name: 'Moss', updated_files: ['IDENTITY.md', 'SOUL.md'] }
     }
     return requestJson<SyncPersonaIdentityResponse>('/api/v1/knowledge/sync-identity', {
@@ -364,7 +379,7 @@ export const api = {
     action: 'compact-memory' | 'polish-persona',
     target?: string,
   ): Promise<AgentDispatchAck> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-tidy-${Date.now()}`, bot_name: 'Moss' }
     }
     return requestJson<AgentDispatchAck>('/api/v1/knowledge/dispatch-tidy', {
@@ -374,7 +389,7 @@ export const api = {
   },
 
   async openKnowledgeFinder(subdir?: string): Promise<{ opened: boolean; target: string }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { opened: true, target: subdir ? `<home>/${subdir}/` : '<home>/' }
     }
     return requestJson<{ opened: boolean; target: string }>('/api/v1/knowledge/open-finder', {
@@ -387,7 +402,7 @@ export const api = {
     relPath: string,
     body: string,
   ): Promise<{ saved: boolean; rel_path: string; body: string; updated_at: string }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return {
         saved: true,
         rel_path: relPath,
@@ -405,12 +420,12 @@ export const api = {
   },
 
   async getContacts(signal?: AbortSignal): Promise<ContactsResponse> {
-    if (isDemoMode()) return demoApi.getContacts()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getContacts()
     return requestJson<ContactsResponse>('/api/v1/contacts', { signal })
   },
 
   async revealContactNotes(uid: string): Promise<{ uid: string; private_notes: string }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { uid, private_notes: '偏好简洁数字与直接结论（已记录至 audit.jsonl）' }
     }
     return requestJson<{ uid: string; private_notes: string }>(
@@ -423,8 +438,8 @@ export const api = {
     uid: string,
     followed: boolean,
   ): Promise<{ ok: boolean; uid: string; followed: boolean }> {
-    if (isDemoMode()) {
-      return demoApi.setContactFollow(uid, followed)
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).setContactFollow(uid, followed)
     }
     return requestJson<{ ok: boolean; uid: string; followed: boolean }>(
       `/api/v1/contacts/${encodeURIComponent(uid)}/follow`,
@@ -436,8 +451,8 @@ export const api = {
     cid: string,
     payload: ChannelRolesInput,
   ): Promise<ChannelRolesResponse> {
-    if (isDemoMode()) {
-      return demoApi.setChannelRoles(cid, payload)
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).setChannelRoles(cid, payload)
     }
     return requestJson<ChannelRolesResponse>(
       `/api/v1/channels/${encodeURIComponent(cid)}/roles`,
@@ -446,14 +461,14 @@ export const api = {
   },
 
   async teamTopology(signal?: AbortSignal): Promise<TeamTopologyResponse> {
-    if (isDemoMode()) return demoApi.teamTopology()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamTopology()
     return requestJson<TeamTopologyResponse>('/api/v1/team/topology', { signal })
   },
 
   async teamEnroll(
     payload: TeamEnrollInput,
   ): Promise<TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }> {
-    if (isDemoMode()) return demoApi.teamEnroll(payload)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamEnroll(payload)
     return requestJson<
       TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }
     >('/api/v1/team/enroll', {
@@ -463,7 +478,7 @@ export const api = {
   },
 
   async teamUnenroll(slot_id: string): Promise<TeamTopologyResponse | { ok?: boolean }> {
-    if (isDemoMode()) return demoApi.teamUnenroll(slot_id)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamUnenroll(slot_id)
     return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/unenroll', {
       method: 'POST',
       body: { slot_id },
@@ -473,7 +488,7 @@ export const api = {
   async teamUpdateMember(
     payload: TeamUpdateMemberInput,
   ): Promise<TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }> {
-    if (isDemoMode()) return demoApi.teamUpdateMember(payload)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamUpdateMember(payload)
     return requestJson<
       TeamTopologyResponse | { ok?: boolean; sync_status?: string; sync_message?: string }
     >('/api/v1/team/member', {
@@ -486,7 +501,7 @@ export const api = {
     slot_id: string,
     force = false,
   ): Promise<{ ok?: boolean; synced?: boolean; sync_status?: string; message?: string }> {
-    if (isDemoMode()) return demoApi.teamSync(slot_id)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamSync(slot_id)
     return requestJson<{ ok?: boolean; synced?: boolean; sync_status?: string; message?: string }>(
       '/api/v1/team/sync',
       {
@@ -497,7 +512,7 @@ export const api = {
   },
 
   async teamAddLink(payload: TeamAddLinkInput): Promise<TeamTopologyResponse | { ok?: boolean }> {
-    if (isDemoMode()) return demoApi.teamAddLink(payload)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).teamAddLink(payload)
     return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/links', {
       method: 'POST',
       body: payload,
@@ -508,7 +523,9 @@ export const api = {
     from_slot_id: string,
     to_slot_id: string,
   ): Promise<TeamTopologyResponse | { ok?: boolean }> {
-    if (isDemoMode()) return demoApi.teamRemoveLink(from_slot_id, to_slot_id)
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).teamRemoveLink(from_slot_id, to_slot_id)
+    }
     return requestJson<TeamTopologyResponse | { ok?: boolean }>('/api/v1/team/links', {
       method: 'DELETE',
       body: { from_slot_id, to_slot_id },
@@ -527,7 +544,7 @@ export const api = {
     } = {},
     signal?: AbortSignal,
   ): Promise<AuditResponse> {
-    if (isDemoMode()) return demoApi.getAudit()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getAudit()
     const sp = new URLSearchParams()
     if (params.view) sp.set('view', params.view)
     if (params.plane && params.plane !== 'ALL') sp.set('plane', params.plane)
@@ -541,8 +558,8 @@ export const api = {
   },
 
   async getAuditById(id: string, signal?: AbortSignal): Promise<AuditRow | null> {
-    if (isDemoMode()) {
-      const res = await demoApi.getAudit()
+    if (import.meta.env.DEV && isDemoMode()) {
+      const res = await (await loadDemoApi()).getAudit()
       return res.rows.find((row) => row.id === id) ?? null
     }
     try {
@@ -557,12 +574,12 @@ export const api = {
     range: '24h' | '7d' | '30d' = '24h',
     signal?: AbortSignal,
   ): Promise<AuditBoardResponse> {
-    if (isDemoMode()) return demoApi.getAuditBoard(range)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getAuditBoard(range)
     return requestJson<AuditBoardResponse>(`/api/v1/audit/board?range=${range}`, { signal })
   },
 
   async dispatchAuditTriage(id: string): Promise<AgentDispatchAck> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { ok: true, queued: true, id: `demo-triage-${Date.now()}`, bot_name: 'Moss' }
     }
     return requestJson<AgentDispatchAck>('/api/v1/audit/dispatch-triage', {
@@ -580,7 +597,7 @@ export const api = {
     } = {},
     signal?: AbortSignal,
   ): Promise<SkillsResponse> {
-    if (isDemoMode()) return demoApi.getSkills()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getSkills()
     const sp = new URLSearchParams()
     if (params.view) sp.set('view', params.view)
     if (params.guard && params.guard !== 'ALL') sp.set('guard', params.guard)
@@ -591,7 +608,7 @@ export const api = {
   },
 
   async getSkillDetail(id: string, signal?: AbortSignal): Promise<SkillDetailResponse> {
-    if (isDemoMode()) return demoApi.getSkillDetail(id)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getSkillDetail(id)
     return requestJson<SkillDetailResponse>(`/api/v1/skills/${encodeURIComponent(id)}`, {
       signal,
     })
@@ -602,14 +619,14 @@ export const api = {
     message: string
     updated_paths: string[]
   }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return { synced: true, message: '内置技能已对齐最新', updated_paths: [] }
     }
     return requestJson('/api/v1/skills/sync-builtin', { method: 'POST' })
   },
 
   async checkSkillUpdates(): Promise<SkillCheckUpdatesResponse> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return {
         checked_at: new Date().toISOString(),
         checked_repos: 2,
@@ -625,7 +642,7 @@ export const api = {
   },
 
   async dispatchSkillUpgrade(skills?: string[]): Promise<SkillDispatchUpgradeResponse> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       const count = skills?.length ?? 1
       return {
         ok: true,
@@ -643,17 +660,17 @@ export const api = {
   },
 
   async getRuntimeWatch(signal?: AbortSignal): Promise<RuntimeWatchResponse> {
-    if (isDemoMode()) return demoApi.getRuntimeWatch()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getRuntimeWatch()
     return requestJson<RuntimeWatchResponse>('/api/v1/runtime/watch', { signal })
   },
 
   async checkRuntimeWatch(): Promise<RuntimeWatchResponse> {
-    if (isDemoMode()) return demoApi.getRuntimeWatch()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getRuntimeWatch()
     return requestJson<RuntimeWatchResponse>('/api/v1/runtime/check', { method: 'POST' })
   },
 
   async reconcileRuntimeEnv(): Promise<RuntimeReconcileResponse> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return {
         ok: true,
         updated_count: 0,
@@ -669,7 +686,7 @@ export const api = {
   async dispatchRuntimeUpgrade(
     target: 'all' | 'claude' | 'agy' = 'all',
   ): Promise<RuntimeDispatchUpgradeResponse> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       return {
         ok: true,
         queued: true,
@@ -686,12 +703,12 @@ export const api = {
   },
 
   async getSwitches(signal?: AbortSignal): Promise<SwitchesResponse> {
-    if (isDemoMode()) return demoApi.getSwitches()
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getSwitches()
     return requestJson<SwitchesResponse>('/api/v1/switches', { signal })
   },
 
   async patchSwitches(input: PatchSwitchesInput): Promise<SwitchesResponse> {
-    if (isDemoMode()) return demoApi.patchSwitches(input)
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).patchSwitches(input)
     return requestJson<SwitchesResponse>('/api/v1/switches', {
       method: 'PATCH',
       body: input,
@@ -699,7 +716,7 @@ export const api = {
   },
 
   async rotateWebToken(): Promise<{ rotated: boolean; csrf_token: string }> {
-    if (isDemoMode()) {
+    if (import.meta.env.DEV && isDemoMode()) {
       const demoToken = `demo-rotated-csrf-${Date.now().toString(36)}`
       setCsrfToken(demoToken, 'rotate')
       return { rotated: true, csrf_token: demoToken }

@@ -9,15 +9,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 
 // Reviewed advisories that have no fixed version yet. A waiver covers one advisory in one package,
 // ends on its expiry date, and ends as soon as the registry lists a fixed version.
-export const WAIVERS = [
-  {
-    id: "GHSA-fc5q-39xc-vjpf",
-    module: "picomatch",
-    expires: "2026-12-18",
-    reason: "ReDoS in extglob matching. Reached only through @tailwindcss/cli > @parcel/watcher > micromatch, " +
-      "a build-time file watcher with fixed patterns; nothing on the site runs it. No fixed version exists (2026-11-18).",
-  },
-];
+export const WAIVERS = [];
 
 const hasFix = (advisory) => {
   const patched = typeof advisory.patched_versions === "string" ? advisory.patched_versions.trim() : "";

@@ -31,6 +31,7 @@ import {
   YAxis,
 } from 'recharts'
 import { AgentIcon } from '../../components/AgentIcon'
+import { ErrorBoundary } from '../../components/ErrorBoundary'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import {
   BoardRechartsTooltip,
@@ -79,6 +80,8 @@ const TREND_SERIES = [
 type TrendSeriesKey = (typeof TREND_SERIES)[number]['key']
 
 const RHYTHM_TICKS = ['00:00', '06:00', '12:00', '18:00', '23:00']
+const AUDIT_ROW_CACHE_TTL_MS = 60_000
+const AUDIT_ROW_CACHE_MAX_ENTRIES = 50
 
 function formatTrendCountValue(val: number | string): string {
   return `${val} 次`
@@ -265,7 +268,7 @@ export function OverviewPage({
 
   const [selectedStation, setSelectedStation] = useState<OverviewSignal | null>(null)
   const [selectedAuditRow, setSelectedAuditRow] = useState<AuditRow | null>(null)
-  const auditRowCacheRef = useRef<Map<string, AuditRow>>(new Map())
+  const auditRowCacheRef = useRef<Map<string, { row: AuditRow; fetchedAt: number }>>(new Map())
   const auditFetchAbortRef = useRef<AbortController | null>(null)
   const diagnoseCooldown = useActionCooldown(
     `overview-diagnose:${selectedStation?.id ?? 'none'}`,
@@ -316,10 +319,18 @@ export function OverviewPage({
   }, [])
 
   const handleOpenAuditInline = useCallback((item: OverviewRecentAudit) => {
-    const cached = auditRowCacheRef.current.get(item.id)
+    const cache = auditRowCacheRef.current
+    const cached = cache.get(item.id)
+    const now = Date.now()
     if (cached) {
-      setSelectedAuditRow(cached)
-      return
+      if (now - cached.fetchedAt <= AUDIT_ROW_CACHE_TTL_MS) {
+        // Refresh LRU position so active entries stay warm.
+        cache.delete(item.id)
+        cache.set(item.id, cached)
+        setSelectedAuditRow(cached.row)
+        return
+      }
+      cache.delete(item.id)
     }
     setSelectedAuditRow(buildOptimisticAuditRow(item))
     auditFetchAbortRef.current?.abort()
@@ -329,7 +340,20 @@ export function OverviewPage({
       .getAuditById(item.id, ctrl.signal)
       .then((full) => {
         if (ctrl.signal.aborted || !full) return
-        auditRowCacheRef.current.set(item.id, full)
+        const fetchedAt = Date.now()
+        // Prune expired entries first, then enforce max-entry LRU cap.
+        for (const [key, entry] of cache) {
+          if (fetchedAt - entry.fetchedAt > AUDIT_ROW_CACHE_TTL_MS) {
+            cache.delete(key)
+          }
+        }
+        cache.delete(item.id)
+        while (cache.size >= AUDIT_ROW_CACHE_MAX_ENTRIES) {
+          const oldestKey = cache.keys().next().value
+          if (oldestKey === undefined) break
+          cache.delete(oldestKey)
+        }
+        cache.set(item.id, { row: full, fetchedAt })
         setSelectedAuditRow((curr) => (curr && curr.id === item.id ? full : curr))
       })
       .catch(() => {
@@ -504,7 +528,8 @@ export function OverviewPage({
           />
 
           {/* 7-Day Activity Stacked BarChart + Interactive 24h Rhythm BarChart */}
-          <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5">
+          <ErrorBoundary compact title="活跃图表渲染异常">
+            <div className="rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)] md:p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h3 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-foreground">
                 <RiTimeLine className="size-4 text-primary" aria-hidden="true" />
@@ -729,7 +754,8 @@ export function OverviewPage({
                 </ResponsiveContainer>
               </div>
             </div>
-          </div>
+            </div>
+          </ErrorBoundary>
         </div>
 
         {/* Right 1/3 Rail */}

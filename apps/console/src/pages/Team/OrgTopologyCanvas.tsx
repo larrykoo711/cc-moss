@@ -197,6 +197,7 @@ function OrgTopologyCanvasInner({
   )
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const [pendingFocusNodeId, setPendingFocusNodeId] = useState<string | null>(null)
   const [layoutVersion, setLayoutVersion] = useState(0)
   const [viewportReady, setViewportReady] = useState(false)
 
@@ -367,11 +368,12 @@ function OrgTopologyCanvasInner({
   useEffect(() => {
     if (prevFilterKeyRef.current !== filterKey) {
       prevFilterKeyRef.current = filterKey
-      if (viewportReady) {
+      // Yield full-graph refit when Spotlight/drawer already requested focusing a specific node.
+      if (viewportReady && pendingFocusNodeId === null) {
         pendingFilterFitRef.current = true
       }
     }
-    if (!pendingFilterFitRef.current || !viewportReady) return
+    if (!pendingFilterFitRef.current || !viewportReady || pendingFocusNodeId !== null) return
     if (!nodesInitialized && nodes.length > 0) return
     let innerRaf: number | null = null
     const outerRaf = window.requestAnimationFrame(() => {
@@ -384,7 +386,7 @@ function OrgTopologyCanvasInner({
       window.cancelAnimationFrame(outerRaf)
       if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
     }
-  }, [filterKey, viewportReady, nodesInitialized, nodes.length, fitView])
+  }, [filterKey, viewportReady, nodesInitialized, nodes.length, pendingFocusNodeId, fitView])
 
   // Debounced auto-refit when browser window or sidebar resizes (never fires mid-resize).
   const canvasFrameRef = useRef<HTMLDivElement | null>(null)
@@ -419,20 +421,60 @@ function OrgTopologyCanvasInner({
     }
   }, [viewportReady, fitView])
 
-  // Center on first search match when query changes
-  const firstMatchId = built.matchedNodeIds[0] ?? null
+  // Focus a node selected from Spotlight or the inspector once layout & React Flow measurement settle.
   useEffect(() => {
-    if (!firstMatchId || !searchQuery.trim()) return
-    const raf = window.requestAnimationFrame(() => {
-      void fitView({
-        nodes: [{ id: firstMatchId }],
-        padding: 0.6,
-        duration: 320,
-        maxZoom: 1.12,
+    if (!pendingFocusNodeId || !viewportReady) return
+    const nodePresent = nodes.some((n) => n.id === pendingFocusNodeId)
+    if (!nodePresent || !nodesInitialized) {
+      // Guard against stale requests if the node never mounts after filter changes.
+      const fallbackTimer = window.setTimeout(() => {
+        setPendingFocusNodeId((curr) => (curr === pendingFocusNodeId ? null : curr))
+      }, 650)
+      return () => window.clearTimeout(fallbackTimer)
+    }
+    let innerRaf: number | null = null
+    const outerRaf = window.requestAnimationFrame(() => {
+      innerRaf = window.requestAnimationFrame(() => {
+        pendingFilterFitRef.current = false
+        try {
+          void fitView({
+            nodes: [{ id: pendingFocusNodeId }],
+            padding: 0.65,
+            duration: 320,
+            maxZoom: 1.12,
+          })
+        } catch {
+          // Ignore transient React Flow viewport errors during teardown.
+        }
+        setPendingFocusNodeId((curr) => (curr === pendingFocusNodeId ? null : curr))
       })
     })
+    return () => {
+      window.cancelAnimationFrame(outerRaf)
+      if (innerRaf !== null) window.cancelAnimationFrame(innerRaf)
+    }
+  }, [pendingFocusNodeId, nodes, nodesInitialized, viewportReady, fitView])
+
+  // Center on first search match when query changes and the node is measured in React Flow.
+  const firstMatchId = built.matchedNodeIds[0] ?? null
+  useEffect(() => {
+    if (!firstMatchId || !searchQuery.trim() || !viewportReady || !nodesInitialized) return
+    if (pendingFocusNodeId !== null) return
+    if (!nodes.some((n) => n.id === firstMatchId)) return
+    const raf = window.requestAnimationFrame(() => {
+      try {
+        void fitView({
+          nodes: [{ id: firstMatchId }],
+          padding: 0.6,
+          duration: 320,
+          maxZoom: 1.12,
+        })
+      } catch {
+        // Ignore transient React Flow viewport errors during teardown.
+      }
+    })
     return () => window.cancelAnimationFrame(raf)
-  }, [firstMatchId, searchQuery, fitView])
+  }, [firstMatchId, searchQuery, viewportReady, nodesInitialized, nodes, pendingFocusNodeId, fitView])
 
   const handleRelayout = useCallback(() => {
     setNodes(built.nodes.map((n) => ({ ...n, position: { ...n.position } })))
@@ -450,23 +492,11 @@ function OrgTopologyCanvasInner({
     void fitView({ ...TOPOLOGY_FIT_OPTIONS, duration: 280 })
   }, [fitView])
 
-  const handleSelectNode = useCallback(
-    (nextId: string) => {
-      setSelectedNodeId(nextId)
-      const existsInCanvas = built.nodes.some((n) => n.id === nextId)
-      if (existsInCanvas) {
-        window.requestAnimationFrame(() => {
-          void fitView({
-            nodes: [{ id: nextId }],
-            padding: 0.65,
-            duration: 320,
-            maxZoom: 1.12,
-          })
-        })
-      }
-    },
-    [built.nodes, fitView],
-  )
+  const handleSelectNode = useCallback((nextId: string) => {
+    pendingFilterFitRef.current = false
+    setSelectedNodeId(nextId)
+    setPendingFocusNodeId(nextId)
+  }, [])
 
   const topologySearchItems = useMemo<PageSearchItem[]>(() => {
     const items: PageSearchItem[] = []

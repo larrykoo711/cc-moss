@@ -13,7 +13,8 @@ import {
   RiStarLine,
   RiUserLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ErrorBoundary } from '../../components/ErrorBoundary'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import { notify } from '../../lib/notify'
@@ -40,7 +41,10 @@ import {
   isContactsKindFilter,
   type ContactsKindFilter,
 } from '../Contacts/ContactsPage'
-import { OrgTopologyCanvas } from './OrgTopologyCanvas'
+
+const OrgTopologyCanvas = lazy(() =>
+  import('./OrgTopologyCanvas').then((m) => ({ default: m.OrgTopologyCanvas })),
+)
 
 export type TeamTab = 'org' | 'colleagues' | 'channels'
 
@@ -853,18 +857,29 @@ export function TeamPage({
     if (!topology) return null
 
     return (
-      <OrgTopologyCanvas
-        data={topology}
-        mutating={mutating}
-        enrollingSlotIds={enrollingSlotIds}
-        onEnroll={handleEnroll}
-        onEnrollSelected={handleEnrollSelected}
-        onUnenroll={handleUnenroll}
-        onUpdateMember={handleUpdateMember}
-        onAddLink={handleAddLink}
-        onRemoveLink={handleRemoveLink}
-        onSyncCharter={handleSyncCharter}
-      />
+      <ErrorBoundary resetKey={tab} title="协作拓扑画布异常">
+        <Suspense
+          fallback={
+            <div className="flex min-h-0 flex-1 flex-col gap-3">
+              <div className="larry-shimmer h-12 rounded-[var(--r-card)]" />
+              <div className="larry-shimmer flex-1 rounded-[var(--r-panel)]" />
+            </div>
+          }
+        >
+          <OrgTopologyCanvas
+            data={topology}
+            mutating={mutating}
+            enrollingSlotIds={enrollingSlotIds}
+            onEnroll={handleEnroll}
+            onEnrollSelected={handleEnrollSelected}
+            onUnenroll={handleUnenroll}
+            onUpdateMember={handleUpdateMember}
+            onAddLink={handleAddLink}
+            onRemoveLink={handleRemoveLink}
+            onSyncCharter={handleSyncCharter}
+          />
+        </Suspense>
+      </ErrorBoundary>
     )
   }
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { notify } from './notify'
 import { isDemoMode } from './api'
 import type {
@@ -516,19 +516,21 @@ export interface UseMossEventsOptions {
 }
 
 /**
+ * Snapshot the most recent SSE pulse event without subscribing to React state updates.
+ */
+export function getLastMossEvent(): MossPulseEvent | null {
+  return sharedClient.getLastEvent()
+}
+
+/**
  * React hook subscribing to typed SSE pulse events on the shared event bus.
+ * Runs purely via subscription ref without storing pulse state so SSE heartbeats
+ * never trigger unnecessary re-renders in the caller (e.g. root App).
  */
 export function useMossEvents(
   onEvent?: MossEventListener,
   options?: UseMossEventsOptions,
-): {
-  status: MossSseStatus
-  lastEvent: MossPulseEvent | null
-} {
-  const status = useMossSseStatus()
-  const [lastEvent, setLastEvent] = useState<MossPulseEvent | null>(() =>
-    sharedClient.getLastEvent(),
-  )
+): void {
   const handlerRef = useRef<MossEventListener | undefined>(onEvent)
   handlerRef.current = onEvent
 
@@ -543,10 +545,7 @@ export function useMossEvents(
       if (allowedKinds && (!event.kind || !allowedKinds.has(event.kind))) {
         return
       }
-      setLastEvent(event)
       handlerRef.current?.(event)
     })
   }, [enabled, kindsKey])
-
-  return { status, lastEvent }
 }

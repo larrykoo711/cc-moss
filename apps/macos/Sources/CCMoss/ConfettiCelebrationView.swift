@@ -349,26 +349,29 @@ private final class FullScreenFireworksState {
 
 private struct FullScreenFireworksCanvas: View {
     let state: FullScreenFireworksState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let bursts = state.bursts
-        TimelineView(.animation) { timeline in
-            let now = timeline.date
-            Canvas { ctx, size in
-                let minDim = min(size.width, size.height)
-                let sizeScale = min(1.25, max(0.88, size.width / 1512.0))
-                for burst in bursts {
-                    let elapsed = max(0, now.timeIntervalSince(burst.startedAt))
-                    guard elapsed <= FullScreenCelebrationOverlay.choreographyDuration + 0.08 else { continue }
-                    drawShockwaves(ctx: &ctx, size: size, minDim: minDim, shockwaves: burst.shockwaves, elapsed: elapsed)
-                    drawParticles(ctx: &ctx, size: size, minDim: minDim, sizeScale: sizeScale, particles: burst.particles, elapsed: elapsed)
+        if !reduceMotion {
+            TimelineView(.animation(paused: bursts.isEmpty)) { timeline in
+                let now = timeline.date
+                Canvas { ctx, size in
+                    let minDim = min(size.width, size.height)
+                    let sizeScale = min(1.25, max(0.88, size.width / 1512.0))
+                    for burst in bursts {
+                        let elapsed = max(0, now.timeIntervalSince(burst.startedAt))
+                        guard elapsed <= FullScreenCelebrationOverlay.choreographyDuration + 0.08 else { continue }
+                        drawShockwaves(ctx: &ctx, size: size, minDim: minDim, shockwaves: burst.shockwaves, elapsed: elapsed)
+                        drawParticles(ctx: &ctx, size: size, minDim: minDim, sizeScale: sizeScale, particles: burst.particles, elapsed: elapsed)
+                    }
                 }
+                .allowsHitTesting(false)
             }
+            .background(Color.clear)
+            .ignoresSafeArea()
             .allowsHitTesting(false)
         }
-        .background(Color.clear)
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 
     private func drawShockwaves(
@@ -390,32 +393,31 @@ private struct FullScreenFireworksCanvas: View {
             let center = CGPoint(x: size.width * ring.originX, y: size.height * ring.originY)
             let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
 
-            ctx.drawLayer { layer in
-                layer.opacity = alpha
-                layer.stroke(
-                    Path(ellipseIn: rect),
-                    with: .color(ring.color),
-                    lineWidth: max(1.0, ring.lineWidth * (1.0 - p * 0.72))
-                )
-            }
+            ctx.stroke(
+                Path(ellipseIn: rect),
+                with: .color(ring.color.opacity(alpha)),
+                lineWidth: max(1.0, ring.lineWidth * (1.0 - p * 0.72))
+            )
 
             // Soft warm core flash right at ignition
             if p < 0.35 {
                 let flashP = p / 0.35
                 let flashR = 14.0 + minDim * 0.08 * flashP
+                let flashAlpha = (1.0 - flashP) * 0.24
                 let flashRect = CGRect(x: center.x - flashR, y: center.y - flashR, width: flashR * 2, height: flashR * 2)
-                ctx.drawLayer { layer in
-                    layer.opacity = (1.0 - flashP) * 0.24
-                    layer.fill(
-                        Path(ellipseIn: flashRect),
-                        with: .radialGradient(
-                            Gradient(colors: [Color.white, ring.color.opacity(0.6), .clear]),
-                            center: center,
-                            startRadius: 1,
-                            endRadius: flashR
-                        )
+                ctx.fill(
+                    Path(ellipseIn: flashRect),
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            Color.white.opacity(flashAlpha),
+                            ring.color.opacity(0.6 * flashAlpha),
+                            .clear,
+                        ]),
+                        center: center,
+                        startRadius: 1,
+                        endRadius: flashR
                     )
-                }
+                )
             }
         }
     }
@@ -480,45 +482,58 @@ private struct FullScreenFireworksCanvas: View {
                 var trail = Path()
                 trail.move(to: CGPoint(x: px, y: py))
                 trail.addLine(to: CGPoint(x: x, y: y))
-                ctx.drawLayer { layer in
-                    layer.opacity = alpha * (1.0 - local / 0.65) * 0.72
-                    layer.stroke(trail, with: .color(p.color), style: StrokeStyle(lineWidth: max(1.6, w * 0.28), lineCap: .round))
-                }
+                let trailAlpha = alpha * (1.0 - local / 0.65) * 0.72
+                ctx.stroke(
+                    trail,
+                    with: .color(p.color.opacity(trailAlpha)),
+                    style: StrokeStyle(lineWidth: max(1.6, w * 0.28), lineCap: .round)
+                )
             }
 
-            ctx.drawLayer { layer in
-                layer.opacity = alpha
-                layer.translateBy(x: x, y: y)
-                layer.rotate(by: .radians(angle))
-                layer.scaleBy(x: 1.0, y: p.kind == .spark ? 1.0 : scaleY)
+            if p.kind == .spark {
+                // Draw colored glow halo underneath, then luminous white core on top.
+                let halo = w * 1.15
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: x - halo / 2, y: y - halo / 2, width: halo, height: halo)),
+                    with: .color(p.color.opacity(alpha * 0.45))
+                )
+                let d = w * 0.56
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: x - d / 2, y: y - d / 2, width: d, height: d)),
+                    with: .color(Color.white.opacity(alpha * 0.95))
+                )
+                continue
+            }
 
-                let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
-                let fillColor = shimmer ? Color.white.opacity(0.95) : p.color
+            // Mutate a lightweight value copy of `GraphicsContext` instead of
+            // `ctx.drawLayer` so 120Hz frames never allocate offscreen surfaces.
+            var particleCtx = ctx
+            particleCtx.translateBy(x: x, y: y)
+            particleCtx.rotate(by: .radians(angle))
+            particleCtx.scaleBy(x: 1.0, y: scaleY)
 
-                switch p.kind {
-                case .ribbon:
-                    let path = Path(roundedRect: rect, cornerRadius: min(w, h) * 0.34)
-                    layer.fill(path, with: .color(fillColor))
-                case .diamond:
-                    var path = Path()
-                    path.move(to: CGPoint(x: 0, y: -h * 0.68))
-                    path.addLine(to: CGPoint(x: w * 0.56, y: 0))
-                    path.addLine(to: CGPoint(x: 0, y: h * 0.68))
-                    path.addLine(to: CGPoint(x: -w * 0.56, y: 0))
-                    path.closeSubpath()
-                    layer.fill(path, with: .color(fillColor))
-                case .star:
-                    layer.fill(celebrationStarPath(radius: w * 0.62), with: .color(fillColor))
-                case .dot:
-                    let d = min(w, h) * 0.90
-                    layer.fill(Path(ellipseIn: CGRect(x: -d / 2, y: -d / 2, width: d, height: d)), with: .color(fillColor))
-                case .spark:
-                    let d = w * 0.56
-                    layer.fill(Path(ellipseIn: CGRect(x: -d / 2, y: -d / 2, width: d, height: d)), with: .color(Color.white.opacity(0.95)))
-                    let halo = w * 1.15
-                    layer.opacity = alpha * 0.45
-                    layer.fill(Path(ellipseIn: CGRect(x: -halo / 2, y: -halo / 2, width: halo, height: halo)), with: .color(p.color))
-                }
+            let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+            let fillColor = shimmer ? Color.white.opacity(0.95 * alpha) : p.color.opacity(alpha)
+
+            switch p.kind {
+            case .ribbon:
+                let path = Path(roundedRect: rect, cornerRadius: min(w, h) * 0.34)
+                particleCtx.fill(path, with: .color(fillColor))
+            case .diamond:
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: -h * 0.68))
+                path.addLine(to: CGPoint(x: w * 0.56, y: 0))
+                path.addLine(to: CGPoint(x: 0, y: h * 0.68))
+                path.addLine(to: CGPoint(x: -w * 0.56, y: 0))
+                path.closeSubpath()
+                particleCtx.fill(path, with: .color(fillColor))
+            case .star:
+                particleCtx.fill(celebrationStarPath(radius: w * 0.62), with: .color(fillColor))
+            case .dot:
+                let d = min(w, h) * 0.90
+                particleCtx.fill(Path(ellipseIn: CGRect(x: -d / 2, y: -d / 2, width: d, height: d)), with: .color(fillColor))
+            case .spark:
+                break
             }
         }
     }
@@ -641,14 +656,11 @@ struct ConfettiCelebrationView: View {
             let alpha = (1.0 - p) * (1.0 - p) * 0.32
             let center = CGPoint(x: size.width * ring.cx, y: size.height * ring.cy)
             let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-            ctx.drawLayer { layer in
-                layer.opacity = alpha
-                layer.stroke(
-                    Path(ellipseIn: rect),
-                    with: .color(ring.color),
-                    lineWidth: max(1.0, 3.2 * (1.0 - p))
-                )
-            }
+            ctx.stroke(
+                Path(ellipseIn: rect),
+                with: .color(ring.color.opacity(alpha)),
+                lineWidth: max(1.0, 3.2 * (1.0 - p))
+            )
         }
     }
 
@@ -673,36 +685,34 @@ struct ConfettiCelebrationView: View {
             let scaleY = max(0.20, abs(tumble))
             let shimmer = tumble > 0.82 ? 1.0 : 0.0
 
-            ctx.drawLayer { layer in
-                layer.opacity = alpha
-                layer.translateBy(x: x, y: y)
-                layer.rotate(by: .radians(angle))
-                layer.scaleBy(x: 1.0, y: scaleY)
+            var particleCtx = ctx
+            particleCtx.translateBy(x: x, y: y)
+            particleCtx.rotate(by: .radians(angle))
+            particleCtx.scaleBy(x: 1.0, y: scaleY)
 
-                let w = p.size
-                let h = p.size * p.aspect
-                let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
-                let fillColor = shimmer > 0.5 ? Color.white.opacity(0.92) : p.color
+            let w = p.size
+            let h = p.size * p.aspect
+            let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+            let fillColor = shimmer > 0.5 ? Color.white.opacity(0.92 * alpha) : p.color.opacity(alpha)
 
-                switch p.kind {
-                case .ribbon:
-                    let path = Path(roundedRect: rect, cornerRadius: min(w, h) * 0.35)
-                    layer.fill(path, with: .color(fillColor))
-                case .diamond:
-                    var path = Path()
-                    path.move(to: CGPoint(x: 0, y: -h * 0.68))
-                    path.addLine(to: CGPoint(x: w * 0.56, y: 0))
-                    path.addLine(to: CGPoint(x: 0, y: h * 0.68))
-                    path.addLine(to: CGPoint(x: -w * 0.56, y: 0))
-                    path.closeSubpath()
-                    layer.fill(path, with: .color(fillColor))
-                case .star:
-                    layer.fill(celebrationStarPath(radius: w * 0.62), with: .color(fillColor))
-                case .dot:
-                    let d = min(w, h) * 0.92
-                    let circle = CGRect(x: -d / 2, y: -d / 2, width: d, height: d)
-                    layer.fill(Path(ellipseIn: circle), with: .color(fillColor))
-                }
+            switch p.kind {
+            case .ribbon:
+                let path = Path(roundedRect: rect, cornerRadius: min(w, h) * 0.35)
+                particleCtx.fill(path, with: .color(fillColor))
+            case .diamond:
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: -h * 0.68))
+                path.addLine(to: CGPoint(x: w * 0.56, y: 0))
+                path.addLine(to: CGPoint(x: 0, y: h * 0.68))
+                path.addLine(to: CGPoint(x: -w * 0.56, y: 0))
+                path.closeSubpath()
+                particleCtx.fill(path, with: .color(fillColor))
+            case .star:
+                particleCtx.fill(celebrationStarPath(radius: w * 0.62), with: .color(fillColor))
+            case .dot:
+                let d = min(w, h) * 0.92
+                let circle = CGRect(x: -d / 2, y: -d / 2, width: d, height: d)
+                particleCtx.fill(Path(ellipseIn: circle), with: .color(fillColor))
             }
         }
     }

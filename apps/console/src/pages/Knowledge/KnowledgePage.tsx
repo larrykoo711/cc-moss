@@ -6,7 +6,7 @@ import {
   RiShieldKeyholeLine,
   RiUserHeartLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch } from '../../components/PageSearchContext'
 import {
@@ -35,11 +35,13 @@ const isKnowledgeTab = isOneOf<KnowledgeTab>(['memory', 'persona'])
 export interface KnowledgePageProps {
   botName?: string
   identity?: IdentityInfo | null
+  onRefreshIdentity?: (signal?: AbortSignal) => Promise<void> | void
 }
 
 export function KnowledgePage({
   botName = 'Moss',
   identity: identityProp,
+  onRefreshIdentity,
 }: Readonly<KnowledgePageProps>) {
   const [tab, setTab] = usePersistedState<KnowledgeTab>('knowledge.tab', 'memory', {
     validate: isKnowledgeTab,
@@ -69,56 +71,86 @@ export function KnowledgePage({
   const [persona, setPersona] = useState<KnowledgePersonaResponse | null>(null)
   const [personaLoading, setPersonaLoading] = useState<boolean>(true)
   const [personaError, setPersonaError] = useState<string | null>(null)
-  const [refreshTick, setRefreshTick] = useState<number>(0)
+  const [memoryRefreshTick, setMemoryRefreshTick] = useState<number>(0)
+  const personaAbortRef = useRef<AbortController | null>(null)
+  const identityAbortRef = useRef<AbortController | null>(null)
 
   const loadIdentity = useCallback(
     async (signal?: AbortSignal) => {
       if (identityProp !== undefined) return
+      identityAbortRef.current?.abort()
+      const controller = signal ? null : new AbortController()
+      if (controller) identityAbortRef.current = controller
+      const effectiveSignal = signal ?? controller?.signal
       try {
-        const res = await api.getIdentity(signal)
-        if (!signal?.aborted) {
+        const res = await api.getIdentity(effectiveSignal)
+        if (!effectiveSignal?.aborted) {
           setFetchedIdentity(res)
         }
       } catch {
         // Non-fatal: fallback gracefully to botName and identity_drift
+      } finally {
+        if (controller && identityAbortRef.current === controller) {
+          identityAbortRef.current = null
+        }
       }
     },
     [identityProp],
   )
 
   const loadPersona = useCallback(async (signal?: AbortSignal) => {
+    personaAbortRef.current?.abort()
+    const controller = signal ? null : new AbortController()
+    if (controller) personaAbortRef.current = controller
+    const effectiveSignal = signal ?? controller?.signal
+
     setPersonaLoading(true)
     setPersonaError(null)
     try {
-      const res = await api.getKnowledgePersona(signal)
-      if (!signal?.aborted) {
+      const res = await api.getKnowledgePersona(effectiveSignal)
+      if (!effectiveSignal?.aborted) {
         setPersona(res)
       }
     } catch (err) {
-      if (signal?.aborted) return
+      if (effectiveSignal?.aborted) return
       setPersonaError(err instanceof Error ? err.message : '加载人格档案失败')
     } finally {
-      if (!signal?.aborted) {
+      if (controller && personaAbortRef.current === controller) {
+        personaAbortRef.current = null
+      }
+      if (!effectiveSignal?.aborted) {
         setPersonaLoading(false)
       }
     }
   }, [])
 
+  // Fetch persona on mount; only fetch identity when parent did not supply it.
   useEffect(() => {
     const controller = new AbortController()
     void loadPersona(controller.signal)
-    void loadIdentity(controller.signal)
-    return () => controller.abort()
-  }, [loadPersona, loadIdentity, refreshTick])
+    if (identityProp === undefined) {
+      void loadIdentity(controller.signal)
+    }
+    return () => {
+      controller.abort()
+      personaAbortRef.current?.abort()
+      identityAbortRef.current?.abort()
+    }
+  }, [loadPersona, loadIdentity, identityProp])
 
-  const handleRefresh = useCallback(() => {
-    setRefreshTick((t) => t + 1)
+  const handleMemoryDocSaved = useCallback(() => {
+    setMemoryRefreshTick((t) => t + 1)
   }, [])
 
+  const handlePersonaDocSaved = useCallback(() => {
+    void loadPersona()
+  }, [loadPersona])
+
   const handleGlobalRefresh = useCallback(async () => {
-    setRefreshTick((t) => t + 1)
-    await Promise.all([loadPersona(), loadIdentity()])
-  }, [loadPersona, loadIdentity])
+    setMemoryRefreshTick((t) => t + 1)
+    const refreshId = onRefreshIdentity ? onRefreshIdentity() : loadIdentity()
+    await Promise.all([loadPersona(), refreshId])
+  }, [loadPersona, loadIdentity, onRefreshIdentity])
 
   useDashboardRefresh(handleGlobalRefresh, { mode: 'manual', label: '刷新知识与人格' })
 
@@ -296,10 +328,10 @@ export function KnowledgePage({
           scope={scope}
           category={category}
           query={query}
-          refreshTick={refreshTick}
+          refreshTick={memoryRefreshTick}
           onResetFilters={handleResetFilters}
           onMetaChange={handleMemoryMeta}
-          onDocSaved={handleRefresh}
+          onDocSaved={handleMemoryDocSaved}
         />
       ) : (
         <PersonaMasonry
@@ -309,7 +341,7 @@ export function KnowledgePage({
           cards={persona?.cards ?? []}
           loading={personaLoading}
           error={personaError}
-          onDocSaved={handleRefresh}
+          onDocSaved={handlePersonaDocSaved}
           onPersonaSynced={() => void handleGlobalRefresh()}
           onRetry={() => void loadPersona()}
         />

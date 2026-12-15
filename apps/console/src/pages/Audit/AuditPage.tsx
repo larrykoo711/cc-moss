@@ -40,15 +40,27 @@ import {
   type GateBarTone,
 } from '../../components/larry-ui'
 import { api, isDemoMode } from '../../lib/api'
+import {
+  AUDIT_PAGE_SIZE,
+  auditRecordsCacheKey,
+  isAuditBoardRange,
+  isAuditPlaneFilter,
+  isAuditResultFilter,
+  isAuditSearchScope,
+  isAuditSubView,
+  isAuditViewFilter,
+  readCachedAuditRecords,
+  writeCachedAuditRecords,
+  type AuditBoardRange,
+  type AuditPlaneFilter,
+  type AuditResultFilter,
+  type AuditSearchScope,
+  type AuditSubView,
+} from '../../lib/auditPrefetch'
 import { useMossEvents } from '../../lib/sse'
 import type { AuditResponse, AuditRow, AuditViewFilter } from '../../lib/types'
-import { isOneOf, readPersistedState, usePersistedState } from '../../lib/usePersistedState'
-import {
-  AuditBoard,
-  prefetchAuditBoard,
-  type AuditBoardRange,
-  type AuditDrillOptions,
-} from './AuditBoard'
+import { usePersistedState } from '../../lib/usePersistedState'
+import { AuditBoard, type AuditDrillOptions } from './AuditBoard'
 import { AuditDetailSheet, planeDisplayLabel } from './AuditDetailSheet'
 
 export interface AuditPageProps {
@@ -56,12 +68,7 @@ export interface AuditPageProps {
   refreshSeq?: number
 }
 
-type AuditSubView = 'board' | 'records'
-type AuditSearchScope = 'actor' | 'action' | 'target'
-type AuditPlaneFilter = 'ALL' | 'Plane A' | 'Plane B' | 'Plane C' | 'Daemon'
-type AuditResultFilter = 'ALL' | 'allowed' | 'denied' | 'slack_pending'
-
-const PAGE_SIZE = 20
+const PAGE_SIZE = AUDIT_PAGE_SIZE
 
 /** Sub-view tab order: overview board first, dense audit records second. */
 const SUB_VIEW_TABS: readonly AdaptiveTabItem<AuditSubView>[] = [
@@ -298,106 +305,6 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-const isAuditSubView = isOneOf<AuditSubView>(['board', 'records'])
-const isAuditBoardRange = isOneOf<AuditBoardRange>(['24h', '7d', '30d'])
-const isAuditViewFilter = isOneOf<AuditViewFilter>([
-  'all',
-  'security',
-  'isolation',
-  'patrol',
-  'delivery',
-  'slack_pending',
-])
-const isAuditPlaneFilter = isOneOf<AuditPlaneFilter>([
-  'ALL',
-  'Plane A',
-  'Plane B',
-  'Plane C',
-  'Daemon',
-])
-const isAuditResultFilter = isOneOf<AuditResultFilter>([
-  'ALL',
-  'allowed',
-  'denied',
-  'slack_pending',
-])
-const isAuditSearchScope = isOneOf<AuditSearchScope>(['actor', 'action', 'target'])
-
-const AUDIT_RECORDS_CACHE_TTL_MS = 15_000
-const auditRecordsCache = new Map<string, { data: AuditResponse; fetchedAt: number }>()
-
-function auditRecordsCacheKey(params: {
-  view: AuditViewFilter
-  plane: AuditPlaneFilter
-  result: AuditResultFilter
-  scope: AuditSearchScope
-  q: string
-  page: number
-}): string {
-  return `${params.view}|${params.plane}|${params.result}|${params.scope}|${params.q}|${params.page}`
-}
-
-function readCachedAuditRecords(key: string): AuditResponse | null {
-  const entry = auditRecordsCache.get(key)
-  if (!entry) return null
-  if (Date.now() - entry.fetchedAt > AUDIT_RECORDS_CACHE_TTL_MS) return null
-  return entry.data
-}
-
-/**
- * Prefetches the exact target Audit sub-view payload before `startViewTransition`
- * commits so navigating from Overview security feed renders populated data + detail
- * drawer on Frame 1 with zero shimmer-list flash.
- */
-export async function prefetchAuditRoute(search: string): Promise<void> {
-  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
-  const rawView = params.get('view')
-  const validView = rawView && isAuditViewFilter(rawView) ? rawView : undefined
-  const deepId = params.get('id')
-  const hasDeepLink = validView !== undefined || Boolean(deepId)
-  const targetSubView: AuditSubView = hasDeepLink
-    ? 'records'
-    : readPersistedState<AuditSubView>('audit.subView', 'board', isAuditSubView)
-
-  if (targetSubView === 'board') {
-    const range = readPersistedState<AuditBoardRange>('audit.boardRange', '7d', isAuditBoardRange)
-    await prefetchAuditBoard(range)
-    return
-  }
-
-  const view: AuditViewFilter =
-    validView ??
-    (deepId
-      ? 'all'
-      : readPersistedState<AuditViewFilter>('audit.records.view', 'all', isAuditViewFilter))
-  const plane: AuditPlaneFilter = deepId
-    ? 'ALL'
-    : readPersistedState<AuditPlaneFilter>('audit.records.plane', 'ALL', isAuditPlaneFilter)
-  const result: AuditResultFilter = deepId
-    ? 'ALL'
-    : readPersistedState<AuditResultFilter>('audit.records.result', 'ALL', isAuditResultFilter)
-  const scope = readPersistedState<AuditSearchScope>(
-    'audit.records.scope',
-    'actor',
-    isAuditSearchScope,
-  )
-  const key = auditRecordsCacheKey({ view, plane, result, scope, q: '', page: 0 })
-  if (readCachedAuditRecords(key)) return
-  try {
-    const res = await api.getAudit({
-      view,
-      plane,
-      result,
-      scope,
-      page: 0,
-      page_size: PAGE_SIZE,
-    })
-    auditRecordsCache.set(key, { data: res, fetchedAt: Date.now() })
-  } catch {
-    // Non-fatal: AuditPage will load and show error UI if backend is unreachable.
-  }
-}
-
 export function AuditPage({
   initialView,
   refreshSeq = 0,
@@ -547,9 +454,9 @@ export function AuditPage({
           signal,
         )
         if (!signal?.aborted) {
-          auditRecordsCache.set(
+          writeCachedAuditRecords(
             auditRecordsCacheKey({ view, plane, result: resultFilter, scope, q: query.trim(), page }),
-            { data: res, fetchedAt: Date.now() },
+            res,
           )
           setData(res)
           setElapsedSec(0)

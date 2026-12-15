@@ -118,20 +118,50 @@ impl MockSlackHttp {
                             }),
                             "/conversations.list" => json!({
                                 "ok": true,
-                                "channels": [],
-                                "response_metadata": {"next_cursor": ""}
-                            }),
-                            "/conversations.info" => json!({
-                                "ok": true,
-                                "channel": {
+                                "channels": [{
                                     "id": CHAN_ID,
                                     "name": "ops-demo",
                                     "is_private": false,
+                                    "is_member": true,
                                     "num_members": 4,
                                     "topic": {"value": "Ops triage"},
                                     "purpose": {"value": "Ops coordination"}
-                                }
+                                }],
+                                "response_metadata": {"next_cursor": ""}
                             }),
+                            "/conversations.info" => {
+                                if req.body.contains(CHAN_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "channel": {
+                                            "id": CHAN_ID,
+                                            "name": "ops-demo",
+                                            "is_private": false,
+                                            "is_member": true,
+                                            "num_members": 4,
+                                            "topic": {"value": "Ops triage"},
+                                            "purpose": {"value": "Ops coordination"}
+                                        }
+                                    })
+                                } else {
+                                    json!({"ok": false, "error": "channel_not_found"})
+                                }
+                            }
+                            "/conversations.members" => {
+                                if req.body.contains(CHAN_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID, OWNER_ID, PEER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                } else {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                }
+                            }
                             "/conversations.replies" => json!({
                                 "ok": true,
                                 "messages": []
@@ -303,6 +333,15 @@ impl IsolatedEnv {
             },
         )
         .unwrap();
+        let moss_home = moss::home_dir(&self.state());
+        moss_core::brain::channels::upsert_channel_roles(
+            &moss_home,
+            CHAN_ID,
+            &[PEER_ID.to_string()],
+            &[],
+            Some(OWNER_ID),
+        )
+        .unwrap();
     }
 }
 
@@ -330,6 +369,7 @@ fn spawn_bridge_daemon(
     extra_env: &[(&str, &str)],
 ) -> (MockSlackHttp, std::sync::mpsc::Sender<String>, DaemonGuard) {
     let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = ws_listener.set_nonblocking(true);
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_url = format!("ws://{ws_addr}");
 
@@ -340,9 +380,20 @@ fn spawn_bridge_daemon(
     let ws_stop_bg = Arc::clone(&ws_stop);
 
     let ws_thread = std::thread::spawn(move || {
-        let Ok((stream, _)) = ws_listener.accept() else {
-            return;
+        let stream = loop {
+            if ws_stop_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            match ws_listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => return,
+            }
         };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let Ok(mut ws) = tungstenite::accept(stream) else {
             return;
         };

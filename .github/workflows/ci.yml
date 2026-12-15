@@ -73,7 +73,7 @@ jobs:
       # shared-runner number. Run it by hand or via the perf job below.
 
   console:
-    name: web console (lint + build)
+    name: web console (lint + test + build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -91,6 +91,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --prod --registry=https://registry.npmjs.org
       - run: pnpm lint:all
+      - run: pnpm test:unit
       - run: pnpm build
 
   macos-app:

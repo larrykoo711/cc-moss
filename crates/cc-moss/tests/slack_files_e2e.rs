@@ -211,6 +211,7 @@ impl MockSlackHttp {
                                         "id": CHAN_ALLOWED_ID,
                                         "name": "ops-prod",
                                         "is_private": false,
+                                        "is_member": true,
                                         "num_members": 4,
                                         "topic": {"value": "Ops"},
                                         "purpose": {"value": "Ops"}
@@ -219,17 +220,40 @@ impl MockSlackHttp {
                                 })
                             }
                             "/conversations.info" => {
-                                json!({
-                                    "ok": true,
-                                    "channel": {
-                                        "id": CHAN_ALLOWED_ID,
-                                        "name": "ops-prod",
-                                        "is_private": false,
-                                        "num_members": 4,
-                                        "topic": {"value": "Ops"},
-                                        "purpose": {"value": "Ops"}
-                                    }
-                                })
+                                if req.body_text().contains(CHAN_ALLOWED_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "channel": {
+                                            "id": CHAN_ALLOWED_ID,
+                                            "name": "ops-prod",
+                                            "is_private": false,
+                                            "is_member": true,
+                                            "num_members": 4,
+                                            "topic": {"value": "Ops"},
+                                            "purpose": {"value": "Ops"}
+                                        }
+                                    })
+                                } else {
+                                    json!({"ok": false, "error": "channel_not_found"})
+                                }
+                            }
+                            "/conversations.members" => {
+                                if req.body_text().contains(CHAN_ALLOWED_ID) {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID, OWNER_ID, PEER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                } else {
+                                    json!({
+                                        "ok": true,
+                                        "members": [BOT_USER_ID],
+                                        "response_metadata": {"next_cursor": ""}
+                                    })
+                                }
+                            }
+                            "/conversations.replies" => {
+                                json!({"ok": true, "messages": []})
                             }
                             "/files.getUploadURLExternal" => {
                                 if !is_form {
@@ -419,16 +443,27 @@ impl IsolatedEnv {
             },
         )
         .unwrap();
+        let moss_home = moss::home_dir(&self.state());
+        moss_core::brain::channels::upsert_channel_roles(
+            &moss_home,
+            CHAN_ALLOWED_ID,
+            &[PEER_ID.to_string()],
+            &[],
+            Some(OWNER_ID),
+        )
+        .unwrap();
     }
 }
 
 struct DaemonGuard {
     child: std::process::Child,
+    ws_stop: Arc<AtomicBool>,
     ws_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
+        self.ws_stop.store(true, Ordering::Relaxed);
         unsafe {
             libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
         }
@@ -445,17 +480,31 @@ fn spawn_bridge_daemon(
 ) -> (MockSlackHttp, std::sync::mpsc::Sender<String>, DaemonGuard) {
     common::debug_only();
     let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = ws_listener.set_nonblocking(true);
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_url = format!("ws://{ws_addr}");
 
     let (tx_ws, rx_ws) = std::sync::mpsc::channel::<String>();
     let ws_connected = Arc::new(AtomicBool::new(false));
     let ws_connected_bg = Arc::clone(&ws_connected);
+    let ws_stop = Arc::new(AtomicBool::new(false));
+    let ws_stop_bg = Arc::clone(&ws_stop);
 
     let ws_thread = std::thread::spawn(move || {
-        let Ok((stream, _)) = ws_listener.accept() else {
-            return;
+        let stream = loop {
+            if ws_stop_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            match ws_listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => return,
+            }
         };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let Ok(mut ws) = tungstenite::accept(stream) else {
             return;
         };
@@ -463,11 +512,17 @@ fn spawn_bridge_daemon(
         let _ = ws.send(Message::Text(
             r#"{"type":"hello","num_connections":1}"#.into(),
         ));
-        while let Ok(frame_text) = rx_ws.recv() {
-            if ws.send(Message::Text(frame_text)).is_err() {
-                break;
+        while !ws_stop_bg.load(Ordering::Relaxed) {
+            match rx_ws.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame_text) => {
+                    if ws.send(Message::Text(frame_text)).is_err() {
+                        break;
+                    }
+                    let _ = ws.read();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let _ = ws.read();
         }
         let _ = ws.close(None);
     });
@@ -501,6 +556,7 @@ fn spawn_bridge_daemon(
         tx_ws,
         DaemonGuard {
             child,
+            ws_stop,
             ws_thread: Some(ws_thread),
         },
     )

@@ -1729,13 +1729,14 @@ fn scan_all_skills(ctx: &WebContext) -> Vec<ScannedSkill> {
         }
     }
 
-    // 5. Built-in managed Moss skills (`moss-voice`, `moss-brain`, `moss-profile`, `moss-sessions`, `moss-doctor`).
+    // 5. Built-in managed Moss skills (`moss-voice`, `moss-brain`, `moss-profile`, `moss-sessions`, `moss-doctor`, `moss-evolve`).
     let builtin_defs = [
         ("moss-voice", crate::cmd::moss::VOICE_SKILL),
         ("moss-brain", crate::cmd::moss::BRAIN_SKILL),
         ("moss-profile", crate::cmd::moss::PROFILE_SKILL),
         ("moss-sessions", crate::cmd::moss::SESSIONS_SKILL),
         ("moss-doctor", crate::cmd::moss::DOCTOR_SKILL),
+        ("moss-evolve", crate::cmd::moss::EVOLVE_SKILL),
     ];
     for (name, template) in builtin_defs {
         let on_disk = [home.join(".claude/skills"), home.join(".agents/skills")]

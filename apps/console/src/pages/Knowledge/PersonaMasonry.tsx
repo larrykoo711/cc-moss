@@ -224,8 +224,11 @@ export function PersonaMasonry({
       notify.success(`已同步人设为「${res.name}」`, {
         description: `${filesText}（旧版本已备份至 .snapshots/）`,
       })
-      onPersonaSynced?.()
-      onDocSaved?.()
+      if (onPersonaSynced) {
+        onPersonaSynced()
+      } else {
+        onDocSaved?.()
+      }
     } catch (err) {
       notify.error('同步人格身份失败', {
         description: err instanceof Error ? err.message : '请稍后重试',

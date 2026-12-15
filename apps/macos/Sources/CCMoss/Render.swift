@@ -689,12 +689,13 @@ enum Render {
                     UserDefaults.standard.register(defaults: [VoiceMode.key: voice])
                 }
                 // `--auth allowed|denied|unavailable`: the notifications page's permission row.
-                NotificationStatus.shared.auth = switch value("--auth") {
+                let renderedAuth: NotificationAuth = switch value("--auth") {
                 case "allowed": .allowed
                 case "denied": .denied
                 case "unavailable": .unavailable
                 default: .notDetermined
                 }
+                NotificationStatus.shared.pin(renderedAuth)
                 // `--grants mixed`: the Permissions page with one of each state.
                 if value("--grants") == "mixed" {
                     PermissionCenter.shared.pin(accessibility: .denied,

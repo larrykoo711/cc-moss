@@ -114,9 +114,15 @@ final class PermissionCenter {
         accessLost = false
     }
 
-    static func allowAccessibility() {
-        HotKeyCenter.shared.askForAccessibility()
-        PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.accessibilitySettings)
+    static func allowAccessibility(preferredWindow: NSWindow? = nil) {
+        let anchorWindow = preferredWindow ?? NSApp.keyWindow ?? NSApp.mainWindow
+        Task { @MainActor in
+            guard await HotKeyCenter.shared.askForAccessibility() else { return }
+            PermissionWindowArranger.openSettingsBesideCurrentWindow(
+                url: Opener.accessibilitySettings,
+                preferredWindow: anchorWindow
+            )
+        }
     }
 
     /// Runs `AEDeterminePermissionToAutomateTarget` off `@MainActor` so it never blocks UI rendering.

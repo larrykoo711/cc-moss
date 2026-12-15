@@ -423,11 +423,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var startup: StartupReminder?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var defaultsObserver: NSObjectProtocol?
+    private var singleInstanceObserver: NSObjectProtocol?
     private var dndWakeTimer: Timer?
+    private var duplicateInstance = false
 
-    /// Before SwiftUI sees any event: links come to us, and the chosen
-    /// appearance is on before the first window draws.
+    /// Before SwiftUI sees any event: hand off immediately if another app-bundle
+    /// instance is already running, otherwise apply appearance and take URL links.
     func applicationWillFinishLaunching(_ notification: Notification) {
+        if handOffToExistingInstanceIfNeeded() {
+            duplicateInstance = true
+            return
+        }
         AppAppearance.apply()
         takeLinks()
     }
@@ -448,6 +454,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if duplicateInstance || handOffToExistingInstanceIfNeeded() {
+            duplicateInstance = true
+            NSApp.terminate(nil)
+            return
+        }
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            installSingleInstanceObserver(bundleID: bundleID)
+        }
         // SwiftUI may set its own link handler while launching: ours again.
         takeLinks()
         // Ask the system once now, off the main thread: Settings and Welcome
@@ -731,6 +745,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// shows): the panel, as a click on the menu bar icon would. Handy when
     /// the icon is hidden behind the notch or other icons.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        surfacePrimaryUI()
+        return false
+    }
+
+    private func surfacePrimaryUI() {
         if preflightChecking {
             pendingPanelOpen = true
         } else if onboardingLocked {
@@ -744,7 +763,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             panel?.show()
         }
-        return false
+    }
+
+    private func handOffToExistingInstanceIfNeeded() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return false }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        let peers = running.map {
+            SingleInstancePolicy.RunningApp(pid: $0.processIdentifier, isTerminated: $0.isTerminated)
+        }
+        guard let peerPID = SingleInstancePolicy.existingPeerPID(
+            bundleIdentifier: bundleID,
+            currentPID: currentPID,
+            runningApps: peers
+        ) else {
+            return false
+        }
+        if let peer = running.first(where: { $0.processIdentifier == peerPID }) {
+            peer.activate()
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            SingleInstancePolicy.activationNotificationName(for: bundleID),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        linkLog.info("another cc-moss instance (pid \(peerPID)) is already running; handing off and exiting")
+        return true
+    }
+
+    private func installSingleInstanceObserver(bundleID: String) {
+        guard singleInstanceObserver == nil else { return }
+        let name = SingleInstancePolicy.activationNotificationName(for: bundleID)
+        singleInstanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: name,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.surfacePrimaryUI()
+            }
+        }
     }
 
     /// `cc-moss://panel[/sessions|queue|moss]`: the panel, on that page.
@@ -830,7 +889,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(defaultsObserver)
             self.defaultsObserver = nil
         }
-        SlackPresenceMonitor.shared.stop()
+        if let singleInstanceObserver {
+            DistributedNotificationCenter.default().removeObserver(singleInstanceObserver)
+            self.singleInstanceObserver = nil
+        }
+        if !duplicateInstance {
+            SlackPresenceMonitor.shared.stop()
+        }
     }
 
     /// True whenever notifications or desktop pet Mo can surface background events while the panel is closed.

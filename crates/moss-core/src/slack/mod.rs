@@ -30,6 +30,10 @@ use crate::moss::inspect;
 /// Schema version for `cc-moss slack status --json` and `slack-status.json`.
 pub const STATUS_SCHEMA: u32 = 1;
 
+/// Maximum age (ms) for a `connected: true` Slack status snapshot before it is
+/// treated as stale when reading `slack-status.json` (3 minutes; bridge refreshes every 30s).
+pub const STATUS_FRESHNESS_MS: i64 = 180_000;
+
 /// Non-secret connection status snapshot written to `<state>/daemon/slack-status.json`
 /// and printed by `cc-moss slack status --json`.
 ///
@@ -72,6 +76,12 @@ pub struct SlackStatus {
     /// Number of active Step-Up approvals waiting for Owner confirmation.
     #[serde(default)]
     pub pending_step_up_count: usize,
+    /// PID of the daemon process owning the active Socket Mode connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+    /// Unix epoch milliseconds when this status snapshot was last written or refreshed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 impl Default for SlackStatus {
@@ -94,6 +104,8 @@ impl Default for SlackStatus {
             file_scopes_ready: false,
             pending_skill_proposals: 0,
             pending_step_up_count: 0,
+            daemon_pid: None,
+            updated_at_ms: None,
         }
     }
 }
@@ -121,7 +133,36 @@ impl SlackStatus {
             file_scopes_ready: self.file_scopes_ready,
             pending_skill_proposals: self.pending_skill_proposals,
             pending_step_up_count: self.pending_step_up_count,
+            daemon_pid: self.daemon_pid.filter(|&pid| pid > 0),
+            updated_at_ms: self.updated_at_ms.filter(|&ts| ts > 0),
         }
+    }
+
+    /// Reconcile `connected` against recorded `daemon_pid` liveness and
+    /// `updated_at_ms` freshness so crashed or stalled bridges never falsely
+    /// report `connected: true`.
+    pub fn with_liveness_checked(mut self, now_ms: i64) -> Self {
+        if !self.connected {
+            return self;
+        }
+        if let Some(pid) = self.daemon_pid {
+            if pid == 0 || !crate::proc::is_alive(pid, None) {
+                self.connected = false;
+                if self.last_error.is_none() {
+                    self.last_error = Some("Slack bridge daemon is not running".into());
+                }
+                return self;
+            }
+        }
+        if let Some(ts) = self.updated_at_ms {
+            if now_ms.saturating_sub(ts) > STATUS_FRESHNESS_MS {
+                self.connected = false;
+                if self.last_error.is_none() {
+                    self.last_error = Some("Slack bridge status heartbeat is stale".into());
+                }
+            }
+        }
+        self
     }
 }
 
@@ -422,10 +463,19 @@ pub fn status_path(state: &Path) -> PathBuf {
         .join("slack-status.json")
 }
 
-/// Read the saved non-secret Slack status snapshot, if present and valid.
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Read the saved non-secret Slack status snapshot, if present and valid,
+/// verifying recorded `daemon_pid` liveness and `updated_at_ms` freshness.
 pub fn read_status(state: &Path) -> Option<SlackStatus> {
     let text = std::fs::read_to_string(status_path(state)).ok()?;
-    serde_json::from_str(&text).ok()
+    let status: SlackStatus = serde_json::from_str(&text).ok()?;
+    Some(status.with_liveness_checked(now_epoch_ms()))
 }
 
 /// Atomically persist the sanitized Slack status snapshot with 0600 permissions.
@@ -434,7 +484,10 @@ pub fn write_status(state: &Path, status: &SlackStatus) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         crate::store_dir::ensure_private_dir(dir)?;
     }
-    let clean = status.sanitized();
+    let mut clean = status.sanitized();
+    if clean.updated_at_ms.is_none() {
+        clean.updated_at_ms = Some(now_epoch_ms());
+    }
     let mut text = serde_json::to_string_pretty(&clean).map_err(io::Error::other)?;
     text.push('\n');
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
@@ -648,5 +701,54 @@ mod tests {
         symlink(&decoy, sym_state.join("daemon/avatars")).unwrap();
         assert!(save_user_avatar(&sym_state, "U0123456789", "png", b"\x89PNG").is_err());
         assert!(find_cached_user_avatar(&sym_state, "U0123456789").is_none());
+    }
+
+    #[test]
+    fn status_liveness_rejects_dead_pid_and_stale_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_epoch_ms();
+
+        // Live PID + fresh timestamp stays connected.
+        let live = SlackStatus {
+            connected: true,
+            daemon_pid: Some(std::process::id()),
+            updated_at_ms: Some(now),
+            ..SlackStatus::default()
+        };
+        write_status(dir.path(), &live).unwrap();
+        let read_live = read_status(dir.path()).unwrap();
+        assert!(read_live.connected);
+        assert_eq!(read_live.daemon_pid, Some(std::process::id()));
+        assert!(read_live.updated_at_ms.is_some());
+
+        // Dead PID must flip connected -> false.
+        let dead = SlackStatus {
+            connected: true,
+            daemon_pid: Some(u32::MAX / 2),
+            updated_at_ms: Some(now),
+            ..SlackStatus::default()
+        };
+        write_status(dir.path(), &dead).unwrap();
+        let read_dead = read_status(dir.path()).unwrap();
+        assert!(
+            !read_dead.connected,
+            "dead daemon PID must not report connected"
+        );
+        assert!(read_dead.last_error.is_some());
+
+        // Stale timestamp (> STATUS_FRESHNESS_MS) must flip connected -> false.
+        let stale = SlackStatus {
+            connected: true,
+            daemon_pid: Some(std::process::id()),
+            updated_at_ms: Some(now - STATUS_FRESHNESS_MS - 10_000),
+            ..SlackStatus::default()
+        };
+        write_status(dir.path(), &stale).unwrap();
+        let read_stale = read_status(dir.path()).unwrap();
+        assert!(
+            !read_stale.connected,
+            "stale updated_at_ms must not report connected"
+        );
+        assert!(read_stale.last_error.is_some());
     }
 }

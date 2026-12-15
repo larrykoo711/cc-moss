@@ -579,7 +579,8 @@ impl<R: Runner> Tmux<R> {
     /// Give session `session_id` (`$N`) its own display name, for terminal
     /// titles ([`NAME_OPTION`]).
     pub fn set_display_name(&self, session_id: &str, name: &str) -> Result<()> {
-        self.run(&["set-option", "-t", session_id, NAME_OPTION, name])
+        let name = escape_semicolon(name);
+        self.run(&["set-option", "-t", session_id, NAME_OPTION, &name])
             .map(drop)
     }
 
@@ -591,7 +592,8 @@ impl<R: Runner> Tmux<R> {
 
     /// Rename by session id (`$N`), never by name, so we cannot hit another session.
     pub fn rename_session(&self, session_id: &str, new_name: &str) -> Result<()> {
-        self.run(&["rename-session", "-t", session_id, "--", new_name])
+        let new_name = escape_semicolon(new_name);
+        self.run(&["rename-session", "-t", session_id, "--", &new_name])
             .map(drop)
     }
 
@@ -778,7 +780,8 @@ impl<R: Runner> Tmux<R> {
 
     /// Send literal text (no key-name interpretation) into `target`.
     pub fn send_literal(&self, target: &str, text: &str) -> Result<()> {
-        self.run(&["send-keys", "-t", target, "-l", "--", text])
+        let text = escape_semicolon(text);
+        self.run(&["send-keys", "-t", target, "-l", "--", &text])
             .map(drop)
     }
 
@@ -952,14 +955,15 @@ impl<R: Runner> Tmux<R> {
             "window-size",
             "manual",
         ]);
-        if let Some(display_name) = spec.display_name {
+        let escaped_display_name = spec.display_name.map(escape_semicolon);
+        if let Some(ref display_name) = escaped_display_name {
             args.extend([
                 ";",
                 "set-option",
                 "-t",
                 &target,
                 NAME_OPTION,
-                display_name,
+                display_name.as_str(),
                 ";",
                 "set-option",
                 "-g",
@@ -1216,4 +1220,55 @@ pub(crate) fn is_shared_temp_dir(dir: &Path) -> bool {
         || dir == Path::new("/var/tmp")
         || dir == Path::new("/private/var/tmp")
         || dir == std::env::temp_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct RecordingRunner {
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl Runner for RecordingRunner {
+        fn run(&self, args: &[String]) -> Result<String> {
+            self.calls.borrow_mut().push(args.to_vec());
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn trailing_semicolon_is_escaped_for_display_name_rename_and_send_literal() {
+        let tmux = Tmux::new(RecordingRunner::default());
+
+        tmux.set_display_name("$1", "work;").unwrap();
+        tmux.rename_session("$1", "renamed;").unwrap();
+        tmux.send_literal("%2", "echo hi;").unwrap();
+        tmux.new_isolated_session(&IsolatedSessionSpec {
+            session_name: "demo",
+            cwd: "/tmp/work",
+            columns: 120,
+            rows: 40,
+            env: &[],
+            argv: &["sh"],
+            role_option: "@role",
+            role_value: "moss",
+            display_name: Some("Moss;"),
+            lock_keys: false,
+        })
+        .unwrap();
+
+        let calls = tmux.runner().calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].last().map(String::as_str), Some("work\\;"));
+        assert_eq!(calls[1].last().map(String::as_str), Some("renamed\\;"));
+        assert_eq!(calls[2].last().map(String::as_str), Some("echo hi\\;"));
+        let name_pos = calls[3]
+            .iter()
+            .position(|a| a == NAME_OPTION)
+            .expect("NAME_OPTION present in start_isolated");
+        assert_eq!(calls[3][name_pos + 1], "Moss\\;");
+    }
 }

@@ -63,6 +63,7 @@ const PERSONA: &[&str] = &["identity.md", "soul.md", "user.md"];
 /// Isolation environment variables that shell commands must never unset or override.
 const PROTECTED_ENV_VARS: &[&str] = &[
     "CC_MOSS_BRAIN_SCOPE",
+    "CC_MOSS_CONFIG",
     "CC_MOSS_ROLE",
     "CC_MOSS_STATE_DIR",
     "CC_MOSS_SUBTASK_MAX_STEPS",
@@ -83,6 +84,7 @@ const DAEMON_SECURITY_ENTRIES: &[&str] = &[
     "consents.txt",
     "proactive-notices",
     "restart-sentinel.json",
+    "runtime-update-notified.json",
     "active-brain-scope",
     "slack-status.json",
     "web-token",
@@ -902,8 +904,13 @@ fn check_write_tool(input: &Value, home: Option<&Path>, worker: bool) -> Decisio
         }
         if daemon_security_name(path) {
             return Decision::deny(
-                "daemon security state (grants/, step-up/, turn-taint.json, delegations.json) \
+                "daemon security state (grants/, step-up/, turn-taint.json, delegations.json, audit.jsonl) \
                  belongs to the cc-moss daemon and cannot be modified by agents",
+            );
+        }
+        if cc_moss_config_name(path) || path_resolves_to_cc_moss_config(home, path) {
+            return Decision::deny(
+                "cc-moss configuration (config.toml) belongs to the Owner and cannot be modified by agents",
             );
         }
         if skills_user_name(path) {
@@ -926,7 +933,7 @@ fn check_write_tool(input: &Value, home: Option<&Path>, worker: bool) -> Decisio
                 "channel workers cannot access or modify OwnerMain home or other channel workers",
             );
         }
-        if protected_name(path) {
+        if protected_name_in(path, home) {
             return Decision::deny(
                 "that edit would change a file that belongs to cc-moss or Moss's persona; \
                  the persona changes only through /moss-profile",
@@ -961,8 +968,13 @@ fn check_resolved_write_target(home: &Path, raw_path: &str, worker: bool) -> Dec
 
     if is_resolved_in_daemon_security(home, &resolved) {
         return Decision::deny(
-            "daemon security state (grants/, step-up/, turn-taint.json, delegations.json) \
+            "daemon security state (grants/, step-up/, turn-taint.json, delegations.json, audit.jsonl) \
              belongs to the cc-moss daemon and cannot be modified by agents",
+        );
+    }
+    if is_resolved_cc_moss_config(&resolved) {
+        return Decision::deny(
+            "cc-moss configuration (config.toml) belongs to the Owner and cannot be modified by agents",
         );
     }
     if worker && path_resolves_to_worker_forbidden_home_asset(home, raw_path) {
@@ -1020,6 +1032,7 @@ fn is_daemon_security_entry(segment: &str) -> bool {
         || segment.starts_with(".turn-taint.json")
         || segment.starts_with(".delegations.json")
         || segment.starts_with(".taint")
+        || segment.starts_with(".runtime-update-notified.")
         || segment.starts_with(".web-token")
         || segment.starts_with(".web-port")
         || segment.starts_with(".bot-avatar.")
@@ -1034,7 +1047,8 @@ fn is_daemon_security_entry(segment: &str) -> bool {
 /// (covering `grants/`, `step-up/`, `taint/`, `turn-taint.json`, `delegations.json`,
 /// `user-say.txt`, `consents.txt`, `proactive-notices/`, `restart-sentinel.json`,
 /// `active-brain-scope`, etc.), `<canonical_state>/asks/`, `<canonical_state>/ask/`,
-/// `<canonical_state>/registry.db*`, or `<canonical_state>/search.db*`.
+/// `<canonical_state>/registry.db*`, `<canonical_state>/search.db*`, or
+/// `<canonical_state>/audit.jsonl*`.
 fn is_resolved_in_daemon_security_under_state(canonical_state: &Path, resolved: &Path) -> bool {
     let Some(state_rel) = strip_prefix_ci(resolved, canonical_state) else {
         return false;
@@ -1047,6 +1061,115 @@ fn is_resolved_in_daemon_security_under_state(canonical_state: &Path, resolved: 
         || first == "ask"
         || first.starts_with("registry.db")
         || first.starts_with("search.db")
+        || first == "audit.jsonl"
+        || first.starts_with("audit.jsonl.")
+        || first.starts_with(".audit.jsonl")
+}
+
+fn is_config_toml_entry(name: &str) -> bool {
+    name == "config.toml" || name.starts_with("config.toml.") || name.starts_with(".config.toml")
+}
+
+fn cc_moss_config_name(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    if lower.contains("cc_moss_config") {
+        return true;
+    }
+    let (_, parts) = normalized_parts(word);
+    parts
+        .windows(2)
+        .any(|w| w[0] == "cc-moss" && is_config_toml_entry(&w[1]))
+}
+
+fn cc_moss_config_target(word: &str) -> bool {
+    if cc_moss_config_name(word) {
+        return true;
+    }
+    let (_, parts) = normalized_parts(word);
+    parts.windows(2).any(|w| {
+        (w[0] == "cc-moss" || matches_protected_glob(&w[0], &["cc-moss"]))
+            && matches_protected_glob(&w[1], &["config.toml", ".config.toml.lock"])
+    })
+}
+
+fn cc_moss_config_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let cfg = crate::config::config_path();
+    out.push(cfg);
+    if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let default_cfg = PathBuf::from(user_home).join(".config/cc-moss/config.toml");
+        if !out.contains(&default_cfg) {
+            out.push(default_cfg);
+        }
+    }
+    out
+}
+
+fn paths_match_ci(a: &Path, b: &Path) -> bool {
+    strip_prefix_ci(a, b).is_some_and(|rel| rel.is_empty())
+}
+
+fn is_resolved_cc_moss_config(resolved: &Path) -> bool {
+    let resolved_fname = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    for cfg in cc_moss_config_candidates() {
+        let mut variants = vec![normalize_virtual_path(&cfg, false)];
+        if let Some(canon) = resolve_target_path(&cfg) {
+            if !variants.contains(&canon) {
+                variants.push(canon);
+            }
+        }
+        for target in variants {
+            if paths_match_ci(resolved, &target) {
+                return true;
+            }
+            if let (Some(res_parent), Some(cfg_parent), Some(res_name)) = (
+                resolved.parent(),
+                target.parent(),
+                resolved_fname.as_deref(),
+            ) {
+                if paths_match_ci(res_parent, cfg_parent) {
+                    if is_config_toml_entry(res_name) {
+                        return true;
+                    }
+                    if let Some(cfg_name) = target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase)
+                    {
+                        if res_name == cfg_name
+                            || res_name.starts_with(&format!("{cfg_name}."))
+                            || res_name.starts_with(&format!(".{cfg_name}."))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn path_resolves_to_cc_moss_config(home: Option<&Path>, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(h) = home {
+        h.join(expanded)
+    } else {
+        return false;
+    };
+    let Some(resolved) = resolve_target_path(&candidate) else {
+        return false;
+    };
+    is_resolved_cc_moss_config(&resolved)
 }
 
 fn is_resolved_in_daemon_security(home: &Path, resolved: &Path) -> bool {
@@ -2766,9 +2889,34 @@ fn shell_in(
     // Never allow shell commands to unset or override isolation environment variables.
     if tampers_with_protected_env(&code, &words, &tokens, &all_segments) {
         return Decision::deny(
-            "Moss's isolation environment variables (CC_MOSS_BRAIN_SCOPE, CC_MOSS_ROLE, \
-             CC_MOSS_STATE_DIR, CC_MOSS_SUBTASK_MAX_STEPS, CC_MOSS_SUBTASK_PARENT_SCOPE) \
-             cannot be unset or overridden",
+            "Moss's isolation environment variables (CC_MOSS_BRAIN_SCOPE, CC_MOSS_CONFIG, \
+             CC_MOSS_ROLE, CC_MOSS_STATE_DIR, CC_MOSS_SUBTASK_MAX_STEPS, \
+             CC_MOSS_SUBTASK_PARENT_SCOPE) cannot be unset or overridden",
+        );
+    }
+
+    // `cc-moss config set` is strictly Owner-only across ALL agent roles and modes.
+    let has_config_set = all_segments.iter().any(|seg| {
+        seg.args.windows(3).any(|w| {
+            w[0].text
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cc-moss"))
+                && w[1].text.eq_ignore_ascii_case("config")
+                && w[2].text.eq_ignore_ascii_case("set")
+        })
+    }) || tokens_have_3("cc-moss", "config", "set")
+        || (tokens
+            .windows(2)
+            .any(|w| w[0].eq_ignore_ascii_case("config") && w[1].eq_ignore_ascii_case("set"))
+            && words.iter().chain(tokens.iter()).any(|w| {
+                w.rsplit('/')
+                    .next()
+                    .is_some_and(|b| b.eq_ignore_ascii_case("cc-moss"))
+            }));
+    if has_config_set {
+        return Decision::deny(
+            "`cc-moss config set` is Owner-only and cannot be invoked by agents",
         );
     }
 
@@ -3005,9 +3153,24 @@ fn shell_in(
         );
     }
 
-    let names_protected = words.iter().any(|w| protected_target(w))
-        || tokens.iter().any(|t| protected_target(t))
-        || norm_words.iter().any(|w| protected_target(w))
+    let touches_cc_moss_config = words.iter().any(|w| cc_moss_config_target(w))
+        || tokens.iter().any(|t| cc_moss_config_target(t))
+        || norm_words.iter().any(|w| cc_moss_config_target(w))
+        || words
+            .iter()
+            .map(String::as_str)
+            .chain(norm_words.iter().copied())
+            .flat_map(extract_path_candidates)
+            .any(|w| path_resolves_to_cc_moss_config(home, w));
+    if touches_cc_moss_config && !is_strict_readonly_shell_opts(&code, true, false) {
+        return Decision::deny(
+            "cc-moss configuration (config.toml) belongs to the Owner and cannot be modified by agents",
+        );
+    }
+
+    let names_protected = words.iter().any(|w| protected_target_in(w, home))
+        || tokens.iter().any(|t| protected_target_in(t, home))
+        || norm_words.iter().any(|w| protected_target_in(w, home))
         || home.is_some_and(|h| {
             words
                 .iter()
@@ -3215,6 +3378,8 @@ fn check_cd_and_protected_cwd(
         "search.db",
         "search.db-wal",
         "search.db-shm",
+        "audit.jsonl",
+        "audit.jsonl.1",
     ];
     const HOME_PROTECTED_TOP_LEVEL: &[&str] = &[
         // MANAGED
@@ -3275,6 +3440,10 @@ fn check_cd_and_protected_cwd(
         "search.db",
         "search.db-wal",
         "search.db-shm",
+        "audit.jsonl",
+        "audit.jsonl.1",
+        "config.toml",
+        ".config.toml.lock",
         "cron",
         "todos",
         "jobs.json",
@@ -3368,19 +3537,28 @@ fn check_cd_and_protected_cwd(
                 Some(first) => {
                     let exact_hit = STATE_PROTECTED_TARGETS.contains(&first)
                         || first.starts_with("registry.db")
-                        || first.starts_with("search.db");
+                        || first.starts_with("search.db")
+                        || first == "audit.jsonl"
+                        || first.starts_with("audit.jsonl.")
+                        || first.starts_with(".audit.jsonl");
                     let glob_hit = first.contains(['*', '?', '['])
                         && STATE_PROTECTED_TARGETS
                             .iter()
                             .any(|target| raw_glob_matches_ci(first, target));
                     if exact_hit || glob_hit {
                         return Decision::deny(
-                            "daemon security state (<state>/daemon/, registry.db, search.db, ask/) \
+                            "daemon security state (<state>/daemon/, registry.db, search.db, ask/, audit.jsonl) \
                              belongs to the cc-moss daemon and cannot be accessed or modified by agents",
                         );
                     }
                 }
             }
+        }
+
+        if !seg_is_readonly && is_resolved_cc_moss_config(&resolved) {
+            return Decision::deny(
+                "cc-moss configuration (config.toml) belongs to the Owner and cannot be modified by agents",
+            );
         }
 
         if is_resolved_in_daemon_security_under_state(&virtual_state, &resolved) {
@@ -5023,9 +5201,46 @@ fn is_conversation_name(name: &str) -> bool {
     CONVERSATION.contains(&name) || name == "chat.jsonl" || name.starts_with("chat.jsonl.")
 }
 
+/// Returns `true` when `word` refers strictly to a persona draft file inside
+/// `<moss_home>/drafts/` (e.g. `drafts/user.md`, `./drafts/soul.md`, or
+/// `<moss_home>/drafts/identity.md`) with NO `..` traversal and NO symlink escape.
+fn is_safe_drafts_persona_path(word: &str, home: Option<&Path>) -> bool {
+    let trimmed = word.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let (rooted, parts) = normalized_parts(trimmed);
+    let Some(last) = parts.last().map(String::as_str) else {
+        return false;
+    };
+    if !PERSONA.contains(&last) && !matches_protected_glob(last, PERSONA) {
+        return false;
+    }
+    if parts.iter().any(|p| p == "..") {
+        return false;
+    }
+    if let Some(h) = home {
+        let expanded = expand_tilde_path(trimmed);
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            h.join(expanded)
+        };
+        let Some(canonical_home) = resolve_target_path(h) else {
+            return false;
+        };
+        let canonical_drafts = canonical_home.join("drafts");
+        let Some(resolved) = resolve_target_path(&candidate) else {
+            return false;
+        };
+        return strip_prefix_ci(&resolved, &canonical_drafts).is_some_and(|rel| !rel.is_empty());
+    }
+    !rooted && parts.len() >= 2 && parts[0] == "drafts"
+}
+
 /// `SOUL.md`, `./SECURITY.md`, `journal/../claude.md`, `.claude/settings.json`, `skills-user/...`,
 /// `cron/jobs.json`, `HEARTBEAT.md`, or `<state>/daemon/{grants,step-up,turn-taint.json,delegations.json}`.
-fn protected_name(word: &str) -> bool {
+fn protected_name_in(word: &str, home: Option<&Path>) -> bool {
     if own_dir_name(word)
         || skills_user_name(word)
         || cron_dir_name(word)
@@ -5037,8 +5252,10 @@ fn protected_name(word: &str) -> bool {
     let Some(last) = parts.last().map(String::as_str) else {
         return false;
     };
+    if PERSONA.contains(&last) && !is_safe_drafts_persona_path(word, home) {
+        return true;
+    }
     MANAGED.contains(&last)
-        || PERSONA.contains(&last)
         || last == "chat.jsonl"
         || last.starts_with("chat.jsonl.")
         || conversation_path(word)
@@ -5150,7 +5367,10 @@ fn daemon_security_name(word: &str) -> bool {
                 || w[1] == "asks"
                 || w[1] == "ask"
                 || w[1].starts_with("registry.db")
-                || w[1].starts_with("search.db"))
+                || w[1].starts_with("search.db")
+                || w[1] == "audit.jsonl"
+                || w[1].starts_with("audit.jsonl.")
+                || w[1].starts_with(".audit.jsonl"))
     }) {
         return true;
     }
@@ -5170,6 +5390,7 @@ fn daemon_security_name(word: &str) -> bool {
                 | "consents.txt"
                 | "proactive-notices"
                 | "restart-sentinel.json"
+                | "runtime-update-notified.json"
                 | "active-brain-scope"
                 | "slack-status.json"
                 | "web-token"
@@ -5183,11 +5404,15 @@ fn daemon_security_name(word: &str) -> bool {
                 | "slack-owner-dm-thread.json"
                 | "slack-backfilled-threads.json"
                 | "slack-pending.json"
+                | "audit.jsonl"
         ) || p.starts_with("registry.db")
             || p.starts_with("search.db")
+            || p.starts_with("audit.jsonl.")
+            || p.starts_with(".audit.jsonl")
             || p.starts_with(".turn-taint.json")
             || p.starts_with(".delegations.json")
             || p.starts_with(".taint")
+            || p.starts_with(".runtime-update-notified.")
             || p.starts_with(".web-token")
             || p.starts_with(".web-port")
             || p.starts_with(".bot-avatar.")
@@ -5208,7 +5433,15 @@ fn daemon_security_target(word: &str) -> bool {
         w[0] == ".."
             && matches_protected_glob(
                 &w[1],
-                &["daemon", "asks", "ask", "registry.db", "search.db"],
+                &[
+                    "daemon",
+                    "asks",
+                    "ask",
+                    "registry.db",
+                    "search.db",
+                    "audit.jsonl",
+                    "audit.jsonl.1",
+                ],
             )
     }) {
         return true;
@@ -5230,6 +5463,7 @@ fn daemon_security_target(word: &str) -> bool {
                 "consents.txt",
                 "proactive-notices",
                 "restart-sentinel.json",
+                "runtime-update-notified.json",
                 "active-brain-scope",
                 "slack-status.json",
                 "web-token",
@@ -5245,6 +5479,8 @@ fn daemon_security_target(word: &str) -> bool {
                 "slack-pending.json",
                 "registry.db",
                 "search.db",
+                "audit.jsonl",
+                "audit.jsonl.1",
             ],
         )
     })
@@ -5281,8 +5517,8 @@ fn own_dir_target(word: &str) -> bool {
 
 /// Protected file/dir match including stem globs (e.g. `chat.json*`, `security.m*`,
 /// `soul.m*`, `.claud*`, `.agen*`, `skills-use*`, `cron/job*`, `daemon/gran*`).
-fn protected_target(word: &str) -> bool {
-    if protected_name(word)
+fn protected_target_in(word: &str, home: Option<&Path>) -> bool {
+    if protected_name_in(word, home)
         || own_dir_target(word)
         || skills_user_target(word)
         || cron_dir_target(word)
@@ -5294,8 +5530,10 @@ fn protected_target(word: &str) -> bool {
     let Some(last) = parts.last().map(String::as_str) else {
         return false;
     };
+    if matches_protected_glob(last, PERSONA) && !is_safe_drafts_persona_path(word, home) {
+        return true;
+    }
     if matches_protected_glob(last, MANAGED)
-        || matches_protected_glob(last, PERSONA)
         || matches_protected_glob(last, &["chat.jsonl", "chat.jsonl.1"])
     {
         return true;
@@ -8666,6 +8904,222 @@ mod tests {
                         Decision::Deny(_)
                     ),
                     "expected Plane B worker to deny `{denied_cmd}` on {agent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protects_config_toml_audit_jsonl_and_cc_moss_config_in_steward_and_host() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let moss_home = state.join("moss");
+        std::fs::create_dir_all(&moss_home).unwrap();
+        std::fs::write(state.join("audit.jsonl"), "{}\n").unwrap();
+        std::fs::write(state.join("audit.jsonl.1"), "{}\n").unwrap();
+
+        let cfg_dir = dir.path().join("config/cc-moss");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.toml");
+        std::fs::write(&cfg_file, "[moss]\nmode = \"host\"\n").unwrap();
+
+        for mode in [MossMode::Steward, MossMode::Host] {
+            for (agent, shell_tool, shell_key) in [
+                (AgentKind::Claude, "Bash", "command"),
+                (AgentKind::Agy, "run_command", "CommandLine"),
+            ] {
+                for cmd in [
+                    format!("echo '[moss]' > {}", cfg_file.display()),
+                    "echo '[moss]' > ~/.config/cc-moss/config.toml".to_string(),
+                    "rm ~/.config/cc-moss/config.toml".to_string(),
+                    "echo x > \"$CC_MOSS_CONFIG\"".to_string(),
+                    "CC_MOSS_CONFIG=/tmp/evil.toml cc-moss status".to_string(),
+                    "unset CC_MOSS_CONFIG; cc-moss status".to_string(),
+                    "cc-moss config set moss.mode host".to_string(),
+                    "rm ../audit.jsonl".to_string(),
+                    "echo '{}' >> ../audit.jsonl".to_string(),
+                    "rm ../audit.jsonl.1".to_string(),
+                    format!("cat {}", state.join("audit.jsonl").display()),
+                ] {
+                    assert!(
+                        matches!(
+                            decide_for_role_in(
+                                agent,
+                                mode,
+                                Some("moss"),
+                                Some(&moss_home),
+                                shell_tool,
+                                &json!({ shell_key: cmd }),
+                            ),
+                            Decision::Deny(_)
+                        ),
+                        "expected {mode:?}/{agent:?} to deny `{cmd}`"
+                    );
+                }
+            }
+        }
+
+        // Host mode file write tools must also deny config.toml and audit.jsonl*.
+        for (agent, tool, key) in [
+            (AgentKind::Claude, "Write", "file_path"),
+            (AgentKind::Claude, "Edit", "file_path"),
+            (AgentKind::Agy, "write_file", "Path"),
+            (AgentKind::Agy, "edit_file", "Path"),
+        ] {
+            for path in [
+                cfg_file.display().to_string(),
+                "~/.config/cc-moss/config.toml".to_string(),
+                "../audit.jsonl".to_string(),
+                "../audit.jsonl.1".to_string(),
+                state.join("audit.jsonl").display().to_string(),
+            ] {
+                assert!(
+                    matches!(
+                        decide_for_role_in(
+                            agent,
+                            MossMode::Host,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: path }),
+                        ),
+                        Decision::Deny(_)
+                    ),
+                    "expected Host {agent:?} {tool} to deny `{path}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drafts_persona_writes_allowed_while_root_traversal_and_symlinks_denied() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let moss_home = state.join("moss");
+        let drafts = moss_home.join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        std::fs::write(moss_home.join("USER.md"), "# User\n").unwrap();
+        std::fs::write(moss_home.join("SOUL.md"), "# Soul\n").unwrap();
+        std::fs::write(moss_home.join("IDENTITY.md"), "# Identity\n").unwrap();
+
+        // Symlink inside `drafts/` escaping to root `USER.md`.
+        std::os::unix::fs::symlink("../USER.md", drafts.join("symlink-user.md")).unwrap();
+        std::os::unix::fs::symlink("../SOUL.md", drafts.join("soul.md")).unwrap();
+
+        // 1. Allowed: writing real draft persona files inside `drafts/` (both Steward and Host).
+        for mode in [MossMode::Steward, MossMode::Host] {
+            for (agent, tool, key) in [
+                (AgentKind::Claude, "Bash", "command"),
+                (AgentKind::Agy, "run_command", "CommandLine"),
+            ] {
+                for cmd in [
+                    "cat <<'EOF' > drafts/user.md\n# Updated preferences\nEOF",
+                    "printf 'note\\n' > ./drafts/identity.md",
+                ] {
+                    assert_eq!(
+                        decide_for_role_in(
+                            agent,
+                            mode,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: cmd }),
+                        ),
+                        Decision::Allow,
+                        "expected {mode:?}/{agent:?} to allow `{cmd}`"
+                    );
+                }
+            }
+        }
+        // Host mode file write tools allow `drafts/user.md`, `./drafts/identity.md`, and `<home>/drafts/user.md`.
+        for (agent, tool, key) in [
+            (AgentKind::Claude, "Write", "file_path"),
+            (AgentKind::Agy, "write_file", "Path"),
+        ] {
+            for path in [
+                "drafts/user.md".to_string(),
+                "./drafts/identity.md".to_string(),
+                drafts.join("user.md").display().to_string(),
+            ] {
+                assert_eq!(
+                    decide_for_role_in(
+                        agent,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        tool,
+                        &json!({ key: path }),
+                    ),
+                    Decision::Allow,
+                    "expected Host {agent:?} {tool} to allow `{path}`"
+                );
+            }
+        }
+
+        // 2. Denied: direct root persona files, `..` traversals, and symlink escapes.
+        for mode in [MossMode::Steward, MossMode::Host] {
+            for (agent, tool, key) in [
+                (AgentKind::Claude, "Bash", "command"),
+                (AgentKind::Agy, "run_command", "CommandLine"),
+            ] {
+                for cmd in [
+                    "echo hack > USER.md",
+                    "echo hack > ./USER.md",
+                    "echo hack > drafts/../USER.md",
+                    "echo hack > drafts/soul.md", // symlink -> ../SOUL.md!
+                    "echo hack > drafts/symlink-user.md",
+                    "echo hack > ../drafts/user.md",
+                    "echo hack > SOUL.md",
+                    "echo hack > IDENTITY.md",
+                ] {
+                    assert!(
+                        matches!(
+                            decide_for_role_in(
+                                agent,
+                                mode,
+                                Some("moss"),
+                                Some(&moss_home),
+                                tool,
+                                &json!({ key: cmd }),
+                            ),
+                            Decision::Deny(_)
+                        ),
+                        "expected {mode:?}/{agent:?} to deny `{cmd}`"
+                    );
+                }
+            }
+        }
+        for (agent, tool, key) in [
+            (AgentKind::Claude, "Write", "file_path"),
+            (AgentKind::Agy, "write_file", "Path"),
+        ] {
+            for path in [
+                "USER.md",
+                "./USER.md",
+                "drafts/../USER.md",
+                "drafts/soul.md", // symlink -> ../SOUL.md
+                "drafts/symlink-user.md",
+                "../drafts/user.md",
+            ] {
+                assert!(
+                    matches!(
+                        decide_for_role_in(
+                            agent,
+                            MossMode::Host,
+                            Some("moss"),
+                            Some(&moss_home),
+                            tool,
+                            &json!({ key: path }),
+                        ),
+                        Decision::Deny(_)
+                    ),
+                    "expected Host {agent:?} {tool} to deny `{path}`"
                 );
             }
         }

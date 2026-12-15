@@ -105,11 +105,32 @@ impl MockSlackHttp {
                                 "members": [],
                                 "response_metadata": { "next_cursor": "" }
                             }),
+                            "/conversations.list" => json!({
+                                "ok": true,
+                                "channels": [{
+                                    "id": CHAN_ALPHA_ID,
+                                    "name": "ops",
+                                    "is_channel": true,
+                                    "is_private": false,
+                                    "is_member": true,
+                                    "is_archived": false,
+                                    "num_members": 2,
+                                    "topic": { "value": "" },
+                                    "purpose": { "value": "" }
+                                }],
+                                "response_metadata": { "next_cursor": "" }
+                            }),
+                            "/conversations.members" => json!({
+                                "ok": true,
+                                "members": [BOT_USER_ID, OWNER_ID],
+                                "response_metadata": { "next_cursor": "" }
+                            }),
                             "/conversations.info" => json!({
                                 "ok": true,
                                 "channel": {
                                     "id": CHAN_ALPHA_ID,
                                     "name": "ops",
+                                    "is_member": true,
                                     "topic": { "value": "" },
                                     "purpose": { "value": "" }
                                 }

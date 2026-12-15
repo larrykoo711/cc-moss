@@ -10,6 +10,7 @@
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,9 @@ const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 /// Short socket poll slice so shutdown & `on_idle` ticks stay responsive.
 const POLL_SLICE: Duration = Duration::from_millis(250);
+/// Bounded frame queue capacity between the dedicated WS reader/ACK thread
+/// and the worker loop so heavy business logic never stalls Slack's <3s ACK SLA.
+const FRAME_QUEUE_CAPACITY: usize = 128;
 
 /// Parsed Slack Socket Mode envelope frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -405,9 +409,41 @@ fn connect_socket_with_timeouts(
     Ok(socket)
 }
 
+struct ReaderThreadGuard {
+    reader_stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<SessionExit>>,
+}
+
+impl ReaderThreadGuard {
+    fn stop_and_join(&mut self) -> SessionExit {
+        self.reader_stop.store(true, Ordering::SeqCst);
+        self.join_only()
+    }
+
+    fn join_only(&mut self) -> SessionExit {
+        match self.handle.take() {
+            Some(h) => match h.join() {
+                Ok(exit) => exit,
+                Err(_) => SessionExit::Closed("websocket reader thread panicked".into()),
+            },
+            None => SessionExit::Stopped,
+        }
+    }
+}
+
+impl Drop for ReaderThreadGuard {
+    fn drop(&mut self) {
+        self.reader_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Connect to a Socket Mode URL (`wss://...` or `ws://127.0.0.1:...` in tests),
-/// immediately ACK every envelope frame, and invoke `on_event` on frames and
-/// periodic idle ticks while enforcing `watchdog_timeout` and clean `stop` shutdown.
+/// spawn a dedicated lightweight WS reader/ACK thread that immediately ACKs every
+/// envelope frame and handles Ping/Pong without ever waiting on business logic,
+/// and forward parsed frames over a bounded `sync_channel` to the caller's worker loop.
 pub fn run_socket_session<F>(
     url: &str,
     stop: &Arc<AtomicBool>,
@@ -422,70 +458,144 @@ where
     let mut socket = connect_socket_with_timeouts(url, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT)?;
     configure_read_timeout(socket.get_ref(), POLL_SLICE);
 
-    let mut last_activity = Instant::now();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            let _ = socket.close(None);
-            return Ok(SessionExit::Stopped);
-        }
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                last_activity = Instant::now();
-                match parse_frame(&text) {
-                    Ok(frame) => {
-                        // ACK IMMEDIATELY before running any business logic!
-                        if let Some(env_id) = frame.envelope_id() {
-                            let ack = build_ack(env_id);
-                            if let Err(e) = socket.send(Message::Text(ack)) {
-                                return Ok(SessionExit::Closed(format!("send ack failed: {e}")));
+    let (tx, rx) = mpsc::sync_channel::<SocketFrame>(FRAME_QUEUE_CAPACITY);
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let reader_stop_bg = Arc::clone(&reader_stop);
+    let stop_bg = Arc::clone(stop);
+
+    let handle = std::thread::Builder::new()
+        .name("cc-moss-slack-ws".into())
+        .spawn(move || {
+            let mut last_activity = Instant::now();
+            loop {
+                if stop_bg.load(Ordering::Relaxed) || reader_stop_bg.load(Ordering::Relaxed) {
+                    let _ = socket.close(None);
+                    return SessionExit::Stopped;
+                }
+                match socket.read() {
+                    Ok(Message::Text(text)) => {
+                        last_activity = Instant::now();
+                        match parse_frame(&text) {
+                            Ok(frame) => {
+                                // ACK IMMEDIATELY before forwarding to the worker queue
+                                // so Slack's 3-second ACK SLA is never blocked by worker I/O.
+                                if let Some(env_id) = frame.envelope_id() {
+                                    let ack = build_ack(env_id);
+                                    if let Err(e) = socket.send(Message::Text(ack)) {
+                                        return SessionExit::Closed(format!(
+                                            "send ack failed: {e}"
+                                        ));
+                                    }
+                                }
+                                if let SocketFrame::Disconnect { reason } = frame {
+                                    let _ = socket.close(None);
+                                    return SessionExit::Disconnect(reason);
+                                }
+                                let mut pending = Some(frame);
+                                while let Some(f) = pending.take() {
+                                    if stop_bg.load(Ordering::Relaxed)
+                                        || reader_stop_bg.load(Ordering::Relaxed)
+                                    {
+                                        let _ = socket.close(None);
+                                        return SessionExit::Stopped;
+                                    }
+                                    match tx.try_send(f) {
+                                        Ok(()) => break,
+                                        Err(TrySendError::Disconnected(_)) => {
+                                            let _ = socket.close(None);
+                                            return SessionExit::Stopped;
+                                        }
+                                        Err(TrySendError::Full(returned)) => {
+                                            pending = Some(returned);
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Ignore malformed frames without crashing the daemon.
                             }
                         }
-                        if let SocketFrame::Disconnect { reason } = frame {
-                            let _ = socket.close(None);
-                            return Ok(SessionExit::Disconnect(reason));
-                        }
-                        if on_event(SocketEvent::Frame(frame)) == IdleAction::Close {
-                            let _ = socket.close(None);
-                            return Ok(SessionExit::Stopped);
+                    }
+                    Ok(Message::Ping(data)) => {
+                        last_activity = Instant::now();
+                        if let Err(e) = socket.send(Message::Pong(data)) {
+                            return SessionExit::Closed(format!("send pong failed: {e}"));
                         }
                     }
-                    Err(_) => {
-                        // Ignore malformed frames without crashing the daemon.
+                    Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {
+                        last_activity = Instant::now();
+                    }
+                    Ok(Message::Close(frame)) => {
+                        let reason = frame
+                            .map(|f| f.reason.into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "remote close".into());
+                        return SessionExit::Closed(reason);
+                    }
+                    Err(ref e) if is_timeout_error(e) => {
+                        if stop_bg.load(Ordering::Relaxed) || reader_stop_bg.load(Ordering::Relaxed)
+                        {
+                            let _ = socket.close(None);
+                            return SessionExit::Stopped;
+                        }
+                        if last_activity.elapsed() >= watchdog_timeout {
+                            let _ = socket.close(None);
+                            return SessionExit::WatchdogTimeout;
+                        }
+                    }
+                    Err(e) => {
+                        return SessionExit::Closed(format!("websocket read error: {e}"));
                     }
                 }
             }
-            Ok(Message::Ping(data)) => {
-                last_activity = Instant::now();
-                if let Err(e) = socket.send(Message::Pong(data)) {
-                    return Ok(SessionExit::Closed(format!("send pong failed: {e}")));
+        })
+        .map_err(|e| format!("failed to spawn websocket reader thread: {e}"))?;
+
+    let mut guard = ReaderThreadGuard {
+        reader_stop,
+        handle: Some(handle),
+    };
+    let mut last_idle = Instant::now();
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            drop(rx);
+            let _ = guard.stop_and_join();
+            return Ok(SessionExit::Stopped);
+        }
+        match rx.recv_timeout(POLL_SLICE) {
+            Ok(frame) => {
+                if on_event(SocketEvent::Frame(frame)) == IdleAction::Close {
+                    drop(rx);
+                    let _ = guard.stop_and_join();
+                    return Ok(SessionExit::Stopped);
+                }
+                if last_idle.elapsed() >= POLL_SLICE {
+                    last_idle = Instant::now();
+                    if on_event(SocketEvent::Idle) == IdleAction::Close {
+                        drop(rx);
+                        let _ = guard.stop_and_join();
+                        return Ok(SessionExit::Stopped);
+                    }
                 }
             }
-            Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {
-                last_activity = Instant::now();
-            }
-            Ok(Message::Close(frame)) => {
-                let reason = frame
-                    .map(|f| f.reason.into_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "remote close".into());
-                return Ok(SessionExit::Closed(reason));
-            }
-            Err(ref e) if is_timeout_error(e) => {
+            Err(RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = socket.close(None);
+                    drop(rx);
+                    let _ = guard.stop_and_join();
                     return Ok(SessionExit::Stopped);
                 }
-                if last_activity.elapsed() >= watchdog_timeout {
-                    let _ = socket.close(None);
-                    return Ok(SessionExit::WatchdogTimeout);
-                }
+                last_idle = Instant::now();
                 if on_event(SocketEvent::Idle) == IdleAction::Close {
-                    let _ = socket.close(None);
+                    drop(rx);
+                    let _ = guard.stop_and_join();
                     return Ok(SessionExit::Stopped);
                 }
             }
-            Err(e) => {
-                return Ok(SessionExit::Closed(format!("websocket read error: {e}")));
+            Err(RecvTimeoutError::Disconnected) => {
+                drop(rx);
+                return Ok(guard.join_only());
             }
         }
     }
@@ -669,5 +779,80 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "handshake timeout took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn decoupled_reader_acks_envelope_while_worker_is_blocked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_blocked = Arc::new(AtomicBool::new(false));
+        let worker_blocked_srv = Arc::clone(&worker_blocked);
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"hello","num_connections":1}"#.into(),
+            ))
+            .unwrap();
+            // Wait until the worker callback is actively blocked inside `Hello` handling.
+            let wait_start = Instant::now();
+            while !worker_blocked_srv.load(Ordering::SeqCst)
+                && wait_start.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                worker_blocked_srv.load(Ordering::SeqCst),
+                "worker should be blocked"
+            );
+
+            // Send an envelope while worker is blocked for 600ms; ACK must arrive well before worker unblocks!
+            let sent_at = Instant::now();
+            ws.send(Message::Text(
+                r#"{"type":"interactive","envelope_id":"env-fast-ack","payload":{"type":"block_actions"}}"#.into(),
+            ))
+            .unwrap();
+            let ack = ws.read().unwrap();
+            let ack_elapsed = sent_at.elapsed();
+            let ack_text = match ack {
+                Message::Text(t) => t,
+                other => panic!("expected text ack, got {other:?}"),
+            };
+            ws.send(Message::Text(
+                r#"{"type":"disconnect","reason":"refresh_requested"}"#.into(),
+            ))
+            .unwrap();
+            (ack_text, ack_elapsed)
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut received = Vec::new();
+        let exit = run_socket_session(
+            &format!("ws://{addr}"),
+            &stop,
+            Duration::from_secs(5),
+            |ev| {
+                if let SocketEvent::Frame(frame) = ev {
+                    if matches!(frame, SocketFrame::Hello { .. }) {
+                        worker_blocked.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
+                    received.push(frame);
+                }
+                IdleAction::Continue
+            },
+        )
+        .unwrap();
+
+        let (ack_text, ack_elapsed) = server.join().unwrap();
+        assert_eq!(ack_text, r#"{"envelope_id":"env-fast-ack"}"#);
+        assert!(
+            ack_elapsed < Duration::from_millis(350),
+            "WS reader must ACK immediately while worker is blocked (took {ack_elapsed:?})"
+        );
+        assert_eq!(exit, SessionExit::Disconnect("refresh_requested".into()));
+        assert_eq!(received.len(), 2);
+        assert!(matches!(received[1], SocketFrame::Interactive { .. }));
     }
 }

@@ -94,23 +94,25 @@ final class HotKeyCenter {
 
     /// The system's own "allow Accessibility" prompt. Clears any stale ad-hoc
     /// TCC entry off the main thread with a bounded timeout before prompting.
-    func askForAccessibility() {
+    /// Awaits completion so callers can open System Settings strictly after
+    /// `tccutil reset` finishes; returns `true` when System Settings should be
+    /// opened (still not granted and no duplicate request in flight).
+    @discardableResult
+    func askForAccessibility() async -> Bool {
         if AXIsProcessTrusted() {
             refreshTrust()
-            return
+            return false
         }
-        guard !requestingAccessibility else { return }
+        guard !requestingAccessibility else { return false }
         requestingAccessibility = true
-        let bundleID = Bundle.main.bundleIdentifier
-        Task { @MainActor [weak self] in
-            defer { self?.requestingAccessibility = false }
-            if let bundleID {
-                await self?.forgetStaleAccessibility(bundleID: bundleID)
-            }
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-            self?.refreshTrust()
+        defer { requestingAccessibility = false }
+        if let bundleID = Bundle.main.bundleIdentifier {
+            await forgetStaleAccessibility(bundleID: bundleID)
         }
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        refreshTrust()
+        return !trust.allowed
     }
 
     /// Without a Developer ID the app is signed ad hoc, and macOS ties the

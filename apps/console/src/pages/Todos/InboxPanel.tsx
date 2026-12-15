@@ -28,6 +28,8 @@ import {
 } from '@remixicon/react'
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from 'radix-ui'
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -36,6 +38,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react'
+import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   AdaptiveTabSwitch,
   CHART_PALETTE_SEQUENCE,
@@ -49,11 +52,12 @@ import {
   type SelectMenuOption,
   type StatusPillTone,
 } from '../../components/larry-ui'
-import {
-  MediaLightbox,
-  type LightboxItem,
-} from '../../components/larry-ui/MediaLightbox'
+import type { LightboxItem } from '../../components/larry-ui/MediaLightbox'
 import { api } from '../../lib/api'
+
+const MediaLightbox = lazy(() =>
+  import('../../components/larry-ui/MediaLightbox').then((m) => ({ default: m.MediaLightbox })),
+)
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { InboxMediaItem, InboxResponse } from '../../lib/types'
@@ -337,6 +341,7 @@ export function InboxPanel({
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
   const [lightboxIndex, setLightboxIndex] = useState(0)
   const [lightboxOpen, setLightboxOpen] = useState(false)
+  const [lightboxMounted, setLightboxMounted] = useState(false)
 
   const sentinelRef = useRef<HTMLDivElement | null>(null)
 
@@ -499,6 +504,7 @@ export function InboxPanel({
       if (idx < 0) return
       setActiveId(id)
       setLightboxIndex(idx)
+      setLightboxMounted(true)
       setLightboxOpen(true)
     },
     [filteredItems],
@@ -1625,13 +1631,24 @@ export function InboxPanel({
         )}
       </DetailSheet>
 
-      <MediaLightbox
-        items={lightboxItems}
-        index={lightboxIndex}
-        open={lightboxOpen}
-        onOpenChange={setLightboxOpen}
-        onIndexChange={setLightboxIndex}
-      />
+      {lightboxMounted && (
+        <ErrorBoundary
+          compact
+          resetKey={lightboxOpen ? 'open' : 'closed'}
+          title="媒体预览异常"
+          onReset={() => setLightboxOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <MediaLightbox
+              items={lightboxItems}
+              index={lightboxIndex}
+              open={lightboxOpen}
+              onOpenChange={setLightboxOpen}
+              onIndexChange={setLightboxIndex}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </section>
   )
 }

@@ -10,15 +10,19 @@ import {
   RiLayoutGridLine,
   RiLayoutMasonryLine,
 } from '@remixicon/react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ErrorBoundary } from '../../components/ErrorBoundary'
 import { MossTooltip, StatusPill, type StatusPillTone } from '../../components/larry-ui'
-import {
-  MediaLightbox,
-  type LightboxItem,
-  type LightboxMediaKind,
+import type {
+  LightboxItem,
+  LightboxMediaKind,
 } from '../../components/larry-ui/MediaLightbox'
 import type { DeliverableItem } from '../../lib/types'
 import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
+
+const MediaLightbox = lazy(() =>
+  import('../../components/larry-ui/MediaLightbox').then((m) => ({ default: m.MediaLightbox })),
+)
 
 export interface OutboxGalleryProps {
   botName?: string
@@ -311,6 +315,7 @@ export function OutboxGallery({
   const [aspectMap, setAspectMap] = useState<Record<string, number>>({})
   const [lightboxIndex, setLightboxIndex] = useState(0)
   const [lightboxOpen, setLightboxOpen] = useState(false)
+  const [lightboxMounted, setLightboxMounted] = useState(false)
 
   const gridRef = useRef<HTMLDivElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
@@ -434,6 +439,7 @@ export function OutboxGallery({
 
   const openLightbox = useCallback((idx: number) => {
     setLightboxIndex(idx)
+    setLightboxMounted(true)
     setLightboxOpen(true)
   }, [])
 
@@ -631,13 +637,24 @@ export function OutboxGallery({
         </>
       )}
 
-      <MediaLightbox
-        items={lightboxItems}
-        index={lightboxIndex}
-        open={lightboxOpen}
-        onOpenChange={setLightboxOpen}
-        onIndexChange={setLightboxIndex}
-      />
+      {lightboxMounted && (
+        <ErrorBoundary
+          compact
+          resetKey={lightboxOpen ? 'open' : 'closed'}
+          title="媒体预览异常"
+          onReset={() => setLightboxOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <MediaLightbox
+              items={lightboxItems}
+              index={lightboxIndex}
+              open={lightboxOpen}
+              onOpenChange={setLightboxOpen}
+              onIndexChange={setLightboxIndex}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </section>
   )
 }

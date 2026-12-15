@@ -60,6 +60,68 @@ import Testing
         #expect(Date().timeIntervalSince(started) < 5)
     }
 
+    @Test func launchFailureThrowsAndDoesNotLeakDescriptors() async {
+        func openFDCount() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+        }
+
+        // Warm up any one-time Foundation runtime descriptors first.
+        do {
+            _ = try await ProcessRunner().run("/nonexistent/cc-moss-missing-binary", [], stdin: Data("hi".utf8), timeout: 2)
+            Issue.record("Expected launchFailed")
+        } catch let error as RunError {
+            if case .launchFailed = error {
+                // expected
+            } else {
+                Issue.record("Expected launchFailed, got \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        let before = openFDCount()
+        let iterations = 24
+        for i in 0..<iterations {
+            do {
+                let input: Data? = (i % 2 == 0) ? Data("payload".utf8) : nil
+                _ = try await ProcessRunner().run("/nonexistent/cc-moss-missing-binary", [], stdin: input, timeout: 2)
+                Issue.record("Expected launchFailed on iteration \(i)")
+            } catch let error as RunError {
+                if case .launchFailed = error {
+                    // expected
+                } else {
+                    Issue.record("Expected launchFailed, got \(error)")
+                }
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+        let after = openFDCount()
+        // Each leaked spawn would leave 4–6 open pipe FDs (96–144 FDs across 24 runs).
+        #expect(after - before < 16, "FD count jumped from \(before) to \(after) across \(iterations) failed launches")
+    }
+
+    @Test func escalatesToSigkillWhenChildIgnoresSigterm() async {
+        let started = Date()
+        let runner = ProcessRunner(killGrace: 0.2)
+        await #expect(throws: RunError.timedOut(seconds: 0.25)) {
+            _ = try await runner.run("/bin/sh", ["-c", "trap '' TERM; exec /bin/sleep 30"], timeout: 0.25)
+        }
+        #expect(Date().timeIntervalSince(started) < 2.5)
+    }
+
+    @Test func capsRunawayStdoutAndStderrWithoutDeadlocking() async throws {
+        let runner = ProcessRunner(maxOutputBytes: 4096)
+        let r = try await runner.run(
+            "/bin/sh",
+            ["-c", "head -c 32768 /dev/zero | tr '\\0' 'o'; head -c 32768 /dev/zero | tr '\\0' 'e' >&2"],
+            timeout: 5
+        )
+        #expect(r.status == 0)
+        #expect(r.stdout.count == 4096)
+        #expect(r.stderr.utf8.count == 4096)
+    }
+
     // MARK: - BoundedSubprocess (T3.2)
 
     @Test func boundedSubprocessCapturesExitAndStderr() {

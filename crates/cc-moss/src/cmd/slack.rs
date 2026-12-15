@@ -667,6 +667,7 @@ fn detect_worker_bound_channel(state: &Path, cwd: &Path) -> Result<(bool, Option
 }
 
 fn resolve_history_channel(
+    state: &Path,
     requested: Option<&str>,
     cfg: &Config,
     is_worker: bool,
@@ -690,8 +691,8 @@ fn resolve_history_channel(
                 bail!("Plane B worker is locked to channel `{bound}`; refusing access to `{r}`");
             }
         }
-        if !cfg.slack.allowed_channel_ids.iter().any(|c| c == bound) {
-            bail!("channel `{bound}` is not in slack.allowed_channel_ids");
+        if !is_channel_active_for_bot_and_owner(state, cfg, bound) {
+            bail!("channel `{bound}` is not an active authorized channel (bot and Owner must both be members)");
         }
         return Ok(bound.to_string());
     }
@@ -705,8 +706,8 @@ fn resolve_history_channel(
     if !is_valid_slack_home_channel_id(cid) {
         bail!("invalid Slack channel ID `{cid}` (expected C... or G...)");
     }
-    if !cfg.slack.allowed_channel_ids.iter().any(|c| c == cid) {
-        bail!("channel `{cid}` is not in slack.allowed_channel_ids");
+    if !is_channel_active_for_bot_and_owner(state, cfg, cid) {
+        bail!("channel `{cid}` is not an active authorized channel (bot and Owner must both be members)");
     }
     Ok(cid.to_string())
 }
@@ -788,7 +789,9 @@ fn format_history_line(m: &HistoryMessageOut) -> String {
     format!("[{}{thread_tag}] {speaker}: {content}", m.ts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_history_query(
+    state: &Path,
     api: &dyn SlackApi,
     bot_token: &str,
     cfg: &Config,
@@ -798,6 +801,7 @@ fn execute_history_query(
     now_secs: i64,
 ) -> Result<HistoryOutput> {
     let channel_id = resolve_history_channel(
+        state,
         args.channel.as_deref(),
         cfg,
         is_worker,
@@ -1061,6 +1065,7 @@ fn cmd_history(args: HistoryArgs) -> Result<()> {
     let bot_token = load_history_bot_token()?;
     let api = HttpSlackApi::from_env();
     let out = execute_history_query(
+        &state,
         &api,
         &bot_token,
         &cfg,
@@ -2119,6 +2124,8 @@ struct ConnectInput {
 }
 
 fn cmd_connect(stdin_json: bool) -> Result<()> {
+    let state = effective_state_dir();
+    super::proactive::refuse_any_agent_role(&state, "connect or modify Slack credentials")?;
     if !stdin_json {
         bail!(tr!(
             "pass --stdin-json and pipe {\"bot_token\":\"xoxb-...\",\"app_token\":\"xapp-...\",\"owner_user_id\":\"U...\"} on stdin (tokens are never accepted as command-line arguments)",
@@ -2166,7 +2173,6 @@ fn cmd_connect(stdin_json: bool) -> Result<()> {
         .apps_connections_open(&app_token)
         .map_err(|e| anyhow::anyhow!("apps.connections.open failed: {e}"))?;
 
-    let state = effective_state_dir();
     let cfg_path = effective_config_path();
     let existing_cfg = Config::load_from(&cfg_path).unwrap_or_default();
     let effective_owner = owner_input
@@ -2252,6 +2258,7 @@ fn cmd_connect(stdin_json: bool) -> Result<()> {
 
 fn cmd_disconnect() -> Result<()> {
     let state = effective_state_dir();
+    super::proactive::refuse_any_agent_role(&state, "disconnect or delete Slack credentials")?;
     let cfg_path = effective_config_path();
     let store = keychain::default_store();
     keychain::delete_tokens(&*store).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2556,6 +2563,7 @@ impl SlackSupervisor {
                 }));
                 combined_stop.store(true, Ordering::SeqCst);
                 if result.is_err() {
+                    update_bridge_error(&state, "slack bridge worker panicked");
                     let _ = moss_core::daemon::append_log(
                         &paths.log,
                         "error: slack bridge caught panic; supervisor will respawn worker",
@@ -2982,6 +2990,26 @@ impl FatalAuthPause {
     }
 }
 
+/// How often the live Socket Mode bridge refreshes `updated_at_ms` & `daemon_pid`
+/// in `slack-status.json` so readers can distinguish a live bridge from a dead/stalled one.
+const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the bridge prunes terminal/expired `step-up/*.json` records older than 24h.
+const STEP_UP_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+
+struct BridgeStatusDropGuard<'a> {
+    state: &'a Path,
+}
+
+impl Drop for BridgeStatusDropGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            update_bridge_error(self.state, "slack bridge worker panicked");
+        } else if slack::read_status(self.state).is_some_and(|s| s.connected) {
+            update_bridge_disconnected(self.state, None);
+        }
+    }
+}
+
 fn run_bridge(
     state: &Path,
     cfg_path: &Path,
@@ -2990,6 +3018,7 @@ fn run_bridge(
     store: &dyn SecretStore,
     stop: &Arc<AtomicBool>,
 ) {
+    let _status_guard = BridgeStatusDropGuard { state };
     let mut backoff = BACKOFF_MIN;
     let mut dedup = EventDedup::default();
     let mut active_threads = ActiveThreadTracker::default();
@@ -3024,11 +3053,15 @@ fn run_bridge(
     let mut last_flushed_sentinel_id: Option<String> = None;
     let mut proactive_backoff_until: Option<Instant> = None;
     let mut acked_proactive_notices = AckedNoticeCache::default();
+    let mut last_step_up_prune: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let cfg = Config::load_from(cfg_path).unwrap_or_default();
         if !cfg.slack.enabled {
             ask::Store::new(state).untake("slack");
+            if slack::read_status(state).is_some_and(|s| s.connected) {
+                update_bridge_disconnected(state, None);
+            }
             fatal_auth_pause = None;
             backoff = BACKOFF_MIN;
             sleep_interruptible(stop, CONFIG_RELOAD_INTERVAL);
@@ -3122,67 +3155,32 @@ fn run_bridge(
         let (bot_display_name, bot_avatar_file) =
             sync_bot_identity(state, api, &tokens.bot_token, &auth.user_id);
 
-        let live_status = enrich_slack_status_with_scopes(
-            state,
-            SlackStatus {
-                schema: STATUS_SCHEMA,
-                connected: true,
-                workspace_name: Some(auth.team.clone()),
-                bot_user_id: Some(auth.user_id.clone()),
-                bot_name: Some(auth.user.clone()),
-                bot_display_name,
-                bot_avatar_file,
-                owner_user_id: cfg.slack.owner_user_id.clone(),
-                owner_username,
-                owner_display_name,
-                keychain_locked: false,
-                last_error: None,
-                ..SlackStatus::default()
-            },
-            auth_file_scopes_hint(&auth),
-        );
-        let _ = slack::write_status(state, &live_status);
-        if let Some(name) = live_status
-            .bot_display_name
-            .as_deref()
-            .or(live_status.bot_name.as_deref())
-        {
-            let _ = super::moss::sync_persona_identity_with_slack(
-                state,
-                &moss::home_dir(state),
-                name,
-                false,
-            );
-        }
-        log_daemon(
-            paths,
-            &format!("connected to {} (@{})", auth.team, auth.user),
-        );
-        backoff = BACKOFF_MIN;
-
+        // Defer writing `connected: true`, resetting reconnect backoff, and running
+        // `sync_initial` until the WebSocket handshake actually succeeds AND Slack
+        // delivers `SocketFrame::Hello` (prevents 5s DNS reconnect loops and false online status).
+        let mut pending_live_status = Some(SlackStatus {
+            schema: STATUS_SCHEMA,
+            connected: true,
+            workspace_name: Some(auth.team.clone()),
+            bot_user_id: Some(auth.user_id.clone()),
+            bot_name: Some(auth.user.clone()),
+            bot_display_name,
+            bot_avatar_file,
+            owner_user_id: cfg.slack.owner_user_id.clone(),
+            owner_username,
+            owner_display_name,
+            keychain_locked: false,
+            last_error: None,
+            daemon_pid: Some(std::process::id()),
+            updated_at_ms: None,
+            ..SlackStatus::default()
+        });
+        let file_scopes_hint = auth_file_scopes_hint(&auth);
+        let mut pending_owner_avatar = owner_avatar_entry;
         let brain_home = moss::home_dir(state);
-        let initial_brain = moss_core::brain::Brain::open(&brain_home).ok();
-        let (users_synced, channels_synced) = context_cache.sync_initial(
-            api,
-            &tokens.bot_token,
-            initial_brain.as_ref(),
-            &cfg.slack.allowed_channel_ids,
-            Instant::now(),
-        );
-        let mut avatar_entries = context_cache.cached_user_avatars();
-        if let Some((uid, url)) = owner_avatar_entry {
-            if !avatar_entries.iter().any(|(id, _)| id == &uid) {
-                avatar_entries.insert(0, (uid, url));
-            }
-        }
-        spawn_contact_avatar_cache_sync(state, avatar_entries);
-        if users_synced > 0 || channels_synced > 0 {
-            log_daemon(
-                paths,
-                &format!("synced Slack context ({users_synced} users, {channels_synced} channels)"),
-            );
-        }
 
+        let mut hello_received = false;
+        let mut last_status_heartbeat = Instant::now();
         let mut last_cfg_check = Instant::now();
         let mut last_avatar_sync = Instant::now();
         let mut last_taker_touch: Option<Instant> = None;
@@ -3193,9 +3191,62 @@ fn run_bridge(
         let bot_user_id = auth.user_id.clone();
         let team_id = auth.team_id.clone();
 
-        let exit =
-            socket::run_socket_session(&conn.url, stop, WATCHDOG_TIMEOUT, |event| match event {
+        let exit = socket::run_socket_session(
+            &conn.url,
+            stop,
+            WATCHDOG_TIMEOUT,
+            |event| match event {
                 SocketEvent::Frame(frame) => {
+                    if matches!(frame, SocketFrame::Hello { .. }) && !hello_received {
+                        hello_received = true;
+                        last_status_heartbeat = Instant::now();
+                        if let Some(mut st) = pending_live_status.take() {
+                            st.daemon_pid = Some(std::process::id());
+                            st.updated_at_ms = Some(now_ms());
+                            let live_status =
+                                enrich_slack_status_with_scopes(state, st, file_scopes_hint);
+                            let _ = slack::write_status(state, &live_status);
+                            if let Some(name) = live_status
+                                .bot_display_name
+                                .as_deref()
+                                .or(live_status.bot_name.as_deref())
+                            {
+                                let _ = super::moss::sync_persona_identity_with_slack(
+                                    state,
+                                    &brain_home,
+                                    name,
+                                    false,
+                                );
+                            }
+                        }
+                        log_daemon(
+                            paths,
+                            &format!("connected to {} (@{})", auth.team, auth.user),
+                        );
+                        let initial_brain = moss_core::brain::Brain::open(&brain_home).ok();
+                        let (users_synced, channels_synced) = context_cache.sync_initial(
+                            api,
+                            &tokens.bot_token,
+                            initial_brain.as_ref(),
+                            &active_cfg.slack.allowed_channel_ids,
+                            Instant::now(),
+                        );
+                        let mut avatar_entries = context_cache.cached_user_avatars();
+                        if let Some((uid, url)) = pending_owner_avatar.take() {
+                            if !avatar_entries.iter().any(|(id, _)| id == &uid) {
+                                avatar_entries.insert(0, (uid, url));
+                            }
+                        }
+                        spawn_contact_avatar_cache_sync(state, avatar_entries);
+                        if users_synced > 0 || channels_synced > 0 {
+                            log_daemon(
+                                paths,
+                                &format!(
+                                    "synced Slack context ({users_synced} users, {channels_synced} channels)"
+                                ),
+                            );
+                        }
+                    }
                     handle_socket_frame_with_dm_guard(
                         state,
                         paths,
@@ -3234,7 +3285,40 @@ fn run_bridge(
                             &mut context_cache,
                         );
                     }
+                    if !hello_received {
+                        return IdleAction::Continue;
+                    }
                     let now = Instant::now();
+                    if now.saturating_duration_since(last_status_heartbeat)
+                        >= STATUS_HEARTBEAT_INTERVAL
+                    {
+                        last_status_heartbeat = now;
+                        touch_bridge_heartbeat(state);
+                    }
+                    if last_step_up_prune
+                        .is_none_or(|t| now.saturating_duration_since(t) >= STEP_UP_PRUNE_INTERVAL)
+                    {
+                        last_step_up_prune = Some(now);
+                        match StepUpStore::prune_terminal(
+                            state,
+                            now_ms(),
+                            moss_core::slack::step_up::STEP_UP_TERMINAL_RETENTION_MS,
+                        ) {
+                            Ok(pruned) if pruned > 0 => {
+                                log_daemon(
+                                    paths,
+                                    &format!("pruned {pruned} expired/terminal step-up record(s)"),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_daemon(
+                                    paths,
+                                    &format!("failed to prune step-up records: {e:#}"),
+                                );
+                            }
+                        }
+                    }
                     flush_due_bursts(
                         state,
                         paths,
@@ -3354,11 +3438,15 @@ fn run_bridge(
                     );
                     IdleAction::Continue
                 }
-            });
+            },
+        );
 
         // Socket session ended or disconnected: withdraw Slack's taker heartbeat so hooks
         // do not stall waiting on a disconnected bridge.
         ask::Store::new(state).untake("slack");
+        if hello_received {
+            backoff = BACKOFF_MIN;
+        }
         match exit {
             Ok(SessionExit::Stopped) => {
                 if stop.load(Ordering::Relaxed) {
@@ -3431,11 +3519,25 @@ fn run_bridge(
     ask::Store::new(state).untake("slack");
 }
 
+fn touch_bridge_heartbeat(state: &Path) {
+    let Some(mut prev) = slack::read_status(state) else {
+        return;
+    };
+    if !prev.connected {
+        return;
+    }
+    prev.daemon_pid = Some(std::process::id());
+    prev.updated_at_ms = Some(now_ms());
+    let _ = slack::write_status(state, &prev);
+}
+
 fn update_bridge_disconnected(state: &Path, err: Option<&str>) {
     let Some(mut prev) = slack::read_status(state) else {
         return;
     };
     prev.connected = false;
+    prev.daemon_pid = Some(std::process::id());
+    prev.updated_at_ms = Some(now_ms());
     prev.last_error = err.map(redact_text);
     let prev = enrich_slack_status(state, prev);
     let _ = slack::write_status(state, &prev);
@@ -3550,6 +3652,17 @@ fn handle_socket_frame_with_dm_guard(
     non_owner_dm_guard: &mut NonOwnerDmGuard,
     now: Instant,
 ) {
+    // Bounded TTL `envelope_id` deduplication across BOTH `EventsApi` and `Interactive`
+    // frames so Slack retries never double-execute messages, button clicks, or approvals.
+    if let Some(env_id) = frame.envelope_id() {
+        if !dedup.check_and_insert_envelope(env_id, now) {
+            log_daemon(
+                paths,
+                &format!("dropped duplicate Socket Mode envelope {env_id}"),
+            );
+            return;
+        }
+    }
     match frame {
         SocketFrame::EventsApi { payload, .. } => {
             let Some(event) = payload.get("event") else {
@@ -4545,18 +4658,7 @@ fn handle_agent_session_stopped(
                 .iter()
                 .any(|u| u.trim() == user_id)
     } else {
-        let legacy_ok = cfg
-            .slack
-            .allowed_channel_ids
-            .iter()
-            .any(|c| c.trim() == channel_id)
-            && (is_owner
-                || cfg
-                    .slack
-                    .allowed_user_ids
-                    .iter()
-                    .any(|u| u.trim() == user_id));
-        is_channel_speaker_authorized(state, cfg, channel_id, user_id) || legacy_ok
+        is_channel_speaker_authorized(state, cfg, channel_id, user_id)
     };
     if !authorized {
         log_daemon(
@@ -5232,7 +5334,10 @@ fn try_stream_reply(
     markdown_text: &str,
     rendered_blocks: &[Value],
 ) -> bool {
-    let chunks = split_stream_chunks(markdown_text, 260);
+    // Sanitize outbound BEFORE chunk splitting so secrets or broadcast mentions
+    // straddling chunk boundaries can never bypass redaction.
+    let sanitized_text = policy::sanitize_outbound(markdown_text);
+    let chunks = split_stream_chunks(&sanitized_text, 260);
     if chunks.len() < 2 {
         return false;
     }
@@ -5253,34 +5358,56 @@ fn try_stream_reply(
     };
     let last_idx = chunks.len() - 1;
     for chunk in &chunks[1..last_idx] {
-        let _ = api.chat_append_stream(
+        if let Err(e) = api.chat_append_stream(
             bot_token,
             &AppendStreamRequest {
                 channel: started.channel.clone(),
                 ts: started.ts.clone(),
                 markdown_text: Some(chunk.clone()),
             },
-        );
+        ) {
+            log_daemon(
+                paths,
+                &format!("chat.appendStream failed: {e}; aborting stream and falling back"),
+            );
+            let _ = api.chat_stop_stream(
+                bot_token,
+                &StopStreamRequest {
+                    channel: started.channel.clone(),
+                    ts: started.ts.clone(),
+                    markdown_text: None,
+                    blocks: None,
+                },
+            );
+            let _ = api.chat_delete(bot_token, &started.channel, &started.ts);
+            return false;
+        }
     }
-    // Preserve trailing interactive/feedback blocks (`actions` / `context_actions`) on stopStream.
+    // Preserve trailing interactive/session/feedback blocks on stopStream.
     let trailing_blocks: Vec<Value> = rendered_blocks
         .iter()
         .filter(|b| {
             matches!(
                 b.get("type").and_then(Value::as_str),
-                Some("actions" | "context_actions")
+                Some("actions" | "context" | "context_actions")
             )
         })
         .cloned()
         .collect();
     let stop_req = StopStreamRequest {
-        channel: started.channel,
-        ts: started.ts,
+        channel: started.channel.clone(),
+        ts: started.ts.clone(),
         markdown_text: Some(chunks[last_idx].clone()),
         blocks: (!trailing_blocks.is_empty()).then_some(trailing_blocks),
     };
     if let Err(e) = api.chat_stop_stream(bot_token, &stop_req) {
         log_daemon(paths, &format!("chat.stopStream warning: {e}"));
+        if api
+            .chat_delete(bot_token, &started.channel, &started.ts)
+            .is_ok()
+        {
+            return false;
+        }
     }
     true
 }
@@ -5726,22 +5853,10 @@ fn handle_reaction_added_event(
             "dm"
         }
         ChannelKind::Channel | ChannelKind::Group => {
-            let moss_home = moss::home_dir(state);
-            let bot_is_member = context_cache
-                .cached_channel(channel_id)
-                .and_then(|m| m.is_member)
-                .or_else(|| {
-                    moss_core::brain::channels::get_channel_meta(
-                        &moss_home,
-                        channel_id,
-                        &moss_core::brain::CallerScope::OwnerPrivate,
-                    )
-                    .ok()
-                    .flatten()
-                    .and_then(|m| m.is_member)
-                })
-                .unwrap_or(false);
-            if !bot_is_member {
+            let active_in_cache = context_cache.cached_channel(channel_id).is_some_and(|m| {
+                m.is_member == Some(true) && m.member_ids.iter().any(|u| u == owner)
+            });
+            if !active_in_cache && !is_channel_active_for_bot_and_owner(state, cfg, channel_id) {
                 return;
             }
             "channel"
@@ -7839,6 +7954,35 @@ fn build_quote_prefix(
     None
 }
 
+fn resolve_session_display_names(state: &Path, slot_ids: &[String]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    if slot_ids.is_empty() {
+        return names;
+    }
+    let Ok(reg) = Registry::open_read_only(&state.join("registry.db")) else {
+        return names;
+    };
+    let Ok(slots) = reg.slots() else {
+        return names;
+    };
+    for wanted in slot_ids {
+        if let Some(slot) = slots
+            .iter()
+            .find(|s| s.slot_id == *wanted || s.session_id == *wanted)
+        {
+            if let Some(display) = slot
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                names.insert(wanted.clone(), display.to_string());
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 fn flush_moss_replies(
     paths: &Paths,
@@ -8043,10 +8187,12 @@ fn flush_moss_replies_with_context(
                         format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
                     );
                     if let Some(last) = rendered.last_mut() {
+                        let session_names = resolve_session_display_names(state, &reply.sessions);
                         blockkit::append_reply_marker_blocks(
                             &mut last.blocks,
                             reply,
                             &target_chat_key_str,
+                            &session_names,
                         );
                         let is_substantive = target.origin == TurnOrigin::User
                             && (outbound_text.chars().count() >= 120
@@ -8854,6 +9000,7 @@ fn is_channel_authorized_for_turn_control(
     state: &Path,
     cfg: &Config,
     channel_id: &str,
+    user_id: &str,
     from_owner: bool,
 ) -> bool {
     if routing::validate_channel_id(channel_id).is_err() {
@@ -8862,12 +9009,7 @@ fn is_channel_authorized_for_turn_control(
     match ChannelKind::from_event(None, channel_id) {
         ChannelKind::Dm => cfg.slack.allow_dm && from_owner,
         ChannelKind::Channel | ChannelKind::Group => {
-            is_channel_active_for_bot_and_owner(state, cfg, channel_id)
-                || cfg
-                    .slack
-                    .allowed_channel_ids
-                    .iter()
-                    .any(|c| c == channel_id)
+            is_channel_speaker_authorized(state, cfg, channel_id, user_id)
         }
         ChannelKind::Mpim | ChannelKind::Unknown => false,
     }
@@ -8899,13 +9041,29 @@ fn handle_turn_control_interaction(
         .map(str::trim)
         .filter(|s| moss_core::config::is_valid_slack_user_id(s))?;
     let from_owner = action.user_id == owner;
-    let user_allowed = from_owner
-        || cfg
-            .slack
-            .allowed_user_ids
-            .iter()
-            .any(|id| id == &action.user_id);
-    if !user_allowed {
+    if let Some(ch) = action.channel_id.as_deref() {
+        let allowed = match ChannelKind::from_event(None, ch) {
+            ChannelKind::Dm => {
+                from_owner
+                    || cfg
+                        .slack
+                        .allowed_user_ids
+                        .iter()
+                        .any(|id| id == &action.user_id)
+            }
+            ChannelKind::Channel | ChannelKind::Group => {
+                is_channel_speaker_authorized(state, cfg, ch, &action.user_id)
+            }
+            ChannelKind::Mpim | ChannelKind::Unknown => false,
+        };
+        if !allowed {
+            log_daemon(
+                paths,
+                "denied turn control interaction from unauthorized user or inactive channel",
+            );
+            return None;
+        }
+    } else if !from_owner {
         log_daemon(
             paths,
             "denied turn control interaction from unauthorized user",
@@ -8930,7 +9088,7 @@ fn handle_turn_control_interaction(
         // Already finished before the button click: resolve the card cleanly only if
         // the target channel is authorized and coordinates are valid.
         if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
-            if !is_channel_authorized_for_turn_control(state, cfg, ch, from_owner)
+            if !is_channel_authorized_for_turn_control(state, cfg, ch, &action.user_id, from_owner)
                 || routing::validate_thread_ts(ts).is_err()
             {
                 log_daemon(
@@ -9304,8 +9462,7 @@ fn authorize_outbox_target(
         let state_root = paths.dir.parent();
         let rbac_active =
             state_root.is_some_and(|st| is_channel_active_for_bot_and_owner(st, cfg, cid));
-        let allowed_channel = !cid.starts_with('D')
-            && (rbac_active || cfg.slack.allowed_channel_ids.iter().any(|c| c == cid));
+        let allowed_channel = !cid.starts_with('D') && rbac_active;
         if !allowed_channel {
             return OutboxAuthVerdict::Rejected(format!(
                 "channel {cid} is not an active authorized channel"
@@ -9316,13 +9473,7 @@ fn authorize_outbox_target(
 
     let state_root = paths.dir.parent();
     if !target_channel.starts_with('D')
-        && (state_root
-            .is_some_and(|st| is_channel_active_for_bot_and_owner(st, cfg, target_channel))
-            || cfg
-                .slack
-                .allowed_channel_ids
-                .iter()
-                .any(|c| c == target_channel))
+        && state_root.is_some_and(|st| is_channel_active_for_bot_and_owner(st, cfg, target_channel))
     {
         return OutboxAuthVerdict::Allowed;
     }
@@ -9376,7 +9527,7 @@ fn authorize_outbox_target(
     }
 
     OutboxAuthVerdict::Rejected(format!(
-        "channel {target_channel} is not in allowed_channel_ids"
+        "channel {target_channel} is not an active authorized channel"
     ))
 }
 
@@ -11032,10 +11183,10 @@ fn flush_restart_sentinel(
     }
     *last_try = Some(Instant::now());
 
-    // Target authorization (fail-closed): only deliver to a channel if it is in
-    // `allowed_channel_ids`, matches valid `home_channel_id`, or matches Owner's DM;
-    // otherwise fall back safely (preferring valid `home_channel_id` when unaddressed,
-    // or Owner DM) and drop `thread_ts` so a foreign thread_ts never crosses channels.
+    // Target authorization (fail-closed): only deliver to a channel if it is an
+    // active 3-role RBAC channel (bot + Owner present), matches valid `home_channel_id`,
+    // or matches Owner's DM; otherwise fall back safely (preferring valid `home_channel_id`
+    // when unaddressed, or Owner DM) and drop `thread_ts` so a foreign thread_ts never crosses channels.
     let home_ch = cfg
         .slack
         .home_channel_id
@@ -11044,7 +11195,7 @@ fn flush_restart_sentinel(
         .filter(|c| is_valid_slack_home_channel_id(c));
     let (target_channel, target_thread_ts) = match sentinel.channel_id.as_deref() {
         Some(cid)
-            if cfg.slack.allowed_channel_ids.iter().any(|c| c == cid) || home_ch == Some(cid) =>
+            if is_channel_active_for_bot_and_owner(state, cfg, cid) || home_ch == Some(cid) =>
         {
             (cid.to_string(), sentinel.thread_ts.clone())
         }
@@ -11154,6 +11305,7 @@ fn flush_restart_sentinel(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_proactive_notice_target(
+    state: &Path,
     paths: &Paths,
     api: &dyn SlackApi,
     bot_token: &str,
@@ -11192,10 +11344,10 @@ fn resolve_proactive_notice_target(
         .map(str::to_string);
 
     if routing::validate_channel_id(raw_ch).is_ok() {
-        let statically_allowed = cfg.slack.allowed_channel_ids.iter().any(|c| c == raw_ch)
+        let rbac_allowed = is_channel_active_for_bot_and_owner(state, cfg, raw_ch)
             || home_ch == Some(raw_ch)
             || alert_ch == Some(raw_ch);
-        if statically_allowed {
+        if rbac_allowed {
             return Ok(Some((raw_ch.to_string(), valid_thread)));
         }
 
@@ -11355,6 +11507,7 @@ fn flush_proactive_notices(
         }
 
         let (dest_ch, dest_thread) = match resolve_proactive_notice_target(
+            state,
             paths,
             api,
             bot_token,
@@ -12345,14 +12498,29 @@ fn sync_step_up_requests(
         return;
     }
 
-    let pending = match StepUpStore::list_pending(state, now_ms()) {
-        Ok(list) => list,
-        Err(e) => {
-            *last_try = Some(Instant::now());
-            log_daemon(paths, &format!("failed to list step-up requests: {e:#}"));
-            return;
+    let (pending, newly_expired) =
+        match StepUpStore::list_pending_and_newly_expired(state, now_ms()) {
+            Ok(res) => res,
+            Err(e) => {
+                *last_try = Some(Instant::now());
+                log_daemon(paths, &format!("failed to list step-up requests: {e:#}"));
+                return;
+            }
+        };
+    for expired in newly_expired {
+        if expired.pushed_channel_id.is_some() && expired.pushed_message_ts.is_some() {
+            update_step_up_card_receipt(
+                paths,
+                api,
+                bot_token,
+                &expired,
+                expired.pushed_channel_id.as_deref(),
+                expired.pushed_message_ts.as_deref(),
+                false,
+                "expired",
+            );
         }
-    };
+    }
     let unpushed: Vec<StepUpRequest> = pending
         .into_iter()
         .filter(|r| r.pushed_message_ts.is_none())
@@ -14646,7 +14814,8 @@ mod tests {
             OutboxAuthVerdict::Rejected(_)
         ));
 
-        // 5. Plane B worker targeting its own whitelisted channel succeeds.
+        // 5. Plane B worker targeting its own active 3-role RBAC channel succeeds.
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
         assert!(matches!(
             authorize_outbox_target(
                 false,
@@ -14669,6 +14838,7 @@ mod tests {
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
         let cfg = base_slack_cfg(MossMode::Steward, false);
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
         let home = moss::home_dir(state);
         let files_dir = files::outbox_files_dir(&home);
         std::fs::create_dir_all(&files_dir).unwrap();
@@ -14767,6 +14937,7 @@ mod tests {
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
         let cfg = base_slack_cfg(MossMode::Steward, false);
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
         let mut owner_dm_cache = None;
         let mut last_try = None;
         let mut last_flushed_id = None;
@@ -15279,6 +15450,7 @@ mod tests {
         let api = MockSlackApi::default();
         let mut cfg = base_slack_cfg(MossMode::Steward, false);
         cfg.slack.home_channel_id = Some("C0HOME12345".into());
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
         let mut owner_dm_cache = None;
         let mut backoff_until = None;
         let mut acked_notices = AckedNoticeCache::default();
@@ -16411,6 +16583,7 @@ mod tests {
         let paths = Paths::new(state);
         let api = MockSlackApi::default();
         let cfg = base_slack_cfg(MossMode::Steward, false);
+        seed_active_rbac_channel(state, "C0123456789", "U0123456789", &[], &[]);
         let mut owner_dm_cache = None;
         let mut backoff_until = None;
         let mut acked_notices = AckedNoticeCache::default();
@@ -18613,33 +18786,42 @@ mod tests {
         assert!(parse_history_since_secs("0h").is_err());
         assert!(parse_history_since_secs("bogus").is_err());
 
-        let mut cfg = Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
         cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into(), "C02OTHER".into()];
+        seed_active_rbac_channel(state, "C01ALLOWED", "U0123456789", &[], &[]);
+        seed_active_rbac_channel(state, "C02OTHER", "U0123456789", &[], &[]);
 
         // Plane B worker: omitting --channel defaults to bound channel.
         assert_eq!(
-            resolve_history_channel(None, &cfg, true, Some("C01ALLOWED")).unwrap(),
+            resolve_history_channel(state, None, &cfg, true, Some("C01ALLOWED")).unwrap(),
             "C01ALLOWED"
         );
         // Plane B worker: matching --channel is allowed.
         assert_eq!(
-            resolve_history_channel(Some("C01ALLOWED"), &cfg, true, Some("C01ALLOWED")).unwrap(),
+            resolve_history_channel(state, Some("C01ALLOWED"), &cfg, true, Some("C01ALLOWED"))
+                .unwrap(),
             "C01ALLOWED"
         );
         // Plane B worker: ANY other channel or DM MUST fail-closed.
-        assert!(resolve_history_channel(Some("C02OTHER"), &cfg, true, Some("C01ALLOWED")).is_err());
         assert!(
-            resolve_history_channel(Some("D01OWNERDM"), &cfg, true, Some("C01ALLOWED")).is_err()
+            resolve_history_channel(state, Some("C02OTHER"), &cfg, true, Some("C01ALLOWED"))
+                .is_err()
+        );
+        assert!(
+            resolve_history_channel(state, Some("D01OWNERDM"), &cfg, true, Some("C01ALLOWED"))
+                .is_err()
         );
         // Plane B worker without verifiable bound channel MUST fail-closed.
-        assert!(resolve_history_channel(Some("C01ALLOWED"), &cfg, true, None).is_err());
+        assert!(resolve_history_channel(state, Some("C01ALLOWED"), &cfg, true, None).is_err());
 
         // Non-worker: DM channels are blocked; unauthorized channels are blocked.
-        assert!(resolve_history_channel(None, &cfg, false, None).is_err());
-        assert!(resolve_history_channel(Some("D01OWNERDM"), &cfg, false, None).is_err());
-        assert!(resolve_history_channel(Some("C99UNAUTH"), &cfg, false, None).is_err());
+        assert!(resolve_history_channel(state, None, &cfg, false, None).is_err());
+        assert!(resolve_history_channel(state, Some("D01OWNERDM"), &cfg, false, None).is_err());
+        assert!(resolve_history_channel(state, Some("C99UNAUTH"), &cfg, false, None).is_err());
         assert_eq!(
-            resolve_history_channel(Some("C01ALLOWED"), &cfg, false, None).unwrap(),
+            resolve_history_channel(state, Some("C01ALLOWED"), &cfg, false, None).unwrap(),
             "C01ALLOWED"
         );
     }
@@ -18648,8 +18830,11 @@ mod tests {
     fn slack_history_query_caps_pages_redacts_secrets_emits_file_metadata_and_wraps_untrusted() {
         use moss_core::slack::api::{SlackFileSummary, SlackHistoryPage, SlackReplyMessage};
 
-        let mut cfg = Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut cfg = base_slack_cfg(MossMode::Steward, false);
         cfg.slack.allowed_channel_ids = vec!["C01ALLOWED".into()];
+        seed_active_rbac_channel(state, "C01ALLOWED", "U0123456789", &[], &[]);
 
         let fake_token = format!("{}1234567890-abcdefghijklmno", concat!("xox", "b-"));
         let make_msg = |ts: &str, text: &str, with_file: bool| SlackReplyMessage {
@@ -18707,6 +18892,7 @@ mod tests {
         };
 
         let out = execute_history_query(
+            state,
             &api,
             concat!("xox", "b-test"),
             &cfg,
@@ -21096,5 +21282,706 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("cc-moss moss skill propose"), "{prompt}");
+    }
+
+    #[test]
+    fn envelope_id_dedup_drops_duplicate_interactive_and_events_api_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Host, true);
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut dedup = EventDedup::default();
+        let mut active_threads = ActiveThreadTracker::default();
+        let mut context_cache = WorkspaceContextCache::new();
+        let mut burst_state = BurstState::immediate();
+        let mut pushed_asks = HashMap::new();
+        let mut pushed_skills = HashMap::new();
+        let mut pending_replies = HashMap::new();
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0OWNERDM01".to_string()));
+        let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+        let t0 = Instant::now();
+
+        // 1. Duplicate Interactive button click with identical `envelope_id` executes ONCE.
+        let btn_value = json!({
+            "label": "Run check",
+            "chat_key": "slack:T0123456789:D0OWNERDM01:1733000100.000100",
+            "confirm": false,
+        })
+        .to_string();
+        let make_btn_frame = || SocketFrame::Interactive {
+            envelope_id: "env-interactive-dup-1".into(),
+            accepts_response_payload: false,
+            payload: json!({
+                "type": "block_actions",
+                "user": { "id": "U0123456789" },
+                "channel": { "id": "D0OWNERDM01" },
+                "message": { "ts": "1733000100.000200", "thread_ts": "1733000100.000100" },
+                "actions": [{
+                    "action_id": "moss_reply_btn:0",
+                    "value": btn_value,
+                }]
+            }),
+        };
+
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_btn_frame(),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            t0,
+        );
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_btn_frame(),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            inbox::waiting(&home).len(),
+            1,
+            "duplicate Interactive envelope_id must not double-execute"
+        );
+
+        // 2. Duplicate EventsApi envelope_id executes ONCE even with different inner ts.
+        let make_ev_frame = |ts: &str| SocketFrame::EventsApi {
+            envelope_id: "env-events-dup-1".into(),
+            accepts_response_payload: false,
+            payload: json!({
+                "event": {
+                    "type": "message",
+                    "channel": "D0OWNERDM01",
+                    "channel_type": "im",
+                    "user": "U0123456789",
+                    "ts": ts,
+                    "text": "hello once"
+                }
+            }),
+        };
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_ev_frame("1733000200.000100"),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            t0 + Duration::from_secs(5),
+        );
+        handle_socket_frame_with_dm_guard(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            "T0123456789",
+            make_ev_frame("1733000200.000200"),
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            t0 + Duration::from_secs(6),
+        );
+        flush_due_bursts(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            "U0BOT12345",
+            &mut context_cache,
+            &mut burst_state,
+            &mut pending_replies,
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(
+            inbox::waiting(&home).len(),
+            2,
+            "duplicate EventsApi envelope_id must not double-enqueue"
+        );
+    }
+
+    #[test]
+    fn try_stream_reply_sanitizes_before_split_and_handles_append_error() {
+        use moss_core::slack::api::{
+            AppendStreamRequest, StartStreamRequest, StartStreamResponse, StopStreamRequest,
+        };
+
+        struct StreamStubApi {
+            fail_append: bool,
+            chunks: Mutex<Vec<String>>,
+            deleted: Mutex<Vec<(String, String)>>,
+        }
+
+        impl SlackApi for StreamStubApi {
+            fn auth_test(
+                &self,
+                _: &str,
+            ) -> Result<moss_core::slack::api::AuthTestResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn apps_connections_open(
+                &self,
+                _: &str,
+            ) -> Result<moss_core::slack::api::ConnectionsOpenResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn conversations_open(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<moss_core::slack::api::ConversationOpenResponse, SlackApiError>
+            {
+                unimplemented!()
+            }
+            fn users_info(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<moss_core::slack::api::UserInfoResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn chat_post_message(
+                &self,
+                _: &str,
+                _: &PostMessageRequest,
+            ) -> Result<moss_core::slack::api::PostMessageResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn chat_update(&self, _: &str, _: &UpdateMessageRequest) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn chat_delete(&self, _: &str, ch: &str, ts: &str) -> Result<(), SlackApiError> {
+                self.deleted
+                    .lock()
+                    .unwrap()
+                    .push((ch.to_string(), ts.to_string()));
+                Ok(())
+            }
+            fn reactions_add(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn reactions_remove(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn views_open(&self, _: &str, _: &str, _: &Value) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn chat_start_stream(
+                &self,
+                _: &str,
+                req: &StartStreamRequest,
+            ) -> Result<StartStreamResponse, SlackApiError> {
+                if let Some(t) = &req.markdown_text {
+                    self.chunks.lock().unwrap().push(t.clone());
+                }
+                Ok(StartStreamResponse {
+                    channel: req.channel.clone(),
+                    ts: "1733000900.000100".into(),
+                })
+            }
+            fn chat_append_stream(
+                &self,
+                _: &str,
+                req: &AppendStreamRequest,
+            ) -> Result<(), SlackApiError> {
+                if self.fail_append {
+                    return Err(SlackApiError::Transport("simulated append failure".into()));
+                }
+                if let Some(t) = &req.markdown_text {
+                    self.chunks.lock().unwrap().push(t.clone());
+                }
+                Ok(())
+            }
+            fn chat_stop_stream(
+                &self,
+                _: &str,
+                req: &StopStreamRequest,
+            ) -> Result<(), SlackApiError> {
+                if let Some(t) = &req.markdown_text {
+                    self.chunks.lock().unwrap().push(t.clone());
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        // Construct text > 600 chars with a token straddling chunk boundary + <!channel>.
+        let long_secret_text = format!(
+            "{} {} <!channel> {}",
+            "a".repeat(250),
+            concat!("xox", "b-1234567890-straddlesecret999"),
+            "b".repeat(350)
+        );
+
+        // 1. Happy path sanitizes BEFORE splitting chunks.
+        let ok_api = StreamStubApi {
+            fail_append: false,
+            chunks: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+        assert!(try_stream_reply(
+            &paths,
+            &ok_api,
+            concat!("xox", "b-test"),
+            "D0OWNERDM01",
+            Some("1733000100.000100"),
+            &long_secret_text,
+            &[],
+        ));
+        let joined = ok_api.chunks.lock().unwrap().join("");
+        assert!(!joined.contains("straddlesecret999"), "{joined}");
+        assert!(!joined.contains("<!channel>"), "{joined}");
+        assert!(joined.contains("[REDACTED]"), "{joined}");
+
+        // 2. Append failure MUST NOT be silently ignored: deletes partial stream and returns false.
+        let err_api = StreamStubApi {
+            fail_append: true,
+            chunks: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+        assert!(
+            !try_stream_reply(
+                &paths,
+                &err_api,
+                concat!("xox", "b-test"),
+                "D0OWNERDM01",
+                Some("1733000100.000100"),
+                &long_secret_text,
+                &[],
+            ),
+            "appendStream error must abort stream and return false for fallback"
+        );
+        assert_eq!(err_api.deleted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unified_channel_rbac_blocks_legacy_allowed_channel_ids_bypasses() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let mut cfg = base_slack_cfg(MossMode::Host, true);
+        // Channel is ONLY in legacy `allowed_channel_ids`, NOT active in 3-role RBAC (Owner absent / bot not member).
+        cfg.slack.allowed_channel_ids = vec!["C0LEGACY001".into()];
+
+        // 1. `resolve_history_channel` rejects legacy-only channel.
+        assert!(resolve_history_channel(state, Some("C0LEGACY001"), &cfg, false, None).is_err());
+        assert!(resolve_history_channel(
+            state,
+            Some("C0LEGACY001"),
+            &cfg,
+            true,
+            Some("C0LEGACY001")
+        )
+        .is_err());
+
+        // 2. `is_channel_authorized_for_turn_control` rejects legacy-only channel.
+        assert!(!is_channel_authorized_for_turn_control(
+            state,
+            &cfg,
+            "C0LEGACY001",
+            "U0123456789",
+            true
+        ));
+
+        // 3. `authorize_outbox_target` rejects legacy-only channel for both Plane A & Plane B.
+        let mut dm_cache = None;
+        assert!(matches!(
+            authorize_outbox_target(
+                false,
+                Some("C0LEGACY001"),
+                "C0LEGACY001",
+                &cfg,
+                &api,
+                concat!("xox", "b-test"),
+                &mut dm_cache,
+                &paths,
+            ),
+            OutboxAuthVerdict::Rejected(_)
+        ));
+        assert!(matches!(
+            authorize_outbox_target(
+                true,
+                None,
+                "C0LEGACY001",
+                &cfg,
+                &api,
+                concat!("xox", "b-test"),
+                &mut dm_cache,
+                &paths,
+            ),
+            OutboxAuthVerdict::Rejected(_)
+        ));
+
+        // 4. `resolve_proactive_notice_target` falls back away from legacy-only channel.
+        let (dest_ch, dest_thread) = resolve_proactive_notice_target(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            None,
+            None,
+            &mut dm_cache,
+            Some("C0LEGACY001"),
+            Some("1733000100.000100"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(dest_ch, "C0LEGACY001");
+        assert_eq!(dest_thread, None);
+    }
+
+    #[test]
+    fn sync_step_up_requests_updates_expired_slack_card_removing_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let cfg = base_slack_cfg(MossMode::Steward, false);
+        let mut owner_dm_cache = Some(("U0123456789".to_string(), "D0OWNERDM01".to_string()));
+        let mut last_try = None;
+
+        // Create a Step-Up request already expired relative to `now_ms()` and already pushed.
+        let expired_created = now_ms() - moss_core::slack::step_up::STEP_UP_TIMEOUT_MS - 60_000;
+        let req = StepUpStore::create_request(
+            state,
+            "turn-expired-card",
+            moss_core::slack::step_up::StepUpActionKind::MossAct,
+            "restart worker",
+            "payload-exp",
+            vec!["slack:channel".into()],
+            Some("C0123456789"),
+            None,
+            expired_created,
+        )
+        .unwrap();
+        StepUpStore::mark_pushed(state, &req.id, "D0OWNERDM01", "1733000888.000100").unwrap();
+
+        sync_step_up_requests(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            &mut owner_dm_cache,
+            &mut last_try,
+        );
+
+        let updated = api.updated.lock().unwrap();
+        assert_eq!(
+            updated.len(),
+            1,
+            "expired pushed Step-Up card must be updated via chat.update"
+        );
+        assert_eq!(updated[0].channel, "D0OWNERDM01");
+        assert_eq!(updated[0].ts, "1733000888.000100");
+        assert!(updated[0].text.contains("超时失效"), "{}", updated[0].text);
+        let blocks = updated[0].blocks.as_ref().unwrap();
+        assert!(
+            blocks
+                .iter()
+                .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
+            "expired Step-Up card must remove all Approve/Deny buttons: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn flush_moss_replies_resolves_ulid_sessions_to_registry_display_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let api = MockSlackApi::default();
+        let home = moss::home_dir(state);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Register a real named session via Registry (assigns a 26-char ULID slot_id).
+        let ulid_unnamed = "01M9R0NQZ3WX96BDHAB8YR7Q9Z";
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+        reg.apply(
+            &moss_core::event::Event::Start {
+                source: moss_core::event::StartSource::Startup,
+                session_id: "sess-leader-beta".into(),
+                cwd: "/tmp/demo".into(),
+                title: Some("leader-beta".into()),
+                transcript_path: None,
+            },
+            &moss_core::event::Context {
+                pid: Some(std::process::id()),
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        let ulid_named = reg.slots().unwrap()[0].slot_id.clone();
+        assert_eq!(ulid_named.len(), 26, "expected 26-char ULID slot_id");
+        reg.set_name(&ulid_named, "leader-beta").unwrap();
+
+        // Append a Moss reply referencing both ULIDs.
+        let mut session_states = std::collections::BTreeMap::new();
+        session_states.insert(ulid_named.clone(), "running".into());
+        session_states.insert(ulid_unnamed.into(), "idle".into());
+        let mut reply = chat::Line::message(
+            "r-ulid",
+            "2026-12-15T00:00:01Z",
+            chat::FROM_MOSS,
+            "All set.",
+        );
+        reply.reply_to = Some("m-ulid".into());
+        reply.sessions = vec![ulid_named.clone(), ulid_unnamed.into()];
+        reply.session_states = session_states;
+        chat::append(&home, &reply).unwrap();
+
+        let mut pending = HashMap::new();
+        pending.insert(
+            "m-ulid".into(),
+            PendingReply {
+                worker_home: home.clone(),
+                chat_key: ChatKey::parse("slack:T0123456789:D0OWNERDM01:1733000100.000100")
+                    .unwrap(),
+                origin: TurnOrigin::User,
+                channel: "D0OWNERDM01".into(),
+                thread_ts: "1733000100.000100".into(),
+                top_level_dm: false,
+                source_ts: Some("1733000100.000100".into()),
+                eyes_attached: false,
+                status_active: false,
+                queued_at: Instant::now(),
+                queued_at_ms: now_ms(),
+                sla: SlaTracker::new(now_ms()),
+            },
+        );
+
+        flush_moss_replies(&paths, &api, concat!("xox", "b-test"), &mut pending);
+        let posted = api.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        let blocks_json = serde_json::to_string(&posted[0].blocks).unwrap();
+        assert!(
+            blocks_json.contains("`leader-beta` (running)"),
+            "{blocks_json}"
+        );
+        assert!(blocks_json.contains("`01M9R0NQ` (idle)"), "{blocks_json}");
+        assert!(
+            !blocks_json.contains(&ulid_named) && !blocks_json.contains(ulid_unnamed),
+            "raw 26-char ULID must never leak to Slack footer: {blocks_json}"
+        );
+    }
+
+    #[test]
+    fn run_bridge_does_not_mark_connected_or_sync_initial_when_ws_connect_fails() {
+        use moss_core::slack::api::{
+            AuthTestResponse, ChannelSummary, ConnectionsOpenResponse, ConversationsListResponse,
+            UserInfoResponse, UsersListResponse,
+        };
+        use moss_core::slack::keychain::FileSecretStore;
+
+        struct WsFailApi {
+            ws_url: String,
+            users_list_calls: Mutex<usize>,
+        }
+
+        impl SlackApi for WsFailApi {
+            fn auth_test(&self, _: &str) -> Result<AuthTestResponse, SlackApiError> {
+                Ok(AuthTestResponse {
+                    team_id: "T0123456789".into(),
+                    team: "demo-ws".into(),
+                    user_id: "U0BOT12345".into(),
+                    user: "moss".into(),
+                    bot_id: Some("B01234567".into()),
+                    oauth_scopes: Vec::new(),
+                })
+            }
+            fn apps_connections_open(
+                &self,
+                _: &str,
+            ) -> Result<ConnectionsOpenResponse, SlackApiError> {
+                Ok(ConnectionsOpenResponse {
+                    url: self.ws_url.clone(),
+                })
+            }
+            fn conversations_open(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<moss_core::slack::api::ConversationOpenResponse, SlackApiError>
+            {
+                unimplemented!()
+            }
+            fn users_info(&self, _: &str, _: &str) -> Result<UserInfoResponse, SlackApiError> {
+                Err(SlackApiError::Transport("skip".into()))
+            }
+            fn users_list(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<UsersListResponse, SlackApiError> {
+                *self.users_list_calls.lock().unwrap() += 1;
+                Ok(UsersListResponse {
+                    members: Vec::new(),
+                    next_cursor: None,
+                })
+            }
+            fn conversations_list(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<ConversationsListResponse, SlackApiError> {
+                Ok(ConversationsListResponse {
+                    channels: Vec::<ChannelSummary>::new(),
+                    next_cursor: None,
+                })
+            }
+            fn chat_post_message(
+                &self,
+                _: &str,
+                _: &PostMessageRequest,
+            ) -> Result<moss_core::slack::api::PostMessageResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn chat_update(&self, _: &str, _: &UpdateMessageRequest) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn chat_delete(&self, _: &str, _: &str, _: &str) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn reactions_add(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn reactions_remove(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn views_open(&self, _: &str, _: &str, _: &Value) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::new(state);
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[slack]\nenabled = true\nowner_user_id = \"U0123456789\"\n",
+        )
+        .unwrap();
+        let store = FileSecretStore::new(dir.path().join("secrets.json"));
+        keychain::save_tokens(
+            &store,
+            &SlackTokens {
+                bot_token: concat!("xox", "b-1234567890-abcdef12345").into(),
+                app_token: concat!("xap", "p-1-A01234567-1234567890-abcdef").into(),
+            },
+        )
+        .unwrap();
+
+        // Bind then drop a loopback port so TCP connect fails immediately with ECONNREFUSED.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let api = WsFailApi {
+            ws_url: format!("ws://127.0.0.1:{closed_port}/link/"),
+            users_list_calls: Mutex::new(0),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            stop_bg.store(true, Ordering::SeqCst);
+        });
+
+        run_bridge(state, &cfg_path, &paths, &api, &store, &stop);
+        stopper.join().unwrap();
+
+        // `sync_initial` (`users_list`) MUST NOT have been called before Hello!
+        assert_eq!(
+            *api.users_list_calls.lock().unwrap(),
+            0,
+            "sync_initial must not run when WebSocket handshake fails"
+        );
+        // Status must NEVER report `connected: true` after a failed WS connect.
+        if let Some(st) = slack::read_status(state) {
+            assert!(
+                !st.connected,
+                "failed WS connect must never write connected: true"
+            );
+        }
     }
 }

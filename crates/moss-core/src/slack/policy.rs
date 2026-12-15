@@ -329,14 +329,100 @@ pub fn authorize_ask_interaction(cfg: &SlackConfig, user_id: &str) -> bool {
     owner == user_id.trim()
 }
 
+/// Default TTL for Socket Mode `envelope_id` deduplication (10 minutes).
+pub const ENVELOPE_DEDUP_TTL: Duration = Duration::from_secs(600);
+/// Default max entries for Socket Mode `envelope_id` deduplication.
+pub const ENVELOPE_DEDUP_CAPACITY: usize = 4096;
+
+/// Bounded TTL cache keyed on Socket Mode `envelope_id` that prevents
+/// double-executing Slack retries across BOTH `events_api` and `interactive`
+/// frames (Block Kit button clicks, approvals, Step-Up confirmations).
+#[derive(Debug)]
+pub struct EnvelopeDedup {
+    capacity: usize,
+    ttl: Duration,
+    seen: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl Default for EnvelopeDedup {
+    fn default() -> Self {
+        Self::new(ENVELOPE_DEDUP_CAPACITY, ENVELOPE_DEDUP_TTL)
+    }
+}
+
+impl EnvelopeDedup {
+    pub fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl,
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Returns `true` if `envelope_id` has NOT been seen within TTL (and records it).
+    /// Returns `false` if it is a duplicate retry. Empty IDs are ignored (`true`).
+    pub fn check_and_insert(&mut self, envelope_id: &str, now: Instant) -> bool {
+        let id = envelope_id.trim();
+        if id.is_empty() {
+            return true;
+        }
+        self.evict_expired(now);
+        if let Some(&recorded_at) = self.seen.get(id) {
+            if now.saturating_duration_since(recorded_at) < self.ttl {
+                return false;
+            }
+        }
+        while self.seen.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let key = id.to_string();
+        self.seen.insert(key.clone(), now);
+        self.order.push_back(key);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .seen
+                .get(front)
+                .is_none_or(|&t| now.saturating_duration_since(t) >= self.ttl);
+            if expired {
+                if let Some(key) = self.order.pop_front() {
+                    self.seen.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Bounded TTL cache keyed on `(channel_id, ts)` that prevents double-handling
-/// when Slack delivers both `app_mention` and `message.channels` for the same post.
+/// when Slack delivers both `app_mention` and `message.channels` for the same post,
+/// paired with an independent bounded TTL [`EnvelopeDedup`] cache for Socket Mode
+/// `envelope_id` retries on both `events_api` and `interactive` frames.
 #[derive(Debug)]
 pub struct EventDedup {
     capacity: usize,
     ttl: Duration,
     seen: HashMap<(String, String), Instant>,
     order: VecDeque<(String, String)>,
+    envelopes: EnvelopeDedup,
 }
 
 impl Default for EventDedup {
@@ -352,7 +438,14 @@ impl EventDedup {
             ttl,
             seen: HashMap::new(),
             order: VecDeque::new(),
+            envelopes: EnvelopeDedup::default(),
         }
+    }
+
+    /// Returns `true` if `envelope_id` has NOT been seen within TTL (and records it).
+    /// Returns `false` if this Socket Mode envelope is a duplicate retry.
+    pub fn check_and_insert_envelope(&mut self, envelope_id: &str, now: Instant) -> bool {
+        self.envelopes.check_and_insert(envelope_id, now)
     }
 
     /// Returns `true` if `(channel_id, ts)` has NOT been seen within TTL (and records it).
@@ -1081,5 +1174,28 @@ mod tests {
             ),
             Err(DenyReason::UserNotAllowed)
         );
+    }
+
+    #[test]
+    fn envelope_dedup_enforces_ttl_and_capacity_bounds() {
+        let t0 = Instant::now();
+        let mut dedup = EnvelopeDedup::new(2, Duration::from_secs(300));
+        assert!(dedup.is_empty());
+
+        // First delivery allowed; immediate retry dropped.
+        assert!(dedup.check_and_insert("env-1", t0));
+        assert!(!dedup.check_and_insert("env-1", t0 + Duration::from_secs(5)));
+        assert_eq!(dedup.len(), 1);
+
+        // Second & third unique IDs evict oldest when exceeding capacity 2.
+        assert!(dedup.check_and_insert("env-2", t0 + Duration::from_secs(10)));
+        assert!(dedup.check_and_insert("env-3", t0 + Duration::from_secs(20)));
+        assert_eq!(dedup.len(), 2);
+        // env-1 was evicted by capacity cap; env-2 & env-3 still deduplicated.
+        assert!(!dedup.check_and_insert("env-2", t0 + Duration::from_secs(30)));
+        assert!(!dedup.check_and_insert("env-3", t0 + Duration::from_secs(30)));
+
+        // After TTL expires, env-3 is accepted again.
+        assert!(dedup.check_and_insert("env-3", t0 + Duration::from_secs(350)));
     }
 }

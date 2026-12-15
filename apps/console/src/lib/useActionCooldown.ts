@@ -54,14 +54,16 @@ export function useActionCooldown(key: string, cooldownSec: number): ActionCoold
     setRemainingSec(readRemainingSec(storageKey))
   }, [storageKey])
 
+  const active = remainingSec > 0
+
   useEffect(() => {
-    if (remainingSec <= 0) return
+    if (!active) return
     const timer = window.setInterval(() => {
       const next = readRemainingSec(storageKey)
-      setRemainingSec(next)
+      setRemainingSec((prev) => (prev === next ? prev : next))
     }, 500)
     return () => window.clearInterval(timer)
-  }, [remainingSec, storageKey])
+  }, [active, storageKey])
 
   const trigger = useCallback(
     (overrideSec?: number) => {
@@ -83,11 +85,11 @@ export function useActionCooldown(key: string, cooldownSec: number): ActionCoold
 
   return useMemo(
     () => ({
-      active: remainingSec > 0,
+      active,
       remainingSec,
       trigger,
       reset,
     }),
-    [remainingSec, trigger, reset],
+    [active, remainingSec, trigger, reset],
   )
 }
