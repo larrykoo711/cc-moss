@@ -133,6 +133,8 @@ fn backend_kind_and_host_handle_roundtrip_and_tmux_loc_conversion() {
         osc_updated_at_ms: None,
         backend: BackendKind::Tmux,
         host_handle: None,
+        context_usage: None,
+        stop_notify_muted: false,
     };
     assert_eq!(slot.resolved_host_handle(), Some(handle.clone()));
 

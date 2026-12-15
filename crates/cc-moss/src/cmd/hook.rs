@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use moss_core::agent::agy::{self, AgyAgent};
@@ -19,6 +20,7 @@ use moss_core::config::Config;
 use moss_core::event::{
     Context, Event, SlotHint, StartSource, TmuxLoc, SESSION_ID_ENV, SESSION_NAME_ENV, SLOT_ID_ENV,
 };
+use moss_core::fs_atomic::{ensure_private_dir, read_no_follow, write_atomic_private};
 use moss_core::host::{BackendKind, HostBackend, HostEnv, HostHandle, TmuxBackend};
 use moss_core::host_rex::RexBackend;
 use moss_core::registry::Registry;
@@ -28,6 +30,209 @@ use moss_core::tmux::Socket;
 use moss_core::{launch_args, moss, naming, proc, store_dir};
 
 const LOG_MAX_BYTES: u64 = 1 << 20;
+const HOOK_SIGNALS_DIR: &str = "hook-signals";
+const HOOK_SIGNAL_MAX_BYTES: usize = 32 * 1024;
+const TOOL_DENIAL_RING_MAX: usize = 16;
+const TOOL_DENIAL_RETENTION_MS: i64 = 10 * 60 * 1000;
+
+/// Lightweight per-slot hook telemetry stored at `<state>/daemon/hook-signals/<slot_id>.json`
+/// so the daemon's `OrgEventRouter` detects `ToolDeniedLoop` (>=3 denials in 2m) and
+/// substantive `Stop` turns (busy duration >= 30s, Owner Decision D3) without bloating SQLite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HookSignalState {
+    #[serde(default)]
+    pub tool_denials_ms: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_denied_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_busy_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop_busy_duration_ms: Option<i64>,
+}
+
+fn hook_signal_path(state_dir: &Path, slot_id: &str) -> Option<PathBuf> {
+    let clean = slot_id.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains('\0')
+        || clean.starts_with('.')
+    {
+        return None;
+    }
+    Some(
+        moss_core::daemon::Paths::new(state_dir)
+            .dir
+            .join(HOOK_SIGNALS_DIR)
+            .join(format!("{clean}.json")),
+    )
+}
+
+/// Read `<state>/daemon/hook-signals/<slot_id>.json` without following symlinks.
+pub(crate) fn read_hook_signal(state_dir: &Path, slot_id: &str) -> Option<HookSignalState> {
+    let path = hook_signal_path(state_dir, slot_id)?;
+    let bytes = read_no_follow(&path, HOOK_SIGNAL_MAX_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn mutate_hook_signal(state_dir: &Path, slot_id: &str, mutate: impl FnOnce(&mut HookSignalState)) {
+    let Some(path) = hook_signal_path(state_dir, slot_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if ensure_private_dir(parent).is_err() {
+            return;
+        }
+    }
+    let mut sig = read_hook_signal(state_dir, slot_id).unwrap_or_default();
+    mutate(&mut sig);
+    if let Ok(mut bytes) = serde_json::to_vec(&sig) {
+        bytes.push(b'\n');
+        let _ = write_atomic_private(&path, &bytes);
+    }
+}
+
+pub(crate) fn record_busy_started(state_dir: &Path, slot_id: &str, now_ms: i64) {
+    mutate_hook_signal(state_dir, slot_id, |sig| {
+        if sig.last_busy_started_at_ms.is_none() {
+            sig.last_busy_started_at_ms = Some(now_ms);
+        }
+    });
+}
+
+pub(crate) fn record_stop_signal(state_dir: &Path, slot_id: &str, now_ms: i64) {
+    mutate_hook_signal(state_dir, slot_id, |sig| {
+        let dur = sig
+            .last_busy_started_at_ms
+            .map(|started| now_ms.saturating_sub(started).max(0));
+        sig.last_stop_at_ms = Some(now_ms);
+        sig.last_stop_busy_duration_ms = dur;
+        sig.last_busy_started_at_ms = None;
+    });
+}
+
+pub(crate) fn record_tool_denial(
+    state_dir: &Path,
+    slot_id: &str,
+    tool_name: Option<&str>,
+    now_ms: i64,
+) {
+    let clean_tool = tool_name.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect::<String>()
+    });
+    mutate_hook_signal(state_dir, slot_id, |sig| {
+        let cutoff = now_ms.saturating_sub(TOOL_DENIAL_RETENTION_MS);
+        sig.tool_denials_ms.retain(|&ts| ts >= cutoff);
+        sig.tool_denials_ms.push(now_ms);
+        if sig.tool_denials_ms.len() > TOOL_DENIAL_RING_MAX {
+            let excess = sig.tool_denials_ms.len() - TOOL_DENIAL_RING_MAX;
+            sig.tool_denials_ms.drain(..excess);
+        }
+        if clean_tool.is_some() {
+            sig.last_denied_tool = clean_tool;
+        }
+    });
+}
+
+/// Non-blocking bounded tail read of a slot's transcript to update `Slot.context_usage`
+/// in `registry.db`. Preserves `tier_notified` while `pct >= 40` and resets it to `0`
+/// when `pct < 40` (after compact or handoff).
+pub(crate) fn refresh_slot_context_usage(
+    registry: &Registry,
+    slot: &Slot,
+    transcript_override: Option<&str>,
+    now_ms: i64,
+) {
+    let Some(tp) = transcript_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            slot.transcript_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    else {
+        return;
+    };
+    let Some(mut fresh) = moss_core::transcript::latest_context_usage(Path::new(tp), now_ms) else {
+        return;
+    };
+    let prev_tier = slot
+        .context_usage
+        .as_ref()
+        .map_or(0, |prev| prev.tier_notified);
+    fresh.tier_notified = if fresh.pct < 40 { 0 } else { prev_tier };
+    let unchanged = slot.context_usage.as_ref().is_some_and(|prev| {
+        prev.used_tokens == fresh.used_tokens
+            && prev.window_tokens == fresh.window_tokens
+            && prev.pct == fresh.pct
+            && prev.tier_notified == fresh.tier_notified
+    });
+    if !unchanged {
+        let _ = registry.set_context_usage(&slot.slot_id, &fresh);
+    }
+}
+
+fn is_post_tool_use_failure_event(event: &str) -> bool {
+    event.eq_ignore_ascii_case("post-tool-use-failure")
+        || event.eq_ignore_ascii_case("PostToolUseFailure")
+}
+
+fn payload_indicates_tool_denial(payload: &str) -> bool {
+    let lower = payload.to_ascii_lowercase();
+    lower.contains("\"permissiondecision\":\"deny\"")
+        || lower.contains("\"permissiondecision\": \"deny\"")
+        || lower.contains("\"is_error\":true")
+        || lower.contains("\"is_error\": true")
+        || lower.contains("blocked by moss-guard")
+        || lower.contains("permission denied")
+}
+
+fn handle_tool_failure_payload(payload: &str, now_ms: i64) -> Result<()> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return Ok(());
+    };
+    let Some(session_id) = v
+        .get("session_id")
+        .or_else(|| v.get("conversation_id"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let tool_name = v
+        .get("tool_name")
+        .or_else(|| v.get("toolName"))
+        .and_then(|s| s.as_str());
+    let transcript_override = v
+        .get("transcript_path")
+        .or_else(|| v.get("transcriptPath"))
+        .and_then(|s| s.as_str());
+
+    let state_dir = store_dir::state_dir();
+    let registry = Registry::open(&store_dir::registry_path())?;
+    if registry.newer_schema().is_some() {
+        return Ok(());
+    }
+    let slots = registry.slots().unwrap_or_default();
+    if let Some(slot) = slots
+        .iter()
+        .find(|s| s.session_id == session_id || s.session_ids.iter().any(|id| id == session_id))
+    {
+        record_tool_denial(&state_dir, &slot.slot_id, tool_name, now_ms);
+        refresh_slot_context_usage(&registry, slot, transcript_override, now_ms);
+    }
+    Ok(())
+}
 
 #[allow(dead_code)]
 pub fn run(event: &str) {
@@ -57,6 +262,14 @@ fn handle_agy(event: &str) -> Result<()> {
     #[cfg(debug_assertions)]
     if env("CC_MOSS_HOOK_PANIC").is_some() {
         panic!("CC_MOSS_HOOK_PANIC is set");
+    }
+    if is_post_tool_use_failure_event(event) {
+        let mut payload = String::new();
+        std::io::stdin().read_to_string(&mut payload)?;
+        let res = handle_tool_failure_payload(&payload, now_ms());
+        let _ = std::io::stdout().write_all(b"{}\n");
+        let _ = std::io::stdout().flush();
+        return res;
     }
     let kind = HookKind::from_cli_name(event).ok_or_else(|| anyhow!("unknown hook event"))?;
     let res = handle_agy_inner(kind);
@@ -174,6 +387,7 @@ fn handle_agy_inner(kind: HookKind) -> Result<Option<String>> {
                 &proc::is_alive,
             )?;
             if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
+                record_busy_started(&store_dir::state_dir(), &slot.slot_id, ctx.now_ms);
                 if let Some(mut handle) = rex_handle.clone() {
                     if handle.session_name.is_none() {
                         handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
@@ -214,22 +428,41 @@ fn handle_agy_inner(kind: HookKind) -> Result<Option<String>> {
         hint.as_ref(),
     )?;
     let mut injected = None;
-    if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
+    if kind == HookKind::PostToolUse && payload_indicates_tool_denial(&payload) {
+        let _ = handle_tool_failure_payload(&payload, ctx.now_ms);
+    }
+    if matches!(
+        kind,
+        HookKind::SessionStart | HookKind::Stop | HookKind::SessionEnd | HookKind::Notification
+    ) {
         let session_id = parsed.session_id();
         if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
-            if let Some(mut handle) = rex_handle {
-                if handle.session_name.is_none() {
-                    handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
+            if kind == HookKind::Stop {
+                record_stop_signal(&store_dir::state_dir(), &slot.slot_id, ctx.now_ms);
+                refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+            } else if matches!(kind, HookKind::SessionEnd | HookKind::Notification) {
+                refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+            }
+            if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
+                if let Some(mut handle) = rex_handle {
+                    if handle.session_name.is_none() {
+                        handle.session_name = slot.name.clone().or_else(|| env(SESSION_NAME_ENV));
+                    }
+                    let _ = registry.set_host_handle(&slot.slot_id, Some(&handle));
                 }
-                let _ = registry.set_host_handle(&slot.slot_id, Some(&handle));
+                if kind == HookKind::SessionStart
+                    && !slot.is_moss()
+                    && is_moss_agy_session(&slot.cwd)
+                {
+                    registry.set_role(&slot.slot_id, moss::ROLE)?;
+                }
+                sync_agy_slot_name(&registry, &slot, agy_summary.as_ref(), kind);
             }
-            if kind == HookKind::SessionStart && !slot.is_moss() && is_moss_agy_session(&slot.cwd) {
-                registry.set_role(&slot.slot_id, moss::ROLE)?;
-            }
-            sync_agy_slot_name(&registry, &slot, agy_summary.as_ref(), kind);
         }
-        if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
-            log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
+        if matches!(kind, HookKind::SessionStart | HookKind::Stop) {
+            if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
+                log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
+            }
         }
         if kind == HookKind::SessionStart {
             if let Some(fresh_slot) = registry.slot_for_event(session_id, &ctx)? {
@@ -408,6 +641,14 @@ fn handle(event: &str) -> Result<()> {
     #[cfg(debug_assertions)]
     if env("CC_MOSS_HOOK_PANIC").is_some() {
         panic!("CC_MOSS_HOOK_PANIC is set");
+    }
+    if is_post_tool_use_failure_event(event) {
+        let mut payload = String::new();
+        std::io::stdin().read_to_string(&mut payload)?;
+        if caller() == Caller::Headless {
+            return Ok(());
+        }
+        return handle_tool_failure_payload(&payload, now_ms());
     }
     let kind = HookKind::from_cli_name(event).ok_or_else(|| anyhow!("unknown hook event"))?;
     let mut payload = String::new();
@@ -603,6 +844,9 @@ fn handle(event: &str) -> Result<()> {
         Event::Prompt {
             session_id, title, ..
         } => {
+            if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
+                record_busy_started(&store_dir::state_dir(), &slot.slot_id, ctx.now_ms);
+            }
             if let Err(e) = sync_tmux_name(&registry, session_id, &ctx) {
                 log(kind.cli_name(), &format!("tmux rename failed: {e:#}"));
             }
@@ -629,9 +873,27 @@ fn handle(event: &str) -> Result<()> {
                 println!("{line}");
             }
         }
+        Event::Stop { session_id } => {
+            let state = store_dir::state_dir();
+            if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
+                record_stop_signal(&state, &slot.slot_id, ctx.now_ms);
+                refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+            }
+        }
+        Event::Attention { session_id, .. } => {
+            if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
+                refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+            }
+        }
+        Event::ToolDone { .. } => {
+            if payload_indicates_tool_denial(&payload) {
+                let _ = handle_tool_failure_payload(&payload, ctx.now_ms);
+            }
+        }
         Event::End { session_id, .. } => {
             let state = store_dir::state_dir();
             if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
+                refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
                 let _ =
                     moss_core::moss::grants::GrantStore::revoke_all_for_slot(&state, &slot.slot_id);
             } else if let Ok(slots) = registry.slots() {
@@ -639,6 +901,7 @@ fn handle(event: &str) -> Result<()> {
                     .iter()
                     .filter(|s| s.session_id == *session_id || s.session_ids.contains(session_id))
                 {
+                    refresh_slot_context_usage(&registry, slot, None, ctx.now_ms);
                     let _ = moss_core::moss::grants::GrantStore::revoke_all_for_slot(
                         &state,
                         &slot.slot_id,
@@ -646,7 +909,6 @@ fn handle(event: &str) -> Result<()> {
                 }
             }
         }
-        _ => {}
     }
     Ok(())
 }
@@ -1255,5 +1517,85 @@ mod tests {
         let text = second.unwrap();
         assert!(text.contains(&format!("rev {}", rev_before + 1)), "{text}");
         assert!(text.contains("leader"), "{text}");
+    }
+
+    #[test]
+    fn hook_signal_tracks_denial_ring_busy_duration_and_context_usage_tier_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let slot_id = "01JSIGNAL00000000000000001";
+
+        // Busy duration tracking for Owner Decision D3.
+        record_busy_started(state, slot_id, 100_000);
+        record_stop_signal(state, slot_id, 135_000);
+        let sig = read_hook_signal(state, slot_id).unwrap();
+        assert_eq!(sig.last_stop_at_ms, Some(135_000));
+        assert_eq!(sig.last_stop_busy_duration_ms, Some(35_000));
+        assert_eq!(sig.last_busy_started_at_ms, None);
+
+        // Tool denial ring buffer (>=3 within 2m).
+        record_tool_denial(state, slot_id, Some("Bash"), 200_000);
+        record_tool_denial(state, slot_id, Some("Bash"), 210_000);
+        record_tool_denial(state, slot_id, Some("Edit"), 220_000);
+        let sig = read_hook_signal(state, slot_id).unwrap();
+        assert_eq!(sig.tool_denials_ms, vec![200_000, 210_000, 220_000]);
+        assert_eq!(sig.last_denied_tool.as_deref(), Some("Edit"));
+
+        // Context usage refresh preserves tier_notified >= 40% and resets < 40%.
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+        let tp = state.join("t.jsonl");
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":120000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n",
+        )
+        .unwrap();
+        let ctx = Context {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: 100_000,
+        };
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-cu".into(),
+                cwd: "/tmp/work".into(),
+                title: Some("worker".into()),
+                transcript_path: Some(tp.to_string_lossy().into_owned()),
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut slot = reg.slots().unwrap().pop().unwrap();
+        reg.set_context_usage(
+            &slot.slot_id,
+            &moss_core::slot::SlotContextUsage {
+                used_tokens: 105_000,
+                window_tokens: 200_000,
+                pct: 52,
+                tier_notified: 50,
+                updated_at_ms: 100_000,
+            },
+        )
+        .unwrap();
+        slot = reg.slots().unwrap().pop().unwrap();
+        refresh_slot_context_usage(&reg, &slot, None, 110_000);
+        let after_high = reg.slots().unwrap().pop().unwrap().context_usage.unwrap();
+        assert_eq!(after_high.pct, 60);
+        assert_eq!(after_high.tier_notified, 50);
+
+        // Post-compact transcript drops to 20% -> tier_notified resets to 0.
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":40000}}}\n",
+        )
+        .unwrap();
+        slot = reg.slots().unwrap().pop().unwrap();
+        refresh_slot_context_usage(&reg, &slot, None, 120_000);
+        let after_compact = reg.slots().unwrap().pop().unwrap().context_usage.unwrap();
+        assert_eq!(after_compact.pct, 20);
+        assert_eq!(after_compact.tier_notified, 0);
     }
 }

@@ -59,8 +59,7 @@ public struct SessionEvent: Decodable, Equatable, Sendable {
         guard !trimmed.isEmpty else {
             throw SnapshotError.invalid("empty follow line")
         }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = MossWire.makeDecoder(snakeCase: true)
         let head: Head
         do {
             head = try decoder.decode(Head.self, from: Data(trimmed))
@@ -281,8 +280,7 @@ public struct EventPage: Equatable, Sendable {
             var events: [SessionEvent]?
             var lastSeq: Int
         }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = MossWire.makeDecoder(snakeCase: true)
         let head: Head
         do {
             head = try decoder.decode(Head.self, from: data)

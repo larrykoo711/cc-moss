@@ -1,4 +1,5 @@
 // @larry-ui-source: components/console/filter-bar-patterns.tsx
+import { joinClass } from '../../lib/cn'
 import {
   RiCheckLine,
   RiCloseLine,
@@ -29,10 +30,6 @@ import { isComposingKey } from '../hooks/use-composed-input'
  */
 export const MOBILE_TWO_ROW_TOOLBAR_CLASS =
   'max-sm:[&>div:first-child]:w-full max-sm:[&>div:last-child]:ml-0 max-sm:[&>div:last-child]:w-full max-sm:[&>div:last-child]:justify-between max-sm:[&>div:last-child]:border-t max-sm:[&>div:last-child]:border-border/60 max-sm:[&>div:last-child]:pt-2'
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 export interface SharedFiltersState {
   customerIds: string[]

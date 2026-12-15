@@ -15,7 +15,7 @@ use ulid::Ulid;
 use crate::agent::AgentKind;
 use crate::event::{Context, EndReason, Event, SlotHint, StartSource, TmuxLoc};
 use crate::host::{BackendKind, HostHandle};
-use crate::slot::{Notes, Slot, Status};
+use crate::slot::{Notes, Slot, SlotContextUsage, Status};
 use crate::status::ActivityState;
 use crate::team::{
     canonical_peer_pair, sanitize_label, LinkKind, TeamLaunchIntent, TeamLink, TeamMember,
@@ -496,7 +496,8 @@ impl Registry {
                                restore_started_at=NULL, busy=0, attention=NULL,
                                attention_cleared_at_ms=NULL,
                                osc_state=NULL, osc_updated_at=NULL,
-                               lost_reported_at=NULL, archived_at_ms=NULL
+                               lost_reported_at=NULL, archived_at_ms=NULL,
+                               context_usage_json=CASE WHEN ?7 THEN NULL ELSE context_usage_json END
                              WHERE slot_id=?1",
                             params![
                                 id,
@@ -1143,6 +1144,25 @@ impl Registry {
         self.write()?.execute(
             "UPDATE slots SET busy = ?2 WHERE slot_id = ?1",
             params![slot_id, busy],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a slot's latest context window usage snapshot (`context_usage_json`).
+    pub fn set_context_usage(&self, slot_id: &str, usage: &SlotContextUsage) -> Result<()> {
+        let encoded = serde_json::to_string(usage)?;
+        self.write()?.execute(
+            "UPDATE slots SET context_usage_json = ?2 WHERE slot_id = ?1",
+            params![slot_id, encoded],
+        )?;
+        Ok(())
+    }
+
+    /// Toggle whether non-urgent subordinate `Stop` completion notices are muted for `slot_id`.
+    pub fn set_stop_notify_muted(&self, slot_id: &str, muted: bool) -> Result<()> {
+        self.write()?.execute(
+            "UPDATE slots SET stop_notify_muted = ?2 WHERE slot_id = ?1",
+            params![slot_id, if muted { 1i64 } else { 0i64 }],
         )?;
         Ok(())
     }
@@ -2358,50 +2378,75 @@ fn clear_osc(conn: &Connection, slot_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn has_osc_columns(conn: &Connection) -> Result<(bool, bool)> {
-    let (has_state, has_updated, _, _) = optional_slot_columns(conn)?;
-    Ok((has_state, has_updated))
+#[derive(Debug, Default, Clone, Copy)]
+struct OptionalSlotColumns {
+    osc_state: bool,
+    osc_updated_at: bool,
+    backend: bool,
+    host_handle: bool,
+    context_usage_json: bool,
+    stop_notify_muted: bool,
 }
 
-fn optional_slot_columns(conn: &Connection) -> Result<(bool, bool, bool, bool)> {
+#[cfg(test)]
+fn has_osc_columns(conn: &Connection) -> Result<(bool, bool)> {
+    let cols = optional_slot_columns(conn)?;
+    Ok((cols.osc_state, cols.osc_updated_at))
+}
+
+fn optional_slot_columns(conn: &Connection) -> Result<OptionalSlotColumns> {
     let mut stmt = conn.prepare(
         "SELECT name FROM pragma_table_info('slots')
-          WHERE name IN ('osc_state', 'osc_updated_at', 'backend', 'host_handle')",
+          WHERE name IN (
+            'osc_state',
+            'osc_updated_at',
+            'backend',
+            'host_handle',
+            'context_usage_json',
+            'stop_notify_muted'
+          )",
     )?;
-    let mut has_osc_state = false;
-    let mut has_osc_updated = false;
-    let mut has_backend = false;
-    let mut has_host_handle = false;
+    let mut cols = OptionalSlotColumns::default();
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     for col in rows {
         match col?.as_str() {
-            "osc_state" => has_osc_state = true,
-            "osc_updated_at" => has_osc_updated = true,
-            "backend" => has_backend = true,
-            "host_handle" => has_host_handle = true,
+            "osc_state" => cols.osc_state = true,
+            "osc_updated_at" => cols.osc_updated_at = true,
+            "backend" => cols.backend = true,
+            "host_handle" => cols.host_handle = true,
+            "context_usage_json" => cols.context_usage_json = true,
+            "stop_notify_muted" => cols.stop_notify_muted = true,
             _ => {}
         }
     }
-    Ok((has_osc_state, has_osc_updated, has_backend, has_host_handle))
+    Ok(cols)
 }
 
 fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
     // Read-only handles (e.g. `whoami`, `wait`, `events --follow`) do not run
     // `ensure_columns`; tolerate legacy v2 DBs missing incremental columns.
-    let (has_osc_state, has_osc_updated_at, has_backend, has_host_handle) =
-        optional_slot_columns(conn)?;
-    let osc_state_col = if has_osc_state { "osc_state" } else { "NULL" };
-    let osc_updated_at_col = if has_osc_updated_at {
+    let cols = optional_slot_columns(conn)?;
+    let osc_state_col = if cols.osc_state { "osc_state" } else { "NULL" };
+    let osc_updated_at_col = if cols.osc_updated_at {
         "osc_updated_at"
     } else {
         "NULL"
     };
-    let backend_col = if has_backend { "backend" } else { "'tmux'" };
-    let host_handle_col = if has_host_handle {
+    let backend_col = if cols.backend { "backend" } else { "'tmux'" };
+    let host_handle_col = if cols.host_handle {
         "host_handle"
     } else {
         "NULL"
+    };
+    let context_usage_col = if cols.context_usage_json {
+        "context_usage_json"
+    } else {
+        "NULL"
+    };
+    let stop_notify_muted_col = if cols.stop_notify_muted {
+        "stop_notify_muted"
+    } else {
+        "0"
     };
     let query = format!(
         "SELECT slot_id, agent, session_id, name, cwd, pid, pid_start,
@@ -2412,7 +2457,8 @@ fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
                 (SELECT transcript_path FROM slot_sessions ss
                   WHERE ss.slot_id = slots.slot_id AND ss.session_id = slots.session_id),
                 role, archived_at_ms, provider_started, provider_seen_keys, archived_by,
-                {osc_state_col}, {osc_updated_at_col}, {backend_col}, {host_handle_col}
+                {osc_state_col}, {osc_updated_at_col}, {backend_col}, {host_handle_col},
+                {context_usage_col}, {stop_notify_muted_col}
          FROM slots ORDER BY created_at, slot_id"
     );
     let mut stmt = conn.prepare(&query)?;
@@ -2434,6 +2480,11 @@ fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
             .as_deref()
             .and_then(BackendKind::parse)
             .unwrap_or_default();
+        let context_usage_raw: Option<String> = r.get(34)?;
+        let context_usage = context_usage_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<SlotContextUsage>(s).ok());
+        let stop_notify_muted = r.get::<_, i64>(35).unwrap_or(0) != 0;
         Ok(Slot {
             slot_id: r.get(0)?,
             agent: r.get(1)?,
@@ -2469,6 +2520,8 @@ fn read_slots(conn: &Connection) -> Result<Vec<Slot>> {
             osc_updated_at_ms: r.get(31)?,
             backend,
             host_handle: r.get(33)?,
+            context_usage,
+            stop_notify_muted,
         })
     })?;
     let mut slots = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3381,6 +3434,12 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
         ("host_handle", "host_handle TEXT"),
         // Timestamp of explicit attention clearing (fast-deny Notification race guard).
         ("attention_cleared_at_ms", "attention_cleared_at_ms INTEGER"),
+        // Round 2 (008-moss-team): context window usage JSON and per-slot Stop mute toggle.
+        ("context_usage_json", "context_usage_json TEXT"),
+        (
+            "stop_notify_muted",
+            "stop_notify_muted INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         let present = conn
             .prepare("SELECT 1 FROM pragma_table_info('slots') WHERE name = ?1")?
@@ -4781,5 +4840,113 @@ mod tests {
             .team_consume_launch_intent(&expired_tok, &a, t0 + TEAM_LAUNCH_INTENT_TTL_MS + 1)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn legacy_v2_db_without_context_usage_and_mute_columns_opens_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("registry.db");
+
+        // Construct a legacy SCHEMA_VERSION=2 database lacking `context_usage_json`
+        // and `stop_notify_muted`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE slots (
+                    slot_id TEXT PRIMARY KEY,
+                    agent TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    name TEXT,
+                    cwd TEXT NOT NULL,
+                    pid INTEGER,
+                    pid_start TEXT,
+                    tmux_socket TEXT,
+                    tmux_session_id TEXT,
+                    tmux_session_name TEXT,
+                    tmux_pane TEXT,
+                    status TEXT NOT NULL,
+                    end_reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    last_active_at INTEGER NOT NULL,
+                    ended_at INTEGER,
+                    note_goal TEXT,
+                    note_state TEXT,
+                    note_text TEXT,
+                    launch_args TEXT NOT NULL DEFAULT '[]',
+                    restore_started_at INTEGER,
+                    busy INTEGER NOT NULL DEFAULT 0,
+                    last_prompt TEXT,
+                    name_scanned_to INTEGER NOT NULL DEFAULT 0,
+                    attention TEXT,
+                    lost_reported_at INTEGER,
+                    role TEXT,
+                    archived_at_ms INTEGER,
+                    archived_by TEXT,
+                    provider_started TEXT,
+                    provider_seen_keys TEXT,
+                    yields_name INTEGER NOT NULL DEFAULT 0,
+                    osc_state TEXT,
+                    osc_updated_at INTEGER,
+                    backend TEXT NOT NULL DEFAULT 'tmux',
+                    host_handle TEXT,
+                    attention_cleared_at_ms INTEGER
+                );
+                CREATE TABLE slot_sessions (
+                    slot_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    transcript_path TEXT,
+                    PRIMARY KEY (slot_id, session_id)
+                );
+                INSERT INTO slots (slot_id, agent, session_id, name, cwd, status, created_at, last_active_at)
+                VALUES ('01JLEGACY00000000000000001', 'claude', 'sess-legacy', 'legacy-worker', '/tmp/work', 'running', 1000, 2000);
+                INSERT INTO slot_sessions (slot_id, session_id, seq, transcript_path)
+                VALUES ('01JLEGACY00000000000000001', 'sess-legacy', 1, NULL);",
+            )
+            .unwrap();
+        }
+
+        // 1. Read-only open MUST tolerate missing columns without running ALTER TABLE.
+        let ro = Registry::open_read_only(&db_path).unwrap();
+        let ro_slots = ro.slots().unwrap();
+        assert_eq!(ro_slots.len(), 1);
+        assert_eq!(ro_slots[0].context_usage, None);
+        assert!(!ro_slots[0].stop_notify_muted);
+        let usage = SlotContextUsage {
+            used_tokens: 108_400,
+            window_tokens: 200_000,
+            pct: 54,
+            tier_notified: 50,
+            updated_at_ms: 3_000,
+        };
+        assert!(ro
+            .set_context_usage("01JLEGACY00000000000000001", &usage)
+            .is_err());
+        assert!(ro
+            .set_stop_notify_muted("01JLEGACY00000000000000001", true)
+            .is_err());
+        drop(ro);
+
+        // 2. Writable open auto-adds both columns while preserving SCHEMA_VERSION = 2.
+        let rw = Registry::open(&db_path).unwrap();
+        let version: i64 = rw
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        rw.set_context_usage("01JLEGACY00000000000000001", &usage)
+            .unwrap();
+        rw.set_stop_notify_muted("01JLEGACY00000000000000001", true)
+            .unwrap();
+
+        let slots = rw.slots().unwrap();
+        assert_eq!(slots[0].context_usage.as_ref(), Some(&usage));
+        assert!(slots[0].stop_notify_muted);
+
+        rw.set_stop_notify_muted("01JLEGACY00000000000000001", false)
+            .unwrap();
+        assert!(!rw.slots().unwrap()[0].stop_notify_muted);
     }
 }

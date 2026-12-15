@@ -491,6 +491,45 @@ export function TeamPage({
     [loadTopology],
   )
 
+  const handleToggleStopMute = useCallback(
+    async (slotId: string, muted: boolean) => {
+      const targetName = topology?.nodes.find((n) => n.slot_id === slotId)?.name ?? slotId
+      const applyLocal = (val: boolean) => {
+        setTopology((prev) =>
+          prev
+            ? {
+                ...prev,
+                nodes: prev.nodes.map((n) =>
+                  n.slot_id === slotId ? { ...n, stop_notify_muted: val } : n,
+                ),
+              }
+            : prev,
+        )
+      }
+      applyLocal(muted)
+      setMutating(true)
+      try {
+        const res = await api.setMemberStopMute(slotId, muted)
+        if (!mountedRef.current) return
+        applyLocal(res.stop_notify_muted)
+        notify.success(
+          res.stop_notify_muted
+            ? `已静音「${targetName}」的 Stop 完成上报`
+            : `已恢复「${targetName}」的 Stop 完成上报`,
+        )
+      } catch (err) {
+        if (!mountedRef.current) return
+        applyLocal(!muted)
+        notify.error('更新 Stop 静音状态失败', {
+          description: err instanceof Error ? err.message : '变更已自动回滚',
+        })
+      } finally {
+        if (mountedRef.current) setMutating(false)
+      }
+    },
+    [topology?.nodes],
+  )
+
   const colleagues = useMemo(() => contacts?.colleagues ?? [], [contacts?.colleagues])
   const channels = useMemo(() => contacts?.channels ?? [], [contacts?.channels])
   const workspaceName = contacts?.slack_team ?? topology?.moss_kube.slack_team ?? null
@@ -877,6 +916,7 @@ export function TeamPage({
             onAddLink={handleAddLink}
             onRemoveLink={handleRemoveLink}
             onSyncCharter={handleSyncCharter}
+            onToggleStopMute={handleToggleStopMute}
           />
         </Suspense>
       </ErrorBoundary>

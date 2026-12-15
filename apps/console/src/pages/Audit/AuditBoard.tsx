@@ -52,6 +52,11 @@ import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-p
 import type { RankingBarColumn } from '../../larry-ui/console/ranking-bar-table'
 import { api } from '../../lib/api'
 import {
+  formatBytes as formatByteSize,
+  formatCompactDuration,
+  formatShortTimestamp,
+} from '../../lib/format'
+import {
   readCachedAuditBoard,
   writeCachedAuditBoard,
   type AuditBoardRange,
@@ -115,27 +120,15 @@ const ACTOR_RANKING_COLUMNS: readonly RankingBarColumn[] = [
 ]
 
 function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  const kb = bytes / 1024
-  if (kb < 1024) return `${kb.toFixed(1)} KB`
-  return `${(kb / 1024).toFixed(2)} MB`
+  return formatByteSize(bytes, { kbDecimals: 1, mbDecimals: 2 })
 }
 
 function formatCompactUptime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '刚启动'
-  const days = Math.floor(sec / 86400)
-  const hours = Math.floor((sec % 86400) / 3600)
-  const mins = Math.floor((sec % 3600) / 60)
-  if (days > 0) return `${days}d ${hours}h`
-  if (hours > 0) return `${hours}h ${mins}m`
-  return `${Math.max(1, mins)}m`
+  return formatCompactDuration(sec, { zeroLabel: '刚启动', showDays: true })
 }
 
 function formatCompactTime(raw: string): string {
-  const m = raw.match(/^\d{4}-(\d{2}-\d{2})[ T](\d{2}:\d{2})/)
-  if (m) return `${m[1]} ${m[2]}`
-  return raw
+  return formatShortTimestamp(raw, raw)
 }
 
 function cleanActorName(raw: string): string {

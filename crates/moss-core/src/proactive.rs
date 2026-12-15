@@ -53,6 +53,18 @@ pub const NO_AGENT_MAX_OUTPUT_BYTES: usize = 8 * 1024;
 pub const SEMANTIC_JACCARD_THRESHOLD: f64 = 0.75;
 /// Subdirectory under `<state>/daemon/` holding pending atomic proactive notices.
 pub const PROACTIVE_NOTICES_DIR: &str = "proactive-notices";
+/// Subdirectory under `<state>/daemon/` holding pending 1-Tap Cron approval proposals.
+pub const CRON_PROPOSALS_DIR: &str = "cron-proposals";
+/// JSON schema version for [`CronProposal`] files.
+pub const CRON_PROPOSAL_SCHEMA: u32 = 1;
+/// Retention duration before completed one-shot Cron jobs are auto-pruned (24 hours).
+pub const ONCE_CRON_PRUNE_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
+/// Minimum allowed delay for Agent-proposed one-shot timers (5 minutes).
+pub const MIN_ONCE_CRON_DELAY_MS: i64 = 5 * 60 * 1000;
+/// Maximum allowed delay for Agent-proposed one-shot timers (24 hours).
+pub const MAX_ONCE_CRON_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// Maximum active uncompleted one-shot timers allowed when Agent proposes a new one-shot.
+pub const MAX_ACTIVE_ONCE_CRONS: usize = 5;
 /// Subdirectory under `<moss_home>/` holding isolated Cron definitions.
 pub const CRON_DIR: &str = "cron";
 /// Relative path to Cron job definitions under `<moss_home>/`.
@@ -1064,6 +1076,14 @@ pub fn minute_slot(now_ms: i64) -> i64 {
     now_ms.div_euclid(60_000)
 }
 
+/// Parse an RFC 3339 timestamp string into Unix milliseconds.
+pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    let dt =
+        time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
+            .ok()?;
+    i64::try_from(dt.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
 /// Pure-Rust 5-field Cron schedule matcher (`minute hour dom month dow`).
 ///
 /// Supports `*`, `*/n`, `a`, `a-b`, `a-b/n`, `a/n`, and comma-separated lists
@@ -1157,6 +1177,52 @@ impl CronSchedule {
     }
 }
 
+/// Compute the next `count` local-wall-clock fire times (Unix milliseconds) for
+/// `schedule` strictly after `from_ms` (aligned to full minute boundaries),
+/// searching up to 366 days ahead.
+pub fn next_fire_times(schedule: &CronSchedule, from_ms: i64, count: usize) -> Vec<i64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut ts = (from_ms.div_euclid(60_000).saturating_add(1)).saturating_mul(60_000);
+    let max_ts = ts.saturating_add(366 * 24 * 60 * 60_000);
+    while ts <= max_ts && out.len() < count {
+        let dt = CronDateTime::from_local_unix_ms(ts);
+        if schedule.matches_datetime(dt) {
+            out.push(ts);
+            ts = ts.saturating_add(60_000);
+            continue;
+        }
+        // Fast-forward when hour/month/day do not match to keep search sub-millisecond.
+        if (schedule.months & (1u16 << dt.month)) == 0 {
+            ts = ts.saturating_add(24 * 60 * 60_000);
+            ts = ts.saturating_sub(i64::from(dt.hour) * 3_600_000 + i64::from(dt.minute) * 60_000);
+            continue;
+        }
+        let dom_match = (schedule.days_of_month & (1u32 << dt.dom)) != 0;
+        let dow_match = (schedule.days_of_week & (1u8 << dt.dow)) != 0;
+        let day_ok = match (schedule.dom_wildcard, schedule.dow_wildcard) {
+            (true, true) => true,
+            (true, false) => dow_match,
+            (false, true) => dom_match,
+            (false, false) => dom_match || dow_match,
+        };
+        if !day_ok {
+            let mins_left_today = (24 - i64::from(dt.hour)) * 60 - i64::from(dt.minute);
+            ts = ts.saturating_add(mins_left_today.max(1) * 60_000);
+            continue;
+        }
+        if (schedule.hours & (1u32 << dt.hour)) == 0 {
+            let mins_left_hour = 60 - i64::from(dt.minute);
+            ts = ts.saturating_add(mins_left_hour.max(1) * 60_000);
+            continue;
+        }
+        ts = ts.saturating_add(60_000);
+    }
+    out
+}
+
 fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<u64> {
     if field.is_empty() {
         bail!("empty cron field");
@@ -1237,6 +1303,33 @@ fn parse_cron_bounded(raw: &str, min: u8, max: u8) -> Result<u8> {
     Ok(v)
 }
 
+/// Trigger specification for a unified fleet [`CronJob`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CronTrigger {
+    /// Standard 5-field POSIX recurring schedule.
+    Recurring { schedule: String },
+    /// One-shot delayed timer firing once at `now_ms >= run_at_ms`.
+    Once {
+        run_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_at_ms: Option<i64>,
+    },
+}
+
+/// Delivery target for a unified fleet [`CronJob`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CronTarget {
+    /// Deliver through Slack / Moss home channel (default when omitted).
+    Slack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+    },
+    /// Deliver prompt directly to a session's Per-Slot inbox (`"moss"` or `<slot_id>`).
+    Session { slot_id: String },
+}
+
 /// Execution mode for a scheduled [`CronJob`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1252,6 +1345,7 @@ pub enum CronMode {
 pub struct CronJob {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub schedule: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1267,6 +1361,18 @@ pub struct CronJob {
     pub last_run_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_output_hash: Option<String>,
+    /// Optional unified trigger (`Recurring` or `Once`). When `None`, falls back to `schedule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<CronTrigger>,
+    /// Optional unified target (`Slack` or `Session`). When `None`, falls back to `target_channel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CronTarget>,
+    /// Optional originating Slack channel so non-silent results route back cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_channel: Option<String>,
+    /// Optional originating Slack thread timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_thread_ts: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1274,16 +1380,77 @@ fn default_true() -> bool {
 }
 
 impl CronJob {
-    /// Validate job ID, name, 5-field Cron schedule, target channel, and mode payload.
+    /// Resolve the effective trigger, falling back to legacy `self.schedule`.
+    pub fn effective_trigger(&self) -> CronTrigger {
+        match &self.trigger {
+            Some(t) => t.clone(),
+            None => CronTrigger::Recurring {
+                schedule: self.schedule.clone(),
+            },
+        }
+    }
+
+    /// Resolve the effective target, falling back to legacy `self.target_channel`.
+    pub fn effective_target(&self) -> CronTarget {
+        match &self.target {
+            Some(t) => t.clone(),
+            None => CronTarget::Slack {
+                channel_id: self.target_channel.clone(),
+            },
+        }
+    }
+
+    /// Whether this job is a one-shot timer.
+    pub fn is_once(&self) -> bool {
+        matches!(self.trigger, Some(CronTrigger::Once { .. }))
+    }
+
+    /// Whether this job is a one-shot timer that has already fired.
+    pub fn is_completed_once(&self) -> bool {
+        matches!(
+            self.trigger,
+            Some(CronTrigger::Once {
+                completed_at_ms: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// Validate job ID, name, trigger (5-field Cron or Once timestamp), target, origin, and mode payload.
     pub fn validate(&self) -> Result<()> {
         validate_safe_id("cron job id", &self.id)?;
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
             bail!("invalid cron job name `{}`", self.name);
         }
-        CronSchedule::parse(&self.schedule)?;
+        match self.effective_trigger() {
+            CronTrigger::Recurring { schedule } => {
+                CronSchedule::parse(&schedule)?;
+            }
+            CronTrigger::Once { run_at_ms, .. } => {
+                if run_at_ms <= 0 {
+                    bail!("cron job `{}` one-shot run_at_ms must be positive", self.id);
+                }
+            }
+        }
         if let Some(ref ch) = self.target_channel {
             validate_channel_id(ch.trim())?;
+        }
+        match self.effective_target() {
+            CronTarget::Slack { channel_id } => {
+                if let Some(ref ch) = channel_id {
+                    validate_channel_id(ch.trim())?;
+                }
+            }
+            CronTarget::Session { slot_id } => {
+                validate_safe_id("cron target slot_id", slot_id.trim())?;
+            }
+        }
+        if let Some(ref ch) = self.origin_channel {
+            validate_channel_id(ch.trim())?;
+        }
+        if let Some(ref ts) = self.origin_thread_ts {
+            validate_thread_ts(ts.trim())?;
         }
         match &self.mode {
             CronMode::Agent { prompt } => {
@@ -1389,7 +1556,7 @@ impl CronStore {
         Ok(result)
     }
 
-    /// Return every enabled job whose 5-field [`CronSchedule`] matches `now_dt`
+    /// Return every enabled recurring job whose 5-field [`CronSchedule`] matches `now_dt`
     /// and that has NOT already executed in `minute_slot`.
     pub fn due_jobs(jobs: &[CronJob], now_dt: CronDateTime, minute_slot: i64) -> Vec<&CronJob> {
         jobs.iter()
@@ -1397,11 +1564,403 @@ impl CronStore {
                 if !job.enabled || job.last_run_slot == Some(minute_slot) {
                     return false;
                 }
-                CronSchedule::parse(&job.schedule)
-                    .is_ok_and(|schedule| schedule.matches_datetime(now_dt))
+                match job.effective_trigger() {
+                    CronTrigger::Recurring { schedule } => CronSchedule::parse(&schedule)
+                        .is_ok_and(|parsed| parsed.matches_datetime(now_dt)),
+                    CronTrigger::Once { .. } => false,
+                }
             })
             .collect()
     }
+
+    /// Return every enabled recurring OR one-shot job due at `(now_ms, now_dt, minute_slot)`.
+    pub fn due_jobs_at(
+        jobs: &[CronJob],
+        now_ms: i64,
+        now_dt: CronDateTime,
+        minute_slot: i64,
+    ) -> Vec<&CronJob> {
+        jobs.iter()
+            .filter(|job| {
+                if !job.enabled {
+                    return false;
+                }
+                match job.effective_trigger() {
+                    CronTrigger::Recurring { schedule } => {
+                        if job.last_run_slot == Some(minute_slot) {
+                            return false;
+                        }
+                        CronSchedule::parse(&schedule)
+                            .is_ok_and(|parsed| parsed.matches_datetime(now_dt))
+                    }
+                    CronTrigger::Once {
+                        run_at_ms,
+                        completed_at_ms,
+                    } => completed_at_ms.is_none() && now_ms >= run_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Remove completed one-shot jobs older than [`ONCE_CRON_PRUNE_AFTER_MS`] (24h).
+    /// Returns the number of pruned jobs.
+    pub fn prune_completed_once(jobs: &mut Vec<CronJob>, now_ms: i64) -> usize {
+        let before = jobs.len();
+        jobs.retain(|job| match job.trigger {
+            Some(CronTrigger::Once {
+                completed_at_ms: Some(done_ms),
+                ..
+            }) => now_ms.saturating_sub(done_ms) < ONCE_CRON_PRUNE_AFTER_MS,
+            _ => true,
+        });
+        before - jobs.len()
+    }
+}
+
+// ---------------------------------------------------------------- Cron Proposals (1-Tap Approval)
+
+/// Approval lifecycle state of a [`CronProposal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronProposalStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+fn default_cron_proposal_schema() -> u32 {
+    CRON_PROPOSAL_SCHEMA
+}
+
+/// Pending 1-Tap approval proposal stored under `<state>/daemon/cron-proposals/<ulid>.json`.
+///
+/// INVARIANT: `CronProposal` ONLY represents `CronMode::Agent` jobs (`prompt: String`).
+/// `CronMode::NoAgent` shell commands are NEVER proposable by agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronProposal {
+    #[serde(default = "default_cron_proposal_schema")]
+    pub schema: u32,
+    pub id: String,
+    pub name: String,
+    pub trigger: CronTrigger,
+    pub target: CronTarget,
+    pub prompt: String,
+    pub proposed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_thread_ts: Option<String>,
+    #[serde(default)]
+    pub next_fires: Vec<i64>,
+    pub created_at_ms: i64,
+    pub status: CronProposalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_job_id: Option<String>,
+}
+
+impl CronProposal {
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != CRON_PROPOSAL_SCHEMA {
+            bail!(
+                "unsupported cron proposal schema {} (expected {CRON_PROPOSAL_SCHEMA})",
+                self.schema
+            );
+        }
+        validate_safe_id("cron proposal id", &self.id)?;
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+            bail!("invalid cron proposal name `{}`", self.name);
+        }
+        if self.prompt.trim().is_empty() {
+            bail!("cron proposal `{}` prompt cannot be empty", self.id);
+        }
+        if self.prompt.len() > MAX_CRON_PROMPT_BYTES {
+            bail!(
+                "cron proposal `{}` prompt exceeds {MAX_CRON_PROMPT_BYTES} bytes",
+                self.id
+            );
+        }
+        if self.proposed_by.trim().is_empty() || self.proposed_by.chars().any(char::is_control) {
+            bail!("invalid proposed_by `{}`", self.proposed_by);
+        }
+        match &self.trigger {
+            CronTrigger::Recurring { schedule } => {
+                CronSchedule::parse(schedule)?;
+            }
+            CronTrigger::Once { run_at_ms, .. } => {
+                if *run_at_ms <= 0 {
+                    bail!("cron proposal `{}` run_at_ms must be positive", self.id);
+                }
+            }
+        }
+        match &self.target {
+            CronTarget::Slack { channel_id } => {
+                if let Some(ref ch) = channel_id {
+                    validate_channel_id(ch.trim())?;
+                }
+            }
+            CronTarget::Session { slot_id } => {
+                validate_safe_id("cron proposal target slot_id", slot_id.trim())?;
+            }
+        }
+        if let Some(ref ch) = self.origin_channel {
+            validate_channel_id(ch.trim())?;
+        }
+        if let Some(ref ts) = self.origin_thread_ts {
+            validate_thread_ts(ts.trim())?;
+        }
+        Ok(())
+    }
+}
+
+/// Atomic, symlink-safe, `flock`-serialized store for `<state>/daemon/cron-proposals/`.
+pub struct CronProposalStore;
+
+impl CronProposalStore {
+    /// `<state>/daemon/cron-proposals/`.
+    pub fn dir(state_dir: &Path) -> PathBuf {
+        crate::daemon::Paths::new(state_dir)
+            .dir
+            .join(CRON_PROPOSALS_DIR)
+    }
+
+    /// Validate and atomically persist a new pending [`CronProposal`].
+    pub fn propose(state_dir: &Path, mut proposal: CronProposal) -> Result<CronProposal> {
+        if proposal.id.trim().is_empty() {
+            proposal.id = ulid::Ulid::generate().to_string();
+        }
+        proposal.schema = CRON_PROPOSAL_SCHEMA;
+        proposal.status = CronProposalStatus::Pending;
+        proposal.decided_by = None;
+        proposal.decided_at_ms = None;
+        proposal.created_job_id = None;
+        proposal.validate()?;
+        if proposal.next_fires.is_empty() {
+            proposal.next_fires = match &proposal.trigger {
+                CronTrigger::Recurring { schedule } => CronSchedule::parse(schedule)
+                    .map(|s| next_fire_times(&s, proposal.created_at_ms, 3))
+                    .unwrap_or_default(),
+                CronTrigger::Once { run_at_ms, .. } => vec![*run_at_ms],
+            };
+        }
+        let dir = ensure_cron_proposals_dir_no_symlink(state_dir)?;
+        let _lock = acquire_dir_lock(&dir, CRON_LOCK_FILENAME)?;
+        let filename = format!("{}.json", proposal.id);
+        let mut text =
+            serde_json::to_string_pretty(&proposal).context("serialize cron proposal JSON")?;
+        text.push('\n');
+        write_atomic_file_no_follow(&dir, &filename, text.as_bytes())?;
+        Ok(proposal)
+    }
+
+    /// Read a single [`CronProposal`] by ID without following symlinks.
+    pub fn get(state_dir: &Path, id: &str) -> Result<Option<CronProposal>> {
+        let valid_id = validate_safe_id("cron proposal id", id.trim())?;
+        if !state_dir.is_absolute() {
+            bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+        }
+        let Some(dir) = verify_existing_dir_chain(state_dir, &["daemon", CRON_PROPOSALS_DIR])?
+        else {
+            return Ok(None);
+        };
+        let path = dir.join(format!("{valid_id}.json"));
+        let Some(raw) = read_regular_no_follow(&path, MAX_NOTICE_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        let parsed: CronProposal =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if parsed.id != valid_id {
+            bail!("cron proposal id mismatch in {}", path.display());
+        }
+        Ok(Some(parsed))
+    }
+
+    /// List all `Pending` cron proposals sorted chronologically by `(created_at_ms, id)`.
+    pub fn list_pending(state_dir: &Path) -> Result<Vec<CronProposal>> {
+        if !state_dir.is_absolute() {
+            bail!("{}", crate::store_dir::NOT_ABSOLUTE);
+        }
+        let Some(dir) = verify_existing_dir_chain(state_dir, &["daemon", CRON_PROPOSALS_DIR])?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("read cron proposals dir {}", dir.display()))?
+        {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let stem = &name[..name.len() - 5];
+            if validate_safe_id("cron proposal id", stem).is_err() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(Some(raw)) = read_regular_no_follow(&path, MAX_NOTICE_FILE_BYTES) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<CronProposal>(&raw) else {
+                continue;
+            };
+            if parsed.id == stem
+                && parsed.status == CronProposalStatus::Pending
+                && parsed.validate().is_ok()
+            {
+                out.push(parsed);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    /// Atomically approve or reject a `Pending` proposal. On approval, creates a
+    /// `CronMode::Agent` [`CronJob`] in `CronStore` under lock and records its job ID.
+    pub fn decide(
+        state_dir: &Path,
+        home: &Path,
+        id: &str,
+        approve: bool,
+        actor: &str,
+    ) -> Result<(CronProposal, Option<CronJob>)> {
+        let valid_id = validate_safe_id("cron proposal id", id.trim())?;
+        let actor_clean = actor.trim();
+        if actor_clean.is_empty() || actor_clean.chars().any(char::is_control) {
+            bail!("invalid cron proposal decision actor `{actor}`");
+        }
+        let dir = ensure_cron_proposals_dir_no_symlink(state_dir)?;
+        let _lock = acquire_dir_lock(&dir, CRON_LOCK_FILENAME)?;
+        let filename = format!("{valid_id}.json");
+        let path = dir.join(&filename);
+        let Some(raw) = read_regular_no_follow(&path, MAX_NOTICE_FILE_BYTES)? else {
+            bail!("cron proposal `{valid_id}` not found");
+        };
+        let mut proposal: CronProposal =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if proposal.id != valid_id {
+            bail!("cron proposal id mismatch for `{valid_id}`");
+        }
+        if proposal.status != CronProposalStatus::Pending {
+            bail!(
+                "cron proposal `{valid_id}` is already decided ({:?})",
+                proposal.status
+            );
+        }
+        proposal.validate()?;
+        let now_ms = crate::slot::now_ms();
+        let created_job = if approve {
+            let schedule_str = match &proposal.trigger {
+                CronTrigger::Recurring { schedule } => schedule.clone(),
+                CronTrigger::Once { .. } => String::new(),
+            };
+            let target_channel = match &proposal.target {
+                CronTarget::Slack { channel_id } => channel_id.clone(),
+                CronTarget::Session { .. } => None,
+            };
+            let job = CronJob {
+                id: format!("cron-{}", ulid::Ulid::generate().to_string().to_lowercase()),
+                name: proposal.name.clone(),
+                schedule: schedule_str,
+                enabled: true,
+                mode: CronMode::Agent {
+                    prompt: proposal.prompt.clone(),
+                },
+                target_channel,
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+                trigger: Some(proposal.trigger.clone()),
+                target: Some(proposal.target.clone()),
+                origin_channel: proposal.origin_channel.clone(),
+                origin_thread_ts: proposal.origin_thread_ts.clone(),
+            };
+            job.validate()?;
+            CronStore::mutate_locked(home, |jobs| {
+                jobs.push(job.clone());
+                Ok(())
+            })?;
+            proposal.status = CronProposalStatus::Approved;
+            proposal.created_job_id = Some(job.id.clone());
+            Some(job)
+        } else {
+            proposal.status = CronProposalStatus::Rejected;
+            None
+        };
+        proposal.decided_by = Some(actor_clean.to_string());
+        proposal.decided_at_ms = Some(now_ms);
+        let mut text =
+            serde_json::to_string_pretty(&proposal).context("serialize cron proposal JSON")?;
+        text.push('\n');
+        write_atomic_file_no_follow(&dir, &filename, text.as_bytes())?;
+        Ok((proposal, created_job))
+    }
+}
+
+/// `<state>/daemon/cron-proposals/`.
+pub fn cron_proposals_dir(state_dir: &Path) -> PathBuf {
+    CronProposalStore::dir(state_dir)
+}
+
+/// Top-level convenience wrapper around [`CronProposalStore::propose`].
+pub fn propose_cron(state_dir: &Path, proposal: CronProposal) -> Result<CronProposal> {
+    CronProposalStore::propose(state_dir, proposal)
+}
+
+/// Top-level convenience wrapper around [`CronProposalStore::list_pending`].
+pub fn list_pending_cron_proposals(state_dir: &Path) -> Result<Vec<CronProposal>> {
+    CronProposalStore::list_pending(state_dir)
+}
+
+/// Top-level convenience wrapper around [`CronProposalStore::get`].
+pub fn get_cron_proposal(state_dir: &Path, id: &str) -> Result<Option<CronProposal>> {
+    CronProposalStore::get(state_dir, id)
+}
+
+/// Top-level convenience wrapper around [`CronProposalStore::decide`].
+pub fn decide_cron_proposal(
+    state_dir: &Path,
+    home: &Path,
+    id: &str,
+    approve: bool,
+    actor: &str,
+) -> Result<(CronProposal, Option<CronJob>)> {
+    CronProposalStore::decide(state_dir, home, id, approve, actor)
+}
+
+fn ensure_cron_proposals_dir_no_symlink(state_dir: &Path) -> Result<PathBuf> {
+    let daemon_dir = ensure_daemon_dir_no_symlink(state_dir)?;
+    let dir = daemon_dir.join(CRON_PROPOSALS_DIR);
+    if !refuse_symlink_at(&dir, true)? {
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = refuse_symlink_at(&dir, true)?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+        }
+    } else {
+        crate::store_dir::make_private(&dir, 0o700);
+    }
+    Ok(dir)
 }
 
 fn parse_cron_jobs_json(raw: &str, path: &Path) -> Result<Vec<CronJob>> {
@@ -2985,6 +3544,10 @@ mod tests {
             last_run_slot: None,
             last_run_at_ms: None,
             last_output_hash: None,
+            trigger: None,
+            target: None,
+            origin_channel: None,
+            origin_thread_ts: None,
         };
         CronStore::save_atomic(&home, std::slice::from_ref(&job)).unwrap();
 
@@ -3329,5 +3892,181 @@ mod tests {
         assert_eq!(w1.semantic_key(), w2.semantic_key());
         w2.workers[0].remaining_secs = 539; // crosses minute boundary (10m -> 9m)
         assert_ne!(w1.semantic_key(), w2.semantic_key());
+    }
+
+    #[test]
+    fn unified_cron_once_session_target_next_fires_and_proposals_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let home = dir.path().join("moss");
+        std::fs::create_dir_all(&state).unwrap();
+
+        // 1. Legacy 5-field jobs.json without trigger/target/origin deserializes losslessly.
+        let cron_dir = CronStore::dir(&home);
+        std::fs::create_dir_all(&cron_dir).unwrap();
+        std::fs::write(
+            CronStore::jobs_path(&home),
+            r#"{
+              "schema": 1,
+              "jobs": [{
+                "id": "legacy-job",
+                "name": "Legacy check",
+                "schedule": "0 9 * * *",
+                "enabled": true,
+                "mode": { "type": "agent", "prompt": "check status" },
+                "target_channel": "C0TEAM001"
+              }]
+            }"#,
+        )
+        .unwrap();
+        let legacy = CronStore::load(&home).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(
+            legacy[0].effective_trigger(),
+            CronTrigger::Recurring {
+                schedule: "0 9 * * *".into()
+            }
+        );
+        assert_eq!(
+            legacy[0].effective_target(),
+            CronTarget::Slack {
+                channel_id: Some("C0TEAM001".into())
+            }
+        );
+
+        // 2. next_fire_times returns 3 monotonically increasing matching timestamps.
+        let sched = CronSchedule::parse("*/15 * * * *").unwrap();
+        let base_ms = 1_765_768_800_000i64;
+        let fires = next_fire_times(&sched, base_ms, 3);
+        assert_eq!(fires.len(), 3);
+        assert!(fires[0] > base_ms);
+        assert_eq!(fires[1] - fires[0], 15 * 60_000);
+        assert_eq!(fires[2] - fires[1], 15 * 60_000);
+
+        // 3. Once trigger due evaluation + 24h auto-prune.
+        let once_job = CronJob {
+            id: "once-ci".into(),
+            name: "Re-check CI".into(),
+            schedule: String::new(),
+            enabled: true,
+            mode: CronMode::Agent {
+                prompt: "Verify build status".into(),
+            },
+            target_channel: None,
+            silent_if_empty: true,
+            last_run_slot: None,
+            last_run_at_ms: None,
+            last_output_hash: None,
+            trigger: Some(CronTrigger::Once {
+                run_at_ms: 10_000,
+                completed_at_ms: None,
+            }),
+            target: Some(CronTarget::Session {
+                slot_id: "01JEXAMPLE0000000000000001".into(),
+            }),
+            origin_channel: Some("D0OWNER01".into()),
+            origin_thread_ts: Some("1765000001.000100".into()),
+        };
+        once_job.validate().unwrap();
+        let dt = CronDateTime::from_local_unix_ms(10_000);
+        assert!(CronStore::due_jobs_at(std::slice::from_ref(&once_job), 9_999, dt, 0).is_empty());
+        assert_eq!(
+            CronStore::due_jobs_at(std::slice::from_ref(&once_job), 10_000, dt, 0).len(),
+            1
+        );
+
+        let mut list = vec![CronJob {
+            trigger: Some(CronTrigger::Once {
+                run_at_ms: 10_000,
+                completed_at_ms: Some(10_000),
+            }),
+            ..once_job.clone()
+        }];
+        assert_eq!(
+            CronStore::prune_completed_once(&mut list, 10_000 + 60_000),
+            0
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            CronStore::prune_completed_once(&mut list, 10_000 + ONCE_CRON_PRUNE_AFTER_MS),
+            1
+        );
+        assert!(list.is_empty());
+
+        // 4. CronProposalStore: propose -> list -> approve adds job to CronStore -> replay rejected.
+        let prop = propose_cron(
+            &state,
+            CronProposal {
+                schema: CRON_PROPOSAL_SCHEMA,
+                id: String::new(),
+                name: "Morning standup".into(),
+                trigger: CronTrigger::Recurring {
+                    schedule: "30 9 * * 1-5".into(),
+                },
+                target: CronTarget::Session {
+                    slot_id: "moss".into(),
+                },
+                prompt: "Summarize open items".into(),
+                proposed_by: "moss".into(),
+                origin_channel: Some("D0OWNER01".into()),
+                origin_thread_ts: None,
+                next_fires: Vec::new(),
+                created_at_ms: base_ms,
+                status: CronProposalStatus::Pending,
+                decided_by: None,
+                decided_at_ms: None,
+                created_job_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(prop.next_fires.len(), 3);
+        let pending = list_pending_cron_proposals(&state).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, prop.id);
+
+        let (approved, created_job) =
+            decide_cron_proposal(&state, &home, &prop.id, true, "U0OWNER").unwrap();
+        assert_eq!(approved.status, CronProposalStatus::Approved);
+        let job = created_job.expect("approved proposal creates CronJob");
+        assert!(matches!(job.mode, CronMode::Agent { .. }));
+        assert_eq!(approved.created_job_id.as_deref(), Some(job.id.as_str()));
+        assert!(list_pending_cron_proposals(&state).unwrap().is_empty());
+        assert!(CronStore::load(&home)
+            .unwrap()
+            .iter()
+            .any(|j| j.id == job.id));
+
+        // Re-deciding an already approved proposal fails closed.
+        assert!(decide_cron_proposal(&state, &home, &prop.id, false, "U0OWNER").is_err());
+
+        // Rejecting a proposal does NOT add a CronJob.
+        let prop2 = propose_cron(
+            &state,
+            CronProposal {
+                schema: CRON_PROPOSAL_SCHEMA,
+                id: String::new(),
+                name: "Noisy check".into(),
+                trigger: CronTrigger::Once {
+                    run_at_ms: base_ms + 600_000,
+                    completed_at_ms: None,
+                },
+                target: CronTarget::Slack { channel_id: None },
+                prompt: "Check again".into(),
+                proposed_by: "moss".into(),
+                origin_channel: None,
+                origin_thread_ts: None,
+                next_fires: Vec::new(),
+                created_at_ms: base_ms,
+                status: CronProposalStatus::Pending,
+                decided_by: None,
+                decided_at_ms: None,
+                created_job_id: None,
+            },
+        )
+        .unwrap();
+        let (rejected, maybe_job) =
+            decide_cron_proposal(&state, &home, &prop2.id, false, "U0OWNER").unwrap();
+        assert_eq!(rejected.status, CronProposalStatus::Rejected);
+        assert!(maybe_job.is_none());
     }
 }

@@ -28,6 +28,9 @@ import { memo, useState, type CSSProperties } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { StatusPill } from '../../components/larry-ui'
+import { cn } from '../../lib/cn'
+import { formatTokenCount } from '../../lib/format'
+import { resolveContextUsageVisual } from './NodeInspectorContextSection'
 import { getRoleVisual } from './roleMeta'
 import { sessionStatusMeta } from './sessionStatus'
 import type {
@@ -184,6 +187,43 @@ export const MossKubeNode = memo(function MossKubeNode({
   )
 })
 
+type SessionVisualState = 'orphan' | 'interrupted' | 'attention' | 'busy' | 'idle'
+
+function resolveSessionVisualState(flags: {
+  isOrphan: boolean
+  isInterrupted: boolean
+  isClosed: boolean
+  isAttention: boolean
+  isBusy: boolean
+}): SessionVisualState {
+  if (flags.isOrphan) return 'orphan'
+  if (flags.isInterrupted || flags.isClosed) return 'interrupted'
+  if (flags.isAttention) return 'attention'
+  if (flags.isBusy) return 'busy'
+  return 'idle'
+}
+
+const RAIL_COLOR_BY_STATE: Record<SessionVisualState, string> = {
+  busy: 'var(--primary)',
+  attention: 'var(--amber)',
+  interrupted: 'var(--crimson)',
+  orphan: 'var(--amber)',
+  idle: 'var(--moss)',
+}
+
+function resolveSessionAgentTileClass(
+  isBusy: boolean,
+  isAttention: boolean,
+  isInterrupted: boolean,
+  isLeader: boolean,
+): string {
+  if (isBusy) return 'border-primary-border bg-primary-soft/80'
+  if (isAttention) return 'border-amber-border bg-amber-soft/90'
+  if (isInterrupted) return 'border-crimson-border bg-crimson-soft/75'
+  if (isLeader) return 'border-indigo-border bg-indigo-soft/80'
+  return 'border-border bg-surface-stage'
+}
+
 export const SessionAgentNode = memo(function SessionAgentNode({
   data,
   selected,
@@ -212,28 +252,14 @@ export const SessionAgentNode = memo(function SessionAgentNode({
   const isBusy = session.status === 'running' && session.busy && !isAttention
   const isIdle = session.status === 'running' && !session.busy && !isAttention
 
-  // 5-state visual tokens: unmistakable even when zoomed out to 45%
-  const visualState = isOrphan
-    ? 'orphan'
-    : isInterrupted || isClosed
-      ? 'interrupted'
-      : isAttention
-        ? 'attention'
-        : isBusy
-          ? 'busy'
-          : 'idle'
-
-  const railColor =
-    visualState === 'busy'
-      ? 'var(--primary)'
-      : visualState === 'attention'
-        ? 'var(--amber)'
-        : visualState === 'interrupted'
-          ? 'var(--crimson)'
-          : visualState === 'orphan'
-            ? 'var(--amber)'
-            : 'var(--moss)'
-
+  const visualState = resolveSessionVisualState({
+    isOrphan,
+    isInterrupted,
+    isClosed,
+    isAttention,
+    isBusy,
+  })
+  const railColor = RAIL_COLOR_BY_STATE[visualState]
   const isSelectedOrHit = Boolean(selected || highlighted)
 
   const cardSurfaceStyle: CSSProperties = (() => {
@@ -316,8 +342,11 @@ export const SessionAgentNode = memo(function SessionAgentNode({
     }
     return list
   })()
+  const contextUsage = session.context_usage ?? null
+  const contextPct = contextUsage ? Math.max(0, Math.min(100, Math.round(contextUsage.pct))) : null
+  const contextVisual = contextPct !== null ? resolveContextUsageVisual(contextPct) : null
   const hasTasks = activeTaskPills.length > 0
-  const maxVisibleTaskPills = activeTaskPills.length > 2 ? 1 : 2
+  const maxVisibleTaskPills = contextVisual !== null || activeTaskPills.length > 2 ? 1 : 2
   const visibleTaskPills = activeTaskPills.slice(0, maxVisibleTaskPills)
   const overflowTaskPills = activeTaskPills.slice(maxVisibleTaskPills)
 
@@ -383,18 +412,10 @@ export const SessionAgentNode = memo(function SessionAgentNode({
         <div className="flex min-w-0 items-center gap-2">
           <div className="relative shrink-0">
             <span
-              className={[
+              className={cn(
                 'inline-flex size-7 items-center justify-center rounded-[7px] border',
-                isBusy
-                  ? 'border-primary-border bg-primary-soft/80'
-                  : isAttention
-                    ? 'border-amber-border bg-amber-soft/90'
-                    : isInterrupted
-                      ? 'border-crimson-border bg-crimson-soft/75'
-                      : isLeader
-                        ? 'border-indigo-border bg-indigo-soft/80'
-                        : 'border-border bg-surface-stage',
-              ].join(' ')}
+                resolveSessionAgentTileClass(isBusy, isAttention, isInterrupted, isLeader),
+              )}
             >
               <AgentIcon agent={session.agent} size="xs" showTooltip={false} />
             </span>
@@ -493,6 +514,20 @@ export const SessionAgentNode = memo(function SessionAgentNode({
           >
             <RiTimeLine className="size-2.5 shrink-0" aria-hidden="true" />
             <span>待同步</span>
+          </span>
+        )}
+
+        {contextUsage && contextVisual && contextPct !== null && (
+          <span
+            data-slot="topology-session-context-pill"
+            data-context-level={contextVisual.level}
+            title={`上下文窗口：${formatTokenCount(contextUsage.used_tokens)} / ${formatTokenCount(contextUsage.window_tokens)} (${contextPct}%)`}
+            className={cn(
+              'inline-flex shrink-0 items-center whitespace-nowrap rounded-[var(--r-chip)] border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums',
+              contextVisual.pillClass,
+            )}
+          >
+            ctx {contextPct}%
           </span>
         )}
 

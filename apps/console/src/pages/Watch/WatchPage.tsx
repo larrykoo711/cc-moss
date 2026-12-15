@@ -20,6 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
+import { CronManagerPanel } from '../../components/CronManagerPanel'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
@@ -33,6 +34,9 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
+import { cn } from '../../lib/cn'
+import { formatClockTime, formatRelativeTime } from '../../lib/format'
 import { notify } from '../../lib/notify'
 import type { RuntimeItem, RuntimeWatchResponse, WatchModuleStatus } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
@@ -116,26 +120,11 @@ function policyShortLabel(mode: string): string {
 }
 
 function formatLocalClock(iso?: string | null): string {
-  if (!iso) return '未记录'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso.replace('T', ' ').slice(11, 19)
-  return d.toLocaleTimeString(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  })
+  return formatClockTime(iso, { seconds: true, emptyFallback: '未记录' })
 }
 
-function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return '尚未核查'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return '刚刚'
-  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000))
-  if (diffSec < 60) return '刚刚'
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
-  return `${Math.floor(diffSec / 86400)} 天前`
+function formatCheckedRelative(iso?: string | null): string {
+  return formatRelativeTime(iso, { emptyFallback: '尚未核查', invalidFallback: '刚刚' })
 }
 
 function shortenPath(raw?: string | null): string {
@@ -224,38 +213,49 @@ function RuntimeBrandTile({ id }: Readonly<{ id: string }>) {
   )
 }
 
+const WATCH_BOX_TONE_CLASS: Record<StatusPillTone, string> = {
+  crimson: 'border-crimson-border bg-crimson-soft text-crimson-ink',
+  amber: 'border-amber-border bg-amber-soft text-amber-ink',
+  neutral: 'border-border bg-surface-stage text-muted-foreground',
+  moss: 'border-moss-border/70 bg-moss-soft/75 text-moss-ink',
+  primary: 'border-primary-border bg-primary-soft text-primary-ink',
+  indigo: 'border-indigo-border bg-indigo-soft text-indigo-ink',
+}
+
+const WATCH_STATION_ICONS: Record<string, typeof RiPulseLine> = {
+  session_lifecycle: RiPulseLine,
+  runtime_binary: RiTerminalBoxLine,
+  env_hygiene: RiShieldCheckLine,
+  disk_resource: RiHardDrive2Line,
+}
+
 function WatchStationIcon({ id, status }: Readonly<{ id: string; status: string }>) {
   const tone = statusToTone(status)
-  const boxTone =
-    tone === 'crimson'
-      ? 'border-crimson-border bg-crimson-soft text-crimson-ink'
-      : tone === 'amber'
-        ? 'border-amber-border bg-amber-soft text-amber-ink'
-        : tone === 'neutral'
-          ? 'border-border bg-surface-stage text-muted-foreground'
-          : 'border-moss-border/70 bg-moss-soft/75 text-moss-ink'
-
-  const Icon =
-    id === 'session_lifecycle'
-      ? RiPulseLine
-      : id === 'runtime_binary'
-        ? RiTerminalBoxLine
-        : id === 'env_hygiene'
-          ? RiShieldCheckLine
-          : id === 'disk_resource'
-            ? RiHardDrive2Line
-            : RiSparkling2Line
+  const boxTone = WATCH_BOX_TONE_CLASS[tone]
+  const Icon = WATCH_STATION_ICONS[id] ?? RiSparkling2Line
 
   return (
     <span
-      className={[
+      className={cn(
         'inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border',
         boxTone,
-      ].join(' ')}
+      )}
     >
       <Icon className="size-3.5" aria-hidden="true" />
     </span>
   )
+}
+
+function resolveHygieneSurfaceClass(alert: boolean, ok: boolean): string {
+  if (alert) return 'border-crimson-border/80 bg-crimson-soft/45'
+  if (ok) return 'border-border/75 bg-surface-stage/65'
+  return 'border-amber-border/80 bg-amber-soft/45'
+}
+
+function resolveHygieneValueClass(alert: boolean, ok: boolean): string {
+  if (alert) return 'text-crimson-ink'
+  if (ok) return 'text-muted-foreground'
+  return 'text-amber-ink'
 }
 
 function HygieneTile({
@@ -274,17 +274,11 @@ function HygieneTile({
   return (
     <MossTooltip content={`${label}：${value}`}>
       <div
-        className={[
+        className={cn(
           'flex items-center justify-between gap-2 rounded-[var(--r-control)] border px-3 py-2.5 transition-colors',
-          alert
-            ? 'border-crimson-border/80 bg-crimson-soft/45'
-            : ok
-              ? 'border-border/75 bg-surface-stage/65'
-              : 'border-amber-border/80 bg-amber-soft/45',
-          fullWidth ? 'sm:col-span-2' : '',
-        ]
-          .filter(Boolean)
-          .join(' ')}
+          resolveHygieneSurfaceClass(alert, ok),
+          fullWidth && 'sm:col-span-2',
+        )}
       >
         <div className="flex min-w-0 items-center gap-2">
           {alert ? (
@@ -296,12 +290,7 @@ function HygieneTile({
           )}
           <span className="truncate text-[12.5px] font-medium text-foreground">{label}</span>
         </div>
-        <span
-          className={[
-            'shrink-0 text-[11.5px] font-medium',
-            alert ? 'text-crimson-ink' : ok ? 'text-muted-foreground' : 'text-amber-ink',
-          ].join(' ')}
-        >
+        <span className={cn('shrink-0 text-[11.5px] font-medium', resolveHygieneValueClass(alert, ok))}>
           {value}
         </span>
       </div>
@@ -459,8 +448,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   )
 
   const handleCopyPath = useCallback((path: string, label: string) => {
-    void navigator.clipboard?.writeText(path)
-    notify.copied(`${label} 路径`, shortenPath(path))
+    void copyWithToast(path, `${label} 路径`, { detail: shortenPath(path) })
   }, [])
 
   const hygieneIssueCount = data?.hygiene.issues.length ?? 0
@@ -540,7 +528,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                   ))}
                 </ul>
                 <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-subtle">
-                  <span>核查于 {formatRelativeTime(data?.checked_at)}</span>
+                  <span>核查于 {formatCheckedRelative(data?.checked_at)}</span>
                   <button
                     type="button"
                     disabled={checking || checkCooldown.active}
@@ -811,7 +799,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             </div>
             <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
               <span>上游核查</span>
-              <span className="font-mono text-foreground">{formatRelativeTime(data.checked_at)}</span>
+              <span className="font-mono text-foreground">{formatCheckedRelative(data.checked_at)}</span>
             </div>
           </div>
 
@@ -1077,6 +1065,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Row 3: Full Fleet Cron CRUD Manager (T8.16) */}
+      <section aria-label="舰队定时任务管理">
+        <CronManagerPanel botName={botName} />
       </section>
 
       {/* Upgraded Visual Watch Station DetailSheet */}

@@ -9,6 +9,8 @@ import type {
   ChannelRolesResponse,
   ContactsResponse,
   CreateTodoInput,
+  CronJobItem,
+  CronJobMutationInput,
   DeliverablesResponse,
   IdentityInfo,
   InboxResponse,
@@ -532,6 +534,22 @@ export const api = {
     })
   },
 
+  async setMemberStopMute(
+    slotId: string,
+    muted: boolean,
+  ): Promise<{ ok: boolean; slot_id: string; stop_notify_muted: boolean }> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return { ok: true, slot_id: slotId, stop_notify_muted: muted }
+    }
+    return requestJson<{ ok: boolean; slot_id: string; stop_notify_muted: boolean }>(
+      `/api/v1/team/member/${encodeURIComponent(slotId)}/mute-stop`,
+      {
+        method: 'POST',
+        body: { muted },
+      },
+    )
+  },
+
   async getAudit(
     params: {
       view?: AuditViewFilter
@@ -712,6 +730,80 @@ export const api = {
       method: 'PATCH',
       body: input,
     })
+  },
+
+  async createCronJob(payload: CronJobMutationInput): Promise<CronJobItem | SwitchesResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      const id = `demo-cron-${Date.now().toString(36)}`
+      return {
+        id,
+        name: payload.name,
+        trigger_kind: payload.trigger_kind,
+        schedule: payload.schedule ?? '',
+        run_at_ms: payload.run_at_ms ?? null,
+        completed_at_ms: null,
+        target_kind: payload.target_kind,
+        target_id: payload.target_id ?? null,
+        mode: payload.mode,
+        prompt: payload.prompt ?? null,
+        command: payload.command ?? null,
+        enabled: payload.enabled ?? true,
+        last_run_at: null,
+      }
+    }
+    return requestJson<CronJobItem | SwitchesResponse>('/api/v1/cron', {
+      method: 'POST',
+      body: payload,
+    })
+  },
+
+  async updateCronJob(
+    id: string,
+    payload: Partial<CronJobMutationInput>,
+  ): Promise<CronJobItem | SwitchesResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return {
+        id,
+        name: payload.name ?? id,
+        trigger_kind: payload.trigger_kind ?? 'recurring',
+        schedule: payload.schedule ?? '0 9 * * *',
+        run_at_ms: payload.run_at_ms ?? null,
+        completed_at_ms: null,
+        target_kind: payload.target_kind ?? 'slack',
+        target_id: payload.target_id ?? null,
+        mode: payload.mode ?? 'agent',
+        prompt: payload.prompt ?? null,
+        command: payload.command ?? null,
+        enabled: payload.enabled ?? true,
+        last_run_at: null,
+      }
+    }
+    return requestJson<CronJobItem | SwitchesResponse>(`/api/v1/cron/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: payload,
+    })
+  },
+
+  async deleteCronJob(id: string): Promise<{ ok?: boolean; deleted?: boolean; id: string }> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return { ok: true, deleted: true, id }
+    }
+    return requestJson<{ ok?: boolean; deleted?: boolean; id: string }>(
+      `/api/v1/cron/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async runCronJobNow(
+    id: string,
+  ): Promise<{ ok?: boolean; queued?: boolean; id: string; message?: string }> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return { ok: true, queued: true, id, message: '已触发立即执行（演示模式）' }
+    }
+    return requestJson<{ ok?: boolean; queued?: boolean; id: string; message?: string }>(
+      `/api/v1/cron/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    )
   },
 
   async rotateWebToken(): Promise<{ rotated: boolean; csrf_token: string }> {

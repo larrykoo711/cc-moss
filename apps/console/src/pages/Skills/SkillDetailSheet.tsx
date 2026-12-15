@@ -30,6 +30,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { SkillDetailResponse, SkillItem } from '../../lib/types'
@@ -241,50 +242,49 @@ export function SkillDetailSheet({
   const handleCopyPath = useCallback(async () => {
     const path = activeItem?.path
     if (!path) return
-    try {
-      await navigator.clipboard.writeText(path)
-      setCopiedPath(true)
-      notify.copied('技能路径', path)
-      if (pathCopyTimerRef.current !== null) window.clearTimeout(pathCopyTimerRef.current)
-      pathCopyTimerRef.current = window.setTimeout(() => {
-        setCopiedPath(false)
-        pathCopyTimerRef.current = null
-      }, 1800)
-    } catch {
-      notify.error('复制技能路径失败', { description: '请检查剪贴板权限或手动选中路径复制' })
-    }
+    const ok = await copyWithToast(path, '技能路径', {
+      detail: path,
+      errorTitle: '复制技能路径失败',
+      errorDescription: '请检查剪贴板权限或手动选中路径复制',
+    })
+    if (!ok) return
+    setCopiedPath(true)
+    if (pathCopyTimerRef.current !== null) window.clearTimeout(pathCopyTimerRef.current)
+    pathCopyTimerRef.current = window.setTimeout(() => {
+      setCopiedPath(false)
+      pathCopyTimerRef.current = null
+    }, 1800)
   }, [activeItem?.path])
 
   const handleCopyMarkdown = useCallback(async () => {
     const body = detail?.body_markdown
     if (!body) return
-    try {
-      await navigator.clipboard.writeText(body)
-      setCopiedMarkdown(true)
-      notify.copied('SKILL.md 正文')
-      if (mdCopyTimerRef.current !== null) window.clearTimeout(mdCopyTimerRef.current)
-      mdCopyTimerRef.current = window.setTimeout(() => {
-        setCopiedMarkdown(false)
-        mdCopyTimerRef.current = null
-      }, 1800)
-    } catch {
-      notify.error('复制正文失败', { description: '请检查剪贴板权限或手动选中正文复制' })
-    }
+    const ok = await copyWithToast(body, 'SKILL.md 正文', {
+      errorTitle: '复制正文失败',
+      errorDescription: '请检查剪贴板权限或手动选中正文复制',
+    })
+    if (!ok) return
+    setCopiedMarkdown(true)
+    if (mdCopyTimerRef.current !== null) window.clearTimeout(mdCopyTimerRef.current)
+    mdCopyTimerRef.current = window.setTimeout(() => {
+      setCopiedMarkdown(false)
+      mdCopyTimerRef.current = null
+    }, 1800)
   }, [detail?.body_markdown])
 
   const handleCopySnapshotId = useCallback(async (snapId: string) => {
-    try {
-      await navigator.clipboard.writeText(snapId)
-      setCopiedSnapId(snapId)
-      notify.copied('快照 ID', snapId)
-      if (snapCopyTimerRef.current !== null) window.clearTimeout(snapCopyTimerRef.current)
-      snapCopyTimerRef.current = window.setTimeout(() => {
-        setCopiedSnapId((curr) => (curr === snapId ? null : curr))
-        snapCopyTimerRef.current = null
-      }, 1800)
-    } catch {
-      notify.error('复制快照 ID 失败', { description: '请检查剪贴板权限' })
-    }
+    const ok = await copyWithToast(snapId, '快照 ID', {
+      detail: snapId,
+      errorTitle: '复制快照 ID 失败',
+      errorDescription: '请检查剪贴板权限',
+    })
+    if (!ok) return
+    setCopiedSnapId(snapId)
+    if (snapCopyTimerRef.current !== null) window.clearTimeout(snapCopyTimerRef.current)
+    snapCopyTimerRef.current = window.setTimeout(() => {
+      setCopiedSnapId((curr) => (curr === snapId ? null : curr))
+      snapCopyTimerRef.current = null
+    }, 1800)
   }, [])
 
   const skillUpgradeCooldown = useActionCooldown(

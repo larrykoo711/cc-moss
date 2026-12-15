@@ -103,7 +103,7 @@ public struct HostReadiness: Equatable, Sendable {
     public static func decode(_ data: Data) throws -> HostReadiness {
         let wire: Wire
         do {
-            wire = try JSONDecoder().decode(Wire.self, from: data)
+            wire = try MossWire.decode(Wire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }
@@ -733,33 +733,15 @@ public enum FullDiskAccess {
         probe: @escaping @Sendable () -> Grant
     ) async -> Grant {
         await withCheckedContinuation { continuation in
-            final class OnceGate: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-
-                func claim() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    if resumed { return false }
-                    resumed = true
-                    return true
-                }
-            }
-
-            let gate = OnceGate()
+            let once = OnceContinuation(continuation)
             let boundedTimeout = max(0.05, timeout)
 
             probeQueue.asyncAfter(deadline: .now() + boundedTimeout) {
-                if gate.claim() {
-                    continuation.resume(returning: .denied)
-                }
+                once.resume(.denied)
             }
 
             probeQueue.async {
-                let result = probe()
-                if gate.claim() {
-                    continuation.resume(returning: result)
-                }
+                once.resume(probe())
             }
         }
     }

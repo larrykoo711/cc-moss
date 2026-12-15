@@ -106,7 +106,7 @@ public enum SlackPresenceStore: Sendable {
         guard let data = FileManager.default.contents(atPath: path(stateDir: stateDir)) else {
             return nil
         }
-        return try? JSONDecoder().decode(SlackPresenceHint.self, from: data)
+        return MossWire.decodeIfPresent(SlackPresenceHint.self, from: data)
     }
 
     /// Removes `<stateDir>/desktop/presence.json` if present (ignoring missing file).

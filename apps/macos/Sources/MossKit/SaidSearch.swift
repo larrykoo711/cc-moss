@@ -30,7 +30,7 @@ public struct SaidResult: Equatable, Sendable {
     }
 
     public static func decode(_ data: Data) throws -> SaidResult {
-        let wire = try JSONDecoder().decode(Wire.self, from: data)
+        let wire = try MossWire.decode(Wire.self, from: data)
         guard wire.schema <= 1 else { throw MossClient.Failure.newerSchema(wire.schema) }
         return SaidResult(
             matches: wire.matches.map { Match(id: $0.id, snippet: $0.snippet, at: $0.at.flatMap(parseTimestamp)) },

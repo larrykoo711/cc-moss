@@ -1,32 +1,23 @@
 import {
   RiAddLine,
   RiArrowRightSLine,
-  RiCheckboxBlankLine,
-  RiCheckboxFill,
   RiCloseLine,
   RiDeleteBin6Line,
-  RiDownload2Line,
   RiEyeLine,
-  RiFileCodeLine,
   RiFileCopyLine,
-  RiFileLine,
-  RiFileTextLine,
   RiFolder3Fill,
   RiFolderReceivedLine,
   RiFolderShield2Fill,
   RiHardDrive2Line,
-  RiImageLine,
   RiInformationLine,
   RiLayoutGridLine,
   RiListCheck2,
-  RiMore2Fill,
   RiShieldCheckLine,
   RiShieldLine,
   RiSortAsc,
   RiSortDesc,
   RiSparkling2Line,
 } from '@remixicon/react'
-import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from 'radix-ui'
 import {
   lazy,
   Suspense,
@@ -42,7 +33,6 @@ import { ErrorBoundary } from '../../components/ErrorBoundary'
 import {
   AdaptiveTabSwitch,
   CHART_PALETTE_SEQUENCE,
-  DetailSheet,
   isComposingKey,
   MossTooltip,
   PopConfirm,
@@ -54,14 +44,29 @@ import {
 } from '../../components/larry-ui'
 import type { LightboxItem } from '../../components/larry-ui/MediaLightbox'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
+import { cn } from '../../lib/cn'
+import { formatBytes, formatShortTimestamp } from '../../lib/format'
+import { notify } from '../../lib/notify'
+import type { InboxMediaItem, InboxResponse } from '../../lib/types'
+import { useActionCooldown } from '../../lib/useActionCooldown'
+import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
+import { InboxDetailSheet } from './InboxDetailSheet'
+import {
+  classifyFileKind,
+  InboxFileGrid,
+  InboxFileTable,
+  isOwnerScope,
+  scopeFolderLabel,
+  scopeShortBadge,
+  type DriveActionCallbacks,
+  type InboxFileKind,
+  type InboxSortKey,
+} from './InboxFileViews'
 
 const MediaLightbox = lazy(() =>
   import('../../components/larry-ui/MediaLightbox').then((m) => ({ default: m.MediaLightbox })),
 )
-import { useActionCooldown } from '../../lib/useActionCooldown'
-import { notify } from '../../lib/notify'
-import type { InboxMediaItem, InboxResponse } from '../../lib/types'
-import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 
 export interface InboxPanelProps {
   botName?: string
@@ -69,9 +74,7 @@ export interface InboxPanelProps {
   loading?: boolean
 }
 
-type InboxFileKind = 'image' | 'doc' | 'code' | 'other'
 type InboxKindFilter = 'ALL' | InboxFileKind
-type InboxSortKey = 'newest' | 'name' | 'size'
 type InboxViewMode = 'grid' | 'list'
 
 const DEFAULT_QUOTA_BYTES = 524_288_000
@@ -98,227 +101,18 @@ const KIND_SEGMENTS: readonly { key: InboxFileKind; label: string; color: string
   { key: 'other', label: '其他', color: CHART_PALETTE_SEQUENCE[3] },
 ]
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${bytes} B`
-}
+const KIND_FILTER_CHIPS: readonly [InboxKindFilter, string][] = [
+  ['ALL', '全部'],
+  ['image', '图片'],
+  ['doc', '文档'],
+  ['code', '代码与日志'],
+  ['other', '其他'],
+]
 
-function formatStamp(iso: string): string {
-  const ts = Date.parse(iso)
-  if (Number.isNaN(ts)) return iso
-  const d = new Date(ts)
-  const mm = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  const hh = String(d.getHours()).padStart(2, '0')
-  const min = String(d.getMinutes()).padStart(2, '0')
-  return `${mm}-${dd} ${hh}:${min}`
-}
-
-function isOwnerScope(scope: string): boolean {
-  return scope.toLowerCase() === 'owner'
-}
-
-function scopeFolderLabel(scope: string): string {
-  if (isOwnerScope(scope)) return 'Owner 私聊'
-  if (scope.startsWith('channel:')) {
-    return `#频道隔离 · ${scope.slice('channel:'.length)}`
-  }
-  return `#频道隔离 · ${scope}`
-}
-
-function scopeShortBadge(scope: string): string {
-  if (isOwnerScope(scope)) return 'Owner 私聊'
-  if (scope.startsWith('channel:')) {
-    return `${scope.slice('channel:'.length)} · 隔离`
-  }
-  return `${scope} · 隔离`
-}
-
-function classifyFileKind(item: InboxMediaItem): InboxFileKind {
-  const mime = item.mime.toLowerCase()
-  const lower = item.filename.toLowerCase()
-  if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/.test(lower)) {
-    return 'image'
-  }
-  if (
-    mime.includes('json') ||
-    mime.includes('javascript') ||
-    mime.includes('xml') ||
-    /\.(log|json|jsonl|html?|xml|csv|toml|ya?ml|rs|ts|tsx|js|jsx|css|py|sh|sql|go|rb)$/.test(lower)
-  ) {
-    return 'code'
-  }
-  if (
-    mime === 'text/markdown' ||
-    mime === 'application/pdf' ||
-    mime.startsWith('text/') ||
-    /\.(md|markdown|txt|pdf|docx?|pptx?|xlsx?|rtf)$/.test(lower)
-  ) {
-    return 'doc'
-  }
-  return 'other'
-}
-
-function FileTypeIcon({
-  kind,
-  className = 'size-4',
-}: Readonly<{ kind: InboxFileKind; className?: string }>) {
-  if (kind === 'image') return <RiImageLine className={`${className} text-moss`} aria-hidden="true" />
-  if (kind === 'doc') return <RiFileTextLine className={`${className} text-primary`} aria-hidden="true" />
-  if (kind === 'code') return <RiFileCodeLine className={`${className} text-amber`} aria-hidden="true" />
-  return <RiFileLine className={`${className} text-muted-foreground`} aria-hidden="true" />
-}
-
-function fileExtensionBadge(filename: string): string {
-  const dot = filename.lastIndexOf('.')
-  if (dot <= 0 || dot === filename.length - 1) return 'FILE'
-  return filename.slice(dot + 1, dot + 6).toUpperCase()
-}
-
-function DriveThumbnail({
-  item,
-  kind,
-  compact = false,
-}: Readonly<{
-  item: InboxMediaItem
-  kind: InboxFileKind
-  compact?: boolean
-}>) {
-  const [failed, setFailed] = useState(false)
-
-  if (kind === 'image' && !failed) {
-    if (compact) {
-      return (
-        <span className="relative inline-flex size-8 shrink-0 overflow-hidden rounded-[var(--r-micro)] border border-border bg-surface-stage">
-          <img
-            src={item.preview_url}
-            alt={item.filename}
-            loading="lazy"
-            decoding="async"
-            onError={() => setFailed(true)}
-            className="size-full object-cover"
-          />
-        </span>
-      )
-    }
-    return (
-      <div className="relative aspect-[16/10] w-full overflow-hidden rounded-[var(--r-control-sm)] border border-border bg-surface-stage">
-        <img
-          src={item.preview_url}
-          alt={item.filename}
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailed(true)}
-          className="larry-media-frame size-full object-cover transition-transform duration-200 delay-0 group-hover:scale-[1.02] group-hover:delay-[90ms]"
-        />
-      </div>
-    )
-  }
-
-  if (compact) {
-    return (
-      <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--r-micro)] border border-border bg-surface-stage">
-        <FileTypeIcon kind={kind} className="size-4" />
-      </span>
-    )
-  }
-
-  const ext = fileExtensionBadge(item.filename)
-  const owner = isOwnerScope(item.scope)
-
-  return (
-    <div className="relative flex aspect-[16/10] w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[var(--r-control-sm)] border border-border bg-surface-stage/85 px-3 text-center">
-      <span className="inline-flex size-10 items-center justify-center rounded-[var(--r-control)] border border-border bg-card shadow-[var(--shadow-sm)]">
-        <FileTypeIcon kind={kind} className="size-5" />
-      </span>
-      <span className="rounded-[var(--r-micro)] border border-border bg-card px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-muted-foreground">
-        {ext}
-      </span>
-      {!owner && (
-        <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full border border-amber-border bg-amber-soft px-1.5 py-0.5 text-[10px] font-medium text-amber-ink">
-          <RiShieldLine className="size-2.5" aria-hidden="true" />
-          <span>隔离</span>
-        </span>
-      )}
-    </div>
-  )
-}
-
-interface DriveActionCallbacks {
-  onQuickLook: (item: InboxMediaItem) => void
-  onOpenDetails: (item: InboxMediaItem) => void
-  onCopyPath: (item: InboxMediaItem) => void
-  onInspectWithAgent: (item: InboxMediaItem) => void
-}
-
-function DriveMenuItems({
-  item,
-  botName,
-  variant,
-  callbacks,
-}: Readonly<{
-  item: InboxMediaItem
-  botName: string
-  variant: 'context' | 'dropdown'
-  callbacks: DriveActionCallbacks
-}>) {
-  const ItemComp =
-    variant === 'context' ? ContextMenuPrimitive.Item : DropdownMenuPrimitive.Item
-  const SepComp =
-    variant === 'context' ? ContextMenuPrimitive.Separator : DropdownMenuPrimitive.Separator
-
-  const itemClass =
-    'relative flex cursor-pointer items-center justify-between gap-3 rounded-[var(--r-control-sm)] px-2.5 py-1.5 text-xs font-medium text-popover-foreground outline-none select-none data-[highlighted]:bg-primary-soft/85 data-[highlighted]:text-primary-ink'
-
-  return (
-    <>
-      <ItemComp className={itemClass} onSelect={() => callbacks.onQuickLook(item)}>
-        <span className="inline-flex items-center gap-2">
-          <RiEyeLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          <span>快速查看</span>
-        </span>
-        <span className="font-mono text-[10.5px] text-subtle">Space</span>
-      </ItemComp>
-      <ItemComp className={itemClass} onSelect={() => callbacks.onOpenDetails(item)}>
-        <span className="inline-flex items-center gap-2">
-          <RiInformationLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          <span>查看详情</span>
-        </span>
-        <span className="font-mono text-[10.5px] text-subtle">I</span>
-      </ItemComp>
-      <ItemComp
-        className={itemClass}
-        onSelect={() => {
-          const a = document.createElement('a')
-          a.href = item.preview_url
-          a.download = item.filename
-          a.rel = 'noreferrer'
-          document.body.appendChild(a)
-          a.click()
-          a.remove()
-        }}
-      >
-        <span className="inline-flex items-center gap-2">
-          <RiDownload2Line className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          <span>下载原件</span>
-        </span>
-      </ItemComp>
-      <ItemComp className={itemClass} onSelect={() => callbacks.onCopyPath(item)}>
-        <span className="inline-flex items-center gap-2">
-          <RiFileCopyLine className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          <span>复制路径</span>
-        </span>
-      </ItemComp>
-      <SepComp className="my-1 h-px bg-border" />
-      <ItemComp className={itemClass} onSelect={() => callbacks.onInspectWithAgent(item)}>
-        <span className="inline-flex items-center gap-2 font-semibold text-primary-ink">
-          <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-          <span>让 {botName} 读取分析</span>
-        </span>
-      </ItemComp>
-    </>
-  )
+function resolveQuotaHealth(usedPct: number): { tone: StatusPillTone; label: string } {
+  if (usedPct >= 90) return { tone: 'crimson', label: '接近上限' }
+  if (usedPct >= 70) return { tone: 'amber', label: '水位偏高' }
+  return { tone: 'moss', label: '空间充裕' }
 }
 
 export function InboxPanel({
@@ -347,9 +141,9 @@ export function InboxPanel({
 
   const allItems = inbox?.items ?? []
   const usedBytes = inbox?.used_bytes ?? 0
-  const quotaBytes = inbox?.quota_bytes && inbox.quota_bytes > 0 ? inbox.quota_bytes : DEFAULT_QUOTA_BYTES
+  const quotaBytes =
+    inbox?.quota_bytes && inbox.quota_bytes > 0 ? inbox.quota_bytes : DEFAULT_QUOTA_BYTES
 
-  // Storage breakdown by file kind for the segmented Drive storage bar.
   const storageBreakdown = useMemo(() => {
     const map: Record<InboxFileKind, { bytes: number; count: number }> = {
       image: { bytes: 0, count: 0 },
@@ -365,9 +159,11 @@ export function InboxPanel({
     return map
   }, [allItems])
 
-  // Drive folder cards at root (Owner DM + each channel:<id> isolated folder).
   const folders = useMemo(() => {
-    const byScope = new Map<string, { scope: string; count: number; bytes: number; latestIso: string }>()
+    const byScope = new Map<
+      string,
+      { scope: string; count: number; bytes: number; latestIso: string }
+    >()
     for (const item of allItems) {
       const key = isOwnerScope(item.scope) ? 'owner' : item.scope
       const prev = byScope.get(key)
@@ -393,7 +189,6 @@ export function InboxPanel({
     })
   }, [allItems])
 
-  // Items in the currently navigated folder (or all items at root).
   const folderItems = useMemo(() => {
     if (!currentFolder) return allItems
     return allItems.filter((item) => {
@@ -402,7 +197,6 @@ export function InboxPanel({
     })
   }, [allItems, currentFolder])
 
-  // Kind filter counts scoped to current folder.
   const kindCounts = useMemo(() => {
     const counts = { ALL: folderItems.length, image: 0, doc: 0, code: 0, other: 0 }
     for (const item of folderItems) {
@@ -411,7 +205,6 @@ export function InboxPanel({
     return counts
   }, [folderItems])
 
-  // Filtered and sorted file list.
   const filteredItems = useMemo(() => {
     const base =
       kindFilter === 'ALL'
@@ -432,7 +225,6 @@ export function InboxPanel({
     })
   }, [folderItems, kindFilter, sortBy, sortAsc])
 
-  // Reset pagination & stale selection when switching folder or filter.
   useEffect(() => {
     setVisibleCount(PAGE_SIZE)
   }, [currentFolder, kindFilter, sortBy, sortAsc])
@@ -459,7 +251,6 @@ export function InboxPanel({
   )
   const remainingCount = Math.max(0, filteredItems.length - visibleItems.length)
 
-  // Progressive infinite loading via IntersectionObserver.
   useEffect(() => {
     if (remainingCount <= 0) return
     const sentinel = sentinelRef.current
@@ -488,7 +279,7 @@ export function InboxPanel({
         mime: item.mime,
         sizeBytes: item.size_bytes,
         channelOrScope: scopeShortBadge(item.scope),
-        timestamp: formatStamp(item.received_at),
+        timestamp: formatShortTimestamp(item.received_at, item.received_at),
         width: item.width,
         height: item.height,
         summary: isOwnerScope(item.scope)
@@ -514,21 +305,12 @@ export function InboxPanel({
     const isList = typeof relPaths !== 'string'
     const text = isList ? relPaths.join('\n') : relPaths
     if (!text) return
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          notify.copied(
-            isList && relPaths.length > 1 ? `${relPaths.length} 条文件路径` : '文件路径',
-            text,
-          )
-        })
-        .catch(() => {
-          notify.error('复制路径失败', { description: '当前浏览器环境限制剪贴板写入' })
-        })
-    } else {
-      notify.info('路径文本', { description: text })
-    }
+    const subject = isList && relPaths.length > 1 ? `${relPaths.length} 条文件路径` : '文件路径'
+    void copyWithToast(text, subject, {
+      detail: text,
+      errorTitle: '复制路径失败',
+      errorDescription: '当前浏览器环境限制剪贴板写入',
+    })
   }, [])
 
   const cleanupCooldown = useActionCooldown('inbox:cleanup-cache', 60)
@@ -665,7 +447,6 @@ export function InboxPanel({
     [openQuickLookById],
   )
 
-  // Explorer keyboard navigation: Arrow keys, Space (Quick Look), I (Details Drawer), Escape (Clear).
   const handleExplorerKeyDown = useCallback(
     (e: KeyboardEvent<HTMLElement>) => {
       if (lightboxOpen || detailsOpen || isComposingKey(e)) return
@@ -715,12 +496,12 @@ export function InboxPanel({
         e.preventDefault()
         const currIdx = activeId ? visibleItems.findIndex((i) => i.id === activeId) : -1
         const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1
-        const nextIdx =
-          currIdx < 0
-            ? delta > 0
-              ? 0
-              : visibleItems.length - 1
-            : Math.min(visibleItems.length - 1, Math.max(0, currIdx + delta))
+        let nextIdx: number
+        if (currIdx < 0) {
+          nextIdx = delta > 0 ? 0 : visibleItems.length - 1
+        } else {
+          nextIdx = Math.min(visibleItems.length - 1, Math.max(0, currIdx + delta))
+        }
         const nextItem = visibleItems[nextIdx]
         if (nextItem) {
           setActiveId(nextItem.id)
@@ -731,14 +512,25 @@ export function InboxPanel({
     [lightboxOpen, detailsOpen, selectedIds.size, activeId, visibleItems, openQuickLookById],
   )
 
-  const handleHeaderSortToggle = (key: InboxSortKey) => {
-    if (sortBy === key) {
-      setSortAsc((prev) => !prev)
+  const handleHeaderSortToggle = useCallback(
+    (key: InboxSortKey) => {
+      if (sortBy === key) {
+        setSortAsc((prev) => !prev)
+      } else {
+        setSortBy(key)
+        setSortAsc(key === 'name')
+      }
+    },
+    [sortBy, setSortBy],
+  )
+
+  const handleToggleSelectAll = useCallback(() => {
+    if (selectedIds.size === visibleItems.length && visibleItems.length > 0) {
+      setSelectedIds(new Set())
     } else {
-      setSortBy(key)
-      setSortAsc(key === 'name')
+      setSelectedIds(new Set(visibleItems.map((i) => i.id)))
     }
-  }
+  }, [selectedIds.size, visibleItems])
 
   if (loading && !inbox) {
     return (
@@ -759,9 +551,7 @@ export function InboxPanel({
   }
 
   const usedPct = Math.min(100, Math.max(0, (usedBytes / quotaBytes) * 100))
-  const healthTone: StatusPillTone =
-    usedPct >= 90 ? 'crimson' : usedPct >= 70 ? 'amber' : 'moss'
-  const healthLabel = usedPct >= 90 ? '接近上限' : usedPct >= 70 ? '水位偏高' : '空间充裕'
+  const quotaHealth = resolveQuotaHealth(usedPct)
 
   return (
     <section
@@ -773,17 +563,16 @@ export function InboxPanel({
       {/* Top Drive Header & Segmented Storage Bar */}
       <div className="space-y-3 rounded-[var(--r-card)] border border-border bg-card p-4 shadow-[var(--shadow-card)]">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Clickable Drive Breadcrumb Trail */}
           <nav aria-label="资料箱目录路径" className="flex min-w-0 items-center gap-1.5 text-sm">
             <button
               type="button"
               onClick={() => setCurrentFolder(null)}
-              className={[
+              className={cn(
                 'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] px-2 py-1 font-semibold transition-colors',
                 currentFolder === null
                   ? 'bg-surface-stage text-foreground'
                   : 'text-muted-foreground hover:bg-surface-stage hover:text-foreground',
-              ].join(' ')}
+              )}
             >
               <RiHardDrive2Line className="size-4 text-primary" aria-hidden="true" />
               <span>我的资料箱</span>
@@ -803,11 +592,10 @@ export function InboxPanel({
             )}
           </nav>
 
-          {/* Right Storage Quota Summary + Cleanup PopConfirm */}
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2 text-xs">
-              <StatusPill tone={healthTone} size="xs">
-                {healthLabel}
+              <StatusPill tone={quotaHealth.tone} size="xs">
+                {quotaHealth.label}
               </StatusPill>
               <span className="font-mono font-semibold text-foreground tabular-nums">
                 {formatBytes(usedBytes)} / {formatBytes(quotaBytes)}
@@ -838,7 +626,6 @@ export function InboxPanel({
           </div>
         </div>
 
-        {/* Segmented Color Storage Bar */}
         <div className="space-y-2">
           <div
             role="img"
@@ -852,10 +639,7 @@ export function InboxPanel({
               return (
                 <div
                   key={seg.key}
-                  style={{
-                    width: `${Math.min(100, pct)}%`,
-                    backgroundColor: seg.color,
-                  }}
+                  style={{ width: `${Math.min(100, pct)}%`, backgroundColor: seg.color }}
                   className="h-full border-r border-card/80 last:border-r-0"
                 />
               )
@@ -870,13 +654,11 @@ export function InboxPanel({
                   <button
                     key={seg.key}
                     type="button"
-                    onClick={() =>
-                      setKindFilter((prev) => (prev === seg.key ? 'ALL' : seg.key))
-                    }
-                    className={[
+                    onClick={() => setKindFilter((prev) => (prev === seg.key ? 'ALL' : seg.key))}
+                    className={cn(
                       'inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-micro)] px-1 py-0.5 transition-colors hover:bg-surface-stage',
-                      kindFilter === seg.key ? 'font-semibold text-foreground' : '',
-                    ].join(' ')}
+                      kindFilter === seg.key && 'font-semibold text-foreground',
+                    )}
                   >
                     <span
                       aria-hidden="true"
@@ -900,29 +682,20 @@ export function InboxPanel({
 
       {/* Drive Toolbar Row */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--r-card)] border border-border bg-card px-3.5 py-2 shadow-[var(--shadow-card)]">
-        {/* Kind Filter Chips */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              ['ALL', '全部'],
-              ['image', '图片'],
-              ['doc', '文档'],
-              ['code', '代码与日志'],
-              ['other', '其他'],
-            ] as const
-          ).map(([val, label]) => {
+          {KIND_FILTER_CHIPS.map(([val, label]) => {
             const active = kindFilter === val
             return (
               <button
                 key={val}
                 type="button"
                 onClick={() => setKindFilter(val)}
-                className={[
+                className={cn(
                   'inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
                   active
                     ? 'border-primary-border bg-primary-soft font-semibold text-primary-ink'
                     : 'border-dashed border-border-control bg-card text-muted-foreground hover:border-primary hover:text-foreground',
-                ].join(' ')}
+                )}
               >
                 <span>{label}</span>
                 <span className="font-mono text-[10.5px] opacity-80 tabular-nums">
@@ -949,7 +722,6 @@ export function InboxPanel({
           )}
         </div>
 
-        {/* Right Controls: Sort + View Mode + Details Drawer Toggle */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1">
             <SelectMenu
@@ -993,12 +765,12 @@ export function InboxPanel({
               aria-label="切换右侧详情抽屉"
               aria-pressed={detailsOpen}
               onClick={() => setDetailsOpen((v) => !v)}
-              className={[
+              className={cn(
                 'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
                 detailsOpen
                   ? 'border-primary bg-primary text-primary-foreground shadow-2xs'
                   : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-              ].join(' ')}
+              )}
             >
               <RiInformationLine className="size-4" aria-hidden="true" />
             </button>
@@ -1006,7 +778,7 @@ export function InboxPanel({
         </div>
       </div>
 
-      {/* Folders Section (Root Level Only) */}
+      {/* Folders Section */}
       {currentFolder === null && folders.length > 0 && (
         <div className="space-y-2">
           <div className="flex items-center justify-between px-0.5 text-xs font-semibold text-muted-foreground">
@@ -1027,12 +799,12 @@ export function InboxPanel({
                   className="group flex cursor-pointer items-center gap-3 rounded-[var(--r-card)] border border-border bg-card p-3.5 text-left shadow-[var(--shadow-card)] transition-[border-color,box-shadow,background-color] duration-150 hover:border-primary-border hover:bg-surface-stage/50 hover:shadow-[var(--shadow-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                 >
                   <span
-                    className={[
+                    className={cn(
                       'inline-flex size-10 shrink-0 items-center justify-center rounded-[var(--r-control)] border',
                       owner
                         ? 'border-moss-border bg-moss-soft text-moss'
                         : 'border-amber-border bg-amber-soft text-amber',
-                    ].join(' ')}
+                    )}
                   >
                     {owner ? (
                       <RiFolder3Fill className="size-5" aria-hidden="true" />
@@ -1079,346 +851,37 @@ export function InboxPanel({
           </p>
         </div>
       ) : viewMode === 'grid' ? (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between px-0.5 text-xs font-semibold text-muted-foreground">
-            <span>文件</span>
-            <span className="font-mono text-[11px] font-normal text-subtle tabular-nums">
-              已展示 {visibleItems.length} / {filteredItems.length} 项
-            </span>
-          </div>
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {visibleItems.map((item) => {
-              const kind = classifyFileKind(item)
-              const selected = selectedIds.has(item.id)
-              const active = activeId === item.id
-              return (
-                <ContextMenuPrimitive.Root key={item.id}>
-                  <ContextMenuPrimitive.Trigger asChild>
-                    <article
-                      data-slot="inbox-file-card"
-                      data-selected={selected ? 'true' : 'false'}
-                      tabIndex={0}
-                      aria-label={item.filename}
-                      onClick={(e) => handleCardSelectClick(item, e)}
-                      onDoubleClick={() => openQuickLookById(item.id)}
-                      onKeyDown={(e) => handleCardKeyDown(item, e)}
-                      className={[
-                        'group relative flex cursor-pointer flex-col gap-2.5 rounded-[var(--r-card)] border bg-card p-3 text-left shadow-[var(--shadow-card)] transition-[border-color,box-shadow,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
-                        selected || active
-                          ? 'border-primary bg-primary-soft/25 ring-2 ring-primary/20'
-                          : 'border-border hover:border-border-control hover:shadow-[var(--shadow-hover)]',
-                      ].join(' ')}
-                    >
-                      {/* Thumbnail Stage + Floating Controls */}
-                      <div className="relative">
-                        <DriveThumbnail item={item} kind={kind} />
-
-                        {/* Selection Checkbox (expanded 40px invisible touch hit-area) */}
-                        <button
-                          type="button"
-                          aria-label={selected ? `取消选中 ${item.filename}` : `选中 ${item.filename}`}
-                          aria-pressed={selected}
-                          onClick={(e) => toggleSelect(item.id, e)}
-                          className={[
-                            'absolute top-2 left-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border bg-card/90 shadow-xs backdrop-blur-xs transition-opacity duration-150 after:absolute after:-inset-1.5 after:content-[""]',
-                            selected
-                              ? 'border-primary text-primary opacity-100'
-                              : 'border-border text-muted-foreground opacity-0 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100',
-                          ].join(' ')}
-                        >
-                          {selected ? (
-                            <RiCheckboxFill className="size-4" aria-hidden="true" />
-                          ) : (
-                            <RiCheckboxBlankLine className="size-4" aria-hidden="true" />
-                          )}
-                        </button>
-
-                        {/* Hover Quick Look Pill (expanded invisible touch hit-area) */}
-                        <button
-                          type="button"
-                          aria-label={`快速查看 ${item.filename}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openQuickLookById(item.id)
-                          }}
-                          className="absolute right-2 bottom-2 inline-flex h-7 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-border bg-card/92 px-2.5 text-[11px] font-semibold text-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 after:absolute after:-inset-1.5 after:content-[''] group-hover:opacity-100 group-hover:delay-[120ms] hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
-                        >
-                          <RiEyeLine className="size-3" aria-hidden="true" />
-                          <span>预览</span>
-                        </button>
-
-                        {/* Action Menu Trigger (expanded invisible touch hit-area) */}
-                        <DropdownMenuPrimitive.Root>
-                          <DropdownMenuPrimitive.Trigger asChild>
-                            <button
-                              type="button"
-                              aria-label={`${item.filename} 更多操作`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="absolute top-2 right-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] border border-border bg-card/92 text-muted-foreground opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 delay-0 after:absolute after:-inset-1.5 after:content-[''] group-hover:opacity-100 group-hover:delay-[120ms] hover:border-border-control hover:text-foreground focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
-                            >
-                              <RiMore2Fill className="size-3.5" aria-hidden="true" />
-                            </button>
-                          </DropdownMenuPrimitive.Trigger>
-                          <DropdownMenuPrimitive.Portal>
-                            <DropdownMenuPrimitive.Content
-                              align="end"
-                              sideOffset={4}
-                              onClick={(e) => e.stopPropagation()}
-                              className="console-popover-surface z-50 min-w-[184px] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
-                            >
-                              <DriveMenuItems
-                                item={item}
-                                botName={botName}
-                                variant="dropdown"
-                                callbacks={actionCallbacks}
-                              />
-                            </DropdownMenuPrimitive.Content>
-                          </DropdownMenuPrimitive.Portal>
-                        </DropdownMenuPrimitive.Root>
-                      </div>
-
-                      {/* File Meta Footer */}
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <FileTypeIcon kind={kind} className="size-3.5 shrink-0" />
-                          <span className="truncate font-mono text-[12.5px] font-semibold text-foreground">
-                            {item.filename}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="truncate">{scopeShortBadge(item.scope)}</span>
-                          <span className="shrink-0 font-mono text-subtle tabular-nums">
-                            {formatBytes(item.size_bytes)} · {formatStamp(item.received_at)}
-                          </span>
-                        </div>
-                      </div>
-                    </article>
-                  </ContextMenuPrimitive.Trigger>
-
-                  <ContextMenuPrimitive.Portal>
-                    <ContextMenuPrimitive.Content className="console-popover-surface z-50 min-w-[196px] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]">
-                      <DriveMenuItems
-                        item={item}
-                        botName={botName}
-                        variant="context"
-                        callbacks={actionCallbacks}
-                      />
-                    </ContextMenuPrimitive.Content>
-                  </ContextMenuPrimitive.Portal>
-                </ContextMenuPrimitive.Root>
-              )
-            })}
-          </div>
-        </div>
+        <InboxFileGrid
+          visibleItems={visibleItems}
+          totalCount={filteredItems.length}
+          botName={botName}
+          selectedIds={selectedIds}
+          activeId={activeId}
+          actionCallbacks={actionCallbacks}
+          onSelectClick={handleCardSelectClick}
+          onToggleSelect={toggleSelect}
+          onQuickLookById={openQuickLookById}
+          onCardKeyDown={handleCardKeyDown}
+        />
       ) : (
-        /* Sticky-Header Sortable Drive List View */
-        <div className="overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
-          <div className="scrollbar-slim max-h-[64dvh] overflow-auto overscroll-contain">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 z-10 border-b border-border bg-surface-stage/95 backdrop-blur-sm">
-                <tr className="text-[11px] font-semibold text-muted-foreground">
-                  <th className="w-9 py-2.5 pl-3.5 pr-1">
-                    <button
-                      type="button"
-                      aria-label={
-                        selectedIds.size === visibleItems.length && visibleItems.length > 0
-                          ? '取消全选'
-                          : '全选当前列表'
-                      }
-                      onClick={() => {
-                        if (selectedIds.size === visibleItems.length && visibleItems.length > 0) {
-                          setSelectedIds(new Set())
-                        } else {
-                          setSelectedIds(new Set(visibleItems.map((i) => i.id)))
-                        }
-                      }}
-                      className="inline-flex cursor-pointer items-center text-muted-foreground hover:text-foreground"
-                    >
-                      {selectedIds.size === visibleItems.length && visibleItems.length > 0 ? (
-                        <RiCheckboxFill className="size-4 text-primary" aria-hidden="true" />
-                      ) : (
-                        <RiCheckboxBlankLine className="size-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </th>
-                  <th className="py-2.5 pr-3">
-                    <button
-                      type="button"
-                      onClick={() => handleHeaderSortToggle('name')}
-                      className="inline-flex cursor-pointer items-center gap-1 font-semibold hover:text-foreground"
-                    >
-                      <span>名称</span>
-                      {sortBy === 'name' && (
-                        <span className="font-mono text-[10px] text-primary">
-                          {sortAsc ? '↑' : '↓'}
-                        </span>
-                      )}
-                    </button>
-                  </th>
-                  <th className="hidden py-2.5 pr-3 sm:table-cell">来源 / 隔离域</th>
-                  <th className="py-2.5 pr-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleHeaderSortToggle('size')}
-                      className="inline-flex cursor-pointer items-center gap-1 font-semibold hover:text-foreground"
-                    >
-                      <span>大小</span>
-                      {sortBy === 'size' && (
-                        <span className="font-mono text-[10px] text-primary">
-                          {sortAsc ? '↑' : '↓'}
-                        </span>
-                      )}
-                    </button>
-                  </th>
-                  <th className="hidden py-2.5 pr-6 text-right md:table-cell">
-                    <button
-                      type="button"
-                      onClick={() => handleHeaderSortToggle('newest')}
-                      className="inline-flex cursor-pointer items-center gap-1 font-semibold hover:text-foreground"
-                    >
-                      <span>接收时间</span>
-                      {sortBy === 'newest' && (
-                        <span className="font-mono text-[10px] text-primary">
-                          {sortAsc ? '↑' : '↓'}
-                        </span>
-                      )}
-                    </button>
-                  </th>
-                  <th className="w-20 py-2.5 pr-3.5 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/75">
-                {visibleItems.map((item) => {
-                  const kind = classifyFileKind(item)
-                  const owner = isOwnerScope(item.scope)
-                  const selected = selectedIds.has(item.id)
-                  const active = activeId === item.id
-
-                  return (
-                    <ContextMenuPrimitive.Root key={item.id}>
-                      <ContextMenuPrimitive.Trigger asChild>
-                        <tr
-                          data-slot="inbox-file-row"
-                          data-selected={selected ? 'true' : 'false'}
-                          tabIndex={0}
-                          aria-label={item.filename}
-                          onClick={(e) => handleCardSelectClick(item, e)}
-                          onDoubleClick={() => openQuickLookById(item.id)}
-                          onKeyDown={(e) => handleCardKeyDown(item, e)}
-                          className={[
-                            'group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40',
-                            selected || active
-                              ? 'bg-primary-soft/45'
-                              : 'hover:bg-surface-stage/65',
-                          ].join(' ')}
-                        >
-                          <td className="py-2 pl-3.5 pr-1">
-                            <button
-                              type="button"
-                              aria-label={selected ? `取消选中 ${item.filename}` : `选中 ${item.filename}`}
-                              aria-pressed={selected}
-                              onClick={(e) => toggleSelect(item.id, e)}
-                              className="touch-target-44 inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground hover:text-foreground"
-                            >
-                              {selected ? (
-                                <RiCheckboxFill className="size-4 text-primary" aria-hidden="true" />
-                              ) : (
-                                <RiCheckboxBlankLine className="size-4" aria-hidden="true" />
-                              )}
-                            </button>
-                          </td>
-                          <td className="max-w-[320px] py-2 pr-3">
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <DriveThumbnail item={item} kind={kind} compact />
-                              <div className="min-w-0">
-                                <div className="truncate font-mono text-[12.5px] font-semibold text-foreground">
-                                  {item.filename}
-                                </div>
-                                <div className="truncate font-mono text-[10.5px] text-subtle">
-                                  {item.mime || 'application/octet-stream'}
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="hidden py-2 pr-3 sm:table-cell">
-                            <StatusPill tone={owner ? 'moss' : 'amber'} size="xs">
-                              {scopeShortBadge(item.scope)}
-                            </StatusPill>
-                          </td>
-                          <td className="py-2 pr-3 text-right font-mono text-[11.5px] text-foreground tabular-nums">
-                            {formatBytes(item.size_bytes)}
-                          </td>
-                          <td className="hidden py-2 pr-6 text-right font-mono text-[11.5px] text-muted-foreground tabular-nums md:table-cell">
-                            {formatStamp(item.received_at)}
-                          </td>
-                          <td className="py-2 pr-3.5 text-right">
-                            <div className="inline-flex items-center justify-end gap-1">
-                              <MossTooltip content="快速查看">
-                                <button
-                                  type="button"
-                                  aria-label={`快速查看 ${item.filename}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    openQuickLookById(item.id)
-                                  }}
-                                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground opacity-0 transition-opacity duration-150 delay-0 group-hover:opacity-100 group-hover:delay-[120ms] hover:bg-primary-soft hover:text-primary-ink focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-100"
-                                >
-                                  <RiEyeLine className="size-3.5" aria-hidden="true" />
-                                </button>
-                              </MossTooltip>
-
-                              <DropdownMenuPrimitive.Root>
-                                <DropdownMenuPrimitive.Trigger asChild>
-                                  <button
-                                    type="button"
-                                    aria-label={`${item.filename} 更多操作`}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
-                                  >
-                                    <RiMore2Fill className="size-3.5" aria-hidden="true" />
-                                  </button>
-                                </DropdownMenuPrimitive.Trigger>
-                                <DropdownMenuPrimitive.Portal>
-                                  <DropdownMenuPrimitive.Content
-                                    align="end"
-                                    sideOffset={4}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="console-popover-surface z-50 min-w-[184px] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
-                                  >
-                                    <DriveMenuItems
-                                      item={item}
-                                      botName={botName}
-                                      variant="dropdown"
-                                      callbacks={actionCallbacks}
-                                    />
-                                  </DropdownMenuPrimitive.Content>
-                                </DropdownMenuPrimitive.Portal>
-                              </DropdownMenuPrimitive.Root>
-                            </div>
-                          </td>
-                        </tr>
-                      </ContextMenuPrimitive.Trigger>
-
-                      <ContextMenuPrimitive.Portal>
-                        <ContextMenuPrimitive.Content className="console-popover-surface z-50 min-w-[196px] overflow-hidden rounded-[var(--r-popover)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]">
-                          <DriveMenuItems
-                            item={item}
-                            botName={botName}
-                            variant="context"
-                            callbacks={actionCallbacks}
-                          />
-                        </ContextMenuPrimitive.Content>
-                      </ContextMenuPrimitive.Portal>
-                    </ContextMenuPrimitive.Root>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <InboxFileTable
+          visibleItems={visibleItems}
+          botName={botName}
+          selectedIds={selectedIds}
+          activeId={activeId}
+          sortBy={sortBy}
+          sortAsc={sortAsc}
+          actionCallbacks={actionCallbacks}
+          onToggleSelectAll={handleToggleSelectAll}
+          onHeaderSortToggle={handleHeaderSortToggle}
+          onSelectClick={handleCardSelectClick}
+          onToggleSelect={toggleSelect}
+          onQuickLookById={openQuickLookById}
+          onCardKeyDown={handleCardKeyDown}
+        />
       )}
 
-      {/* Progressive Pagination Sentinel + Fallback Trigger */}
+      {/* Pagination Sentinel */}
       {filteredItems.length > 0 && (
         <div className="flex flex-col items-center gap-2 pt-1">
           {remainingCount > 0 ? (
@@ -1443,7 +906,7 @@ export function InboxPanel({
         </div>
       )}
 
-      {/* Contextual Floating Selection Pill Bar */}
+      {/* Floating Selection Pill Bar */}
       {selectedItems.length > 0 && (
         <div
           role="region"
@@ -1518,138 +981,20 @@ export function InboxPanel({
         </div>
       )}
 
-      {/* Toggleable Right Details Drawer (Closed by default) */}
-      <DetailSheet
+      {/* Details Drawer */}
+      <InboxDetailSheet
         open={detailsOpen}
+        activeItem={activeItem}
+        botName={botName}
+        inspectCooldownActive={inspectCooldown.active}
+        inspectCooldownSec={inspectCooldown.remainingSec}
         onOpenChange={setDetailsOpen}
-        size="form"
-        eyebrow={
-          activeItem ? (
-            <StatusPill tone={isOwnerScope(activeItem.scope) ? 'moss' : 'amber'} size="xs">
-              {scopeShortBadge(activeItem.scope)}
-            </StatusPill>
-          ) : undefined
-        }
-        title={activeItem ? activeItem.filename : '资料详情'}
-        footer={
-          activeItem ? (
-            <>
-              <button
-                type="button"
-                onClick={() => openQuickLookById(activeItem.id)}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
-              >
-                <RiEyeLine className="size-3.5" aria-hidden="true" />
-                <span>全屏预览</span>
-              </button>
-              <a
-                href={activeItem.preview_url}
-                download={activeItem.filename}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-stage"
-              >
-                <RiDownload2Line className="size-3.5" aria-hidden="true" />
-                <span>下载</span>
-              </a>
-              <PopConfirm
-                side="top"
-                align="end"
-                mask
-                triggerWrapperClassName="ml-auto"
-                title={`让 ${botName} 读取并总结此文件？`}
-                description={activeItem.filename}
-                confirmLabel="派发读取"
-                confirmingLabel="派发中…"
-                onConfirm={() => handleInspectItems([activeItem])}
-                trigger={
-                  <button
-                    type="button"
-                    disabled={inspectCooldown.active}
-                    aria-label={`让 ${botName} 读取并总结 ${activeItem.filename}`}
-                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-primary-border bg-primary-soft px-3 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
-                  >
-                    <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-                    <span className="font-mono tabular-nums">
-                      {inspectCooldown.active
-                        ? `已派发 ${inspectCooldown.remainingSec}s`
-                        : '让分身读取总结'}
-                    </span>
-                  </button>
-                }
-              />
-            </>
-          ) : undefined
-        }
-      >
-        {activeItem ? (
-          <>
-            <button
-              type="button"
-              onClick={() => openQuickLookById(activeItem.id)}
-              aria-label={`全屏预览 ${activeItem.filename}`}
-              className="group block w-full cursor-pointer overflow-hidden rounded-[var(--r-control)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-            >
-              <DriveThumbnail item={activeItem} kind={classifyFileKind(activeItem)} />
-            </button>
+        onQuickLook={openQuickLookById}
+        onCopyPath={(relPath) => handleCopyPath(relPath)}
+        onInspectItem={(item) => handleInspectItems([item])}
+      />
 
-            <section className="space-y-2.5 rounded-[var(--r-control)] border border-border bg-card p-3.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">安全边界</span>
-                <StatusPill tone={isOwnerScope(activeItem.scope) ? 'moss' : 'amber'} size="xs">
-                  {isOwnerScope(activeItem.scope) ? 'Owner 信任来源' : '外部附件 · 已套隔离壳'}
-                </StatusPill>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">MIME 类型</span>
-                <span className="font-mono text-foreground">
-                  {activeItem.mime || 'application/octet-stream'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">文件大小</span>
-                <span className="font-mono text-foreground tabular-nums">
-                  {formatBytes(activeItem.size_bytes)}
-                </span>
-              </div>
-              {activeItem.width && activeItem.height && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">图像尺寸</span>
-                  <span className="font-mono text-foreground tabular-nums">
-                    {activeItem.width} × {activeItem.height}
-                  </span>
-                </div>
-              )}
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">接收时间</span>
-                <span className="font-mono text-foreground tabular-nums">
-                  {formatStamp(activeItem.received_at)}
-                </span>
-              </div>
-            </section>
-
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-muted-foreground">本地相对路径</span>
-                <button
-                  type="button"
-                  onClick={() => handleCopyPath(activeItem.rel_path)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1.5 py-0.5 text-[11px] font-medium text-primary-ink transition-colors hover:bg-primary-soft"
-                >
-                  <RiFileCopyLine className="size-3" aria-hidden="true" />
-                  <span>复制</span>
-                </button>
-              </div>
-              <div className="break-all rounded-[var(--r-control)] border border-border bg-surface-stage px-3 py-2 font-mono text-[11.5px] text-foreground">
-                {activeItem.rel_path}
-              </div>
-            </section>
-          </>
-        ) : (
-          <div className="py-10 text-center text-xs text-muted-foreground">
-            点击任意文件即可在此查看元信息、路径与分身操作。
-          </div>
-        )}
-      </DetailSheet>
-
+      {/* Fullscreen Lightbox */}
       {lightboxMounted && (
         <ErrorBoundary
           compact

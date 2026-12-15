@@ -1,0 +1,897 @@
+#[allow(unused_imports)]
+use super::*;
+
+/// Split `text` into UTF-8-safe chunks of ~`chunk_chars` characters, preferring newline/space boundaries.
+pub(super) fn split_stream_chunks(text: &str, chunk_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = rest.len();
+        let mut last_soft = None;
+        for (count, (idx, ch)) in rest.char_indices().enumerate() {
+            if count >= chunk_chars {
+                cut = last_soft.unwrap_or(idx);
+                break;
+            }
+            if ch == '\n' || ch == ' ' {
+                last_soft = Some(idx + ch.len_utf8());
+            }
+        }
+        if cut == 0 {
+            cut = rest.len();
+        }
+        chunks.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    chunks
+}
+
+/// Attempt to stream a substantive reply via Slack's native `chat.startStream` /
+/// `chat.appendStream` / `chat.stopStream` APIs. Returns `false` if the workspace
+/// does not support streaming so the caller falls back cleanly to `chat.postMessage`.
+pub(super) fn try_stream_reply(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    channel: &str,
+    thread_ts: Option<&str>,
+    markdown_text: &str,
+    rendered_blocks: &[Value],
+) -> bool {
+    // Sanitize outbound BEFORE chunk splitting so secrets or broadcast mentions
+    // straddling chunk boundaries can never bypass redaction.
+    let sanitized_text = policy::sanitize_outbound(markdown_text);
+    let chunks = split_stream_chunks(&sanitized_text, 260);
+    if chunks.len() < 2 {
+        return false;
+    }
+    let start_req = StartStreamRequest {
+        channel: channel.to_string(),
+        thread_ts: thread_ts.map(str::to_string),
+        recipient_user_id: None,
+        recipient_team_id: None,
+        markdown_text: Some(chunks[0].clone()),
+    };
+    let started = match api.chat_start_stream(bot_token, &start_req) {
+        Ok(resp) if !resp.ts.trim().is_empty() => resp,
+        Ok(_) => return false,
+        Err(e) => {
+            log_daemon(paths, &format!("chat.startStream fallback: {e}"));
+            return false;
+        }
+    };
+    let last_idx = chunks.len() - 1;
+    for chunk in &chunks[1..last_idx] {
+        if let Err(e) = api.chat_append_stream(
+            bot_token,
+            &AppendStreamRequest {
+                channel: started.channel.clone(),
+                ts: started.ts.clone(),
+                markdown_text: Some(chunk.clone()),
+            },
+        ) {
+            log_daemon(
+                paths,
+                &format!("chat.appendStream failed: {e}; aborting stream and falling back"),
+            );
+            let _ = api.chat_stop_stream(
+                bot_token,
+                &StopStreamRequest {
+                    channel: started.channel.clone(),
+                    ts: started.ts.clone(),
+                    markdown_text: None,
+                    blocks: None,
+                },
+            );
+            let _ = api.chat_delete(bot_token, &started.channel, &started.ts);
+            return false;
+        }
+    }
+    // Preserve trailing interactive/session/feedback blocks on stopStream.
+    let trailing_blocks: Vec<Value> = rendered_blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("actions" | "context" | "context_actions")
+            )
+        })
+        .cloned()
+        .collect();
+    let stop_req = StopStreamRequest {
+        channel: started.channel.clone(),
+        ts: started.ts.clone(),
+        markdown_text: Some(chunks[last_idx].clone()),
+        blocks: (!trailing_blocks.is_empty()).then_some(trailing_blocks),
+    };
+    if let Err(e) = api.chat_stop_stream(bot_token, &stop_req) {
+        log_daemon(paths, &format!("chat.stopStream warning: {e}"));
+        if api
+            .chat_delete(bot_token, &started.channel, &started.ts)
+            .is_ok()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn post_rendered_reply_chunk(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    channel: &str,
+    thread_ts: Option<&str>,
+    msg: RenderedSlackMessage,
+) {
+    let fallback = msg.fallback_text;
+    let req = PostMessageRequest {
+        channel: channel.to_string(),
+        text: fallback.clone(),
+        thread_ts: thread_ts.map(str::to_string),
+        blocks: Some(msg.blocks),
+    };
+    match api.chat_post_message(bot_token, &req) {
+        Ok(_) => {}
+        Err(SlackApiError::SlackErrorCode(ref code))
+            if matches!(code.as_str(), "invalid_blocks" | "msg_too_long") =>
+        {
+            log_daemon(
+                paths,
+                &format!("chat.postMessage returned {code}; retrying with legacy mrkdwn fallback"),
+            );
+            let retry_req = PostMessageRequest {
+                channel: channel.to_string(),
+                text: fallback,
+                thread_ts: thread_ts.map(str::to_string),
+                blocks: None,
+            };
+            if let Err(e) = api.chat_post_message(bot_token, &retry_req) {
+                log_daemon(
+                    paths,
+                    &format!("failed to post Moss legacy fallback reply: {e}"),
+                );
+            }
+        }
+        Err(e) => {
+            log_daemon(paths, &format!("failed to post Moss reply: {e}"));
+        }
+    }
+}
+
+pub(super) fn resolve_channel_mention_targets(
+    main_home: &Path,
+    channel_id: &str,
+    context_cache: Option<&WorkspaceContextCache>,
+    bot_user_id: Option<&str>,
+) -> Vec<format::SlackMentionTarget> {
+    let brain = moss_core::brain::Brain::open(main_home).ok();
+    if let Some(cache) = context_cache {
+        return cache.mention_targets_for_channel(channel_id, brain.as_ref(), bot_user_id);
+    }
+    WorkspaceContextCache::new().mention_targets_for_channel(
+        channel_id,
+        brain.as_ref(),
+        bot_user_id,
+    )
+}
+
+pub(super) fn build_quote_prefix(
+    api: &dyn SlackApi,
+    bot_token: &str,
+    post_channel: &str,
+    quote_ts: &str,
+    fallback_source_text: Option<&str>,
+    zh: bool,
+) -> Option<String> {
+    if let Ok(permalink) = api.chat_get_permalink(bot_token, post_channel, quote_ts) {
+        let clean = permalink.trim();
+        let valid_url = (clean.starts_with("https://") || clean.starts_with("http://"))
+            && !clean
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '|'));
+        if valid_url {
+            let label = if zh {
+                "引用原消息"
+            } else {
+                "Quoted message"
+            };
+            return Some(format!("> <{clean}|{label}>"));
+        }
+    }
+    // Best-effort fallback: quote the redacted inbound message snippet when referencing trigger ts.
+    if let Some(raw) = fallback_source_text {
+        let snippet = collapse_redacted_preview(raw, FEEDBACK_PREVIEW_MAX_CHARS);
+        if !snippet.is_empty() {
+            return Some(format!("> {snippet}"));
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_session_display_names(
+    state: &Path,
+    slot_ids: &[String],
+) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    if slot_ids.is_empty() {
+        return names;
+    }
+    let Ok(reg) = Registry::open_read_only(&state.join("registry.db")) else {
+        return names;
+    };
+    let Ok(slots) = reg.slots() else {
+        return names;
+    };
+    for wanted in slot_ids {
+        if let Some(slot) = slots
+            .iter()
+            .find(|s| s.slot_id == *wanted || s.session_id == *wanted)
+        {
+            if let Some(display) = slot
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                names.insert(wanted.clone(), display.to_string());
+            }
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+pub(super) fn flush_moss_replies(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    pending_replies: &mut HashMap<String, PendingReply>,
+) {
+    flush_moss_replies_with_context(paths, api, bot_token, pending_replies, None, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flush_moss_replies_with_context(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    pending_replies: &mut HashMap<String, PendingReply>,
+    context_cache: Option<&WorkspaceContextCache>,
+    bot_user_id: Option<&str>,
+    latest_dm_inbound_ts: Option<&HashMap<String, String>>,
+) {
+    if pending_replies.is_empty() {
+        return;
+    }
+    let state = paths.dir.parent().unwrap_or(&paths.dir);
+    let main_home = moss::home_dir(state);
+    let sla_cfg = effective_sla_config();
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let now_epoch = now_ms();
+    let mut cached_lines: HashMap<PathBuf, Vec<chat::Line>> = HashMap::new();
+    let mut cached_progress: HashMap<PathBuf, Option<progress::TurnProgress>> = HashMap::new();
+    let mut cached_agent_status: HashMap<PathBuf, Option<progress::AgentStatus>> = HashMap::new();
+    let mut done = Vec::new();
+    let mut dirty = false;
+
+    for (msg_id, target) in pending_replies.iter_mut() {
+        let is_owner_dm = target.worker_home == main_home && target.channel.starts_with('D');
+        // In modern `agent_view` DMs, top-level DM turns reply directly in the DM main stream
+        // (`thread_ts: None`) like a real human colleague, while explicit DM threads and all
+        // group channels keep their thread_ts cleanly anchored.
+        let post_thread_default: Option<String> = (!target.top_level_dm
+            && !target.thread_ts.trim().is_empty())
+        .then(|| target.thread_ts.clone());
+        let lines = cached_lines
+            .entry(target.worker_home.clone())
+            .or_insert_with(|| chat::lines(&target.worker_home));
+        if let Some(reply) = lines.iter().rev().find(|l| {
+            l.state.is_none()
+                && l.from.as_deref() == Some(chat::FROM_MOSS)
+                && l.reply_to.as_deref() == Some(msg_id.as_str())
+        }) {
+            // CRITICAL ORDERING INVARIANT:
+            // 1. Remove `:eyes:` reaction FIRST.
+            // 2. Clear assistant thread status (`""`) SECOND.
+            // 3. Delete any temporary blocker/placeholder/stall card so zero stale filler
+            //    ever lingers above the real reply.
+            clear_reply_indicators(
+                paths,
+                api,
+                bot_token,
+                &target.channel,
+                &target.thread_ts,
+                target.source_ts.as_deref(),
+                target.eyes_attached,
+                target.status_active,
+            );
+            if let Some(ref ts) = target.sla.progress_msg_ts {
+                if let Err(e) = api.chat_delete(bot_token, &target.channel, ts) {
+                    log_daemon(
+                        paths,
+                        &format!("chat.delete(progress placeholder) ignored: {e}"),
+                    );
+                }
+            }
+            progress::clear_active_target(&target.worker_home, Some(msg_id));
+            progress::clear_turn_plan(&target.worker_home, Some(msg_id));
+
+            // 3. Decode interactive reply directives (`[[reply:<ts>]]`, `[[quote:<ts>]]`,
+            //    `[[react:<emoji>@<ts>]]`) and evaluate the outbound gate BEFORE applying
+            //    reactions or posting so a `Muted` `TurnOrigin::Internal` turn never emits noise.
+            let raw_text_orig = reply.text.as_deref().unwrap_or_default();
+            let directives = crate::cmd::moss_talk::decode_reply_directives_from_chat_line(
+                raw_text_orig,
+                &reply.reactions,
+            );
+            let raw_text = directives.text.as_str();
+            let allowed_targets = [target.chat_key.clone()];
+            let verdict = if reply.silent || proactive::is_heartbeat_ok_or_silent(raw_text) {
+                OutboundVerdict::Muted
+            } else {
+                match routing::evaluate_outbound_gate(target.origin, raw_text, &allowed_targets) {
+                    OutboundVerdict::Deliver { ref text, .. }
+                        if proactive::is_heartbeat_ok_or_silent(text) =>
+                    {
+                        OutboundVerdict::Muted
+                    }
+                    other => other,
+                }
+            };
+
+            let allow_reactions = match target.origin {
+                // User turns may pair `[[silent]]` with `[[react:<emoji>]]` to acknowledge
+                // via emoji without posting a text bubble; Internal turns remain strictly
+                // gated on an explicit whitelisted `[[say:<chatKey>]]`.
+                TurnOrigin::User => true,
+                TurnOrigin::Internal => matches!(verdict, OutboundVerdict::Deliver { .. }),
+            };
+            if allow_reactions {
+                if let Some(ts) = target.source_ts.as_deref().filter(|s| !s.is_empty()) {
+                    for emoji in &directives.reactions {
+                        if let Err(e) = api.reactions_add(bot_token, &target.channel, ts, emoji) {
+                            log_daemon(paths, &format!("reactions.add({emoji}) ignored: {e}"));
+                        }
+                    }
+                }
+                // Targeted reactions (`[[react:<emoji>@<ts>]]`) are strictly scoped to `&target.channel`.
+                for (emoji, target_ts) in &directives.targeted_reactions {
+                    if let Err(e) = api.reactions_add(bot_token, &target.channel, target_ts, emoji)
+                    {
+                        log_daemon(
+                            paths,
+                            &format!("reactions.add({emoji}@{target_ts}) ignored: {e}"),
+                        );
+                    }
+                }
+            }
+
+            // 4. Post rendered Block Kit reply ONLY when non-silent and non-empty after outbound gate.
+            match verdict {
+                OutboundVerdict::Deliver {
+                    target: explicit,
+                    text,
+                } => {
+                    let (post_channel, mut post_thread, target_chat_key_str) = match explicit {
+                        Some(ck) => {
+                            let key_str = ck.to_string();
+                            (
+                                ck.channel_id,
+                                ck.thread_ts.or_else(|| post_thread_default.clone()),
+                                key_str,
+                            )
+                        }
+                        None => (
+                            target.channel.clone(),
+                            post_thread_default.clone(),
+                            target.chat_key.to_string(),
+                        ),
+                    };
+                    // Apply explicit `[[reply:<ts>]]` when not conflicting with a cross-channel override.
+                    if let Some(ref rts) = directives.reply_to_ts {
+                        if post_channel == target.channel {
+                            post_thread = Some(rts.clone());
+                        }
+                    }
+                    let is_plane_b_channel =
+                        target.worker_home != main_home || !post_channel.starts_with('D');
+                    let mut outbound_text = if is_plane_b_channel {
+                        let scrubbed =
+                            policy::scrub_channel_leakage(&policy::sanitize_outbound(&text));
+                        let mention_targets = resolve_channel_mention_targets(
+                            &main_home,
+                            &post_channel,
+                            context_cache,
+                            bot_user_id,
+                        );
+                        format::resolve_member_mentions(&scrubbed, &mention_targets)
+                    } else {
+                        text
+                    };
+                    // Apply explicit `[[quote:<ts>]]` / `[[quote]]` (scoped to same channel),
+                    // or automatically quote the trigger message when an Owner top-level DM
+                    // reply arrives out-of-order (strictly older than the latest inbound DM ts).
+                    if post_channel == target.channel && !outbound_text.trim().is_empty() {
+                        let effective_qts: Option<&str> =
+                            if let Some(ref raw_qts) = directives.quote_ts {
+                                if raw_qts.trim().is_empty() {
+                                    target.source_ts.as_deref().filter(|s| !s.trim().is_empty())
+                                } else {
+                                    Some(raw_qts.trim())
+                                }
+                            } else if is_owner_dm && target.top_level_dm && post_thread.is_none() {
+                                let src_ts = target
+                                    .source_ts
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let latest_ts = latest_dm_inbound_ts
+                                    .and_then(|m| m.get(&post_channel))
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                match (src_ts, latest_ts) {
+                                    (Some(src), Some(latest))
+                                        if ts_sort_tuple(src) < ts_sort_tuple(latest) =>
+                                    {
+                                        Some(src)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(qts) = effective_qts {
+                            let fallback_src = target
+                                .source_ts
+                                .as_deref()
+                                .filter(|src| *src == qts)
+                                .and_then(|_| {
+                                    lines
+                                        .iter()
+                                        .rev()
+                                        .find(|l| l.state.is_none() && l.id == *msg_id)
+                                        .and_then(|l| l.text.as_deref())
+                                });
+                            if let Some(prefix) = build_quote_prefix(
+                                api,
+                                bot_token,
+                                &post_channel,
+                                qts,
+                                fallback_src,
+                                zh,
+                            ) {
+                                outbound_text = format!("{prefix}\n\n{outbound_text}");
+                            }
+                        }
+                    }
+                    let mut rendered = format::render_reply_messages(
+                        &outbound_text,
+                        format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
+                    );
+                    if let Some(last) = rendered.last_mut() {
+                        let session_names = resolve_session_display_names(state, &reply.sessions);
+                        blockkit::append_reply_marker_blocks(
+                            &mut last.blocks,
+                            reply,
+                            &target_chat_key_str,
+                            &session_names,
+                        );
+                        let is_substantive = target.origin == TurnOrigin::User
+                            && (outbound_text.chars().count() >= 120
+                                || outbound_text.contains('\n'));
+                        if is_substantive {
+                            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                            blockkit::append_feedback_buttons_block(&mut last.blocks, msg_id, zh);
+                        }
+                    }
+                    let streamed = target.origin == TurnOrigin::User
+                        && rendered.len() == 1
+                        && outbound_text.chars().count() >= 180
+                        && post_thread.is_some()
+                        && try_stream_reply(
+                            paths,
+                            api,
+                            bot_token,
+                            &post_channel,
+                            post_thread.as_deref(),
+                            &outbound_text,
+                            &rendered[0].blocks,
+                        );
+                    if !streamed {
+                        for msg in rendered {
+                            post_rendered_reply_chunk(
+                                paths,
+                                api,
+                                bot_token,
+                                &post_channel,
+                                post_thread.as_deref(),
+                                msg,
+                            );
+                        }
+                    }
+                }
+                OutboundVerdict::Muted => {
+                    if !reply.silent && target.origin == TurnOrigin::Internal {
+                        log_daemon(
+                            paths,
+                            &format!(
+                                "muted internal turn reply {msg_id} (no whitelisted [[say:]])"
+                            ),
+                        );
+                    }
+                }
+            }
+            done.push(msg_id.clone());
+            dirty = true;
+        } else if let Some(failed) = lines
+            .iter()
+            .rev()
+            .find(|l| l.state.as_deref() == Some("failed") && l.id == *msg_id)
+        {
+            if let Some(err) = failed.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                log_daemon(
+                    paths,
+                    &format!("clearing Slack indicators for failed turn {msg_id}: {err}"),
+                );
+            } else {
+                log_daemon(
+                    paths,
+                    &format!("clearing Slack indicators for failed turn {msg_id}"),
+                );
+            }
+            clear_reply_indicators(
+                paths,
+                api,
+                bot_token,
+                &target.channel,
+                &target.thread_ts,
+                target.source_ts.as_deref(),
+                target.eyes_attached,
+                target.status_active,
+            );
+            if let Some(ref ts) = target.sla.progress_msg_ts {
+                let _ = api.chat_delete(bot_token, &target.channel, ts);
+            }
+            progress::clear_active_target(&target.worker_home, Some(msg_id));
+            progress::clear_turn_plan(&target.worker_home, Some(msg_id));
+            let user_aborted = failed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("aborted by user"));
+            if target.origin == TurnOrigin::User && !user_aborted {
+                let notice =
+                    response_sla::build_failed_notice(failed.error.as_deref(), is_owner_dm, zh);
+                let req = PostMessageRequest {
+                    channel: target.channel.clone(),
+                    text: notice,
+                    thread_ts: post_thread_default.clone(),
+                    blocks: None,
+                };
+                if let Err(e) = api.chat_post_message(bot_token, &req) {
+                    log_daemon(paths, &format!("failed to post failed-turn notice: {e}"));
+                }
+            }
+            done.push(msg_id.clone());
+            dirty = true;
+        } else {
+            // Still in flight: evaluate the L0–L4 human-like response SLA ladder using
+            // real observed telemetry from disk (zero fabrication!).
+            let elapsed_ms = i64::try_from(target.queued_at.elapsed().as_millis()).unwrap_or(0);
+            let effective_now_ms = target
+                .queued_at_ms
+                .saturating_add(elapsed_ms)
+                .max(now_epoch);
+            let mut active_progress = cached_progress
+                .entry(target.worker_home.clone())
+                .or_insert_with(|| progress::read(&target.worker_home))
+                .clone();
+            let agent_status = cached_agent_status
+                .entry(target.worker_home.clone())
+                .or_insert_with(|| progress::read_agent_status(&target.worker_home));
+            if let Some(ref ast) = agent_status {
+                if ast.msg_id == *msg_id {
+                    match active_progress.as_mut() {
+                        Some(p) if p.active_msg_id == *msg_id => p.overlay_agent_status(ast),
+                        _ => {
+                            let mut synth = progress::TurnProgress {
+                                schema: progress::PROGRESS_SCHEMA,
+                                updated_at_ms: ast.updated_at_ms,
+                                active_msg_id: msg_id.clone(),
+                                phase: progress::TurnPhase::Thinking,
+                                tool_name: None,
+                                dispatched_at_ms: target.queued_at_ms,
+                                last_progress_at_ms: ast.updated_at_ms,
+                                error_hint: None,
+                                custom_status: None,
+                                agent_progress_at_ms: None,
+                                agent_say_at_ms: None,
+                            };
+                            synth.overlay_agent_status(ast);
+                            active_progress = Some(synth);
+                        }
+                    }
+                }
+            }
+            let progress_matches_this_turn = active_progress
+                .as_ref()
+                .is_some_and(|p| p.active_msg_id == *msg_id);
+            let is_plane_a = target.worker_home == main_home;
+            let backend_running = if is_plane_a {
+                moss::read_error(state).is_none()
+            } else {
+                true
+            };
+            let backend_blocked = is_plane_a && moss::read_blocked(state).is_some();
+            let input_busy = target.worker_home.join(inbox::INPUT_BUSY).exists();
+            let queued_ahead = inbox::queue_position(&target.worker_home, msg_id);
+            let obs = ObservedTurnContext {
+                queued_ahead,
+                active_progress,
+                progress_matches_this_turn,
+                backend_running,
+                backend_blocked,
+                input_busy,
+                is_owner_dm,
+                supports_status_bar: target.status_active,
+            };
+            let actions = response_sla::evaluate_sla(
+                target.origin,
+                target.queued_at_ms,
+                effective_now_ms,
+                &obs,
+                &sla_cfg,
+                zh,
+                &mut target.sla,
+            );
+            // Sync live structured Block Kit `plan` / `task_card` widget when the agent
+            // published an updated `turn-plan.json` for this turn.
+            if let Some(turn_plan) =
+                progress::read_turn_plan(&target.worker_home).filter(|p| p.msg_id == *msg_id)
+            {
+                if !turn_plan.tasks.is_empty()
+                    && turn_plan.updated_at_ms > target.sla.plan_updated_at_ms.unwrap_or(0)
+                {
+                    let plan_tasks: Vec<PlanTask> = turn_plan
+                        .tasks
+                        .iter()
+                        .map(|t| {
+                            let clean_title = if !is_plane_a {
+                                policy::scrub_channel_leakage(&policy::sanitize_outbound(&t.title))
+                            } else {
+                                policy::sanitize_outbound(&t.title)
+                            };
+                            PlanTask {
+                                task_id: t.task_id.clone(),
+                                title: clean_title,
+                                status: PlanTaskStatus::parse(&t.status)
+                                    .unwrap_or(PlanTaskStatus::Pending),
+                                details: t.details.clone(),
+                                output: t.output.clone(),
+                            }
+                        })
+                        .collect();
+                    let plan_title = if !is_plane_a {
+                        policy::scrub_channel_leakage(&policy::sanitize_outbound(&turn_plan.title))
+                    } else {
+                        policy::sanitize_outbound(&turn_plan.title)
+                    };
+                    let plan_block = blockkit::render_plan_block(&plan_title, &plan_tasks);
+                    let fallback = blockkit::render_plan_fallback_mrkdwn(&plan_title, &plan_tasks);
+                    if let Some(ref existing_ts) = target.sla.plan_msg_ts {
+                        let req = UpdateMessageRequest {
+                            channel: target.channel.clone(),
+                            ts: existing_ts.clone(),
+                            text: fallback.clone(),
+                            blocks: Some(vec![plan_block]),
+                        };
+                        if let Err(SlackApiError::SlackErrorCode(ref code)) =
+                            api.chat_update(bot_token, &req)
+                        {
+                            if code == "invalid_blocks" || code == "invalid_arguments" {
+                                let fb_req = UpdateMessageRequest {
+                                    channel: target.channel.clone(),
+                                    ts: existing_ts.clone(),
+                                    text: fallback,
+                                    blocks: Some(vec![]),
+                                };
+                                let _ = api.chat_update(bot_token, &fb_req);
+                            }
+                        }
+                    } else {
+                        let req = PostMessageRequest {
+                            channel: target.channel.clone(),
+                            text: fallback.clone(),
+                            thread_ts: post_thread_default.clone(),
+                            blocks: Some(vec![plan_block]),
+                        };
+                        match api.chat_post_message(bot_token, &req) {
+                            Ok(resp) if !resp.ts.trim().is_empty() => {
+                                target.sla.plan_msg_ts = Some(resp.ts);
+                            }
+                            Err(SlackApiError::SlackErrorCode(ref code))
+                                if code == "invalid_blocks" || code == "invalid_arguments" =>
+                            {
+                                let fb_req = PostMessageRequest {
+                                    channel: target.channel.clone(),
+                                    text: fallback,
+                                    thread_ts: post_thread_default.clone(),
+                                    blocks: None,
+                                };
+                                if let Ok(resp) = api.chat_post_message(bot_token, &fb_req) {
+                                    if !resp.ts.trim().is_empty() {
+                                        target.sla.plan_msg_ts = Some(resp.ts);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    target.sla.plan_updated_at_ms = Some(turn_plan.updated_at_ms);
+                    dirty = true;
+                }
+            }
+            for action in actions {
+                dirty = true;
+                match action {
+                    SlaAction::UpdateStatusBar {
+                        status,
+                        loading_messages,
+                    } => {
+                        if let Err(e) = api.assistant_threads_set_status_with_loading(
+                            bot_token,
+                            &target.channel,
+                            &target.thread_ts,
+                            &status,
+                            &loading_messages,
+                        ) {
+                            log_daemon(
+                                paths,
+                                &format!("assistant.threads.setStatus(L1) ignored: {e}"),
+                            );
+                        }
+                    }
+                    SlaAction::PostCheckIn(text) => {
+                        let req = PostMessageRequest {
+                            channel: target.channel.clone(),
+                            text,
+                            thread_ts: post_thread_default.clone(),
+                            blocks: None,
+                        };
+                        match api.chat_post_message(bot_token, &req) {
+                            Ok(resp) => {
+                                if !resp.ts.trim().is_empty() {
+                                    target.sla.progress_msg_ts = Some(resp.ts);
+                                }
+                            }
+                            Err(e) => {
+                                log_daemon(paths, &format!("failed to post L2 notice: {e}"));
+                            }
+                        }
+                    }
+                    SlaAction::UpdateCheckIn { ts, text } => {
+                        let req = UpdateMessageRequest {
+                            channel: target.channel.clone(),
+                            ts,
+                            text,
+                            blocks: Some(vec![]),
+                        };
+                        if let Err(e) = api.chat_update(bot_token, &req) {
+                            log_daemon(paths, &format!("failed to update L3 notice: {e}"));
+                        }
+                    }
+                    SlaAction::PostStallCard { text, update_ts } => {
+                        let blocks = blockkit::render_stall_card_blocks(msg_id, &text, zh);
+                        if let Some(ts) = update_ts {
+                            let req = UpdateMessageRequest {
+                                channel: target.channel.clone(),
+                                ts,
+                                text,
+                                blocks: Some(blocks),
+                            };
+                            if let Err(e) = api.chat_update(bot_token, &req) {
+                                log_daemon(paths, &format!("failed to update stall card: {e}"));
+                            }
+                        } else {
+                            let req = PostMessageRequest {
+                                channel: target.channel.clone(),
+                                text,
+                                thread_ts: post_thread_default.clone(),
+                                blocks: Some(blocks),
+                            };
+                            match api.chat_post_message(bot_token, &req) {
+                                Ok(resp) => {
+                                    if !resp.ts.trim().is_empty() {
+                                        target.sla.progress_msg_ts = Some(resp.ts);
+                                    }
+                                }
+                                Err(e) => {
+                                    log_daemon(paths, &format!("failed to post stall card: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    SlaAction::TimeoutFallback { notice, stalled } => {
+                        log_daemon(
+                            paths,
+                            &format!(
+                                "SLA L4 timeout for {msg_id} (stalled={stalled}); clearing indicators"
+                            ),
+                        );
+                        clear_reply_indicators(
+                            paths,
+                            api,
+                            bot_token,
+                            &target.channel,
+                            &target.thread_ts,
+                            target.source_ts.as_deref(),
+                            target.eyes_attached,
+                            target.status_active,
+                        );
+                        progress::clear_active_target(&target.worker_home, Some(msg_id));
+                        progress::clear_turn_plan(&target.worker_home, Some(msg_id));
+                        // Remove still-queued inbox file first so a timed-out queued turn
+                        // never overwrites an active turn's abort signal.
+                        let mut removed_from_inbox = false;
+                        for (path, msg) in inbox::waiting(&target.worker_home) {
+                            if msg.as_ref().is_some_and(|m| m.id == *msg_id) {
+                                let _ = inbox::take(&target.worker_home, &path);
+                                removed_from_inbox = true;
+                            }
+                        }
+                        if stalled && !removed_from_inbox {
+                            let _ = progress::write_abort(
+                                &target.worker_home,
+                                &progress::TurnAbort {
+                                    schema: progress::PROGRESS_SCHEMA,
+                                    msg_id: msg_id.clone(),
+                                    requested_at_ms: now_epoch,
+                                    reason: "sla_hard_timeout_stalled".into(),
+                                },
+                            );
+                        }
+                        if let Some(ref ts) = target.sla.progress_msg_ts {
+                            if notice.is_empty() {
+                                let _ = api.chat_delete(bot_token, &target.channel, ts);
+                            } else {
+                                let req = UpdateMessageRequest {
+                                    channel: target.channel.clone(),
+                                    ts: ts.clone(),
+                                    text: notice,
+                                    blocks: Some(vec![]),
+                                };
+                                if let Err(e) = api.chat_update(bot_token, &req) {
+                                    log_daemon(
+                                        paths,
+                                        &format!("failed to update L4 timeout notice: {e}"),
+                                    );
+                                }
+                            }
+                        } else if !notice.is_empty() {
+                            let req = PostMessageRequest {
+                                channel: target.channel.clone(),
+                                text: notice,
+                                thread_ts: post_thread_default.clone(),
+                                blocks: None,
+                            };
+                            if let Err(e) = api.chat_post_message(bot_token, &req) {
+                                log_daemon(
+                                    paths,
+                                    &format!("failed to post L4 timeout notice: {e}"),
+                                );
+                            }
+                        }
+                        done.push(msg_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    for id in done {
+        pending_replies.remove(&id);
+    }
+    if dirty {
+        persist_pending_replies(state, pending_replies);
+    }
+}

@@ -53,7 +53,7 @@ public struct AliasList: Decodable, Equatable, Sendable {
     public static let supportedSchema = 1
 
     public static func decode(_ data: Data) throws -> AliasList {
-        let list = try JSONDecoder().decode(AliasList.self, from: data)
+        let list = try MossWire.decode(AliasList.self, from: data)
         if list.schema > supportedSchema { throw SnapshotError.newerSchema(list.schema) }
         return list
     }
@@ -172,7 +172,7 @@ extension MossClient {
 
     private func aliasReply(_ args: [String]) async throws -> AliasReply {
         let r = try await raw(args)
-        if let reply = try? JSONDecoder().decode(AliasReply.self, from: r.stdout) {
+        if let reply = MossWire.decodeIfPresent(AliasReply.self, from: r.stdout) {
             if reply.ok, r.status == 0 { return reply }
             throw AliasFailure(code: reply.code ?? "error",
                                message: reply.error ?? L.t("cc-moss said no.", "cc-moss 没同意。"))

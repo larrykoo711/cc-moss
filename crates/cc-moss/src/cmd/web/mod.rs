@@ -888,12 +888,14 @@ fn route_api(
             api_runtime_watch::handle_runtime_dispatch_upgrade(ctx, body)
         }
 
-        // Footer 3 Exclusive Runtime Switches
+        // Footer 3 Exclusive Runtime Switches & Unified Fleet Cron
         (Method::Get, "/api/v1/switches") => api_switches_sse::handle_switches_get(ctx),
         (Method::Patch, "/api/v1/switches") => api_switches_sse::handle_switches_patch(ctx, body),
         (Method::Post, "/api/v1/switches/rotate-token") => {
             api_switches_sse::handle_switches_rotate_token(ctx)
         }
+        (Method::Get, "/api/v1/cron") => api_switches_sse::handle_cron_list(ctx),
+        (Method::Post, "/api/v1/cron") => api_switches_sse::handle_cron_create(ctx, body),
 
         // Dynamic path parameters
         _ => route_dynamic_api(ctx, method, path, body),
@@ -901,6 +903,39 @@ fn route_api(
 }
 
 fn route_dynamic_api(ctx: &WebContext, method: &Method, path: &str, body: &[u8]) -> WebResponse {
+    // `/api/v1/cron/:id/run` and `/api/v1/cron/:id`
+    if let Some(rest) = path.strip_prefix("/api/v1/cron/") {
+        if let Some(raw_id) = rest.strip_suffix("/run") {
+            if !raw_id.contains('/') && !raw_id.is_empty() {
+                if *method == Method::Post {
+                    let id = percent_decode_path(raw_id);
+                    return api_switches_sse::handle_cron_run(ctx, &id);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        } else if !rest.contains('/') && !rest.is_empty() {
+            let id = percent_decode_path(rest);
+            return match method {
+                Method::Put => api_switches_sse::handle_cron_update(ctx, &id, body),
+                Method::Delete => api_switches_sse::handle_cron_delete(ctx, &id),
+                _ => ctx.json_error(405, "method_not_allowed", "Method not allowed"),
+            };
+        }
+    }
+
+    // `/api/v1/team/member/:slot_id/mute-stop`
+    if let Some(rest) = path.strip_prefix("/api/v1/team/member/") {
+        if let Some(raw_slot_id) = rest.strip_suffix("/mute-stop") {
+            if !raw_slot_id.contains('/') && !raw_slot_id.is_empty() {
+                if *method == Method::Post {
+                    let slot_id = percent_decode_path(raw_slot_id);
+                    return api_switches_sse::handle_team_member_mute_stop(ctx, &slot_id, body);
+                }
+                return ctx.json_error(405, "method_not_allowed", "Method not allowed");
+            }
+        }
+    }
+
     // `/api/v1/todos/:id/move`, `/api/v1/todos/:id/dispatch`, and `/api/v1/todos/:id`
     if let Some(rest) = path.strip_prefix("/api/v1/todos/") {
         if let Some(raw_id) = rest.strip_suffix("/move") {

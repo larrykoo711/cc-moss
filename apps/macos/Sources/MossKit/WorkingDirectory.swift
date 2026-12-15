@@ -143,8 +143,7 @@ extension MossClient {
         guard paths.count <= 64 else { throw Failure.command("At most 64 working directories can be checked at once.") }
         let data = try await plainData(["check-directory", "--json", "--"] + paths)
         struct Reply: Decodable { var schema: Int; var results: [WorkingDirectoryCheck] }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = MossWire.makeDecoder(snakeCase: true)
         let reply: Reply
         do { reply = try decoder.decode(Reply.self, from: data) }
         catch { throw Failure.unreadable("Invalid working directory response.") }

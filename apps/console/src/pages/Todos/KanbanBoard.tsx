@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useState, type DragEvent } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { isComposingKey, MossTooltip, StatusPill, useMediaQuery } from '../../components/larry-ui'
+import { formatRelativeTime } from '../../lib/format'
 import type { TodoColumn, TodoItem } from '../../lib/types'
 
 export interface KanbanBoardProps {
@@ -139,14 +140,11 @@ function ColumnIcon({ column }: Readonly<{ column: TodoColumn }>) {
 }
 
 function formatShortAge(iso: string): string {
-  const ts = Date.parse(iso)
-  if (Number.isNaN(ts)) return ''
-  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60_000))
-  if (diffMin < 1) return '刚刚'
-  if (diffMin < 60) return `${diffMin}m`
-  const diffHr = Math.round(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h`
-  return `${Math.round(diffHr / 24)}d`
+  return formatRelativeTime(iso, {
+    style: 'compact',
+    emptyFallback: '',
+    invalidFallback: '',
+  })
 }
 
 function basename(path: string): string {

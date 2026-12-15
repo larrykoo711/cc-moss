@@ -1,4 +1,5 @@
 // @larry-ui-source: components/console/scope-transfer-picker.tsx
+import { joinClass } from '../../lib/cn'
 import {
   RiArrowLeftLine,
   RiArrowRightLine,
@@ -71,10 +72,6 @@ const NATURAL_COLLATOR = new Intl.Collator('zh-CN', {
   numeric: true,
   sensitivity: 'base',
 })
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 function compareScopesNatural(a: TransferScopeItem, b: TransferScopeItem): number {
   const aDisabled = a.disabledReason ? 1 : 0

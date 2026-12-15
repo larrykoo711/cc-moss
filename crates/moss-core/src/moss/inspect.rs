@@ -910,6 +910,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: crate::host::BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
         let log = concat!(
             "\

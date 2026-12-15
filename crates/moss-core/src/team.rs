@@ -166,6 +166,85 @@ pub fn canonical_peer_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
     }
 }
 
+/// Maximum parent-chain depth walked by [`is_ancestor`].
+pub const MAX_ANCESTOR_DEPTH: usize = 32;
+
+/// Return `true` when `candidate_ancestor` is a direct or transitive superior of
+/// `target_slot_id` in `members` (walking up to [`MAX_ANCESTOR_DEPTH`] hops with
+/// cycle detection).
+///
+/// - When `candidate_ancestor == "moss"`, returns `true` if `target_slot_id` is
+///   enrolled and its enrolled parent chain terminates at `"moss"` / `None`.
+/// - Returns `false` for self, peers, subordinates, unenrolled targets, or cycles.
+pub fn is_ancestor(members: &[TeamMember], candidate_ancestor: &str, target_slot_id: &str) -> bool {
+    let anc = candidate_ancestor.trim();
+    let target = target_slot_id.trim();
+    if anc.is_empty() || target.is_empty() || anc == target {
+        return false;
+    }
+
+    // If the candidate ancestor is itself a local session record, it must be enrolled.
+    if anc != MOSS_ROOT_ID {
+        if let Some(m) = members.iter().find(|m| m.slot_id == anc) {
+            if !m.enrolled {
+                return false;
+            }
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = target;
+    visited.insert(cur);
+
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(member) = members.iter().find(|m| m.slot_id == cur) else {
+            return false;
+        };
+        if !member.enrolled {
+            return false;
+        }
+        let parent = member.effective_parent();
+        if parent == anc {
+            return true;
+        }
+        if parent == MOSS_ROOT_ID {
+            return false;
+        }
+        if !visited.insert(parent) {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Resolve the organizational [`crate::slot_inbox::SenderRelation`] of `from_slot`
+/// relative to `target_slot` using `members` and lateral `links`.
+///
+/// - Direct or transitive superior (including `"moss"` for enrolled slots) -> `Superior`
+/// - Direct or transitive subordinate -> `Subordinate`
+/// - Explicit peer link or sibling/lateral session -> `Peer`
+pub fn resolve_relation(
+    members: &[TeamMember],
+    links: &[TeamLink],
+    from_slot: &str,
+    target_slot: &str,
+) -> crate::slot_inbox::SenderRelation {
+    use crate::slot_inbox::SenderRelation;
+
+    if from_slot == MOSS_ROOT_ID || is_ancestor(members, from_slot, target_slot) {
+        return SenderRelation::Superior;
+    }
+    if is_ancestor(members, target_slot, from_slot) {
+        return SenderRelation::Subordinate;
+    }
+    let _explicit_peer = links.iter().any(|l| {
+        (l.from_slot_id == from_slot && l.to_slot_id == target_slot)
+            || (l.from_slot_id == target_slot && l.to_slot_id == from_slot)
+    });
+    SenderRelation::Peer
+}
+
 /// Render a concise (~220-280 token) system-level org charter for injection into
 /// Claude (`hookSpecificOutput.additionalContext`) or AGY (`injectSteps[].systemMessage`).
 ///
@@ -347,5 +426,78 @@ mod tests {
         let en = render_org_charter(&ctx, false);
         assert!(en.contains("[moss-team Org Charter · rev 2]"));
         assert!(en.contains("#dev"));
+    }
+
+    fn member(slot_id: &str, parent: Option<&str>, enrolled: bool) -> TeamMember {
+        TeamMember {
+            slot_id: slot_id.to_string(),
+            parent_slot_id: parent.map(str::to_string),
+            org_role: None,
+            team_group: None,
+            enrolled,
+            org_rev: 1,
+            injected_rev: 1,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn is_ancestor_checks_direct_grandparent_moss_peer_subordinate_and_cycles() {
+        use crate::slot_inbox::SenderRelation;
+
+        let members = vec![
+            member("leader-a", Some("moss"), true),
+            member("lead-sub", Some("leader-a"), true),
+            member("worker-a", Some("lead-sub"), true),
+            member("peer-b", Some("moss"), true),
+            member("orphan-x", Some("leader-a"), false),
+        ];
+        let links = vec![TeamLink {
+            from_slot_id: "leader-a".into(),
+            to_slot_id: "peer-b".into(),
+            kind: LinkKind::Peer,
+            note: None,
+            created_at_ms: 0,
+        }];
+
+        // Direct & transitive ancestors
+        assert!(is_ancestor(&members, "lead-sub", "worker-a"));
+        assert!(is_ancestor(&members, "leader-a", "worker-a"));
+        assert!(is_ancestor(&members, "moss", "worker-a"));
+        assert!(is_ancestor(&members, "moss", "leader-a"));
+
+        // Peer, subordinate, self, and unenrolled must be false
+        assert!(!is_ancestor(&members, "peer-b", "leader-a"));
+        assert!(!is_ancestor(&members, "peer-b", "worker-a"));
+        assert!(!is_ancestor(&members, "worker-a", "leader-a"));
+        assert!(!is_ancestor(&members, "leader-a", "leader-a"));
+        assert!(!is_ancestor(&members, "leader-a", "orphan-x"));
+        assert!(!is_ancestor(&members, "moss", "orphan-x"));
+
+        // resolve_relation
+        assert_eq!(
+            resolve_relation(&members, &links, "leader-a", "worker-a"),
+            SenderRelation::Superior
+        );
+        assert_eq!(
+            resolve_relation(&members, &links, "worker-a", "leader-a"),
+            SenderRelation::Subordinate
+        );
+        assert_eq!(
+            resolve_relation(&members, &links, "leader-a", "peer-b"),
+            SenderRelation::Peer
+        );
+        assert_eq!(
+            resolve_relation(&members, &links, "moss", "worker-a"),
+            SenderRelation::Superior
+        );
+
+        // Cycle safety: A -> B -> A must terminate cleanly and return false.
+        let cyclic = vec![
+            member("cyc-a", Some("cyc-b"), true),
+            member("cyc-b", Some("cyc-a"), true),
+        ];
+        assert!(!is_ancestor(&cyclic, "moss", "cyc-a"));
+        assert!(!is_ancestor(&cyclic, "other", "cyc-a"));
     }
 }

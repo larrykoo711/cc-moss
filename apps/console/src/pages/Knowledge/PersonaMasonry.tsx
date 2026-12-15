@@ -31,6 +31,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { IdentityDriftInfo, IdentityInfo, KnowledgePersonaCard } from '../../lib/types'
@@ -175,12 +176,7 @@ export function PersonaMasonry({
   }
 
   const copyPath = (relPath: string) => {
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(relPath).then(
-        () => notify.copied('文档路径', relPath),
-        () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
-      )
-    }
+    void copyWithToast(relPath, '文档路径', { detail: relPath })
   }
 
   const handleCardKeyDown = (e: KeyboardEvent<HTMLElement>, card: KnowledgePersonaCard) => {

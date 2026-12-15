@@ -9,7 +9,7 @@
     "lint:ui": "node scripts/lint-ui.mjs",
     "lint:all": "pnpm typecheck && pnpm lint:ui",
     "build": "vite build",
-    "test:unit": "node --test src/pages/Team/topologyLayout.test.mjs",
+    "test:unit": "node --test src/pages/Team/topologyLayout.test.mjs src/lib/__tests__/*.test.mjs",
     "test:smoke": "node scripts/smoke-e2e.mjs",
     "preview": "vite preview --port 4173"
   },

@@ -1108,14 +1108,7 @@ struct SlackSettingsView: View {
         .foregroundStyle(Theme.amberText(scheme))
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
-        )
+        .calloutSurface(.warning, cornerRadius: 10)
     }
 
     private func statusPill(text: String, color: Color, dotColor: Color? = nil, symbol: String? = nil) -> some View {
@@ -1412,47 +1405,22 @@ struct SlackSettingsView: View {
 private struct SlackKeychainLockedBanner: View {
     var demo = false
     let onRefresh: () -> Void
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amberText(scheme))
-            }
-            .frame(width: 24, height: 24)
-            .padding(.top, 1)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(L.t("Login Keychain is locked", "登录钥匙串已锁定"))
-                    .font(.system(size: 13, weight: .medium))
-                Text(L.t(
-                    "Your Slack tokens are still saved and were not reset. Unlock your macOS login Keychain, then click Refresh.",
-                    "你的 Slack 凭据仍然安全保留，不会被清空或重置。解锁本机登录钥匙串后，点刷新即可。"
-                ))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 10)
+        CalloutBanner(
+            tone: .warning,
+            symbol: "lock.shield",
+            alignment: .top,
+            title: L.t("Login Keychain is locked", "登录钥匙串已锁定"),
+            message: L.t(
+                "Your Slack tokens are still saved and were not reset. Unlock your macOS login Keychain, then click Refresh.",
+                "你的 Slack 凭据仍然安全保留，不会被清空或重置。解锁本机登录钥匙串后，点刷新即可。"
+            )
+        ) {
             SoftButton(title: L.t("Refresh", "刷新"), icon: Icons.refresh, prominent: true) {
                 if !demo { onRefresh() }
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
-        )
-        .accessibilityElement(children: .contain)
     }
 }
 

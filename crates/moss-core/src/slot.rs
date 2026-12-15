@@ -1,7 +1,24 @@
 //! A slot is one agent process lifetime; its session id may rotate.
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::TmuxLoc;
 use crate::host::{BackendKind, HostHandle};
+
+/// Context window consumption snapshot for a session slot, extracted from
+/// Claude Code JSONL or Antigravity transcript token metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    /// Usage percentage (`0..=100`).
+    pub pct: u8,
+    /// Highest threshold band (`0`, `50`, `70`, `85`) notified to superior;
+    /// resets to `0` when `pct < 40` after compact/handoff.
+    #[serde(default)]
+    pub tier_notified: u8,
+    pub updated_at_ms: i64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -86,6 +103,10 @@ pub struct Slot {
     pub backend: BackendKind,
     /// Serialized [`HostHandle`] JSON for this slot, when known.
     pub host_handle: Option<String>,
+    /// Latest context window usage snapshot extracted from the session transcript.
+    pub context_usage: Option<SlotContextUsage>,
+    /// Whether non-urgent subordinate `Stop` completion notifications are muted for this slot.
+    pub stop_notify_muted: bool,
 }
 
 impl Slot {

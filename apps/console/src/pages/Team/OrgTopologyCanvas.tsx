@@ -71,6 +71,7 @@ export interface OrgTopologyCanvasProps {
   }) => Promise<boolean>
   onRemoveLink: (fromSlotId: string, toSlotId: string) => Promise<void>
   onSyncCharter: (slotId: string) => Promise<void>
+  onToggleStopMute?: (slotId: string, muted: boolean) => Promise<void>
 }
 
 const SCOPE_ITEMS: readonly AdaptiveTabItem<TopologyScope>[] = [
@@ -171,6 +172,7 @@ function OrgTopologyCanvasInner({
   onAddLink,
   onRemoveLink,
   onSyncCharter,
+  onToggleStopMute,
 }: Readonly<OrgTopologyCanvasProps>) {
   const { fitView } = useReactFlow()
   const nodesInitialized = useNodesInitialized()
@@ -863,6 +865,7 @@ function OrgTopologyCanvasInner({
         onAddLink={onAddLink}
         onRemoveLink={onRemoveLink}
         onSyncCharter={onSyncCharter}
+        onToggleStopMute={onToggleStopMute}
       />
     </div>
   )

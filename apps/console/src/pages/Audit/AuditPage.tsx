@@ -26,6 +26,7 @@ import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { formatShortTimestamp } from '../../lib/format'
 import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
@@ -116,13 +117,17 @@ function getRowGateTone(row: AuditRow): GateBarTone {
 }
 
 function formatCompactTime(raw: string): string {
-  const m = raw.match(/^\d{4}-(\d{2}-\d{2})[ T](\d{2}:\d{2})/)
-  if (m) return `${m[1]} ${m[2]}`
-  return raw
+  return formatShortTimestamp(raw, raw)
 }
 
 function cleanActorName(raw: string): string {
   return raw.replace(/\s*主脑$/, '').trim() || raw
+}
+
+const PLANE_TONE_CLASSES: Record<string, string> = {
+  'Plane A': 'border-primary-border/60 bg-primary-soft text-primary-ink',
+  'Plane B': 'border-moss-border/60 bg-moss-soft text-moss-ink',
+  'Plane C': 'border-indigo-border/60 bg-indigo-soft text-indigo-ink',
 }
 
 function ActorGlyph({ plane, actorType }: Readonly<{ plane: string; actorType?: string }>) {
@@ -130,13 +135,7 @@ function ActorGlyph({ plane, actorType }: Readonly<{ plane: string; actorType?: 
   const cleanType = actorType === '主脑' ? '主对话' : actorType
   const tip = cleanType && cleanType !== planeLabel ? `${planeLabel} · ${cleanType}` : planeLabel
   const toneClass =
-    plane === 'Plane A'
-      ? 'border-primary-border/60 bg-primary-soft text-primary-ink'
-      : plane === 'Plane B'
-        ? 'border-moss-border/60 bg-moss-soft text-moss-ink'
-        : plane === 'Plane C'
-          ? 'border-indigo-border/60 bg-indigo-soft text-indigo-ink'
-          : 'border-border bg-surface-stage text-muted-foreground'
+    PLANE_TONE_CLASSES[plane] ?? 'border-border bg-surface-stage text-muted-foreground'
 
   return (
     <MossTooltip content={tip}>

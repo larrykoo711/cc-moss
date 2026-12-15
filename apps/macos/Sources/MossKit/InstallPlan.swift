@@ -141,7 +141,7 @@ public struct InstallPlan: Decodable, Equatable, Sendable {
     }
 
     public static func decode(_ data: Data) throws -> InstallPlan {
-        let plan = try JSONDecoder().decode(InstallPlan.self, from: data)
+        let plan = try MossWire.decode(InstallPlan.self, from: data)
         if plan.schema > 1 { throw SnapshotError.newerSchema(plan.schema) }
         return plan
     }
@@ -295,14 +295,14 @@ public enum ToolkitSkillStatus: Equatable, Sendable {
         struct Head: Decodable { var schema: Int }
         let head: Head
         do {
-            head = try JSONDecoder().decode(Head.self, from: data)
+            head = try MossWire.decode(Head.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }
         guard head.schema <= 1 else { throw MossClient.Failure.newerSchema(head.schema) }
         let wire: DoctorWire
         do {
-            wire = try JSONDecoder().decode(DoctorWire.self, from: data)
+            wire = try MossWire.decode(DoctorWire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }

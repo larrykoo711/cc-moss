@@ -966,10 +966,7 @@ struct WelcomeView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
+        .calloutSurface(.warning, cornerRadius: 11)
     }
 
     // MARK: Assistant & Mode
@@ -1072,16 +1069,17 @@ struct WelcomeView: View {
             } else if live, selectedMode == .host, hostGateReady == true {
                 hostModeReadyBanner
             } else if live, selectedMode == .host, hostGateReady == false {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.amberText(scheme))
-                    Text(L.t("Host mode checks need attention before continuing.",
-                             "主人模式还有未就绪项（完全磁盘访问权限或 Slack）。"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.amberText(scheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
+                CalloutBanner(
+                    tone: .warning,
+                    symbol: "exclamationmark.circle.fill",
+                    cornerRadius: 10,
+                    padding: 10,
+                    badgeStyle: false,
+                    message: L.t(
+                        "Host mode checks need attention before continuing.",
+                        "主人模式还有未就绪项（完全磁盘访问权限或 Slack）。"
+                    )
+                ) {
                     Button(L.t("Fix", "去检查")) {
                         openHostSetupWindow()
                     }
@@ -1091,12 +1089,6 @@ struct WelcomeView: View {
                     .foregroundStyle(Theme.brand)
                     .handCursor()
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
             }
         }
     }
@@ -1310,10 +1302,7 @@ struct WelcomeView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.28 : 0.22), lineWidth: 1))
+                    .calloutSurface(.warning, cornerRadius: 10)
                 }
                 if let launchProblem {
                     Text(launchProblem)

@@ -1,3 +1,4 @@
+import { joinClass } from '../../lib/cn'
 import {
   RiCloseLine,
   RiSideBarFill,
@@ -92,10 +93,6 @@ export interface ConsoleShellProps {
   layoutMode?: ShellLayoutMode
   contained?: boolean
   children: ReactNode
-}
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
 }
 
 function isRouteActive(pathname: string, href: string): boolean {

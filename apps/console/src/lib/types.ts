@@ -440,6 +440,14 @@ export interface TeamTopologyResponse {
   }
 }
 
+export interface ContextUsageSnapshot {
+  used_tokens: number
+  window_tokens: number
+  pct: number
+  tier_notified: number
+  updated_at_ms: number
+}
+
 export interface TeamSessionNode {
   slot_id: string
   session_id: string
@@ -465,6 +473,8 @@ export interface TeamSessionNode {
     subagent: number
     cron: number
   }
+  context_usage?: ContextUsageSnapshot | null
+  stop_notify_muted?: boolean
 }
 
 export interface TeamPeerLink {
@@ -771,15 +781,42 @@ export interface RuntimeDispatchUpgradeResponse {
 
 /* ── Footer Exclusive Switches & SSE ──────────────────────────────────── */
 
-interface CronJobSwitch {
+export type CronTriggerKind = 'recurring' | 'once'
+export type CronTargetKind = 'slack' | 'session'
+export type CronExecutionMode = 'agent' | 'no_agent'
+
+export interface CronJobItem {
   id: string
   name: string
-  schedule: string
+  trigger_kind?: CronTriggerKind
+  schedule?: string
+  run_at_ms?: number | null
+  completed_at_ms?: number | null
+  target_kind?: CronTargetKind
+  target_id?: string | null
+  mode?: CronExecutionMode
+  prompt?: string | null
+  command?: string[] | null
   enabled: boolean
+  last_run_at?: string | null
+}
+
+export interface CronJobMutationInput {
+  name: string
+  trigger_kind: CronTriggerKind
+  schedule?: string
+  after?: string
+  run_at_ms?: number | null
+  target_kind: CronTargetKind
+  target_id?: string | null
+  mode: CronExecutionMode
+  prompt?: string | null
+  command?: string[] | null
+  enabled?: boolean
 }
 
 export interface SwitchesResponse {
-  cron_jobs: CronJobSwitch[]
+  cron_jobs: CronJobItem[]
   slack_enabled?: boolean
   slack_connected?: boolean
   slack_join_intro: boolean

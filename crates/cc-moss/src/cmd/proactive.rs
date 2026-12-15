@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::active_tasks::{self, ActiveTasks};
 use moss_core::agent::agy::AgySummarySnapshot;
-use moss_core::config::{Config, RuntimeAutoUpgradeMode, RuntimeConfig};
+use moss_core::config::{Config, MossMode, RuntimeAutoUpgradeMode, RuntimeConfig};
 use moss_core::host::BackendKind;
 use moss_core::moss;
 use moss_core::moss::act::{append_audit, audit_path};
@@ -44,18 +44,24 @@ use moss_core::moss::orchestrator::{
 };
 use moss_core::proactive::{
     ack_notice, enqueue_notice, has_actionable_heartbeat, is_heartbeat_ok_or_silent,
-    list_pending_notices, minute_slot, new_notice_id, read_patrol_status, should_run_heartbeat,
-    write_patrol_status, write_watch_status, CronDateTime, CronJob, CronMode, CronSchedule,
-    CronStore, PatrolAction as CorePatrolAction, PatrolConfig, PatrolEngine, PatrolStatusSnapshot,
+    list_pending_notices, minute_slot, new_notice_id, propose_cron, read_patrol_status,
+    should_run_heartbeat, write_patrol_status, write_watch_status, CronDateTime, CronJob, CronMode,
+    CronProposal, CronProposalStatus, CronSchedule, CronStore, CronTarget, CronTrigger,
+    PatrolAction as CorePatrolAction, PatrolConfig, PatrolEngine, PatrolStatusSnapshot,
     ProactiveNotice, ProactiveNoticeKind, QuietHours, QuotaFailureSample, SemanticDedupCache,
-    SessionSnapshot, WatchModuleStatus, WatchStatusSnapshot, NO_AGENT_MAX_OUTPUT_BYTES,
-    NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
+    SessionSnapshot, WatchModuleStatus, WatchStatusSnapshot, CRON_PROPOSAL_SCHEMA,
+    MAX_ACTIVE_ONCE_CRONS, MAX_ONCE_CRON_DELAY_MS, MIN_ONCE_CRON_DELAY_MS,
+    NO_AGENT_MAX_OUTPUT_BYTES, NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
 };
 use moss_core::registry::Registry;
 use moss_core::slack::policy::sanitize_outbound;
 use moss_core::slack::step_up::{StepUpActionKind, StepUpStore};
-use moss_core::slot::{now_ms, rfc3339, Slot, Status};
+use moss_core::slot::{now_ms, rfc3339, Slot, SlotContextUsage, Status};
+use moss_core::slot_inbox::{
+    self, SenderRelation, SlotMessage, SlotMessageKind, SlotMessagePriority,
+};
 use moss_core::stale_binary::BinaryState;
+use moss_core::team::{TeamMember, MOSS_ROOT_ID};
 use moss_core::transcript::{self, Speaker};
 use serde_json::json;
 
@@ -161,6 +167,7 @@ pub struct ProactiveRunner {
     last_local_hour_slot: Option<i64>,
     last_patrol_semantic: Option<PatrolStatusSnapshot>,
     last_patrol_write: Option<Instant>,
+    org_router: OrgEventRouter,
 }
 
 /// Dynamic daemon supervisor for [`ProactiveRunner`]: spawns the `cc-moss-proactive`
@@ -378,6 +385,7 @@ impl ProactiveRunner {
             last_local_hour_slot: None,
             last_patrol_semantic: None,
             last_patrol_write: None,
+            org_router: OrgEventRouter::default(),
         }
     }
 
@@ -630,6 +638,17 @@ impl ProactiveRunner {
                 say,
             );
             reconcile_terminal_delegations(&self.state, &slots, now_ms, say);
+            self.org_router.tick(
+                &self.state,
+                &slots,
+                &snapshots,
+                &actions,
+                &finished_by_slot,
+                now_ms,
+                cfg.slack.home_channel_id.as_deref(),
+                cfg.slack.enabled,
+                say,
+            );
             let test_isolated =
                 cfg!(test) || std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_some();
             let now_dt = CronDateTime::from_local_unix_ms(now_ms);
@@ -2828,24 +2847,55 @@ pub fn run_cron_tick_at_with_stop(
 
     // 2. Isolated Cron (`<moss_home>/cron/jobs.json`).
     let jobs = CronStore::load(&moss_home)?;
-    let due_ids: HashSet<String> = CronStore::due_jobs(&jobs, now_dt, slot)
+    let has_prunable_once = jobs.iter().any(|j| match j.trigger {
+        Some(CronTrigger::Once {
+            completed_at_ms: Some(done_ms),
+            ..
+        }) => now_ms.saturating_sub(done_ms) >= moss_core::proactive::ONCE_CRON_PRUNE_AFTER_MS,
+        _ => false,
+    });
+    let due_ids: HashSet<String> = CronStore::due_jobs_at(&jobs, now_ms, now_dt, slot)
         .into_iter()
         .map(|j| j.id.clone())
         .collect();
     if due_ids.is_empty() {
+        if has_prunable_once {
+            let _ = CronStore::mutate_locked(&moss_home, |list| {
+                CronStore::prune_completed_once(list, now_ms);
+                Ok(())
+            });
+        }
         return Ok(report);
     }
 
     let claimed = CronStore::mutate_locked(&moss_home, |list| {
         let mut to_run = Vec::new();
         for job in list.iter_mut() {
-            if !due_ids.contains(&job.id) || !job.enabled || job.last_run_slot == Some(slot) {
+            if !due_ids.contains(&job.id) || !job.enabled {
                 continue;
+            }
+            match &mut job.trigger {
+                Some(CronTrigger::Once {
+                    run_at_ms,
+                    completed_at_ms,
+                }) => {
+                    if completed_at_ms.is_some() || now_ms < *run_at_ms {
+                        continue;
+                    }
+                    *completed_at_ms = Some(now_ms);
+                    job.enabled = false;
+                }
+                _ => {
+                    if job.last_run_slot == Some(slot) {
+                        continue;
+                    }
+                }
             }
             job.last_run_slot = Some(slot);
             job.last_run_at_ms = Some(now_ms);
             to_run.push(job.clone());
         }
+        CronStore::prune_completed_once(list, now_ms);
         Ok(to_run)
     })?;
 
@@ -2985,37 +3035,79 @@ fn execute_cron_job(
                 }
             }
         }
-        CronMode::Agent { prompt } => {
-            let target_channel = job
-                .target_channel
-                .clone()
-                .or_else(|| home_channel_id.map(str::to_string));
-            let target_hint = target_channel
-                .as_deref()
-                .map(|ch| format!(" (target_channel: {ch})"))
-                .unwrap_or_default();
-            let text = format!(
-                "[Isolated Cron: {}{target_hint}]\n\
-                 Reply [SILENT] or HEARTBEAT_OK if nothing needs attention.\n\n\
-                 {}",
-                job.name,
-                prompt.trim()
-            );
-            let msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
-                .with_proactive_target(target_channel, Some(format!("定时任务：{}", job.name)));
-            match inbox::put(moss_home, &msg) {
-                Ok(_) => {
-                    report.agent_turns_enqueued += 1;
-                    say(&format!("proactive: enqueued isolated cron `{}`", job.name));
-                }
-                Err(e) => {
-                    say(&format!(
-                        "proactive: error enqueueing isolated cron `{}`: {e:#}",
-                        job.name
-                    ));
+        CronMode::Agent { prompt } => match job.effective_target() {
+            CronTarget::Session { slot_id } if !slot_id.eq_ignore_ascii_case(MOSS_ROOT_ID) => {
+                let body = format!(
+                    "[Cron: {}]\n\
+                         Reply [SILENT] if nothing needs attention.\n\n\
+                         {}",
+                    job.name,
+                    prompt.trim()
+                );
+                let msg = SlotMessage::new(
+                    slot_id.clone(),
+                    None,
+                    format!("cron:{}", job.name),
+                    SenderRelation::Cron,
+                    SlotMessageKind::Cron,
+                    SlotMessagePriority::Normal,
+                    body,
+                )
+                .with_dedup_key(format!("cron:{}:{}", job.id, minute_slot(now_ms)));
+                match slot_inbox::enqueue(state, msg) {
+                    Ok(_) => {
+                        report.agent_turns_enqueued += 1;
+                        say(&format!(
+                            "proactive: enqueued session cron `{}` -> slot `{}`",
+                            job.name, slot_id
+                        ));
+                    }
+                    Err(e) => {
+                        say(&format!(
+                            "proactive: error enqueueing session cron `{}` -> `{}`: {e:#}",
+                            job.name, slot_id
+                        ));
+                    }
                 }
             }
-        }
+            other_target => {
+                let target_channel = match other_target {
+                    CronTarget::Slack { channel_id } => channel_id,
+                    CronTarget::Session { .. } => None,
+                }
+                .or_else(|| job.origin_channel.clone())
+                .or_else(|| job.target_channel.clone())
+                .or_else(|| home_channel_id.map(str::to_string));
+                let target_hint = target_channel
+                    .as_deref()
+                    .map(|ch| format!(" (target_channel: {ch})"))
+                    .unwrap_or_default();
+                let text = format!(
+                    "[Isolated Cron: {}{target_hint}]\n\
+                         Reply [SILENT] or HEARTBEAT_OK if nothing needs attention.\n\n\
+                         {}",
+                    job.name,
+                    prompt.trim()
+                );
+                let mut msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
+                    .with_proactive_target(target_channel, Some(format!("定时任务：{}", job.name)));
+                if msg.target_thread_ts.is_none() {
+                    msg.target_thread_ts = job.origin_thread_ts.clone();
+                }
+                match inbox::put(moss_home, &msg) {
+                    Ok(_) => {
+                        report.agent_turns_enqueued += 1;
+                        say(&format!("proactive: enqueued isolated cron `{}`", job.name));
+                    }
+                    Err(e) => {
+                        say(&format!(
+                            "proactive: error enqueueing isolated cron `{}`: {e:#}",
+                            job.name
+                        ));
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -3822,11 +3914,19 @@ pub fn run_cron(action: CronAction) -> Result<()> {
                 schedule: schedule.trim().to_string(),
                 enabled: true,
                 mode,
-                target_channel,
+                target_channel: target_channel.clone(),
                 silent_if_empty,
                 last_run_slot: None,
                 last_run_at_ms: None,
                 last_output_hash: None,
+                trigger: Some(CronTrigger::Recurring {
+                    schedule: schedule.trim().to_string(),
+                }),
+                target: Some(CronTarget::Slack {
+                    channel_id: target_channel,
+                }),
+                origin_channel: None,
+                origin_thread_ts: None,
             };
             job.validate()?;
 
@@ -4240,6 +4340,1185 @@ fn local_utc_offset_secs(unix_ms: i64) -> i64 {
     tm.tm_gmtoff as i64
 }
 
+// ---------------------------------------------------------------- Org Tree 7-Event Hook Router
+
+/// Cooldown for repeated `Stuck` alerts routed to a superior (15 minutes).
+const ORG_STUCK_COOLDOWN_MS: i64 = 15 * 60 * 1000;
+/// Cooldown for repeated `ApiOrAuthError` alerts per `(slot_id, kind)` (10 minutes).
+const ORG_API_ERR_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+/// Sliding window for `ToolDeniedLoop` (>= 3 denials within 2 minutes).
+const ORG_TOOL_DENIED_WINDOW_MS: i64 = 2 * 60 * 1000;
+/// Cooldown for repeated `ToolDeniedLoop` alerts per slot (10 minutes).
+const ORG_TOOL_DENIED_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+/// Minimum busy turn duration for non-delegated subordinate `Stop` notices (30s, Owner Decision D3).
+const ORG_STOP_MIN_BUSY_MS: i64 = 30 * 1000;
+/// Debounce window merging rapid subordinate `Stop` turns into one concise notice (10s, Owner Decision D3).
+const ORG_STOP_DEBOUNCE_MS: i64 = 10 * 1000;
+/// Unreachable/stuck threshold before escalating urgent events past a non-Moss parent (5 minutes).
+const ORG_ESCALATE_AFTER_MS: i64 = 5 * 60 * 1000;
+
+#[derive(Debug, Clone)]
+struct PendingStopNotice {
+    slot_id: String,
+    slot_name: String,
+    parent_slot_id: String,
+    last_stop_at_ms: i64,
+    delegated: bool,
+    busy_duration_ms: Option<i64>,
+}
+
+/// Org-tree event router running inside [`ProactiveRunner`] that routes all 7
+/// subordinate anomaly & lifecycle events (`NeedsYou`, `SessionEnd`/`Interrupted`,
+/// `Stuck >5m`, `ApiOrAuthError`, `ToolDeniedLoop`, `ContextPressure 50/70/85%`,
+/// and debounced substantive `Stop`) to `team_members.parent_slot_id` with
+/// 5-minute cross-level escalation up to Moss / Owner.
+#[derive(Debug, Default)]
+pub struct OrgEventRouter {
+    initialized: bool,
+    reported_asks: HashSet<String>,
+    reported_session_ends: HashSet<String>,
+    stuck_since_by_slot: HashMap<String, i64>,
+    last_stuck_routed_ms: HashMap<String, i64>,
+    last_api_err_routed_ms: HashMap<(String, String), i64>,
+    last_tool_denied_routed_ms: HashMap<String, i64>,
+    last_transcript_stamp: HashMap<String, (u64, u128)>,
+    last_handled_stop_ms: HashMap<String, i64>,
+    pending_stops: HashMap<String, PendingStopNotice>,
+}
+
+impl OrgEventRouter {
+    /// Evaluate all 7 subordinate events at `now_ms` and route notices to each
+    /// enrolled member's superior (or next live ancestor on 5-minute escalation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        state: &Path,
+        slots: &[Slot],
+        snapshots: &[SessionSnapshot],
+        patrol_actions: &[CorePatrolAction],
+        finished_by_slot: &HashMap<String, i64>,
+        now_ms: i64,
+        home_channel_id: Option<&str>,
+        slack_enabled: bool,
+        say: &dyn Fn(&str),
+    ) -> usize {
+        let db = state.join("registry.db");
+        if !db.exists() {
+            return 0;
+        }
+        let Ok(registry) = Registry::open(&db) else {
+            return 0;
+        };
+        let Ok(members) = registry.team_members() else {
+            return 0;
+        };
+        if members.is_empty() {
+            self.initialized = true;
+            return 0;
+        }
+
+        let member_map: HashMap<&str, &TeamMember> = members
+            .iter()
+            .filter(|m| m.enrolled)
+            .map(|m| (m.slot_id.as_str(), m))
+            .collect();
+        if member_map.is_empty() {
+            self.initialized = true;
+            return 0;
+        }
+
+        let slot_map: HashMap<&str, &Slot> =
+            slots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+        let snap_map: HashMap<&str, &SessionSnapshot> =
+            snapshots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+
+        // Update stuck tracking from PatrolEngine actions & clear slots that are no longer in-turn.
+        for s in snapshots {
+            if !s.running || !s.in_turn {
+                self.stuck_since_by_slot.remove(&s.slot_id);
+            }
+        }
+        let mut stuck_hits: HashMap<String, i64> = HashMap::new();
+        for action in patrol_actions {
+            if let CorePatrolAction::SessionStuck {
+                slot_id,
+                stuck_since_ms,
+                ..
+            } = action
+            {
+                self.stuck_since_by_slot
+                    .entry(slot_id.clone())
+                    .or_insert(*stuck_since_ms);
+                stuck_hits.insert(slot_id.clone(), *stuck_since_ms);
+            }
+        }
+
+        // First tick seeds historical already-ended slots so daemon restarts never spam old crashes.
+        if !self.initialized {
+            for slot in slots {
+                if slot.is_moss() || slot.is_archived() {
+                    continue;
+                }
+                let eff = crate::reconcile::slot_effective_status(slot);
+                if eff == Status::Interrupted || (eff == Status::Closed && !slot.ended_on_purpose())
+                {
+                    let end_ts = slot.ended_at_ms.unwrap_or(slot.last_active_at_ms);
+                    self.reported_session_ends
+                        .insert(format!("{}:{end_ts}", slot.slot_id));
+                }
+            }
+            self.initialized = true;
+        }
+
+        let open_asks = moss_core::ask::Store::new(state).open(now_ms);
+        let active_delegation_slots: HashSet<String> = DelegationRegistry::list_all(state)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter(|t| t.status == DelegationStatus::Running)
+            .map(|t| t.slot_id)
+            .collect();
+        let recently_completed_delegation_slots: HashSet<String> =
+            DelegationRegistry::list_all(state)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    t.status == DelegationStatus::Completed
+                        && t.completed_at_ms
+                            .is_some_and(|ts| now_ms.saturating_sub(ts) <= 30_000)
+                })
+                .map(|t| t.slot_id)
+                .collect();
+
+        let mut routed_count = 0usize;
+
+        for slot in slots {
+            if slot.is_moss() || slot.is_archived() {
+                continue;
+            }
+            let Some(&member) = member_map.get(slot.slot_id.as_str()) else {
+                continue;
+            };
+            let parent_id = member.effective_parent();
+            let slot_name = slot
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| slot.slot_id.chars().take(8).collect());
+            let eff_status = crate::reconcile::slot_effective_status(slot);
+            let snap = snap_map.get(slot.slot_id.as_str()).copied();
+
+            // 1. NeedsYou (deduped per ask_id, urgent + 5m escalation).
+            if eff_status == Status::Running {
+                let matching_ask = open_asks.iter().find(|a| a.session_id == slot.session_id);
+                let needs_you_key = if let Some(ask) = matching_ask {
+                    Some((
+                        format!("ask:{}", ask.id),
+                        format!(
+                            "下级会话 `{slot_name}` 正在等待审批/回答（ask {}）。请检查并代答或升级处理。",
+                            ask.id
+                        ),
+                    ))
+                } else {
+                    slot.attention.as_ref().map(|attn| {
+                        (
+                            format!("attn:{}:{}:{}", slot.slot_id, attn, slot.last_active_at_ms),
+                            format!(
+                                "下级会话 `{slot_name}` 处于 `{attn}` 等待状态，需要上级介入查看（`cc-moss inspect {slot_name}`）。"
+                            ),
+                        )
+                    })
+                };
+                if let Some((dedup_key, body)) = needs_you_key {
+                    if self.reported_asks.insert(dedup_key.clone()) {
+                        let (target, esc_note) = self.resolve_target_with_escalation(
+                            parent_id,
+                            &member_map,
+                            &slot_map,
+                            now_ms,
+                            true,
+                        );
+                        let full = format_org_event_body(
+                            "NeedsYou",
+                            &slot_name,
+                            &body,
+                            esc_note.as_deref(),
+                        );
+                        if self.deliver_org_event(
+                            state,
+                            &target,
+                            &slot.slot_id,
+                            &slot_name,
+                            "NeedsYou",
+                            &full,
+                            Some(&dedup_key),
+                            true,
+                            now_ms,
+                            home_channel_id,
+                            slack_enabled,
+                            say,
+                        ) {
+                            routed_count += 1;
+                        }
+                    }
+                }
+            }
+
+            // 2. SessionEnd / Interrupted (unexpected crash/interruption, urgent + 5m escalation).
+            if eff_status == Status::Interrupted
+                || (eff_status == Status::Closed && !slot.ended_on_purpose())
+            {
+                let end_ts = slot.ended_at_ms.unwrap_or(slot.last_active_at_ms);
+                let dedup_key = format!("{}:{end_ts}", slot.slot_id);
+                if self.reported_session_ends.insert(dedup_key.clone()) {
+                    let reason = slot.end_reason.as_deref().unwrap_or(eff_status.as_str());
+                    let body = format!(
+                        "下级会话 `{slot_name}` 非预期结束/中断（状态：`{}`，原因：`{reason}`）。可执行 `cc-moss restore {slot_name}` 恢复或 `cc-moss team handoff {slot_name}` 交接。",
+                        eff_status.as_str()
+                    );
+                    let (target, esc_note) = self.resolve_target_with_escalation(
+                        parent_id,
+                        &member_map,
+                        &slot_map,
+                        now_ms,
+                        true,
+                    );
+                    let full =
+                        format_org_event_body("SessionEnd", &slot_name, &body, esc_note.as_deref());
+                    if self.deliver_org_event(
+                        state,
+                        &target,
+                        &slot.slot_id,
+                        &slot_name,
+                        "SessionEnd",
+                        &full,
+                        Some(&format!("session_end:{dedup_key}")),
+                        true,
+                        now_ms,
+                        home_channel_id,
+                        slack_enabled,
+                        say,
+                    ) {
+                        routed_count += 1;
+                    }
+                }
+            }
+
+            // 3. Stuck >5m (from PatrolEngine::eval_stuck, 15m cooldown + 5m escalation).
+            if let Some(&stuck_since) = stuck_hits.get(&slot.slot_id) {
+                let cooled_down = self
+                    .last_stuck_routed_ms
+                    .get(&slot.slot_id)
+                    .is_none_or(|&last| now_ms.saturating_sub(last) >= ORG_STUCK_COOLDOWN_MS);
+                if cooled_down {
+                    self.last_stuck_routed_ms
+                        .insert(slot.slot_id.clone(), now_ms);
+                    let mins = (now_ms.saturating_sub(stuck_since).max(0) / 60_000).max(5);
+                    let body = format!(
+                        "下级会话 `{slot_name}` 已忙碌卡顿超过 {mins} 分钟无新输出。建议先 `cc-moss inspect {slot_name}`，必要时 `cc-moss interrupt {slot_name}` 或 `cc-moss restart {slot_name}`。"
+                    );
+                    let (target, esc_note) = self.resolve_target_with_escalation(
+                        parent_id,
+                        &member_map,
+                        &slot_map,
+                        now_ms,
+                        true,
+                    );
+                    let full =
+                        format_org_event_body("Stuck", &slot_name, &body, esc_note.as_deref());
+                    if self.deliver_org_event(
+                        state,
+                        &target,
+                        &slot.slot_id,
+                        &slot_name,
+                        "Stuck",
+                        &full,
+                        Some(&format!(
+                            "stuck:{}:{}",
+                            slot.slot_id,
+                            now_ms / ORG_STUCK_COOLDOWN_MS
+                        )),
+                        esc_note.is_some(),
+                        now_ms,
+                        home_channel_id,
+                        slack_enabled,
+                        say,
+                    ) {
+                        routed_count += 1;
+                    }
+                }
+            }
+
+            // 4. ApiOrAuthError (transcript tail scan when file changed, 10m cooldown per (slot_id, kind)).
+            let transcript_stamp: Option<(u64, u128)> = slot
+                .transcript_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    (m.len(), mtime)
+                });
+            let transcript_grew = match transcript_stamp {
+                Some(stamp) if stamp.0 > 0 => {
+                    let changed = self
+                        .last_transcript_stamp
+                        .get(&slot.slot_id)
+                        .is_none_or(|&prev| prev != stamp);
+                    self.last_transcript_stamp
+                        .insert(slot.slot_id.clone(), stamp);
+                    changed
+                }
+                _ => false,
+            };
+
+            if eff_status == Status::Running && transcript_grew {
+                if let Some(tp) = slot.transcript_path.as_deref() {
+                    if let Some(err_hit) =
+                        transcript::detect_recent_api_or_auth_error(Path::new(tp))
+                    {
+                        let key = (slot.slot_id.clone(), err_hit.kind.clone());
+                        let cooled_down =
+                            self.last_api_err_routed_ms.get(&key).is_none_or(|&last| {
+                                now_ms.saturating_sub(last) >= ORG_API_ERR_COOLDOWN_MS
+                            });
+                        if cooled_down {
+                            self.last_api_err_routed_ms.insert(key, now_ms);
+                            let body = format!(
+                                "下级会话 `{slot_name}` 遇到 `{}` 错误：{}。请评估是否暂停派活、切换模型或通知 Owner。",
+                                err_hit.kind, err_hit.summary
+                            );
+                            let (target, esc_note) = self.resolve_target_with_escalation(
+                                parent_id,
+                                &member_map,
+                                &slot_map,
+                                now_ms,
+                                false,
+                            );
+                            let full = format_org_event_body(
+                                "ApiOrAuthError",
+                                &slot_name,
+                                &body,
+                                esc_note.as_deref(),
+                            );
+                            if self.deliver_org_event(
+                                state,
+                                &target,
+                                &slot.slot_id,
+                                &slot_name,
+                                "ApiOrAuthError",
+                                &full,
+                                Some(&format!(
+                                    "api_err:{}:{}:{}",
+                                    slot.slot_id,
+                                    err_hit.kind,
+                                    now_ms / ORG_API_ERR_COOLDOWN_MS
+                                )),
+                                true,
+                                now_ms,
+                                home_channel_id,
+                                slack_enabled,
+                                say,
+                            ) {
+                                routed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. ToolDeniedLoop (>=3 denials within 2m from hook-signals, 10m cooldown per slot).
+            let hook_sig = super::hook::read_hook_signal(state, &slot.slot_id);
+            if eff_status == Status::Running {
+                if let Some(ref sig) = hook_sig {
+                    let cutoff = now_ms.saturating_sub(ORG_TOOL_DENIED_WINDOW_MS);
+                    let recent_denials = sig
+                        .tool_denials_ms
+                        .iter()
+                        .filter(|&&ts| ts >= cutoff && ts <= now_ms.saturating_add(5_000))
+                        .count();
+                    if recent_denials >= 3 {
+                        let cooled_down = self
+                            .last_tool_denied_routed_ms
+                            .get(&slot.slot_id)
+                            .is_none_or(|&last| {
+                                now_ms.saturating_sub(last) >= ORG_TOOL_DENIED_COOLDOWN_MS
+                            });
+                        if cooled_down {
+                            self.last_tool_denied_routed_ms
+                                .insert(slot.slot_id.clone(), now_ms);
+                            let tool_label = sig.last_denied_tool.as_deref().unwrap_or("unknown");
+                            let body = format!(
+                                "下级会话 `{slot_name}` 在 2 分钟内连续触发 {recent_denials} 次工具拒绝（最近工具：`{tool_label}`）。建议 `cc-moss interrupt {slot_name}` 纠偏或调整授权。"
+                            );
+                            let (target, esc_note) = self.resolve_target_with_escalation(
+                                parent_id,
+                                &member_map,
+                                &slot_map,
+                                now_ms,
+                                false,
+                            );
+                            let full = format_org_event_body(
+                                "ToolDeniedLoop",
+                                &slot_name,
+                                &body,
+                                esc_note.as_deref(),
+                            );
+                            if self.deliver_org_event(
+                                state,
+                                &target,
+                                &slot.slot_id,
+                                &slot_name,
+                                "ToolDeniedLoop",
+                                &full,
+                                Some(&format!(
+                                    "tool_denied:{}:{}",
+                                    slot.slot_id,
+                                    now_ms / ORG_TOOL_DENIED_COOLDOWN_MS
+                                )),
+                                false,
+                                now_ms,
+                                home_channel_id,
+                                slack_enabled,
+                                say,
+                            ) {
+                                routed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. ContextPressure (50% / 70% / 85% — Owner Decision D5; NEVER auto-compact!).
+            if eff_status == Status::Running {
+                let mut current_usage: Option<SlotContextUsage> = slot.context_usage.clone();
+                if transcript_grew {
+                    if let Some(tp) = slot.transcript_path.as_deref() {
+                        if let Some(mut fresh) =
+                            transcript::latest_context_usage(Path::new(tp), now_ms)
+                        {
+                            let prev_tier = current_usage.as_ref().map_or(0, |u| u.tier_notified);
+                            fresh.tier_notified = if fresh.pct < 40 { 0 } else { prev_tier };
+                            let changed = current_usage.as_ref().is_none_or(|prev| {
+                                prev.used_tokens != fresh.used_tokens
+                                    || prev.window_tokens != fresh.window_tokens
+                                    || prev.pct != fresh.pct
+                                    || prev.tier_notified != fresh.tier_notified
+                            });
+                            if changed {
+                                let _ = registry.set_context_usage(&slot.slot_id, &fresh);
+                            }
+                            current_usage = Some(fresh);
+                        }
+                    }
+                }
+                if let Some(mut usage) = current_usage {
+                    if usage.pct < 40 && usage.tier_notified > 0 {
+                        usage.tier_notified = 0;
+                        let _ = registry.set_context_usage(&slot.slot_id, &usage);
+                    } else {
+                        let band = if usage.pct >= 85 {
+                            85
+                        } else if usage.pct >= 70 {
+                            70
+                        } else if usage.pct >= 50 {
+                            50
+                        } else {
+                            0
+                        };
+                        if band > usage.tier_notified {
+                            usage.tier_notified = band;
+                            let _ = registry.set_context_usage(&slot.slot_id, &usage);
+                            let task_hint = slot
+                                .notes
+                                .goal
+                                .as_deref()
+                                .or(slot.last_prompt.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("当前任务：{s}\n"))
+                                .unwrap_or_default();
+                            let body = format!(
+                                "下级会话 `{slot_name}` 上下文已达 **{}%**（{} / {} tokens，触发 {band}% 预警档，绝不自动 compact）。\n\
+                                 {task_hint}\
+                                 请按任务完整性决策：\n\
+                                 1. 收尾阶段 → 让它继续完成当前收尾\n\
+                                 2. 里程碑节点 → `cc-moss compact {slot_name} --focus \"<重点>\"`\n\
+                                 3. 跨大阶段或上下文已脏 → `cc-moss team handoff {slot_name}`",
+                                usage.pct, usage.used_tokens, usage.window_tokens
+                            );
+                            let escalate = band >= 85;
+                            let (target, esc_note) = self.resolve_target_with_escalation(
+                                parent_id,
+                                &member_map,
+                                &slot_map,
+                                now_ms,
+                                escalate,
+                            );
+                            let full = format_org_event_body(
+                                &format!("ContextPressure({band}%)"),
+                                &slot_name,
+                                &body,
+                                esc_note.as_deref(),
+                            );
+                            if self.deliver_org_event(
+                                state,
+                                &target,
+                                &slot.slot_id,
+                                &slot_name,
+                                "ContextPressure",
+                                &full,
+                                Some(&format!("ctx_pressure:{}:{band}", slot.slot_id)),
+                                escalate,
+                                now_ms,
+                                home_channel_id,
+                                slack_enabled,
+                                say,
+                            ) {
+                                routed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Stop (Owner Decision D3): !stop_notify_muted AND (active delegation OR busy >= 30s) + 10s debounce.
+            if eff_status == Status::Running && !slot.stop_notify_muted {
+                let in_turn = snap.is_some_and(|s| s.in_turn) || slot.busy;
+                if in_turn {
+                    // Slot started a fresh turn before debounce elapsed: cancel pending Stop notice.
+                    self.pending_stops.remove(&slot.slot_id);
+                } else {
+                    let candidate_stop_ms = finished_by_slot
+                        .get(&slot.slot_id)
+                        .copied()
+                        .into_iter()
+                        .chain(hook_sig.as_ref().and_then(|s| s.last_stop_at_ms))
+                        .max();
+                    if let Some(stop_ms) = candidate_stop_ms {
+                        let is_fresh = self
+                            .last_handled_stop_ms
+                            .get(&slot.slot_id)
+                            .is_none_or(|&prev| stop_ms > prev);
+                        if is_fresh {
+                            let busy_dur =
+                                hook_sig.as_ref().and_then(|s| s.last_stop_busy_duration_ms);
+                            let has_delegation = active_delegation_slots.contains(&slot.slot_id)
+                                || recently_completed_delegation_slots.contains(&slot.slot_id);
+                            let substantive = has_delegation
+                                || busy_dur.is_some_and(|d| d >= ORG_STOP_MIN_BUSY_MS);
+                            // Avoid double-notifying Moss when DelegationRegistry already notified Moss.
+                            let already_handled_by_moss_delegation =
+                                parent_id == MOSS_ROOT_ID && has_delegation;
+                            if substantive && !already_handled_by_moss_delegation {
+                                self.pending_stops.insert(
+                                    slot.slot_id.clone(),
+                                    PendingStopNotice {
+                                        slot_id: slot.slot_id.clone(),
+                                        slot_name: slot_name.clone(),
+                                        parent_slot_id: parent_id.to_string(),
+                                        last_stop_at_ms: stop_ms,
+                                        delegated: has_delegation,
+                                        busy_duration_ms: busy_dur,
+                                    },
+                                );
+                            } else {
+                                self.last_handled_stop_ms
+                                    .insert(slot.slot_id.clone(), stop_ms);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.pending_stops.remove(&slot.slot_id);
+            }
+        }
+
+        // Flush any debounced `Stop` candidates that have remained stably idle for >= 10s.
+        let ready_stop_ids: Vec<String> = self
+            .pending_stops
+            .iter()
+            .filter(|(_, p)| now_ms.saturating_sub(p.last_stop_at_ms) >= ORG_STOP_DEBOUNCE_MS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for sid in ready_stop_ids {
+            let Some(pending) = self.pending_stops.remove(&sid) else {
+                continue;
+            };
+            self.last_handled_stop_ms
+                .insert(sid.clone(), pending.last_stop_at_ms);
+            if slot_map
+                .get(sid.as_str())
+                .is_some_and(|s| s.stop_notify_muted || s.busy)
+            {
+                continue;
+            }
+            let excerpt = latest_session_excerpt(state, &sid)
+                .map(|ex| tail_lines_concise(&ex, 5))
+                .unwrap_or_else(|| "（本轮已结束，无文本摘录）".to_string());
+            let dur_note = pending
+                .busy_duration_ms
+                .map(|ms| format!("（耗时 {}s）", (ms / 1000).max(1)))
+                .unwrap_or_default();
+            let body = format!(
+                "下级会话 `{}` 已完成一轮工作{dur_note}：\n{excerpt}",
+                pending.slot_name
+            );
+            let (target, esc_note) = self.resolve_target_with_escalation(
+                &pending.parent_slot_id,
+                &member_map,
+                &slot_map,
+                now_ms,
+                false,
+            );
+            let full =
+                format_org_event_body("Stop", &pending.slot_name, &body, esc_note.as_deref());
+            if self.deliver_org_event(
+                state,
+                &target,
+                &pending.slot_id,
+                &pending.slot_name,
+                "Stop",
+                &full,
+                Some(&format!(
+                    "stop:{}:{}",
+                    pending.slot_id, pending.last_stop_at_ms
+                )),
+                pending.delegated,
+                now_ms,
+                home_channel_id,
+                slack_enabled,
+                say,
+            ) {
+                routed_count += 1;
+            }
+        }
+
+        routed_count
+    }
+
+    /// Resolve the destination superior slot (or `MOSS_ROOT_ID`). When `allow_escalate`
+    /// is true and a non-Moss parent is `Interrupted` (>5m), `Stuck` (>5m), `Closed`,
+    /// archived, or missing, walks up `parent_slot_id` (max 16 hops) to the next live
+    /// ancestor up to `"moss"`.
+    fn resolve_target_with_escalation(
+        &self,
+        immediate_parent: &str,
+        member_map: &HashMap<&str, &TeamMember>,
+        slot_map: &HashMap<&str, &Slot>,
+        now_ms: i64,
+        allow_escalate: bool,
+    ) -> (String, Option<String>) {
+        if immediate_parent.is_empty() || immediate_parent == MOSS_ROOT_ID {
+            return (MOSS_ROOT_ID.to_string(), None);
+        }
+        if !allow_escalate {
+            // Even without escalation, fall back to Moss if parent is missing/closed/archived.
+            let parent_alive = slot_map.get(immediate_parent).is_some_and(|s| {
+                !s.is_archived() && crate::reconcile::slot_effective_status(s) != Status::Closed
+            });
+            return if parent_alive {
+                (immediate_parent.to_string(), None)
+            } else {
+                (MOSS_ROOT_ID.to_string(), None)
+            };
+        }
+
+        let mut cursor = immediate_parent.to_string();
+        let mut escalated_from: Option<String> = None;
+        let mut visited: HashSet<String> = HashSet::new();
+        for _ in 0..16 {
+            if cursor == MOSS_ROOT_ID || !visited.insert(cursor.clone()) {
+                return (MOSS_ROOT_ID.to_string(), escalated_from);
+            }
+            let unavailable_reason = match slot_map.get(cursor.as_str()) {
+                None => Some("离线/不存在".to_string()),
+                Some(ps) if ps.is_archived() => Some("已归档".to_string()),
+                Some(ps) => {
+                    let st = crate::reconcile::slot_effective_status(ps);
+                    if st == Status::Closed {
+                        Some("已关闭".to_string())
+                    } else if st == Status::Interrupted {
+                        let down_since = ps.ended_at_ms.unwrap_or(ps.last_active_at_ms);
+                        if now_ms.saturating_sub(down_since) >= ORG_ESCALATE_AFTER_MS {
+                            Some("中断超过 5 分钟".to_string())
+                        } else {
+                            None
+                        }
+                    } else if self
+                        .stuck_since_by_slot
+                        .get(&cursor)
+                        .is_some_and(|&s| now_ms.saturating_sub(s) >= ORG_ESCALATE_AFTER_MS)
+                    {
+                        Some("卡顿超过 5 分钟".to_string())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(reason) = unavailable_reason else {
+                return (cursor, escalated_from);
+            };
+            if escalated_from.is_none() {
+                let pname = slot_map
+                    .get(cursor.as_str())
+                    .and_then(|s| s.name.as_deref())
+                    .unwrap_or(&cursor);
+                escalated_from = Some(format!("原上级 `{pname}` {reason}，已自动越级上报"));
+            }
+            cursor = member_map
+                .get(cursor.as_str())
+                .map(|m| m.effective_parent().to_string())
+                .unwrap_or_else(|| MOSS_ROOT_ID.to_string());
+        }
+        (MOSS_ROOT_ID.to_string(), escalated_from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_org_event(
+        &self,
+        state: &Path,
+        target: &str,
+        child_slot_id: &str,
+        child_name: &str,
+        event_kind: &str,
+        body: &str,
+        dedup_key: Option<&str>,
+        urgent: bool,
+        now_ms: i64,
+        home_channel_id: Option<&str>,
+        slack_enabled: bool,
+        say: &dyn Fn(&str),
+    ) -> bool {
+        if target == MOSS_ROOT_ID || target.is_empty() {
+            let moss_home = moss::home_dir(state);
+            let mut msg = inbox::Message::callback(
+                inbox::new_id(now_ms),
+                rfc3339(now_ms),
+                format!("session:{child_name}"),
+                body.to_string(),
+            )
+            .with_route_owner_dm(urgent);
+            if !urgent {
+                if let Some(ch) = home_channel_id {
+                    msg = msg.with_proactive_target(
+                        Some(ch.to_string()),
+                        Some(format!("下级事件：{event_kind} ({child_name})")),
+                    );
+                }
+            }
+            if inbox::put(&moss_home, &msg).is_ok() {
+                say(&format!(
+                    "org-router: routed {event_kind} from `{child_name}` -> Moss inbox (urgent={urgent})"
+                ));
+                return true;
+            }
+            if urgent && slack_enabled {
+                let notice = ProactiveNotice {
+                    schema: PROACTIVE_NOTICE_SCHEMA,
+                    id: new_notice_id(now_ms),
+                    kind: ProactiveNoticeKind::SessionStuck,
+                    title: format!("下级告警 [{event_kind}]：{child_name}"),
+                    body: sanitize_outbound(body),
+                    target_channel: home_channel_id.map(str::to_string),
+                    target_thread_ts: None,
+                    dedup_key: dedup_key.map(str::to_string),
+                    created_at_ms: now_ms,
+                };
+                if enqueue_notice(state, &notice).is_ok() {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let priority = if urgent {
+            SlotMessagePriority::Urgent
+        } else {
+            SlotMessagePriority::Normal
+        };
+        let mut msg = SlotMessage::new(
+            target.to_string(),
+            Some(child_slot_id.to_string()),
+            child_name.to_string(),
+            SenderRelation::SystemHook,
+            SlotMessageKind::HookEvent,
+            priority,
+            body.to_string(),
+        );
+        if let Some(dk) = dedup_key {
+            msg = msg.with_dedup_key(dk.to_string());
+        }
+        match slot_inbox::enqueue(state, msg) {
+            Ok(_) => {
+                say(&format!(
+                    "org-router: routed {event_kind} from `{child_name}` -> superior `{target}` (urgent={urgent})"
+                ));
+                true
+            }
+            Err(e) => {
+                say(&format!(
+                    "org-router: failed enqueueing {event_kind} from `{child_name}` -> `{target}`: {e:#}"
+                ));
+                false
+            }
+        }
+    }
+}
+
+fn format_org_event_body(
+    event_kind: &str,
+    slot_name: &str,
+    body: &str,
+    escalation_note: Option<&str>,
+) -> String {
+    let clean = sanitize_outbound(body);
+    match escalation_note {
+        Some(note) => {
+            format!("[OrgEvent:{event_kind} · {slot_name} · 越级上报]\n（{note}）\n{clean}")
+        }
+        None => format!("[OrgEvent:{event_kind} · {slot_name}]\n{clean}"),
+    }
+}
+
+fn tail_lines_concise(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+// ---------------------------------------------------------------- Fleet Cron Parsers, Propose (D2) & Run-Now
+
+/// Parse a relative delay string (`15m`, `2h`, `1h30m`, `90s`) into milliseconds.
+pub fn parse_cron_after_ms(raw: &str) -> Result<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        bail!("empty --after duration");
+    }
+    let mut total_ms: i64 = 0;
+    let mut num_buf = String::new();
+    let mut matched_any = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            bail!("invalid duration `{raw}` (expected e.g. `15m`, `2h`, `1h30m`)");
+        }
+        let val: i64 = num_buf
+            .parse()
+            .with_context(|| format!("invalid number in duration `{raw}`"))?;
+        num_buf.clear();
+        let mult = match ch {
+            's' => 1_000i64,
+            'm' => 60_000i64,
+            'h' => 3_600_000i64,
+            'd' => 86_400_000i64,
+            _ => bail!("unsupported duration unit `{ch}` in `{raw}` (use s/m/h/d)"),
+        };
+        total_ms = total_ms
+            .checked_add(val.checked_mul(mult).context("duration overflow")?)
+            .context("duration overflow")?;
+        matched_any = true;
+    }
+    if !num_buf.is_empty() || !matched_any || total_ms <= 0 {
+        bail!("invalid duration `{raw}` (expected positive value like `15m` or `2h`)");
+    }
+    Ok(total_ms)
+}
+
+/// Parse an absolute `--at` timestamp (`RFC 3339`, `YYYY-MM-DD HH:MM`, or local `HH:MM`
+/// resolving to today if still in the future else tomorrow) into Unix milliseconds.
+pub fn parse_cron_at_ms(raw: &str, now_ms: i64) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty --at timestamp");
+    }
+    if let Some(ms) = moss_core::proactive::parse_rfc3339_ms(trimmed) {
+        return Ok(ms);
+    }
+    // Local `HH:MM`
+    if let Some((hh, mm)) = trimmed.split_once(':') {
+        if hh.len() == 2 && mm.len() == 2 && !trimmed.contains('-') && !trimmed.contains(' ') {
+            let hour: u8 = hh.parse().context("invalid hour in HH:MM")?;
+            let minute: u8 = mm.parse().context("invalid minute in HH:MM")?;
+            if hour > 23 || minute > 59 {
+                bail!("invalid time `{trimmed}` (expected 00:00..=23:59)");
+            }
+            let offset_ms = local_utc_offset_secs(now_ms).saturating_mul(1_000);
+            let local_now = now_ms.saturating_add(offset_ms);
+            let day_start_local = local_now.div_euclid(86_400_000).saturating_mul(86_400_000);
+            let mut target_local = day_start_local
+                .saturating_add(i64::from(hour) * 3_600_000)
+                .saturating_add(i64::from(minute) * 60_000);
+            if target_local <= local_now {
+                target_local = target_local.saturating_add(86_400_000);
+            }
+            return Ok(target_local.saturating_sub(offset_ms));
+        }
+    }
+    // Local `YYYY-MM-DD HH:MM`
+    if let Some((date_part, time_part)) = trimmed.split_once(' ') {
+        let iso = format!("{date_part}T{time_part}:00Z");
+        if let Some(naive_ms) = moss_core::proactive::parse_rfc3339_ms(&iso) {
+            let offset_ms = local_utc_offset_secs(naive_ms).saturating_mul(1_000);
+            return Ok(naive_ms.saturating_sub(offset_ms));
+        }
+    }
+    bail!("unsupported --at timestamp `{trimmed}` (use RFC 3339, `YYYY-MM-DD HH:MM`, or `HH:MM`)")
+}
+
+/// Input payload for `cc-moss moss cron propose` (Owner Decision D2).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CronProposeInput {
+    pub name: String,
+    pub schedule: Option<String>,
+    pub after: Option<String>,
+    pub at: Option<String>,
+    /// Target: `"moss"`, a direct subordinate `slot_id`, or Slack channel ID (`C...`/`D...`).
+    pub target: Option<String>,
+    /// Agent prompt ONLY (`NoAgent` shell commands are NEVER accepted).
+    pub prompt: String,
+    pub proposed_by: String,
+    pub origin_channel: Option<String>,
+    pub origin_thread_ts: Option<String>,
+    pub now_ms: i64,
+}
+
+/// Result of [`cmd_cron_propose`] following Owner Decision D2.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CronProposeOutcome {
+    /// Host-mode bounded one-shot timer (`5m..=24h`, `<5` active, self/subordinate) auto-allowed + audited.
+    AutoAllowed { job: CronJob },
+    /// Pending Owner 1-Tap Slack approval stored in `<state>/daemon/cron-proposals/<id>.json`.
+    PendingApproval { proposal: CronProposal },
+}
+
+/// Agent-safe Cron proposal handler implementing Owner Decision **D2**:
+/// - `NoAgent` shell commands are NEVER accepted (only `Agent` prompt).
+/// - Recurring cron ALWAYS creates a `Pending` [`CronProposal`] for 1-Tap Slack approval.
+/// - One-shot (`--after 5m..24h` / `--at`): validates `5m <= delay <= 24h`, active one-shot
+///   count `< 5`, and target is Moss self or a direct subordinate. In Host mode, auto-allows
+///   directly into `CronStore` + writes `audit.jsonl` (`cron_once_auto_allowed`); in Steward
+///   mode, creates a `Pending` [`CronProposal`].
+#[allow(dead_code)]
+pub fn cmd_cron_propose(
+    state: &Path,
+    cfg_path: &Path,
+    input: CronProposeInput,
+) -> Result<CronProposeOutcome> {
+    let prompt = input.prompt.trim().to_string();
+    if prompt.is_empty() {
+        bail!("cron propose requires a non-empty --prompt (NoAgent shell commands are never proposable)");
+    }
+    let trigger_count = usize::from(input.schedule.is_some())
+        + usize::from(input.after.is_some())
+        + usize::from(input.at.is_some());
+    if trigger_count != 1 {
+        bail!("specify exactly one of --schedule, --after, or --at");
+    }
+
+    let trigger = if let Some(ref sched) = input.schedule {
+        CronSchedule::parse(sched)?;
+        CronTrigger::Recurring {
+            schedule: sched.trim().to_string(),
+        }
+    } else if let Some(ref after) = input.after {
+        let delay = parse_cron_after_ms(after)?;
+        if !(MIN_ONCE_CRON_DELAY_MS..=MAX_ONCE_CRON_DELAY_MS).contains(&delay) {
+            bail!("one-shot --after delay must be between 5m and 24h");
+        }
+        CronTrigger::Once {
+            run_at_ms: input.now_ms.saturating_add(delay),
+            completed_at_ms: None,
+        }
+    } else {
+        let at_raw = input.at.as_deref().unwrap_or("");
+        let run_at = parse_cron_at_ms(at_raw, input.now_ms)?;
+        let delay = run_at.saturating_sub(input.now_ms);
+        if !(MIN_ONCE_CRON_DELAY_MS..=MAX_ONCE_CRON_DELAY_MS).contains(&delay) {
+            bail!("one-shot --at target must be between 5m and 24h from now");
+        }
+        CronTrigger::Once {
+            run_at_ms: run_at,
+            completed_at_ms: None,
+        }
+    };
+
+    let target = match input
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => CronTarget::Session {
+            slot_id: MOSS_ROOT_ID.to_string(),
+        },
+        Some(raw) if raw.eq_ignore_ascii_case(MOSS_ROOT_ID) => CronTarget::Session {
+            slot_id: MOSS_ROOT_ID.to_string(),
+        },
+        Some(raw) if moss_core::slack::routing::validate_channel_id(raw).is_ok() => {
+            CronTarget::Slack {
+                channel_id: Some(raw.to_string()),
+            }
+        }
+        Some(slot_id) => CronTarget::Session {
+            slot_id: slot_id.to_string(),
+        },
+    };
+
+    let home = moss::home_dir(state);
+    let cfg = Config::load_from(cfg_path).unwrap_or_default();
+
+    if let CronTrigger::Once { run_at_ms, .. } = trigger {
+        // Validate active uncompleted one-shot cap (< 5).
+        let existing_jobs = CronStore::load(&home).unwrap_or_default();
+        let active_once = existing_jobs
+            .iter()
+            .filter(|j| j.enabled && j.is_once() && !j.is_completed_once())
+            .count();
+        if active_once >= MAX_ACTIVE_ONCE_CRONS {
+            bail!(
+                "active one-shot cron limit reached ({active_once}/{MAX_ACTIVE_ONCE_CRONS}); wait for existing timers to finish or cancel one first"
+            );
+        }
+
+        // Validate target is Moss self or a direct subordinate in `team_members`.
+        if let CronTarget::Session { ref slot_id } = target {
+            if !slot_id.eq_ignore_ascii_case(MOSS_ROOT_ID) {
+                let db = state.join("registry.db");
+                let allowed_subordinate = db
+                    .exists()
+                    .then(|| Registry::open_read_only(&db).ok())
+                    .flatten()
+                    .and_then(|reg| reg.team_member(slot_id).ok().flatten())
+                    .is_some_and(|m| {
+                        m.enrolled
+                            && (m.effective_parent() == MOSS_ROOT_ID
+                                || m.effective_parent() == input.proposed_by)
+                    });
+                if !allowed_subordinate {
+                    bail!(
+                        "one-shot timer target `{slot_id}` must be `moss` or an enrolled direct subordinate"
+                    );
+                }
+            }
+        }
+
+        if cfg.moss.mode == MossMode::Host {
+            let job = CronJob {
+                id: format!(
+                    "once-{}",
+                    moss_core::registry::generate_slot_id().to_lowercase()
+                ),
+                name: input.name.trim().to_string(),
+                schedule: String::new(),
+                enabled: true,
+                mode: CronMode::Agent { prompt },
+                target_channel: match &target {
+                    CronTarget::Slack { channel_id } => channel_id.clone(),
+                    CronTarget::Session { .. } => None,
+                },
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+                trigger: Some(trigger),
+                target: Some(target),
+                origin_channel: input.origin_channel,
+                origin_thread_ts: input.origin_thread_ts,
+            };
+            job.validate()?;
+            CronStore::mutate_locked(&home, |jobs| {
+                jobs.push(job.clone());
+                Ok(())
+            })?;
+            let audit_line = json!({
+                "schema": 1,
+                "at": rfc3339(input.now_ms),
+                "by": input.proposed_by,
+                "action": "cron_once_auto_allowed",
+                "args": [job.id, job.name, run_at_ms],
+                "outcome": "done",
+                "message": format!("Host 模式自动放行一次性定时复查 `{}`（{}）", job.name, job.id),
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            return Ok(CronProposeOutcome::AutoAllowed { job });
+        }
+    }
+
+    let proposal = propose_cron(
+        state,
+        CronProposal {
+            schema: CRON_PROPOSAL_SCHEMA,
+            id: String::new(),
+            name: input.name.trim().to_string(),
+            trigger,
+            target,
+            prompt,
+            proposed_by: input.proposed_by,
+            origin_channel: input.origin_channel,
+            origin_thread_ts: input.origin_thread_ts,
+            next_fires: Vec::new(),
+            created_at_ms: input.now_ms,
+            status: CronProposalStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            created_job_id: None,
+        },
+    )?;
+    Ok(CronProposeOutcome::PendingApproval { proposal })
+}
+
+/// Immediately trigger a persisted Cron job by ID (used by Web Console `POST /api/v1/cron/:id/run`).
+pub fn trigger_cron_job_now(state: &Path, cfg_path: &Path, id: &str) -> Result<CronTickReport> {
+    let home = moss::home_dir(state);
+    let target = id.trim();
+    let jobs = CronStore::load(&home)?;
+    let job = jobs
+        .into_iter()
+        .find(|j| j.id == target)
+        .ok_or_else(|| anyhow::anyhow!("cron job `{target}` not found"))?;
+    let now = now_ms();
+    let slot = minute_slot(now);
+    let cfg = Config::load_from(cfg_path).unwrap_or_default();
+    let mut dedup = SemanticDedupCache::default();
+    let mut report = CronTickReport::default();
+    let _ = CronStore::mutate_locked(&home, |list| {
+        if let Some(entry) = list.iter_mut().find(|j| j.id == job.id) {
+            entry.last_run_slot = Some(slot);
+            entry.last_run_at_ms = Some(now);
+        }
+        Ok(())
+    });
+    execute_cron_job(
+        state,
+        &home,
+        &job,
+        &mut dedup,
+        now,
+        cfg.slack.home_channel_id.as_deref(),
+        None,
+        &mut report,
+        &|_| {},
+    );
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4452,6 +5731,10 @@ mod tests {
             last_run_slot: None,
             last_run_at_ms: None,
             last_output_hash: None,
+            trigger: None,
+            target: None,
+            origin_channel: None,
+            origin_thread_ts: None,
         };
         CronStore::save_atomic(&moss_home, &[job]).unwrap();
 
@@ -4536,6 +5819,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: moss_core::host::BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         reconcile_terminal_delegations(&state, &[crashed_slot], t0 + 5_000, &|_| {});
@@ -4950,6 +6235,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         let s_idle = mk_slot("slot-idle", "worker-idle", "agy", false);
@@ -5238,6 +6525,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         // 1. Outside maintenance window -> deferred NotifyOnly
@@ -5534,6 +6823,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         let s_urgent = mk_slot("slot-urgent", "cron-worker", "agy");
@@ -5723,6 +7014,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         // Live running slot `worker-alpha` now running on the recycled tmux pane `%65`.
@@ -5762,6 +7055,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         // Delegation #1: live `worker-alpha` matched by exact `slot_id` + recycled `%65`.
@@ -6101,5 +7396,408 @@ mod tests {
             msg.taint_sources,
             Some(vec![format!("enrolled_delegation:del-d1-ok:{enrolled_id}")])
         );
+    }
+
+    #[test]
+    fn org_event_router_routes_all_7_events_context_pressure_and_cross_level_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = state.join("registry.db");
+        let mut reg = Registry::open(&db).unwrap();
+        let t0 = 1_800_000_000_000i64;
+
+        let tp_child = state.join("child.jsonl");
+        std::fs::write(
+            &tp_child,
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":104000},\"content\":[{\"type\":\"text\",\"text\":\"finished refactor\"}]}}\n",
+        )
+        .unwrap();
+
+        let mk_ctx = |ts: i64, pid: Option<u32>| Context {
+            pid,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: ts,
+        };
+        let my_pid = std::process::id();
+
+        // Seed leader (under moss) and child (under leader) with distinct PIDs (`None` so status is deterministic).
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-leader".into(),
+                cwd: "/tmp/work/leader".into(),
+                title: Some("leader-a".into()),
+                transcript_path: None,
+            },
+            &mk_ctx(t0, None),
+        )
+        .unwrap();
+        reg.apply(
+            &Event::Prompt {
+                session_id: "sess-leader".into(),
+                title: None,
+                prompt: Some("coordinate workers".into()),
+            },
+            &mk_ctx(t0 + 1, None),
+        )
+        .unwrap();
+        reg.apply(
+            &Event::Stop {
+                session_id: "sess-leader".into(),
+            },
+            &mk_ctx(t0 + 2, None),
+        )
+        .unwrap();
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-child".into(),
+                cwd: "/tmp/work/child".into(),
+                title: Some("worker-a".into()),
+                transcript_path: Some(tp_child.to_string_lossy().into_owned()),
+            },
+            &mk_ctx(t0 + 3, Some(my_pid)),
+        )
+        .unwrap();
+        let slots = reg.slots().unwrap();
+        let leader_id = slots
+            .iter()
+            .find(|s| s.session_id == "sess-leader")
+            .unwrap()
+            .slot_id
+            .clone();
+        let child_id = slots
+            .iter()
+            .find(|s| s.session_id == "sess-child")
+            .unwrap()
+            .slot_id
+            .clone();
+        reg.team_enroll(
+            &leader_id,
+            Some(MOSS_ROOT_ID),
+            Some("leader"),
+            Some("core"),
+            t0,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &child_id,
+            Some(&leader_id),
+            Some("worker"),
+            Some("core"),
+            t0,
+        )
+        .unwrap();
+
+        let mut router = OrgEventRouter::default();
+
+        // 1. ContextPressure 50% (52% usage) routes advisory to leader-a, never auto-compacts.
+        let slots_now = reg.slots().unwrap();
+        let routed = router.tick(
+            &state,
+            &slots_now,
+            &[],
+            &[],
+            &HashMap::new(),
+            t0 + 1_000,
+            None,
+            false,
+            &|_| {},
+        );
+        assert_eq!(routed, 1);
+        let leader_msgs = slot_inbox::list_slot_messages(&state, &leader_id, false).unwrap();
+        assert_eq!(leader_msgs.len(), 1);
+        assert!(leader_msgs[0].text.contains("ContextPressure(50%)"));
+        assert!(leader_msgs[0].text.contains("52%"));
+        assert_eq!(
+            reg.slots()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.slot_id == child_id)
+                .unwrap()
+                .context_usage
+                .unwrap()
+                .tier_notified,
+            50
+        );
+
+        // 2. ToolDeniedLoop (>=3 denials within 2m) routes to leader-a.
+        super::super::hook::record_tool_denial(&state, &child_id, Some("Bash"), t0 + 10_000);
+        super::super::hook::record_tool_denial(&state, &child_id, Some("Bash"), t0 + 20_000);
+        super::super::hook::record_tool_denial(&state, &child_id, Some("Bash"), t0 + 30_000);
+        let routed2 = router.tick(
+            &state,
+            &reg.slots().unwrap(),
+            &[],
+            &[],
+            &HashMap::new(),
+            t0 + 35_000,
+            None,
+            false,
+            &|_| {},
+        );
+        assert_eq!(routed2, 1);
+        let leader_msgs = slot_inbox::list_slot_messages(&state, &leader_id, false).unwrap();
+        assert!(leader_msgs
+            .iter()
+            .any(|m| m.text.contains("ToolDeniedLoop")));
+
+        // 3. Stop (D3): busy >= 30s + 10s debounce -> emits after 10s; muted slot stays silent.
+        super::super::hook::record_busy_started(&state, &child_id, t0 + 40_000);
+        super::super::hook::record_stop_signal(&state, &child_id, t0 + 80_000); // 40s busy
+        let mut finished = HashMap::new();
+        finished.insert(child_id.clone(), t0 + 80_000);
+        // Before 10s debounce -> 0 emitted.
+        assert_eq!(
+            router.tick(
+                &state,
+                &reg.slots().unwrap(),
+                &[],
+                &[],
+                &finished,
+                t0 + 85_000,
+                None,
+                false,
+                &|_| {},
+            ),
+            0
+        );
+        // After 10s debounce -> 1 Stop notice emitted to leader-a.
+        assert_eq!(
+            router.tick(
+                &state,
+                &reg.slots().unwrap(),
+                &[],
+                &[],
+                &HashMap::new(),
+                t0 + 91_000,
+                None,
+                false,
+                &|_| {},
+            ),
+            1
+        );
+        let leader_msgs = slot_inbox::list_slot_messages(&state, &leader_id, false).unwrap();
+        assert!(leader_msgs.iter().any(|m| m.text.contains("OrgEvent:Stop")));
+
+        // 4. Cross-level escalation (5m fallback): leader-a is Interrupted >5m, child hits 85% -> escalates to Moss!
+        reg.apply(
+            &Event::End {
+                session_id: "sess-leader".into(),
+                reason: moss_core::event::EndReason::Abnormal("crash".into()),
+            },
+            &mk_ctx(t0 + 100_000, None),
+        )
+        .unwrap();
+        std::fs::write(
+            &tp_child,
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":176000},\"content\":[{\"type\":\"text\",\"text\":\"heavy turn\"}]}}\n",
+        )
+        .unwrap();
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+        let escalated_at = t0 + 100_000 + ORG_ESCALATE_AFTER_MS + 10_000;
+        let routed_esc = router.tick(
+            &state,
+            &reg.slots().unwrap(),
+            &[],
+            &[],
+            &HashMap::new(),
+            escalated_at,
+            None,
+            false,
+            &|_| {},
+        );
+        assert!(routed_esc >= 1);
+        let moss_msgs = inbox::waiting(&moss_home);
+        assert!(
+            moss_msgs.iter().any(|(_, m)| {
+                m.as_ref().is_some_and(|msg| {
+                    msg.text.contains("ContextPressure(85%)") && msg.text.contains("越级上报")
+                })
+            }),
+            "85% ContextPressure must escalate to Moss when leader-a is interrupted >5m: {moss_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn cron_propose_enforces_d2_policy_and_once_session_cron_delivers_to_slot_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state).unwrap();
+        let now = 1_800_000_000_000i64;
+
+        // 1. Duration & timestamp parsers.
+        assert_eq!(parse_cron_after_ms("15m").unwrap(), 15 * 60_000);
+        assert_eq!(parse_cron_after_ms("1h30m").unwrap(), 90 * 60_000);
+        assert!(parse_cron_after_ms("0m").is_err());
+        let parsed_rfc = parse_cron_at_ms("2026-12-15T18:00:00Z", now).unwrap();
+        assert!(parsed_rfc > 0);
+
+        // 2. Host mode: One-shot (`--after 15m`) -> auto-allowed + audit log!
+        std::fs::write(&cfg_path, "[moss]\nenabled = true\nmode = \"host\"\n").unwrap();
+        let out_once = cmd_cron_propose(
+            &state,
+            &cfg_path,
+            CronProposeInput {
+                name: "CI recheck".into(),
+                schedule: None,
+                after: Some("15m".into()),
+                at: None,
+                target: Some("moss".into()),
+                prompt: "Check CI run status".into(),
+                proposed_by: "moss".into(),
+                origin_channel: Some("D0OWNER01".into()),
+                origin_thread_ts: None,
+                now_ms: now,
+            },
+        )
+        .unwrap();
+        assert!(matches!(out_once, CronProposeOutcome::AutoAllowed { .. }));
+        let audit_text = std::fs::read_to_string(audit_path(&state)).unwrap();
+        assert!(audit_text.contains("cron_once_auto_allowed"));
+
+        // 3. Host mode: Out-of-bounds delay (<5m or >24h) rejected.
+        assert!(cmd_cron_propose(
+            &state,
+            &cfg_path,
+            CronProposeInput {
+                name: "Too soon".into(),
+                schedule: None,
+                after: Some("2m".into()),
+                at: None,
+                target: Some("moss".into()),
+                prompt: "ping".into(),
+                proposed_by: "moss".into(),
+                origin_channel: None,
+                origin_thread_ts: None,
+                now_ms: now,
+            },
+        )
+        .is_err());
+
+        // 4. Recurring cron ALWAYS creates PendingApproval even in Host mode.
+        let out_rec = cmd_cron_propose(
+            &state,
+            &cfg_path,
+            CronProposeInput {
+                name: "Daily digest".into(),
+                schedule: Some("0 9 * * *".into()),
+                after: None,
+                at: None,
+                target: Some("moss".into()),
+                prompt: "Summarize daily changes".into(),
+                proposed_by: "moss".into(),
+                origin_channel: None,
+                origin_thread_ts: None,
+                now_ms: now,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            out_rec,
+            CronProposeOutcome::PendingApproval { .. }
+        ));
+
+        // 5. Steward mode: One-shot also creates PendingApproval (never auto-allowed).
+        std::fs::write(&cfg_path, "[moss]\nenabled = true\nmode = \"steward\"\n").unwrap();
+        let out_steward = cmd_cron_propose(
+            &state,
+            &cfg_path,
+            CronProposeInput {
+                name: "Steward once".into(),
+                schedule: None,
+                after: Some("20m".into()),
+                at: None,
+                target: Some("moss".into()),
+                prompt: "Recheck later".into(),
+                proposed_by: "moss".into(),
+                origin_channel: None,
+                origin_thread_ts: None,
+                now_ms: now,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            out_steward,
+            CronProposeOutcome::PendingApproval { .. }
+        ));
+
+        // 6. Session-targeted Once cron fires at `run_at_ms`, delivers to `<state>/inboxes/<slot_id>/`,
+        //    marks completed, and auto-prunes after 24h.
+        let moss_home = moss::home_dir(&state);
+        let target_slot = "01JTARGETSLOT0000000000001";
+        CronStore::save_atomic(
+            &moss_home,
+            &[CronJob {
+                id: "once-session-1".into(),
+                name: "Wake worker".into(),
+                schedule: String::new(),
+                enabled: true,
+                mode: CronMode::Agent {
+                    prompt: "Run nightly smoke test".into(),
+                },
+                target_channel: None,
+                silent_if_empty: true,
+                last_run_slot: None,
+                last_run_at_ms: None,
+                last_output_hash: None,
+                trigger: Some(CronTrigger::Once {
+                    run_at_ms: now + 60_000,
+                    completed_at_ms: None,
+                }),
+                target: Some(CronTarget::Session {
+                    slot_id: target_slot.into(),
+                }),
+                origin_channel: None,
+                origin_thread_ts: None,
+            }],
+        )
+        .unwrap();
+
+        let mut dedup = SemanticDedupCache::default();
+        let mut last_hb = None;
+        let fire_ms = now + 60_000;
+        let report = run_cron_tick_at_with_stop(
+            &state,
+            &mut dedup,
+            &mut last_hb,
+            fire_ms,
+            CronDateTime::from_local_unix_ms(fire_ms),
+            None,
+            None,
+            None,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(report.jobs_triggered, 1);
+        assert_eq!(report.agent_turns_enqueued, 1);
+        let msgs = slot_inbox::list_slot_messages(&state, target_slot, false).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("Run nightly smoke test"));
+        assert_eq!(msgs[0].kind, SlotMessageKind::Cron);
+
+        // Verify completed and auto-pruned after 24h.
+        let after_fire = CronStore::load(&moss_home).unwrap();
+        assert!(after_fire[0].is_completed_once());
+        let prune_ms = fire_ms + moss_core::proactive::ONCE_CRON_PRUNE_AFTER_MS + 60_000;
+        let _ = run_cron_tick_at_with_stop(
+            &state,
+            &mut dedup,
+            &mut last_hb,
+            prune_ms,
+            CronDateTime::from_local_unix_ms(prune_ms),
+            None,
+            None,
+            None,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(CronStore::load(&moss_home).unwrap().is_empty());
     }
 }

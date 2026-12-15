@@ -1,0 +1,2255 @@
+#[allow(unused_imports)]
+use super::*;
+
+pub(super) const ACTION_FEEDBACK_REASON_PREFIX: &str = "moss_fb_reason:";
+pub(super) const FEEDBACK_PREVIEW_MAX_CHARS: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlackFeedbackReasonInteraction {
+    pub(super) msg_id: String,
+    pub(super) reason_tag: String,
+    pub(super) user_id: String,
+    pub(super) channel_id: Option<String>,
+    pub(super) message_ts: Option<String>,
+    pub(super) is_ext_shared_channel: bool,
+}
+
+pub(super) fn sanitize_feedback_msg_id(msg_id: &str) -> Option<String> {
+    let safe: String = msg_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    (!safe.is_empty()).then_some(safe)
+}
+
+pub(super) fn is_valid_feedback_reason_tag(tag: &str) -> bool {
+    matches!(tag, "too_long" | "inaccurate" | "too_ai" | "skip")
+}
+
+pub(super) fn build_feedback_reason_blocks(msg_id: &str, zh: bool) -> Option<Vec<Value>> {
+    let safe_id = sanitize_feedback_msg_id(msg_id)?;
+    let prompt = if zh {
+        "方便点一下原因吗？（可选）"
+    } else {
+        "Quick reason? (optional)"
+    };
+    let buttons: [(&str, &str); 4] = if zh {
+        [
+            ("too_long", "太长了"),
+            ("inaccurate", "不够准"),
+            ("too_ai", "语气太 AI"),
+            ("skip", "跳过"),
+        ]
+    } else {
+        [
+            ("too_long", "Too long"),
+            ("inaccurate", "Inaccurate"),
+            ("too_ai", "Too AI-like"),
+            ("skip", "Skip"),
+        ]
+    };
+    let elements: Vec<Value> = buttons
+        .into_iter()
+        .map(|(tag, label)| {
+            json!({
+                "type": "button",
+                "action_id": format!("{ACTION_FEEDBACK_REASON_PREFIX}{safe_id}:{tag}"),
+                "text": {
+                    "type": "plain_text",
+                    "text": label,
+                    "emoji": true
+                },
+                "value": format!("{safe_id}:{tag}")
+            })
+        })
+        .collect();
+    Some(vec![
+        json!({
+            "type": "context",
+            "elements": [{ "type": "mrkdwn", "text": prompt }]
+        }),
+        json!({
+            "type": "actions",
+            "elements": elements
+        }),
+    ])
+}
+
+/// Fail-closed parser for 1-tap negative feedback reason buttons
+/// (`moss_fb_reason:<msg_id>:too_long|inaccurate|too_ai|skip`).
+pub(super) fn parse_feedback_reason_interaction(
+    payload: &Value,
+) -> Option<SlackFeedbackReasonInteraction> {
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return None;
+    }
+    let action = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let action_id = action.get("action_id").and_then(Value::as_str)?;
+    let suffix = action_id
+        .strip_prefix(ACTION_FEEDBACK_REASON_PREFIX)?
+        .trim();
+    let (raw_msg_id, raw_tag) = suffix.rsplit_once(':')?;
+    let msg_id = raw_msg_id.trim();
+    let reason_tag = raw_tag.trim();
+    if msg_id.is_empty()
+        || msg_id.len() > 64
+        || !msg_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !is_valid_feedback_reason_tag(reason_tag)
+    {
+        return None;
+    }
+    let user_id = payload
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let channel_id = payload
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let message_ts = payload
+        .get("message")
+        .and_then(|m| m.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_ext_shared_channel = payload
+        .get("is_ext_shared_channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("channel")
+            .and_then(|c| c.get("is_ext_shared"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    Some(SlackFeedbackReasonInteraction {
+        msg_id: msg_id.to_string(),
+        reason_tag: reason_tag.to_string(),
+        user_id,
+        channel_id,
+        message_ts,
+        is_ext_shared_channel,
+    })
+}
+
+pub(super) fn collapse_redacted_preview(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_text(raw);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+pub(super) fn lookup_moss_reply_summary(
+    home: &Path,
+    msg_id: &str,
+) -> (Option<usize>, Option<String>) {
+    let lines = chat::lines(home);
+    let found = lines.iter().rev().find(|l| {
+        l.state.is_none()
+            && l.from.as_deref() == Some(chat::FROM_MOSS)
+            && (l.reply_to.as_deref() == Some(msg_id) || l.id == msg_id)
+    });
+    let Some(line) = found else {
+        return (None, None);
+    };
+    let raw = line.text.as_deref().unwrap_or_default();
+    let chars = raw.chars().count();
+    let preview = collapse_redacted_preview(raw, FEEDBACK_PREVIEW_MAX_CHARS);
+    (Some(chars), Some(preview))
+}
+
+pub(super) fn append_feedback_log_record(home: &Path, record: &Value) {
+    if store_dir::ensure_private_dir(home).is_err() {
+        return;
+    }
+    let log_path = home.join("feedback-log.jsonl");
+    if std::fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{record}");
+    }
+}
+
+/// Handle Slack `feedback_buttons` thumbs-up / thumbs-down callbacks: always record
+/// to `audit.jsonl`, and for Owner DM replies record an enriched style-calibration
+/// signal under `<moss_home>/feedback-log.jsonl` (never silently mutating `USER.md`).
+#[cfg(test)]
+pub(super) fn handle_feedback_interaction(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    fb: &SlackFeedbackInteraction,
+) {
+    handle_feedback_interaction_with_api(state, paths, None, None, cfg, fb);
+}
+
+pub(super) fn handle_feedback_interaction_with_api(
+    state: &Path,
+    paths: &Paths,
+    api: Option<&dyn SlackApi>,
+    bot_token: Option<&str>,
+    cfg: &Config,
+    fb: &SlackFeedbackInteraction,
+) {
+    if fb.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "ignored feedback button from external shared channel",
+        );
+        return;
+    }
+    let rating = if fb.positive { "positive" } else { "negative" };
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o == fb.user_id);
+    let now = now_ms();
+    let audit_line = json!({
+        "at": rfc3339(now),
+        "action": "slack_feedback",
+        "msg_id": fb.msg_id,
+        "rating": rating,
+        "user_id": fb.user_id,
+        "owner": is_owner,
+        "channel_id": fb.channel_id,
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+    // Only Owner DM (Plane A) feedback writes to Moss's private preference signal log.
+    let is_owner_dm = is_owner
+        && fb
+            .channel_id
+            .as_deref()
+            .is_some_and(|ch| ch.starts_with('D'));
+    if is_owner_dm {
+        let home = moss::home_dir(state);
+        let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &fb.msg_id);
+        let line = json!({
+            "at": rfc3339(now),
+            "msg_id": fb.msg_id,
+            "rating": rating,
+            "reply_chars": reply_chars,
+            "reply_preview": reply_preview,
+            "surface": "dm",
+            "reason_tag": Value::Null,
+        });
+        append_feedback_log_record(&home, &line);
+
+        // On thumbs-down in Owner DM, attach a compact 1-row quick-reason button bar.
+        if !fb.positive {
+            if let (Some(api), Some(token), Some(ch)) = (api, bot_token, fb.channel_id.as_deref()) {
+                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                if let Some(blocks) = build_feedback_reason_blocks(&fb.msg_id, zh) {
+                    let req = PostMessageRequest {
+                        channel: ch.to_string(),
+                        text: tr!("Quick reason? (optional)", "方便点一下原因吗？（可选）")
+                            .to_string(),
+                        thread_ts: None,
+                        blocks: Some(blocks),
+                    };
+                    if let Err(e) = api.chat_post_message(token, &req) {
+                        log_daemon(paths, &format!("failed to post feedback reason bar: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn handle_feedback_reason_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: &SlackFeedbackReasonInteraction,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "ignored feedback reason button from external shared channel",
+        );
+        return;
+    }
+    let is_owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| !o.is_empty() && o == action.user_id);
+    let is_owner_dm = is_owner
+        && action
+            .channel_id
+            .as_deref()
+            .is_some_and(|ch| ch.starts_with('D'));
+    if !is_owner_dm {
+        log_daemon(paths, "denied feedback reason button outside Owner DM");
+        return;
+    }
+
+    let now = now_ms();
+    let audit_line = json!({
+        "at": rfc3339(now),
+        "action": "slack_feedback_reason",
+        "msg_id": action.msg_id,
+        "reason_tag": action.reason_tag,
+        "user_id": action.user_id,
+        "channel_id": action.channel_id,
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+    let home = moss::home_dir(state);
+    let (reply_chars, reply_preview) = lookup_moss_reply_summary(&home, &action.msg_id);
+    let line = json!({
+        "at": rfc3339(now),
+        "msg_id": action.msg_id,
+        "rating": "negative",
+        "reply_chars": reply_chars,
+        "reply_preview": reply_preview,
+        "surface": "dm",
+        "reason_tag": action.reason_tag,
+    });
+    append_feedback_log_record(&home, &line);
+
+    if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
+        let ack = tr!("Noted, I'll adjust next turn.", "已记下，下轮我会注意。");
+        let req = UpdateMessageRequest {
+            channel: ch.to_string(),
+            ts: ts.to_string(),
+            text: ack.to_string(),
+            blocks: Some(vec![json!({
+                "type": "context",
+                "elements": [{ "type": "mrkdwn", "text": ack }]
+            })]),
+        };
+        if let Err(e) = api.chat_update(bot_token, &req) {
+            log_daemon(paths, &format!("failed to update feedback reason ack: {e}"));
+        }
+    }
+}
+
+/// Handle inbound Slack `reaction_added` events with fail-closed security gating:
+/// - Ignores external shared channels, bot self-reactions, non-Owner reactors,
+///   and reactions on messages not authored by the bot (`item_user != bot_user_id`).
+/// - Maps Owner `thumbsup`/`+1` and `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`.
+/// - Logs actionable Owner signals (`eyes`, `white_check_mark`, `x`, `question`) to
+///   `audit.jsonl` and daemon logs without posting noisy Slack reply loops.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_reaction_added_event(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    bot_user_id: &str,
+    event: &Value,
+    is_ext_shared: bool,
+    now: Instant,
+    dedup: &mut EventDedup,
+    context_cache: &WorkspaceContextCache,
+) {
+    if is_ext_shared {
+        return;
+    }
+    let bot_uid = bot_user_id.trim();
+    if bot_uid.is_empty() {
+        return;
+    }
+    let actor = event
+        .get("user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if actor.is_empty() || actor == bot_uid {
+        return;
+    }
+    let item_user = event
+        .get("item_user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if item_user != bot_uid {
+        return;
+    }
+    let Some(owner) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        return;
+    };
+    if actor != owner {
+        return;
+    }
+
+    let Some(item) = event.get("item") else {
+        return;
+    };
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return;
+    }
+    let channel_id = item
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let item_ts = item
+        .get("ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let raw_reaction = event
+        .get("reaction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if channel_id.is_empty() || item_ts.is_empty() || raw_reaction.is_empty() {
+        return;
+    }
+
+    let channel_kind = ChannelKind::from_event(None, channel_id);
+    let surface = match channel_kind {
+        ChannelKind::Dm => {
+            if !cfg.slack.allow_dm {
+                return;
+            }
+            "dm"
+        }
+        ChannelKind::Channel | ChannelKind::Group => {
+            let active_in_cache = context_cache.cached_channel(channel_id).is_some_and(|m| {
+                m.is_member == Some(true) && m.member_ids.iter().any(|u| u == owner)
+            });
+            if !active_in_cache && !is_channel_active_for_bot_and_owner(state, cfg, channel_id) {
+                return;
+            }
+            "channel"
+        }
+        ChannelKind::Mpim | ChannelKind::Unknown => return,
+    };
+
+    let base_reaction = raw_reaction
+        .split("::")
+        .next()
+        .unwrap_or(raw_reaction.as_str());
+    let event_ts = event
+        .get("event_ts")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let dedup_key = format!("reaction_added:{item_ts}:{actor}:{base_reaction}:{event_ts}");
+    if !dedup.check_and_insert(channel_id, &dedup_key, now) {
+        return;
+    }
+
+    let now_epoch = now_ms();
+    match base_reaction {
+        "+1" | "thumbsup" | "-1" | "thumbsdown" => {
+            let rating = if matches!(base_reaction, "+1" | "thumbsup") {
+                "positive"
+            } else {
+                "negative"
+            };
+            let msg_ref = format!("slack_ts:{item_ts}");
+            let audit_line = json!({
+                "at": rfc3339(now_epoch),
+                "action": "slack_reaction_feedback",
+                "msg_id": msg_ref,
+                "rating": rating,
+                "reaction": base_reaction,
+                "user_id": actor,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "surface": surface,
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            let home = moss::home_dir(state);
+            let record = json!({
+                "at": rfc3339(now_epoch),
+                "msg_id": msg_ref,
+                "rating": rating,
+                "reply_chars": Value::Null,
+                "reply_preview": Value::Null,
+                "surface": surface,
+                "source": "reaction",
+                "reaction": base_reaction,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "reason_tag": Value::Null,
+            });
+            append_feedback_log_record(&home, &record);
+        }
+        "eyes" | "white_check_mark" | "heavy_check_mark" | "x" | "question" => {
+            let audit_line = json!({
+                "at": rfc3339(now_epoch),
+                "action": "slack_reaction_signal",
+                "reaction": base_reaction,
+                "user_id": actor,
+                "channel_id": channel_id,
+                "message_ts": item_ts,
+                "surface": surface,
+            });
+            let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            log_daemon(
+                paths,
+                &format!("owner reaction :{base_reaction}: on bot message {channel_id}@{item_ts}"),
+            );
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_reply_button_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    team_id: &str,
+    btn: SlackReplyButtonAction,
+    active_threads: &mut ActiveThreadTracker,
+    context_cache: &mut WorkspaceContextCache,
+    pending_replies: &mut HashMap<String, PendingReply>,
+) {
+    // 1. Fail-Closed identity, Slack Connect, & authorization checks.
+    if btn.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied reply button action from externally shared channel",
+        );
+        return;
+    }
+    if !is_valid_slack_user_id(&btn.user_id) {
+        log_daemon(paths, "denied reply button action: invalid user_id");
+        return;
+    }
+    let Some(owner) = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_slack_user_id(id))
+    else {
+        log_daemon(
+            paths,
+            "denied reply button action: no valid owner configured",
+        );
+        return;
+    };
+    let from_owner = btn.user_id == owner;
+    if btn.is_confirm && !policy::authorize_ask_interaction(&cfg.slack, &btn.user_id) {
+        log_daemon(
+            paths,
+            "denied confirm reply button action from non-owner user",
+        );
+        return;
+    }
+
+    let parsed_ck = ChatKey::parse(&btn.chat_key).ok();
+    let channel_id = if !btn.channel_id.trim().is_empty() {
+        btn.channel_id.trim().to_string()
+    } else if let Some(ref ck) = parsed_ck {
+        ck.channel_id.clone()
+    } else {
+        log_daemon(paths, "ignored reply button action: missing channel_id");
+        return;
+    };
+
+    let channel_kind = ChannelKind::from_event(None, &channel_id);
+    let speaker_role: Option<policy::ChannelSpeakerRole> = match channel_kind {
+        ChannelKind::Dm => {
+            let dm_allowed = from_owner
+                || cfg
+                    .slack
+                    .allowed_user_ids
+                    .iter()
+                    .any(|id| id == &btn.user_id);
+            if !cfg.slack.allow_dm || !dm_allowed {
+                log_daemon(paths, "denied DM reply button action: unauthorized sender");
+                return;
+            }
+            None
+        }
+        ChannelKind::Channel | ChannelKind::Group => {
+            let ch_meta = moss_core::brain::channels::get_channel_meta(
+                &moss::home_dir(state),
+                &channel_id,
+                &moss_core::brain::CallerScope::OwnerPrivate,
+            )
+            .ok()
+            .flatten();
+            let bot_is_member = ch_meta.as_ref().and_then(|m| m.is_member).unwrap_or(false);
+            let owner_in_channel = ch_meta
+                .as_ref()
+                .is_some_and(|m| m.member_ids.iter().any(|u| u == owner));
+            if !bot_is_member || !owner_in_channel {
+                log_daemon(
+                    paths,
+                    &format!("denied reply button action in inactive channel {channel_id}"),
+                );
+                return;
+            }
+            if from_owner {
+                Some(policy::ChannelSpeakerRole::Owner)
+            } else if ch_meta
+                .as_ref()
+                .is_some_and(|m| m.role_members.iter().any(|u| u == &btn.user_id))
+            {
+                Some(policy::ChannelSpeakerRole::Member)
+            } else if ch_meta
+                .as_ref()
+                .is_some_and(|m| m.role_reviewers.iter().any(|u| u == &btn.user_id))
+            {
+                Some(policy::ChannelSpeakerRole::Reviewer)
+            } else {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "denied reply button action from unassigned channel user in {channel_id}"
+                    ),
+                );
+                return;
+            }
+        }
+        ChannelKind::Mpim | ChannelKind::Unknown => {
+            log_daemon(
+                paths,
+                "denied reply button action: unsupported channel kind",
+            );
+            return;
+        }
+    };
+
+    if cfg.moss.mode == MossMode::Host
+        && matches!(
+            routing::classify_plane(channel_kind, from_owner, &channel_id),
+            ExecutionPlane::OwnerMain
+        )
+        && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, &btn.user_id)
+    {
+        log_daemon(
+            paths,
+            "denied reply button action under Host-mode command gate",
+        );
+        return;
+    }
+
+    let clean_label = sanitize_slack_inbound_text(&btn.label);
+    if clean_label.is_empty() {
+        return;
+    }
+    let reply_thread = btn
+        .thread_ts
+        .clone()
+        .or_else(|| parsed_ck.as_ref().and_then(|ck| ck.thread_ts.clone()))
+        .unwrap_or_else(|| btn.message_ts.clone());
+    if reply_thread.is_empty() {
+        return;
+    }
+
+    let now = Instant::now();
+    if channel_kind == ChannelKind::Dm && from_owner {
+        record_owner_dm_thread(paths, &channel_id, &reply_thread);
+    }
+    if matches!(channel_kind, ChannelKind::Channel | ChannelKind::Group) {
+        active_threads.mark_active(&channel_id, &reply_thread, now);
+    }
+
+    let inbound = InboundMessage {
+        channel_id: channel_id.clone(),
+        channel_kind,
+        user_id: Some(btn.user_id.clone()),
+        bot_id: None,
+        subtype: None,
+        ts: if btn.message_ts.is_empty() {
+            reply_thread.clone()
+        } else {
+            btn.message_ts.clone()
+        },
+        thread_ts: Some(reply_thread.clone()),
+        text: clean_label.clone(),
+        is_ext_shared_channel: false,
+        is_app_mention: false,
+    };
+
+    let cached_speaker = context_cache.get_user(&btn.user_id).cloned();
+    if cached_speaker.is_none() {
+        context_cache.queue_lazy_user_lookup(&btn.user_id);
+    }
+    record_slack_inbound_to_brain(
+        state,
+        &inbound,
+        &reply_thread,
+        &clean_label,
+        cached_speaker.as_ref(),
+    );
+
+    let plane = routing::classify_plane(channel_kind, from_owner, &channel_id);
+    let (worker_home, from_tag) = match &plane {
+        ExecutionPlane::OwnerMain => {
+            crate::cmd::brain::clear_active_scope(state);
+            (moss::home_dir(state), chat::FROM_SLACK_OWNER)
+        }
+        ExecutionPlane::ChannelWorker { channel_id: cid } => {
+            let exe = crate::cmd::setup::hook_exe().unwrap_or_else(|_| "cc-moss".into());
+            match crate::cmd::moss_worker::lay_out_channel_worker(
+                state,
+                cid,
+                cfg.moss.backend,
+                &exe,
+            ) {
+                Ok(home) => (home, chat::FROM_SLACK_CHANNEL),
+                Err(e) => {
+                    log_daemon(
+                        paths,
+                        &format!("failed to prepare channel worker for {cid}: {e:#}"),
+                    );
+                    return;
+                }
+            }
+        }
+    };
+
+    let effective_team = (!team_id.is_empty())
+        .then_some(team_id)
+        .or_else(|| parsed_ck.as_ref().map(|ck| ck.team_id.as_str()))
+        .filter(|t| !t.is_empty())
+        .unwrap_or("T0000000000");
+    let chat_key = ChatKey::new(effective_team, &channel_id, Some(reply_thread.clone()))
+        .unwrap_or_else(|_| ChatKey {
+            team_id: effective_team.to_string(),
+            channel_id: channel_id.clone(),
+            thread_ts: Some(reply_thread.clone()),
+        });
+
+    let brain = moss_core::brain::Brain::open(&moss::home_dir(state)).ok();
+    let is_channel_or_group = matches!(channel_kind, ChannelKind::Channel | ChannelKind::Group);
+    let channel_meta = if is_channel_or_group {
+        context_cache.get_or_refresh_channel(api, bot_token, brain.as_ref(), &channel_id, now)
+    } else {
+        None
+    };
+    let channel_role = if is_channel_or_group {
+        brain
+            .as_ref()
+            .and_then(|b| context::load_channel_role_body(b, &channel_id))
+    } else {
+        None
+    };
+
+    let channel_members = if is_channel_or_group {
+        let member_ids: Vec<String> = channel_meta
+            .as_ref()
+            .map(|m| {
+                if !m.member_ids.is_empty() {
+                    m.member_ids.clone()
+                } else {
+                    let mut fallback = m.role_members.clone();
+                    fallback.extend(m.role_reviewers.clone());
+                    fallback
+                }
+            })
+            .unwrap_or_default();
+        context_cache.format_channel_members_roster(&member_ids, brain.as_ref(), None)
+    } else {
+        Vec::new()
+    };
+
+    let prompt_ctx = PromptContext {
+        speaker: cached_speaker,
+        channel: channel_meta,
+        channel_role,
+        speaker_role,
+        thread_history: Vec::new(),
+        channel_history: Vec::new(),
+        attachments: Vec::new(),
+        message_ts: (!inbound.ts.trim().is_empty()).then(|| inbound.ts.clone()),
+        channel_members,
+    };
+    let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
+        &inbound,
+        from_owner,
+        &clean_label,
+        &prompt_ctx,
+    );
+    let status_active = if channel_kind == ChannelKind::Dm {
+        let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+        let loading = progress::initial_loading_messages(zh);
+        let ok = api
+            .assistant_threads_set_status_with_loading(
+                bot_token,
+                &channel_id,
+                &reply_thread,
+                tr!("Thinking…", "思考中…"),
+                &loading,
+            )
+            .is_ok();
+        let _ = api.agents_sessions_set_status(
+            bot_token,
+            &channel_id,
+            Some(&reply_thread),
+            "processing",
+        );
+        ok
+    } else {
+        false
+    };
+
+    let now_epoch = now_ms();
+    let msg_id = inbox::new_id(now_epoch);
+
+    if enqueue_to_home_with_id(
+        &worker_home,
+        &msg_id,
+        now_epoch,
+        from_tag,
+        &framed,
+        &clean_label,
+        taint_sources,
+        Some(&channel_id),
+        Some(&reply_thread),
+    )
+    .is_ok()
+    {
+        pending_replies.insert(
+            msg_id,
+            PendingReply {
+                worker_home,
+                chat_key,
+                origin: TurnOrigin::User,
+                channel: channel_id,
+                thread_ts: reply_thread,
+                top_level_dm: false,
+                source_ts: None,
+                eyes_attached: false,
+                status_active,
+                queued_at: now,
+                queued_at_ms: now_epoch,
+                sla: SlaTracker::new(now_epoch),
+            },
+        );
+        persist_pending_replies(state, pending_replies);
+    } else {
+        log_daemon(
+            paths,
+            "failed to enqueue Slack reply button choice into Moss inbox",
+        );
+        if status_active {
+            let _ = api.assistant_threads_set_status(bot_token, &channel_id, &reply_thread, "");
+            let _ = api.agents_sessions_set_status(
+                bot_token,
+                &channel_id,
+                Some(&reply_thread),
+                "active",
+            );
+        }
+    }
+}
+
+pub(super) fn is_channel_authorized_for_turn_control(
+    state: &Path,
+    cfg: &Config,
+    channel_id: &str,
+    user_id: &str,
+    from_owner: bool,
+) -> bool {
+    if routing::validate_channel_id(channel_id).is_err() {
+        return false;
+    }
+    match ChannelKind::from_event(None, channel_id) {
+        ChannelKind::Dm => cfg.slack.allow_dm && from_owner,
+        ChannelKind::Channel | ChannelKind::Group => {
+            is_channel_speaker_authorized(state, cfg, channel_id, user_id)
+        }
+        ChannelKind::Mpim | ChannelKind::Unknown => false,
+    }
+}
+
+/// Handle interactive `[Keep waiting]` and `[Stop task]` clicks on a stall card,
+/// including out-of-band terminal abort that bypasses the blocked `inbox/` queue.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_turn_control_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: &blockkit::TurnControlInteraction,
+    pending_replies: &mut HashMap<String, PendingReply>,
+) -> Option<(String, String, String)> {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied turn control interaction from external Slack Connect channel",
+        );
+        return None;
+    }
+    let owner = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| moss_core::config::is_valid_slack_user_id(s))?;
+    let from_owner = action.user_id == owner;
+    if let Some(ch) = action.channel_id.as_deref() {
+        let allowed = match ChannelKind::from_event(None, ch) {
+            ChannelKind::Dm => {
+                from_owner
+                    || cfg
+                        .slack
+                        .allowed_user_ids
+                        .iter()
+                        .any(|id| id == &action.user_id)
+            }
+            ChannelKind::Channel | ChannelKind::Group => {
+                is_channel_speaker_authorized(state, cfg, ch, &action.user_id)
+            }
+            ChannelKind::Mpim | ChannelKind::Unknown => false,
+        };
+        if !allowed {
+            log_daemon(
+                paths,
+                "denied turn control interaction from unauthorized user or inactive channel",
+            );
+            return None;
+        }
+    } else if !from_owner {
+        log_daemon(
+            paths,
+            "denied turn control interaction from unauthorized user",
+        );
+        return None;
+    }
+    if cfg.moss.mode == MossMode::Host
+        && !policy::can_run_host_command(&cfg.slack, cfg.moss.mode, &action.user_id)
+    {
+        log_daemon(
+            paths,
+            "denied turn control interaction under Host-mode command gate",
+        );
+        return None;
+    }
+
+    let main_home = moss::home_dir(state);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let now_epoch = now_ms();
+
+    let Some(existing) = pending_replies.get(&action.msg_id) else {
+        // Already finished before the button click: resolve the card cleanly only if
+        // the target channel is authorized and coordinates are valid.
+        if let (Some(ch), Some(ts)) = (action.channel_id.as_deref(), action.message_ts.as_deref()) {
+            if !is_channel_authorized_for_turn_control(state, cfg, ch, &action.user_id, from_owner)
+                || routing::validate_thread_ts(ts).is_err()
+            {
+                log_daemon(
+                    paths,
+                    "denied turn control card update for unauthorized channel/ts",
+                );
+                return None;
+            }
+            let done_text = if zh {
+                "刚才那件事已经处理完了。"
+            } else {
+                "That task already wrapped up."
+            };
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: ch.to_string(),
+                    ts: ts.to_string(),
+                    text: done_text.to_string(),
+                    blocks: Some(vec![]),
+                },
+            );
+        }
+        return None;
+    };
+
+    // Fail-closed channel binding: stall card click MUST originate from the pending turn's channel.
+    if action.channel_id.as_deref() != Some(existing.channel.as_str()) {
+        log_daemon(
+            paths,
+            "denied turn control interaction: channel_id does not match pending turn",
+        );
+        return None;
+    }
+
+    // Owner DM turns may ONLY be controlled by the Owner.
+    let is_owner_dm = existing.worker_home == main_home && existing.channel.starts_with('D');
+    if is_owner_dm && !from_owner {
+        log_daemon(
+            paths,
+            "denied Owner DM turn control interaction from non-owner user",
+        );
+        return None;
+    }
+
+    if !action.abort {
+        if let Some(target) = pending_replies.get_mut(&action.msg_id) {
+            let delete_ts = action
+                .message_ts
+                .clone()
+                .or_else(|| target.sla.progress_msg_ts.clone());
+            // Reset level back to L1Status so subsequent real blockers can fire L2 alerts again.
+            target.sla.level = SlaLevel::L1Status;
+            target.sla.last_progress_seen_ms = now_epoch;
+            target.sla.stall_card_sent_at_ms = None;
+            target.sla.progress_msg_ts = None;
+            target.sla.last_checkin_text = None;
+            if let Some(ts) = delete_ts {
+                let _ = api.chat_delete(bot_token, &target.channel, &ts);
+            }
+            if target.status_active {
+                let st = if zh {
+                    "继续处理中…"
+                } else {
+                    "Still working on it…"
+                };
+                let loading = progress::initial_loading_messages(zh);
+                let _ = api.assistant_threads_set_status_with_loading(
+                    bot_token,
+                    &target.channel,
+                    &target.thread_ts,
+                    st,
+                    &loading,
+                );
+                target.sla.last_status_text = Some(st.to_string());
+                target.sla.last_status_sent_ms = Some(now_epoch);
+            }
+        }
+        persist_pending_replies(state, pending_replies);
+        return None;
+    }
+
+    // Out-of-band Abort: remove queued inbox item first, and signal turn-abort.json
+    // only when this turn is actually in-flight (not still waiting in `inbox/`).
+    if let Some(target) = pending_replies.remove(&action.msg_id) {
+        let stopped_msg_ts = target
+            .source_ts
+            .clone()
+            .unwrap_or_else(|| target.thread_ts.clone());
+        let stopped_ch = target.channel.clone();
+        clear_reply_indicators(
+            paths,
+            api,
+            bot_token,
+            &target.channel,
+            &target.thread_ts,
+            target.source_ts.as_deref(),
+            target.eyes_attached,
+            target.status_active,
+        );
+        let mut removed_from_inbox = false;
+        for (path, msg) in inbox::waiting(&target.worker_home) {
+            if msg.as_ref().is_some_and(|m| m.id == action.msg_id) {
+                let _ = inbox::take(&target.worker_home, &path);
+                removed_from_inbox = true;
+            }
+        }
+        if !removed_from_inbox {
+            progress::clear_active_target(&target.worker_home, Some(&action.msg_id));
+            let _ = progress::write_abort(
+                &target.worker_home,
+                &progress::TurnAbort {
+                    schema: progress::PROGRESS_SCHEMA,
+                    msg_id: action.msg_id.clone(),
+                    requested_at_ms: now_epoch,
+                    reason: "slack_button_abort".into(),
+                },
+            );
+        }
+        let stopped_text = if zh {
+            "好，先停掉刚才那件事了，有别的直接说。"
+        } else {
+            "Stopped that — go ahead with whatever's next."
+        };
+        let card_ts = action.message_ts.clone().or(target.sla.progress_msg_ts);
+        if let Some(ts) = card_ts {
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: target.channel.clone(),
+                    ts,
+                    text: stopped_text.to_string(),
+                    blocks: Some(vec![]),
+                },
+            );
+        }
+        persist_pending_replies(state, pending_replies);
+        return Some((stopped_ch, stopped_msg_ts, action.user_id.clone()));
+    }
+    None
+}
+
+pub(super) fn map_ask_confirm_outcome(
+    reason: Option<Reason>,
+    intended_status: ResolvedStatus,
+    summary: &str,
+) -> (ResolvedStatus, String) {
+    match reason {
+        Some(Reason::Answered) => (intended_status, summary.to_string()),
+        Some(Reason::Timeout) => (ResolvedStatus::Expired, "已超时，请在终端确认".into()),
+        Some(Reason::AnsweredInSession | Reason::SessionEnded) => {
+            (ResolvedStatus::AnsweredLocally, "会话已不再等待".into())
+        }
+        Some(Reason::InvalidAnswer) => (
+            ResolvedStatus::NotWaiting,
+            "回答未能应用，请在终端确认".into(),
+        ),
+        None => {
+            let note = if summary.is_empty() {
+                "答案已记录，但会话当前未在等待，请在终端确认".to_string()
+            } else {
+                format!("{summary}\n（答案已记录，但会话当前未在等待，请在终端确认）")
+            };
+            (ResolvedStatus::NotWaiting, note)
+        }
+    }
+}
+
+pub(super) fn format_thread_ask_confirm_reply(
+    ask_id: &str,
+    allow: bool,
+    reason: Option<Reason>,
+) -> String {
+    match reason {
+        Some(Reason::Answered) => {
+            if allow {
+                tr!(
+                    format!("Approved request `{ask_id}`."),
+                    format!("已批准请求 `{ask_id}`。")
+                )
+            } else {
+                tr!(
+                    format!("Denied request `{ask_id}`."),
+                    format!("已拒绝请求 `{ask_id}`。")
+                )
+            }
+        }
+        Some(Reason::Timeout) => tr!(
+            format!("Request `{ask_id}` timed out — please confirm in the terminal."),
+            format!("请求 `{ask_id}` 已超时，请在终端确认。")
+        ),
+        Some(Reason::AnsweredInSession | Reason::SessionEnded) => tr!(
+            format!("Too late: session is no longer waiting on `{ask_id}`."),
+            format!("晚了一步：会话已不再等待请求 `{ask_id}`。")
+        ),
+        Some(Reason::InvalidAnswer) => tr!(
+            format!(
+                "Session could not apply answer for `{ask_id}` — please confirm in the terminal."
+            ),
+            format!("会话未能应用请求 `{ask_id}` 的回答，请在终端确认。")
+        ),
+        None => tr!(
+            format!(
+                "Recorded answer for `{ask_id}`, but the session is not waiting right now — please confirm in the terminal."
+            ),
+            format!("请求 `{ask_id}` 答案已记录，但会话当前未在等待，请在终端确认。")
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_ask_confirmation(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    ask_id: &str,
+    card: &PushedAsk,
+    pending: &PendingAskConfirm,
+    reason: Option<Reason>,
+) -> std::result::Result<(), SlackApiError> {
+    let (final_status, final_summary) =
+        map_ask_confirm_outcome(reason, pending.intended_status, &pending.summary);
+    let mut update_err: Option<SlackApiError> = None;
+    if !card.channel.is_empty() && !card.ts.is_empty() {
+        let blocks = blockkit::render_resolved_blocks(&card.header, &final_summary, final_status);
+        let text = if final_summary.is_empty() {
+            card.header.clone()
+        } else {
+            format!("{} — {final_summary}", card.header)
+        };
+        if let Err(e) = api.chat_update(
+            bot_token,
+            &UpdateMessageRequest {
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                text,
+                blocks: Some(blocks),
+            },
+        ) {
+            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+            update_err = Some(e);
+        }
+    }
+    if let Some((ref channel, ref thread_ts, allow)) = pending.reply_target {
+        let reply = format_thread_ask_confirm_reply(ask_id, allow, reason);
+        let req = PostMessageRequest {
+            channel: channel.clone(),
+            text: reply,
+            thread_ts: thread_ts.clone(),
+            blocks: None,
+        };
+        if let Err(e) = api.chat_post_message(bot_token, &req) {
+            log_daemon(
+                paths,
+                &format!("failed to post ask confirmation reply for {ask_id}: {e}"),
+            );
+        }
+    }
+    match update_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_skill_approval_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: SlackSkillAction,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied skill approval action from externally shared channel",
+        );
+        return;
+    }
+    if !policy::authorize_ask_interaction(&cfg.slack, &action.user_id) {
+        log_daemon(paths, "denied skill approval action from non-owner user");
+        return;
+    }
+
+    let home = moss::home_dir(state);
+    let outcome = if action.approve {
+        skills_user::approve_proposal_verified(
+            &home,
+            &action.proposal_id,
+            &action.user_id,
+            action.expected_content_sha256.as_deref(),
+        )
+    } else {
+        skills_user::reject_proposal(&home, &action.proposal_id, &action.user_id)
+    };
+
+    match outcome {
+        Ok(decided) => {
+            let saved = pushed_skills.remove(&action.proposal_id);
+            let channel = if !action.channel_id.is_empty() {
+                action.channel_id
+            } else {
+                saved
+                    .as_ref()
+                    .map(|c| c.channel.clone())
+                    .unwrap_or_default()
+            };
+            let ts = if !action.message_ts.is_empty() {
+                action.message_ts
+            } else {
+                saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+            };
+            if !channel.is_empty() && !ts.is_empty() {
+                let blocks = blockkit::render_skill_resolved_blocks(
+                    &decided.skill_name,
+                    action.approve,
+                    &action.user_id,
+                );
+                let text = if action.approve {
+                    format!("已批准技能 {}", decided.skill_name)
+                } else {
+                    format!("已拒绝技能 {}", decided.skill_name)
+                };
+                if let Err(e) = api.chat_update(
+                    bot_token,
+                    &UpdateMessageRequest {
+                        channel,
+                        ts,
+                        text,
+                        blocks: Some(blocks),
+                    },
+                ) {
+                    log_daemon(paths, &format!("failed to update skill approval card: {e}"));
+                }
+            }
+            log_daemon(
+                paths,
+                &format!(
+                    "skill proposal {} ({}) {} by Owner",
+                    decided.id,
+                    decided.skill_name,
+                    if action.approve {
+                        "approved"
+                    } else {
+                        "rejected"
+                    }
+                ),
+            );
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "skill proposal {} action failed: {}",
+                    action.proposal_id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(Some(existing)) = skills_user::get_proposal(&home, &action.proposal_id) {
+                if existing.status != ProposalStatus::Pending {
+                    let saved = pushed_skills.remove(&action.proposal_id);
+                    let channel = if !action.channel_id.is_empty() {
+                        action.channel_id
+                    } else {
+                        saved
+                            .as_ref()
+                            .map(|c| c.channel.clone())
+                            .unwrap_or_default()
+                    };
+                    let ts = if !action.message_ts.is_empty() {
+                        action.message_ts
+                    } else {
+                        saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+                    };
+                    if !channel.is_empty() && !ts.is_empty() {
+                        let approved = existing.status == ProposalStatus::Approved;
+                        let actor = existing.decided_by.as_deref().unwrap_or("Owner");
+                        let blocks = blockkit::render_skill_resolved_blocks(
+                            &existing.skill_name,
+                            approved,
+                            actor,
+                        );
+                        let _ = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel,
+                                ts,
+                                text: format!("技能提案已处理 · {}", existing.skill_name),
+                                blocks: Some(blocks),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dispatch a saved `cc-moss` self-upgrade brief to a bound running dev session (D4).
+pub(super) fn dispatch_upgrade_idea_to_dev_session(
+    state: &Path,
+    paths: &Paths,
+    dev_session: &str,
+    proposal: &EvolveProposal,
+) -> bool {
+    let target_name = dev_session.trim();
+    if target_name.is_empty() {
+        return false;
+    }
+    let Ok(reg) = Registry::open_read_only(&state.join("registry.db")) else {
+        log_daemon(
+            paths,
+            &format!("upgrade-idea dispatch skipped: cannot open registry for `{target_name}`"),
+        );
+        return false;
+    };
+    let Ok(slots) = reg.slots() else {
+        return false;
+    };
+    let Some(slot) = slots.into_iter().find(|s| {
+        !s.is_moss() && (s.name.as_deref() == Some(target_name) || s.slot_id == target_name)
+    }) else {
+        log_daemon(
+            paths,
+            &format!(
+                "upgrade-idea {} saved, but dev session `{target_name}` was not found",
+                proposal.id
+            ),
+        );
+        return false;
+    };
+    if crate::reconcile::slot_effective_status(&slot) != SlotStatus::Running {
+        log_daemon(
+            paths,
+            &format!(
+                "upgrade-idea {} saved, but dev session `{target_name}` is offline",
+                proposal.id
+            ),
+        );
+        return false;
+    }
+    let idea_path = proposal
+        .upgrade_idea_path
+        .as_deref()
+        .unwrap_or("(saved under upgrade-ideas/)");
+    let brief = format!(
+        "[Moss %learn 自升级建议 · {}]\n摘要：{}\n提案文件：{idea_path}\n\n{}\n",
+        proposal.id,
+        proposal.summary,
+        proposal.draft_content.trim()
+    );
+    match crate::cmd::send::send_to_slot(state, &slot, &brief) {
+        Ok(()) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "dispatched upgrade-idea {} to running dev session `{target_name}`",
+                    proposal.id
+                ),
+            );
+            true
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "upgrade-idea {} saved, but dispatch to `{target_name}` failed: {}",
+                    proposal.id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_evolve_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: EvolveInteraction,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied evolve proposal action from externally shared channel",
+        );
+        return;
+    }
+    if !policy::authorize_ask_interaction(&cfg.slack, &action.user_id) {
+        log_daemon(paths, "denied evolve proposal action from non-owner user");
+        return;
+    }
+
+    let home = moss::home_dir(state);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let outcome = evolution::apply_verified(
+        state,
+        &home,
+        &action.proposal_id,
+        Some(&action.expected_sha256),
+        action.decision,
+        &action.user_id,
+    );
+
+    match outcome {
+        Ok(decided) => {
+            let mut dispatch_note: Option<String> = None;
+            match decided.status {
+                EvolveStatus::Applied => {
+                    if matches!(
+                        decided.target,
+                        EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. }
+                    ) {
+                        crate::cmd::moss::propagate_persona_changes(state, &home);
+                        if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                            let _ = brain.reindex();
+                        }
+                    }
+                }
+                EvolveStatus::SavedMemory => {
+                    if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                        let _ = brain.reindex();
+                    }
+                }
+                EvolveStatus::DispatchedUpgrade => {
+                    if let EvolveTarget::UpgradeIdea {
+                        ref dev_session,
+                        ref overlay_builtin,
+                        ref overlay_draft,
+                    } = decided.target
+                    {
+                        if overlay_builtin.is_some() && overlay_draft.is_some() {
+                            crate::cmd::moss::propagate_persona_changes(state, &home);
+                            if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+                                let _ = brain.reindex();
+                            }
+                        }
+                        if let Some(dev_name) = dev_session.as_deref() {
+                            if !dispatch_upgrade_idea_to_dev_session(
+                                state, paths, dev_name, &decided,
+                            ) {
+                                let safe_dev = policy::sanitize_outbound(dev_name);
+                                dispatch_note = Some(if zh {
+                                    format!("⚠️ 开发会话 `{safe_dev}` 当前不在线，升级建议已保留在 `upgrade-ideas/`。")
+                                } else {
+                                    format!("⚠️ Dev session `{safe_dev}` is offline; upgrade idea was saved under `upgrade-ideas/`.")
+                                });
+                            }
+                        }
+                    }
+                }
+                EvolveStatus::SavedUpgradeIdea
+                | EvolveStatus::Discarded
+                | EvolveStatus::Pending => {}
+            }
+
+            let saved = pushed_evolves.remove(&action.proposal_id);
+            let channel = if !action.channel_id.is_empty() {
+                action.channel_id
+            } else {
+                saved
+                    .as_ref()
+                    .map(|c| c.channel.clone())
+                    .unwrap_or_default()
+            };
+            let ts = if !action.message_ts.is_empty() {
+                action.message_ts
+            } else {
+                saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+            };
+            if !channel.is_empty() && !ts.is_empty() {
+                let mut blocks = blockkit::render_evolve_resolved_blocks(&decided, zh);
+                if let Some(note) = dispatch_note {
+                    blocks.push(json!({
+                        "type": "context",
+                        "elements": [{
+                            "type": "mrkdwn",
+                            "text": note
+                        }]
+                    }));
+                }
+                let text = blockkit::evolve_proposal_fallback_text(&decided, zh);
+                if let Err(e) = api.chat_update(
+                    bot_token,
+                    &UpdateMessageRequest {
+                        channel,
+                        ts,
+                        text,
+                        blocks: Some(blocks),
+                    },
+                ) {
+                    log_daemon(
+                        paths,
+                        &format!("failed to update evolve proposal card: {e}"),
+                    );
+                }
+            }
+            log_daemon(
+                paths,
+                &format!(
+                    "evolve proposal {} decided ({:?} -> {:?}) by Owner",
+                    decided.id, action.decision, decided.status
+                ),
+            );
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "evolve proposal {} action failed: {}",
+                    action.proposal_id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(existing) = evolution::load(state, &action.proposal_id) {
+                if existing.status != EvolveStatus::Pending {
+                    let saved = pushed_evolves.remove(&action.proposal_id);
+                    let channel = if !action.channel_id.is_empty() {
+                        action.channel_id
+                    } else {
+                        saved
+                            .as_ref()
+                            .map(|c| c.channel.clone())
+                            .unwrap_or_default()
+                    };
+                    let ts = if !action.message_ts.is_empty() {
+                        action.message_ts
+                    } else {
+                        saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+                    };
+                    if !channel.is_empty() && !ts.is_empty() {
+                        let blocks = blockkit::render_evolve_resolved_blocks(&existing, zh);
+                        let _ = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel,
+                                ts,
+                                text: blockkit::evolve_proposal_fallback_text(&existing, zh),
+                                blocks: Some(blocks),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum StepUpMatch {
+    Found(String),
+    Ambiguous(Vec<String>),
+    None,
+}
+
+pub(super) fn format_short_id_list(ids: &[String]) -> String {
+    ids.iter()
+        .take(5)
+        .map(|id| {
+            let short: String = id.chars().take(MIN_STEP_UP_PREFIX_LEN).collect();
+            format!("`{short}`")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn match_pending_step_up(
+    pending: &[StepUpRequest],
+    opt_id: Option<&str>,
+    channel_id: &str,
+    reply_thread: &str,
+) -> StepUpMatch {
+    // Owner MUST have received the Step-Up approval card in Slack before resolving it.
+    let pushed: Vec<&StepUpRequest> = pending
+        .iter()
+        .filter(|r| {
+            r.pushed_message_ts
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        })
+        .collect();
+
+    if let Some(raw_id) = opt_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact) = pushed.iter().find(|r| r.id == raw_id) {
+            return StepUpMatch::Found(exact.id.clone());
+        }
+        if raw_id.chars().count() < MIN_STEP_UP_PREFIX_LEN {
+            return StepUpMatch::None;
+        }
+        let upper = raw_id.to_ascii_uppercase();
+        let matches: Vec<&StepUpRequest> = pushed
+            .iter()
+            .copied()
+            .filter(|r| r.id.to_ascii_uppercase().starts_with(&upper))
+            .collect();
+        return match matches.as_slice() {
+            [only] => StepUpMatch::Found(only.id.clone()),
+            [] => StepUpMatch::None,
+            many => StepUpMatch::Ambiguous(many.iter().map(|r| r.id.clone()).collect()),
+        };
+    }
+
+    // Bare `!approve` / `!deny` MUST reply strictly in the pushed Step-Up card's own
+    // channel and thread (`pushed_thread_ts` when posted inside Owner's active Assistant DM
+    // thread, else `pushed_message_ts` when posted at DM root) — NEVER match globally.
+    let in_thread: Vec<&StepUpRequest> = pushed
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.pushed_channel_id.as_deref() == Some(channel_id)
+                && r.pushed_thread_ts
+                    .as_deref()
+                    .or(r.pushed_message_ts.as_deref())
+                    == Some(reply_thread)
+        })
+        .collect();
+    match in_thread.as_slice() {
+        [only] => StepUpMatch::Found(only.id.clone()),
+        [] => StepUpMatch::None,
+        many => StepUpMatch::Ambiguous(many.iter().map(|r| r.id.clone()).collect()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_step_up_thread_command(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    sender_id: &str,
+    req_id: &str,
+    allow: bool,
+    now: i64,
+    post_reply: &dyn Fn(&str),
+) {
+    let owner_id = cfg.slack.owner_user_id.as_deref().unwrap_or("");
+    let outcome = if allow {
+        StepUpStore::approve_verified(state, req_id, None, sender_id, owner_id, now)
+    } else {
+        StepUpStore::deny_request(
+            state,
+            req_id,
+            sender_id,
+            owner_id,
+            "denied by owner via Slack thread command",
+            now,
+        )
+    };
+    match outcome {
+        Ok(updated) => {
+            update_step_up_card_receipt(
+                paths,
+                api,
+                bot_token,
+                &updated,
+                updated.pushed_channel_id.as_deref(),
+                updated.pushed_message_ts.as_deref(),
+                allow,
+                sender_id,
+            );
+            let msg = if allow {
+                maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now);
+                tr!(
+                    format!("Approved step-up request `{}`.", updated.id),
+                    format!("已批准敏感操作请求 `{}`。", updated.id)
+                )
+            } else {
+                tr!(
+                    format!("Denied step-up request `{}`.", updated.id),
+                    format!("已拒绝敏感操作请求 `{}`。", updated.id)
+                )
+            };
+            post_reply(&msg);
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "thread step-up command for {req_id} failed: {}",
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(Some(existing)) = StepUpStore::load_request(state, req_id) {
+                if existing.status != StepUpStatus::Pending || existing.is_expired(now) {
+                    let (approved, actor_label) = step_up_terminal_receipt_meta(&existing);
+                    update_step_up_card_receipt(
+                        paths,
+                        api,
+                        bot_token,
+                        &existing,
+                        existing.pushed_channel_id.as_deref(),
+                        existing.pushed_message_ts.as_deref(),
+                        approved,
+                        &actor_label,
+                    );
+                }
+            }
+            post_reply(tr!(
+                "That step-up request has already expired or been decided.",
+                "该敏感操作二次确认请求已过期或已处理。"
+            ));
+        }
+    }
+}
+
+/// Reliably enqueue a high-priority `KIND_STEP_UP_RESUME` inbox turn into OwnerMain
+/// whenever the Owner approves a Step-Up card (EVEN IF the originally blocked turn
+/// is still finishing or already exited), carrying `approved_step_up_digest` and
+/// origin routing so Moss immediately executes the approved action without stalling.
+pub(super) fn maybe_wake_moss_after_step_up_approval(
+    state: &Path,
+    paths: &Paths,
+    cfg: &Config,
+    updated: &StepUpRequest,
+    now: i64,
+) {
+    if !cfg.is_moss_kube_enabled() || updated.status != StepUpStatus::Approved {
+        return;
+    }
+    let home = moss::home_dir(state);
+    let summary = policy::sanitize_outbound(updated.action_summary.trim());
+    let text = format!(
+        "[Step-Up 已批准 · {}] Owner 已确认批准原轮次 `{}` 中被拦截的操作：{summary}\n\
+         请立即执行该已批准操作（如为 `moss act`，请直接执行对应 `cc-moss {} --wait`），完成后向 Owner 简短汇报结果。",
+        updated.id, updated.turn_id, summary
+    );
+    let msg = inbox::Message::step_up_resume(
+        inbox::new_id(now),
+        rfc3339(now),
+        text,
+        updated.origin_channel.clone(),
+        updated.origin_thread_ts.clone(),
+        Some(updated.action_digest.clone()),
+    );
+    if let Err(e) = inbox::put(&home, &msg) {
+        log_daemon(
+            paths,
+            &format!(
+                "step-up request {} approved auto-resume enqueue failed: {}",
+                updated.id,
+                redact_text(&e.to_string())
+            ),
+        );
+    }
+}
+
+pub(super) fn handle_step_up_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    interaction: &StepUpInteraction,
+) {
+    if interaction.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied step-up approval action from externally shared channel",
+        );
+        return;
+    }
+    if !policy::authorize_ask_interaction(&cfg.slack, &interaction.user_id) {
+        log_daemon(paths, "denied step-up approval action from non-owner user");
+        return;
+    }
+
+    let owner_id = cfg.slack.owner_user_id.as_deref().unwrap_or("");
+    let now = now_ms();
+    let outcome = if interaction.approve {
+        StepUpStore::approve_verified(
+            state,
+            &interaction.request_id,
+            Some(&interaction.digest_prefix),
+            &interaction.user_id,
+            owner_id,
+            now,
+        )
+    } else {
+        StepUpStore::deny_request(
+            state,
+            &interaction.request_id,
+            &interaction.user_id,
+            owner_id,
+            "denied by owner via Slack button",
+            now,
+        )
+    };
+
+    match outcome {
+        Ok(updated) => {
+            update_step_up_card_receipt(
+                paths,
+                api,
+                bot_token,
+                &updated,
+                interaction.channel_id.as_deref(),
+                interaction.message_ts.as_deref(),
+                interaction.approve,
+                &interaction.user_id,
+            );
+            if interaction.approve {
+                maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now);
+            }
+            log_daemon(
+                paths,
+                &format!(
+                    "step-up request {} ({}) {} by Owner",
+                    updated.id,
+                    updated.action_kind.as_str(),
+                    if interaction.approve {
+                        "approved"
+                    } else {
+                        "denied"
+                    }
+                ),
+            );
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "step-up request {} action failed: {}",
+                    interaction.request_id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(Some(existing)) = StepUpStore::load_request(state, &interaction.request_id) {
+                if existing.status != StepUpStatus::Pending || existing.is_expired(now) {
+                    let (approved, actor_label) = step_up_terminal_receipt_meta(&existing);
+                    update_step_up_card_receipt(
+                        paths,
+                        api,
+                        bot_token,
+                        &existing,
+                        interaction.channel_id.as_deref(),
+                        interaction.message_ts.as_deref(),
+                        approved,
+                        &actor_label,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn handle_ask_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    action: SlackAskAction,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+) {
+    let ask_store = ask::Store::new(state);
+    match action {
+        SlackAskAction::StateChangeOnly { .. } => {}
+        SlackAskAction::OpenCustomModal {
+            ask_id,
+            question_index,
+            trigger_id,
+            channel_id,
+            message_ts,
+            ..
+        } => {
+            let prompt = ask_store
+                .get(&ask_id)
+                .and_then(|a| {
+                    a.questions
+                        .and_then(|qs| qs.get(question_index).cloned())
+                        .and_then(|q| {
+                            q.get("question")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                })
+                .unwrap_or_else(|| "请输入你的自定义回答".into());
+            let modal = blockkit::render_custom_reply_modal(
+                &ask_id,
+                question_index,
+                &prompt,
+                &channel_id,
+                &message_ts,
+            );
+            if let Err(e) = api.views_open(bot_token, &trigger_id, &modal) {
+                log_daemon(paths, &format!("views.open failed: {e}"));
+            }
+        }
+        other => {
+            let (ask_id, channel_id, message_ts) = match &other {
+                SlackAskAction::Permission {
+                    ask_id,
+                    channel_id,
+                    message_ts,
+                    ..
+                }
+                | SlackAskAction::SingleButton {
+                    ask_id,
+                    channel_id,
+                    message_ts,
+                    ..
+                }
+                | SlackAskAction::FormSubmit {
+                    ask_id,
+                    channel_id,
+                    message_ts,
+                    ..
+                }
+                | SlackAskAction::CustomReplySubmit {
+                    ask_id,
+                    channel_id,
+                    message_ts,
+                    ..
+                } => (ask_id.clone(), channel_id.clone(), message_ts.clone()),
+                _ => return,
+            };
+
+            // Keep `pushed_asks` intact until validation & `ask_store.answer` succeed or hit a
+            // terminal state, so validation errors (e.g. incomplete multi-question form) or
+            // transient I/O errors never cause `sync_asks` to re-post duplicate cards every 250ms.
+            let tracked = pushed_asks.get(&ask_id).cloned();
+            if tracked
+                .as_ref()
+                .is_some_and(|p| p.pending_confirm.is_some())
+            {
+                return;
+            }
+            let target_channel = if !channel_id.is_empty() {
+                channel_id
+            } else {
+                tracked
+                    .as_ref()
+                    .map(|p| p.channel.clone())
+                    .unwrap_or_default()
+            };
+            let target_ts = if !message_ts.is_empty() {
+                message_ts
+            } else {
+                tracked.as_ref().map(|p| p.ts.clone()).unwrap_or_default()
+            };
+
+            let Some(ask_obj) = ask_store.get(&ask_id) else {
+                pushed_asks.remove(&ask_id);
+                if !target_channel.is_empty() && !target_ts.is_empty() {
+                    let header = tracked
+                        .map(|p| p.header)
+                        .unwrap_or_else(|| "待确认问题".into());
+                    let blocks =
+                        blockkit::render_resolved_blocks(&header, "", ResolvedStatus::Expired);
+                    let _ = api.chat_update(
+                        bot_token,
+                        &UpdateMessageRequest {
+                            channel: target_channel,
+                            ts: target_ts,
+                            text: header,
+                            blocks: Some(blocks),
+                        },
+                    );
+                }
+                return;
+            };
+
+            let header = tracked
+                .as_ref()
+                .map(|p| p.header.clone())
+                .unwrap_or_else(|| blockkit::ask_card_header(&ask_obj));
+
+            let (answer, summary, resolved_status) =
+                match blockkit::build_ask_answer(&ask_obj, &other) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log_daemon(paths, &format!("invalid ask selection for {ask_id}: {e}"));
+                        return;
+                    }
+                };
+
+            match ask_store.answer(&ask_id, &answer) {
+                Ok(()) => {
+                    let pending = PendingAskConfirm {
+                        summary,
+                        intended_status: resolved_status,
+                        reply_target: None,
+                        deadline: Instant::now() + ASK_CONFIRM_TIMEOUT,
+                    };
+                    let thread_ts = tracked.and_then(|p| p.thread_ts);
+                    if let Some(closed) = ask_store.closed(&ask_id) {
+                        pushed_asks.remove(&ask_id);
+                        let card = PushedAsk {
+                            channel: target_channel,
+                            ts: target_ts,
+                            thread_ts,
+                            header,
+                            pending_confirm: None,
+                        };
+                        let _ = finalize_ask_confirmation(
+                            paths,
+                            api,
+                            bot_token,
+                            &ask_id,
+                            &card,
+                            &pending,
+                            Some(closed.reason),
+                        );
+                    } else {
+                        pushed_asks.insert(
+                            ask_id,
+                            PushedAsk {
+                                channel: target_channel,
+                                ts: target_ts,
+                                thread_ts,
+                                header,
+                                pending_confirm: Some(pending),
+                            },
+                        );
+                    }
+                }
+                Err(AnswerError::AlreadyAnswered) => {
+                    pushed_asks.remove(&ask_id);
+                    if !target_channel.is_empty() && !target_ts.is_empty() {
+                        let blocks = blockkit::render_resolved_blocks(
+                            &header,
+                            &summary,
+                            ResolvedStatus::AnsweredLocally,
+                        );
+                        if let Err(e) = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel: target_channel,
+                                ts: target_ts,
+                                text: format!("{header} — {summary}"),
+                                blocks: Some(blocks),
+                            },
+                        ) {
+                            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+                        }
+                    }
+                }
+                Err(AnswerError::Closed | AnswerError::NotFound) => {
+                    pushed_asks.remove(&ask_id);
+                    if !target_channel.is_empty() && !target_ts.is_empty() {
+                        let blocks =
+                            blockkit::render_resolved_blocks(&header, "", ResolvedStatus::Expired);
+                        if let Err(e) = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel: target_channel,
+                                ts: target_ts,
+                                text: header,
+                                blocks: Some(blocks),
+                            },
+                        ) {
+                            log_daemon(paths, &format!("chat.update failed for {ask_id}: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    log_daemon(paths, &format!("failed to record ask answer {ask_id}: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// Handle a 1-Tap Cron approval/rejection button click from Slack:
+/// strictly Owner-only and refuses externally shared channels (`is_ext_shared_channel`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_cron_interaction(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    action: CronInteraction,
+    pushed_crons: &mut HashMap<String, PushedCronCard>,
+) {
+    if action.is_ext_shared_channel {
+        log_daemon(
+            paths,
+            "denied cron proposal action from externally shared channel",
+        );
+        return;
+    }
+    if !policy::authorize_ask_interaction(&cfg.slack, &action.user_id) {
+        log_daemon(paths, "denied cron proposal action from non-owner user");
+        return;
+    }
+
+    let brain_home = moss::home_dir(state);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    match proactive::decide_cron_proposal(
+        state,
+        &brain_home,
+        &action.proposal_id,
+        action.approve,
+        &action.user_id,
+    ) {
+        Ok((decided, _created_job)) => {
+            let saved = pushed_crons.remove(&action.proposal_id);
+            let channel = if !action.channel_id.is_empty() {
+                action.channel_id
+            } else {
+                saved
+                    .as_ref()
+                    .map(|c| c.channel.clone())
+                    .unwrap_or_default()
+            };
+            let ts = if !action.message_ts.is_empty() {
+                action.message_ts
+            } else {
+                saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+            };
+            if !channel.is_empty() && !ts.is_empty() {
+                let blocks = blockkit::render_cron_resolved_blocks(&decided, zh);
+                let text = blockkit::cron_proposal_fallback_text(&decided, zh);
+                if let Err(e) = api.chat_update(
+                    bot_token,
+                    &UpdateMessageRequest {
+                        channel,
+                        ts,
+                        text,
+                        blocks: Some(blocks),
+                    },
+                ) {
+                    log_daemon(paths, &format!("failed to update cron proposal card: {e}"));
+                }
+            }
+            log_daemon(
+                paths,
+                &format!(
+                    "cron proposal {} decided (approve={} -> {:?}) by Owner",
+                    decided.id, action.approve, decided.status
+                ),
+            );
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "cron proposal {} action failed: {}",
+                    action.proposal_id,
+                    redact_text(&e.to_string())
+                ),
+            );
+            if let Ok(Some(existing)) = proactive::get_cron_proposal(state, &action.proposal_id) {
+                if existing.status != proactive::CronProposalStatus::Pending {
+                    let saved = pushed_crons.remove(&action.proposal_id);
+                    let channel = if !action.channel_id.is_empty() {
+                        action.channel_id
+                    } else {
+                        saved
+                            .as_ref()
+                            .map(|c| c.channel.clone())
+                            .unwrap_or_default()
+                    };
+                    let ts = if !action.message_ts.is_empty() {
+                        action.message_ts
+                    } else {
+                        saved.as_ref().map(|c| c.ts.clone()).unwrap_or_default()
+                    };
+                    if !channel.is_empty() && !ts.is_empty() {
+                        let blocks = blockkit::render_cron_resolved_blocks(&existing, zh);
+                        let _ = api.chat_update(
+                            bot_token,
+                            &UpdateMessageRequest {
+                                channel,
+                                ts,
+                                text: blockkit::cron_proposal_fallback_text(&existing, zh),
+                                blocks: Some(blocks),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

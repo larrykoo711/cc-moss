@@ -17,6 +17,7 @@ import type {
   LightboxItem,
   LightboxMediaKind,
 } from '../../components/larry-ui/MediaLightbox'
+import { formatBytes, formatShortTimestamp } from '../../lib/format'
 import type { DeliverableItem } from '../../lib/types'
 import { isOneOf, usePersistedState } from '../../lib/usePersistedState'
 
@@ -54,21 +55,8 @@ const KIND_META: Record<
   image: { label: '图片', tone: 'moss', lightboxKind: 'image' },
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${bytes} B`
-}
-
 function formatStamp(iso: string): string {
-  const ts = Date.parse(iso)
-  if (Number.isNaN(ts)) return iso
-  const d = new Date(ts)
-  const mm = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  const hh = String(d.getHours()).padStart(2, '0')
-  const min = String(d.getMinutes()).padStart(2, '0')
-  return `${mm}-${dd} ${hh}:${min}`
+  return formatShortTimestamp(iso, iso)
 }
 
 function resolveColumnCount(width: number, density: GalleryDensity): number {

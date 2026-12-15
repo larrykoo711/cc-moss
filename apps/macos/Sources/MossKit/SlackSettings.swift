@@ -85,7 +85,7 @@ public struct SlackStatus: Equatable, Sendable {
     public static func decode(_ data: Data) throws -> SlackStatus {
         let wire: Wire
         do {
-            wire = try JSONDecoder().decode(Wire.self, from: data)
+            wire = try MossWire.decode(Wire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }
@@ -341,7 +341,7 @@ public struct SlackDirectory: Equatable, Sendable {
     public static func decode(_ data: Data) throws -> SlackDirectory {
         let wire: Wire
         do {
-            wire = try JSONDecoder().decode(Wire.self, from: data)
+            wire = try MossWire.decode(Wire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }
@@ -472,7 +472,7 @@ public struct SlackConfigSnapshot: Equatable, Sendable {
         }
         // Accept JSON arrays (e.g. `["U0123456789"]`) as well as comma/whitespace-separated strings.
         if trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+           let decoded = MossWire.decodeIfPresent([String].self, from: data) {
             return deduplicated(decoded)
         }
         let tokens = trimmed
@@ -785,7 +785,7 @@ extension MossClient {
     /// `cc-moss slack test --json`.
     public func testSlack() async throws -> String {
         let out = try await plain(["slack", "test", "--json"], timeout: 15)
-        guard let wire = try? JSONDecoder().decode(SlackTestWire.self, from: Data(out.utf8)) else {
+        guard let wire = MossWire.decodeIfPresent(SlackTestWire.self, fromUtf8: out) else {
             return out
         }
         if wire.ok == false {

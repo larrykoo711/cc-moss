@@ -502,7 +502,6 @@ struct AccessLostBanner: View {
         .padding(.leading, 10)
         .padding(.trailing, 6)
         .frame(height: 44)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.amber.opacity(0.18)))
+        .calloutSurface(.warning, cornerRadius: 10)
     }
 }

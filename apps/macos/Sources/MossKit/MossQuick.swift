@@ -177,7 +177,7 @@ public enum MossQuickLog {
 
     public static func load(_ defaults: UserDefaults = .standard) -> [MossQuickUse] {
         guard let data = defaults.data(forKey: key) else { return [] }
-        return (try? JSONDecoder().decode([MossQuickUse].self, from: data)) ?? []
+        return MossWire.decodeIfPresent([MossQuickUse].self, from: data) ?? []
     }
 
     /// The log with one more use, newest last, the oldest dropped past the cap.

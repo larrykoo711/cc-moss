@@ -48,6 +48,8 @@ import {
 import { parseChartTooltipIndex } from '../../larry-ui/console/chart-primitives'
 import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-primitives'
 import { api } from '../../lib/api'
+import { copyWithToast } from '../../lib/clipboard'
+import { formatBytes, formatRelativeTime } from '../../lib/format'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type {
@@ -109,23 +111,16 @@ function formatDocSliceValue(val: number): string {
 
 function formatDbSize(bytes: number | undefined): string | null {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${bytes} B`
+  return formatBytes(bytes)
 }
 
 function formatUpdatedAt(iso: string): string {
-  const ts = Date.parse(iso)
-  if (Number.isNaN(ts)) return iso
-  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60_000))
-  if (diffMin < 1) return '刚刚'
-  if (diffMin < 60) return `${diffMin}m`
-  const diffHr = Math.round(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h`
-  const diffDay = Math.round(diffHr / 24)
-  if (diffDay < 30) return `${diffDay}d`
-  const d = new Date(ts)
-  return `${d.getMonth() + 1}-${d.getDate()}`
+  return formatRelativeTime(iso, {
+    style: 'compact',
+    emptyFallback: iso,
+    fallbackAfterDays: 30,
+    fallbackFormat: 'month-day',
+  })
 }
 
 function scopeBadgeMeta(scope: string): { label: string; tone: StatusPillTone } {
@@ -396,12 +391,7 @@ export function MemoryMasonry({
   }
 
   const copyPath = (relPath: string) => {
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(relPath).then(
-        () => notify.copied('文档路径', relPath),
-        () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
-      )
-    }
+    void copyWithToast(relPath, '文档路径', { detail: relPath })
   }
 
   const handleCardKeyDown = (e: KeyboardEvent<HTMLElement>, card: KnowledgeMemoryCard) => {

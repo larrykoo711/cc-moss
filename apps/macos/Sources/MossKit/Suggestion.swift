@@ -23,7 +23,7 @@ public enum Suggestion {
             var schema: Int
             var suggestion: String?
         }
-        guard let body = try? JSONDecoder().decode(Body.self, from: data), body.schema <= 1 else { return nil }
+        guard let body = MossWire.decodeIfPresent(Body.self, from: data), body.schema <= 1 else { return nil }
         return usable(body.suggestion)
     }
 }

@@ -33,6 +33,9 @@ pub const ACTION_EVOLVE_MEMORY_PREFIX: &str = "moss_evolve_memory:";
 pub const ACTION_EVOLVE_UPGRADE_SAVE_PREFIX: &str = "moss_evolve_upgrade_save:";
 pub const ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX: &str = "moss_evolve_upgrade_dispatch:";
 pub const ACTION_EVOLVE_DISCARD_PREFIX: &str = "moss_evolve_discard:";
+/// Action ID prefixes for Cron 1-Tap approval cards.
+pub const ACTION_CRON_APPROVE_PREFIX: &str = "moss_cron_approve:";
+pub const ACTION_CRON_REJECT_PREFIX: &str = "moss_cron_reject:";
 /// Action ID prefixes for single-turn Step-Up approval cards.
 pub const ACTION_STEP_UP_APPROVE_PREFIX: &str = "moss_stepup_approve:";
 pub const ACTION_STEP_UP_DENY_PREFIX: &str = "moss_stepup_deny:";
@@ -3137,6 +3140,376 @@ pub fn parse_evolve_interaction(payload: &Value) -> Option<EvolveInteraction> {
     })
 }
 
+// ---------------------------------------------------------------- Cron Proposal 1-Tap Approval
+
+/// Parsed Slack interactive action on a 1-Tap Cron approval card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronInteraction {
+    pub proposal_id: String,
+    pub approve: bool,
+    pub user_id: String,
+    pub channel_id: String,
+    pub message_ts: String,
+    pub is_ext_shared_channel: bool,
+}
+
+fn format_cron_fire_local(unix_ms: i64, now_dt: crate::proactive::CronDateTime) -> String {
+    let dt = crate::proactive::CronDateTime::from_local_unix_ms(unix_ms);
+    if dt.month == now_dt.month && dt.dom == now_dt.dom {
+        format!("{:02}:{:02}", dt.hour, dt.minute)
+    } else {
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            dt.month, dt.dom, dt.hour, dt.minute
+        )
+    }
+}
+
+/// Fallback plain text for notifications / screen readers when posting a Cron proposal card.
+pub fn cron_proposal_fallback_text(proposal: &crate::proactive::CronProposal, zh: bool) -> String {
+    let safe_name = sanitize_outbound(proposal.name.trim());
+    if zh {
+        clip(&format!("⏰ 定时任务提案 · {safe_name}"), 200)
+    } else {
+        clip(&format!("⏰ Cron Proposal · {safe_name}"), 200)
+    }
+}
+
+/// Render a native Slack Block Kit 1-Tap approval card for a pending
+/// [`crate::proactive::CronProposal`].
+pub fn render_cron_proposal_blocks(
+    proposal: &crate::proactive::CronProposal,
+    zh: bool,
+) -> Vec<Value> {
+    use crate::proactive::{CronDateTime, CronTarget, CronTrigger};
+
+    let now_dt = CronDateTime::from_local_unix_ms(crate::slot::now_ms());
+    let safe_name = sanitize_outbound(proposal.name.trim());
+    let header_text = if zh {
+        clip(&format!("⏰ 定时任务提案 · {safe_name}"), HEADER_MAX)
+    } else {
+        clip(&format!("⏰ Cron Proposal · {safe_name}"), HEADER_MAX)
+    };
+
+    let trigger_str = match &proposal.trigger {
+        CronTrigger::Recurring { schedule } => {
+            let safe_sched = sanitize_outbound(schedule.trim());
+            if zh {
+                format!("周期：`{safe_sched}`")
+            } else {
+                format!("Recurring: `{safe_sched}`")
+            }
+        }
+        CronTrigger::Once { run_at_ms, .. } => {
+            let when = format_cron_fire_local(*run_at_ms, now_dt);
+            if zh {
+                format!("一次性：`{when}`")
+            } else {
+                format!("Once: `{when}`")
+            }
+        }
+    };
+
+    let target_str = match &proposal.target {
+        CronTarget::Slack { channel_id } => match channel_id.as_deref() {
+            Some(ch) if !ch.trim().is_empty() => {
+                let safe_ch = sanitize_outbound(ch.trim());
+                if zh {
+                    format!("目标：Slack `<#{safe_ch}>`")
+                } else {
+                    format!("Target: Slack `<#{safe_ch}>`")
+                }
+            }
+            _ => {
+                if zh {
+                    "目标：Slack（主频道 / 私信）".to_string()
+                } else {
+                    "Target: Slack (home)".to_string()
+                }
+            }
+        },
+        CronTarget::Session { slot_id } => {
+            let safe_slot = sanitize_outbound(slot_id.trim());
+            if zh {
+                format!("目标：会话 `{safe_slot}`")
+            } else {
+                format!("Target: Session `{safe_slot}`")
+            }
+        }
+    };
+
+    let fires: Vec<String> = proposal
+        .next_fires
+        .iter()
+        .take(3)
+        .map(|ts| format!("`{}`", format_cron_fire_local(*ts, now_dt)))
+        .collect();
+    let fires_str = if fires.is_empty() {
+        String::new()
+    } else if zh {
+        format!(" · 接下来触发：{}", fires.join(" / "))
+    } else {
+        format!(" · Next fires: {}", fires.join(" / "))
+    };
+
+    let proposer = sanitize_outbound(proposal.proposed_by.trim());
+    let proposer_str = if zh {
+        format!(" · 发起：`{proposer}`")
+    } else {
+        format!(" · Proposed by `{proposer}`")
+    };
+
+    let context_line = clip(
+        &format!("{trigger_str} · {target_str}{fires_str}{proposer_str}"),
+        SECTION_TEXT_MAX,
+    );
+
+    let safe_prompt = sanitize_outbound(proposal.prompt.trim()).replace("```", "'''");
+    let bounded_prompt = clip_raw(safe_prompt.trim(), 1_600);
+    let prompt_label = if zh { "执行指令" } else { "Prompt" };
+
+    let safe_id: String = proposal
+        .id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+
+    let approve_label = if zh {
+        "✓ 批准生效"
+    } else {
+        "✓ Approve"
+    };
+    let reject_label = if zh { "✕ 拒绝" } else { "✕ Reject" };
+
+    vec![
+        json!({
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": header_text,
+                "emoji": true
+            }
+        }),
+        json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": context_line
+            }]
+        }),
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": format!("*{prompt_label}*：\n```\n{bounded_prompt}\n```")
+            }
+        }),
+        json!({
+            "type": "actions",
+            "block_id": format!("moss_cron:{safe_id}"),
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": clip(approve_label, BUTTON_TEXT_MAX),
+                        "emoji": true
+                    },
+                    "style": "primary",
+                    "action_id": format!("{ACTION_CRON_APPROVE_PREFIX}{safe_id}"),
+                    "value": safe_id,
+                },
+                {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": clip(reject_label, BUTTON_TEXT_MAX),
+                        "emoji": true
+                    },
+                    "style": "danger",
+                    "action_id": format!("{ACTION_CRON_REJECT_PREFIX}{safe_id}"),
+                    "value": safe_id,
+                }
+            ]
+        }),
+    ]
+}
+
+/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
+/// accessories) replacing a Cron proposal card via `chat.update`.
+pub fn render_cron_resolved_blocks(
+    proposal: &crate::proactive::CronProposal,
+    zh: bool,
+) -> Vec<Value> {
+    use crate::proactive::CronProposalStatus;
+
+    let safe_name = sanitize_outbound(proposal.name.trim());
+    let header_text = if zh {
+        clip(&format!("⏰ 定时任务提案 · {safe_name}"), HEADER_MAX)
+    } else {
+        clip(&format!("⏰ Cron Proposal · {safe_name}"), HEADER_MAX)
+    };
+    let actor = format_step_up_actor(proposal.decided_by.as_deref().unwrap_or("Owner"));
+    let short_id: String = proposal.id.chars().take(10).collect();
+
+    let badge = match proposal.status {
+        CronProposalStatus::Approved => {
+            if zh {
+                "✅ 已批准生效"
+            } else {
+                "✅ Approved & Scheduled"
+            }
+        }
+        CronProposalStatus::Rejected => {
+            if zh {
+                "❌ 已拒绝"
+            } else {
+                "❌ Rejected"
+            }
+        }
+        CronProposalStatus::Pending => {
+            if zh {
+                "⏳ 待审批"
+            } else {
+                "⏳ Pending"
+            }
+        }
+    };
+
+    let mut lines = vec![format!("*{badge}*")];
+    if let Some(ref job_id) = proposal.created_job_id {
+        let safe_job = sanitize_outbound(job_id.trim());
+        if zh {
+            lines.push(format!("• 任务编号：`{safe_job}`"));
+        } else {
+            lines.push(format!("• Job ID: `{safe_job}`"));
+        }
+    }
+    let prompt_preview = clip(&sanitize_outbound(proposal.prompt.trim()), 260);
+    if !prompt_preview.is_empty() {
+        lines.push(format!("• {prompt_preview}"));
+    }
+
+    let footer = if zh {
+        format!("审批人：{actor} · 提案 `{short_id}` · 此卡片已锁定")
+    } else {
+        format!("By {actor} · Proposal `{short_id}` · Locked receipt")
+    };
+
+    vec![
+        json!({
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": header_text,
+                "emoji": true
+            }
+        }),
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": clip(&lines.join("\n"), SECTION_TEXT_MAX)
+            }
+        }),
+        json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": clip(&footer, SECTION_TEXT_MAX)
+            }]
+        }),
+    ]
+}
+
+/// Standalone fail-closed parser for Slack Cron 1-Tap approval button interactions
+/// (`moss_cron_approve:<id>` / `moss_cron_reject:<id>`).
+///
+/// Returns `None` for unrelated interactions or any malformed/tampered payload.
+pub fn parse_cron_interaction(payload: &Value) -> Option<CronInteraction> {
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return None;
+    }
+    let action = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let action_id = action.get("action_id").and_then(Value::as_str)?;
+
+    let (approve, suffix) = if let Some(rest) = action_id.strip_prefix(ACTION_CRON_APPROVE_PREFIX) {
+        (true, rest.trim())
+    } else {
+        let rest = action_id.strip_prefix(ACTION_CRON_REJECT_PREFIX)?;
+        (false, rest.trim())
+    };
+
+    let user_id = payload
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let channel_id = payload
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+
+    let message_ts = payload
+        .get("message")
+        .and_then(|m| m.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+
+    let raw_value = action
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proposal_id = match (suffix.is_empty(), raw_value) {
+        (false, Some(val)) if val == suffix => suffix,
+        (false, None) => suffix,
+        (true, Some(val)) => val,
+        _ => return None,
+    };
+
+    if proposal_id.is_empty()
+        || proposal_id.len() > 64
+        || !proposal_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+
+    let is_ext_shared_channel = payload
+        .get("is_ext_shared_channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("channel")
+            .and_then(|c| c.get("is_ext_shared"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    Some(CronInteraction {
+        proposal_id: proposal_id.to_string(),
+        approve,
+        user_id,
+        channel_id,
+        message_ts,
+        is_ext_shared_channel,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4616,5 +4989,108 @@ mod tests {
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         assert!(receipt_json.contains("OVERRIDE-MOSS-SLACK-CHAT.md"));
         assert!(receipt_json.contains("upgrade-ideas/01JEVOLVE0001.md"));
+    }
+
+    #[test]
+    fn cron_proposal_render_parse_and_resolved_receipt() {
+        use crate::proactive::{
+            CronProposal, CronProposalStatus, CronTarget, CronTrigger, CRON_PROPOSAL_SCHEMA,
+        };
+
+        let proposal = CronProposal {
+            schema: CRON_PROPOSAL_SCHEMA,
+            id: "01JCRONPROP001".to_string(),
+            name: "Daily Standup Check".to_string(),
+            trigger: CronTrigger::Recurring {
+                schedule: "0 9 * * 1-5".to_string(),
+            },
+            target: CronTarget::Session {
+                slot_id: "moss".to_string(),
+            },
+            prompt: "Summarize open PRs and CI status".to_string(),
+            proposed_by: "moss".to_string(),
+            origin_channel: Some("D0123456789".to_string()),
+            origin_thread_ts: Some("1733000100.000100".to_string()),
+            next_fires: vec![1_733_040_000_000, 1_733_126_400_000, 1_733_212_800_000],
+            created_at_ms: 1_733_000_000_000,
+            status: CronProposalStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            created_job_id: None,
+        };
+
+        let blocks = render_cron_proposal_blocks(&proposal, true);
+        let rendered = serde_json::to_string(&blocks).unwrap();
+        assert!(rendered.contains("定时任务提案"));
+        assert!(rendered.contains("Daily Standup Check"));
+        assert!(rendered.contains("0 9 * * 1-5"));
+        assert!(rendered.contains("Summarize open PRs and CI status"));
+
+        let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(
+            actions[0]["action_id"],
+            format!("{ACTION_CRON_APPROVE_PREFIX}01JCRONPROP001")
+        );
+        assert_eq!(
+            actions[1]["action_id"],
+            format!("{ACTION_CRON_REJECT_PREFIX}01JCRONPROP001")
+        );
+
+        let approve_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "D0123456789" },
+            "message": { "ts": "1733000100.000400" },
+            "actions": [{
+                "action_id": actions[0]["action_id"],
+                "value": actions[0]["value"],
+            }]
+        });
+        let parsed = parse_cron_interaction(&approve_payload).expect("valid approve click");
+        assert_eq!(parsed.proposal_id, "01JCRONPROP001");
+        assert!(parsed.approve);
+        assert_eq!(parsed.user_id, "U0123456789");
+        assert!(!parsed.is_ext_shared_channel);
+
+        let reject_payload = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "channel": { "id": "C0SHARED001", "is_ext_shared": true },
+            "message": { "ts": "1733000100.000400" },
+            "actions": [{
+                "action_id": actions[1]["action_id"],
+                "value": actions[1]["value"],
+            }]
+        });
+        let parsed_reject = parse_cron_interaction(&reject_payload).expect("valid reject click");
+        assert!(!parsed_reject.approve);
+        assert!(parsed_reject.is_ext_shared_channel);
+
+        // Tampered ID mismatch fails closed.
+        let tampered = json!({
+            "type": "block_actions",
+            "user": { "id": "U0123456789" },
+            "actions": [{
+                "action_id": format!("{ACTION_CRON_APPROVE_PREFIX}01JCRONPROP001"),
+                "value": "01JCRONOTHER",
+            }]
+        });
+        assert!(parse_cron_interaction(&tampered).is_none());
+
+        // Resolved receipt has zero interactive elements and renders created job ID.
+        let mut resolved = proposal;
+        resolved.status = CronProposalStatus::Approved;
+        resolved.decided_by = Some("U0123456789".to_string());
+        resolved.created_job_id = Some("cron-01jcreated".to_string());
+        let receipt = render_cron_resolved_blocks(&resolved, true);
+        assert!(receipt
+            .iter()
+            .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        assert!(receipt_json.contains("cron-01jcreated"));
+        assert!(receipt_json.contains("已批准生效"));
     }
 }

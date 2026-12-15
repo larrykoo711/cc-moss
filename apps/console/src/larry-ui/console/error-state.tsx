@@ -1,4 +1,5 @@
 // @larry-ui-source: components/console/error-state.tsx
+import { joinClass } from '../../lib/cn'
 import {
   RiCheckLine,
   RiFileCopyLine,
@@ -14,10 +15,6 @@ import {
 } from './error-sanitizer'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 export type ErrorStateVariant = 'page' | 'container'
 

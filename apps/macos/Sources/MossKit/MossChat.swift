@@ -217,7 +217,7 @@ public struct MossChat: Equatable, Sendable {
     public static func decode(_ data: Data) throws -> MossChat {
         let wire: Wire
         do {
-            wire = try JSONDecoder().decode(Wire.self, from: data)
+            wire = try MossWire.decode(Wire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }
@@ -471,7 +471,7 @@ extension MossClient {
         }
         let out = try await plain(["moss", "say", "--json", "--", text])
         do {
-            return try JSONDecoder().decode(Answer.self, from: Data(out.utf8)).id
+            return try MossWire.decode(Answer.self, fromUtf8: out).id
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }

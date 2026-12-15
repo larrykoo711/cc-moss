@@ -63,7 +63,7 @@ public enum Adopt {
     public static func outcome(_ data: Data) throws -> Outcome {
         let wire: Wire
         do {
-            wire = try JSONDecoder().decode(Wire.self, from: data)
+            wire = try MossWire.decode(Wire.self, from: data)
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }

@@ -99,6 +99,7 @@ const DAEMON_SECURITY_ENTRIES: &[&str] = &[
     "slack-backfilled-threads.json",
     "slack-pending.json",
     "evolve-proposals",
+    "cron-proposals",
 ];
 
 /// Claude Code read-only tools permitted for monotone read-only subtasks (`CC_MOSS_ROLE=moss-subtask`).
@@ -1063,12 +1064,14 @@ fn is_daemon_security_entry(segment: &str) -> bool {
         || segment.starts_with(".slack-backfilled-threads.json")
         || segment.starts_with(".slack-pending.json")
         || segment.starts_with(".evolve-proposals")
+        || segment.starts_with(".cron-proposals")
 }
 
 /// Returns `true` when `resolved` lies anywhere inside `<canonical_state>/daemon/`
 /// (covering `grants/`, `step-up/`, `taint/`, `turn-taint.json`, `delegations.json`,
-/// `user-say.txt`, `consents.txt`, `proactive-notices/`, `restart-sentinel.json`,
-/// `active-brain-scope`, etc.), `<canonical_state>/asks/`, `<canonical_state>/ask/`,
+/// `user-say.txt`, `consents.txt`, `proactive-notices/`, `cron-proposals/`,
+/// `restart-sentinel.json`, `active-brain-scope`, etc.), `<canonical_state>/inboxes/`,
+/// `<canonical_state>/asks/`, `<canonical_state>/ask/`,
 /// `<canonical_state>/registry.db*`, `<canonical_state>/search.db*`, or
 /// `<canonical_state>/audit.jsonl*`.
 fn is_resolved_in_daemon_security_under_state(canonical_state: &Path, resolved: &Path) -> bool {
@@ -1079,6 +1082,7 @@ fn is_resolved_in_daemon_security_under_state(canonical_state: &Path, resolved: 
         return false;
     };
     first == "daemon"
+        || first == "inboxes"
         || first == "asks"
         || first == "ask"
         || first.starts_with("registry.db")
@@ -2116,23 +2120,31 @@ fn check_brain_curated_user(
 
 /// Block ALL mutating `cc-moss moss cron` subcommands (`add`, `remove`,
 /// `enable`, `disable`, `run` — whether `--prompt` or `--no-agent`) across ALL
-/// agent roles and permission modes, allowing ONLY read-only `moss cron list`
-/// for OwnerMain (workers and subtasks block `moss cron` separately).
+/// agent roles and permission modes. Allows ONLY:
+/// - read-only `cc-moss moss cron list` for OwnerMain
+/// - standalone zero-metacharacter `cc-moss moss cron propose ...` (strictly
+///   OwnerMain only, zero `--no-agent` / `--command` flags) per Owner Decision D2.
+///
+/// Workers and subtasks block `moss cron` separately (and `worker == true` is
+/// also rejected here fail-closed). Returns `Ok(is_approved_cron_propose)` on allow.
 fn check_moss_cron_mutations(
+    raw_command: &str,
     code: &str,
     all_segments: &[ShellSegment],
     has_cmd_subst: bool,
     tokens: &[String],
-) -> Decision {
+    worker: bool,
+) -> Result<bool, Decision> {
     let deny = || {
         Decision::deny(
             "agents cannot mutate or execute cron jobs (`moss cron add|remove|enable|disable|run`); \
-             only read-only `cc-moss moss cron list` is permitted for OwnerMain, and all cron \
-             changes require a human Owner terminal",
+             only read-only `cc-moss moss cron list` or standalone `cc-moss moss cron propose` \
+             (OwnerMain only, no `--no-agent`/`--command`) is permitted",
         )
     };
 
     const CRON_MUTATORS: &[&str] = &["add", "remove", "enable", "disable", "run"];
+    let mut approved_propose = false;
 
     for seg in all_segments {
         let Some(pos) = seg.args.windows(2).position(|pair| {
@@ -2148,23 +2160,38 @@ fn check_moss_cron_mutations(
                     || a.text.contains('`')
                     || a.text.eq_ignore_ascii_case("--no-agent")
                     || strip_prefix_ci_str(&a.text, "--no-agent=").is_some()
+                    || a.text.eq_ignore_ascii_case("--command")
+                    || strip_prefix_ci_str(&a.text, "--command=").is_some()
             })
         {
-            return deny();
+            return Err(deny());
         }
         let first_sub = rest
             .iter()
             .find(|a| !a.text.starts_with('-'))
             .map(|a| a.text.to_ascii_lowercase());
-        if first_sub.as_deref() != Some("list") {
-            return deny();
-        }
-        if rest.iter().any(|a| {
-            CRON_MUTATORS
-                .iter()
-                .any(|sub| a.text.eq_ignore_ascii_case(sub))
-        }) {
-            return deny();
+        match first_sub.as_deref() {
+            Some("list") => {
+                if rest.iter().any(|a| {
+                    CRON_MUTATORS
+                        .iter()
+                        .any(|sub| a.text.eq_ignore_ascii_case(sub))
+                }) {
+                    return Err(deny());
+                }
+            }
+            Some("propose") => {
+                if worker {
+                    return Err(Decision::deny(
+                        "channel workers cannot access or propose Owner cron jobs",
+                    ));
+                }
+                if !is_pure_standalone_moss_cron_propose(raw_command) {
+                    return Err(deny());
+                }
+                approved_propose = true;
+            }
+            _ => return Err(deny()),
         }
     }
 
@@ -2179,11 +2206,96 @@ fn check_moss_cron_mutations(
             is_interpreter(base) || matches!(base, "eval" | "source" | "." | "exec")
         });
         if wrapped {
-            return deny();
+            return Err(deny());
         }
     }
 
-    Decision::Allow
+    Ok(approved_propose)
+}
+
+/// Strictly verify a standalone, zero-metacharacter `cc-moss moss cron propose ...`
+/// invocation (no operators, redirects, heredocs, substitutions, unclosed quotes,
+/// variable expansions, or `--no-agent`/`--command` flags).
+fn is_pure_standalone_moss_cron_propose(raw_command: &str) -> bool {
+    let trimmed = raw_command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw_parsed = parse_shell_segments(trimmed);
+    if raw_parsed.segments.len() != 1
+        || raw_parsed.has_shell_operator
+        || raw_parsed.has_redirect
+        || raw_parsed.has_heredoc
+        || raw_parsed.has_cmd_subst
+        || raw_parsed.has_unclosed_quote
+    {
+        return false;
+    }
+    let seg = &raw_parsed.segments[0];
+    if !seg.read_redirects.is_empty() || !seg.write_redirects.is_empty() {
+        return false;
+    }
+    let mut raw_head = trimmed.split_whitespace();
+    let head_ok = raw_head.next() == Some("cc-moss")
+        && raw_head.next() == Some("moss")
+        && raw_head.next() == Some("cron")
+        && raw_head.next() == Some("propose");
+    let args_ok = seg.args.len() >= 4
+        && seg.args[0].text == "cc-moss"
+        && seg.args[1].text == "moss"
+        && seg.args[2].text == "cron"
+        && seg.args[3].text == "propose";
+    if !head_ok || !args_ok {
+        return false;
+    }
+    if seg.args.iter().any(|a| {
+        a.has_expansion
+            || a.text.contains('$')
+            || a.text.contains('`')
+            || a.text.eq_ignore_ascii_case("--no-agent")
+            || strip_prefix_ci_str(&a.text, "--no-agent=").is_some()
+            || a.text.eq_ignore_ascii_case("--command")
+            || strip_prefix_ci_str(&a.text, "--command=").is_some()
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Strictly verify a standalone, zero-metacharacter `cc-moss interrupt ...` or
+/// `cc-moss compact ...` invocation for OwnerMain (so `--then` / `--focus` text
+/// mentioning words like `cron` or `inbox` is not falsely blocked as a home write).
+fn is_pure_standalone_owner_slot_ctl(raw_command: &str) -> bool {
+    let trimmed = raw_command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw_parsed = parse_shell_segments(trimmed);
+    if raw_parsed.segments.len() != 1
+        || raw_parsed.has_shell_operator
+        || raw_parsed.has_redirect
+        || raw_parsed.has_heredoc
+        || raw_parsed.has_cmd_subst
+        || raw_parsed.has_unclosed_quote
+    {
+        return false;
+    }
+    let seg = &raw_parsed.segments[0];
+    if !seg.read_redirects.is_empty() || !seg.write_redirects.is_empty() {
+        return false;
+    }
+    let mut raw_head = trimmed.split_whitespace();
+    let head_ok = raw_head.next() == Some("cc-moss")
+        && matches!(raw_head.next(), Some("interrupt" | "compact"));
+    let args_ok = seg.args.len() >= 2
+        && seg.args[0].text == "cc-moss"
+        && matches!(seg.args[1].text.as_str(), "interrupt" | "compact");
+    if !head_ok || !args_ok {
+        return false;
+    }
+    !seg.args
+        .iter()
+        .any(|a| a.has_expansion || a.text.contains('$') || a.text.contains('`'))
 }
 
 /// Strict read-only shell validator shared by [`shell_subtask`] (monotone
@@ -2674,6 +2786,14 @@ fn is_readonly_cc_moss_args(args: &[ShellArg], for_subtask: bool) -> bool {
     }
     match sub.as_str() {
         "ls" | "status" | "events" | "find" | "whoami" => true,
+        "msg" => tail
+            .iter()
+            .find(|a| !a.text.starts_with('-'))
+            .is_some_and(|a| a.text.eq_ignore_ascii_case("status")),
+        "inbox" => tail
+            .iter()
+            .find(|a| !a.text.starts_with('-'))
+            .is_some_and(|a| a.text.eq_ignore_ascii_case("list")),
         "team" => tail
             .iter()
             .find(|a| !a.text.starts_with('-'))
@@ -2953,12 +3073,19 @@ fn shell_in(
     }
 
     // No agent shell (OwnerMain or Worker, Steward or Host) may register, modify,
-    // or execute cron jobs; only read-only `moss cron list` is permitted for OwnerMain.
-    if let d @ Decision::Deny(_) =
-        check_moss_cron_mutations(&code, &all_segments, has_cmd_subst, &tokens)
-    {
-        return d;
-    }
+    // or execute cron jobs; only read-only `moss cron list` or standalone
+    // `moss cron propose` (OwnerMain only, no `--no-agent`/`--command`) is permitted.
+    let is_approved_cron_propose = match check_moss_cron_mutations(
+        command,
+        &code,
+        &all_segments,
+        has_cmd_subst,
+        &tokens,
+        worker,
+    ) {
+        Ok(approved) => approved,
+        Err(d) => return d,
+    };
 
     // No agent shell (OwnerMain or Worker, Steward or Host) may overwrite `USER.md`
     // via `moss brain curated --target user`; persona changes go exclusively through `/moss-profile`.
@@ -3072,6 +3199,23 @@ fn shell_in(
             || names_update_raw(&tokens)
         {
             return Decision::deny("channel workers cannot run cc-moss update");
+        }
+        let names_cc_moss_raw = |slice: &[String], target_sub: &str| {
+            slice.windows(2).any(|p| {
+                p[0].rsplit('/')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case("cc-moss"))
+                    && p[1].eq_ignore_ascii_case(target_sub)
+            })
+        };
+        if segments_have_cc_moss_subcmd(&all_segments, "interrupt")
+            || names_cc_moss_raw(&words, "interrupt")
+            || names_cc_moss_raw(&tokens, "interrupt")
+            || segments_have_cc_moss_subcmd(&all_segments, "compact")
+            || names_cc_moss_raw(&words, "compact")
+            || names_cc_moss_raw(&tokens, "compact")
+        {
+            return Decision::deny("channel workers cannot interrupt or compact managed sessions");
         }
         // Plane B channel workers may ONLY run read-only `cc-moss slack history ...`
         // (channel-locked inside the CLI); all other `cc-moss slack` subcommands are denied.
@@ -3233,16 +3377,22 @@ fn shell_in(
     // Track `cd` / `pushd` across segments against virtual state/home CWD and block
     // parent-dir daemon/state escapes and short-glob bypasses (`cd .. && cd daemon`,
     // `cd .. && rm -rf daemon`, `cd c?on && rm -f j*`, etc.) across ALL modes.
-    if let d @ Decision::Deny(_) = check_cd_and_protected_cwd(&code, &all_segments, home, worker) {
-        return d;
-    }
+    // Approved standalone `cc-moss moss cron propose` is a single non-cd invocation whose
+    // `--schedule` expression legitimately contains `*` / `*/5`.
+    if !is_approved_cron_propose {
+        if let d @ Decision::Deny(_) =
+            check_cd_and_protected_cwd(&code, &all_segments, home, worker)
+        {
+            return d;
+        }
 
-    // Whenever the command names daemon/cron/skills-user directories or entries,
-    // disallow short-glob bypasses (`t*`, `j*`, `*.json`) on mutating or daemon ops.
-    if let d @ Decision::Deny(_) =
-        check_short_globs_near_protected(&code, &words, &tokens, &norm_words)
-    {
-        return d;
+        // Whenever the command names daemon/cron/skills-user directories or entries,
+        // disallow short-glob bypasses (`t*`, `j*`, `*.json`) on mutating or daemon ops.
+        if let d @ Decision::Deny(_) =
+            check_short_globs_near_protected(&code, &words, &tokens, &norm_words)
+        {
+            return d;
+        }
     }
 
     // Block `sort --compress-program` execution gadgets and `jq` env dumping
@@ -3285,9 +3435,16 @@ fn shell_in(
     }
 
     // Validated standalone `cc-moss moss profile` / `cc-moss moss skill propose|patch` /
-    // `cc-moss moss evolve propose` have already passed strict zero-metacharacter verification
-    // and cannot touch `.claude/`, `.agents/`, or `<state>/daemon/`.
-    if is_approved_profile_cmd || is_approved_skill_write || is_approved_evolve_propose {
+    // `cc-moss moss evolve propose` / `cc-moss moss cron propose` / OwnerMain `interrupt|compact`
+    // have already passed strict zero-metacharacter verification and cannot touch
+    // `.claude/`, `.agents/`, or `<state>/daemon/`.
+    let is_approved_slot_ctl = !worker && is_pure_standalone_owner_slot_ctl(command);
+    if is_approved_profile_cmd
+        || is_approved_skill_write
+        || is_approved_evolve_propose
+        || is_approved_cron_propose
+        || is_approved_slot_ctl
+    {
         return Decision::Allow;
     }
 
@@ -3478,9 +3635,12 @@ fn check_cd_and_protected_cwd(
         "taint",
         "proactive-notices",
         "evolve-proposals",
+        "cron-proposals",
+        "inboxes",
     ];
     const STATE_PROTECTED_TARGETS: &[&str] = &[
         "daemon",
+        "inboxes",
         "asks",
         "ask",
         "registry.db",
@@ -3564,6 +3724,8 @@ fn check_cd_and_protected_cwd(
         "skill-overrides",
         "upgrade-ideas",
         "evolve-proposals",
+        "cron-proposals",
+        "inboxes",
         ".claude",
         ".agents",
         "heartbeat.md",
@@ -3945,6 +4107,8 @@ fn check_short_globs_near_protected(
         "skill-overrides",
         "upgrade-ideas",
         "evolve-proposals",
+        "cron-proposals",
+        "inboxes",
         "grants",
         "step-up",
         "taint",
@@ -5623,6 +5787,7 @@ fn daemon_security_name(word: &str) -> bool {
     if parts.windows(2).any(|w| {
         w[0] == ".."
             && (w[1] == "daemon"
+                || w[1] == "inboxes"
                 || w[1] == "asks"
                 || w[1] == "ask"
                 || w[1].starts_with("registry.db")
@@ -5631,6 +5796,12 @@ fn daemon_security_name(word: &str) -> bool {
                 || w[1].starts_with("audit.jsonl.")
                 || w[1].starts_with(".audit.jsonl"))
     }) {
+        return true;
+    }
+    if parts
+        .windows(2)
+        .any(|w| w[0] == "cc-moss" && w[1] == "inboxes")
+    {
         return true;
     }
     if parts
@@ -5648,6 +5819,7 @@ fn daemon_security_name(word: &str) -> bool {
                 | "user-say.txt"
                 | "consents.txt"
                 | "proactive-notices"
+                | "cron-proposals"
                 | "restart-sentinel.json"
                 | "runtime-update-notified.json"
                 | "active-brain-scope"
@@ -5680,6 +5852,7 @@ fn daemon_security_name(word: &str) -> bool {
             || p.starts_with(".slack-owner-dm-thread.json")
             || p.starts_with(".slack-backfilled-threads.json")
             || p.starts_with(".slack-pending.json")
+            || p.starts_with(".cron-proposals")
     })
 }
 
@@ -5694,6 +5867,7 @@ fn daemon_security_target(word: &str) -> bool {
                 &w[1],
                 &[
                     "daemon",
+                    "inboxes",
                     "asks",
                     "ask",
                     "registry.db",
@@ -5702,6 +5876,12 @@ fn daemon_security_target(word: &str) -> bool {
                     "audit.jsonl.1",
                 ],
             )
+    }) {
+        return true;
+    }
+    if parts.windows(2).any(|w| {
+        (w[0] == "cc-moss" || matches_protected_glob(&w[0], &["cc-moss"]))
+            && matches_protected_glob(&w[1], &["inboxes"])
     }) {
         return true;
     }
@@ -5721,6 +5901,7 @@ fn daemon_security_target(word: &str) -> bool {
                 "user-say.txt",
                 "consents.txt",
                 "proactive-notices",
+                "cron-proposals",
                 "restart-sentinel.json",
                 "runtime-update-notified.json",
                 "active-brain-scope",
@@ -9541,5 +9722,177 @@ mod tests {
             ),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn wave3_cron_propose_slot_ctl_and_protected_dirs() {
+        use crate::agent::AgentKind;
+        use crate::config::MossMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("cc-moss");
+        let moss_home = state.join("moss");
+        let worker_home = moss_home.join("workers/C0TEAM001");
+        std::fs::create_dir_all(&moss_home).unwrap();
+        std::fs::create_dir_all(&worker_home).unwrap();
+        std::fs::create_dir_all(state.join("daemon/cron-proposals")).unwrap();
+        std::fs::create_dir_all(state.join("inboxes/slot-1")).unwrap();
+
+        // 1. OwnerMain standalone `cc-moss moss cron propose` (both --after and --schedule) -> ALLOW.
+        for cmd in [
+            "cc-moss moss cron propose --name check --after 15m --prompt 'verify'",
+            "cc-moss moss cron propose --name daily --schedule '0 9 * * *' --prompt 'morning summary'",
+            "cc-moss moss cron propose --name poll --schedule '*/5 * * * *' --target-session worker-1 --prompt 'check build'",
+        ] {
+            for mode in [MossMode::Steward, MossMode::Host] {
+                assert_eq!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        mode,
+                        Some("moss"),
+                        Some(&moss_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Allow,
+                    "expected OwnerMain {mode:?} to allow `{cmd}`"
+                );
+            }
+        }
+
+        // 2. Plane B worker & read-only subtask `cc-moss moss cron propose` -> DENY.
+        for (role, home) in [("moss-worker", &worker_home), ("moss-subtask", &moss_home)] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some(role),
+                        Some(home),
+                        "Bash",
+                        &json!({ "command": "cc-moss moss cron propose --name check --after 15m --prompt 'verify'" }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected {role} to deny cron propose"
+            );
+        }
+
+        // 3. Compound metacharacters, `--command`, `--no-agent`, and `moss cron add` -> DENY.
+        for cmd in [
+            "cc-moss moss cron propose --name check --after 15m --prompt 'verify' && rm -rf /",
+            "cc-moss moss cron propose --name check --after 15m --prompt \"$(whoami)\"",
+            "cc-moss moss cron propose --name check --after 15m --command 'echo hi'",
+            "cc-moss moss cron propose --name check --after 15m --no-agent -- echo hi",
+            "cc-moss moss cron add --name check --schedule '0 9 * * *' --prompt 'verify'",
+            "cc-moss moss cron remove cron-1",
+            "cc-moss moss cron run cron-1",
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected OwnerMain to deny `{cmd}`"
+            );
+        }
+
+        // 4. Direct shell or file-write access to `cron-proposals/` or `inboxes/` -> DENY.
+        for cmd in [
+            "echo '{}' > ../daemon/cron-proposals/01JCRON.json",
+            "cat ../daemon/cron-proposals/01JCRON.json",
+            "echo '{}' > ../inboxes/slot-1/01JMSG.json",
+            "cat ../inboxes/slot-1/01JMSG.json",
+            "rm -rf ../inboxes",
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected shell guard to deny `{cmd}`"
+            );
+        }
+        for path in [
+            "../daemon/cron-proposals/01JCRON.json",
+            "../inboxes/slot-1/01JMSG.json",
+            &state
+                .join("daemon/cron-proposals/01JCRON.json")
+                .display()
+                .to_string(),
+            &state
+                .join("inboxes/slot-1/01JMSG.json")
+                .display()
+                .to_string(),
+        ] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss"),
+                        Some(&moss_home),
+                        "Write",
+                        &json!({ "file_path": path }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected Write guard to deny `{path}`"
+            );
+        }
+
+        // 5. OwnerMain standalone `interrupt`, `compact`, `msg status`, `inbox list` -> ALLOW.
+        for cmd in [
+            "cc-moss interrupt worker-1 --then 'check inbox and cron status'",
+            "cc-moss compact worker-1 --focus 'preserve test status'",
+            "cc-moss msg status 01JMSG0001 --json",
+            "cc-moss inbox list worker-1 --json",
+            "cc-moss inbox list --all",
+        ] {
+            assert_eq!(
+                decide_for_role_in(
+                    AgentKind::Claude,
+                    MossMode::Host,
+                    Some("moss"),
+                    Some(&moss_home),
+                    "Bash",
+                    &json!({ "command": cmd }),
+                ),
+                Decision::Allow,
+                "expected OwnerMain to allow `{cmd}`"
+            );
+        }
+
+        // 6. Plane B worker cannot run `cc-moss interrupt` or `cc-moss compact`.
+        for cmd in ["cc-moss interrupt worker-1", "cc-moss compact worker-1"] {
+            assert!(
+                matches!(
+                    decide_for_role_in(
+                        AgentKind::Claude,
+                        MossMode::Host,
+                        Some("moss-worker"),
+                        Some(&worker_home),
+                        "Bash",
+                        &json!({ "command": cmd }),
+                    ),
+                    Decision::Deny(_)
+                ),
+                "expected worker to deny `{cmd}`"
+            );
+        }
     }
 }

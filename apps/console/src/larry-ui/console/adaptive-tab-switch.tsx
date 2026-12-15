@@ -1,5 +1,6 @@
 // @larry-ui-source: components/console/adaptive-tab-switch.tsx
 import { RiArrowDownSLine, RiCheckLine, RiCloseLine } from '@remixicon/react'
+import { joinClass } from '../../lib/cn'
 import { Dialog, Popover, Tooltip } from 'radix-ui'
 import {
   useCallback,
@@ -117,10 +118,6 @@ const SIZE_TOKENS: Record<
     icon: 'size-4',
     count: 'px-1.5 text-[11px] leading-[18px]',
   },
-}
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
 }
 
 function useIsSmallViewport(): boolean {

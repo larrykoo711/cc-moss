@@ -214,7 +214,7 @@ public enum AskOutcome: Equatable, Sendable {
         }
         let out = String(decoding: result.stdout, as: UTF8.self)
         let line = out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        if let parsed = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)), parsed.schema <= 1 {
+        if let parsed = MossWire.decodeIfPresent(Line.self, fromUtf8: line), parsed.schema <= 1 {
             switch parsed.result {
             case "answered": return .answered
             case "not-waiting": return .notWaiting

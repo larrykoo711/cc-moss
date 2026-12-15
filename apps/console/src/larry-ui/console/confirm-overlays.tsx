@@ -1,5 +1,6 @@
 // @larry-ui-source: components/console/confirm-overlays.tsx
 import { RiAlertLine, RiCloseLine } from '@remixicon/react'
+import { joinClass } from '../../lib/cn'
 import { Dialog, Popover } from 'radix-ui'
 import {
   useEffect,
@@ -12,10 +13,6 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { isComposingKey, useComposingKeyGuard } from '../hooks/use-composed-input'
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 /**
  * Shared async confirmation runner:

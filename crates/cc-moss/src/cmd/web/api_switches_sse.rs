@@ -13,10 +13,11 @@ use moss_core::config::Config;
 use moss_core::daemon::Paths as DaemonPaths;
 use moss_core::moss::act::{append_audit, audit_path};
 use moss_core::proactive::{
-    patrol_status_path, read_patrol_status, read_workers_status, workers_status_path, CronStore,
-    PatrolStatusSnapshot, WorkersStatusSnapshot,
+    cron_proposals_dir, list_pending_cron_proposals, patrol_status_path, read_patrol_status,
+    read_workers_status, workers_status_path, CronJob, CronMode, CronStore, CronTarget,
+    CronTrigger, PatrolStatusSnapshot, WorkersStatusSnapshot,
 };
-use moss_core::registry::CHANGED_FILE;
+use moss_core::registry::{Registry, CHANGED_FILE};
 use moss_core::skills_user;
 use moss_core::slack::step_up::{step_up_dir, StepUpStore};
 use moss_core::slack::{
@@ -37,23 +38,52 @@ const MACOS_OWNED_NOTE: &str = "其余 24 项客户端、引擎与 Slack 配置�
 
 // ---------------------------------------------------------------- Exclusive 3 Switches
 
+/// Serialize a [`CronJob`] into the unified Web Console JSON contract.
+pub fn cron_job_to_json(j: &CronJob) -> Value {
+    let (trigger_kind, schedule, run_at_ms, completed_at_ms) = match j.effective_trigger() {
+        CronTrigger::Recurring { schedule } => ("recurring", schedule, None, None),
+        CronTrigger::Once {
+            run_at_ms,
+            completed_at_ms,
+        } => ("once", String::new(), Some(run_at_ms), completed_at_ms),
+    };
+    let (target_kind, target_id) = match j.effective_target() {
+        CronTarget::Slack { channel_id } => ("slack", channel_id),
+        CronTarget::Session { slot_id } => ("session", Some(slot_id)),
+    };
+    let (mode, prompt, command) = match &j.mode {
+        CronMode::Agent { prompt } => ("agent", Some(prompt.as_str()), None),
+        CronMode::NoAgent { command } => ("no_agent", None, Some(command.clone())),
+    };
+    let last_run_at = j.last_run_at_ms.map(rfc3339);
+    json!({
+        "id": j.id,
+        "name": j.name,
+        "trigger_kind": trigger_kind,
+        "schedule": schedule,
+        "run_at_ms": run_at_ms,
+        "completed_at_ms": completed_at_ms,
+        "target_kind": target_kind,
+        "target_id": target_id,
+        "mode": mode,
+        "prompt": prompt,
+        "command": command,
+        "enabled": j.enabled,
+        "silent_if_empty": j.silent_if_empty,
+        "last_run_at": last_run_at,
+        "last_run_at_ms": j.last_run_at_ms,
+        "origin_channel": j.origin_channel,
+        "origin_thread_ts": j.origin_thread_ts,
+    })
+}
+
 /// `GET /api/v1/switches`
 pub fn handle_switches_get(ctx: &WebContext) -> WebResponse {
     let home = ctx.moss_home();
     let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
     let slack_connected = read_slack_status(&ctx.state_dir).is_some_and(|s| s.connected);
     let jobs = CronStore::load(&home).unwrap_or_default();
-    let cron_jobs: Vec<Value> = jobs
-        .into_iter()
-        .map(|j| {
-            json!({
-                "id": j.id,
-                "name": j.name,
-                "schedule": j.schedule,
-                "enabled": j.enabled,
-            })
-        })
-        .collect();
+    let cron_jobs: Vec<Value> = jobs.iter().map(cron_job_to_json).collect();
 
     ctx.json_ok(json!({
         "cron_jobs": cron_jobs,
@@ -66,6 +96,509 @@ pub fn handle_switches_get(ctx: &WebContext) -> WebResponse {
             "agent_blocked": true,
         },
         "macos_owned_note": MACOS_OWNED_NOTE,
+    }))
+}
+
+// ---------------------------------------------------------------- Unified Fleet Cron CRUD & Mute-Stop
+
+#[derive(Debug, Deserialize)]
+struct CronUpsertInput {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    trigger_kind: Option<String>,
+    #[serde(default)]
+    schedule: Option<String>,
+    #[serde(default)]
+    run_at_ms: Option<i64>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    target_kind: Option<String>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    target_channel: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    silent_if_empty: Option<bool>,
+}
+
+fn build_cron_job_from_input(
+    id: String,
+    input: CronUpsertInput,
+    existing: Option<&CronJob>,
+) -> Result<CronJob, String> {
+    let now = now_ms();
+    let name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing.map(|e| e.name.clone()))
+        .ok_or_else(|| "`name` is required".to_string())?;
+
+    let has_trigger_input = input.trigger_kind.is_some()
+        || input.schedule.is_some()
+        || input.run_at_ms.is_some()
+        || input.after.is_some()
+        || input.at.is_some();
+    let (trigger, schedule_field) = if !has_trigger_input {
+        if let Some(prev) = existing {
+            let eff = prev.effective_trigger();
+            let s = match &eff {
+                CronTrigger::Recurring { schedule } => schedule.clone(),
+                CronTrigger::Once { .. } => String::new(),
+            };
+            (eff, s)
+        } else {
+            return Err("recurring cron requires `schedule` (5-field POSIX)".to_string());
+        }
+    } else {
+        let trigger_kind = input
+            .trigger_kind
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                if input.run_at_ms.is_some() || input.after.is_some() || input.at.is_some() {
+                    "once".to_string()
+                } else {
+                    "recurring".to_string()
+                }
+            });
+        match trigger_kind.as_str() {
+            "recurring" => {
+                let sched = input
+                    .schedule
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        existing.and_then(|e| match e.effective_trigger() {
+                            CronTrigger::Recurring { schedule } => Some(schedule),
+                            CronTrigger::Once { .. } => None,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        "recurring cron requires `schedule` (5-field POSIX)".to_string()
+                    })?;
+                (
+                    CronTrigger::Recurring {
+                        schedule: sched.clone(),
+                    },
+                    sched,
+                )
+            }
+            "once" => {
+                let run_at = if let Some(ms) = input.run_at_ms {
+                    ms
+                } else if let Some(ref after) = input.after {
+                    let delay = crate::cmd::proactive::parse_cron_after_ms(after)
+                        .map_err(|e| format!("{e:#}"))?;
+                    now.saturating_add(delay)
+                } else if let Some(ref at) = input.at {
+                    crate::cmd::proactive::parse_cron_at_ms(at, now)
+                        .map_err(|e| format!("{e:#}"))?
+                } else if let Some(CronTrigger::Once { run_at_ms, .. }) =
+                    existing.map(CronJob::effective_trigger)
+                {
+                    run_at_ms
+                } else {
+                    return Err(
+                        "one-shot cron requires `run_at_ms`, `after` (e.g. `15m`), or `at`"
+                            .to_string(),
+                    );
+                };
+                (
+                    CronTrigger::Once {
+                        run_at_ms: run_at,
+                        completed_at_ms: None,
+                    },
+                    String::new(),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "invalid `trigger_kind` `{other}` (expected `recurring` or `once`)"
+                ));
+            }
+        }
+    };
+
+    let has_target_input =
+        input.target_kind.is_some() || input.target_id.is_some() || input.target_channel.is_some();
+    let (target, target_channel) = if !has_target_input {
+        if let Some(prev) = existing {
+            (prev.effective_target(), prev.target_channel.clone())
+        } else {
+            (CronTarget::Slack { channel_id: None }, None)
+        }
+    } else {
+        let target_kind = input
+            .target_kind
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| match existing.map(CronJob::effective_target) {
+                Some(CronTarget::Session { .. }) => "session".to_string(),
+                _ => "slack".to_string(),
+            });
+        let raw_target_id = input
+            .target_id
+            .or(input.target_channel)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match target_kind.as_str() {
+            "slack" => (
+                CronTarget::Slack {
+                    channel_id: raw_target_id.clone(),
+                },
+                raw_target_id,
+            ),
+            "session" => {
+                let slot_id = raw_target_id.ok_or_else(|| {
+                    "session-targeted cron requires `target_id` (`moss` or `<slot_id>`)".to_string()
+                })?;
+                (CronTarget::Session { slot_id }, None)
+            }
+            other => {
+                return Err(format!(
+                    "invalid `target_kind` `{other}` (expected `slack` or `session`)"
+                ));
+            }
+        }
+    };
+
+    let has_mode_input = input.mode.is_some() || input.prompt.is_some() || input.command.is_some();
+    let mode = if !has_mode_input {
+        if let Some(prev) = existing {
+            prev.mode.clone()
+        } else {
+            return Err("agent cron requires non-empty `prompt`".to_string());
+        }
+    } else {
+        let mode_kind = input
+            .mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                if input.command.as_ref().is_some_and(|c| !c.is_empty()) {
+                    "no_agent".to_string()
+                } else {
+                    "agent".to_string()
+                }
+            });
+        match mode_kind.as_str() {
+            "agent" => {
+                let prompt = input
+                    .prompt
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        existing.and_then(|e| match &e.mode {
+                            CronMode::Agent { prompt } => Some(prompt.clone()),
+                            CronMode::NoAgent { .. } => None,
+                        })
+                    })
+                    .ok_or_else(|| "agent cron requires non-empty `prompt`".to_string())?;
+                CronMode::Agent { prompt }
+            }
+            "no_agent" => {
+                let command = input
+                    .command
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| {
+                        existing.and_then(|e| match &e.mode {
+                            CronMode::NoAgent { command } => Some(command.clone()),
+                            CronMode::Agent { .. } => None,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        "no_agent cron requires non-empty `command` argv array".to_string()
+                    })?;
+                CronMode::NoAgent { command }
+            }
+            other => {
+                return Err(format!(
+                    "invalid `mode` `{other}` (expected `agent` or `no_agent`)"
+                ));
+            }
+        }
+    };
+
+    let job = CronJob {
+        id,
+        name,
+        schedule: schedule_field,
+        enabled: input
+            .enabled
+            .unwrap_or_else(|| existing.is_none_or(|e| e.enabled)),
+        mode,
+        target_channel,
+        silent_if_empty: input
+            .silent_if_empty
+            .unwrap_or_else(|| existing.is_none_or(|e| e.silent_if_empty)),
+        last_run_slot: existing.and_then(|e| e.last_run_slot),
+        last_run_at_ms: existing.and_then(|e| e.last_run_at_ms),
+        last_output_hash: existing.and_then(|e| e.last_output_hash.clone()),
+        trigger: Some(trigger),
+        target: Some(target),
+        origin_channel: existing.and_then(|e| e.origin_channel.clone()),
+        origin_thread_ts: existing.and_then(|e| e.origin_thread_ts.clone()),
+    };
+    job.validate().map_err(|e| format!("{e:#}"))?;
+    Ok(job)
+}
+
+/// `GET /api/v1/cron`
+pub fn handle_cron_list(ctx: &WebContext) -> WebResponse {
+    let home = ctx.moss_home();
+    let jobs = CronStore::load(&home).unwrap_or_default();
+    let cron_jobs: Vec<Value> = jobs.iter().map(cron_job_to_json).collect();
+    let pending_proposals = list_pending_cron_proposals(&ctx.state_dir).unwrap_or_default();
+    ctx.json_ok(json!({
+        "jobs": cron_jobs,
+        "cron_jobs": cron_jobs,
+        "pending_proposals": pending_proposals,
+    }))
+}
+
+/// `POST /api/v1/cron`
+pub fn handle_cron_create(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: CronUpsertInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ctx.json_error(400, "invalid_json", &format!("invalid request body: {e}"));
+        }
+    };
+    let id = format!(
+        "cron-{}",
+        moss_core::registry::generate_slot_id().to_lowercase()
+    );
+    let job = match build_cron_job_from_input(id, input, None) {
+        Ok(j) => j,
+        Err(msg) => return ctx.json_error(400, "invalid_cron_job", &msg),
+    };
+    let home = ctx.moss_home();
+    if let Err(e) = CronStore::mutate_locked(&home, |jobs| {
+        jobs.push(job.clone());
+        Ok(())
+    }) {
+        return ctx.json_error(400, "cron_create_failed", &format!("{e:#}"));
+    }
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "cron_create",
+        "args": [job.id, job.name],
+        "outcome": "done",
+        "message": format!("Owner 在控制台新建了定时任务 `{}`（{}）", job.name, job.id),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "job": cron_job_to_json(&job),
+    }))
+}
+
+/// `PUT /api/v1/cron/:id`
+pub fn handle_cron_update(ctx: &WebContext, id: &str, body: &[u8]) -> WebResponse {
+    let input: CronUpsertInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ctx.json_error(400, "invalid_json", &format!("invalid request body: {e}"));
+        }
+    };
+    let target_id = id.trim().to_string();
+    if target_id.is_empty() {
+        return ctx.json_error(400, "invalid_id", "cron job id is required");
+    }
+    let home = ctx.moss_home();
+    let mut not_found = false;
+    let res = CronStore::mutate_locked(&home, |jobs| {
+        let Some(pos) = jobs.iter().position(|j| j.id == target_id) else {
+            not_found = true;
+            anyhow::bail!("cron job `{target_id}` not found");
+        };
+        let updated = build_cron_job_from_input(target_id.clone(), input, Some(&jobs[pos]))
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        jobs[pos] = updated.clone();
+        Ok(updated)
+    });
+    let job = match res {
+        Ok(j) => j,
+        Err(e) => {
+            let status = if not_found { 404 } else { 400 };
+            return ctx.json_error(status, "cron_update_failed", &format!("{e:#}"));
+        }
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "cron_update",
+        "args": [job.id, job.name],
+        "outcome": "done",
+        "message": format!("Owner 在控制台编辑了定时任务 `{}`（{}）", job.name, job.id),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "job": cron_job_to_json(&job),
+    }))
+}
+
+/// `DELETE /api/v1/cron/:id`
+pub fn handle_cron_delete(ctx: &WebContext, id: &str) -> WebResponse {
+    let target_id = id.trim().to_string();
+    if target_id.is_empty() {
+        return ctx.json_error(400, "invalid_id", "cron job id is required");
+    }
+    let home = ctx.moss_home();
+    let mut not_found = false;
+    let res = CronStore::mutate_locked(&home, |jobs| {
+        let Some(pos) = jobs.iter().position(|j| j.id == target_id) else {
+            not_found = true;
+            anyhow::bail!("cron job `{target_id}` not found");
+        };
+        Ok(jobs.remove(pos))
+    });
+    let removed = match res {
+        Ok(j) => j,
+        Err(e) => {
+            let status = if not_found { 404 } else { 400 };
+            return ctx.json_error(status, "cron_delete_failed", &format!("{e:#}"));
+        }
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "cron_delete",
+        "args": [removed.id, removed.name],
+        "outcome": "done",
+        "message": format!("Owner 在控制台删除了定时任务 `{}`（{}）", removed.name, removed.id),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "deleted": true,
+        "id": removed.id,
+    }))
+}
+
+/// `POST /api/v1/cron/:id/run`
+pub fn handle_cron_run(ctx: &WebContext, id: &str) -> WebResponse {
+    let target_id = id.trim().to_string();
+    if target_id.is_empty() {
+        return ctx.json_error(400, "invalid_id", "cron job id is required");
+    }
+    let home = ctx.moss_home();
+    let jobs = CronStore::load(&home).unwrap_or_default();
+    let Some(job) = jobs.into_iter().find(|j| j.id == target_id) else {
+        return ctx.json_error(
+            404,
+            "not_found",
+            &format!("cron job `{target_id}` not found"),
+        );
+    };
+
+    let state = ctx.state_dir.clone();
+    let cfg_path = ctx.cfg_path.clone();
+    let run_id = job.id.clone();
+    let _ = std::thread::Builder::new()
+        .name("moss-web-cron-run".into())
+        .spawn(move || {
+            let _ = crate::cmd::proactive::trigger_cron_job_now(&state, &cfg_path, &run_id);
+        });
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "cron_run",
+        "args": [job.id, job.name],
+        "outcome": "done",
+        "message": format!("Owner 在控制台手动触发了定时任务 `{}`（{}）", job.name, job.id),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "queued": true,
+        "id": job.id,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MuteStopInput {
+    muted: bool,
+}
+
+/// `POST /api/v1/team/member/:slot_id/mute-stop` (Owner Decision D3 per-slot mute toggle).
+pub fn handle_team_member_mute_stop(ctx: &WebContext, slot_id: &str, body: &[u8]) -> WebResponse {
+    let input: MuteStopInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return ctx.json_error(400, "invalid_json", &format!("invalid request body: {e}"));
+        }
+    };
+    let clean_slot_id = slot_id.trim();
+    if clean_slot_id.is_empty() {
+        return ctx.json_error(400, "invalid_slot_id", "slot_id is required");
+    }
+    let db_path = ctx.state_dir.join("registry.db");
+    let registry = match Registry::open(&db_path) {
+        Ok(r) => r,
+        Err(e) => return ctx.json_error(500, "registry_error", &format!("{e:#}")),
+    };
+    let slots = registry.slots().unwrap_or_default();
+    if !slots.iter().any(|s| s.slot_id == clean_slot_id) {
+        return ctx.json_error(
+            404,
+            "not_found",
+            &format!("session `{clean_slot_id}` not found"),
+        );
+    }
+    if let Err(e) = registry.set_stop_notify_muted(clean_slot_id, input.muted) {
+        return ctx.json_error(500, "update_failed", &format!("{e:#}"));
+    }
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "team.mute_stop",
+        "args": [clean_slot_id, input.muted],
+        "outcome": "done",
+        "message": format!(
+            "Owner 将会话 {clean_slot_id} 的 Stop 完成通知设为{}",
+            if input.muted { "静音" } else { "开启" }
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "slot_id": clean_slot_id,
+        "stop_notify_muted": input.muted,
     }))
 }
 
@@ -535,6 +1068,7 @@ fn sse_watch_paths(state_dir: &Path, moss_home: &Path, cfg_path: &Path) -> Vec<P
         slack_status_path(state_dir),
         step_up_dir(state_dir),
         ask_dir(state_dir),
+        cron_proposals_dir(state_dir),
         moss_home.join("cron"),
         moss_home.join("cron/jobs.json"),
         moss_home.join("todos"),
@@ -564,8 +1098,12 @@ fn pending_summary(state_dir: &Path, moss_home: &Path) -> PendingSummary {
         .min();
     let open_asks = AskStore::new(state_dir).open(now);
     let pending_proposals = skills_user::list_pending_proposals(moss_home).unwrap_or_default();
+    let pending_cron_proposals = list_pending_cron_proposals(state_dir).unwrap_or_default();
     PendingSummary {
-        slack_pending_total: step_ups.len() + open_asks.len() + pending_proposals.len(),
+        slack_pending_total: step_ups.len()
+            + open_asks.len()
+            + pending_proposals.len()
+            + pending_cron_proposals.len(),
         earliest_step_up_sec,
     }
 }
@@ -614,7 +1152,7 @@ impl SemanticSnapshotCache {
 
 #[derive(PartialEq, Eq)]
 struct StateFingerprint {
-    step_up_sig: (DirSig, DirSig, DirSig, usize, bool),
+    step_up_sig: (DirSig, DirSig, DirSig, DirSig, usize, bool),
     switches_sig: (FileSig, FileSig),
     todos_sig: FileSig,
     audit_sig: FileSig,
@@ -637,6 +1175,7 @@ fn compute_state_fingerprint(
             dir_sig(&step_up_dir(state_dir)),
             dir_sig(&ask_dir(state_dir)),
             dir_sig(&skills_user::proposals_dir(moss_home)),
+            dir_sig(&cron_proposals_dir(state_dir)),
             pending.slack_pending_total,
             pending.earliest_step_up_sec.is_some(),
         ),
@@ -777,6 +1316,10 @@ mod tests {
                 last_run_slot: None,
                 last_run_at_ms: None,
                 last_output_hash: None,
+                trigger: None,
+                target: None,
+                origin_channel: None,
+                origin_thread_ts: None,
             }],
         )
         .unwrap();
@@ -880,5 +1423,111 @@ mod tests {
             "SSE thread did not stop promptly: {:?}",
             stop_started.elapsed()
         );
+    }
+
+    #[test]
+    fn web_cron_crud_and_team_mute_stop_handlers_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&cfg, "[moss]\nenabled = true\nmode = \"host\"\n").unwrap();
+
+        let daemon_stop = Arc::new(AtomicBool::new(false));
+        let web_stop = Arc::new(AtomicBool::new(false));
+        let ctx = WebContext {
+            state_dir: state.clone(),
+            cfg_path: cfg.clone(),
+            port: 39999,
+            auth: std::sync::Mutex::new(super::super::auth::AuthState::new("test-token".into())),
+            auth_epoch: std::sync::atomic::AtomicU64::new(0),
+            web_stop,
+            daemon_stop,
+            sse_active: Arc::new(AtomicUsize::new(0)),
+            sse_workers: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // 1. POST /api/v1/cron (Once + Session)
+        let create_body = serde_json::to_vec(&json!({
+            "name": "Recheck deploy",
+            "trigger_kind": "once",
+            "after": "15m",
+            "target_kind": "session",
+            "target_id": "moss",
+            "mode": "agent",
+            "prompt": "Verify production health",
+        }))
+        .unwrap();
+        let created = handle_cron_create(&ctx, &create_body);
+        assert_eq!(created.status, 200);
+        let created_json: Value = serde_json::from_slice(&created.body).unwrap();
+        assert_eq!(created_json["ok"], true);
+        let job_id = created_json["job"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_json["job"]["trigger_kind"], "once");
+        assert_eq!(created_json["job"]["target_kind"], "session");
+        assert_eq!(created_json["job"]["target_id"], "moss");
+        assert_eq!(created_json["job"]["mode"], "agent");
+
+        // 2. PUT /api/v1/cron/:id (convert to Recurring + Slack)
+        let update_body = serde_json::to_vec(&json!({
+            "name": "Daily standup",
+            "trigger_kind": "recurring",
+            "schedule": "0 9 * * 1-5",
+            "target_kind": "slack",
+            "target_id": "C0TEAM001",
+            "mode": "agent",
+            "prompt": "Post standup summary",
+            "enabled": true,
+        }))
+        .unwrap();
+        let updated = handle_cron_update(&ctx, &job_id, &update_body);
+        assert_eq!(updated.status, 200);
+        let updated_json: Value = serde_json::from_slice(&updated.body).unwrap();
+        assert_eq!(updated_json["job"]["trigger_kind"], "recurring");
+        assert_eq!(updated_json["job"]["schedule"], "0 9 * * 1-5");
+        assert_eq!(updated_json["job"]["target_kind"], "slack");
+        assert_eq!(updated_json["job"]["target_id"], "C0TEAM001");
+
+        // 3. GET /api/v1/switches reflects full rich schema.
+        let sw = handle_switches_get(&ctx);
+        assert_eq!(sw.status, 200);
+        let sw_json: Value = serde_json::from_slice(&sw.body).unwrap();
+        assert_eq!(sw_json["cron_jobs"][0]["trigger_kind"], "recurring");
+        assert_eq!(sw_json["cron_jobs"][0]["mode"], "agent");
+
+        // 4. DELETE /api/v1/cron/:id
+        let del = handle_cron_delete(&ctx, &job_id);
+        assert_eq!(del.status, 200);
+        let del_json: Value = serde_json::from_slice(&del.body).unwrap();
+        assert_eq!(del_json["deleted"], true);
+        assert!(CronStore::load(&ctx.moss_home()).unwrap().is_empty());
+
+        // 5. POST /api/v1/team/member/:slot_id/mute-stop
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+        reg.apply(
+            &moss_core::event::Event::Start {
+                source: moss_core::event::StartSource::Startup,
+                session_id: "sess-mute-1".into(),
+                cwd: "/tmp/work".into(),
+                title: Some("worker-mute".into()),
+                transcript_path: None,
+            },
+            &moss_core::event::Context {
+                pid: None,
+                pid_start: None,
+                tmux: None,
+                launch_args: None,
+                provider: None,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        let slot_id = reg.slots().unwrap()[0].slot_id.clone();
+        let mute_resp = handle_team_member_mute_stop(&ctx, &slot_id, br#"{"muted":true}"#);
+        assert_eq!(mute_resp.status, 200);
+        let mute_json: Value = serde_json::from_slice(&mute_resp.body).unwrap();
+        assert_eq!(mute_json["ok"], true);
+        assert_eq!(mute_json["stop_notify_muted"], true);
+        assert!(reg.slots().unwrap()[0].stop_notify_muted);
     }
 }

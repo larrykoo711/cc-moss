@@ -19,6 +19,7 @@ import {
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useRef, useState, type ReactNode } from 'react'
+import { formatClockTime } from '../lib/format'
 import type { MossSseStatus, OverviewResponse, SignalHealth } from '../lib/types'
 import { MossTooltip, StatusPill, type StatusPillTone } from './larry-ui'
 
@@ -46,10 +47,7 @@ const SSE_META: Record<
 }
 
 function formatClock(iso?: string): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  return formatClockTime(iso, { seconds: false, emptyFallback: '—' })
 }
 
 function stationMiniIcon(id: string): ReactNode {

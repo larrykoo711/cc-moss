@@ -792,6 +792,10 @@ fn switches_rejects_macos_owned_keys_and_rotates_token() {
             last_run_slot: None,
             last_run_at_ms: None,
             last_output_hash: None,
+            trigger: None,
+            target: None,
+            origin_channel: None,
+            origin_thread_ts: None,
         }],
     )
     .unwrap();
@@ -1901,6 +1905,10 @@ fn sse_unified_pending_total_and_no_idle_snapshot_storm() {
             last_run_slot: None,
             last_run_at_ms: None,
             last_output_hash: None,
+            trigger: None,
+            target: None,
+            origin_channel: None,
+            origin_thread_ts: None,
         }],
     )
     .unwrap();

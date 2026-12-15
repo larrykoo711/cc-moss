@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
+import { joinClass } from '../../lib/cn'
 import {
   resolveLinearBeamStyle,
   toCssLength,
@@ -22,10 +23,6 @@ export interface NavProgressProps {
   color?: BorderBeamColor
   height?: number | string
   className?: string
-}
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
 }
 
 export function NavProgress({

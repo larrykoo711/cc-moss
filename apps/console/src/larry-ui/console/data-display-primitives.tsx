@@ -1,4 +1,5 @@
 // @larry-ui-source: components/console/data-display-primitives.tsx
+import { joinClass } from '../../lib/cn'
 import {
   RiCloseLine,
   RiExternalLinkLine,
@@ -102,10 +103,6 @@ export const HOVER_INSPECT_BUTTON_CLASS =
 /** Shared tactile card hover elevation class for interactive metric & health cards. */
 export const INTERACTIVE_CARD_HOVER_CLASS =
   'transition-[background-color,border-color,color,box-shadow,opacity,transform] duration-150 hover:border-foreground/30 hover:bg-muted/20 hover:shadow-sm'
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 /**
  * Compute adaptive bar width and category gap based on bucket count `n`

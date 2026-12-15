@@ -1,3 +1,4 @@
+import { joinClass } from '../../lib/cn'
 import {
   RiArrowDownSLine,
   RiCheckLine,
@@ -31,10 +32,6 @@ import {
   type SearchQuickBadge,
   type SearchScopeDef,
 } from './search-model'
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 export type SearchTriggerSurface = 'card' | 'track'
 export type SearchTriggerSize = SearchControlSize

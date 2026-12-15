@@ -3,7 +3,6 @@ import {
   RiAttachment2,
   RiBarChartHorizontalLine,
   RiCloseLine,
-  RiEditLine,
   RiFilter3Line,
   RiFlagLine,
   RiFolderReceivedLine,
@@ -12,38 +11,23 @@ import {
   RiLayoutGridLine,
   RiLayoutRowLine,
   RiRefreshLine,
-  RiSendPlane2Line,
-  RiSparkling2Line,
 } from '@remixicon/react'
-import { Dialog as DialogPrimitive, Popover as PopoverPrimitive } from 'radix-ui'
+import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import {
-  Bar,
-  BarChart,
-  ResponsiveContainer,
-  Tooltip as RechartsTooltip,
-  XAxis,
-  YAxis,
-  type RectangleProps,
-} from 'recharts'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
-import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
-  BoardRechartsTooltip,
-  CHART_PALETTE_SEQUENCE,
-  CHART_TOOLTIP_MOTION,
   FacetedFilter,
   MossTooltip,
-  SpotlightBarShape,
   SwapStage,
-  useComposingKeyGuard,
   useDashboardRefresh,
   type AdaptiveTabItem,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { formatBytes } from '../../lib/format'
+import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
 import type {
   DeliverableItem,
@@ -53,11 +37,13 @@ import type {
   TodoPriority,
   TodoStep,
 } from '../../lib/types'
-import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { useActionCooldown } from '../../lib/useActionCooldown'
+import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
+import { FleetDeliveryVisualStrip } from './FleetDeliveryVisualStrip'
 import { InboxPanel } from './InboxPanel'
 import { KanbanBoard, TODO_COLUMN_LABEL } from './KanbanBoard'
 import { OutboxGallery } from './OutboxGallery'
+import { TodoCreateModal, type CreateModalMode } from './TodoCreateModal'
 import { TodoDetailSheet } from './TodoDetailSheet'
 
 export type TodosSubView = 'kanban' | 'gallery' | 'inbox'
@@ -76,293 +62,8 @@ const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority
   { value: 'P2', label: 'P2 常规', dotColor: 'var(--subtle)' },
 ]
 
-const PRIORITY_QUICK_OPTIONS: readonly { value: TodoPriority; label: string }[] = [
-  { value: 'P0', label: 'P0 紧急' },
-  { value: 'P1', label: 'P1 重要' },
-  { value: 'P2', label: 'P2 常规' },
-]
-
-type CreateModalMode = 'moss' | 'manual'
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${bytes} B`
-}
-
 const isTodosSubView = isOneOf<TodosSubView>(['kanban', 'gallery', 'inbox'])
 const isTodoPriorityFilter = isOneOf<'ALL' | TodoPriority>(['ALL', 'P0', 'P1', 'P2'])
-
-const formatTaskCount = (v: number | string) => `${Number(v)} 项`
-
-interface StageBarDatum {
-  stage: string
-  count: number
-  color: string
-}
-
-function StageSpotlightBarShape(
-  props: RectangleProps & {
-    hoveredIndex: number | null
-    index?: number
-    payload?: StageBarDatum
-  },
-) {
-  const { payload, ...rest } = props
-  const barColor = payload?.color ?? CHART_PALETTE_SEQUENCE[0]
-  return <SpotlightBarShape {...rest} color={barColor} maxRadius={5} />
-}
-
-function FleetDeliveryVisualStrip({
-  todos,
-  priorityFilter,
-  onSelectPriority,
-  onCollapse,
-}: Readonly<{
-  todos: readonly TodoItem[]
-  priorityFilter: 'ALL' | TodoPriority
-  onSelectPriority: (next: 'ALL' | TodoPriority) => void
-  onCollapse: () => void
-}>) {
-  const [hoveredStageIdx, setHoveredStageIdx] = useState<number | null>(null)
-
-  const stats = useMemo(() => {
-    const colCounts: Record<TodoColumn, number> = {
-      backlog: 0,
-      doing: 0,
-      review: 0,
-      done: 0,
-    }
-    const prioCounts: Record<TodoPriority, number> = { P0: 0, P1: 0, P2: 0 }
-    let totalSteps = 0
-    let doneSteps = 0
-    let withArtifacts = 0
-
-    for (const todo of todos) {
-      colCounts[todo.column] += 1
-      prioCounts[todo.priority] += 1
-      totalSteps += todo.steps.length
-      doneSteps += todo.steps.filter((s) => s.done).length
-      if (todo.artifact_paths.length > 0) withArtifacts += 1
-    }
-
-    const stageData: StageBarDatum[] = [
-      { stage: TODO_COLUMN_LABEL.backlog, count: colCounts.backlog, color: CHART_PALETTE_SEQUENCE[0] },
-      { stage: TODO_COLUMN_LABEL.doing, count: colCounts.doing, color: CHART_PALETTE_SEQUENCE[5] },
-      { stage: TODO_COLUMN_LABEL.review, count: colCounts.review, color: CHART_PALETTE_SEQUENCE[9] },
-      { stage: TODO_COLUMN_LABEL.done, count: colCounts.done, color: CHART_PALETTE_SEQUENCE[1] },
-    ]
-
-    const stepPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0
-    return {
-      stageData,
-      prioCounts,
-      totalSteps,
-      doneSteps,
-      stepPct,
-      withArtifacts,
-      activeCount: todos.length - colCounts.done,
-    }
-  }, [todos])
-
-  const ringSize = 44
-  const ringStroke = 4.5
-  const ringRadius = (ringSize - ringStroke) / 2
-  const ringCircumference = 2 * Math.PI * ringRadius
-  const ringOffset = ringCircumference * (1 - stats.stepPct / 100)
-
-  return (
-    <div
-      data-slot="fleet-delivery-strip"
-      className="relative grid shrink-0 grid-cols-1 gap-2.5 rounded-[var(--r-card)] border border-border bg-card px-3.5 py-2.5 shadow-[var(--shadow-card)] lg:grid-cols-[1.35fr_1fr_1fr]"
-    >
-      {/* Stage Distribution Bar Chart */}
-      <div className="flex min-w-0 items-center gap-3 lg:border-r lg:border-border/80 lg:pr-3">
-        <div className="shrink-0 space-y-0.5">
-          <div className="text-[11px] font-semibold text-muted-foreground">阶段分布</div>
-          <div className="font-mono text-base font-bold text-foreground tabular-nums">
-            {todos.length}
-            <span className="ml-1 text-[11px] font-normal text-muted-foreground">项</span>
-          </div>
-          <div className="font-mono text-[10.5px] text-subtle tabular-nums">
-            活跃 {stats.activeCount}
-          </div>
-        </div>
-
-        <div className="h-[62px] min-w-0 flex-1 [&_.recharts-bar-rectangle]:cursor-pointer [&_.recharts-layer]:outline-none [&_.recharts-surface]:outline-none [&_.recharts-wrapper]:outline-none [&_svg:focus:not(:focus-visible)]:outline-none">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart
-              data={stats.stageData}
-              margin={{ top: 4, right: 6, left: 6, bottom: 0 }}
-              barCategoryGap="24%"
-              onMouseMove={(state) => {
-                const raw = state?.activeTooltipIndex
-                const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN
-                setHoveredStageIdx(Number.isInteger(parsed) && parsed >= 0 ? parsed : null)
-              }}
-              onMouseLeave={() => setHoveredStageIdx(null)}
-            >
-              <XAxis
-                dataKey="stage"
-                axisLine={false}
-                tickLine={false}
-                tick={{ fontSize: 10.5, fill: 'var(--muted-foreground)' }}
-                height={18}
-              />
-              <YAxis hide allowDecimals={false} />
-              <RechartsTooltip
-                cursor={false}
-                offset={14}
-                {...CHART_TOOLTIP_MOTION}
-                content={<BoardRechartsTooltip formatValue={formatTaskCount} />}
-              />
-              <Bar
-                dataKey="count"
-                name="任务数"
-                fill={CHART_PALETTE_SEQUENCE[0]}
-                isAnimationActive={false}
-                shape={<StageSpotlightBarShape hoveredIndex={hoveredStageIdx} />}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      {/* Priority Breakdown & Quick Filter */}
-      <div className="flex min-w-0 flex-col justify-center gap-2 lg:border-r lg:border-border/80 lg:pr-3">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="font-semibold text-muted-foreground">优先级配比</span>
-          <span className="font-mono text-[10.5px] text-subtle">点击筛选</span>
-        </div>
-
-        <div className="flex h-2 w-full overflow-hidden rounded-full bg-surface-stage">
-          {(
-            [
-              ['P0', CHART_PALETTE_SEQUENCE[2]],
-              ['P1', CHART_PALETTE_SEQUENCE[5]],
-              ['P2', CHART_PALETTE_SEQUENCE[0]],
-            ] as const
-          ).map(([prio, color]) => {
-            const count = stats.prioCounts[prio]
-            if (count <= 0 || todos.length <= 0) return null
-            return (
-              <div
-                key={prio}
-                style={{
-                  width: `${(count / todos.length) * 100}%`,
-                  backgroundColor: color,
-                }}
-                className="h-full border-r border-card/80 last:border-r-0"
-              />
-            )
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              ['P0', '紧急', CHART_PALETTE_SEQUENCE[2]],
-              ['P1', '重要', CHART_PALETTE_SEQUENCE[5]],
-              ['P2', '常规', CHART_PALETTE_SEQUENCE[0]],
-            ] as const
-          ).map(([prio, label, color]) => {
-            const active = priorityFilter === prio
-            return (
-              <button
-                key={prio}
-                type="button"
-                onClick={() => onSelectPriority(active ? 'ALL' : prio)}
-                className={[
-                  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border px-2 text-[11px] font-medium transition-colors',
-                  active
-                    ? 'border-primary-border bg-primary-soft font-semibold text-primary-ink'
-                    : 'border-border bg-surface-stage/60 text-muted-foreground hover:border-border-control hover:text-foreground',
-                ].join(' ')}
-              >
-                <span
-                  aria-hidden="true"
-                  className="size-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: color }}
-                />
-                <span>
-                  {prio} {label}
-                </span>
-                <span className="font-mono font-semibold tabular-nums">
-                  {stats.prioCounts[prio]}
-                </span>
-              </button>
-            )
-          })}
-        </div>
-      </div>
-
-      {/* Subtask Completion Rate + Strip Collapse */}
-      <div className="flex min-w-0 items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="relative size-11 shrink-0">
-            <svg
-              width={ringSize}
-              height={ringSize}
-              viewBox={`0 0 ${ringSize} ${ringSize}`}
-              role="img"
-              aria-label={
-                stats.totalSteps > 0 ? `全部子步骤完成率 ${stats.stepPct}%` : '暂无子步骤'
-              }
-              className="block -rotate-90"
-            >
-              <circle
-                cx={ringSize / 2}
-                cy={ringSize / 2}
-                r={ringRadius}
-                fill="none"
-                stroke="var(--surface-stage)"
-                strokeWidth={ringStroke}
-              />
-              <circle
-                cx={ringSize / 2}
-                cy={ringSize / 2}
-                r={ringRadius}
-                fill="none"
-                stroke={stats.stepPct >= 100 ? 'var(--moss)' : CHART_PALETTE_SEQUENCE[1]}
-                strokeWidth={ringStroke}
-                strokeLinecap="round"
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={ringOffset}
-                className="transition-[stroke-dashoffset] duration-300"
-              />
-            </svg>
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className="font-mono text-[10.5px] font-bold text-foreground tabular-nums">
-                {stats.totalSteps > 0 ? `${stats.stepPct}%` : '—'}
-              </span>
-            </div>
-          </div>
-
-          <div className="min-w-0 space-y-0.5">
-            <div className="text-[11px] font-semibold text-muted-foreground">子步骤完成率</div>
-            <div className="font-mono text-xs font-semibold text-foreground tabular-nums">
-              {stats.totalSteps > 0 ? `${stats.doneSteps} / ${stats.totalSteps} 步` : '暂无拆解步骤'}
-            </div>
-            <div className="text-[10.5px] text-subtle">
-              含交付成品 <span className="font-mono font-semibold text-foreground tabular-nums">{stats.withArtifacts}</span> 项
-            </div>
-          </div>
-        </div>
-
-        <MossTooltip side="left" content="收起交付概览条，释放看板空间">
-          <button
-            type="button"
-            aria-label="收起交付概览条"
-            onClick={onCollapse}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-surface-stage hover:text-foreground"
-          >
-            <RiCloseLine className="size-3.5" aria-hidden="true" />
-          </button>
-        </MossTooltip>
-      </div>
-    </div>
-  )
-}
 
 export function TodosPage({
   botName = 'Moss',
@@ -415,9 +116,6 @@ export function TodosPage({
   const [title, setTitle] = useState('')
   const [priority, setPriority] = useState<TodoPriority>('P1')
   const [creating, setCreating] = useState(false)
-  const modalInputRef = useRef<HTMLTextAreaElement | null>(null)
-  const manualTitleRef = useRef<HTMLInputElement | null>(null)
-  const ime = useComposingKeyGuard()
 
   const setSubView = useCallback(
     (next: TodosSubView) => {
@@ -758,14 +456,6 @@ export function TodosPage({
       flushDeferredRefresh()
     }
   }
-
-  const createModeTabs = useMemo<readonly AdaptiveTabItem<CreateModalMode>[]>(
-    () => [
-      { value: 'moss', label: `交给 ${botName} 编排`, icon: RiSparkling2Line },
-      { value: 'manual', label: '手动记一条', icon: RiEditLine },
-    ],
-    [botName],
-  )
 
   const tabs: readonly AdaptiveTabItem<TodosSubView>[] = useMemo(
     () => [
@@ -1201,195 +891,23 @@ export function TodosPage({
       />
 
       {/* Minimal Centered Task Dispatch Modal (Agent-first + lightweight manual toggle) */}
-      <DialogPrimitive.Root open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay
-            data-slot="todo-create-overlay"
-            className="larry-overlay-backdrop fixed inset-0 z-50 bg-[var(--mask-bg)] backdrop-blur-[4px]"
-          />
-          <DialogPrimitive.Content
-            tabIndex={-1}
-            data-slot="todo-create-modal"
-            onOpenAutoFocus={(e) => {
-              e.preventDefault()
-              if (createMode === 'moss') {
-                modalInputRef.current?.focus({ preventScroll: true })
-              } else {
-                manualTitleRef.current?.focus({ preventScroll: true })
-              }
-            }}
-            className="fixed top-1/2 left-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-[var(--r-panel)] border border-border bg-card text-foreground shadow-[var(--shadow-md)] outline-none"
-          >
-            {/* Header */}
-            <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
-              <div className="flex min-w-0 items-center gap-2">
-                <AdaptiveTabSwitch
-                  size="sm"
-                  variant="segmented"
-                  collapseStrategy="never"
-                  label="任务创建模式"
-                  items={createModeTabs}
-                  value={createMode}
-                  onChange={(next) => {
-                    setCreateMode(next)
-                    window.setTimeout(() => {
-                      if (next === 'moss') {
-                        modalInputRef.current?.focus({ preventScroll: true })
-                      } else {
-                        manualTitleRef.current?.focus({ preventScroll: true })
-                      }
-                    }, 0)
-                  }}
-                  className="w-fit"
-                />
-                <DialogPrimitive.Title className="sr-only">
-                  {createMode === 'moss' ? `交给 ${botName} 编排任务` : '手动记一条任务'}
-                </DialogPrimitive.Title>
-                <DialogPrimitive.Description className="sr-only">
-                  输入一句话需求交给 {botName} 自动拆解编排，或切换手动记录标题。
-                </DialogPrimitive.Description>
-              </div>
-              <DialogPrimitive.Close asChild>
-                <button
-                  type="button"
-                  aria-label="关闭弹窗"
-                  className="inline-flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
-                >
-                  <RiCloseLine className="size-4" aria-hidden="true" />
-                </button>
-              </DialogPrimitive.Close>
-            </div>
-
-            {/* Body */}
-            <form
-              id="new-todo-form"
-              onSubmit={(e) => void handleCreateSubmit(e)}
-              className="space-y-3 bg-background/60 p-4"
-            >
-              {createMode === 'moss' ? (
-                <>
-                  <label htmlFor="todo-dispatch-prompt" className="sr-only">
-                    交给 {botName} 编排的任务需求
-                  </label>
-                  <textarea
-                    ref={modalInputRef}
-                    id="todo-dispatch-prompt"
-                    rows={4}
-                    value={dispatchPrompt}
-                    onChange={(e) => setDispatchPrompt(e.target.value)}
-                    onCompositionStart={ime.onCompositionStart}
-                    onCompositionEnd={ime.onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === 'Enter' &&
-                        (e.metaKey || e.ctrlKey) &&
-                        !ime.isGuardedKey(e)
-                      ) {
-                        e.preventDefault()
-                        void handleCreateSubmit()
-                      }
-                    }}
-                    placeholder={`直接说要办什么，${botName} 会自动拆解标题、优先级、子步骤并排入看板…\n例如：排查测试节点的 Slack 同步延迟，补回归单测并给结论`}
-                    className="w-full resize-none rounded-[var(--r-control)] border border-border-control bg-input-surface px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none"
-                  />
-                  <p className="m-0 text-[11.5px] text-muted-foreground">
-                    也可以直接在 Slack 私信发消息给 {botName} 创建任务；看板会通过实时推送自动刷新。
-                  </p>
-                </>
-              ) : (
-                <div className="space-y-3">
-                  <label htmlFor="todo-title" className="sr-only">
-                    任务标题
-                  </label>
-                  <input
-                    ref={manualTitleRef}
-                    id="todo-title"
-                    type="text"
-                    required
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    onCompositionStart={ime.onCompositionStart}
-                    onCompositionEnd={ime.onCompositionEnd}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && ime.isGuardedKey(e)) {
-                        e.preventDefault()
-                      }
-                    }}
-                    placeholder="一句话任务标题，例如：补齐网关重试回归单测"
-                    className="w-full rounded-[var(--r-control)] border border-border-control bg-input-surface px-3.5 py-2.5 text-[13.5px] text-foreground shadow-[var(--shadow-sm)] placeholder:text-subtle focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 focus-visible:outline-none"
-                  />
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-xs font-medium text-muted-foreground">优先级</span>
-                    {PRIORITY_QUICK_OPTIONS.map((opt) => {
-                      const active = priority === opt.value
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => setPriority(opt.value)}
-                          className={[
-                            'inline-flex h-7 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors',
-                            active
-                              ? 'border-primary-border bg-primary-soft text-primary-ink'
-                              : 'border-border-control bg-card text-muted-foreground hover:text-foreground',
-                          ].join(' ')}
-                        >
-                          {opt.label}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Footer */}
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="hidden font-mono text-[11px] text-subtle sm:inline">
-                  {createMode === 'moss' ? `⌘↵ 发送给 ${botName}` : '↵ 回车保存 · 点卡片可补充详情'}
-                </span>
-                <div className="ml-auto flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={creating}
-                    onClick={() => setCreateOpen(false)}
-                    className="inline-flex h-8.5 cursor-pointer items-center rounded-[var(--r-control)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={
-                      creating ||
-                      (createMode === 'moss'
-                        ? !dispatchPrompt.trim() || dispatchCooldown.active
-                        : !title.trim())
-                    }
-                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-4 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {createMode === 'moss' ? (
-                      <>
-                        <RiSendPlane2Line className="size-3.5" aria-hidden="true" />
-                        <span className="font-mono tabular-nums">
-                          {creating
-                            ? '发送中…'
-                            : dispatchCooldown.active
-                              ? `已派单 ${dispatchCooldown.remainingSec}s`
-                              : `交给 ${botName} 编排`}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <RiAddLine className="size-3.5" aria-hidden="true" />
-                        <span>{creating ? '保存中…' : '记入待安排'}</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </form>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+      <TodoCreateModal
+        open={createOpen}
+        botName={botName}
+        createMode={createMode}
+        dispatchPrompt={dispatchPrompt}
+        title={title}
+        priority={priority}
+        creating={creating}
+        dispatchCooldownActive={dispatchCooldown.active}
+        dispatchCooldownSec={dispatchCooldown.remainingSec}
+        onOpenChange={setCreateOpen}
+        onModeChange={setCreateMode}
+        onDispatchPromptChange={setDispatchPrompt}
+        onTitleChange={setTitle}
+        onPriorityChange={setPriority}
+        onSubmit={handleCreateSubmit}
+      />
     </div>
   )
 }

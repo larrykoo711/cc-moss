@@ -20,9 +20,11 @@ import {
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { notify } from '../../lib/notify'
 import { MossTooltip, StatusPill } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyToClipboard, copyWithToast } from '../../lib/clipboard'
+import { formatRelativeTime } from '../../lib/format'
+import { notify } from '../../lib/notify'
 import type {
   ChannelMemberInfo,
   ChannelRolesInput,
@@ -46,21 +48,12 @@ function formatPrimaryChannel(channel: string | null | undefined): string | null
 }
 
 function formatLastSeen(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return '—'
-  const ts = Date.parse(trimmed)
-  if (Number.isNaN(ts)) return trimmed
-  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60_000))
-  if (diffMin < 1) return '刚刚'
-  if (diffMin < 60) return `${diffMin}m`
-  const diffHr = Math.round(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h`
-  const d = new Date(ts)
-  const mm = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  const hh = String(d.getHours()).padStart(2, '0')
-  const min = String(d.getMinutes()).padStart(2, '0')
-  return `${mm}-${dd} ${hh}:${min}`
+  return formatRelativeTime(raw, {
+    style: 'compact',
+    emptyFallback: '—',
+    fallbackAfterDays: 1,
+    fallbackFormat: 'timestamp',
+  })
 }
 
 function resolveChannelMember(
@@ -250,29 +243,25 @@ export function ContactsDirectoryView({
   )
 
   const handleCopyUserId = (person: ContactColleague) => {
-    if (!navigator.clipboard) return
-    void navigator.clipboard.writeText(person.uid).then(
-      () => {
-        setCopiedUid(person.uid)
-        if (copyTimerRef.current !== null && typeof window !== 'undefined') {
-          window.clearTimeout(copyTimerRef.current)
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          setCopiedUid((curr) => (curr === person.uid ? null : curr))
-        }, 1600)
-        notify.copied(`${person.name} 的 User ID`, person.uid)
-      },
-      () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
-    )
+    void copyToClipboard(person.uid).then((ok) => {
+      if (!ok) {
+        notify.error('复制失败', { description: '请检查浏览器剪贴板权限' })
+        return
+      }
+      setCopiedUid(person.uid)
+      if (copyTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedUid((curr) => (curr === person.uid ? null : curr))
+      }, 1600)
+      notify.copied(`${person.name} 的 User ID`, person.uid)
+    })
   }
 
   const handleCopyHandle = (person: ContactColleague) => {
-    if (!person.username || !navigator.clipboard) return
-    const text = `@${person.username}`
-    void navigator.clipboard.writeText(text).then(
-      () => notify.copied(text),
-      () => notify.error('复制失败', { description: '请检查浏览器剪贴板权限' }),
-    )
+    if (!person.username) return
+    void copyWithToast(`@${person.username}`, `@${person.username}`)
   }
 
   const handleOpenPrivateNotes = async (person: ContactColleague) => {

@@ -400,13 +400,75 @@ enum Command {
         #[arg(long, conflicts_with_all = ["goal", "state", "text"])]
         clear: bool,
     },
-    /// Type a message into a running session, as if you typed it in its terminal.
+    /// Send a message to a running session via its durable inbox (or immediately with `--raw-immediate`).
     Send {
-        /// Session name (Claude name, tmux name or id prefix).
-        name: String,
+        /// Target session name (Claude name, tmux name, id prefix, or `moss`).
+        target: String,
+        /// Delivery priority (`urgent` or `normal`; urgent drains first).
+        #[arg(long, default_value = "normal", value_name = "LEVEL")]
+        priority: String,
+        /// Wait up to SECS seconds for the courier to confirm delivery (default 30s if flag given without value).
+        #[arg(
+            long = "wait-delivered",
+            num_args = 0..=1,
+            default_missing_value = "30",
+            value_name = "SECS"
+        )]
+        wait_delivered: Option<u64>,
+        /// Bypass the durable inbox and type directly into the terminal immediately.
+        #[arg(long = "raw-immediate")]
+        raw_immediate: bool,
+        /// Optional sender display name override.
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
         /// What to send; several lines arrive whole.
         #[arg(last = true, required = true)]
         text: Vec<String>,
+    },
+    /// Inspect per-slot durable message delivery records.
+    Msg {
+        #[command(subcommand)]
+        action: MsgCommand,
+    },
+    /// Inspect per-slot durable message inboxes.
+    Inbox {
+        #[command(subcommand)]
+        action: InboxCommand,
+    },
+    /// Interrupt a running subordinate session (`Escape` + optional follow-up directive).
+    Interrupt {
+        /// Target session name (Claude name, tmux name, or id prefix).
+        target: String,
+        /// Optional high-priority follow-up directive queued right after the session becomes idle.
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        then: Option<String>,
+        /// Also send a single Ctrl-C if the session stays busy running a foreground shell command.
+        #[arg(long = "abort-shell")]
+        abort_shell: bool,
+        /// Maximum seconds to wait for the session to become idle (default: 8).
+        #[arg(
+            long,
+            default_value_t = cmd::interrupt::DEFAULT_INTERRUPT_TIMEOUT_SECS,
+            value_name = "SECS"
+        )]
+        timeout: u64,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger `/compact` on an idle subordinate session (with optional focus hint).
+    Compact {
+        /// Target session name (Claude name, tmux name, or id prefix).
+        target: String,
+        /// Optional compaction focus instructions appended to `/compact`.
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        focus: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
     },
     /// Move a session running outside tmux into tmux (it quits and resumes there).
     Adopt {
@@ -1084,6 +1146,33 @@ enum TodoCommand {
 }
 
 #[derive(Subcommand)]
+enum MsgCommand {
+    /// Inspect the delivery status of a per-slot inbox message by ID.
+    Status {
+        /// Message ID (ULID returned by `cc-moss send`).
+        id: String,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum InboxCommand {
+    /// List queued (or all) durable per-slot inbox messages.
+    List {
+        /// Optional target session name or slot ID; omit to list across all slots.
+        target: Option<String>,
+        /// Include delivered, expired, and failed records in addition to pending messages.
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CronCommand {
     /// List configured isolated Cron jobs from `cron/jobs.json`.
     List {
@@ -1097,8 +1186,14 @@ enum CronCommand {
         #[arg(long)]
         name: String,
         /// Standard 5-field Cron expression (`minute hour dom month dow`).
-        #[arg(long)]
-        schedule: String,
+        #[arg(long, conflicts_with_all = ["after", "at"])]
+        schedule: Option<String>,
+        /// Relative one-shot delay (e.g. `15m`, `2h`, `1h30m`).
+        #[arg(long, conflicts_with_all = ["schedule", "at"], value_name = "DUR")]
+        after: Option<String>,
+        /// Absolute one-shot fire time (RFC 3339, `YYYY-MM-DD HH:MM`, or local `HH:MM`).
+        #[arg(long, conflicts_with_all = ["schedule", "after"], value_name = "TIME")]
+        at: Option<String>,
         /// Isolated agent turn prompt (mutually exclusive with --no-agent).
         #[arg(long, allow_hyphen_values = true, conflicts_with = "no_agent")]
         prompt: Option<String>,
@@ -1106,11 +1201,53 @@ enum CronCommand {
         #[arg(long, num_args = 1.., conflicts_with = "prompt")]
         no_agent: Vec<String>,
         /// Optional target Slack channel ID (`C...`/`G...`/`D...`); defaults to home_channel_id.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "target_session")]
         channel: Option<String>,
+        /// Optional target session (`moss` or enrolled slot ID) to deliver prompt via per-slot inbox.
+        #[arg(
+            long = "target-session",
+            conflicts_with = "channel",
+            value_name = "SLOT"
+        )]
+        target_session: Option<String>,
         /// Suppress delivery when a `--no-agent` command produces empty output.
         #[arg(long)]
         silent_if_empty: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose an Agent Cron job (Host one-shot 5m..24h auto-allows; recurring/Steward creates 1-Tap Slack approval).
+    Propose {
+        /// Human-readable job name.
+        #[arg(long)]
+        name: String,
+        /// Standard 5-field Cron expression (`minute hour dom month dow`).
+        #[arg(long, conflicts_with_all = ["after", "at"])]
+        schedule: Option<String>,
+        /// Relative one-shot delay (`5m`..`24h`, e.g. `15m`, `2h`).
+        #[arg(long, conflicts_with_all = ["schedule", "at"], value_name = "DUR")]
+        after: Option<String>,
+        /// Absolute one-shot fire time (RFC 3339, `YYYY-MM-DD HH:MM`, or local `HH:MM`).
+        #[arg(long, conflicts_with_all = ["schedule", "after"], value_name = "TIME")]
+        at: Option<String>,
+        /// Optional target Slack channel ID (`C...`/`G...`/`D...`).
+        #[arg(
+            long = "target-channel",
+            conflicts_with = "target_session",
+            value_name = "CID"
+        )]
+        target_channel: Option<String>,
+        /// Optional target session (`moss` or direct subordinate slot ID).
+        #[arg(
+            long = "target-session",
+            conflicts_with = "target_channel",
+            value_name = "SLOT"
+        )]
+        target_session: Option<String>,
+        /// Isolated agent prompt (NoAgent shell commands are never proposable).
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        prompt: String,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2125,7 +2262,66 @@ fn main() -> std::process::ExitCode {
             Ok(false) => std::process::ExitCode::FAILURE,
             Err(e) => report(Err(e)),
         },
-        Command::Send { name, text } => report(cmd::send::run(&name, &text.join(" "))),
+        Command::Send {
+            target,
+            priority,
+            wait_delivered,
+            raw_immediate,
+            from,
+            json,
+            text,
+        } => {
+            let Some(parsed_priority) =
+                moss_core::slot_inbox::SlotMessagePriority::parse(&priority)
+            else {
+                let err =
+                    format!("invalid --priority `{priority}` (expected `urgent` or `normal`)");
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "invalid_priority",
+                            "message": err,
+                        })
+                    );
+                } else {
+                    eprintln!("cc-moss: {err}");
+                }
+                return std::process::ExitCode::FAILURE;
+            };
+            cmd::send::run_with_options(
+                &target,
+                &text.join(" "),
+                cmd::send::SendOptions {
+                    priority: parsed_priority,
+                    wait_delivered_secs: wait_delivered,
+                    raw_immediate,
+                    json,
+                    from_override: from,
+                },
+            )
+        }
+        Command::Msg { action } => match action {
+            MsgCommand::Status { id, json } => cmd::send::cmd_msg_status(&id, json),
+        },
+        Command::Inbox { action } => match action {
+            InboxCommand::List { target, all, json } => {
+                cmd::send::cmd_inbox_list(target.as_deref(), all, json)
+            }
+        },
+        Command::Interrupt {
+            target,
+            then,
+            abort_shell,
+            timeout,
+            json,
+        } => cmd::interrupt::run_interrupt(&target, then.as_deref(), abort_shell, timeout, json),
+        Command::Compact {
+            target,
+            focus,
+            json,
+        } => cmd::interrupt::run_compact(&target, focus.as_deref(), json),
         Command::Find { words, limit, json } => report(cmd::find::run(&words, limit, json)),
         Command::Suggest { name, json } => report(cmd::suggest::run(&name, json)),
         Command::Adopt {
@@ -2495,32 +2691,86 @@ fn main() -> std::process::ExitCode {
                     SkillCommand::Override { .. } => unreachable!(),
                 }),
             },
-            MossCommand::Cron { action } => cmd::proactive::run_cron(match action {
-                CronCommand::List { json } => cmd::proactive::CronAction::List { json },
+            MossCommand::Cron { action } => match action {
+                CronCommand::List { json } => {
+                    cmd::proactive::run_cron(cmd::proactive::CronAction::List { json })
+                }
                 CronCommand::Add {
                     name,
                     schedule,
+                    after,
+                    at,
                     prompt,
                     no_agent,
                     channel,
+                    target_session,
                     silent_if_empty,
                     json,
-                } => cmd::proactive::CronAction::Add {
+                } => {
+                    if after.is_none() && at.is_none() && target_session.is_none() {
+                        match schedule {
+                            Some(schedule) => {
+                                cmd::proactive::run_cron(cmd::proactive::CronAction::Add {
+                                    name,
+                                    schedule,
+                                    prompt,
+                                    no_agent_cmd: no_agent,
+                                    channel,
+                                    silent_if_empty,
+                                    json,
+                                })
+                            }
+                            None => Err(anyhow::anyhow!(
+                                "specify exactly one of --schedule, --after, or --at"
+                            )),
+                        }
+                    } else {
+                        run_cron_add_extended(
+                            name,
+                            schedule,
+                            after,
+                            at,
+                            prompt,
+                            no_agent,
+                            channel,
+                            target_session,
+                            silent_if_empty,
+                            json,
+                        )
+                    }
+                }
+                CronCommand::Propose {
                     name,
                     schedule,
+                    after,
+                    at,
+                    target_channel,
+                    target_session,
                     prompt,
-                    no_agent_cmd: no_agent,
-                    channel,
-                    silent_if_empty,
                     json,
-                },
-                CronCommand::Remove { id, json } => cmd::proactive::CronAction::Remove { id, json },
-                CronCommand::Enable { id, json } => cmd::proactive::CronAction::Enable { id, json },
-                CronCommand::Disable { id, json } => {
-                    cmd::proactive::CronAction::Disable { id, json }
+                } => run_cron_propose_cli(
+                    name,
+                    schedule,
+                    after,
+                    at,
+                    target_channel,
+                    target_session,
+                    prompt,
+                    json,
+                ),
+                CronCommand::Remove { id, json } => {
+                    cmd::proactive::run_cron(cmd::proactive::CronAction::Remove { id, json })
                 }
-                CronCommand::Run { id, json } => cmd::proactive::CronAction::Run { id, json },
-            }),
+                CronCommand::Enable { id, json } => {
+                    cmd::proactive::run_cron(cmd::proactive::CronAction::Enable { id, json })
+                }
+                CronCommand::Disable { id, json } => {
+                    cmd::proactive::run_cron(cmd::proactive::CronAction::Disable { id, json })
+                }
+                CronCommand::Run { id, json } => {
+                    cmd::proactive::run_cron(cmd::proactive::CronAction::Run { id, json })
+                }
+            },
             MossCommand::Patrol { action } => cmd::proactive::run_patrol(match action {
                 PatrolCommand::Status { json } => cmd::proactive::PatrolAction::Status { json },
             }),
@@ -2961,6 +3211,277 @@ fn exit(result: anyhow::Result<bool>) -> std::process::ExitCode {
     }
 }
 
+fn cron_cli_state_dir() -> std::path::PathBuf {
+    if let Some(env_state) = std::env::var_os("CC_MOSS_STATE_DIR").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(env_state);
+    }
+    moss_core::store_dir::state_dir()
+}
+
+fn is_worker_cli_context(state: &std::path::Path) -> bool {
+    if std::env::var(moss_core::moss::ROLE_ENV).ok().as_deref() == Some("moss-worker") {
+        return true;
+    }
+    if std::env::var("CC_MOSS_BRAIN_SCOPE")
+        .ok()
+        .is_some_and(|v| v.trim().starts_with("channel:"))
+    {
+        return true;
+    }
+    if std::env::var("CC_MOSS_WORKER_CHANNEL")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    let workers_dir = moss_core::moss::home_dir(state).join("workers");
+    let canon_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let canon_workers = std::fs::canonicalize(&workers_dir).unwrap_or(workers_dir);
+    canon_cwd == canon_workers || canon_cwd.starts_with(&canon_workers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cron_add_extended(
+    name: String,
+    schedule: Option<String>,
+    after: Option<String>,
+    at: Option<String>,
+    prompt: Option<String>,
+    no_agent_cmd: Vec<String>,
+    channel: Option<String>,
+    target_session: Option<String>,
+    silent_if_empty: bool,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    use anyhow::bail;
+    use moss_core::proactive::{
+        CronJob, CronMode, CronSchedule, CronStore, CronTarget, CronTrigger,
+    };
+
+    let state = cron_cli_state_dir();
+    if is_worker_cli_context(&state) {
+        bail!("Channel workers cannot run `moss cron`.");
+    }
+    if moss_core::moss::orchestrator::is_subtask_env() {
+        bail!("Read-only subtasks cannot run `moss cron`.");
+    }
+    cmd::proactive::refuse_any_agent_role(&state, "register Cron jobs")?;
+
+    let trigger_count =
+        usize::from(schedule.is_some()) + usize::from(after.is_some()) + usize::from(at.is_some());
+    if trigger_count != 1 {
+        bail!("specify exactly one of --schedule, --after, or --at");
+    }
+
+    let mode = match (prompt, no_agent_cmd.is_empty()) {
+        (Some(prompt), true) => CronMode::Agent { prompt },
+        (None, false) => CronMode::NoAgent {
+            command: no_agent_cmd,
+        },
+        (Some(_), false) => bail!("specify either --prompt or --no-agent, not both"),
+        (None, true) => bail!("must specify either --prompt or --no-agent"),
+    };
+
+    let now = moss_core::slot::now_ms();
+    let (schedule_str, trigger) = if let Some(sched) = schedule {
+        CronSchedule::parse(&sched)?;
+        let trimmed = sched.trim().to_string();
+        (
+            trimmed.clone(),
+            CronTrigger::Recurring { schedule: trimmed },
+        )
+    } else if let Some(after_raw) = after {
+        let delay = cmd::proactive::parse_cron_after_ms(&after_raw)?;
+        (
+            String::new(),
+            CronTrigger::Once {
+                run_at_ms: now.saturating_add(delay),
+                completed_at_ms: None,
+            },
+        )
+    } else {
+        let at_raw = at.as_deref().unwrap_or("");
+        let run_at_ms = cmd::proactive::parse_cron_at_ms(at_raw, now)?;
+        (
+            String::new(),
+            CronTrigger::Once {
+                run_at_ms,
+                completed_at_ms: None,
+            },
+        )
+    };
+
+    let (target_channel, target) = if let Some(slot_raw) = target_session {
+        let trimmed = slot_raw.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("--target-session cannot be empty");
+        }
+        (None, CronTarget::Session { slot_id: trimmed })
+    } else {
+        let target_channel = match channel {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim().to_string();
+                moss_core::slack::routing::validate_channel_id(&trimmed)?;
+                Some(trimmed)
+            }
+            _ => None,
+        };
+        (
+            target_channel.clone(),
+            CronTarget::Slack {
+                channel_id: target_channel,
+            },
+        )
+    };
+
+    let id_prefix = if matches!(trigger, CronTrigger::Once { .. }) {
+        "once"
+    } else {
+        "cron"
+    };
+    let job = CronJob {
+        id: format!("{id_prefix}-{}", uuid::Uuid::new_v4().simple()),
+        name: name.trim().to_string(),
+        schedule: schedule_str,
+        enabled: true,
+        mode,
+        target_channel,
+        silent_if_empty,
+        last_run_slot: None,
+        last_run_at_ms: None,
+        last_output_hash: None,
+        trigger: Some(trigger),
+        target: Some(target),
+        origin_channel: None,
+        origin_thread_ts: None,
+    };
+    job.validate()?;
+
+    let home = moss_core::moss::home_dir(&state);
+    CronStore::mutate_locked(&home, |jobs| {
+        jobs.push(job.clone());
+        Ok(())
+    })?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": 1,
+                "job": job,
+            }))?
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!("Added Cron job `{}` ({}).", job.name, job.id),
+                format!("已新增定时任务 `{}`（{}）。", job.name, job.id)
+            )
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cron_propose_cli(
+    name: String,
+    schedule: Option<String>,
+    after: Option<String>,
+    at: Option<String>,
+    target_channel: Option<String>,
+    target_session: Option<String>,
+    prompt: String,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    use anyhow::bail;
+
+    let state = cron_cli_state_dir();
+    if is_worker_cli_context(&state) {
+        bail!("Channel workers cannot propose Cron jobs.");
+    }
+    if moss_core::moss::orchestrator::is_subtask_env() {
+        bail!("Read-only subtasks cannot propose Cron jobs.");
+    }
+
+    let home = moss_core::moss::home_dir(&state);
+    let active_target = moss_core::moss::progress::read_active_target(&home);
+    let origin_channel = active_target
+        .as_ref()
+        .map(|t| t.channel_id.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let origin_thread_ts = active_target
+        .as_ref()
+        .map(|t| t.thread_ts.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let proposed_by = if std::env::var(moss_core::moss::ROLE_ENV).ok().as_deref()
+        == Some(moss_core::moss::ROLE)
+    {
+        moss_core::team::MOSS_ROOT_ID.to_string()
+    } else {
+        "owner".to_string()
+    };
+
+    let outcome = cmd::proactive::cmd_cron_propose(
+        &state,
+        &moss_core::config::config_path(),
+        cmd::proactive::CronProposeInput {
+            name,
+            schedule,
+            after,
+            at,
+            target: target_channel.or(target_session),
+            prompt,
+            proposed_by,
+            origin_channel,
+            origin_thread_ts,
+            now_ms: moss_core::slot::now_ms(),
+        },
+    )?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        match outcome {
+            cmd::proactive::CronProposeOutcome::AutoAllowed { job } => {
+                println!(
+                    "{}",
+                    tr!(
+                        format!(
+                            "Auto-allowed one-shot Cron job `{}` ({}).",
+                            job.name, job.id
+                        ),
+                        format!(
+                            "Host 模式已自动放行一次性定时任务 `{}`（{}）。",
+                            job.name, job.id
+                        )
+                    )
+                );
+            }
+            cmd::proactive::CronProposeOutcome::PendingApproval { proposal } => {
+                println!(
+                    "{}",
+                    tr!(
+                        format!(
+                            "Queued Cron proposal `{}` ({}) for 1-Tap Owner Slack approval.",
+                            proposal.name, proposal.id
+                        ),
+                        format!(
+                            "已提交定时任务提案 `{}`（{}），等待 Owner 在 Slack 一键审批。",
+                            proposal.name, proposal.id
+                        )
+                    )
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn report(result: anyhow::Result<()>) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -3060,6 +3581,186 @@ mod tests {
                     }
                     _ => panic!("expected Command::New"),
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn wave3_cli_commands_parse_cleanly() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // 1. send with priority, wait-delivered (default & explicit), raw-immediate, from, json
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "send",
+                    "worker-1",
+                    "--priority",
+                    "urgent",
+                    "--wait-delivered",
+                    "15",
+                    "--from",
+                    "lead",
+                    "--json",
+                    "--",
+                    "run",
+                    "tests",
+                ])
+                .unwrap();
+                match cli.command {
+                    Some(Command::Send {
+                        target,
+                        priority,
+                        wait_delivered,
+                        raw_immediate,
+                        from,
+                        json,
+                        text,
+                    }) => {
+                        assert_eq!(target, "worker-1");
+                        assert_eq!(priority, "urgent");
+                        assert_eq!(wait_delivered, Some(15));
+                        assert!(!raw_immediate);
+                        assert_eq!(from.as_deref(), Some("lead"));
+                        assert!(json);
+                        assert_eq!(text, vec!["run", "tests"]);
+                    }
+                    _ => panic!("expected Command::Send"),
+                }
+
+                // 2. msg status
+                let cli =
+                    Cli::try_parse_from(["cc-moss", "msg", "status", "01JMSG123", "--json"])
+                        .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Msg {
+                        action: MsgCommand::Status { ref id, json: true }
+                    }) if id == "01JMSG123"
+                ));
+
+                // 3. inbox list
+                let cli =
+                    Cli::try_parse_from(["cc-moss", "inbox", "list", "worker-1", "--all", "--json"])
+                        .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Inbox {
+                        action: InboxCommand::List { ref target, all: true, json: true }
+                    }) if target.as_deref() == Some("worker-1")
+                ));
+
+                // 4. interrupt
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "interrupt",
+                    "worker-1",
+                    "--then",
+                    "switch branch",
+                    "--abort-shell",
+                    "--timeout",
+                    "12",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Interrupt {
+                        ref target,
+                        ref then,
+                        abort_shell: true,
+                        timeout: 12,
+                        json: true,
+                    }) if target == "worker-1" && then.as_deref() == Some("switch branch")
+                ));
+
+                // 5. compact
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "compact",
+                    "worker-1",
+                    "--focus",
+                    "keep PR diff",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Compact {
+                        ref target,
+                        ref focus,
+                        json: true,
+                    }) if target == "worker-1" && focus.as_deref() == Some("keep PR diff")
+                ));
+
+                // 6. moss cron add with --after & --target-session
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "cron",
+                    "add",
+                    "--name",
+                    "check",
+                    "--after",
+                    "15m",
+                    "--target-session",
+                    "worker-1",
+                    "--prompt",
+                    "verify build",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Cron {
+                            action: CronCommand::Add {
+                                ref name,
+                                schedule: None,
+                                ref after,
+                                at: None,
+                                ref target_session,
+                                json: true,
+                                ..
+                            }
+                        }
+                    }) if name == "check" && after.as_deref() == Some("15m") && target_session.as_deref() == Some("worker-1")
+                ));
+
+                // 7. moss cron propose
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "cron",
+                    "propose",
+                    "--name",
+                    "daily",
+                    "--schedule",
+                    "0 9 * * *",
+                    "--target-channel",
+                    "C0123456789",
+                    "--prompt",
+                    "morning summary",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Cron {
+                            action: CronCommand::Propose {
+                                ref name,
+                                ref schedule,
+                                ref target_channel,
+                                ref prompt,
+                                json: true,
+                                ..
+                            }
+                        }
+                    }) if name == "daily" && schedule.as_deref() == Some("0 9 * * *") && target_channel.as_deref() == Some("C0123456789") && prompt == "morning summary"
+                ));
             })
             .unwrap()
             .join()

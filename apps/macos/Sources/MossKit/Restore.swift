@@ -264,13 +264,13 @@ public struct RestoreReport: Equatable, Sendable {
         struct Wire: Decodable { var results: [RestoreResult] }
         let head: Head
         do {
-            head = try JSONDecoder().decode(Head.self, from: data)
+            head = try MossWire.decode(Head.self, from: data)
         } catch {
             throw SnapshotError.invalid("\(error)")
         }
         guard head.schema <= Snapshot.supportedSchema else { throw SnapshotError.newerSchema(head.schema) }
         do {
-            return RestoreReport(results: try JSONDecoder().decode(Wire.self, from: data).results)
+            return RestoreReport(results: try MossWire.decode(Wire.self, from: data).results)
         } catch {
             throw SnapshotError.invalid("\(error)")
         }

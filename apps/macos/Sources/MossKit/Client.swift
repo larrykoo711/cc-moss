@@ -167,7 +167,7 @@ func extractJSONError(from text: String) -> String? {
         var error: String?
         var message: String?
     }
-    guard let wire = try? JSONDecoder().decode(ErrorWire.self, from: data) else {
+    guard let wire = MossWire.decodeIfPresent(ErrorWire.self, from: data) else {
         return nil
     }
     if let err = wire.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
@@ -195,9 +195,9 @@ public struct UpdateInfo: Decodable, Equatable, Sendable {
 
     public static func decode(_ data: Data) throws -> UpdateInfo {
         struct Head: Decodable { var schema: Int }
-        let head = try JSONDecoder().decode(Head.self, from: data)
+        let head = try MossWire.decode(Head.self, from: data)
         guard head.schema <= 1 else { throw SnapshotError.newerSchema(head.schema) }
-        return try JSONDecoder().decode(UpdateInfo.self, from: data)
+        return try MossWire.decode(UpdateInfo.self, from: data)
     }
 }
 
@@ -210,7 +210,7 @@ enum ConfigValue {
 
     static func decode(_ data: Data) throws -> String {
         do {
-            return try JSONDecoder().decode(Body.self, from: data).value
+            return try MossWire.decode(Body.self, from: data).value
         } catch {
             throw MossClient.Failure.unreadable("\(error)")
         }

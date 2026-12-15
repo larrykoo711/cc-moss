@@ -1,5 +1,4 @@
 import {
-  RiCalendarScheduleLine,
   RiChatSmile2Line,
   RiCheckLine,
   RiKey2Line,
@@ -7,55 +6,24 @@ import {
   RiMacbookLine,
   RiRefreshLine,
   RiShieldCheckLine,
-  RiTimeLine,
   RiUserSmileLine,
 } from '@remixicon/react'
-import { Switch as SwitchPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import { cn } from '../lib/cn'
+import { formatClockTime } from '../lib/format'
 import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
 import { useActionCooldown } from '../lib/useActionCooldown'
+import { CronManagerPanel } from './CronManagerPanel'
 import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
+import { MossSwitch } from './MossSwitch'
 
 export interface RuntimeSwitchesSheetProps {
   botName?: string
   open: boolean
   onOpenChange: (open: boolean) => void
-}
-
-function formatClock(date: Date): string {
-  return date.toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  })
-}
-
-function MossSwitch({
-  checked,
-  disabled,
-  ariaLabel,
-  onCheckedChange,
-}: Readonly<{
-  checked: boolean
-  disabled?: boolean
-  ariaLabel: string
-  onCheckedChange: (next: boolean) => void
-}>) {
-  return (
-    <SwitchPrimitive.Root
-      checked={checked}
-      disabled={disabled}
-      aria-label={ariaLabel}
-      onCheckedChange={onCheckedChange}
-      className="inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border border-transparent p-[2px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-moss data-[state=unchecked]:bg-border-control"
-    >
-      <SwitchPrimitive.Thumb className="block size-[16px] rounded-full bg-card shadow-xs transition-transform duration-150 data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0" />
-    </SwitchPrimitive.Root>
-  )
 }
 
 /**
@@ -140,36 +108,6 @@ export function RuntimeSwitchesSheet({
     { kinds: ['switches'], enabled: open },
   )
 
-  const handleToggleCron = async (jobId: string, jobName: string, nextEnabled: boolean) => {
-    if (!data || savingRef.current) return
-    const prev = data
-    savingRef.current = true
-    loadSeqRef.current += 1
-    loadAbortRef.current?.abort()
-    setData({
-      ...data,
-      cron_jobs: data.cron_jobs.map((j) =>
-        j.id === jobId ? { ...j, enabled: nextEnabled } : j,
-      ),
-    })
-    setSaving(true)
-    try {
-      const updated = await api.patchSwitches({
-        cron_toggles: [{ id: jobId, enabled: nextEnabled }],
-      })
-      setData(updated)
-      notify.success(nextEnabled ? `已启用「${jobName}」` : `已暂停「${jobName}」`)
-    } catch (err) {
-      setData(prev)
-      notify.error('更新定时开关失败', {
-        description: err instanceof Error ? err.message : '变更已自动回滚',
-      })
-    } finally {
-      savingRef.current = false
-      setSaving(false)
-    }
-  }
-
   const handleToggleJoinIntro = async (nextVal: boolean) => {
     if (!data || savingRef.current) return
     const prev = data
@@ -209,7 +147,7 @@ export function RuntimeSwitchesSheet({
       await api.rotateWebToken()
       rotateCooldown.trigger()
       reconnectMossEvents()
-      setRotatedAtLabel(formatClock(new Date()))
+      setRotatedAtLabel(formatClockTime(new Date()))
       pending.settle.success('访问令牌已轮换', {
         description: '当前浏览器会话与实时连接已无感续期',
       })
@@ -224,8 +162,6 @@ export function RuntimeSwitchesSheet({
       setRotating(false)
     }
   }
-
-  const enabledCronCount = data ? data.cron_jobs.filter((j) => j.enabled).length : 0
 
   return (
     <DetailSheet
@@ -280,69 +216,14 @@ export function RuntimeSwitchesSheet({
         </div>
       ) : data ? (
         <>
-          {/* Section 1: Scheduled Habits */}
+          {/* Section 1: Scheduled Habits & Full Fleet Cron CRUD (T8.16) */}
           <section aria-label="定时习惯" className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                <RiTimeLine className="size-3.5 text-primary" aria-hidden="true" />
-                <span>定时习惯</span>
-              </span>
-              {data.cron_jobs.length > 0 && (
-                <StatusPill tone="neutral" size="xs" mono>
-                  {enabledCronCount}/{data.cron_jobs.length}
-                </StatusPill>
-              )}
-            </div>
-
-            <div className="divide-y divide-border overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]">
-              {data.cron_jobs.length === 0 ? (
-                <div className="flex items-center gap-3 px-4 py-4">
-                  <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-border bg-surface-stage text-subtle">
-                    <RiCalendarScheduleLine className="size-4" aria-hidden="true" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-foreground">暂无定时习惯</div>
-                    <div className="mt-0.5 text-[11.5px] text-muted-foreground">
-                      可在对话中让 {botName} 创建定时巡检或汇总任务
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                data.cron_jobs.map((job) => (
-                  <div
-                    key={job.id}
-                    className="flex items-center justify-between gap-3 px-4 py-3.5"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span
-                        className={[
-                          'inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] border',
-                          job.enabled
-                            ? 'border-moss-border/60 bg-moss-soft text-moss-ink'
-                            : 'border-border bg-surface-stage text-subtle',
-                        ].join(' ')}
-                      >
-                        <RiCalendarScheduleLine className="size-4" aria-hidden="true" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="truncate text-[13px] font-semibold text-foreground">
-                          {job.name}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                          {job.schedule}
-                        </div>
-                      </div>
-                    </div>
-                    <MossSwitch
-                      checked={job.enabled}
-                      disabled={saving || rotating}
-                      ariaLabel={`切换 ${job.name}`}
-                      onCheckedChange={(next) => void handleToggleCron(job.id, job.name, next)}
-                    />
-                  </div>
-                ))
-              )}
-            </div>
+            <CronManagerPanel
+              botName={botName}
+              compact
+              externalJobs={data.cron_jobs}
+              onJobsChanged={() => void loadSwitches({ silent: true, force: true })}
+            />
           </section>
 
           {/* Section 2: Channel Etiquette (gated behind Slack connection) */}
@@ -360,12 +241,10 @@ export function RuntimeSwitchesSheet({
             </div>
 
             <div
-              className={[
+              className={cn(
                 'overflow-hidden rounded-[var(--r-card)] border border-border bg-card shadow-[var(--shadow-card)]',
                 data.slack_enabled === false && 'opacity-60',
-              ]
-                .filter(Boolean)
-                .join(' ')}
+              )}
             >
               <div className="flex items-center justify-between gap-3 px-4 py-3.5">
                 <div className="flex min-w-0 items-center gap-3">

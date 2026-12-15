@@ -179,8 +179,7 @@ extension Snapshot {
     private struct Provider: Decodable { var host: String? }
 
     public static func decode(_ data: Data) throws -> Snapshot {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = MossWire.makeDecoder(snakeCase: true)
         decoder.dateDecodingStrategy = .custom { d in
             let raw = try d.singleValueContainer().decode(String.self)
             guard let date = parseTimestamp(raw) else {

@@ -13,6 +13,7 @@ import Thumbnails from 'yet-another-react-lightbox/plugins/thumbnails'
 import 'yet-another-react-lightbox/plugins/thumbnails.css'
 import Zoom from 'yet-another-react-lightbox/plugins/zoom'
 import 'yet-another-react-lightbox/styles.css'
+import { formatBytes as formatByteSize } from '../../lib/format'
 import { MarkdownView } from './MarkdownView'
 import { StatusPill, type StatusPillTone } from './StatusPill'
 
@@ -56,10 +57,7 @@ declare module 'yet-another-react-lightbox' {
 }
 
 function formatBytes(bytes?: number): string {
-  if (bytes === undefined || !Number.isFinite(bytes)) return ''
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${bytes} B`
+  return formatByteSize(bytes, { emptyFallback: '' })
 }
 
 export function detectLightboxKind(item: LightboxItem): LightboxMediaKind {

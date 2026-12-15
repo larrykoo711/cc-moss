@@ -6,6 +6,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const CHUNK: u64 = 64 * 1024;
+/// Bounded tail read for context-window usage & recent API/auth error detection.
+const CONTEXT_USAGE_BUDGET: u64 = 128 * 1024;
 /// Longer lines are skipped: nothing cc-moss looks for is that long.
 const MAX_LINE: usize = 8 << 20;
 /// Stop looking after this many bytes from the end. A rename or turn record
@@ -957,6 +959,354 @@ pub fn request_file_stamp(path: &Path) -> std::io::Result<String> {
     ))
 }
 
+/// Recent API, rate-limit, quota, auth, or context-overflow error detected in the
+/// tail of a Claude Code or Antigravity transcript.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TranscriptErrorHit {
+    pub kind: String,
+    pub summary: String,
+    pub at_ms: i64,
+}
+
+/// Infer the context window size (in tokens) from a model identifier.
+pub fn infer_context_window_tokens(model: Option<&str>, is_agy: bool) -> u64 {
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("[1m]")
+            || lower.ends_with("-1m")
+            || lower.ends_with("_1m")
+            || lower.contains("1m-context")
+            || lower.contains("gemini")
+            || lower.contains("agy")
+        {
+            return 1_000_000;
+        }
+        return 200_000;
+    }
+    if is_agy {
+        1_000_000
+    } else {
+        200_000
+    }
+}
+
+/// Read-only bounded tail extractor (last 128 KiB) for the latest context window
+/// usage snapshot in a Claude Code or Antigravity JSONL transcript.
+pub fn latest_context_usage(
+    transcript_path: &Path,
+    now_ms: i64,
+) -> Option<crate::slot::SlotContextUsage> {
+    let mut file = File::open(transcript_path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 {
+        return None;
+    }
+    scan_back_at(&mut file, 0, size, CONTEXT_USAGE_BUDGET, |line, _| {
+        context_usage_of_line(line, now_ms)
+    })
+    .ok()
+    .flatten()
+}
+
+fn context_usage_of_line(line: &[u8], now_ms: i64) -> Option<crate::slot::SlotContextUsage> {
+    let has_usage_hint = line.windows(7).any(|w| w == b"\"usage\"")
+        || line.windows(13).any(|w| w == b"usageMetadata")
+        || line.windows(14).any(|w| w == b"usage_metadata");
+    if !has_usage_hint {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+
+    // 1. Claude Code assistant message with `message.usage`.
+    if trusted_assistant(&v) && v.get("isApiErrorMessage").and_then(|b| b.as_bool()) != Some(true) {
+        if let Some(message) = v.get("message") {
+            if let Some(usage) = message.get("usage").and_then(|u| u.as_object()) {
+                let input = usage
+                    .get("input_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let cache_read = usage
+                    .get("cache_read_input_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let cache_create = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let used = input
+                    .saturating_add(cache_read)
+                    .saturating_add(cache_create);
+                if used > 0 {
+                    let model = message.get("model").and_then(|m| m.as_str());
+                    let window = infer_context_window_tokens(model, false);
+                    let pct = ((used.saturating_mul(100)) / window.max(1)).min(100) as u8;
+                    return Some(crate::slot::SlotContextUsage {
+                        used_tokens: used,
+                        window_tokens: window,
+                        pct,
+                        tier_notified: 0,
+                        updated_at_ms: now_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Antigravity / Gemini JSONL `usageMetadata.{promptTokenCount, totalTokenCount}`.
+    let meta_obj = v
+        .get("usageMetadata")
+        .or_else(|| v.get("usage_metadata"))
+        .or_else(|| {
+            v.get("metadata")
+                .and_then(|m| m.get("usageMetadata").or_else(|| m.get("usage_metadata")))
+        })
+        .or_else(|| {
+            v.get("response")
+                .and_then(|r| r.get("usageMetadata").or_else(|| r.get("usage_metadata")))
+        })
+        .or_else(|| {
+            v.get("message")
+                .and_then(|m| m.get("usageMetadata").or_else(|| m.get("usage_metadata")))
+        })?;
+    let prompt_tokens = meta_obj
+        .get("promptTokenCount")
+        .or_else(|| meta_obj.get("prompt_token_count"))
+        .and_then(|n| n.as_u64())
+        .filter(|&n| n > 0);
+    let total_tokens = meta_obj
+        .get("totalTokenCount")
+        .or_else(|| meta_obj.get("total_token_count"))
+        .and_then(|n| n.as_u64())
+        .filter(|&n| n > 0);
+    let used = prompt_tokens.or(total_tokens)?;
+    let model = v
+        .get("model")
+        .and_then(|m| m.as_str())
+        .or_else(|| {
+            v.get("metadata")
+                .and_then(|m| m.get("model"))
+                .and_then(|m| m.as_str())
+        })
+        .or_else(|| {
+            v.get("message")
+                .and_then(|m| m.get("model"))
+                .and_then(|m| m.as_str())
+        });
+    let window = infer_context_window_tokens(model, true);
+    let pct = ((used.saturating_mul(100)) / window.max(1)).min(100) as u8;
+    Some(crate::slot::SlotContextUsage {
+        used_tokens: used,
+        window_tokens: window,
+        pct,
+        tier_notified: 0,
+        updated_at_ms: now_ms,
+    })
+}
+
+enum TailErrorScan {
+    Hit(TranscriptErrorHit),
+    Recovered,
+}
+
+/// Detect an unrecovered recent API, rate-limit (429), quota, auth, or
+/// context-window-exceeded error in the tail (last 128 KiB) of a Claude Code
+/// or Antigravity transcript. Returns `None` if a newer successful assistant
+/// response appears after the error.
+pub fn detect_recent_api_or_auth_error(transcript_path: &Path) -> Option<TranscriptErrorHit> {
+    let mut file = File::open(transcript_path).ok()?;
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    if size == 0 {
+        return None;
+    }
+    let fallback_at_ms = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    match scan_back_at(&mut file, 0, size, CONTEXT_USAGE_BUDGET, |line, _| {
+        scan_error_line(line, fallback_at_ms)
+    })
+    .ok()
+    .flatten()?
+    {
+        TailErrorScan::Hit(hit) => Some(hit),
+        TailErrorScan::Recovered => None,
+    }
+}
+
+fn scan_error_line(line: &[u8], fallback_at_ms: i64) -> Option<TailErrorScan> {
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let rec_type = v.get("type").and_then(|t| t.as_str())?;
+    match rec_type {
+        "assistant" => {
+            if !trusted_assistant(&v) {
+                return None;
+            }
+            let message = v.get("message")?;
+            let is_api_err = v.get("isApiErrorMessage").and_then(|b| b.as_bool()) == Some(true);
+            let stop_reason = message.get("stop_reason").and_then(|s| s.as_str());
+            let at_ms = parse_line_timestamp_ms(&v).unwrap_or(fallback_at_ms);
+
+            if !is_api_err && stop_reason != Some("model_context_window_exceeded") {
+                if matches!(
+                    stop_reason,
+                    Some("end_turn" | "tool_use" | "max_tokens" | "stop_sequence" | "pause_turn")
+                ) {
+                    return Some(TailErrorScan::Recovered);
+                }
+                return None;
+            }
+
+            let raw_text = message
+                .get("content")
+                .and_then(first_text)
+                .map(str::to_string)
+                .or_else(|| v.get("error").and_then(agy_content_text))
+                .unwrap_or_else(|| stop_reason.unwrap_or("API error").to_string());
+            let status = extract_http_status(&v, &raw_text);
+            let kind = classify_api_or_auth_error(status, &raw_text, stop_reason)?;
+            Some(TailErrorScan::Hit(TranscriptErrorHit {
+                kind: kind.to_string(),
+                summary: sanitize_error_summary(&raw_text),
+                at_ms,
+            }))
+        }
+        "PLANNER_RESPONSE" => match v.get("status").and_then(|s| s.as_str()) {
+            Some("DONE") => Some(TailErrorScan::Recovered),
+            Some("ERROR") => {
+                let raw_text = v
+                    .get("error")
+                    .and_then(agy_content_text)
+                    .or_else(|| v.get("content").and_then(agy_content_text))
+                    .unwrap_or_else(|| "planner error".into());
+                let status = extract_http_status(&v, &raw_text);
+                let kind = classify_api_or_auth_error(status, &raw_text, None)?;
+                Some(TailErrorScan::Hit(TranscriptErrorHit {
+                    kind: kind.to_string(),
+                    summary: sanitize_error_summary(&raw_text),
+                    at_ms: agy_timestamp_ms(&v).unwrap_or(fallback_at_ms),
+                }))
+            }
+            _ => None,
+        },
+        "ERROR_MESSAGE" => {
+            let raw_text = v
+                .get("error")
+                .and_then(agy_content_text)
+                .or_else(|| v.get("content").and_then(agy_content_text))?;
+            let status = extract_http_status(&v, &raw_text);
+            let kind = classify_api_or_auth_error(status, &raw_text, None)?;
+            Some(TailErrorScan::Hit(TranscriptErrorHit {
+                kind: kind.to_string(),
+                summary: sanitize_error_summary(&raw_text),
+                at_ms: agy_timestamp_ms(&v).unwrap_or(fallback_at_ms),
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn parse_line_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
+    v.get("timestamp")
+        .or_else(|| v.get("created_at"))
+        .and_then(|raw| {
+            if let Some(s) = raw.as_str() {
+                let at =
+                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                        .ok()?;
+                i64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+            } else {
+                raw.as_i64()
+            }
+        })
+}
+
+fn extract_http_status(v: &serde_json::Value, raw_text: &str) -> Option<i64> {
+    v.get("status")
+        .and_then(|n| n.as_i64())
+        .or_else(|| {
+            v.get("error")
+                .and_then(|e| e.get("status"))
+                .and_then(|n| n.as_i64())
+        })
+        .filter(|n| (100..=599).contains(n))
+        .or_else(|| {
+            let lower = raw_text.to_ascii_lowercase();
+            lower
+                .strip_prefix("api error:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|tok| tok.parse::<i64>().ok())
+                .filter(|n| (100..=599).contains(n))
+        })
+}
+
+fn classify_api_or_auth_error(
+    status: Option<i64>,
+    raw_text: &str,
+    stop_reason: Option<&str>,
+) -> Option<&'static str> {
+    let lower = raw_text.to_ascii_lowercase();
+    if stop_reason == Some("model_context_window_exceeded")
+        || lower.contains("model_context_window_exceeded")
+        || lower.contains("context window exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("maximum context length")
+    {
+        return Some("context_overflow");
+    }
+    if status == Some(429)
+        || lower.contains("rate_limit_error")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("http 429")
+        || lower.contains("code 429")
+        || lower.contains("status 429")
+    {
+        return Some("rate_limit");
+    }
+    if lower.contains("quota_exceeded")
+        || lower.contains("credit balance")
+        || lower.contains("insufficient_quota")
+        || lower.contains("resource_exhausted")
+    {
+        return Some("quota_exceeded");
+    }
+    if matches!(status, Some(401 | 403))
+        || lower.contains("authentication_error")
+        || lower.contains("invalid_api_key")
+        || lower.contains("invalid x-api-key")
+        || lower.contains("token expired")
+        || lower.contains("oauth token has expired")
+        || lower.contains("authentication failed")
+    {
+        return Some("auth_error");
+    }
+    None
+}
+
+fn sanitize_error_summary(raw: &str) -> String {
+    let redacted = crate::slack::redact_text(raw);
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in redacted.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_ws = ch.is_whitespace();
+    }
+    out.trim().chars().take(160).collect()
+}
+
 #[cfg(test)]
 mod agy_turn_and_activity_tests {
     use super::*;
@@ -1072,5 +1422,104 @@ mod agy_turn_and_activity_tests {
             latest_activity(&tp),
             Some(TranscriptActivity::Error("NOT_FOUND (code 404)".into()))
         );
+    }
+
+    #[test]
+    fn latest_context_usage_extracts_claude_200k_1m_and_agy_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let tp = dir.path().join("claude-200k.jsonl");
+        std::fs::write(
+            &tp,
+            concat!(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10000,\"cache_read_input_tokens\":90000,\"cache_creation_input_tokens\":8400},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let u = latest_context_usage(&tp, 1_765_768_800_000).unwrap();
+        assert_eq!(u.used_tokens, 108_400);
+        assert_eq!(u.window_tokens, 200_000);
+        assert_eq!(u.pct, 54);
+        assert_eq!(u.tier_notified, 0);
+        assert_eq!(u.updated_at_ms, 1_765_768_800_000);
+
+        let tp_1m = dir.path().join("claude-1m.jsonl");
+        std::fs::write(
+            &tp_1m,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-4-6[1m]\",\"usage\":{\"input_tokens\":50000,\"cache_read_input_tokens\":650000,\"cache_creation_input_tokens\":20000}}}\n",
+        )
+        .unwrap();
+        let u1m = latest_context_usage(&tp_1m, 2_000).unwrap();
+        assert_eq!(u1m.used_tokens, 720_000);
+        assert_eq!(u1m.window_tokens, 1_000_000);
+        assert_eq!(u1m.pct, 72);
+
+        let tp_agy = dir.path().join("agy.jsonl");
+        std::fs::write(
+            &tp_agy,
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":510000,\"totalTokenCount\":520000}}\n",
+        )
+        .unwrap();
+        let uagy = latest_context_usage(&tp_agy, 3_000).unwrap();
+        assert_eq!(uagy.used_tokens, 510_000);
+        assert_eq!(uagy.window_tokens, 1_000_000);
+        assert_eq!(uagy.pct, 51);
+    }
+
+    #[test]
+    fn detect_recent_api_or_auth_error_classifies_all_kinds_and_clears_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let tp = dir.path().join("err.jsonl");
+
+        // 1. Rate limit (HTTP 429)
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"timestamp\":\"2026-12-15T10:00:00Z\",\"message\":{\"content\":\"API Error: 429 rate_limit_error: too many requests\"}}\n",
+        )
+        .unwrap();
+        let hit = detect_recent_api_or_auth_error(&tp).unwrap();
+        assert_eq!(hit.kind, "rate_limit");
+        assert!(hit.at_ms > 0);
+
+        // 2. Quota / credit balance
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"timestamp\":\"2026-12-15T10:01:00Z\",\"message\":{\"content\":\"Your credit balance is too low to access the API\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_recent_api_or_auth_error(&tp).unwrap().kind,
+            "quota_exceeded"
+        );
+
+        // 3. Auth error (AGY ERROR_MESSAGE)
+        std::fs::write(
+            &tp,
+            "{\"type\":\"ERROR_MESSAGE\",\"created_at\":\"2026-12-15T10:02:00Z\",\"error\":\"authentication_error: invalid_api_key (token expired)\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_recent_api_or_auth_error(&tp).unwrap().kind,
+            "auth_error"
+        );
+
+        // 4. Context window overflow
+        std::fs::write(
+            &tp,
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-15T10:03:00Z\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"model_context_window_exceeded\",\"content\":\"context limit reached\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_recent_api_or_auth_error(&tp).unwrap().kind,
+            "context_overflow"
+        );
+
+        // 5. Recovery: subsequent healthy assistant turn suppresses historical error.
+        let mut recovered = std::fs::read_to_string(&tp).unwrap();
+        recovered.push_str(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-15T10:04:00Z\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"all good\"}]}}\n",
+        );
+        std::fs::write(&tp, recovered).unwrap();
+        assert_eq!(detect_recent_api_or_auth_error(&tp), None);
     }
 }

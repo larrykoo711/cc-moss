@@ -1,4 +1,5 @@
 import { RiCloseLine, RiMenuLine, type RemixiconComponentType } from '@remixicon/react'
+import { joinClass } from '../../lib/cn'
 import {
   useEffect,
   useRef,
@@ -36,10 +37,6 @@ export interface MobileBottomNavProps {
 function isTabActive(pathname: string, href: string): boolean {
   if (href === '/') return pathname === '/'
   return pathname === href || pathname.startsWith(`${href}/`)
-}
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
 }
 
 function detectDarkDocument(): boolean {

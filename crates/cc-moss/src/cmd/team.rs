@@ -78,6 +78,9 @@ pub struct TopologyNode {
     pub idle_for_secs: u64,
     pub last_active_at_ms: i64,
     pub active_tasks: moss_core::active_tasks::ActiveTasks,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<moss_core::slot::SlotContextUsage>,
+    pub stop_notify_muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -636,6 +639,8 @@ pub fn build_topology(state_dir: &Path, cfg_path: &Path) -> Result<TeamTopologyR
             idle_for_secs,
             last_active_at_ms: slot.last_active_at_ms,
             active_tasks,
+            context_usage: slot.context_usage.clone(),
+            stop_notify_muted: slot.stop_notify_muted,
         });
     }
     nodes.sort_by(|a, b| {

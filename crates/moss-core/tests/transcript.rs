@@ -619,6 +619,8 @@ fn agy_transcript_supports_prompt_turn_state_messages_and_search() {
         osc_updated_at_ms: None,
         backend: moss_core::host::BackendKind::Tmux,
         host_handle: None,
+        context_usage: None,
+        stop_notify_muted: false,
     };
     let sources = sources_of(&slot);
     assert_eq!(sources.len(), 1);

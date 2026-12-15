@@ -172,37 +172,6 @@ public struct ProcessRunner: CommandRunner {
     }
 }
 
-/// A value that arrives once, from whichever thread has it; any number of
-/// tasks can wait for it.
-private final class Once<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Value?
-    private var waiters: [CheckedContinuation<Value, Never>] = []
-
-    var isSet: Bool { lock.withLock { stored != nil } }
-
-    /// The first value wins.
-    func fire(_ value: Value) {
-        let waiting: [CheckedContinuation<Value, Never>] = lock.withLock {
-            guard stored == nil else { return [] }
-            stored = value
-            defer { waiters = [] }
-            return waiters
-        }
-        waiting.forEach { $0.resume(returning: value) }
-    }
-
-    func value() async -> Value {
-        await withCheckedContinuation { (c: CheckedContinuation<Value, Never>) in
-            let ready: Value? = lock.withLock {
-                if stored == nil { waiters.append(c) }
-                return stored
-            }
-            if let ready { c.resume(returning: ready) }
-        }
-    }
-}
-
 /// The running process, handed to the timer and the cancel handler.
 /// Escalates `SIGTERM` → `killGrace` → `SIGKILL` so stuck subprocesses never linger.
 private final class Child: @unchecked Sendable {

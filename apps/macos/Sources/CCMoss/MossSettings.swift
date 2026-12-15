@@ -639,73 +639,35 @@ private struct MossSettingsBlockedBanner: View {
     let notice: MossBlockedNotice
     var demo = false
     let onOpen: () -> Void
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
-                Image(systemName: "person.badge.key.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amberText(scheme))
-            }
-            .frame(width: 24, height: 24)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(notice.title)
-                    .font(.system(size: 13, weight: .medium))
-                Text(notice.detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 10)
+        CalloutBanner(
+            tone: .warning,
+            symbol: "person.badge.key.fill",
+            title: notice.title,
+            message: notice.detail
+        ) {
             SoftButton(title: notice.button, icon: "terminal", prominent: true) {
                 if !demo { onOpen() }
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
-        )
-        .accessibilityElement(children: .contain)
     }
 }
 
 /// Calm macOS TCC guidance banner shown when Moss cannot enumerate `~/Documents`.
 private struct MossTccBanner: View {
     var demo = false
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Theme.amber.opacity(scheme == .dark ? 0.22 : 0.14))
-                Image(systemName: "folder.badge.questionmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.amberText(scheme))
-            }
-            .frame(width: 24, height: 24)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L.t("Documents folder access needed", "需要访问文稿文件夹"))
-                    .font(.system(size: 13, weight: .medium))
-                Text(L.t("Allow Full Disk Access in System Settings so Moss can open folders there.",
-                         "去系统设置打开完全磁盘访问权限，Moss 才能查看其中的工作区。"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 10)
+        CalloutBanner(
+            tone: .warning,
+            symbol: "folder.badge.questionmark",
+            title: L.t("Documents folder access needed", "需要访问文稿文件夹"),
+            message: L.t(
+                "Allow Full Disk Access in System Settings so Moss can open folders there.",
+                "去系统设置打开完全磁盘访问权限，Moss 才能查看其中的工作区。"
+            )
+        ) {
             SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
                 if !demo {
                     PermissionWindowArranger.openSettingsBesideCurrentWindow(url: Opener.fullDiskAccessSettings)
@@ -713,16 +675,6 @@ private struct MossTccBanner: View {
             }
             .tip(L.t("Privacy & Security › Full Disk Access", "隐私与安全性 › 完全磁盘访问权限"))
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Theme.amber.opacity(scheme == .dark ? 0.14 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.amber.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
-        )
-        .accessibilityElement(children: .contain)
     }
 }
 

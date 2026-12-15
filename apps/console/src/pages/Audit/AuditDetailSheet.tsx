@@ -20,6 +20,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { copyToClipboard } from '../../lib/clipboard'
 import { notify } from '../../lib/notify'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import type { AuditRow } from '../../lib/types'
@@ -95,33 +96,7 @@ function buildDiagnosticPrompt(row: AuditRow, remainingSec: number | null): stri
   return lines.join('\n')
 }
 
-async function copyPlainText(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // Fallback to execCommand copy below
-    }
-  }
-  if (typeof document === 'undefined') return false
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  let copied = false
-  try {
-    copied = document.execCommand('copy')
-  } catch {
-    copied = false
-  } finally {
-    document.body.removeChild(textarea)
-  }
-  return copied
-}
+const copyPlainText = copyToClipboard
 
 /**
  * Strictly read-only Audit Detail slide-over sheet.

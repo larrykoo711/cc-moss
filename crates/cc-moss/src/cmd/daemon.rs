@@ -102,35 +102,58 @@ pub fn run() -> Result<bool> {
     // Non-blocking startup auto-reconcile: whenever the daemon boots after an upgrade
     // or restart, silently align built-in skills, hooks, CLI symlinks, and `t` alias
     // so users never have to click manual "sync built-in" buttons.
+    let state_dir = moss_core::store_dir::state_dir();
+    let cfg_path = moss_core::config::config_path();
     if std::env::var_os("CC_MOSS_FORBID_LAUNCHCTL").is_none()
-        && !moss_core::store_dir::state_dir().starts_with(std::env::temp_dir())
+        && !state_dir.starts_with(std::env::temp_dir())
     {
         let log_path = paths.log.clone();
+        let boot_state = state_dir.clone();
+        let boot_cfg = cfg_path.clone();
         let _ = std::thread::Builder::new()
             .name("daemon-boot-reconcile".to_string())
-            .spawn(move || match setup::reconcile_quiet() {
-                Ok(updated) if !updated.is_empty() => {
-                    let _ = daemon::append_log(
-                        &log_path,
-                        &stamp(&format!(
-                            "boot reconcile updated {} item(s): {}",
-                            updated.len(),
-                            updated.join(", ")
-                        )),
-                    );
+            .spawn(move || {
+                match setup::reconcile_quiet() {
+                    Ok(updated) if !updated.is_empty() => {
+                        let _ = daemon::append_log(
+                            &log_path,
+                            &stamp(&format!(
+                                "boot reconcile updated {} item(s): {}",
+                                updated.len(),
+                                updated.join(", ")
+                            )),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = daemon::append_log(
+                            &log_path,
+                            &stamp(&format!("boot reconcile skipped/error: {err:#}")),
+                        );
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    let _ = daemon::append_log(
-                        &log_path,
-                        &stamp(&format!("boot reconcile skipped/error: {err:#}")),
-                    );
+                let exe = setup::hook_exe().unwrap_or_else(|_| "cc-moss".into());
+                match sync_existing_moss_home_managed_files(&boot_state, &boot_cfg, &exe) {
+                    Ok(updated) if !updated.is_empty() => {
+                        let _ = daemon::append_log(
+                            &log_path,
+                            &stamp(&format!(
+                                "boot moss-home sync materialized {} managed file(s)",
+                                updated.len()
+                            )),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = daemon::append_log(
+                            &log_path,
+                            &stamp(&format!("boot moss-home sync skipped/error: {err:#}")),
+                        );
+                    }
                 }
             });
     }
 
-    let state_dir = moss_core::store_dir::state_dir();
-    let cfg_path = moss_core::config::config_path();
     let request_worker = super::api_failure::worker(Arc::clone(&stop));
     let search_worker = super::find::worker(Arc::clone(&stop));
     let say = |line: &str| log(&paths, line);
@@ -155,6 +178,9 @@ pub fn run() -> Result<bool> {
     let mut keep_awake = super::host::KeepAwake::new(&state_dir, cfg_path.clone(), pid);
     let mut boot_recovery =
         super::host::BootRecovery::new(&state_dir, cfg_path, prev_heartbeat_ms, Arc::clone(&stop));
+    let mut slot_courier = super::slot_courier::SlotCourier::new(state_dir.clone());
+    const SLOT_COURIER_EVERY: Duration = Duration::from_millis(500);
+    let mut next_slot_courier = Instant::now();
     const WORKERS_STATUS_EVERY: Duration = Duration::from_secs(60);
     let mut next_workers_status = Instant::now();
     let mut last_workers_semantic: Option<moss_core::proactive::WorkersStatusSnapshot> = None;
@@ -198,6 +224,10 @@ pub fn run() -> Result<bool> {
         provider.tick(now, &say);
         keep_awake.tick(now, &say);
         boot_recovery.tick(now, &say);
+        if now >= next_slot_courier {
+            next_slot_courier = now + SLOT_COURIER_EVERY;
+            tick_slot_courier_and_compact_watchdog(&state_dir, &mut slot_courier, &say);
+        }
         if Instant::now() >= next {
             stored.heartbeat_ms = now_ms();
             if let Err(e) = status::write(&paths.status, &stored) {
@@ -267,6 +297,70 @@ fn stamp(line: &str) -> String {
 
 fn log(paths: &Paths, line: &str) {
     let _ = daemon::append_log(&paths.log, &stamp(line));
+}
+
+/// Sync newly shipped built-in managed files (such as `moss-slack-chat/SKILL.md`
+/// and updated templates) into an existing `<moss_home>` on daemon startup WITHOUT
+/// restarting Moss's live tmux session and WITHOUT creating `<moss_home>` if Moss
+/// was never initialized. User files (`IDENTITY.md`, `SOUL.md`, `USER.md`,
+/// `HEARTBEAT.md`) and L1 `skill-overrides/` are strictly preserved.
+pub(crate) fn sync_existing_moss_home_managed_files(
+    state_dir: &Path,
+    cfg_path: &Path,
+    exe: &str,
+) -> Result<Vec<PathBuf>> {
+    let home = moss_core::moss::home_dir(state_dir);
+    let Ok(meta) = std::fs::symlink_metadata(&home) else {
+        return Ok(Vec::new());
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let cfg = moss_core::config::Config::load_from(cfg_path).unwrap_or_default();
+    let backend = cfg.moss.backend;
+    let mode = cfg.moss.mode;
+    let files = super::moss::files_for_mode(backend, mode, exe, state_dir);
+    let outcome = moss_core::moss::home::lay_out_for(&home, backend, &files)
+        .with_context(|| format!("sync managed files in {}", home.display()))?;
+    Ok(outcome.updated)
+}
+
+/// Tick [`super::slot_courier::SlotCourier`] and the 90s `/compact` hung watchdog
+/// without opening SQLite on idle ticks when neither pending per-slot inboxes nor
+/// active compact watches exist.
+fn tick_slot_courier_and_compact_watchdog(
+    state_dir: &Path,
+    courier: &mut super::slot_courier::SlotCourier,
+    say: &dyn Fn(&str),
+) {
+    let has_pending_inboxes = moss_core::slot_inbox::list_slots_with_pending(state_dir)
+        .is_ok_and(|list| !list.is_empty());
+    let has_compact_watches = super::slot_courier::compact_watches_path(state_dir).exists();
+    if !has_pending_inboxes && !has_compact_watches {
+        return;
+    }
+    let db = state_dir.join("registry.db");
+    if !db.exists() {
+        return;
+    }
+    let Ok(registry) = moss_core::registry::Registry::open_read_only(&db) else {
+        return;
+    };
+    let Ok(slots) = registry.slots() else {
+        return;
+    };
+    let now = now_ms();
+    if has_pending_inboxes {
+        let _ = courier.tick(&slots, now, say);
+    }
+    if has_compact_watches {
+        for alert in super::slot_courier::tick_compact_watches(state_dir, &slots, now) {
+            say(&format!(
+                "compact-watchdog: slot `{}` ({}) hung >90s -> alerted {}",
+                alert.slot_name, alert.slot_id, alert.routed_to
+            ));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- status
@@ -1743,6 +1837,40 @@ mod tests {
         assert_eq!(
             daemon_exe_dir_for(Path::new(&chosen), Some(&brew_link)).as_deref(),
             Some(brew_bin.as_path())
+        );
+    }
+
+    #[test]
+    fn sync_existing_moss_home_materializes_builtin_skills_without_touching_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cfg = dir.path().join("config.toml");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            &cfg,
+            "[moss]\nenabled = true\nbackend = \"claude\"\nmode = \"host\"\n",
+        )
+        .unwrap();
+
+        // When moss_home does NOT exist yet, startup sync is a clean no-op.
+        let skipped = sync_existing_moss_home_managed_files(&state, &cfg, "cc-moss").unwrap();
+        assert!(skipped.is_empty());
+        assert!(!moss_core::moss::home_dir(&state).exists());
+
+        // When moss_home already exists with custom USER.md, startup sync materializes
+        // newly shipped built-in skills (e.g. moss-slack-chat/SKILL.md) while keeping USER.md intact.
+        let home = moss_core::moss::home_dir(&state);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("USER.md"), "# Owner custom preference\n").unwrap();
+
+        let updated = sync_existing_moss_home_managed_files(&state, &cfg, "cc-moss").unwrap();
+        assert!(!updated.is_empty());
+        assert!(home
+            .join(".claude/skills/moss-slack-chat/SKILL.md")
+            .is_file());
+        assert_eq!(
+            std::fs::read_to_string(home.join("USER.md")).unwrap(),
+            "# Owner custom preference\n"
         );
     }
 }

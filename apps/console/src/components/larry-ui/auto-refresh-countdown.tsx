@@ -1,3 +1,4 @@
+import { joinClass } from '../../lib/cn'
 import {
   RiArrowDownSLine,
   RiCheckLine,
@@ -80,10 +81,6 @@ interface DashboardRefreshContextValue {
 }
 
 const DashboardRefreshContext = createContext<DashboardRefreshContextValue | null>(null)
-
-function joinClass(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
 
 function detectDocumentZh(): boolean {
   if (typeof document === 'undefined') return true

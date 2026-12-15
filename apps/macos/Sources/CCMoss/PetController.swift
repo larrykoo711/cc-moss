@@ -165,7 +165,7 @@ final class PetController {
 
     private func build(size: CGFloat) {
         self.size = size
-        if let data = defaults.data(forKey: Self.placementKey), let saved = try? JSONDecoder().decode(PetPlacement.self, from: data) {
+        if let data = defaults.data(forKey: Self.placementKey), let saved = MossWire.decodeIfPresent(PetPlacement.self, from: data) {
             placement = saved
         }
         tucked = defaults.bool(forKey: Self.tuckedKey)

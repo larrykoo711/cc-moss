@@ -44,7 +44,7 @@ public struct Changelog: Equatable, Sendable {
 
     public static func decode(_ data: Data) throws -> Changelog {
         struct Wire: Decodable { var versions: [ChangelogEntry] }
-        return Changelog(versions: try JSONDecoder().decode(Wire.self, from: data).versions)
+        return Changelog(versions: try MossWire.decode(Wire.self, from: data).versions)
     }
 
     /// Nil when there is no file or it can't be read: no card, nothing else breaks.

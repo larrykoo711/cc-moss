@@ -925,6 +925,159 @@ struct PinButton: View {
 }
 
 
+/// Visual tone shared by `CalloutBanner` and `.calloutSurface(_:cornerRadius:)`.
+enum CalloutTone {
+    case info
+    case warning
+    case error
+    case success
+
+    var tintColor: Color {
+        switch self {
+        case .info: Theme.brand
+        case .warning: Theme.amber
+        case .error: Theme.red
+        case .success: Color.green
+        }
+    }
+
+    func foreground(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .info: Theme.brand
+        case .warning: Theme.amberText(scheme)
+        case .error: Theme.red
+        case .success: Theme.okText(scheme)
+        }
+    }
+}
+
+/// Shared info/warning/error/success callout banner matching exact Theme tokens
+/// and spacing across Settings and Welcome views.
+struct CalloutBanner<Accessory: View>: View {
+    let tone: CalloutTone
+    let symbol: String
+    var alignment: VerticalAlignment = .center
+    var cornerRadius: CGFloat = 12
+    var padding: CGFloat = 12
+    var badgeStyle: Bool = true
+    let title: String?
+    let message: String
+    @ViewBuilder let accessory: () -> Accessory
+    @Environment(\.colorScheme) private var scheme
+
+    init(
+        tone: CalloutTone,
+        symbol: String,
+        alignment: VerticalAlignment = .center,
+        cornerRadius: CGFloat = 12,
+        padding: CGFloat = 12,
+        badgeStyle: Bool = true,
+        title: String? = nil,
+        message: String,
+        @ViewBuilder accessory: @escaping () -> Accessory
+    ) {
+        self.tone = tone
+        self.symbol = symbol
+        self.alignment = alignment
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+        self.badgeStyle = badgeStyle
+        self.title = title
+        self.message = message
+        self.accessory = accessory
+    }
+
+    var body: some View {
+        HStack(alignment: alignment, spacing: badgeStyle ? 10 : 8) {
+            if badgeStyle {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(tone.tintColor.opacity(scheme == .dark ? 0.22 : 0.14))
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tone.foreground(scheme))
+                }
+                .frame(width: 24, height: 24)
+                .padding(.top, alignment == .top ? 1 : 0)
+                .accessibilityHidden(true)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(tone.foreground(scheme))
+                    .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: alignment == .top ? 3 : 2) {
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                }
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(title == nil ? AnyShapeStyle(tone.foreground(scheme)) : AnyShapeStyle(.secondary))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            accessory()
+        }
+        .padding(padding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .calloutSurface(tone, cornerRadius: cornerRadius)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+extension CalloutBanner where Accessory == EmptyView {
+    init(
+        tone: CalloutTone,
+        symbol: String,
+        alignment: VerticalAlignment = .center,
+        cornerRadius: CGFloat = 12,
+        padding: CGFloat = 12,
+        badgeStyle: Bool = true,
+        title: String? = nil,
+        message: String
+    ) {
+        self.init(
+            tone: tone,
+            symbol: symbol,
+            alignment: alignment,
+            cornerRadius: cornerRadius,
+            padding: padding,
+            badgeStyle: badgeStyle,
+            title: title,
+            message: message,
+            accessory: { EmptyView() }
+        )
+    }
+}
+
+private struct CalloutSurfaceModifier: ViewModifier {
+    let tone: CalloutTone
+    let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(tone.tintColor.opacity(scheme == .dark ? 0.14 : 0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(tone.tintColor.opacity(scheme == .dark ? 0.24 : 0.22), lineWidth: 1)
+            )
+    }
+}
+
+extension View {
+    func calloutSurface(_ tone: CalloutTone, cornerRadius: CGFloat = 12) -> some View {
+        modifier(CalloutSurfaceModifier(tone: tone, cornerRadius: cornerRadius))
+    }
+}
+
 /// Whether an input method is still composing in the focused field (a Chinese
 /// word not yet picked): its Return, arrows and Escape belong to the input
 /// method, not to our shortcuts (user 2026-10-20: Return sent the message).

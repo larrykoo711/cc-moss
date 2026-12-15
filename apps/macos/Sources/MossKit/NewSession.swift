@@ -127,8 +127,7 @@ public struct NewSessionReceipt: Decodable, Equatable, Sendable {
 
     public static func decode(_ data: Data) throws -> Self {
         struct Wire: Decodable { var schema: Int }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = MossWire.makeDecoder(snakeCase: true)
         let head = try decoder.decode(Wire.self, from: data)
         guard head.schema <= Snapshot.supportedSchema else { throw SnapshotError.newerSchema(head.schema) }
         let receipt = try decoder.decode(Self.self, from: data)

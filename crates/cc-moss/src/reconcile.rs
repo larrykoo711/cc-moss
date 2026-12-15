@@ -1397,6 +1397,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: moss_core::host::BackendKind::Tmux,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
         let slot_start = proc::parse_start_time_secs(slot.pid_start.as_deref().unwrap()).unwrap();
         let boot_before = Some((slot_start - 3600) * 1000);
@@ -1641,6 +1643,8 @@ mod tests {
             osc_updated_at_ms: None,
             backend: moss_core::host::BackendKind::Rex,
             host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
         };
 
         // 1. Missing timestamp (None) must be rejected (never fabricate now_ms()).

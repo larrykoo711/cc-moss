@@ -1,4 +1,5 @@
 import AppKit
+import MossKit
 import ServiceManagement
 
 /// "Open at Login". The system's login items (`SMAppService`) refuse an
@@ -73,23 +74,9 @@ enum LoginItem {
     /// `seconds` (the thread is left to finish on its own).
     private static func offMain<T: Sendable>(seconds: Double = 2, _ work: @escaping @Sendable () -> T) async -> T? {
         await withCheckedContinuation { (done: CheckedContinuation<T?, Never>) in
-            let once = Once(done)
+            let once = OnceContinuation(done)
             DispatchQueue.global(qos: .userInitiated).async { once.resume(work()) }
             DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
-        }
-    }
-
-    /// Resumes a continuation the first time only.
-    private final class Once<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<T?, Never>?
-        init(_ c: CheckedContinuation<T?, Never>) { continuation = c }
-        func resume(_ value: T?) {
-            lock.lock()
-            let c = continuation
-            continuation = nil
-            lock.unlock()
-            c?.resume(returning: value)
         }
     }
 
