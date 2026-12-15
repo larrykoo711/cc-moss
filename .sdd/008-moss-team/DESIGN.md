@@ -143,13 +143,16 @@ CREATE TABLE IF NOT EXISTS team_links (
   4. **诊断为 `cc-moss` 本体代码缺口（产品自升级桥接）** → 存入 `<moss_home>/upgrade-ideas/<ulid>.md`，卡片提供 **`记入升级清单`** / **`热叠加先止血 + 派给指定开发会话`**（经支柱二可靠投递，绝不自动乱派） / **`忽略`**。
 - 补齐 Owner 回滚命令：`cc-moss moss profile rollback <user|soul|identity>`、`cc-moss moss skill override reset <builtin>`。
 
-#### Slack 投递体验与审批闭环 6 项硬修复
+#### Slack 投递体验与审批闭环 9 项硬修复
 1. **子会话回执自动回流 Owner Slack DM**：`act.rs` 自动从 `active-slack-target.json` 继承 `origin_channel`/`origin_thread`；新增 `KIND_CALLBACK` + `route_owner_dm: true`；若本回合已发过 `progress --say` 自动去重。
 2. **DM 错位自动引用（Auto-Quote）**：维护 `latest_dm_inbound_ts`；顶层 DM 回复发出前若 `source_ts < latest_dm_inbound_ts`，自动 `build_quote_prefix` 引用原消息。
 3. **`NO_REPLY` 三层彻底清洗**：`markers::parse`、`is_no_reply`、`is_heartbeat_ok_or_silent` 统一清洗（含反引号/标点变体）为 `text=""` + `silent=true`。
 4. **CJK 粗体边界规范化**：`format.rs` 新增代码块/URL 安全的 `normalize_cjk_bold`，修复 `**中文（括号）**：` 在 CommonMark 与 legacy `mrkdwn` 下的解析破损。
 5. **Step-Up 批准后自动续跑唤醒（P0 流程闭环）**：修复 Owner 在数秒内批准 Step-Up 卡片后（尤其在被拦回合尚未退出、`turn_taint` 仍命中同一 `turn_id` 竞态窗口下）被拦 `moss act` 静默丢失的问题；`handle_step_up_interaction` 批准后由 Daemon 稳定入队高优系统续跑回合（`KIND_STEP_UP_RESUME`，对已批准 `action_digest` 免 Taint），完整携带 `req_id`、`action_summary`、原 `turn_id` 与 `origin_channel`/`origin_thread_ts`，确保 Moss 立即续跑完成并回执。
 6. **Slack Canvas / Huddle AI 笔记入站解析与受控转交**：识别 `filetype=quip` / `mimetype=application/vnd.slack-docs` 及 Canvas HTML，提取干净 Markdown 并通过 `ContextCache` 将 `<control><a>@U...</a></control>` 解析为真实显示名，按可读文件名 `<file_id>-<clean-title>.md` 落盘（杜绝 `<file_id>-attachment.bin`）；向下级会话转交入站文档时，传递结构化摘要或暂存至受控 handoff dropbox，严禁直接暴露 Moss 私有 `moss/media-inbox/` 路径。
+7. **旧版会话提醒子集缩减防重发**：`runtime-update-notified.json` 改存「已提醒 `(slot_id, binary_version)` 集合」而非完整拼接字符串；仅当出现新的未提醒旧版会话或满 24h 才再次提醒，纯子集减少（如重启 2/3 后仅剩 1 个在忙会话）绝不重复刷屏。
+8. **长工具回合超时续期 + 人格名兜底文案**：`moss_talk.rs` 检测到回合仍在活跃执行 `act restart` 等长耗时工具时不 60s 拦腰硬截断（自动续期）；若确需超时兜底，动态读取当前人格名（杜绝硬编码 `"Moss"`）且取消「去终端看」文案，改为「仍在后台处理中，完成后同步你」。
+9. **`active-slack-target.json` 强制清理防跨线程串线**：回合结束或超时立即清空 `active-slack-target.json`，且 `progress --say` 校验 `msg_id` 匹配当前活跃回合才允许复用 `thread_ts`，杜绝把后续日报/新任务串线发进不相关的旧线程。
 
 ### 9.2 支柱二：Per-Slot 持久化消息总线 + 上级打断控制
 
