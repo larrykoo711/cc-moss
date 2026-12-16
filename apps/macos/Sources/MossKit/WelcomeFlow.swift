@@ -53,12 +53,127 @@ public struct WelcomeFlow: Equatable, Sendable {
 
     // MARK: - Once
 
-    static let seenKey = "welcomeSeen"
+    public static let seenKey = "welcomeSeen"
 
-    public static func shouldShow(_ defaults: UserDefaults) -> Bool { !defaults.bool(forKey: seenKey) }
+    public static func shouldShow(_ defaults: UserDefaults) -> Bool {
+        WelcomePolicy.requiresOnboarding(in: defaults)
+    }
 
-    /// Finished or skipped: don't show it at launch again.
-    public static func markSeen(_ defaults: UserDefaults) { defaults.set(true, forKey: seenKey) }
+    /// Finished or skipped: record completion for the current revision and clear
+    /// any one-shot force-rerun flag so subsequent launches skip Welcome.
+    public static func markSeen(_ defaults: UserDefaults) {
+        WelcomePolicy.markCompleted(defaults)
+    }
+}
+
+/// Versioned Welcome onboarding policy and explicit force-rerun controls.
+///
+/// Normal minor upgrades and restarts launch the runtime immediately without
+/// re-entering Welcome, even if a background dependency is momentarily settling.
+/// Major releases that intentionally require re-onboarding only need to bump
+/// `currentRequiredRevision`. Operators can also force Welcome on startup via
+/// `UserDefaults` (`welcomeForceRerun`) or `config.toml` (`app.welcome_force_rerun`).
+public enum WelcomePolicy {
+    /// Current onboarding revision shipped by this build.
+    /// Bump this constant (e.g. `1 -> 2`) on a major release that intentionally
+    /// requires every returning installation to re-run the Welcome guide.
+    public static let currentRequiredRevision: Int = 1
+
+    /// Baseline revision assigned when auto-migrating legacy installs that only
+    /// persisted `welcomeSeen = true` before `welcomeCompletedRevision` existed.
+    public static let legacyMigratedRevision: Int = 1
+
+    /// `UserDefaults` key storing the highest completed Welcome revision.
+    public static let completedRevisionKey = "welcomeCompletedRevision"
+    /// `UserDefaults` key for a one-shot forced Welcome rerun override.
+    public static let forceRerunDefaultsKey = "welcomeForceRerun"
+    /// `config.toml` key (`[app] welcome_force_rerun`) for forcing Welcome on startup.
+    public static let forceRerunConfigKey = "app.welcome_force_rerun"
+
+    /// Effective completed Welcome revision in `defaults`.
+    /// Auto-migrates legacy users (`welcomeSeen == true` without a stored
+    /// `welcomeCompletedRevision`) to revision `1` so minor upgrades never
+    /// force existing users back into Welcome.
+    public static func completedRevision(in defaults: UserDefaults) -> Int {
+        if defaults.object(forKey: completedRevisionKey) != nil {
+            return max(0, defaults.integer(forKey: completedRevisionKey))
+        }
+        if defaults.bool(forKey: WelcomeFlow.seenKey) {
+            defaults.set(legacyMigratedRevision, forKey: completedRevisionKey)
+            return legacyMigratedRevision
+        }
+        return 0
+    }
+
+    /// Reads the one-shot `UserDefaults` force-rerun override (`welcomeForceRerun`).
+    public static func forceRerunFlag(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: forceRerunDefaultsKey)
+    }
+
+    /// Parses a boolean string from `config.toml` (`app.welcome_force_rerun`),
+    /// accepting `"true"`, `"1"`, or `"yes"` (trimmed, case-insensitive).
+    public static func parseConfigBool(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True if either `UserDefaults` (`welcomeForceRerun`) or `config.toml`
+    /// (`app.welcome_force_rerun`) explicitly requests forcing Welcome.
+    public static func isForceRerunEnabled(
+        defaults: UserDefaults,
+        configRawValue: String? = nil
+    ) -> Bool {
+        forceRerunFlag(in: defaults) || parseConfigBool(configRawValue)
+    }
+
+    /// Persists onboarding completion for `revision` (`welcomeSeen = true` and
+    /// `welcomeCompletedRevision = revision`) and clears the one-shot
+    /// `UserDefaults` `welcomeForceRerun` flag.
+    public static func markCompleted(
+        _ defaults: UserDefaults,
+        revision: Int = currentRequiredRevision
+    ) {
+        let effective = max(1, revision)
+        defaults.set(true, forKey: WelcomeFlow.seenKey)
+        defaults.set(effective, forKey: completedRevisionKey)
+        defaults.removeObject(forKey: forceRerunDefaultsKey)
+    }
+
+    /// Pure policy decision: true when onboarding must run automatically on startup
+    /// (independent of any short-lived `OnboardingResume` checkpoint).
+    public static func requiresOnboarding(
+        welcomeSeen: Bool,
+        completedRevision: Int,
+        requiredRevision: Int = currentRequiredRevision,
+        forceRerun: Bool = false
+    ) -> Bool {
+        if forceRerun { return true }
+        if !welcomeSeen && completedRevision <= 0 { return true }
+        return completedRevision < requiredRevision
+    }
+
+    /// Evaluates the Welcome onboarding policy directly from `defaults` and an
+    /// optional raw `app.welcome_force_rerun` string from `config.toml`.
+    public static func requiresOnboarding(
+        in defaults: UserDefaults,
+        requiredRevision: Int = currentRequiredRevision,
+        configForceRerunRaw: String? = nil
+    ) -> Bool {
+        let seen = defaults.bool(forKey: WelcomeFlow.seenKey)
+        let completed = completedRevision(in: defaults)
+        let forceRerun = isForceRerunEnabled(defaults: defaults, configRawValue: configForceRerunRaw)
+        return requiresOnboarding(
+            welcomeSeen: seen,
+            completedRevision: completed,
+            requiredRevision: requiredRevision,
+            forceRerun: forceRerun
+        )
+    }
 }
 
 /// Short-lived checkpoint persisted while onboarding or Host setup is active so
@@ -309,14 +424,24 @@ public enum FirstRunLaunchGate {
     }
 }
 
-/// Evaluates whether the app may launch its background runtime on startup / restart
-/// or must stay gated inside the onboarding guide until every prerequisite is ready.
+/// Evaluates whether the app launches its background runtime immediately on
+/// startup / upgrade or enters the Welcome onboarding wizard.
+///
+/// Welcome opens automatically ONLY when:
+/// 1. True first run (`!welcomeSeen` and `completedRevision == 0`), OR
+/// 2. A major release explicitly bumped `requiredRevision` above `completedRevision`, OR
+/// 3. An explicit force-rerun override is enabled (`UserDefaults` or `config.toml`), OR
+/// 4. An active Welcome-originated `OnboardingResume` checkpoint exists (e.g. macOS
+///    "Quit & Reopen" after granting Full Disk Access inside Welcome).
+///
+/// Normal returning upgrades and restarts always launch the runtime directly so
+/// transient post-restart probe blips never trap users inside Welcome.
 public enum StartupPreflight {
     public enum Verdict: Equatable, Sendable {
-        /// Onboarding was already completed and every dependency, assistant login,
-        /// and permission check passed: start background runtime immediately.
+        /// Onboarding is already satisfied for the current revision: start background
+        /// runtime immediately.
         case launchRuntime
-        /// Stay locked inside onboarding (zero background processes) until fixed.
+        /// Stay locked inside onboarding (zero background processes) until completed.
         case requireOnboarding(
             startStep: WelcomeFlow.Step,
             openHostSetup: Bool,
@@ -327,13 +452,23 @@ public enum StartupPreflight {
 
     public static func evaluate(
         welcomeSeen: Bool,
+        completedRevision: Int? = nil,
+        requiredRevision: Int = WelcomePolicy.currentRequiredRevision,
+        forceRerun: Bool = false,
         resume: OnboardingResume?,
-        prerequisites: FirstRunLaunchGate.Prerequisites,
+        prerequisites: FirstRunLaunchGate.Prerequisites? = nil,
         lang: Lang = L.lang
     ) -> Verdict {
-        let missing = prerequisites.missingItems(lang: lang)
+        let effectiveCompletedRevision = completedRevision.map { max(0, $0) }
+            ?? (welcomeSeen ? WelcomePolicy.legacyMigratedRevision : 0)
+        let missing = prerequisites?.missingItems(lang: lang) ?? []
 
-        if !welcomeSeen {
+        if WelcomePolicy.requiresOnboarding(
+            welcomeSeen: welcomeSeen,
+            completedRevision: effectiveCompletedRevision,
+            requiredRevision: requiredRevision,
+            forceRerun: forceRerun
+        ) {
             if let resume {
                 let openHost = resume.destination == .welcomeWithHostSetup
                     || resume.destination == .hostSetupOnly
@@ -352,30 +487,29 @@ public enum StartupPreflight {
             )
         }
 
-        if missing.isEmpty {
-            return .launchRuntime
-        }
-
         if let resume {
-            let openHost = resume.destination == .welcomeWithHostSetup
-                || resume.destination == .hostSetupOnly
-            return .requireOnboarding(
-                startStep: resume.welcomeStep,
-                openHostSetup: openHost,
-                isRestartRepair: true,
-                missing: missing
-            )
+            switch resume.destination {
+            case .welcome:
+                return .requireOnboarding(
+                    startStep: resume.welcomeStep,
+                    openHostSetup: false,
+                    isRestartRepair: false,
+                    missing: missing
+                )
+            case .welcomeWithHostSetup:
+                return .requireOnboarding(
+                    startStep: resume.welcomeStep,
+                    openHostSetup: true,
+                    isRestartRepair: false,
+                    missing: missing
+                )
+            case .hostSetupOnly:
+                // Standalone Host setup (from Settings › Moss) resumes after runtime starts.
+                return .launchRuntime
+            }
         }
 
-        // Jump straight to the first step that resolves the blocking item.
-        let first = missing[0]
-        let openHost = first.id == .hostSetup
-        return .requireOnboarding(
-            startStep: first.targetStep,
-            openHostSetup: openHost,
-            isRestartRepair: true,
-            missing: missing
-        )
+        return .launchRuntime
     }
 
     /// True when a returning Host-mode Mac has Slack configured (enabled, valid

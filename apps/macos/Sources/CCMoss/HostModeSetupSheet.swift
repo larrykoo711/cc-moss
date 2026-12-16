@@ -44,6 +44,7 @@ enum HostModeSetupWindow {
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.isReleasedWhenClosed = false
+        w.isRestorable = false
         w.title = L.t("Turn On Host Mode", "开启主人模式")
         w.standardWindowButton(.miniaturizeButton)?.isHidden = true
         w.standardWindowButton(.zoomButton)?.isHidden = true

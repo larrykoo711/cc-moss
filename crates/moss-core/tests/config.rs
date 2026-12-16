@@ -110,6 +110,7 @@ mod setting {
             config::KEYS,
             &[
                 "ui.language",
+                "app.welcome_force_rerun",
                 "claude.permission_mode",
                 "agy.permission_mode",
                 "ask.enabled",

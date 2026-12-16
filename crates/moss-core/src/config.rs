@@ -18,6 +18,7 @@ pub struct Config {
     pub tmux: TmuxConfig,
     pub multiplexer: MultiplexerConfig,
     pub ui: UiConfig,
+    pub app: AppConfig,
     pub update: UpdateConfig,
     pub runtime: RuntimeConfig,
     pub ask: AskConfig,
@@ -131,6 +132,15 @@ pub struct UiConfig {
     pub icons: Icons,
     /// "auto" (or unset), "en" or "zh".
     pub language: Option<String>,
+}
+
+/// `[app]`: macOS desktop app startup and onboarding policy.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Force showing the Welcome onboarding guide on startup (e.g. for major
+    /// release re-onboarding or deliberate setup re-runs). Default `false`.
+    pub welcome_force_rerun: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -947,6 +957,7 @@ pub fn is_valid_quiet_hours(raw: &str) -> bool {
 /// is the user's to edit by hand.
 pub const KEYS: &[&str] = &[
     "ui.language",
+    "app.welcome_force_rerun",
     "claude.permission_mode",
     "agy.permission_mode",
     "ask.enabled",
@@ -1151,6 +1162,7 @@ const MAX_AUTO_RESTORE_LIMIT: u32 = 32;
 
 /// Keys stored as TOML booleans rather than strings.
 const BOOL_KEYS: &[&str] = &[
+    "app.welcome_force_rerun",
     "ask.enabled",
     "moss.enabled",
     "moss.digest",
@@ -1366,7 +1378,8 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         "moss.effort" => MOSS_EFFORTS,
         "restore.bypass_policy" => BYPASS_POLICIES,
         "multiplexer.backend" => MULTIPLEXER_BACKENDS,
-        "ask.enabled"
+        "app.welcome_force_rerun"
+        | "ask.enabled"
         | "moss.enabled"
         | "moss.digest"
         | "moss.actions"
@@ -1406,6 +1419,7 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "auto".into())),
+        "app.welcome_force_rerun" => Ok(config.app.welcome_force_rerun.to_string()),
         "claude.permission_mode" => Ok(config.claude.permission_mode.as_str().into()),
         "agy.permission_mode" => Ok(config.agy.permission_mode.as_str().into()),
         "ask.enabled" => Ok(config.ask.enabled.to_string()),
@@ -2039,5 +2053,37 @@ mod tests {
         .unwrap();
         assert!(!custom.runtime.disable_agy_autoupdater);
         assert!(custom.runtime.disable_claude_autoupdater);
+    }
+
+    #[test]
+    fn app_welcome_force_rerun_defaults_false_and_roundtrips() {
+        let def = Config::default();
+        assert!(!def.app.welcome_force_rerun);
+        assert_eq!(
+            get_setting(&def, "app.welcome_force_rerun"),
+            Ok("false".into())
+        );
+
+        assert_eq!(
+            check_setting("app.welcome_force_rerun", " TRUE "),
+            Ok("true".into())
+        );
+        assert_eq!(
+            check_setting("app.welcome_force_rerun", "false"),
+            Ok("false".into())
+        );
+        assert_eq!(
+            check_setting("app.welcome_force_rerun", "yes"),
+            Err(SettingError::BadValue(BOOLS))
+        );
+
+        let text = set_in_text("", "app.welcome_force_rerun", "true").unwrap();
+        assert!(text.contains("[app]\nwelcome_force_rerun = true"), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.app.welcome_force_rerun);
+        assert_eq!(
+            get_setting(&parsed, "app.welcome_force_rerun"),
+            Ok("true".into())
+        );
     }
 }

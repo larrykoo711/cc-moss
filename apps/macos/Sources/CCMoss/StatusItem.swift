@@ -257,6 +257,7 @@ final class PanelController {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
         panel.animationBehavior = .utilityWindow
         panel.onClose = { [weak self] in self?.didHide() }
@@ -507,43 +508,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Runs before starting any background daemon/watchers/pet/alerts:
-    /// 1. First-time installs (`!welcomeSeen`) stay strictly inside Welcome.
-    /// 2. Restarts (`welcomeSeen`) self-check CLI, terminal tools, tmux, selected
-    ///    Claude/AGY installation & login, and Host FDA/Slack; any missing item
-    ///    gates the app inside onboarding until fixed and Ready.
+    /// Evaluates startup onboarding policy before starting background runtime:
+    /// 1. Shows Welcome ONLY on true first run, a major-version onboarding revision
+    ///    bump (`completedRevision < WelcomePolicy.currentRequiredRevision`), an
+    ///    explicit force-rerun override (`UserDefaults` `welcomeForceRerun` or
+    ///    `config.toml` `app.welcome_force_rerun = true`), or an active Welcome
+    ///    `OnboardingResume` checkpoint (e.g. FDA "Quit & Reopen").
+    /// 2. Normal returning upgrades and restarts launch the runtime immediately
+    ///    without re-entering Welcome; any real permission or daemon issue is
+    ///    surfaced non-blockingly in the panel, Settings, and doctor.
     private func runStartupPreflight() async {
         let resume = OnboardingResume.consume(from: .standard)
-        let welcomeSeen = !WelcomeFlow.shouldShow(.standard)
-
-        if !welcomeSeen {
-            let startStep = resume?.welcomeStep ?? .welcome
-            let openHost = resume.map { $0.destination == .welcomeWithHostSetup || $0.destination == .hostSetupOnly } ?? false
-            lockedRestartRepair = false
-            lockedDefaultStep = startStep
-            lockedOpenHostSetup = openHost
-            preflightChecking = false
-            onboardingLocked = true
-            statusItem?.setOnboardingPending(true)
-            let delay = resume != nil ? 0.55 : 0.75
-            try? await Task.sleep(for: .seconds(delay))
-            guard onboardingLocked else { return }
-            WelcomeWindow.show(
-                model: model,
-                start: startStep,
-                openHostSetupOnAppear: openHost,
-                firstRunLocked: true,
-                isRestartRepair: false
-            )
-            return
+        let configForceRerunRaw: String? = if let client = model.client {
+            try? await client.config(WelcomePolicy.forceRerunConfigKey)
+        } else {
+            nil
         }
-
-        // Returning install / restart: verify dependencies, assistant login, and Host readiness.
-        let prereqs = await evaluateRestartPrerequisites()
+        let welcomeSeen = UserDefaults.standard.bool(forKey: WelcomeFlow.seenKey)
+        let completedRevision = WelcomePolicy.completedRevision(in: .standard)
+        let forceRerun = WelcomePolicy.isForceRerunEnabled(
+            defaults: .standard,
+            configRawValue: configForceRerunRaw
+        )
         let verdict = StartupPreflight.evaluate(
-            welcomeSeen: true,
-            resume: resume,
-            prerequisites: prereqs
+            welcomeSeen: welcomeSeen,
+            completedRevision: completedRevision,
+            requiredRevision: WelcomePolicy.currentRequiredRevision,
+            forceRerun: forceRerun,
+            resume: resume
         )
 
         preflightChecking = false
@@ -557,25 +549,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pendingLink = nil
                 panel?.show()
             }
-            if let resume {
-                // Skip reopening Welcome if a restart-repair Host user just
-                // fixed their last blocker (e.g. FDA Quit & Reopen) and is now Ready.
-                let skipCompletedRepair = prereqs.mode == .host && resume.destination != .hostSetupOnly
-                if !skipCompletedRepair {
-                    try? await Task.sleep(for: .seconds(0.5))
-                    switch resume.destination {
-                    case .welcome:
-                        WelcomeWindow.show(model: model, start: resume.welcomeStep)
-                    case .welcomeWithHostSetup:
-                        WelcomeWindow.show(
-                            model: model,
-                            start: resume.welcomeStep,
-                            openHostSetupOnAppear: true
-                        )
-                    case .hostSetupOnly:
-                        HostModeSetupWindow.show(model: model)
-                    }
-                }
+            if let resume, resume.destination == .hostSetupOnly {
+                try? await Task.sleep(for: .seconds(0.5))
+                HostModeSetupWindow.show(model: model)
             }
 
         case let .requireOnboarding(startStep, openHostSetup, isRestartRepair, _):
@@ -585,7 +561,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lockedDefaultStep = startStep
             lockedOpenHostSetup = openHostSetup
             statusItem?.setOnboardingPending(true)
-            try? await Task.sleep(for: .seconds(0.4))
+            let delay = resume != nil ? 0.55 : 0.75
+            try? await Task.sleep(for: .seconds(delay))
             guard onboardingLocked else { return }
             WelcomeWindow.show(
                 model: model,
@@ -595,76 +572,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 isRestartRepair: isRestartRepair
             )
         }
-    }
-
-    private func evaluateRestartPrerequisites() async -> FirstRunLaunchGate.Prerequisites {
-        guard let client = model.client else {
-            return FirstRunLaunchGate.Prerequisites.evaluate(
-                cliAvailable: false,
-                plan: nil,
-                mode: .steward,
-                hostGateReady: false
-            )
-        }
-        async let planTask: InstallPlan? = try? client.installPlan()
-        async let rawAgentTask: String? = try? client.config("sessions.default_agent")
-        async let modeTask: MossMode = client.mossMode()
-
-        let plan = await planTask
-        let rawAgent = await rawAgentTask
-        let mode = await modeTask
-
-        let configuredAgent: AgentKind? = rawAgent
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .flatMap(AgentKind.init(rawValue:))
-        let effectiveAgent = configuredAgent ?? plan?.preferredAgent ?? .claude
-        model.defaultAgent = effectiveAgent
-
-        var hostGateReady = (mode != .host)
-        if mode == .host {
-            async let readinessTask: HostReadiness? = try? client.hostCheck()
-            async let slackStatusTask: SlackStatus? = try? client.slackStatus()
-            async let slackEnabledTask: String? = try? client.config(SlackConfigSnapshot.enabledKey)
-            async let slackOwnerTask: String? = try? client.config(SlackConfigSnapshot.ownerUserIdKey)
-
-            let readiness = await readinessTask
-            let initialSlackStatus = await slackStatusTask
-            let slackEnabled = HostReadiness.boolValue(await slackEnabledTask, default: false)
-            let slackOwner = await slackOwnerTask
-            let slackStatus = await StartupPreflight.pollSlackStatusForBootHandshake(
-                initial: initialSlackStatus,
-                slackEnabled: slackEnabled,
-                configuredOwnerUserId: slackOwner,
-                maxWaitAttempts: 10
-            ) {
-                try? await client.slackStatus()
-            }
-            let fda = await FullDiskAccess.probeEffective(readiness: readiness)
-            if let fda {
-                PermissionCenter.shared.syncFullDiskAccess(fda.grant)
-            }
-            var installedAgents: [AgentKind] = []
-            if plan?.hasClaude == true { installedAgents.append(.claude) }
-            if plan?.hasAgy == true { installedAgents.append(.agy) }
-            let gate = HostModeGate.evaluate(
-                readiness: readiness,
-                liveFullDiskAccess: fda?.grant ?? .unknown,
-                installedAgents: installedAgents,
-                slackStatus: slackStatus,
-                slackOwnerUserId: slackOwner,
-                deferBackgroundService: true
-            )
-            hostGateReady = gate.isReady
-        }
-
-        return FirstRunLaunchGate.Prerequisites.evaluate(
-            cliAvailable: true,
-            plan: plan,
-            selectedAgent: effectiveAgent,
-            mode: mode,
-            hostGateReady: hostGateReady,
-            requireAllParts: false
-        )
     }
 
     private func activateRuntime(openPendingLink: Bool) {

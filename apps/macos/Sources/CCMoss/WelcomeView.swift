@@ -1449,7 +1449,7 @@ struct WelcomeView: View {
     }
 
     private func persistWelcomeCheckpoint(withHostSetup: Bool) {
-        guard live else { return }
+        guard live, firstRunLocked || withHostSetup else { return }
         OnboardingResume(
             destination: withHostSetup ? .welcomeWithHostSetup : .welcome,
             welcomeStep: flow.step
@@ -2336,6 +2336,10 @@ private struct StartupChoice: View {
                             } else {
                                 SoftButton(title: L.t("Allow", "去允许"), icon: "lock.open", prominent: true) {
                                     if live {
+                                        OnboardingResume(
+                                            destination: .welcome,
+                                            welcomeStep: WelcomeWindow.currentStep
+                                        ).save(to: .standard)
                                         PermissionWindowArranger.openSettingsBesideCurrentWindow(
                                             url: Opener.fullDiskAccessSettings,
                                             preferredWindow: WelcomeWindow.currentWindow
@@ -2531,6 +2535,7 @@ enum WelcomeWindow {
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.isReleasedWhenClosed = false
+        w.isRestorable = false
         w.animationBehavior = .none
         w.title = L.t("Welcome to cc-moss", "欢迎使用 cc-moss")
         w.standardWindowButton(.miniaturizeButton)?.isHidden = true

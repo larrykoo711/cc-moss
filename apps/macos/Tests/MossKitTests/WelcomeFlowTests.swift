@@ -213,15 +213,64 @@ import Testing
         #expect(loggedOut.missingItems(lang: .en).first?.targetStep == .assistant)
     }
 
-    @Test func startupPreflightGatesRestartWhenDependenciesOrLoginBreak() {
+    @Test func welcomePolicyRevisionMigrationForceRerunAndMarkCompleted() {
+        let d = defaults()
+
+        // 1. Fresh install: no keys set -> completedRevision = 0, requires onboarding.
+        #expect(WelcomePolicy.completedRevision(in: d) == 0)
+        #expect(WelcomePolicy.requiresOnboarding(in: d))
+        #expect(WelcomeFlow.shouldShow(d))
+        #expect(FirstRunLaunchGate.isLocked(d))
+
+        // 2. Legacy returning user (`welcomeSeen = true`, no `welcomeCompletedRevision`):
+        //    auto-migrated to revision 1 so minor upgrades never force Welcome.
+        let legacy = defaults()
+        legacy.set(true, forKey: WelcomeFlow.seenKey)
+        #expect(legacy.object(forKey: WelcomePolicy.completedRevisionKey) == nil)
+        #expect(WelcomePolicy.completedRevision(in: legacy) == WelcomePolicy.legacyMigratedRevision)
+        #expect(legacy.integer(forKey: WelcomePolicy.completedRevisionKey) == 1)
+        #expect(!WelcomePolicy.requiresOnboarding(in: legacy))
+        #expect(!WelcomeFlow.shouldShow(legacy))
+        #expect(!FirstRunLaunchGate.isLocked(legacy))
+        // Future major bump (requiredRevision = 2) still triggers re-onboarding for legacy rev 1.
+        #expect(WelcomePolicy.requiresOnboarding(in: legacy, requiredRevision: 2))
+
+        // 3. Explicit force-rerun via UserDefaults (`welcomeForceRerun`).
+        legacy.set(true, forKey: WelcomePolicy.forceRerunDefaultsKey)
+        #expect(WelcomePolicy.forceRerunFlag(in: legacy))
+        #expect(WelcomePolicy.isForceRerunEnabled(defaults: legacy))
+        #expect(WelcomePolicy.requiresOnboarding(in: legacy))
+        #expect(WelcomeFlow.shouldShow(legacy))
+
+        // 4. markCompleted / markSeen persists welcomeSeen = true, completedRevision = current,
+        //    and clears the one-shot UserDefaults welcomeForceRerun flag.
+        WelcomeFlow.markSeen(legacy)
+        #expect(legacy.bool(forKey: WelcomeFlow.seenKey))
+        #expect(legacy.integer(forKey: WelcomePolicy.completedRevisionKey) == WelcomePolicy.currentRequiredRevision)
+        #expect(legacy.object(forKey: WelcomePolicy.forceRerunDefaultsKey) == nil)
+        #expect(!WelcomePolicy.forceRerunFlag(in: legacy))
+        #expect(!WelcomePolicy.requiresOnboarding(in: legacy))
+
+        // 5. Explicit force-rerun via config.toml (`app.welcome_force_rerun`) parser.
+        for truthy in ["true", "TRUE", " 1 ", "yes", "Yes"] {
+            #expect(WelcomePolicy.parseConfigBool(truthy))
+            #expect(WelcomePolicy.isForceRerunEnabled(defaults: legacy, configRawValue: truthy))
+            #expect(WelcomePolicy.requiresOnboarding(in: legacy, configForceRerunRaw: truthy))
+        }
+        for falsy in [nil, "", "false", "0", "no", "off", "random"] {
+            #expect(!WelcomePolicy.parseConfigBool(falsy))
+            #expect(!WelcomePolicy.isForceRerunEnabled(defaults: legacy, configRawValue: falsy))
+            #expect(!WelcomePolicy.requiresOnboarding(in: legacy, configForceRerunRaw: falsy))
+        }
+    }
+
+    @Test func startupPreflightPolicyForFirstRunUpgradesMajorBumpForceRerunAndResume() {
         let readyPlan = InstallPlan(
             schema: 1,
             parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
             agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
             missingTools: []
         )
-
-        // 1. Returning healthy Host Mac -> launches runtime immediately.
         let healthy = FirstRunLaunchGate.Prerequisites.evaluate(
             cliAvailable: true,
             plan: readyPlan,
@@ -229,113 +278,118 @@ import Testing
             mode: .host,
             hostGateReady: true
         )
-        #expect(StartupPreflight.evaluate(welcomeSeen: true, resume: nil, prerequisites: healthy) == .launchRuntime)
 
-        // 2. Returning Mac after restart where AGY logged out -> blocked at .assistant (isRestartRepair = true).
-        let agyLoggedOutPlan = InstallPlan(
-            schema: 1,
-            parts: InstallPlan.shown.map { .init(part: $0, state: .ready, summary: nil) },
-            agents: [.init(id: "agy", installed: true, loggedIn: false, ready: false)],
-            missingTools: []
-        )
-        let agyLoggedOut = FirstRunLaunchGate.Prerequisites.evaluate(
-            cliAvailable: true,
-            plan: agyLoggedOutPlan,
-            selectedAgent: .agy,
-            mode: .steward,
-            hostGateReady: false
-        )
-        if case let .requireOnboarding(step, openHost, repair, missing) = StartupPreflight.evaluate(
-            welcomeSeen: true,
+        // 1. True first run (`welcomeSeen = false`, `completedRevision = 0`) -> `.requireOnboarding`.
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: false,
+            completedRevision: 0,
+            requiredRevision: WelcomePolicy.currentRequiredRevision,
+            forceRerun: false,
             resume: nil,
-            prerequisites: agyLoggedOut,
-            lang: .zh
+            prerequisites: healthy,
+            lang: .en
         ) {
-            #expect(step == .assistant)
+            #expect(step == .welcome)
             #expect(!openHost)
-            #expect(repair)
-            #expect(missing.map(\.id) == [.selectedAssistantNeedsLogin])
+            #expect(!repair)
         } else {
-            Issue.record("Expected restart preflight to gate when selected assistant is not signed in")
+            Issue.record("Expected first run to require onboarding")
         }
 
-        // 3. Returning Host Mac where FDA or Slack broke after restart -> opens .assistant + Host setup directly.
-        let hostBroken = FirstRunLaunchGate.Prerequisites.evaluate(
+        // 2. Legacy returning user (`welcomeSeen = true`, no completedRevision key):
+        //    auto-migrated to rev 1 -> normal restart launches runtime EVEN IF a transient
+        //    restart prerequisite (e.g. Slack/FDA/agent login/tmux/hooks) is not ready!
+        let legacyDefaults = defaults()
+        legacyDefaults.set(true, forKey: WelcomeFlow.seenKey)
+        let migratedRev = WelcomePolicy.completedRevision(in: legacyDefaults)
+        #expect(migratedRev == 1)
+
+        let transientHostBlip = FirstRunLaunchGate.Prerequisites.evaluate(
             cliAvailable: true,
             plan: readyPlan,
             selectedAgent: .agy,
             mode: .host,
             hostGateReady: false
         )
-        if case let .requireOnboarding(step, openHost, repair, missing) = StartupPreflight.evaluate(
-            welcomeSeen: true,
-            resume: nil,
-            prerequisites: hostBroken,
-            lang: .en
-        ) {
-            #expect(step == .assistant)
-            #expect(openHost)
-            #expect(repair)
-            #expect(missing.map(\.id) == [.hostSetup])
-        } else {
-            Issue.record("Expected restart preflight to open Host setup when FDA/Slack is missing")
-        }
+        #expect(!transientHostBlip.isSatisfied)
+        #expect(
+            StartupPreflight.evaluate(
+                welcomeSeen: true,
+                completedRevision: migratedRev,
+                requiredRevision: WelcomePolicy.currentRequiredRevision,
+                forceRerun: false,
+                resume: nil,
+                prerequisites: transientHostBlip,
+                lang: .en
+            ) == .launchRuntime
+        )
 
-        // 4. Returning Mac where tmux or hooks broke -> opens .tools.
-        let hooksBrokenPlan = InstallPlan(
+        let transientLoginBlipPlan = InstallPlan(
             schema: 1,
             parts: [.init(part: "hooks", state: .changes, summary: "hooks")],
-            agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
+            agents: [.init(id: "agy", installed: true, loggedIn: false, ready: false)],
             missingTools: ["tmux"]
         )
-        let hooksBroken = FirstRunLaunchGate.Prerequisites.evaluate(
+        let transientLoginBlip = FirstRunLaunchGate.Prerequisites.evaluate(
             cliAvailable: true,
-            plan: hooksBrokenPlan,
+            plan: transientLoginBlipPlan,
             selectedAgent: .agy,
             mode: .steward,
             hostGateReady: false
         )
+        #expect(
+            StartupPreflight.evaluate(
+                welcomeSeen: true,
+                completedRevision: migratedRev,
+                requiredRevision: WelcomePolicy.currentRequiredRevision,
+                forceRerun: false,
+                resume: nil,
+                prerequisites: transientLoginBlip,
+                lang: .zh
+            ) == .launchRuntime
+        )
+
+        // 3. Major release bump (`completedRevision = 1`, `requiredRevision = 2`) -> `.requireOnboarding`.
         if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
             welcomeSeen: true,
+            completedRevision: 1,
+            requiredRevision: 2,
+            forceRerun: false,
             resume: nil,
-            prerequisites: hooksBroken,
+            prerequisites: healthy,
             lang: .en
         ) {
-            #expect(step == .tools)
+            #expect(step == .welcome)
             #expect(!openHost)
-            #expect(repair)
+            #expect(!repair)
         } else {
-            Issue.record("Expected restart preflight to gate at .tools when tmux/hooks are missing")
+            Issue.record("Expected major release revision bump to require onboarding")
         }
 
-        // 5. Returning Mac where only optional skills changed (hooks & tmux still ready) -> launches runtime.
-        let skillsUpdatePlan = InstallPlan(
-            schema: 1,
-            parts: [
-                .init(part: "hooks", state: .ready, summary: nil),
-                .init(part: "skills", state: .changes, summary: "SKILL.md"),
-                .init(part: "tmux", state: .ready, summary: nil),
-                .init(part: "starship", state: .ready, summary: nil),
-                .init(part: "shell", state: .ready, summary: nil),
-            ],
-            agents: [.init(id: "agy", installed: true, loggedIn: true, ready: true)],
-            missingTools: []
-        )
-        let restartWithSkillUpdate = FirstRunLaunchGate.Prerequisites.evaluate(
-            cliAvailable: true,
-            plan: skillsUpdatePlan,
-            selectedAgent: .agy,
-            mode: .host,
-            hostGateReady: true,
-            requireAllParts: false
-        )
-        #expect(StartupPreflight.evaluate(welcomeSeen: true, resume: nil, prerequisites: restartWithSkillUpdate) == .launchRuntime)
+        // 4. Explicit `forceRerun = true` (from config.toml or UserDefaults) -> `.requireOnboarding`.
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            completedRevision: 1,
+            requiredRevision: 1,
+            forceRerun: true,
+            resume: nil,
+            prerequisites: healthy,
+            lang: .en
+        ) {
+            #expect(step == .welcome)
+            #expect(!openHost)
+            #expect(!repair)
+        } else {
+            Issue.record("Expected explicit forceRerun override to require onboarding")
+        }
 
-        // 6. First-run with Quit & Reopen resume checkpoint -> preserves exact step + Host setup.
-        let resume = OnboardingResume(destination: .welcomeWithHostSetup, welcomeStep: .assistant)
+        // 5. Active `OnboardingResume` checkpoints respect resume destination & step:
+        // 5a. First-run with Quit & Reopen checkpoint -> preserves step + Host setup.
+        let welcomeHostResume = OnboardingResume(destination: .welcomeWithHostSetup, welcomeStep: .assistant)
         if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
             welcomeSeen: false,
-            resume: resume,
+            completedRevision: 0,
+            resume: welcomeHostResume,
             prerequisites: healthy,
             lang: .en
         ) {
@@ -343,8 +397,58 @@ import Testing
             #expect(openHost)
             #expect(!repair)
         } else {
-            Issue.record("Expected first-run to stay locked in onboarding even if tools are ready")
+            Issue.record("Expected first-run resume to preserve step and Host setup")
         }
+
+        // 5b. Returning user with active Welcome FDA Quit & Reopen checkpoint -> resumes Welcome step.
+        let welcomeOnlyResume = OnboardingResume(destination: .welcome, welcomeStep: .startup)
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            completedRevision: 1,
+            requiredRevision: 1,
+            forceRerun: false,
+            resume: welcomeOnlyResume,
+            prerequisites: healthy,
+            lang: .en
+        ) {
+            #expect(step == .startup)
+            #expect(!openHost)
+            #expect(!repair)
+        } else {
+            Issue.record("Expected active Welcome resume checkpoint to reopen Welcome at saved step")
+        }
+
+        // 5c. Returning user with Welcome + Host setup checkpoint -> resumes Welcome + Host setup.
+        if case let .requireOnboarding(step, openHost, repair, _) = StartupPreflight.evaluate(
+            welcomeSeen: true,
+            completedRevision: 1,
+            requiredRevision: 1,
+            forceRerun: false,
+            resume: welcomeHostResume,
+            prerequisites: healthy,
+            lang: .en
+        ) {
+            #expect(step == .assistant)
+            #expect(openHost)
+            #expect(!repair)
+        } else {
+            Issue.record("Expected active Welcome+Host resume checkpoint to reopen Host setup in Welcome")
+        }
+
+        // 5d. Returning user with standalone Host setup checkpoint (Settings › Moss) -> launches runtime
+        //     so AppDelegate can reopen standalone HostModeSetupWindow without locking inside Welcome.
+        let hostOnlyResume = OnboardingResume(destination: .hostSetupOnly, welcomeStep: .assistant)
+        #expect(
+            StartupPreflight.evaluate(
+                welcomeSeen: true,
+                completedRevision: 1,
+                requiredRevision: 1,
+                forceRerun: false,
+                resume: hostOnlyResume,
+                prerequisites: healthy,
+                lang: .en
+            ) == .launchRuntime
+        )
     }
 
     @Test func startupPreflightWaitsForSlackBootHandshakeWithoutFalseGating() async {
