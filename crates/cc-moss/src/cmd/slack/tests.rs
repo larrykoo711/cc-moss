@@ -4216,6 +4216,45 @@ fn slack_supervisor_stale_heartbeat_respects_wake_grace_and_triggers_recovery() 
 }
 
 #[test]
+fn should_auto_attach_long_reply_gates_walls_of_text_while_preserving_briefs_and_controls() {
+    // Short / L1 brief stays inline.
+    assert!(!replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        "Short verdict\n- item 1\n- item 2",
+    ));
+    // Runaway char wall (>= 1800 chars) auto-upgrades to .md attachment.
+    let char_wall = "甲".repeat(replies::AUTO_ATTACH_REPLY_CHAR_LIMIT);
+    assert!(replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        &char_wall,
+    ));
+    // Runaway line wall (>= 28 non-empty lines) auto-upgrades even if under 1800 chars.
+    let line_wall = (1..=replies::AUTO_ATTACH_REPLY_LINE_LIMIT)
+        .map(|i| format!("- item {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        false,
+        &line_wall,
+    ));
+    // Replies carrying interactive buttons/confirms/sessions remain inline so controls stay clickable.
+    assert!(!replies::should_auto_attach_long_reply(
+        TurnOrigin::User,
+        true,
+        &char_wall,
+    ));
+    // Internal-origin replies never auto-attach.
+    assert!(!replies::should_auto_attach_long_reply(
+        TurnOrigin::Internal,
+        false,
+        &char_wall,
+    ));
+}
+
+#[test]
 fn flush_moss_replies_deletes_placeholder_and_turn_control_aborts_out_of_band() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();

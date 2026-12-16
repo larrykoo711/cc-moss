@@ -1,6 +1,124 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Character count threshold above which a plain Slack chat reply is automatically
+/// upgraded to a `.md` file attachment (`files.uploadV2`) + 3-line teaser so runaway
+/// walls of text never flood a Slack DM or channel.
+pub(super) const AUTO_ATTACH_REPLY_CHAR_LIMIT: usize = 1_800;
+/// Non-empty line count threshold for automatic `.md` file attachment upgrade.
+pub(super) const AUTO_ATTACH_REPLY_LINE_LIMIT: usize = 28;
+
+/// Decide whether a plain user-turn Slack reply should be auto-upgraded into a `.md`
+/// file attachment + 3-line teaser. Replies with interactive buttons/confirms/sessions
+/// stay inline so their Block Kit controls remain clickable.
+pub(super) fn should_auto_attach_long_reply(
+    origin: TurnOrigin,
+    has_interactive_markers: bool,
+    text: &str,
+) -> bool {
+    if origin != TurnOrigin::User || has_interactive_markers {
+        return false;
+    }
+    let char_count = text.chars().count();
+    if char_count >= AUTO_ATTACH_REPLY_CHAR_LIMIT {
+        return true;
+    }
+    let non_empty_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    non_empty_lines >= AUTO_ATTACH_REPLY_LINE_LIMIT
+}
+
+/// Attempt to deliver an oversized plain chat reply via `files.uploadV2` (`.md` + 3-line teaser).
+/// Returns `true` if uploaded cleanly; returns `false` on any error so the caller gracefully
+/// falls back to normal chunked chat posting without losing the reply.
+#[allow(clippy::too_many_arguments)]
+fn try_auto_attach_long_reply(
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    channel: &str,
+    thread_ts: Option<&str>,
+    msg_id: &str,
+    outbound_text: &str,
+) -> bool {
+    let safe_md = policy::sanitize_outbound(outbound_text);
+    let safe_md = if !channel.starts_with('D') {
+        policy::scrub_channel_leakage(&safe_md)
+    } else {
+        safe_md
+    };
+    let title = safe_md
+        .lines()
+        .map(str::trim)
+        .find_map(|l| {
+            l.strip_prefix('#')
+                .map(|rest| rest.trim_start_matches('#').trim())
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect::<String>())
+        .unwrap_or_else(|| {
+            if crate::i18n::lang() == crate::i18n::Lang::Zh {
+                "详细回复".to_string()
+            } else {
+                "Detailed Reply".to_string()
+            }
+        });
+    let mut teaser = delivery::build_three_line_teaser(&safe_md, None);
+    if teaser.is_empty() {
+        teaser = title.clone();
+    }
+    let comment = UploadComment::InitialComment(teaser);
+    match execute_three_step_upload_parts(
+        api,
+        bot_token,
+        channel,
+        thread_ts,
+        "reply-details.md",
+        &title,
+        Some("markdown"),
+        comment,
+        safe_md.as_bytes(),
+    ) {
+        Ok(file_id) => {
+            let chars = outbound_text.chars().count();
+            let non_empty_lines = outbound_text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            log_daemon(
+                paths,
+                &format!(
+                    "auto-attached oversized Slack reply {msg_id} ({chars} chars, {non_empty_lines} lines) as file {file_id}"
+                ),
+            );
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "slack") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Info,
+                    "slack",
+                    "reply_auto_attached_markdown",
+                )
+                .decision("upgrade")
+                .data(serde_json::json!({
+                    "msg_id": msg_id,
+                    "chars": chars,
+                    "non_empty_lines": non_empty_lines,
+                    "file_id": file_id,
+                }))
+                .emit();
+            }
+            true
+        }
+        Err(e) => {
+            log_daemon(
+                paths,
+                &format!(
+                    "auto-attach fallback for oversized reply {msg_id} failed ({e:?}); posting inline chat chunks"
+                ),
+            );
+            false
+        }
+    }
+}
+
 /// Strip any accidental literal `NO_REPLY` token/line from an outbound Slack reply,
 /// and scrub internal leaks (persona filenames, `.snapshots/` paths, ULIDs) whenever
 /// a `.snapshots/` path appears in the outbound text.
@@ -595,49 +713,72 @@ pub(super) fn flush_moss_replies_with_context(
                             }
                         }
                     }
-                    let mut rendered = format::render_reply_messages(
+                    let has_interactive_markers = !reply.buttons.is_empty()
+                        || !reply.proposals.is_empty()
+                        || !reply.sessions.is_empty();
+                    let auto_attached = should_auto_attach_long_reply(
+                        target.origin,
+                        has_interactive_markers,
                         &outbound_text,
-                        format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
+                    ) && try_auto_attach_long_reply(
+                        paths,
+                        api,
+                        bot_token,
+                        &post_channel,
+                        post_thread.as_deref(),
+                        msg_id,
+                        &outbound_text,
                     );
-                    if let Some(last) = rendered.last_mut() {
-                        let session_names = resolve_session_display_names(state, &reply.sessions);
-                        blockkit::append_reply_marker_blocks(
-                            &mut last.blocks,
-                            reply,
-                            &target_chat_key_str,
-                            &session_names,
-                        );
-                        let is_substantive = target.origin == TurnOrigin::User
-                            && (outbound_text.chars().count() >= 120
-                                || outbound_text.contains('\n'));
-                        if is_substantive {
-                            let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
-                            blockkit::append_feedback_buttons_block(&mut last.blocks, msg_id, zh);
-                        }
-                    }
-                    let streamed = target.origin == TurnOrigin::User
-                        && rendered.len() == 1
-                        && outbound_text.chars().count() >= 180
-                        && post_thread.is_some()
-                        && try_stream_reply(
-                            paths,
-                            api,
-                            bot_token,
-                            &post_channel,
-                            post_thread.as_deref(),
+                    if !auto_attached {
+                        let mut rendered = format::render_reply_messages(
                             &outbound_text,
-                            &rendered[0].blocks,
+                            format::SLACK_MARKDOWN_BLOCK_CHAR_LIMIT,
                         );
-                    if !streamed {
-                        for msg in rendered {
-                            post_rendered_reply_chunk(
+                        if let Some(last) = rendered.last_mut() {
+                            let session_names =
+                                resolve_session_display_names(state, &reply.sessions);
+                            blockkit::append_reply_marker_blocks(
+                                &mut last.blocks,
+                                reply,
+                                &target_chat_key_str,
+                                &session_names,
+                            );
+                            let is_substantive = target.origin == TurnOrigin::User
+                                && (outbound_text.chars().count() >= 120
+                                    || outbound_text.contains('\n'));
+                            if is_substantive {
+                                let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+                                blockkit::append_feedback_buttons_block(
+                                    &mut last.blocks,
+                                    msg_id,
+                                    zh,
+                                );
+                            }
+                        }
+                        let streamed = target.origin == TurnOrigin::User
+                            && rendered.len() == 1
+                            && outbound_text.chars().count() >= 180
+                            && post_thread.is_some()
+                            && try_stream_reply(
                                 paths,
                                 api,
                                 bot_token,
                                 &post_channel,
                                 post_thread.as_deref(),
-                                msg,
+                                &outbound_text,
+                                &rendered[0].blocks,
                             );
+                        if !streamed {
+                            for msg in rendered {
+                                post_rendered_reply_chunk(
+                                    paths,
+                                    api,
+                                    bot_token,
+                                    &post_channel,
+                                    post_thread.as_deref(),
+                                    msg,
+                                );
+                            }
                         }
                     }
                 }
