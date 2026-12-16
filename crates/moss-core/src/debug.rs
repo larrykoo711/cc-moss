@@ -695,6 +695,14 @@ fn should_prune_now(now_ms: i64) -> bool {
 ///
 /// Never panics and swallows I/O errors cleanly.
 pub fn emit(event: DebugEvent) -> bool {
+    // Keep `cargo test` runs from writing synthetic test events into the real
+    // user `~/Library/Logs/cc-moss` unless a test explicitly scopes its state/log dir.
+    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+        && std::env::var_os("CC_MOSS_LOG_DIR").is_none()
+        && std::env::var_os("CC_MOSS_STATE_DIR").is_none()
+    {
+        return false;
+    }
     let now = now_ms();
     let env_override = parse_env_override();
     if event.level < DebugLevel::Warn {

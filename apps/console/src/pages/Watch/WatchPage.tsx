@@ -298,9 +298,11 @@ function HygieneTile({
   )
 }
 
+let cachedWatchSnapshot: RuntimeWatchResponse | null = null
+
 export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPageProps>) {
-  const [data, setData] = useState<RuntimeWatchResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [data, setData] = useState<RuntimeWatchResponse | null>(() => cachedWatchSnapshot)
+  const [loading, setLoading] = useState(() => cachedWatchSnapshot === null)
   const [checking, setChecking] = useState(false)
   const [reconciling, setReconciling] = useState(false)
   const [dispatchingTarget, setDispatchingTarget] = useState<string | null>(null)
@@ -319,10 +321,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
       abortRef.current?.abort()
       const controller = new AbortController()
       abortRef.current = controller
-      if (!silent) setLoading(true)
+      if (!silent && cachedWatchSnapshot === null) setLoading(true)
       try {
         const res = await api.getRuntimeWatch(controller.signal)
         if (!controller.signal.aborted) {
+          cachedWatchSnapshot = res
           setData(res)
           setError(null)
           onAlertCountChange?.(res.alert_count)
@@ -339,7 +342,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
   )
 
   useEffect(() => {
-    void loadWatch()
+    void loadWatch(cachedWatchSnapshot !== null)
     return () => abortRef.current?.abort()
   }, [loadWatch])
 
@@ -375,6 +378,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     const pending = notify.loading('正在核查上游版本与巡检状态…', { id: 'moss-watch-check' })
     try {
       const res = await api.checkRuntimeWatch()
+      cachedWatchSnapshot = res
       setData(res)
       onAlertCountChange?.(res.alert_count)
       const foundUpgradeable = res.runtimes.some(

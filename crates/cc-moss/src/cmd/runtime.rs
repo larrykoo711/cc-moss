@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -307,10 +309,24 @@ pub fn probe_env_hygiene() -> EnvHygiene {
     let tcc_detail = match tcc {
         Some(true) => "允许访问 ~/Documents".to_string(),
         Some(false) => {
-            issues.push(
-                "macOS ~/Documents 访问权限被拒（可能由 unlinked 进程毒化 TCC 缓存导致）"
-                    .to_string(),
-            );
+            let self_stale = moss_core::stale_binary::inspect_pid(
+                std::process::id(),
+                "cc-moss",
+                std::env::current_exe().ok().as_deref(),
+            )
+            .state
+            .is_stale();
+            if self_stale {
+                issues.push(
+                    "当前守护进程正运行已替换或已删除的旧版二进制导致 ~/Documents 访问被拒，请执行 cc-moss daemon restart（或等待守护进程自动重启）"
+                        .to_string(),
+                );
+            } else {
+                issues.push(
+                    "macOS ~/Documents 访问权限被拒（可能由 unlinked 进程毒化 TCC 缓存导致）"
+                        .to_string(),
+                );
+            }
             "~/Documents 权限被拒".to_string()
         }
         None => "不适用 / 未检测".to_string(),
@@ -414,29 +430,13 @@ pub fn probe_runtime_inventory(state: &Path) -> (Vec<RuntimeItem>, RuntimeBinary
         repair_hint: ccmoss_upd.then(|| "运行 `cc-moss update` 升级本机 cc-moss。".to_string()),
     });
 
-    // 2. Claude Code
-    items.push(build_agent_runtime_item(
-        "claude",
-        "Claude Code",
-        super::launch::claude_bin().ok(),
-        expected.claude.as_deref(),
-        cache.latest.get("claude").map(String::as_str),
-        count_drift("claude"),
-        "安装或修复：运行 `curl -fsSL https://claude.ai/install.sh | bash` 或确认 `~/.local/bin/claude` 在 PATH 中。",
-    ));
-
-    // 3. Antigravity (agy)
-    items.push(build_agent_runtime_item(
-        "agy",
-        "Antigravity (agy)",
-        super::launch::agy_bin().ok(),
-        expected.agy.as_deref(),
-        cache.latest.get("agy").map(String::as_str),
-        count_drift("agy"),
-        "安装或修复：运行 `brew install --cask antigravity-cli` 并确认 `agy` 在 PATH 中。",
-    ));
-
-    // 4. tmux
+    // 2–4. Probe Claude Code, Antigravity (agy), and tmux concurrently so even a
+    // cold cache miss pays max(t) instead of sum(t); steady-state calls hit the
+    // inode-keyed version/codesign cache in <1ms.
+    let claude_drift = count_drift("claude");
+    let agy_drift = count_drift("agy");
+    let claude_latest = cache.latest.get("claude").map(String::as_str);
+    let agy_latest = cache.latest.get("agy").map(String::as_str);
     let tmux_stale = report.stale_tmux_servers().len();
     let tmux_unlinked = report
         .tmux_servers
@@ -448,9 +448,44 @@ pub fn probe_runtime_inventory(state: &Path) -> (Vec<RuntimeItem>, RuntimeBinary
         .iter()
         .any(|t| t.macos_tcc_regrant_needed);
     let tmux_path = expected.tmux.as_ref().map(|p| p.display().to_string());
-    let tmux_ver = tmux_path
-        .as_deref()
-        .and_then(|p| probe_cli_version(p, "-V"));
+
+    let (claude_item, agy_item, tmux_ver) = std::thread::scope(|s| {
+        let claude_h = s.spawn(|| {
+            build_agent_runtime_item(
+                "claude",
+                "Claude Code",
+                super::launch::claude_bin().ok(),
+                expected.claude.as_deref(),
+                claude_latest,
+                claude_drift,
+                "安装或修复：运行 `curl -fsSL https://claude.ai/install.sh | bash` 或确认 `~/.local/bin/claude` 在 PATH 中。",
+            )
+        });
+        let agy_h = s.spawn(|| {
+            build_agent_runtime_item(
+                "agy",
+                "Antigravity (agy)",
+                super::launch::agy_bin().ok(),
+                expected.agy.as_deref(),
+                agy_latest,
+                agy_drift,
+                "安装或修复：运行 `brew install --cask antigravity-cli` 并确认 `agy` 在 PATH 中。",
+            )
+        });
+        let tmux_h = s.spawn(|| {
+            tmux_path
+                .as_deref()
+                .and_then(|p| probe_cli_version(p, "-V"))
+        });
+        (
+            claude_h.join().expect("claude probe thread"),
+            agy_h.join().expect("agy probe thread"),
+            tmux_h.join().expect("tmux probe thread"),
+        )
+    });
+
+    items.push(claude_item);
+    items.push(agy_item);
     let (tmux_status, tmux_label, tmux_hint) = if tmux_path.is_none() {
         (
             "missing",
@@ -633,29 +668,115 @@ fn versions_equal(a: &str, b: &str) -> bool {
     }
 }
 
-fn probe_cli_version(bin: &str, arg: &str) -> Option<String> {
-    let mut cmd = Command::new(bin);
-    cmd.arg(arg);
-    let out = run_with_timeout(&mut cmd, PROBE_TIMEOUT).ok()?;
-    if !out.status.success() {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryProbeKey {
+    canonical_path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    arg: String,
+}
+
+fn binary_probe_key(path: &Path, arg: &str) -> Option<BinaryProbeKey> {
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical_path).ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    extract_semver_token(line)
-        .map(|v| format!("v{v}"))
-        .or_else(|| (!line.is_empty()).then(|| line.chars().take(48).collect()))
+    Some(BinaryProbeKey {
+        canonical_path,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        arg: arg.to_string(),
+    })
+}
+
+fn version_probe_cache() -> &'static Mutex<HashMap<BinaryProbeKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryProbeKey, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn codesign_probe_cache() -> &'static Mutex<HashMap<BinaryProbeKey, Option<bool>>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryProbeKey, Option<bool>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_cli_version(bin: &str, arg: &str) -> Option<String> {
+    let key = binary_probe_key(Path::new(bin), arg);
+    if let Some(ref k) = key {
+        if let Some(cached) = version_probe_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(k)
+            .cloned()
+        {
+            return cached;
+        }
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg);
+    let result = run_with_timeout(&mut cmd, PROBE_TIMEOUT)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.lines().next()?.trim();
+            extract_semver_token(line)
+                .map(|v| format!("v{v}"))
+                .or_else(|| (!line.is_empty()).then(|| line.chars().take(48).collect()))
+        });
+    if let Some(k) = key {
+        // Only cache successful version parses so transient startup timeouts can recover on next check.
+        if result.is_some() {
+            let mut map = version_probe_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() > 64 {
+                map.clear();
+            }
+            map.insert(k, result.clone());
+        }
+    }
+    result
 }
 
 fn verify_codesign_macos(path: &Path) -> Option<bool> {
     if !cfg!(target_os = "macos") || !path.is_file() {
         return None;
     }
+    let key = binary_probe_key(path, "codesign");
+    if let Some(ref k) = key {
+        if let Some(cached) = codesign_probe_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(k)
+            .copied()
+        {
+            return cached;
+        }
+    }
     let mut cmd = Command::new("/usr/bin/codesign");
     cmd.args(["--verify", "--strict"]).arg(path);
-    run_with_timeout(&mut cmd, Duration::from_secs(4))
+    let result = run_with_timeout(&mut cmd, Duration::from_secs(4))
         .ok()
-        .map(|o| o.status.success())
+        .map(|o| o.status.success());
+    if let Some(k) = key {
+        if result.is_some() {
+            let mut map = codesign_probe_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() > 64 {
+                map.clear();
+            }
+            map.insert(k, result);
+        }
+    }
+    result
 }
 
 /// Read-only upstream latest-version probe for `claude` (npm registry / brew) and `agy` (brew cask)
@@ -974,5 +1095,58 @@ mod tests {
         assert!(is_newer_version("v1.5.28", "v1.5.30"));
         assert!(!is_newer_version("v1.5.28", "v1.5.26"));
         assert!(!is_newer_version("v2.1.346", "2.1.346"));
+    }
+
+    #[test]
+    fn probe_cli_version_caches_by_inode_and_invalidates_on_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-cli");
+        let count_file = dir.path().join("calls.txt");
+        let write_script = |path: &Path, ver: &str| {
+            let body = format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho \"fake {ver}\"\n",
+                count_file.display()
+            );
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_script(&bin, "1.0.0");
+        assert_eq!(
+            probe_cli_version(bin.to_str().unwrap(), "--version").as_deref(),
+            Some("v1.0.0")
+        );
+        // Second call hits the inode cache -> subprocess NOT invoked again.
+        assert_eq!(
+            probe_cli_version(bin.to_str().unwrap(), "--version").as_deref(),
+            Some("v1.0.0")
+        );
+        let calls_after_hit = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_after_hit, 1,
+            "expected 1 subprocess call, got {calls_after_hit}"
+        );
+
+        // Atomic replacement creates a new inode -> cache invalidates immediately.
+        let staging = dir.path().join("fake-cli.new");
+        write_script(&staging, "2.0.0");
+        std::fs::rename(&staging, &bin).unwrap();
+        assert_eq!(
+            probe_cli_version(bin.to_str().unwrap(), "--version").as_deref(),
+            Some("v2.0.0")
+        );
+        let calls_after_replace = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_after_replace, 2,
+            "expected cache invalidation on inode change"
+        );
     }
 }

@@ -6,6 +6,7 @@
 //! and remove the LaunchAgent. While it runs it looks after Moss
 //! ([`super::moss::Looker`]).
 
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,9 +14,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use moss_core::daemon::{self, lock, plist, status, Paths, LABEL};
+use moss_core::debug::{DebugEvent, DebugLevel};
 use moss_core::platform::Platform;
 use moss_core::proc;
 use moss_core::slot::{now_ms, rfc3339};
+use moss_core::stale_binary::{self, PidPath};
 
 use super::{app, install, setup};
 
@@ -181,6 +184,10 @@ pub fn run() -> Result<bool> {
     let mut slot_courier = super::slot_courier::SlotCourier::new(state_dir.clone());
     const SLOT_COURIER_EVERY: Duration = Duration::from_millis(500);
     let mut next_slot_courier = Instant::now();
+    let self_binary_every = self_binary_check_interval();
+    let mut self_binary = SelfBinaryWatcher::for_current_process();
+    let mut next_self_binary = Instant::now() + self_binary_every;
+    let mut stop_reason = "asked to".to_string();
     const WORKERS_STATUS_EVERY: Duration = Duration::from_secs(60);
     let mut next_workers_status = Instant::now();
     let mut last_workers_semantic: Option<moss_core::proactive::WorkersStatusSnapshot> = None;
@@ -228,6 +235,49 @@ pub fn run() -> Result<bool> {
             next_slot_courier = now + SLOT_COURIER_EVERY;
             tick_slot_courier_and_compact_watchdog(&state_dir, &mut slot_courier, &say);
         }
+        if now >= next_self_binary {
+            next_self_binary = now + self_binary_every;
+            if let Some(watcher) = self_binary.as_mut() {
+                let live_path = stale_binary::pid_executable_path(pid);
+                match watcher.poll(&live_path) {
+                    SelfBinaryAction::Continue | SelfBinaryAction::Pending => {}
+                    SelfBinaryAction::Missing(reason) => {
+                        log(&paths, &format!("warn: self binary unavailable ({reason})"));
+                        DebugEvent::builder(DebugLevel::Warn, "daemon", "self_binary_missing")
+                            .decision("warn")
+                            .reason(reason)
+                            .emit();
+                    }
+                    SelfBinaryAction::HandOffToLaunchd(reason) => {
+                        if under_launchd() || allow_self_restart_in_test() {
+                            log(
+                                &paths,
+                                &format!(
+                                    "self-heal: executable replaced on disk ({reason}); handing off to launchd"
+                                ),
+                            );
+                            DebugEvent::builder(DebugLevel::Info, "daemon", "self_binary_replaced")
+                                .decision("restart")
+                                .reason(reason.clone())
+                                .emit();
+                            stop_reason = format!("self binary replaced ({reason})");
+                            stop.store(true, Ordering::Relaxed);
+                        } else {
+                            log(
+                                &paths,
+                                &format!(
+                                    "warn: executable replaced on disk ({reason}); run `cc-moss daemon restart` to switch"
+                                ),
+                            );
+                            DebugEvent::builder(DebugLevel::Warn, "daemon", "self_binary_stale")
+                                .decision("warn")
+                                .reason(reason)
+                                .emit();
+                        }
+                    }
+                }
+            }
+        }
         if Instant::now() >= next {
             stored.heartbeat_ms = now_ms();
             if let Err(e) = status::write(&paths.status, &stored) {
@@ -264,7 +314,7 @@ pub fn run() -> Result<bool> {
     if request_worker.join().is_err() {
         log(&paths, "error: request scan worker stopped unexpectedly");
     }
-    log(&paths, "stopping: asked to");
+    log(&paths, &format!("stopping: {stop_reason}"));
     let _ = status::remove_if_ours(&paths.status, pid);
     Ok(true)
 }
@@ -272,6 +322,143 @@ pub fn run() -> Result<bool> {
 /// Every 30 seconds; debug builds (the tests) may say otherwise.
 fn heartbeat() -> Duration {
     test_millis("CC_MOSS_DAEMON_HEARTBEAT_MS").unwrap_or(daemon::HEARTBEAT)
+}
+
+/// How often the daemon checks whether its own on-disk executable was replaced
+/// (e.g. app bundle replacement or Homebrew upgrade without explicit `daemon restart`).
+fn self_binary_check_interval() -> Duration {
+    test_millis("CC_MOSS_DAEMON_SELF_CHECK_MS").unwrap_or(Duration::from_secs(5))
+}
+
+fn allow_self_restart_in_test() -> bool {
+    app::test_override("CC_MOSS_TEST_SELF_RESTART").is_some()
+}
+
+/// Snapshot of a regular executable file on disk used to verify both replacement
+/// and copy/codesign stability across consecutive ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_executable(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+
+    fn same_inode(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelfBinaryAction {
+    Continue,
+    /// Replacement detected; waiting one extra tick so copy/codesign settles.
+    Pending,
+    /// Executable is absent or non-executable on disk (e.g. uninstalled); warn once.
+    Missing(String),
+    /// A new, settled, valid executable sits at `startup_path`; safe to hand off to launchd.
+    HandOffToLaunchd(String),
+}
+
+struct SelfBinaryWatcher {
+    startup_path: PathBuf,
+    startup_fp: FileFingerprint,
+    pending_fp: Option<FileFingerprint>,
+    missing_reported: bool,
+    unsupervised_reported: bool,
+}
+
+impl SelfBinaryWatcher {
+    fn for_current_process() -> Option<Self> {
+        let startup_path = std::env::current_exe().ok()?;
+        Self::new(startup_path)
+    }
+
+    fn new(startup_path: PathBuf) -> Option<Self> {
+        let startup_fp = FileFingerprint::from_executable(&startup_path)?;
+        Some(Self {
+            startup_path,
+            startup_fp,
+            pending_fp: None,
+            missing_reported: false,
+            unsupervised_reported: false,
+        })
+    }
+
+    fn poll(&mut self, live_pid_path: &PidPath) -> SelfBinaryAction {
+        let Some(disk_fp) = FileFingerprint::from_executable(&self.startup_path) else {
+            self.pending_fp = None;
+            if !self.missing_reported {
+                self.missing_reported = true;
+                return SelfBinaryAction::Missing(format!(
+                    "{} missing or not executable",
+                    self.startup_path.display()
+                ));
+            }
+            return SelfBinaryAction::Continue;
+        };
+        self.missing_reported = false;
+
+        let inode_replaced = !disk_fp.same_inode(self.startup_fp);
+        let live_diverged = match live_pid_path {
+            PidPath::Unlinked => Some("running_inode_unlinked".to_string()),
+            PidPath::Found(live) if live != &self.startup_path => {
+                // Compare canonical paths only when inode still matches to avoid symlink false positives.
+                let live_canon = std::fs::canonicalize(live).ok();
+                let start_canon = std::fs::canonicalize(&self.startup_path).ok();
+                if live_canon.is_some() && live_canon == start_canon {
+                    None
+                } else {
+                    Some(format!("running_from_{}", live.display()))
+                }
+            }
+            _ => None,
+        };
+
+        if !inode_replaced && live_diverged.is_none() {
+            self.pending_fp = None;
+            self.unsupervised_reported = false;
+            return SelfBinaryAction::Continue;
+        }
+
+        // Require the replacement binary's (dev, ino, len, mtime) to be identical on
+        // two consecutive polls so we never exit mid-`ditto` / mid-`codesign`.
+        if self.pending_fp != Some(disk_fp) {
+            self.pending_fp = Some(disk_fp);
+            return SelfBinaryAction::Pending;
+        }
+
+        if self.unsupervised_reported {
+            return SelfBinaryAction::Continue;
+        }
+        self.unsupervised_reported = true;
+        let reason = match (inode_replaced, live_diverged) {
+            (true, Some(live)) => format!("inode_replaced; {live}"),
+            (true, None) => "inode_replaced".to_string(),
+            (false, Some(live)) => live,
+            (false, None) => "replaced".to_string(),
+        };
+        SelfBinaryAction::HandOffToLaunchd(reason)
+    }
 }
 
 /// How long a copy launchd started waits when another daemon has the lock.
@@ -1872,5 +2059,57 @@ mod tests {
             std::fs::read_to_string(home.join("USER.md")).unwrap(),
             "# Owner custom preference\n"
         );
+    }
+
+    #[test]
+    fn self_binary_watcher_requires_two_settled_ticks_and_never_loops_on_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("cc-moss-cli");
+        std::fs::write(&bin, b"#!/bin/sh\necho v1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut watcher = SelfBinaryWatcher::new(bin.clone()).expect("watcher init");
+
+        // 1. Unchanged executable -> Continue.
+        assert_eq!(
+            watcher.poll(&PidPath::Found(bin.clone())),
+            SelfBinaryAction::Continue
+        );
+
+        // 2. Deleted executable (e.g. app trashed or mid-move) -> Missing once, never HandOff.
+        std::fs::remove_file(&bin).unwrap();
+        assert!(matches!(
+            watcher.poll(&PidPath::Unlinked),
+            SelfBinaryAction::Missing(_)
+        ));
+        assert_eq!(watcher.poll(&PidPath::Unlinked), SelfBinaryAction::Continue);
+
+        // 3. Non-executable file on disk -> still not safe to hand off.
+        std::fs::write(&bin, b"partial-write").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(watcher.poll(&PidPath::Unlinked), SelfBinaryAction::Continue);
+
+        // 4. Executable appears (new inode) -> tick 1 Pending; growing file stays Pending;
+        //    once settled on tick N+1 -> HandOffToLaunchd.
+        let staging = dir.path().join("cc-moss-cli.new");
+        std::fs::write(&staging, b"#!/bin/sh\necho v2\n").unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staging, &bin).unwrap();
+
+        assert_eq!(watcher.poll(&PidPath::Unlinked), SelfBinaryAction::Pending);
+        // Simulate mid-copy growth (size changes -> must stay Pending).
+        std::fs::write(&bin, b"#!/bin/sh\necho v2-longer-binary\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(watcher.poll(&PidPath::Unlinked), SelfBinaryAction::Pending);
+        // Next poll with identical settled fingerprint -> HandOffToLaunchd.
+        match watcher.poll(&PidPath::Unlinked) {
+            SelfBinaryAction::HandOffToLaunchd(reason) => {
+                assert!(reason.contains("inode_replaced"), "{reason}");
+                assert!(reason.contains("running_inode_unlinked"), "{reason}");
+            }
+            other => panic!("expected HandOffToLaunchd, got {other:?}"),
+        }
+        // Subsequent poll does not spam duplicate notifications in unsupervised mode.
+        assert_eq!(watcher.poll(&PidPath::Unlinked), SelfBinaryAction::Continue);
     }
 }

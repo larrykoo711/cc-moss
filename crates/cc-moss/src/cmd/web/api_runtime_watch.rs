@@ -212,15 +212,15 @@ pub fn build_watch_modules(
     ]
 }
 
-fn build_watch_response_json(ctx: &WebContext) -> Value {
-    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
-    let now_iso = rfc3339(now_ms());
-    let (runtimes, _report) = probe_runtime_inventory(&ctx.state_dir);
-    let disk = probe_disk_space(&cfg.runtime);
-    let hygiene = probe_env_hygiene();
-    let cache = read_version_cache(&ctx.state_dir);
-    let modules = build_watch_modules(ctx, &runtimes, &disk, &hygiene, &cfg, &now_iso);
-
+fn assemble_watch_response_json(
+    now_iso: &str,
+    checked_at: Option<String>,
+    cfg: &Config,
+    runtimes: Vec<RuntimeItem>,
+    disk: DiskHealth,
+    hygiene: EnvHygiene,
+    modules: Vec<WatchModuleStatus>,
+) -> Value {
     let alert_count = modules
         .iter()
         .filter(|m| m.status == "alert" || m.status == "warn")
@@ -228,7 +228,7 @@ fn build_watch_response_json(ctx: &WebContext) -> Value {
 
     json!({
         "updated_at": now_iso,
-        "checked_at": cache.checked_at,
+        "checked_at": checked_at,
         "auto_upgrade": cfg.runtime.auto_upgrade.as_str(),
         "maintenance_window": cfg.runtime.maintenance_window,
         "disable_claude_autoupdater": cfg.runtime.disable_claude_autoupdater,
@@ -240,6 +240,40 @@ fn build_watch_response_json(ctx: &WebContext) -> Value {
     })
 }
 
+fn build_watch_response_json(ctx: &WebContext) -> Value {
+    let started = std::time::Instant::now();
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let now_iso = rfc3339(now_ms());
+    let (runtimes, _report) = probe_runtime_inventory(&ctx.state_dir);
+    let disk = probe_disk_space(&cfg.runtime);
+    let hygiene = probe_env_hygiene();
+    let cache = read_version_cache(&ctx.state_dir);
+    let modules = build_watch_modules(ctx, &runtimes, &disk, &hygiene, &cfg, &now_iso);
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if elapsed_ms >= 500 {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Warn,
+            "web",
+            "slow_runtime_watch",
+        )
+        .decision("slow")
+        .reason(format!("GET /api/v1/runtime/watch took {elapsed_ms}ms"))
+        .duration_ms(elapsed_ms)
+        .emit();
+    }
+
+    assemble_watch_response_json(
+        &now_iso,
+        cache.checked_at,
+        &cfg,
+        runtimes,
+        disk,
+        hygiene,
+        modules,
+    )
+}
+
 /// `GET /api/v1/runtime/watch`
 pub fn handle_runtime_watch(ctx: &WebContext) -> WebResponse {
     ctx.json_ok(build_watch_response_json(ctx))
@@ -247,7 +281,7 @@ pub fn handle_runtime_watch(ctx: &WebContext) -> WebResponse {
 
 /// `POST /api/v1/runtime/check`
 pub fn handle_runtime_check(ctx: &WebContext) -> WebResponse {
-    let _ = refresh_upstream_version_cache(&ctx.state_dir);
+    let cache = refresh_upstream_version_cache(&ctx.state_dir);
     let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
     let now_iso = rfc3339(now_ms());
     let (runtimes, _report) = probe_runtime_inventory(&ctx.state_dir);
@@ -275,7 +309,15 @@ pub fn handle_runtime_check(ctx: &WebContext) -> WebResponse {
         "复检完成：全部运行时与环境巡检状态已更新。".to_string()
     };
 
-    let mut payload = build_watch_response_json(ctx);
+    let mut payload = assemble_watch_response_json(
+        &now_iso,
+        cache.checked_at,
+        &cfg,
+        runtimes,
+        disk,
+        hygiene,
+        modules,
+    );
     payload["message"] = json!(msg);
     ctx.json_ok(payload)
 }
