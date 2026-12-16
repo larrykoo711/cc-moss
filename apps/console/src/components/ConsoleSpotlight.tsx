@@ -13,11 +13,36 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { SearchTrigger } from '../larry-ui/console/search-input-bar'
 import {
   createSearchState,
+  sameFilterToken,
+  type SearchFilterToken,
   type SearchQueryState,
   type SearchResultItem,
 } from '../larry-ui/console/search-model'
-import { SpotlightSearch } from '../larry-ui/console/spotlight-search'
+import { SpotlightPreviewPane, SpotlightSearch } from '../larry-ui/console/spotlight-search'
 import { usePageSearchState } from './PageSearchContext'
+
+/**
+ * Raycast-style space-triggered command conversion:
+ * When the user types a known command keyword followed by a trailing space
+ * (e.g. `pdf `, `image `, `png `, `gif `), automatically commit it as a
+ * structured `SearchFilterToken` chip and keep the input ready for further text.
+ */
+export function consumeSpaceCommandAlias(
+  next: SearchQueryState,
+  aliases?: Readonly<Record<string, SearchFilterToken>>,
+): SearchQueryState {
+  if (!aliases || !next.text.endsWith(' ')) return next
+  const trimmed = next.text.trim()
+  if (!trimmed || /\s/.test(trimmed)) return next
+  const matched = aliases[trimmed.toLowerCase()]
+  if (!matched) return next
+  const alreadyPresent = next.tokens.some((tok) => sameFilterToken(tok, matched))
+  return {
+    ...next,
+    text: '',
+    tokens: alreadyPresent ? next.tokens : [...next.tokens, matched],
+  }
+}
 
 interface SpotlightMeta {
   onSelect: () => void
@@ -170,6 +195,8 @@ export function ConsoleSpotlight({
       badge: item.badge,
       metaText: item.metaText,
       keywords: item.keywords,
+      facets: item.facets,
+      preview: item.preview,
       meta: {
         onSelect: item.onSelect,
         icon: item.icon,
@@ -217,17 +244,40 @@ export function ConsoleSpotlight({
     return item.meta?.icon ?? <RiSearchLine className="size-4" aria-hidden="true" />
   }, [])
 
+  const handleQueryChange = useCallback(
+    (next: SearchQueryState) => {
+      setQueryState(consumeSpaceCommandAlias(next, search.commandAliases))
+    },
+    [search.commandAliases],
+  )
+
+  const renderPreview = useCallback(
+    (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => (
+      <SpotlightPreviewPane
+        item={item}
+        query={state.text}
+        icon={item?.meta?.icon}
+        qualifiers={search.qualifiers}
+      />
+    ),
+    [search.qualifiers],
+  )
+
+  const activeLayout = search.layout ?? 'list'
+
   return (
     <SpotlightSearch<SpotlightMeta>
       open={spotlightOpen}
       onOpenChange={setSpotlightOpen}
       query={queryState}
-      onQueryChange={setQueryState}
+      onQueryChange={handleQueryChange}
       items={items}
       groupLabels={groupLabels}
+      qualifiers={search.qualifiers}
+      quickBadges={search.quickBadges}
       limitPerGroup={8}
-      layout="list"
-      size="md"
+      layout={activeLayout}
+      size={activeLayout === 'split' ? 'lg' : 'md'}
       motion="center-fade"
       enableShortcut
       showHistory={false}
@@ -240,13 +290,16 @@ export function ConsoleSpotlight({
           : '在当前页应用筛选'
       }
       renderItemIcon={renderItemIcon}
+      renderPreview={activeLayout === 'split' ? renderPreview : undefined}
       title="快速搜索"
       placeholder={search.placeholder ?? '搜索当前页内容或跳转页面…'}
       emptyTitle="没有匹配结果"
       emptyDescription={
-        search.onQueryChange
-          ? '尝试更换关键词，或按 ⇧↵ 直接在当前页筛选。'
-          : '尝试搜索其他名称、标识或目标页面。'
+        search.commandAliases
+          ? '可输入 pdf / image / png / gif / md / html 按空格触发命令筛选，或更换关键词。'
+          : search.onQueryChange
+            ? '尝试更换关键词，或按 ⇧↵ 直接在当前页筛选。'
+            : '尝试搜索其他名称、标识或目标页面。'
       }
     />
   )

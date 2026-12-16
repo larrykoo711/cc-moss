@@ -50,6 +50,8 @@ export interface MediaLightboxMetaItem {
   label: string
   value: string
   mono?: boolean
+  /** Layout role inside the info popover: `'path'` renders in a dedicated muted bottom path block. */
+  kind?: 'default' | 'path'
 }
 
 export interface MediaLightboxItem {
@@ -497,6 +499,15 @@ export function MediaLightbox({
     }
     return rows
   }, [current, resolvedInfoLabels.dimensions])
+
+  const standardInfoRows = useMemo(
+    () => infoRows.filter((entry) => entry.kind !== 'path'),
+    [infoRows],
+  )
+  const pathInfoRows = useMemo(
+    () => infoRows.filter((entry) => entry.kind === 'path'),
+    [infoRows],
+  )
 
   useEffect(() => {
     cancelPendingFrame()
@@ -1355,7 +1366,7 @@ export function MediaLightbox({
                       }}
                       onPointerEnter={handleInfoPointerEnter}
                       onPointerLeave={handleInfoPointerLeave}
-                      className="console-popover-surface relative z-[60] w-[340px] max-w-[calc(100vw-2rem)] rounded-[var(--r-popover,14px)] border border-border bg-popover p-0 text-popover-foreground shadow-xl outline-none"
+                      className="console-popover-surface relative z-[60] w-[288px] max-w-[calc(100vw-2rem)] rounded-[var(--r-popover,14px)] border border-border bg-popover p-0 text-popover-foreground shadow-xl outline-none"
                     >
                       <Popover.Arrow asChild width={14} height={7}>
                         <svg
@@ -1373,9 +1384,9 @@ export function MediaLightbox({
                           />
                         </svg>
                       </Popover.Arrow>
-                      <div className="flex items-start justify-between gap-2.5 border-b border-border/70 px-3.5 py-2.5">
+                      <div className="flex items-start justify-between gap-2 border-b border-border/70 px-3 py-2">
                         <div className="min-w-0 flex-1">
-                          <p className="select-text break-all text-xs font-semibold text-foreground">
+                          <p className="select-text break-all text-xs font-semibold leading-snug text-foreground">
                             {current.alt}
                           </p>
                           {current.caption ? (
@@ -1408,28 +1419,28 @@ export function MediaLightbox({
                           )}
                         </button>
                       </div>
-                      {infoRows.length > 0 ? (
+                      {standardInfoRows.length > 0 ? (
                         <dl
                           ref={infoListScrollRef}
-                          className="max-h-[min(320px,50dvh)] divide-y divide-border/55 overflow-y-auto overscroll-contain px-3.5 py-1"
+                          className="max-h-[min(280px,46dvh)] overflow-y-auto overscroll-contain px-3 py-1.5"
                         >
-                          {infoRows.map((entry, idx) => {
+                          {standardInfoRows.map((entry, idx) => {
                             const rowKey = `${idx}:${entry.label}`
                             const isCopied = copiedKey === rowKey
                             return (
                               <div
                                 key={rowKey}
-                                className="group/row flex items-start justify-between gap-2.5 py-2 text-xs"
+                                className="group/row flex items-start justify-between gap-2 py-1 text-xs"
                               >
-                                <dt className="w-[72px] shrink-0 pt-0.5 text-[11px] text-muted-foreground">
+                                <dt className="w-[60px] shrink-0 pt-px text-[11px] text-muted-foreground">
                                   {entry.label}
                                 </dt>
-                                <dd className="flex min-w-0 flex-1 items-start justify-end gap-1.5 text-right">
+                                <dd className="flex min-w-0 flex-1 items-start justify-end gap-1 text-right">
                                   <span
                                     className={
                                       entry.mono
-                                        ? 'min-w-0 select-text break-all font-mono text-[11.5px] font-medium tabular-nums text-foreground'
-                                        : 'min-w-0 select-text break-words text-xs font-medium text-foreground'
+                                        ? 'min-w-0 select-text break-all font-mono text-[11px] font-medium tabular-nums text-foreground'
+                                        : 'min-w-0 select-text break-words text-[11.5px] font-medium text-foreground'
                                     }
                                   >
                                     {entry.value}
@@ -1439,10 +1450,10 @@ export function MediaLightbox({
                                     data-slot="media-lightbox-info-copy-row"
                                     aria-label={`${resolvedInfoLabels.copyValue} ${entry.label}`}
                                     onClick={() => copyInfoText(entry.value, rowKey)}
-                                    className={`mt-0.5 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded transition-[background-color,color,opacity] delay-0 ${
+                                    className={`mt-px inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded transition-[background-color,color,opacity] delay-0 ${
                                       isCopied
                                         ? 'bg-status-teal-bg text-status-teal opacity-100'
-                                        : 'text-muted-foreground/75 opacity-70 hover:bg-accent hover:text-foreground group-hover/row:opacity-100 group-hover/row:delay-[90ms] focus-visible:opacity-100 focus-visible:delay-0'
+                                        : 'text-muted-foreground/80 opacity-0 hover:bg-accent hover:text-foreground group-hover/row:opacity-100 group-hover/row:delay-[90ms] focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-70'
                                     }`}
                                   >
                                     {isCopied ? (
@@ -1456,6 +1467,51 @@ export function MediaLightbox({
                             )
                           })}
                         </dl>
+                      ) : null}
+                      {pathInfoRows.length > 0 ? (
+                        <div
+                          data-slot="media-lightbox-info-path-section"
+                          className="rounded-b-[calc(var(--r-popover,14px)-1px)] border-t border-border/70 bg-muted/45 px-3 py-2"
+                        >
+                          <div className="space-y-1.5">
+                            {pathInfoRows.map((entry, idx) => {
+                              const rowKey = `path:${idx}:${entry.label}`
+                              const isCopied = copiedKey === rowKey
+                              return (
+                                <div key={rowKey} className="group/path flex flex-col gap-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10.5px] font-medium text-muted-foreground">
+                                      {entry.label}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      data-slot="media-lightbox-info-copy-path"
+                                      aria-label={`${resolvedInfoLabels.copyValue} ${entry.label}`}
+                                      onClick={() => copyInfoText(entry.value, rowKey)}
+                                      className={`inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded transition-[background-color,color,opacity] delay-0 ${
+                                        isCopied
+                                          ? 'bg-status-teal-bg text-status-teal opacity-100'
+                                          : 'text-muted-foreground/80 opacity-0 hover:bg-accent hover:text-foreground group-hover/path:opacity-100 group-hover/path:delay-[90ms] focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-70'
+                                      }`}
+                                    >
+                                      {isCopied ? (
+                                        <RiCheckLine className="size-3" aria-hidden="true" />
+                                      ) : (
+                                        <RiFileCopyLine className="size-3" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                  </div>
+                                  <p
+                                    data-slot="media-lightbox-info-path-value"
+                                    className="max-h-[4.6em] select-text overflow-y-auto overscroll-contain break-all font-mono text-[10.5px] leading-[1.45] text-muted-foreground"
+                                  >
+                                    {entry.value}
+                                  </p>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
                       ) : null}
                     </Popover.Content>
                   </Popover.Portal>

@@ -1912,7 +1912,7 @@ export function buildTopologyGraph({
       initialHeight: boxH,
       style: { width: boxW, height: boxH },
       zIndex: 0,
-      draggable: false,
+      draggable: true,
       selectable: true,
       data: {
         kind: 'orphanPool',
@@ -2136,7 +2136,7 @@ export function buildTopologyGraph({
             initialHeight: grp.boxH,
             style: { width: unifiedW, height: grp.boxH },
             zIndex: 0,
-            draggable: false,
+            draggable: true,
             selectable: false,
             data: {
               kind: 'slackGroup',
@@ -2240,7 +2240,7 @@ export function buildTopologyGraph({
             initialHeight: grp.boxH,
             style: { width: boxW, height: grp.boxH },
             zIndex: 0,
-            draggable: false,
+            draggable: true,
             selectable: false,
             data: {
               kind: 'slackGroup',

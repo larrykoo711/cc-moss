@@ -1019,8 +1019,9 @@ export const OrphanPoolNode = memo(function OrphanPoolNode({
         .filter(Boolean)
         .join(' ')}
     >
-      <div className="flex h-[54px] items-center justify-between gap-3 border-b border-dashed border-amber-border/80 bg-amber-soft/45 px-4 rounded-t-[var(--r-panel)]">
+      <div className="flex h-[54px] cursor-grab items-center justify-between gap-3 rounded-t-[var(--r-panel)] border-b border-dashed border-amber-border/80 bg-amber-soft/45 px-4 active:cursor-grabbing">
         <div className="flex min-w-0 items-center gap-2">
+          <RiDraggable className="size-3.5 shrink-0 text-amber-ink/55" aria-hidden="true" />
           <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-amber-border bg-card text-amber-ink">
             <RiUserAddLine className="size-3.5" aria-hidden="true" />
           </span>
@@ -1119,9 +1120,10 @@ export const SlackGroupNode = memo(function SlackGroupNode({
           backgroundColor: theme.headerBg,
           borderBottomColor: theme.headerBorder,
         }}
-        className="flex h-[44px] items-center justify-between gap-2 border-b border-dashed px-3"
+        className="flex h-[44px] cursor-grab items-center justify-between gap-2 border-b border-dashed px-3 active:cursor-grabbing"
       >
         <div className="flex min-w-0 items-center gap-2">
+          <RiDraggable className="size-3.5 shrink-0 text-muted-foreground/65" aria-hidden="true" />
           <span
             className={[
               'inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] border',

@@ -78,6 +78,7 @@ import {
   type DriveStorageTone,
   type DriveViewMode,
 } from './cloud-drive-explorer-model'
+export { moveDriveEntries } from './cloud-drive-explorer-model'
 import {
   FileTypeIcon,
   resolveFileTypeSpec,
@@ -100,7 +101,6 @@ export {
   computeDriveQuotaSegments,
   formatDriveBytes,
   getRenameSelectionRange,
-  moveDriveEntries,
   queryDriveFolder,
   rectsIntersect,
   resolveDriveEntryPath,
@@ -661,7 +661,7 @@ function buildLightboxItem(
   if (entry.dimensions) {
     meta.push({ label: metaLabels.dimensions, value: entry.dimensions, mono: true })
   }
-  meta.push({ label: metaLabels.path, value: pathLabel, mono: true })
+  meta.push({ label: metaLabels.path, value: pathLabel, mono: true, kind: 'path' })
 
   const renderVisual: MediaLightboxItem['renderVisual'] = entry.renderThumbnail
     ? (mode) =>
@@ -1628,7 +1628,7 @@ export function CloudDriveExplorer({
       queried.files.map((file) =>
         buildLightboxItem(
           file,
-          resolveDriveEntryPath(entries, file.id, ui.root),
+          file.path ?? resolveDriveEntryPath(entries, file.id, ui.root),
           categoryLabels,
           scopeLabels,
           ui.meta,
@@ -1641,7 +1641,7 @@ export function CloudDriveExplorer({
 
   const spotlightItems = useMemo<SearchResultItem<DriveEntry>[]>(() => {
     return entries.map((entry) => {
-      const path = resolveDriveEntryPath(entries, entry.id, ui.root)
+      const path = entry.path ?? resolveDriveEntryPath(entries, entry.id, ui.root)
       const ancestors = buildDriveBreadcrumbs(entries, entry.parentId, ui.root).map(
         (crumb) => crumb.label,
       )
@@ -1661,7 +1661,7 @@ export function CloudDriveExplorer({
           mono: true,
         },
         { label: ui.meta.updated, value: entry.updatedAt, mono: true },
-        { label: ui.meta.path, value: parentPath, mono: true },
+        { label: ui.meta.path, value: entry.path ?? parentPath, mono: true },
       ]
       if (entry.owner) {
         fields.push({ label: ui.meta.owner, value: entry.owner })
@@ -2732,7 +2732,7 @@ export function CloudDriveExplorer({
       const entry = singleSelectedEntry
       const isFolder = entry.kind === 'folder'
       const cat = entry.category ?? 'other'
-      const entryPath = resolveDriveEntryPath(entries, entry.id, ui.root)
+      const entryPath = entry.path ?? resolveDriveEntryPath(entries, entry.id, ui.root)
       const childCount = entry.itemCount ?? folderChildCountMap.get(entry.id) ?? 0
 
       return (

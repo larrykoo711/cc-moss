@@ -9,6 +9,12 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react'
+import type {
+  SearchFilterToken,
+  SearchQualifierDef,
+  SearchQuickBadge,
+  SearchResultItem,
+} from '../larry-ui/console/search-model'
 
 export interface PageSearchItem {
   id: string
@@ -18,6 +24,10 @@ export interface PageSearchItem {
   badge?: string
   metaText?: string
   keywords?: readonly string[]
+  /** Structured facet values matched by Spotlight filter tokens (`type`, `ext`, `in`, etc.). */
+  facets?: Readonly<Record<string, string | readonly string[] | undefined>>
+  /** Optional rich preview payload for split-layout Spotlight preview pane. */
+  preview?: SearchResultItem['preview']
   icon?: ReactNode
   onSelect: () => void
 }
@@ -33,6 +43,14 @@ export interface PageSearchConfig {
   items?: readonly PageSearchItem[]
   /** Group display label map keyed by `item.group`. */
   groupLabels?: Readonly<Record<string, string>>
+  /** Spotlight layout (`'list'` default, or `'split'` with live right preview pane). */
+  layout?: 'list' | 'split'
+  /** Declared inline qualifiers (`type:image`, `ext:pdf`, `in:gallery`). */
+  qualifiers?: readonly SearchQualifierDef[]
+  /** One-click filter badges shown beneath the Spotlight input bar. */
+  quickBadges?: readonly SearchQuickBadge[]
+  /** Raycast-style space-triggered command aliases (e.g. `"pdf"` + Space -> `ext:pdf` chip). */
+  commandAliases?: Readonly<Record<string, SearchFilterToken>>
 }
 
 interface InternalPageSearchState extends PageSearchConfig {
@@ -107,7 +125,17 @@ export function usePageSearch(config: PageSearchConfig) {
   if (ownerRef.current === null) {
     ownerRef.current = Symbol('page-search')
   }
-  const { placeholder, query, onQueryChange, items, groupLabels } = config
+  const {
+    placeholder,
+    query,
+    onQueryChange,
+    items,
+    groupLabels,
+    layout,
+    qualifiers,
+    quickBadges,
+    commandAliases,
+  } = config
 
   useLayoutEffect(() => {
     if (!setSearch) return
@@ -119,6 +147,10 @@ export function usePageSearch(config: PageSearchConfig) {
         prev.query === query &&
         prev.onQueryChange === onQueryChange &&
         prev.items === items &&
+        prev.layout === layout &&
+        prev.qualifiers === qualifiers &&
+        prev.quickBadges === quickBadges &&
+        prev.commandAliases === commandAliases &&
         shallowEqualRecord(prev.groupLabels, groupLabels)
       ) {
         return prev
@@ -130,9 +162,24 @@ export function usePageSearch(config: PageSearchConfig) {
         onQueryChange,
         items,
         groupLabels,
+        layout,
+        qualifiers,
+        quickBadges,
+        commandAliases,
       }
     })
-  }, [setSearch, placeholder, query, onQueryChange, items, groupLabels])
+  }, [
+    setSearch,
+    placeholder,
+    query,
+    onQueryChange,
+    items,
+    groupLabels,
+    layout,
+    qualifiers,
+    quickBadges,
+    commandAliases,
+  ])
 
   useLayoutEffect(() => {
     if (!setSearch) return

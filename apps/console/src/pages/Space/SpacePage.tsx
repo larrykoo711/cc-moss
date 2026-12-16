@@ -2,26 +2,26 @@ import {
   RiDeleteBin6Line,
   RiFolder3Line,
   RiFolderOpenLine,
-  RiFolderReceivedLine,
-  RiGalleryView2,
-  RiHardDrive2Line,
   RiRefreshLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
-  AdaptiveTabSwitch,
   CloudDriveExplorer,
   FileTypeIcon,
   formatDriveBytes,
   MossTooltip,
   PopConfirm,
   useDashboardRefresh,
-  type AdaptiveTabItem,
   type DriveEntry,
   type DriveLabels,
 } from '../../components/larry-ui'
+import type {
+  SearchFilterToken,
+  SearchQualifierDef,
+  SearchQuickBadge,
+} from '../../larry-ui/console/search-model'
 import { api, isDemoMode } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { formatShortTimestamp } from '../../lib/format'
@@ -36,10 +36,7 @@ import {
   resolveInitialSpaceFolderId,
   resolveSpaceTopSection,
   serializeSpaceFolderParam,
-  SPACE_GALLERY_FOLDER_ID,
-  SPACE_INBOX_FOLDER_ID,
   type SpacePreviewData,
-  type SpaceTopSection,
 } from './spaceAdapter'
 
 export interface SpacePageProps {
@@ -51,6 +48,123 @@ export interface SpacePageProps {
 
 const MAX_EXCERPT_CHARS = 16_000
 const PREVIEW_CONCURRENCY = 4
+
+const SPACE_SPOTLIGHT_QUALIFIERS: readonly SearchQualifierDef[] = [
+  {
+    key: 'type',
+    label: '类型',
+    valueLabels: {
+      image: '图片',
+      document: '文档',
+      code: '代码',
+      video: '视频',
+      archive: '归档',
+      folder: '文件夹',
+    },
+    suggestions: [
+      { value: 'image', label: '图片' },
+      { value: 'document', label: '文档' },
+      { value: 'code', label: '代码' },
+      { value: 'video', label: '视频' },
+      { value: 'archive', label: '归档' },
+      { value: 'folder', label: '文件夹' },
+    ],
+  },
+  {
+    key: 'ext',
+    label: '格式',
+    valueLabels: {
+      pdf: 'PDF',
+      png: 'PNG',
+      jpg: 'JPG',
+      gif: 'GIF',
+      webp: 'WEBP',
+      svg: 'SVG',
+      md: 'Markdown',
+      html: 'HTML',
+      json: 'JSON',
+      zip: 'ZIP',
+    },
+    suggestions: [
+      { value: 'pdf', label: 'PDF' },
+      { value: 'png', label: 'PNG' },
+      { value: 'jpg', label: 'JPG' },
+      { value: 'gif', label: 'GIF' },
+      { value: 'webp', label: 'WEBP' },
+      { value: 'md', label: 'Markdown' },
+      { value: 'html', label: 'HTML' },
+    ],
+  },
+  {
+    key: 'in',
+    label: '分区',
+    valueLabels: {
+      gallery: '成品画廊',
+      inbox: '资料箱',
+    },
+    suggestions: [
+      { value: 'gallery', label: '成品画廊' },
+      { value: 'inbox', label: '资料箱' },
+    ],
+  },
+]
+
+const SPACE_SPOTLIGHT_QUICK_BADGES: readonly SearchQuickBadge[] = [
+  { id: 'type-image', label: '图片', token: { key: 'type', value: 'image', label: '类型: 图片' } },
+  { id: 'ext-pdf', label: 'PDF', token: { key: 'ext', value: 'pdf', label: '格式: PDF' } },
+  { id: 'ext-png', label: 'PNG', token: { key: 'ext', value: 'png', label: '格式: PNG' } },
+  { id: 'ext-webp', label: 'WEBP', token: { key: 'ext', value: 'webp', label: '格式: WEBP' } },
+  { id: 'ext-html', label: 'HTML', token: { key: 'ext', value: 'html', label: '格式: HTML' } },
+  { id: 'ext-md', label: 'Markdown', token: { key: 'ext', value: 'md', label: '格式: Markdown' } },
+  { id: 'type-code', label: '代码', token: { key: 'type', value: 'code', label: '类型: 代码' } },
+  { id: 'in-gallery', label: '成品画廊', token: { key: 'in', value: 'gallery', label: '分区: 成品画廊' } },
+  { id: 'in-inbox', label: '资料箱', token: { key: 'in', value: 'inbox', label: '分区: 资料箱' } },
+]
+
+/**
+ * Raycast-style space-triggered command map:
+ * typing any file-type keyword + Space inside Cmd+K Spotlight converts it into a filter chip.
+ */
+const SPACE_SPOTLIGHT_COMMAND_ALIASES: Readonly<Record<string, SearchFilterToken>> = {
+  pdf: { key: 'ext', value: 'pdf', label: '格式: PDF' },
+  image: { key: 'type', value: 'image', label: '类型: 图片' },
+  img: { key: 'type', value: 'image', label: '类型: 图片' },
+  jpg: { key: 'ext', value: 'jpg', label: '格式: JPG' },
+  jpeg: { key: 'ext', value: 'jpg', label: '格式: JPG' },
+  png: { key: 'ext', value: 'png', label: '格式: PNG' },
+  gif: { key: 'ext', value: 'gif', label: '格式: GIF' },
+  webp: { key: 'ext', value: 'webp', label: '格式: WEBP' },
+  svg: { key: 'ext', value: 'svg', label: '格式: SVG' },
+  md: { key: 'ext', value: 'md', label: '格式: Markdown' },
+  markdown: { key: 'ext', value: 'md', label: '格式: Markdown' },
+  html: { key: 'ext', value: 'html', label: '格式: HTML' },
+  htm: { key: 'ext', value: 'html', label: '格式: HTML' },
+  doc: { key: 'type', value: 'document', label: '类型: 文档' },
+  docs: { key: 'type', value: 'document', label: '类型: 文档' },
+  document: { key: 'type', value: 'document', label: '类型: 文档' },
+  code: { key: 'type', value: 'code', label: '类型: 代码' },
+  json: { key: 'ext', value: 'json', label: '格式: JSON' },
+  txt: { key: 'ext', value: 'txt', label: '格式: TXT' },
+  video: { key: 'type', value: 'video', label: '类型: 视频' },
+  mp4: { key: 'ext', value: 'mp4', label: '格式: MP4' },
+  zip: { key: 'ext', value: 'zip', label: '格式: ZIP' },
+  archive: { key: 'type', value: 'archive', label: '类型: 归档' },
+  folder: { key: 'type', value: 'folder', label: '类型: 文件夹' },
+  dir: { key: 'type', value: 'folder', label: '类型: 文件夹' },
+  gallery: { key: 'in', value: 'gallery', label: '分区: 成品画廊' },
+  outbox: { key: 'in', value: 'gallery', label: '分区: 成品画廊' },
+  inbox: { key: 'in', value: 'inbox', label: '分区: 资料箱' },
+}
+
+function extractNormalizedExts(filename: string): string[] {
+  const dot = filename.lastIndexOf('.')
+  if (dot <= 0 || dot === filename.length - 1) return []
+  const ext = filename.slice(dot + 1).toLowerCase()
+  if (ext === 'jpeg') return ['jpeg', 'jpg']
+  if (ext === 'htm') return ['htm', 'html']
+  if (ext === 'markdown' || ext === 'mdx') return [ext, 'md']
+  return [ext]
+}
 
 const SPACE_DRIVE_LABELS: DriveLabels = {
   root: '全部空间',
@@ -111,7 +225,7 @@ const SPACE_DRIVE_LABELS: DriveLabels = {
     owner: '来源',
     updated: '时间',
     dimensions: '尺寸',
-    path: '位置',
+    path: '路径',
     scope: '作用域',
     items: '包含项目',
   },
@@ -324,19 +438,6 @@ export function SpacePage({
 
   const activeTopSection = useMemo(() => resolveSpaceTopSection(folderId), [folderId])
 
-  const handleSelectTopSection = useCallback(
-    (next: SpaceTopSection) => {
-      if (next === 'gallery') {
-        handleFolderChange(SPACE_GALLERY_FOLDER_ID)
-      } else if (next === 'inbox') {
-        handleFolderChange(SPACE_INBOX_FOLDER_ID)
-      } else {
-        handleFolderChange(null)
-      }
-    },
-    [handleFolderChange],
-  )
-
   const handleDownload = useCallback(
     (entries: readonly DriveEntry[]) => {
       const files = entries.filter((entry) => entry.kind === 'file')
@@ -426,6 +527,7 @@ export function SpacePage({
   }, [activeTopSection, botName])
 
   // Register all Space folders & files into Global Header Spotlight (Cmd+K)
+  // with Raycast-style file-type commands (`pdf `, `image `, `png `, `gif `, etc.) + split preview
   const pageSearchItems = useMemo<PageSearchItem[]>(
     () =>
       driveModel.entries.map((entry) => {
@@ -436,10 +538,25 @@ export function SpacePage({
           : meta?.source === 'gallery'
             ? 'gallery'
             : 'inbox'
+        const exts = isFolder ? [] : extractNormalizedExts(entry.name)
+        const categoryFacet = isFolder ? 'folder' : (entry.category ?? 'other')
+        const sectionFacet =
+          meta?.source === 'gallery'
+            ? 'gallery'
+            : meta?.source === 'inbox'
+              ? 'inbox'
+              : entry.id.includes('gallery')
+                ? 'gallery'
+                : 'inbox'
+        const displayPath = entry.path ?? meta?.canonicalPath ?? entry.name
+        const categoryLabel = isFolder
+          ? '文件夹'
+          : (SPACE_DRIVE_LABELS.categories?.[entry.category ?? 'other'] ?? '文件')
+
         return {
           id: `space:${entry.id}`,
           title: entry.name,
-          subtitle: meta?.canonicalPath ?? entry.owner ?? '空间',
+          subtitle: displayPath,
           group,
           badge: isFolder
             ? `${entry.itemCount ?? 0} 项`
@@ -451,9 +568,28 @@ export function SpacePage({
             entry.name,
             entry.owner ?? '',
             entry.mimeType ?? '',
-            meta?.canonicalPath ?? '',
+            displayPath,
             entry.excerpt ?? '',
+            ...exts,
           ].filter(Boolean),
+          facets: {
+            type: [categoryFacet, categoryLabel],
+            ext: exts,
+            in: [sectionFacet],
+          },
+          preview: {
+            eyebrow: isFolder ? '空间目录' : meta?.source === 'gallery' ? '成品画廊' : '资料箱',
+            summary: entry.excerpt
+              ? entry.excerpt.slice(0, 160)
+              : `${categoryLabel} · ${isFolder ? `${entry.itemCount ?? 0} 项` : formatDriveBytes(entry.sizeBytes)}`,
+            fields: [
+              { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
+              { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
+              ...(entry.dimensions ? [{ label: '尺寸', value: entry.dimensions, mono: true }] : []),
+              { label: '时间', value: entry.updatedAt, mono: true },
+              { label: '路径', value: displayPath, mono: true },
+            ],
+          },
           icon: isFolder ? (
             <RiFolder3Line className="size-4 text-primary" aria-hidden="true" />
           ) : (
@@ -470,7 +606,7 @@ export function SpacePage({
             } else {
               handleFolderChange(entry.parentId)
               notify.info(`已定位至「${entry.name}」所在目录`, {
-                description: meta?.canonicalPath,
+                description: displayPath,
               })
             }
           },
@@ -480,52 +616,18 @@ export function SpacePage({
   )
 
   usePageSearch({
-    placeholder: '搜索空间文件与目录…',
+    placeholder: '搜索空间（pdf / image / png + 空格）…',
+    layout: 'split',
     items: pageSearchItems,
+    qualifiers: SPACE_SPOTLIGHT_QUALIFIERS,
+    quickBadges: SPACE_SPOTLIGHT_QUICK_BADGES,
+    commandAliases: SPACE_SPOTLIGHT_COMMAND_ALIASES,
     groupLabels: {
       gallery: '成品画廊',
       inbox: '资料箱',
       folders: '空间目录',
     },
   })
-
-  const sectionTabs: readonly AdaptiveTabItem<SpaceTopSection>[] = useMemo(
-    () => [
-      {
-        value: 'all',
-        label: '全部空间',
-        count: driveModel.stats.totalCount,
-        icon: RiHardDrive2Line,
-      },
-      {
-        value: 'gallery',
-        label: '成品画廊',
-        count: driveModel.stats.galleryCount,
-        icon: RiGalleryView2,
-      },
-      {
-        value: 'inbox',
-        label: '资料箱',
-        count: driveModel.stats.inboxCount,
-        icon: RiFolderReceivedLine,
-      },
-    ],
-    [driveModel.stats.totalCount, driveModel.stats.galleryCount, driveModel.stats.inboxCount],
-  )
-
-  const headerCenter = useMemo(
-    () => (
-      <AdaptiveTabSwitch
-        size="sm"
-        variant="pill-tabs"
-        label="空间分区切换"
-        items={sectionTabs}
-        value={activeTopSection}
-        onChange={handleSelectTopSection}
-      />
-    ),
-    [sectionTabs, activeTopSection, handleSelectTopSection],
-  )
 
   const headerRight = useMemo(
     () => (
@@ -589,7 +691,6 @@ export function SpacePage({
   )
 
   usePageChrome({
-    center: headerCenter,
     right: headerRight,
     layoutMode: 'fixed',
     contentMaxWidth: 'full',
@@ -654,7 +755,7 @@ export function SpacePage({
           defaultGridDensity="compact"
           fileIconVariant="default"
           fileIconTone="muted"
-          searchable
+          searchable={false}
           framed
           quota={driveModel.quota}
           labels={SPACE_DRIVE_LABELS}

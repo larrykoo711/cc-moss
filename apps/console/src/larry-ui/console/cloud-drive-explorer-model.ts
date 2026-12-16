@@ -41,6 +41,8 @@ export interface DriveEntry {
   scope?: DriveAccessScope
   mimeType?: string
   dimensions?: string
+  /** Optional explicit full filesystem or storage path displayed in Quick Look & Inspector (overrides virtual breadcrumb path). */
+  path?: string
   /** Image or video source URL for previews and Quick Look. */
   src?: string
   /** Optional pre-rendered thumbnail/poster URL (for videos, PDFs, or server-rendered previews). */
