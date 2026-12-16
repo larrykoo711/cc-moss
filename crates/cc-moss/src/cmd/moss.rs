@@ -4793,7 +4793,8 @@ fn launch_moss(
                 moss_cfg.resolved_model(),
                 Some(&boot),
             );
-            let lenv = vec![
+            let runtime_cfg = Config::load().map(|c| c.runtime).unwrap_or_default();
+            let mut lenv = vec![
                 "env".to_string(),
                 "-u".to_string(),
                 "SSH_CONNECTION".to_string(),
@@ -4801,8 +4802,11 @@ fn launch_moss(
                 "SSH_CLIENT".to_string(),
                 "-u".to_string(),
                 "SSH_TTY".to_string(),
-                format!("HOME={}", working.target_home().display()),
             ];
+            if runtime_cfg.disable_agy_autoupdater {
+                lenv.push("AGY_CLI_DISABLE_AUTO_UPDATE=true".to_string());
+            }
+            lenv.push(format!("HOME={}", working.target_home().display()));
             (String::new(), env, args, lenv)
         }
     };

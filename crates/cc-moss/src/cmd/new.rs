@@ -953,6 +953,9 @@ fn spawn_session_inner(
             let launch_source =
                 moss_core::provider::LaunchSource::capture(std::env::var_os("CLAUDE_CONFIG_DIR"));
             let mut env = launch_source.env_argv().map_err(anyhow::Error::msg)?;
+            if config.runtime.disable_claude_autoupdater {
+                env.push("DISABLE_AUTOUPDATER=1".to_string());
+            }
             env.push(format!("HOME={}", validated.target_home().display()));
             env
         }
@@ -968,6 +971,9 @@ fn spawn_session_inner(
                 "-u".to_string(),
                 "SSH_TTY".to_string(),
             ];
+            if config.runtime.disable_agy_autoupdater {
+                env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true".to_string());
+            }
             if let Some(dir) = std::env::var_os("GEMINI_CONFIG_DIR").filter(|v| !v.is_empty()) {
                 let s = dir.to_string_lossy();
                 if !s.chars().any(char::is_control) {

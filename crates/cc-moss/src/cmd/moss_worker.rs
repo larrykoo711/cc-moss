@@ -735,9 +735,8 @@ impl WorkerRuntime for TmuxWorkerRuntime {
             }
             AgentKind::Agy => {
                 let settings_path = home.join(".agents/settings.json");
-                let moss_cfg = Config::load_from(&super::moss::config_file())
-                    .map(|c| c.moss)
-                    .unwrap_or_default();
+                let full_cfg = Config::load_from(&super::moss::config_file()).unwrap_or_default();
+                let moss_cfg = full_cfg.moss;
                 let mut args = vec![
                     "--sandbox".to_string(),
                     "--settings".to_string(),
@@ -751,7 +750,7 @@ impl WorkerRuntime for TmuxWorkerRuntime {
                     args.push("--model".to_string());
                     args.push(m.to_string());
                 }
-                let lenv = vec![
+                let mut lenv = vec![
                     "env".to_string(),
                     "-u".to_string(),
                     "SSH_CONNECTION".to_string(),
@@ -759,8 +758,11 @@ impl WorkerRuntime for TmuxWorkerRuntime {
                     "SSH_CLIENT".to_string(),
                     "-u".to_string(),
                     "SSH_TTY".to_string(),
-                    format!("HOME={}", working.target_home().display()),
                 ];
+                if full_cfg.runtime.disable_agy_autoupdater {
+                    lenv.push("AGY_CLI_DISABLE_AUTO_UPDATE=true".to_string());
+                }
+                lenv.push(format!("HOME={}", working.target_home().display()));
                 (String::new(), args, lenv)
             }
         };

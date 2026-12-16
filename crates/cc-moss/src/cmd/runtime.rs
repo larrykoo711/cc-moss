@@ -636,7 +636,7 @@ fn parse_semver_nums(raw: &str) -> Option<(Vec<u64>, Option<String>)> {
 /// Returns `true` strictly when `latest` is a newer semver than `current`.
 /// Avoids false-positive update alerts when a self-updating CLI (e.g. `agy` v1.5.28)
 /// is ahead of its Homebrew cask metadata (e.g. v1.5.26).
-fn is_newer_version(current: &str, latest: &str) -> bool {
+pub(super) fn is_newer_version(current: &str, latest: &str) -> bool {
     if versions_equal(current, latest) {
         return false;
     }
@@ -706,7 +706,7 @@ fn codesign_probe_cache() -> &'static Mutex<HashMap<BinaryProbeKey, Option<bool>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn probe_cli_version(bin: &str, arg: &str) -> Option<String> {
+pub(super) fn probe_cli_version(bin: &str, arg: &str) -> Option<String> {
     let key = binary_probe_key(Path::new(bin), arg);
     if let Some(ref k) = key {
         if let Some(cached) = version_probe_cache()

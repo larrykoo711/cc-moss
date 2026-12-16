@@ -246,6 +246,11 @@ pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)>
             "rex_installed": mux_probe.rex_installed,
             "rex_version": mux_probe.rex_version,
         },
+        "tmux_info": {
+            "bytes": mux_probe.tmux_info.bytes,
+            "attached_clients": mux_probe.tmux_info.attached_clients,
+            "timed_out": mux_probe.tmux_info.timed_out,
+        },
         "agy": {
             "installed": agy_bin.is_some(),
             "binary": agy_bin,
@@ -565,26 +570,126 @@ fn sandbox_check() -> Check {
     check(Mark::Note, what, detail, None)
 }
 
+/// macOS kernel default pipe buffer size (16 KiB). Older `agy` versions (< 1.5.32)
+/// invoked `tmux info` during startup without draining stdout concurrently, which
+/// deadlocked whenever `tmux info` exceeded 16,384 bytes (typically ≥ 3 attached
+/// clients, each dumping ~7.5 KiB of terminfo capabilities).
+const TMUX_INFO_PIPE_BUF_BYTES: usize = 16_384;
+/// First `agy` version observed cleanly starting when `tmux info` exceeds 16 KiB.
+const AGY_TMUX_INFO_SAFE_MIN_VERSION: &str = "1.5.32";
+
+#[derive(Debug, Clone, Default)]
+struct TmuxInfoProbe {
+    /// Byte length of `tmux info` stdout when the server answered within timeout.
+    bytes: Option<usize>,
+    /// Number of attached terminal clients (`Terminal N:` sections in `tmux info`).
+    attached_clients: usize,
+    /// True when `tmux info` did not finish within the bounded probe timeout.
+    timed_out: bool,
+}
+
 struct MultiplexerProbe {
     backend: moss_core::host::BackendKind,
     /// `None` when default `tmux` is active (zero `rex` probing); `Some(bool)`
     /// only when `[multiplexer] backend = "rex"` is explicitly configured.
     rex_installed: Option<bool>,
     rex_version: Option<String>,
+    tmux_info: TmuxInfoProbe,
+}
+
+/// Count attached client terminal sections (`Terminal <n>: ...`) in `tmux info` output.
+fn count_tmux_info_terminals(raw: &[u8]) -> usize {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter(|line| {
+            line.strip_prefix("Terminal ")
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count()
+}
+
+/// Probe `tmux info` with a 2-second timeout while draining stdout/stderr concurrently
+/// so the probe itself never deadlocks on large (> 16 KiB) terminfo dumps.
+fn probe_tmux_info(socket: Option<&str>) -> TmuxInfoProbe {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if !on_path(&["tmux"]) {
+        return TmuxInfoProbe::default();
+    }
+    let mut cmd = Command::new("tmux");
+    cmd.args(moss_core::tmux::Socket::from_config(socket).args())
+        .arg("info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return TmuxInfoProbe::default(),
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        if let Some(mut err) = stderr_pipe {
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return TmuxInfoProbe {
+                    bytes: None,
+                    attached_clients: 0,
+                    timed_out: true,
+                };
+            }
+        }
+    };
+    let buf = stdout_handle.join().unwrap_or_default();
+    let _ = stderr_handle.join();
+    if status.is_some_and(|st| st.success()) {
+        TmuxInfoProbe {
+            bytes: Some(buf.len()),
+            attached_clients: count_tmux_info_terminals(&buf),
+            timed_out: false,
+        }
+    } else {
+        TmuxInfoProbe::default()
+    }
 }
 
 /// Read-only `[multiplexer]` observation. When default `tmux` is configured,
 /// skips `launch::rex_bin()` and `host_rex::detect_version()` completely
 /// (zero `rex` lookups or subprocesses). Never triggers `rex --autostart`.
 fn probe_multiplexer() -> MultiplexerProbe {
-    let backend = moss_core::config::Config::load()
-        .map(|c| c.multiplexer.backend)
-        .unwrap_or_default();
+    let cfg = moss_core::config::Config::load().unwrap_or_default();
+    let backend = cfg.multiplexer.backend;
     if backend == moss_core::host::BackendKind::Tmux {
+        let tmux_info = probe_tmux_info(cfg.tmux_socket().as_deref());
         return MultiplexerProbe {
             backend,
             rex_installed: None,
             rex_version: None,
+            tmux_info,
         };
     }
     let rex_installed = super::launch::rex_bin().is_some();
@@ -597,7 +702,100 @@ fn probe_multiplexer() -> MultiplexerProbe {
         backend,
         rex_installed: Some(rex_installed),
         rex_version,
+        tmux_info: TmuxInfoProbe::default(),
     }
+}
+
+fn evaluate_tmux_info_check(
+    probe: &TmuxInfoProbe,
+    agy_installed: bool,
+    agy_version: Option<&str>,
+) -> Option<Check> {
+    let what = tr!("tmux info", "tmux 信息");
+    if probe.timed_out {
+        return Some(check(
+            Mark::Warn,
+            what,
+            tr!(
+                "`tmux info` did not respond within 2s — the tmux server may be wedged or blocked by macOS TCC",
+                "`tmux info` 2 秒内未响应——tmux 服务可能已卡死或被 macOS TCC 阻塞"
+            ),
+            Some(
+                tr!(
+                    "check macOS Full Disk Access for tmux and restart the tmux server if wedged",
+                    "检查 macOS「完全磁盘访问权限」中的 tmux 授权，必要时重启 tmux 服务"
+                )
+                .to_string(),
+            ),
+        ));
+    }
+    let bytes = probe.bytes?;
+    if bytes < TMUX_INFO_PIPE_BUF_BYTES {
+        return None;
+    }
+    let kib = (bytes as f64) / 1024.0;
+    let clients = probe.attached_clients;
+    let agy_vulnerable = agy_installed
+        && agy_version
+            .is_some_and(|v| super::runtime::is_newer_version(v, AGY_TMUX_INFO_SAFE_MIN_VERSION));
+    if agy_vulnerable {
+        let ver = agy_version.unwrap_or("unknown");
+        return Some(check(
+            Mark::Warn,
+            what,
+            tr!(
+                format!(
+                    "{kib:.1} KiB ({clients} attached client(s)) exceeds the 16 KiB pipe buffer and can deadlock agy {ver} on startup"
+                ),
+                format!(
+                    "输出 {kib:.1} KiB（{clients} 个已连接客户端），超过 16 KiB 管道缓冲，可能导致旧版 agy {ver} 启动死锁"
+                )
+            ),
+            Some(
+                tr!(
+                    "upgrade agy to >= 1.5.32 or detach extra tmux clients (`tmux detach-client -a`)",
+                    "升级 agy 至 >= 1.5.32，或断开多余 tmux 客户端（`tmux detach-client -a`）"
+                )
+                .to_string(),
+            ),
+        ));
+    }
+    Some(check(
+        Mark::Note,
+        what,
+        tr!(
+            format!(
+                "{kib:.1} KiB ({clients} attached client(s), above 16 KiB pipe buffer; older agy < 1.5.32 may hang on startup)"
+            ),
+            format!(
+                "输出 {kib:.1} KiB（{clients} 个已连接客户端，超过 16 KiB 管道缓冲；旧版 agy < 1.5.32 启动可能卡死）"
+            )
+        ),
+        None,
+    ))
+}
+
+fn tmux_info_check(mux_probe: &MultiplexerProbe) -> Option<Check> {
+    if mux_probe.backend != moss_core::host::BackendKind::Tmux {
+        return None;
+    }
+    if !mux_probe.tmux_info.timed_out
+        && mux_probe
+            .tmux_info
+            .bytes
+            .is_none_or(|b| b < TMUX_INFO_PIPE_BUF_BYTES)
+    {
+        return None;
+    }
+    let agy_bin = super::launch::agy_bin().ok();
+    let agy_version = agy_bin
+        .as_deref()
+        .and_then(|bin| super::runtime::probe_cli_version(bin, "--version"));
+    evaluate_tmux_info_check(
+        &mux_probe.tmux_info,
+        agy_bin.is_some(),
+        agy_version.as_deref(),
+    )
 }
 
 fn multiplexer_check(probe: &MultiplexerProbe) -> Check {
@@ -943,6 +1141,7 @@ fn checks(
     out.extend(runtime_binaries_check(runtime_bins));
     out.push(sandbox_check());
     out.push(multiplexer_check(mux_probe));
+    out.extend(tmux_info_check(mux_probe));
     out.extend(provider_check());
 
     // Claude Code and the hooks that register its sessions.
@@ -1943,6 +2142,7 @@ mod tests {
             backend: moss_core::host::BackendKind::Tmux,
             rex_installed: None,
             rex_version: None,
+            tmux_info: TmuxInfoProbe::default(),
         });
         assert_eq!(tmux_default.mark, Mark::Note);
         assert_eq!(tmux_default.detail, "tmux (default)");
@@ -1952,6 +2152,7 @@ mod tests {
             backend: moss_core::host::BackendKind::Rex,
             rex_installed: Some(true),
             rex_version: Some("1.0.1".into()),
+            tmux_info: TmuxInfoProbe::default(),
         });
         assert_eq!(rex_ok.mark, Mark::Ok);
         assert!(rex_ok.detail.contains("1.0.1"), "{}", rex_ok.detail);
@@ -1960,8 +2161,55 @@ mod tests {
             backend: moss_core::host::BackendKind::Rex,
             rex_installed: Some(false),
             rex_version: None,
+            tmux_info: TmuxInfoProbe::default(),
         });
         assert_eq!(rex_missing.mark, Mark::Warn);
         assert!(rex_missing.fix.is_some());
+    }
+
+    #[test]
+    fn tmux_info_check_detects_timeout_and_16kib_agy_risk() {
+        crate::i18n::set_for_test(crate::i18n::Lang::En);
+        let sample = b"Terminal 0: xterm-ghostty for /dev/ttys001\n   0: acsc\nTerminal 1: xterm-ghostty for /dev/ttys002\nTerminal foo: ignored\n";
+        assert_eq!(count_tmux_info_terminals(sample), 2);
+
+        // Under 16 KiB -> silent (None).
+        let small = TmuxInfoProbe {
+            bytes: Some(7_570),
+            attached_clients: 1,
+            timed_out: false,
+        };
+        assert!(evaluate_tmux_info_check(&small, true, Some("1.5.31")).is_none());
+
+        // Timeout -> Warn even without bytes.
+        let hung = TmuxInfoProbe {
+            bytes: None,
+            attached_clients: 0,
+            timed_out: true,
+        };
+        let hung_chk = evaluate_tmux_info_check(&hung, false, None).expect("timeout warns");
+        assert_eq!(hung_chk.mark, Mark::Warn);
+        assert!(hung_chk.fix.is_some());
+
+        // >= 16 KiB with vulnerable agy < 1.5.32 -> Warn with upgrade/detach fix.
+        let large = TmuxInfoProbe {
+            bytes: Some(22_710),
+            attached_clients: 3,
+            timed_out: false,
+        };
+        let warn_chk = evaluate_tmux_info_check(&large, true, Some("1.5.31")).expect("warn");
+        assert_eq!(warn_chk.mark, Mark::Warn);
+        assert!(warn_chk.detail.contains("1.5.31"), "{}", warn_chk.detail);
+        assert!(
+            warn_chk.detail.contains("3 attached"),
+            "{}",
+            warn_chk.detail
+        );
+        assert!(warn_chk.fix.is_some());
+
+        // >= 16 KiB with safe agy >= 1.5.32 -> Note (no spurious warning).
+        let note_chk = evaluate_tmux_info_check(&large, true, Some("1.5.32")).expect("note");
+        assert_eq!(note_chk.mark, Mark::Note);
+        assert!(note_chk.fix.is_none());
     }
 }

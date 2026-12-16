@@ -660,6 +660,8 @@ pub struct Launcher {
     agy: Option<String>,
     agy_permission_mode: PermissionMode,
     restore_config: moss_core::config::RestoreConfig,
+    disable_claude_autoupdater: bool,
+    disable_agy_autoupdater: bool,
     in_sandbox: bool,
     /// Keep stdout clean (for `--json`): no "Started …" lines.
     quiet: bool,
@@ -694,6 +696,8 @@ impl Launcher {
             agy: None,
             agy_permission_mode: config.agy.permission_mode,
             restore_config: config.restore.clone(),
+            disable_claude_autoupdater: config.runtime.disable_claude_autoupdater,
+            disable_agy_autoupdater: config.runtime.disable_agy_autoupdater,
             in_sandbox: moss_core::sandbox::detect().detected,
             quiet: false,
             provider_default: false,
@@ -781,6 +785,9 @@ impl Launcher {
                 home_index,
                 format!("HOME={}", working.target_home().display()),
             );
+            if self.disable_agy_autoupdater {
+                argv.insert(home_index, "AGY_CLI_DISABLE_AUTO_UPDATE=true".to_string());
+            }
             (AgentKind::Agy, agy_bin, argv, working)
         } else {
             let claude_bin = self.resolve_claude()?;
@@ -864,6 +871,9 @@ impl Launcher {
             // 所有Launcher入口都固定同一cwd能力的HOME；adopt不扩来源健康检查。
             let home_index = super::restart::env_assignment_index(&owned_argv);
             owned_argv.insert(home_index, format!("HOME={}", home.display()));
+            if self.disable_claude_autoupdater {
+                owned_argv.insert(home_index, "DISABLE_AUTOUPDATER=1".to_string());
+            }
             (AgentKind::Claude, claude_bin, owned_argv, working)
         };
         let cwd = working.canonical().to_string_lossy().into_owned();

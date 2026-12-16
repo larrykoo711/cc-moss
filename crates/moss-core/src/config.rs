@@ -182,6 +182,11 @@ pub struct RuntimeConfig {
     /// When true, injects `DISABLE_AUTOUPDATER=1` into managed Claude Code spawns
     /// so `cc-moss` controls upgrade timing and prevents surprise `.old -> unlinked` drift.
     pub disable_claude_autoupdater: bool,
+    /// When true (default), injects `AGY_CLI_DISABLE_AUTO_UPDATE=true` into managed
+    /// Antigravity (`agy`) spawns (matching Homebrew Cask's wrapper) so non-Homebrew
+    /// installs (`~/.local/bin/agy`) do not silently self-update into `.old` behind
+    /// `cc-moss` and poison macOS TCC or running sessions.
+    pub disable_agy_autoupdater: bool,
     /// Root disk free-space warning threshold in GiB (default 15 GiB).
     pub disk_warn_gib: u64,
     /// Root disk free-space urgent threshold in GiB (default 8 GiB).
@@ -194,6 +199,7 @@ impl Default for RuntimeConfig {
             auto_upgrade: RuntimeAutoUpgradeMode::Notify,
             maintenance_window: Some("03:00-05:00".to_string()),
             disable_claude_autoupdater: false,
+            disable_agy_autoupdater: true,
             disk_warn_gib: 15,
             disk_urgent_gib: 8,
         }
@@ -2019,5 +2025,19 @@ mod tests {
             get_setting(&parsed, "debug.modules"),
             Ok("slack,courier".into())
         );
+    }
+
+    #[test]
+    fn runtime_disable_agy_autoupdater_defaults_true_and_allows_override() {
+        let def: Config = toml::from_str("").unwrap();
+        assert!(def.runtime.disable_agy_autoupdater);
+        assert!(!def.runtime.disable_claude_autoupdater);
+
+        let custom: Config = toml::from_str(
+            "[runtime]\ndisable_agy_autoupdater = false\ndisable_claude_autoupdater = true\n",
+        )
+        .unwrap();
+        assert!(!custom.runtime.disable_agy_autoupdater);
+        assert!(custom.runtime.disable_claude_autoupdater);
     }
 }

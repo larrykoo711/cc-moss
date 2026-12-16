@@ -232,6 +232,7 @@ fn assemble_watch_response_json(
         "auto_upgrade": cfg.runtime.auto_upgrade.as_str(),
         "maintenance_window": cfg.runtime.maintenance_window,
         "disable_claude_autoupdater": cfg.runtime.disable_claude_autoupdater,
+        "disable_agy_autoupdater": cfg.runtime.disable_agy_autoupdater,
         "alert_count": alert_count,
         "runtimes": runtimes,
         "disk": disk,

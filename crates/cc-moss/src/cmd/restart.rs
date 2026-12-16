@@ -932,6 +932,9 @@ fn restart_one(
     if !is_agy && config.runtime.disable_claude_autoupdater {
         argv.insert(env_index, "DISABLE_AUTOUPDATER=1".to_string());
     }
+    if is_agy && config.runtime.disable_agy_autoupdater {
+        argv.insert(env_index, "AGY_CLI_DISABLE_AUTO_UPDATE=true".to_string());
+    }
     let operation_identity = match super::process_identity::verify(registry, slot) {
         Ok(identity) => identity,
         Err(error) => {
