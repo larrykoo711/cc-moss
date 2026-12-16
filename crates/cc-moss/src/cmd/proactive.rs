@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::active_tasks::{self, ActiveTasks};
 use moss_core::agent::agy::AgySummarySnapshot;
+use moss_core::agent::AgentKind;
 use moss_core::config::{Config, MossMode, RuntimeAutoUpgradeMode, RuntimeConfig};
 use moss_core::host::BackendKind;
 use moss_core::moss;
@@ -43,15 +44,17 @@ use moss_core::moss::orchestrator::{
     self, DelegatedTask, DelegationRegistry, DelegationStatus, SUBTASK_ROLE,
 };
 use moss_core::proactive::{
-    ack_notice, enqueue_notice, has_actionable_heartbeat, is_heartbeat_ok_or_silent,
-    list_pending_notices, minute_slot, new_notice_id, propose_cron, read_patrol_status,
-    should_run_heartbeat, write_patrol_status, write_watch_status, CronDateTime, CronJob, CronMode,
-    CronProposal, CronProposalStatus, CronSchedule, CronStore, CronTarget, CronTrigger,
-    PatrolAction as CorePatrolAction, PatrolConfig, PatrolEngine, PatrolStatusSnapshot,
-    ProactiveNotice, ProactiveNoticeKind, QuietHours, QuotaFailureSample, SemanticDedupCache,
-    SessionSnapshot, WatchModuleStatus, WatchStatusSnapshot, CRON_PROPOSAL_SCHEMA,
-    MAX_ACTIVE_ONCE_CRONS, MAX_ONCE_CRON_DELAY_MS, MIN_ONCE_CRON_DELAY_MS,
-    NO_AGENT_MAX_OUTPUT_BYTES, NO_AGENT_TIMEOUT_SECS, PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
+    ack_notice, enqueue_notice, extract_cron_state_block, has_actionable_heartbeat,
+    is_heartbeat_ok_or_silent, list_pending_notices, minute_slot, new_notice_id, propose_cron,
+    read_patrol_status, should_run_heartbeat, write_patrol_status, write_watch_status,
+    CronCatchUpPolicy, CronDateTime, CronDelivery, CronExecution, CronFailureDelivery, CronJob,
+    CronJobState, CronMode, CronProposal, CronProposalStatus, CronSchedule, CronStateStore,
+    CronStore, CronTarget, CronTrigger, PatrolAction as CorePatrolAction, PatrolConfig,
+    PatrolEngine, PatrolStatusSnapshot, ProactiveNotice, ProactiveNoticeKind, QuietHours,
+    QuotaFailureSample, SemanticDedupCache, SessionSnapshot, WatchModuleStatus,
+    WatchStatusSnapshot, CRON_PROPOSAL_SCHEMA, MAX_ACTIVE_ONCE_CRONS, MAX_ONCE_CRON_DELAY_MS,
+    MIN_ONCE_CRON_DELAY_MS, NO_AGENT_MAX_OUTPUT_BYTES, NO_AGENT_TIMEOUT_SECS,
+    PROACTIVE_NOTICE_SCHEMA, WATCH_STATUS_SCHEMA,
 };
 use moss_core::registry::Registry;
 use moss_core::slack::policy::sanitize_outbound;
@@ -100,6 +103,50 @@ const NO_AGENT_MAX_DRAIN_BYTES: usize = 1024 * 1024;
 const SAFE_NO_AGENT_ENV: &[&str] = &[
     "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "USER", "TZ",
 ];
+/// Safe minimal environment variables preserved for headless local CLI (`agy` / `claude`)
+/// isolated cron turns (includes XDG/Claude config & proxy/TLS certs so local logged-in
+/// subscriptions work, while stripping `CC_MOSS_ROLE`, `TMUX`, `SSH_*`, and Slack tokens).
+const SAFE_ISOLATED_CLI_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TZ",
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "AGY_HOME",
+    "ANTIGRAVITY_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+/// Dedicated warm rolling worker tmux session on the isolated `cc-moss-moss` socket.
+const ROLLING_WORKER_SESSION: &str = "moss-cron-worker";
+/// Dedicated tmux role marker for the warm rolling cron worker.
+const ROLLING_WORKER_ROLE: &str = "moss-cron-worker";
+/// Automatically reset `moss-cron-worker` after every N runs so context never bloats.
+const ROLLING_WORKER_MAX_RUNS: u64 = 10;
+/// Default low reasoning effort for unattended cron isolated turns.
+const CRON_DEFAULT_EFFORT: &str = "low";
+/// Maximum bytes of Stage-1 preflight diff embedded into a `lightContext` prompt.
+const CRON_MAX_PREFLIGHT_DIFF_BYTES: usize = 16 * 1024;
+/// Maximum bytes of micro-state cursor JSON embedded into a `lightContext` prompt.
+const CRON_STATE_PROMPT_MAX_BYTES: usize = 4 * 1024;
+/// Maximum file size read when atomically appending to `<moss_home>/brain/daily/YYYY-MM-DD.md`.
+const BRAIN_DAILY_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Grace period before a delegation whose slot has not yet appeared in SQLite
 /// (e.g. freshly launched via `moss act new`) is treated as missing/failed.
 const DELEGATION_STARTUP_GRACE_MS: i64 = 30_000;
@@ -2966,13 +3013,65 @@ fn execute_cron_job(
     report: &mut CronTickReport,
     say: &dyn Fn(&str),
 ) {
+    execute_cron_job_with_bin(
+        state,
+        moss_home,
+        job,
+        dedup,
+        now_ms,
+        home_channel_id,
+        stop,
+        None,
+        report,
+        say,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_cron_job_with_bin(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    dedup: &mut SemanticDedupCache,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    stop: Option<&AtomicBool>,
+    bin_override: Option<(AgentKind, &str)>,
+    report: &mut CronTickReport,
+    say: &dyn Fn(&str),
+) {
     match &job.mode {
         CronMode::NoAgent { command } => {
-            match run_no_agent_command_with_stop(
+            let cwd = match resolve_optional_job_workdir(job) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    deliver_cron_failure(
+                        state,
+                        job,
+                        &e,
+                        dedup,
+                        now_ms,
+                        home_channel_id,
+                        report,
+                        say,
+                    );
+                    return;
+                }
+            };
+            let timeout = job
+                .timeout_secs
+                .map(|s| s.clamp(10, 600))
+                .unwrap_or(NO_AGENT_TIMEOUT_SECS);
+            match run_bounded_command_with_stop(
                 command,
-                NO_AGENT_TIMEOUT_SECS,
+                cwd.as_deref(),
+                SAFE_NO_AGENT_ENV,
+                &[],
+                timeout,
                 NO_AGENT_MAX_OUTPUT_BYTES,
                 stop,
+                "no-agent command",
+                false,
             ) {
                 Ok(output) => {
                     let trimmed = output.trim();
@@ -2990,44 +3089,17 @@ fn execute_cron_job(
                     } else {
                         trimmed
                     };
-                    let output_hash = StepUpStore::compute_action_digest(
-                        &job.id,
-                        StepUpActionKind::ExternalDelivery,
+                    deliver_cron_output(
+                        state,
+                        moss_home,
+                        job,
                         effective_body,
+                        dedup,
+                        now_ms,
+                        home_channel_id,
+                        report,
+                        say,
                     );
-                    let _ = CronStore::mutate_locked(moss_home, |list| {
-                        if let Some(entry) = list.iter_mut().find(|j| j.id == job.id) {
-                            entry.last_output_hash = Some(output_hash.clone());
-                        }
-                        Ok(())
-                    });
-                    if !dedup.check_and_record(&format!("cron:{}", job.id), effective_body, now_ms)
-                    {
-                        report.suppressed_dedup += 1;
-                        return;
-                    }
-                    let notice = ProactiveNotice {
-                        schema: PROACTIVE_NOTICE_SCHEMA,
-                        id: new_notice_id(now_ms),
-                        kind: ProactiveNoticeKind::Cron,
-                        title: format!("定时巡检：{}", job.name),
-                        body: effective_body.to_string(),
-                        target_channel: job
-                            .target_channel
-                            .clone()
-                            .or_else(|| home_channel_id.map(str::to_string)),
-                        target_thread_ts: None,
-                        dedup_key: Some(format!("cron:{}", job.id)),
-                        created_at_ms: now_ms,
-                    };
-                    if let Err(e) = enqueue_notice(state, &notice) {
-                        say(&format!(
-                            "proactive: error enqueueing cron notice for `{}`: {e:#}",
-                            job.name
-                        ));
-                    } else {
-                        report.notices_enqueued += 1;
-                    }
                 }
                 Err(e) => {
                     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -3037,138 +3109,1129 @@ fn execute_cron_job(
                         ));
                         return;
                     }
-                    say(&format!(
-                        "proactive: cron job `{}` ({}) failed: {e:#}",
-                        job.name, job.id
-                    ));
-                    let body = sanitize_outbound(&format!(
-                        "定时任务 `{}`（{}）执行失败：{e:#}",
-                        job.name, job.id
-                    ));
-                    if dedup.check_and_record(&format!("cron-err:{}", job.id), &body, now_ms) {
-                        let notice = ProactiveNotice {
-                            schema: PROACTIVE_NOTICE_SCHEMA,
-                            id: new_notice_id(now_ms),
-                            kind: ProactiveNoticeKind::Cron,
-                            title: format!("定时任务失败：{}", job.name),
-                            body,
-                            target_channel: job
-                                .target_channel
-                                .clone()
-                                .or_else(|| home_channel_id.map(str::to_string)),
-                            target_thread_ts: None,
-                            dedup_key: Some(format!("cron-err:{}", job.id)),
-                            created_at_ms: now_ms,
-                        };
-                        if enqueue_notice(state, &notice).is_ok() {
-                            report.notices_enqueued += 1;
-                        }
-                    } else {
-                        report.suppressed_dedup += 1;
-                    }
+                    deliver_cron_failure(
+                        state,
+                        job,
+                        &e,
+                        dedup,
+                        now_ms,
+                        home_channel_id,
+                        report,
+                        say,
+                    );
                 }
             }
         }
-        CronMode::Agent { prompt } => match job.effective_target() {
-            CronTarget::Session { slot_id } if !slot_id.eq_ignore_ascii_case(MOSS_ROOT_ID) => {
-                let body = format!(
-                    "[Cron: {}]\n\
+        CronMode::Agent { prompt } => match job.effective_execution() {
+            CronExecution::LegacySession => match job.effective_target() {
+                CronTarget::Session { slot_id } if !slot_id.eq_ignore_ascii_case(MOSS_ROOT_ID) => {
+                    let body = format!(
+                        "[Cron: {}]\n\
                          Reply [SILENT] if nothing needs attention.\n\n\
                          {}",
-                    job.name,
-                    prompt.trim()
-                );
-                let msg = SlotMessage::new(
-                    slot_id.clone(),
-                    None,
-                    format!("cron:{}", job.name),
-                    SenderRelation::Cron,
-                    SlotMessageKind::Cron,
-                    SlotMessagePriority::Normal,
-                    body,
-                )
-                .with_dedup_key(format!("cron:{}:{}", job.id, minute_slot(now_ms)));
-                match slot_inbox::enqueue(state, msg) {
-                    Ok(_) => {
-                        report.agent_turns_enqueued += 1;
-                        if moss_core::debug::should_record(
-                            moss_core::debug::DebugLevel::Info,
-                            "cron",
-                        ) {
-                            moss_core::debug::DebugEvent::builder(
+                        job.name,
+                        prompt.trim()
+                    );
+                    let msg = SlotMessage::new(
+                        slot_id.clone(),
+                        None,
+                        format!("cron:{}", job.name),
+                        SenderRelation::Cron,
+                        SlotMessageKind::Cron,
+                        SlotMessagePriority::Normal,
+                        body,
+                    )
+                    .with_dedup_key(format!(
+                        "cron:{}:{}",
+                        job.id,
+                        minute_slot(now_ms)
+                    ));
+                    match slot_inbox::enqueue(state, msg) {
+                        Ok(_) => {
+                            report.agent_turns_enqueued += 1;
+                            if moss_core::debug::should_record(
                                 moss_core::debug::DebugLevel::Info,
                                 "cron",
-                                "cron_fired",
-                            )
-                            .slot_id(slot_id.clone())
-                            .decision("route")
-                            .reason(job.name.clone())
-                            .emit();
+                            ) {
+                                moss_core::debug::DebugEvent::builder(
+                                    moss_core::debug::DebugLevel::Info,
+                                    "cron",
+                                    "cron_fired",
+                                )
+                                .slot_id(slot_id.clone())
+                                .decision("route")
+                                .reason(job.name.clone())
+                                .emit();
+                            }
+                            say(&format!(
+                                "proactive: enqueued session cron `{}` -> slot `{}`",
+                                job.name, slot_id
+                            ));
                         }
-                        say(&format!(
-                            "proactive: enqueued session cron `{}` -> slot `{}`",
-                            job.name, slot_id
-                        ));
-                    }
-                    Err(e) => {
-                        say(&format!(
-                            "proactive: error enqueueing session cron `{}` -> `{}`: {e:#}",
-                            job.name, slot_id
-                        ));
+                        Err(e) => {
+                            say(&format!(
+                                "proactive: error enqueueing session cron `{}` -> `{}`: {e:#}",
+                                job.name, slot_id
+                            ));
+                        }
                     }
                 }
-            }
-            other_target => {
-                let target_channel = match other_target {
-                    CronTarget::Slack { channel_id } => channel_id,
-                    CronTarget::Session { .. } => None,
-                }
-                .or_else(|| job.origin_channel.clone())
-                .or_else(|| job.target_channel.clone())
-                .or_else(|| home_channel_id.map(str::to_string));
-                let target_hint = target_channel
-                    .as_deref()
-                    .map(|ch| format!(" (target_channel: {ch})"))
-                    .unwrap_or_default();
-                let text = format!(
-                    "[Isolated Cron: {}{target_hint}]\n\
+                other_target => {
+                    let target_channel = match other_target {
+                        CronTarget::Slack { channel_id } => channel_id,
+                        CronTarget::Session { .. } => None,
+                    }
+                    .or_else(|| job.origin_channel.clone())
+                    .or_else(|| job.target_channel.clone())
+                    .or_else(|| home_channel_id.map(str::to_string));
+                    let target_hint = target_channel
+                        .as_deref()
+                        .map(|ch| format!(" (target_channel: {ch})"))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "[Isolated Cron: {}{target_hint}]\n\
                          Reply [SILENT] or HEARTBEAT_OK if nothing needs attention.\n\n\
                          {}",
-                    job.name,
-                    prompt.trim()
-                );
-                let mut msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
-                    .with_proactive_target(target_channel, Some(format!("定时任务：{}", job.name)));
-                if msg.target_thread_ts.is_none() {
-                    msg.target_thread_ts = job.origin_thread_ts.clone();
-                }
-                match inbox::put(moss_home, &msg) {
-                    Ok(_) => {
-                        report.agent_turns_enqueued += 1;
-                        if moss_core::debug::should_record(
-                            moss_core::debug::DebugLevel::Info,
-                            "cron",
-                        ) {
-                            moss_core::debug::DebugEvent::builder(
+                        job.name,
+                        prompt.trim()
+                    );
+                    let mut msg =
+                        inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
+                            .with_proactive_target(
+                                target_channel,
+                                Some(format!("定时任务：{}", job.name)),
+                            );
+                    if msg.target_thread_ts.is_none() {
+                        msg.target_thread_ts = job.origin_thread_ts.clone();
+                    }
+                    match inbox::put(moss_home, &msg) {
+                        Ok(_) => {
+                            report.agent_turns_enqueued += 1;
+                            if moss_core::debug::should_record(
                                 moss_core::debug::DebugLevel::Info,
                                 "cron",
-                                "cron_fired",
-                            )
-                            .decision("route")
-                            .reason(job.name.clone())
-                            .emit();
+                            ) {
+                                moss_core::debug::DebugEvent::builder(
+                                    moss_core::debug::DebugLevel::Info,
+                                    "cron",
+                                    "cron_fired",
+                                )
+                                .decision("route")
+                                .reason(job.name.clone())
+                                .emit();
+                            }
+                            say(&format!("proactive: enqueued isolated cron `{}`", job.name));
                         }
-                        say(&format!("proactive: enqueued isolated cron `{}`", job.name));
+                        Err(e) => {
+                            say(&format!(
+                                "proactive: error enqueueing isolated cron `{}`: {e:#}",
+                                job.name
+                            ));
+                        }
                     }
-                    Err(e) => {
-                        say(&format!(
-                            "proactive: error enqueueing isolated cron `{}`: {e:#}",
-                            job.name
-                        ));
+                }
+            },
+            CronExecution::Isolated => {
+                match run_isolated_local_cli_turn_with_bin(
+                    state,
+                    moss_home,
+                    job,
+                    prompt,
+                    None,
+                    stop,
+                    now_ms,
+                    bin_override,
+                    say,
+                ) {
+                    Ok(clean_text) => {
+                        report.agent_turns_enqueued += 1;
+                        emit_cron_fired_debug(job, "isolated");
+                        deliver_cron_output(
+                            state,
+                            moss_home,
+                            job,
+                            &clean_text,
+                            dedup,
+                            now_ms,
+                            home_channel_id,
+                            report,
+                            say,
+                        );
+                    }
+                    Err(err) => {
+                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            say(&format!(
+                                "proactive: isolated cron job `{}` ({}) interrupted by shutdown",
+                                job.name, job.id
+                            ));
+                            return;
+                        }
+                        deliver_cron_failure(
+                            state,
+                            job,
+                            &err,
+                            dedup,
+                            now_ms,
+                            home_channel_id,
+                            report,
+                            say,
+                        );
                     }
                 }
             }
+            CronExecution::TwoStage => {
+                execute_two_stage_cron_job(
+                    state,
+                    moss_home,
+                    job,
+                    prompt,
+                    dedup,
+                    now_ms,
+                    home_channel_id,
+                    stop,
+                    bin_override,
+                    report,
+                    say,
+                );
+            }
+            CronExecution::RollingWorker => {
+                execute_rolling_worker_cron_job(
+                    state,
+                    moss_home,
+                    job,
+                    prompt,
+                    dedup,
+                    now_ms,
+                    home_channel_id,
+                    stop,
+                    bin_override,
+                    report,
+                    say,
+                );
+            }
         },
+    }
+}
+
+fn emit_cron_fired_debug(job: &CronJob, decision: &str) {
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "cron") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Info,
+            "cron",
+            "cron_fired",
+        )
+        .trace_id(job.id.clone())
+        .decision(decision)
+        .reason(job.name.clone())
+        .emit();
+    }
+}
+
+/// Build a compact, high-signal `lightContext` prompt (~250–400 tokens) for
+/// headless local CLI (`Isolated` / `TwoStage`) or `RollingWorker` Cron turns.
+fn build_light_context_cron_prompt(
+    job: &CronJob,
+    prompt: &str,
+    cron_state: &CronJobState,
+    preflight_diff: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("[Cron: {}]\n", job.name));
+    out.push_str("Reply [[silent]] if nothing needs attention.\n");
+    out.push_str(
+        "To persist micro-state for the next run (e.g. last seen ID, open incidents), \
+         end your response with <cron_state>{\"...\": \"...\"}</cron_state> (<= 4 KB JSON object); \
+         it will be stripped before human delivery.\n",
+    );
+
+    let has_cursor = cron_state
+        .cursor
+        .as_object()
+        .is_some_and(|map| !map.is_empty());
+    let has_notes = cron_state
+        .notes
+        .as_deref()
+        .is_some_and(|n| !n.trim().is_empty());
+    if cron_state.run_count > 0 || has_cursor || has_notes {
+        out.push_str("\n[State]\n");
+        out.push_str(&format!("run_count: {}\n", cron_state.run_count));
+        if has_cursor {
+            if let Ok(compact) = serde_json::to_string(&cron_state.cursor) {
+                let bounded = truncate_utf8_bytes(&compact, CRON_STATE_PROMPT_MAX_BYTES);
+                out.push_str(&format!("cursor: {bounded}\n"));
+            }
+        }
+        if let Some(notes) = cron_state
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            out.push_str(&format!("notes: {}\n", truncate_utf8_bytes(notes, 1024)));
+        }
+    }
+
+    if let Some(diff) = preflight_diff.map(str::trim).filter(|d| !d.is_empty()) {
+        let bounded = truncate_utf8_bytes(diff, CRON_MAX_PREFLIGHT_DIFF_BYTES);
+        out.push_str("\n[Preflight Diff]\n");
+        out.push_str(&bounded);
+        out.push('\n');
+    }
+
+    out.push_str("\n[Task]\n");
+    out.push_str(prompt.trim());
+    out
+}
+
+/// Build verified local CLI argv flags for `agy` or `claude` headless `-p` turns.
+fn build_isolated_cli_args(backend: AgentKind, job: &CronJob, prompt: &str) -> Vec<String> {
+    let model = job
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = job
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match backend {
+        AgentKind::Agy => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--disable-slash-commands".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--print-timeout".to_string(),
+                format!("{}s", job.effective_timeout_secs()),
+                "--sandbox".to_string(),
+                "--effort".to_string(),
+                effort.unwrap_or(CRON_DEFAULT_EFFORT).to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+        AgentKind::Claude => {
+            let mut args = vec![
+                "-p".to_string(),
+                prompt.to_string(),
+                "--no-session-persistence".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--permission-mode".to_string(),
+                "dontAsk".to_string(),
+            ];
+            if let Some(eff) = effort {
+                args.push("--effort".to_string());
+                args.push(eff.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args
+        }
+    }
+}
+
+fn resolve_isolated_cli_backend() -> Result<(AgentKind, String)> {
+    #[cfg(test)]
+    if let Ok(bin) = std::env::var("CC_MOSS_CRON_TEST_CLI_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            return Ok((AgentKind::Agy, trimmed.to_string()));
+        }
+    }
+
+    let preferred = if moss_core::config::config_path().exists() {
+        Config::load()
+            .map(|c| c.moss.backend)
+            .unwrap_or(AgentKind::Agy)
+    } else {
+        AgentKind::Agy
+    };
+
+    match preferred {
+        AgentKind::Agy => {
+            if let Ok(bin) = super::launch::agy_bin() {
+                return Ok((AgentKind::Agy, bin));
+            }
+            if let Ok(bin) = super::launch::claude_bin() {
+                return Ok((AgentKind::Claude, bin));
+            }
+            bail!(
+                "neither `agy` nor `claude` CLI is available on PATH for isolated cron execution"
+            );
+        }
+        AgentKind::Claude => {
+            if let Ok(bin) = super::launch::claude_bin() {
+                return Ok((AgentKind::Claude, bin));
+            }
+            if let Ok(bin) = super::launch::agy_bin() {
+                return Ok((AgentKind::Agy, bin));
+            }
+            bail!(
+                "neither `claude` nor `agy` CLI is available on PATH for isolated cron execution"
+            );
+        }
+    }
+}
+
+fn resolve_optional_job_workdir(job: &CronJob) -> Result<Option<PathBuf>> {
+    let Some(raw) = job
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_dir() {
+        bail!(
+            "cron job `{}` workdir `{}` does not exist or is not a directory",
+            job.id,
+            raw
+        );
+    }
+    Ok(Some(path))
+}
+
+fn resolve_cron_exec_workdir(job: &CronJob, moss_home: &Path) -> Result<PathBuf> {
+    if let Some(wd) = resolve_optional_job_workdir(job)? {
+        return Ok(wd);
+    }
+    moss_core::store_dir::ensure_private_dir(moss_home)?;
+    Ok(moss_home.to_path_buf())
+}
+
+/// Run one headless local CLI (`agy` or `claude`) `-p` turn using the local logged-in
+/// subscription with `lightContext`, micro-state cursor injection, bounded timeout, and
+/// `<cron_state>` extraction & persistence.
+#[allow(dead_code, clippy::too_many_arguments)]
+fn run_isolated_local_cli_turn(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    preflight_diff: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<String> {
+    let prompt = match &job.mode {
+        CronMode::Agent { prompt } => prompt.as_str(),
+        CronMode::NoAgent { .. } => bail!("isolated local CLI turn requires CronMode::Agent"),
+    };
+    run_isolated_local_cli_turn_with_bin(
+        state,
+        moss_home,
+        job,
+        prompt,
+        preflight_diff,
+        stop,
+        now_ms(),
+        None,
+        &|_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_isolated_local_cli_turn_with_bin(
+    _state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    prompt: &str,
+    preflight_diff: Option<&str>,
+    stop: Option<&AtomicBool>,
+    now_ms: i64,
+    bin_override: Option<(AgentKind, &str)>,
+    say: &dyn Fn(&str),
+) -> Result<String> {
+    let (backend, bin) = match bin_override {
+        Some((kind, path)) => (kind, path.to_string()),
+        None => resolve_isolated_cli_backend()?,
+    };
+    let workdir = resolve_cron_exec_workdir(job, moss_home)?;
+    let mut cron_state = CronStateStore::load(moss_home, &job.id)?;
+    let light_prompt = build_light_context_cron_prompt(job, prompt, &cron_state, preflight_diff);
+
+    let mut argv = Vec::with_capacity(14);
+    argv.push(bin);
+    argv.extend(build_isolated_cli_args(backend, job, &light_prompt));
+
+    let extra_env: &[(&str, &str)] = match backend {
+        AgentKind::Agy => &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        AgentKind::Claude => &[("DISABLE_AUTOUPDATER", "1")],
+    };
+
+    let raw_stdout = run_bounded_command_with_stop(
+        &argv,
+        Some(&workdir),
+        SAFE_ISOLATED_CLI_ENV,
+        extra_env,
+        job.effective_timeout_secs(),
+        NO_AGENT_MAX_OUTPUT_BYTES,
+        stop,
+        "isolated cron cli",
+        true,
+    )?;
+
+    let (clean_text, new_cursor_opt) = extract_cron_state_block(&raw_stdout);
+    let prev_cursor = cron_state.cursor.clone();
+    cron_state.run_count = cron_state.run_count.saturating_add(1);
+    cron_state.updated_at_ms = now_ms;
+    if let Some(new_cursor) = new_cursor_opt {
+        cron_state.cursor = new_cursor;
+    }
+    if let Err(err) = CronStateStore::save(moss_home, &cron_state) {
+        say(&format!(
+            "proactive: cron job `{}` state cursor save failed ({err:#}); retaining previous cursor",
+            job.id
+        ));
+        cron_state.cursor = prev_cursor;
+        let _ = CronStateStore::save(moss_home, &cron_state);
+    }
+
+    Ok(clean_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_two_stage_cron_job(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    prompt: &str,
+    dedup: &mut SemanticDedupCache,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    stop: Option<&AtomicBool>,
+    bin_override: Option<(AgentKind, &str)>,
+    report: &mut CronTickReport,
+    say: &dyn Fn(&str),
+) {
+    let Some(preflight_cmd) = job.preflight_cmd.as_deref().filter(|c| !c.is_empty()) else {
+        let err = anyhow::anyhow!(
+            "two-stage cron job `{}` ({}) is missing `preflight_cmd`",
+            job.name,
+            job.id
+        );
+        deliver_cron_failure(
+            state,
+            job,
+            &err,
+            dedup,
+            now_ms,
+            home_channel_id,
+            report,
+            say,
+        );
+        return;
+    };
+    let cwd = match resolve_optional_job_workdir(job) {
+        Ok(dir) => dir,
+        Err(err) => {
+            deliver_cron_failure(
+                state,
+                job,
+                &err,
+                dedup,
+                now_ms,
+                home_channel_id,
+                report,
+                say,
+            );
+            return;
+        }
+    };
+    let preflight_timeout = job.effective_timeout_secs().min(NO_AGENT_TIMEOUT_SECS);
+    let preflight_res = run_bounded_command_with_stop(
+        preflight_cmd,
+        cwd.as_deref(),
+        SAFE_NO_AGENT_ENV,
+        &[],
+        preflight_timeout,
+        NO_AGENT_MAX_OUTPUT_BYTES,
+        stop,
+        "cron preflight",
+        true,
+    );
+
+    let mut cron_state = match CronStateStore::load(moss_home, &job.id) {
+        Ok(s) => s,
+        Err(err) => {
+            say(&format!(
+                "proactive: cron job `{}` state load warning ({err:#}); starting fresh state",
+                job.id
+            ));
+            CronJobState::empty(&job.id)
+        }
+    };
+
+    let escalation_diff: String = match preflight_res {
+        Ok(output) => {
+            let trimmed = output.trim();
+            if trimmed.is_empty() {
+                if cron_state.last_preflight_hash.is_some() {
+                    cron_state.last_preflight_hash = None;
+                    cron_state.updated_at_ms = now_ms;
+                    let _ = CronStateStore::save(moss_home, &cron_state);
+                }
+                report.suppressed_silent += 1;
+                return;
+            }
+            let digest = StepUpStore::compute_action_digest(
+                &job.id,
+                StepUpActionKind::ExternalDelivery,
+                trimmed,
+            );
+            if cron_state.last_preflight_hash.as_deref() == Some(digest.as_str()) {
+                report.suppressed_silent += 1;
+                return;
+            }
+            cron_state.last_preflight_hash = Some(digest);
+            cron_state.updated_at_ms = now_ms;
+            if let Err(err) = CronStateStore::save(moss_home, &cron_state) {
+                say(&format!(
+                    "proactive: cron job `{}` failed saving preflight hash: {err:#}",
+                    job.id
+                ));
+            }
+            trimmed.to_string()
+        }
+        Err(err) => {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                say(&format!(
+                    "proactive: two-stage cron job `{}` ({}) interrupted by shutdown",
+                    job.name, job.id
+                ));
+                return;
+            }
+            format!(
+                "[preflight failed] {}",
+                sanitize_outbound(&format!("{err:#}"))
+            )
+        }
+    };
+
+    match run_isolated_local_cli_turn_with_bin(
+        state,
+        moss_home,
+        job,
+        prompt,
+        Some(&escalation_diff),
+        stop,
+        now_ms,
+        bin_override,
+        say,
+    ) {
+        Ok(clean_text) => {
+            report.agent_turns_enqueued += 1;
+            emit_cron_fired_debug(job, "two_stage");
+            deliver_cron_output(
+                state,
+                moss_home,
+                job,
+                &clean_text,
+                dedup,
+                now_ms,
+                home_channel_id,
+                report,
+                say,
+            );
+        }
+        Err(err) => {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                say(&format!(
+                    "proactive: two-stage cron job `{}` ({}) interrupted by shutdown",
+                    job.name, job.id
+                ));
+                return;
+            }
+            deliver_cron_failure(
+                state,
+                job,
+                &err,
+                dedup,
+                now_ms,
+                home_channel_id,
+                report,
+                say,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_rolling_worker_cron_job(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    prompt: &str,
+    dedup: &mut SemanticDedupCache,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    stop: Option<&AtomicBool>,
+    bin_override: Option<(AgentKind, &str)>,
+    report: &mut CronTickReport,
+    say: &dyn Fn(&str),
+) {
+    // In headless/test environments without tmux or with an explicit test CLI override,
+    // gracefully fall back to `run_isolated_local_cli_turn_with_bin` so jobs never drop.
+    let use_tmux = bin_override.is_none() && moss_core::platform::on_path(&["tmux"]);
+    if use_tmux {
+        match deliver_to_rolling_worker_tmux(state, moss_home, job, prompt, stop, now_ms, say) {
+            Ok(()) => {
+                report.agent_turns_enqueued += 1;
+                emit_cron_fired_debug(job, "rolling_worker");
+                return;
+            }
+            Err(err) => {
+                say(&format!(
+                    "proactive: rolling worker `{ROLLING_WORKER_SESSION}` unavailable ({err:#}); falling back to isolated CLI turn"
+                ));
+            }
+        }
+    }
+
+    match run_isolated_local_cli_turn_with_bin(
+        state,
+        moss_home,
+        job,
+        prompt,
+        None,
+        stop,
+        now_ms,
+        bin_override,
+        say,
+    ) {
+        Ok(clean_text) => {
+            report.agent_turns_enqueued += 1;
+            emit_cron_fired_debug(job, "rolling_worker_fallback");
+            deliver_cron_output(
+                state,
+                moss_home,
+                job,
+                &clean_text,
+                dedup,
+                now_ms,
+                home_channel_id,
+                report,
+                say,
+            );
+        }
+        Err(err) => {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                say(&format!(
+                    "proactive: rolling-worker cron job `{}` ({}) interrupted by shutdown",
+                    job.name, job.id
+                ));
+                return;
+            }
+            deliver_cron_failure(
+                state,
+                job,
+                &err,
+                dedup,
+                now_ms,
+                home_channel_id,
+                report,
+                say,
+            );
+        }
+    }
+}
+
+fn deliver_to_rolling_worker_tmux(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    prompt: &str,
+    stop: Option<&AtomicBool>,
+    now_ms: i64,
+    say: &dyn Fn(&str),
+) -> Result<()> {
+    let mut cron_state = CronStateStore::load(moss_home, &job.id)?;
+    let needs_reset =
+        cron_state.run_count > 0 && cron_state.run_count % ROLLING_WORKER_MAX_RUNS == 0;
+    let light_prompt = build_light_context_cron_prompt(job, prompt, &cron_state, None);
+
+    let tmux = super::moss::isolated_tmux(moss::SOCKET);
+    let session_target = format!("={ROLLING_WORKER_SESSION}");
+    if needs_reset && tmux.has_session(&session_target) {
+        let pids = tmux.pane_pids(&session_target);
+        let _ = tmux.kill_session(&session_target);
+        super::moss::terminate_pane_pids(&pids);
+        say(&format!(
+            "proactive: auto-reset `{ROLLING_WORKER_SESSION}` after {} runs",
+            cron_state.run_count
+        ));
+    }
+
+    let mut freshly_started = false;
+    if !tmux.has_session(&session_target) {
+        let (backend, bin) = resolve_isolated_cli_backend()?;
+        let workdir = resolve_cron_exec_workdir(job, moss_home)?;
+        let cwd_str = workdir.to_string_lossy().into_owned();
+        let effort = job
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model = job
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut launch_argv: Vec<String> = vec![
+            "env".into(),
+            "-u".into(),
+            "SSH_CONNECTION".into(),
+            "-u".into(),
+            "SSH_CLIENT".into(),
+            "-u".into(),
+            "SSH_TTY".into(),
+            "-u".into(),
+            moss::ROLE_ENV.into(),
+        ];
+        match backend {
+            AgentKind::Agy => {
+                launch_argv.push("AGY_CLI_DISABLE_AUTO_UPDATE=true".into());
+                launch_argv.push(bin);
+                launch_argv.push("--sandbox".into());
+                launch_argv.push("--effort".into());
+                launch_argv.push(effort.unwrap_or(CRON_DEFAULT_EFFORT).into());
+                if let Some(m) = model {
+                    launch_argv.push("--model".into());
+                    launch_argv.push(m.into());
+                }
+            }
+            AgentKind::Claude => {
+                launch_argv.push("DISABLE_AUTOUPDATER=1".into());
+                launch_argv.push(bin);
+                launch_argv.push("--permission-mode".into());
+                launch_argv.push("dontAsk".into());
+                if let Some(eff) = effort {
+                    launch_argv.push("--effort".into());
+                    launch_argv.push(eff.into());
+                }
+                if let Some(m) = model {
+                    launch_argv.push("--model".into());
+                    launch_argv.push(m.into());
+                }
+            }
+        }
+        let argv_refs: Vec<&str> = launch_argv.iter().map(String::as_str).collect();
+        let spec = moss_core::tmux::IsolatedSessionSpec {
+            session_name: ROLLING_WORKER_SESSION,
+            cwd: &cwd_str,
+            columns: inbox::COLUMNS,
+            rows: inbox::ROWS,
+            env: &[],
+            argv: &argv_refs,
+            role_option: moss::ROLE_OPTION,
+            role_value: ROLLING_WORKER_ROLE,
+            display_name: Some(ROLLING_WORKER_SESSION),
+            lock_keys: false,
+        };
+        tmux.new_isolated_session(&spec)
+            .with_context(|| format!("start `{ROLLING_WORKER_SESSION}` tmux session"))?;
+        freshly_started = true;
+    }
+
+    if freshly_started {
+        for _ in 0..10 {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                bail!("rolling worker delivery cancelled by shutdown");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let pane_target = format!("={ROLLING_WORKER_SESSION}:");
+    let daemon_paths = moss_core::daemon::Paths::new(state);
+    moss_core::store_dir::ensure_private_dir(&daemon_paths.dir)?;
+    let scratch = daemon_paths.dir.join("moss-cron-worker-paste.txt");
+    tmux.paste_text(&pane_target, "cc-moss-cron-worker", &scratch, &light_prompt)
+        .with_context(|| format!("paste prompt into `{ROLLING_WORKER_SESSION}`"))?;
+    tmux.send_key(&pane_target, "Enter")
+        .with_context(|| format!("send Enter to `{ROLLING_WORKER_SESSION}`"))?;
+
+    cron_state.run_count = cron_state.run_count.saturating_add(1);
+    cron_state.updated_at_ms = now_ms;
+    CronStateStore::save(moss_home, &cron_state)?;
+    say(&format!(
+        "proactive: delivered cron `{}` to `{ROLLING_WORKER_SESSION}` (run #{})",
+        job.name, cron_state.run_count
+    ));
+    Ok(())
+}
+
+/// Unified result delivery for non-silent Cron job output (`Slack` / `Brain` / `EscalateMoss`).
+#[allow(clippy::too_many_arguments)]
+fn deliver_cron_output(
+    state: &Path,
+    moss_home: &Path,
+    job: &CronJob,
+    raw_output: &str,
+    dedup: &mut SemanticDedupCache,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    report: &mut CronTickReport,
+    say: &dyn Fn(&str),
+) {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() || is_silent_proactive_reply(trimmed) {
+        report.suppressed_silent += 1;
+        return;
+    }
+
+    let sanitized = sanitize_outbound(trimmed);
+    let output_hash =
+        StepUpStore::compute_action_digest(&job.id, StepUpActionKind::ExternalDelivery, &sanitized);
+    let _ = CronStore::mutate_locked(moss_home, |list| {
+        if let Some(entry) = list.iter_mut().find(|j| j.id == job.id) {
+            entry.last_output_hash = Some(output_hash.clone());
+        }
+        Ok(())
+    });
+
+    if !dedup.check_and_record(&format!("cron:{}", job.id), &sanitized, now_ms) {
+        report.suppressed_dedup += 1;
+        return;
+    }
+
+    match job.effective_delivery() {
+        CronDelivery::Slack => {
+            let target_channel = match job.effective_target() {
+                CronTarget::Slack { channel_id } => channel_id,
+                CronTarget::Session { .. } => None,
+            }
+            .or_else(|| job.target_channel.clone())
+            .or_else(|| job.origin_channel.clone())
+            .or_else(|| home_channel_id.map(str::to_string));
+            let notice = ProactiveNotice {
+                schema: PROACTIVE_NOTICE_SCHEMA,
+                id: new_notice_id(now_ms),
+                kind: ProactiveNoticeKind::Cron,
+                title: format!("定时巡检：{}", job.name),
+                body: sanitized,
+                target_channel,
+                target_thread_ts: job.origin_thread_ts.clone(),
+                dedup_key: Some(format!("cron:{}", job.id)),
+                created_at_ms: now_ms,
+            };
+            if let Err(e) = enqueue_notice(state, &notice) {
+                say(&format!(
+                    "proactive: error enqueueing cron notice for `{}`: {e:#}",
+                    job.name
+                ));
+            } else {
+                report.notices_enqueued += 1;
+            }
+        }
+        CronDelivery::Brain => {
+            match append_brain_daily_cron_entry(moss_home, &job.name, &sanitized, now_ms) {
+                Ok(path) => {
+                    say(&format!(
+                        "proactive: recorded cron `{}` digest in {}",
+                        job.name,
+                        path.display()
+                    ));
+                }
+                Err(e) => {
+                    say(&format!(
+                        "proactive: error writing brain daily digest for cron `{}`: {e:#}",
+                        job.name
+                    ));
+                }
+            }
+        }
+        CronDelivery::EscalateMoss => {
+            let target_channel = job
+                .target_channel
+                .clone()
+                .or_else(|| job.origin_channel.clone())
+                .or_else(|| home_channel_id.map(str::to_string));
+            let text = format!("[Cron Escalation: {}]\n\n{}", job.name, sanitized);
+            let mut msg = inbox::Message::cron(inbox::new_id(now_ms), rfc3339(now_ms), text)
+                .with_proactive_target(target_channel, Some(format!("定时升级：{}", job.name)));
+            if msg.target_thread_ts.is_none() {
+                msg.target_thread_ts = job.origin_thread_ts.clone();
+            }
+            match inbox::put(moss_home, &msg) {
+                Ok(_) => {
+                    report.agent_turns_enqueued += 1;
+                    say(&format!(
+                        "proactive: escalated cron `{}` output to Moss inbox",
+                        job.name
+                    ));
+                }
+                Err(e) => {
+                    say(&format!(
+                        "proactive: error escalating cron `{}` to Moss inbox: {e:#}",
+                        job.name
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Atomically append a timestamped markdown entry to `<moss_home>/brain/daily/YYYY-MM-DD.md`
+/// without following symlinks (zero Slack spam, zero Moss main-session context bloat).
+fn append_brain_daily_cron_entry(
+    moss_home: &Path,
+    job_name: &str,
+    sanitized_body: &str,
+    now_ms: i64,
+) -> Result<PathBuf> {
+    let local_ms = now_ms.saturating_add(local_utc_offset_secs(now_ms).saturating_mul(1_000));
+    let local_iso = rfc3339(local_ms);
+    let date = local_iso.get(..10).unwrap_or("1970-01-01");
+    let hhmm = local_iso.get(11..16).unwrap_or("00:00");
+
+    let brain_dir = moss_home.join("brain");
+    ensure_real_dir_no_symlink(&brain_dir)?;
+    let daily_dir = brain_dir.join("daily");
+    ensure_real_dir_no_symlink(&daily_dir)?;
+
+    let target = daily_dir.join(format!("{date}.md"));
+    let mut existing = String::new();
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "refusing non-regular or symlink brain daily file {}",
+                    target.display()
+                );
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .with_context(|| format!("open {}", target.display()))?;
+            let mut bytes = Vec::new();
+            file.take(BRAIN_DAILY_MAX_FILE_BYTES)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("read {}", target.display()))?;
+            existing = String::from_utf8_lossy(&bytes).into_owned();
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", target.display())),
+    }
+
+    let safe_name = job_name.replace(['\r', '\n'], " ");
+    let entry = format!("\n## [{hhmm}] Cron: {safe_name}\n{sanitized_body}\n");
+    existing.push_str(&entry);
+
+    let tmp = daily_dir.join(format!(
+        ".{date}.{}.{}.tmp",
+        std::process::id(),
+        now_ms.max(0)
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("create temp file {}", tmp.display()))?;
+    use std::io::Write as _;
+    if let Err(e) = file
+        .write_all(existing.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp file {}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
+    Ok(target)
+}
+
+fn ensure_real_dir_no_symlink(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!("refusing symlink or non-directory at {}", dir.display());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            moss_core::store_dir::ensure_private_dir(dir)
+                .with_context(|| format!("create {}", dir.display()))
+        }
+        Err(e) => Err(e).with_context(|| format!("stat {}", dir.display())),
+    }
+}
+
+/// Unified failure routing for Cron executions (`Local` / `OwnerDm` / `Channel`).
+#[allow(clippy::too_many_arguments)]
+fn deliver_cron_failure(
+    state: &Path,
+    job: &CronJob,
+    err: &anyhow::Error,
+    dedup: &mut SemanticDedupCache,
+    now_ms: i64,
+    home_channel_id: Option<&str>,
+    report: &mut CronTickReport,
+    say: &dyn Fn(&str),
+) {
+    say(&format!(
+        "proactive: cron job `{}` ({}) failed: {err:#}",
+        job.name, job.id
+    ));
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "cron") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Warn,
+            "cron",
+            "cron_failed",
+        )
+        .trace_id(job.id.clone())
+        .decision(job.effective_failure_delivery().as_str())
+        .reason(sanitize_outbound(&format!("{err:#}")))
+        .emit();
+    }
+
+    let target_channel = match job.effective_failure_delivery() {
+        CronFailureDelivery::Local => return,
+        CronFailureDelivery::OwnerDm => None,
+        CronFailureDelivery::Channel => job
+            .target_channel
+            .clone()
+            .or_else(|| job.origin_channel.clone())
+            .or_else(|| home_channel_id.map(str::to_string)),
+    };
+
+    let body = sanitize_outbound(&format!(
+        "定时任务 `{}`（{}）执行失败：{err:#}",
+        job.name, job.id
+    ));
+    if dedup.check_and_record(&format!("cron-err:{}", job.id), &body, now_ms) {
+        let notice = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(now_ms),
+            kind: ProactiveNoticeKind::Cron,
+            title: format!("定时任务失败：{}", job.name),
+            body,
+            target_channel,
+            target_thread_ts: None,
+            dedup_key: Some(format!("cron-err:{}", job.id)),
+            created_at_ms: now_ms,
+        };
+        if enqueue_notice(state, &notice).is_ok() {
+            report.notices_enqueued += 1;
+        }
+    } else {
+        report.suppressed_dedup += 1;
     }
 }
 
@@ -3200,18 +4263,43 @@ pub fn run_no_agent_command_with_stop(
     max_output_bytes: usize,
     stop: Option<&AtomicBool>,
 ) -> Result<String> {
+    run_bounded_command_with_stop(
+        command,
+        None,
+        SAFE_NO_AGENT_ENV,
+        &[],
+        timeout_secs,
+        max_output_bytes,
+        stop,
+        "no-agent command",
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bounded_command_with_stop(
+    command: &[String],
+    cwd: Option<&Path>,
+    env_allowlist: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout_secs: u64,
+    max_output_bytes: usize,
+    stop: Option<&AtomicBool>,
+    label: &str,
+    fail_on_nonzero_with_stdout: bool,
+) -> Result<String> {
     if command.is_empty() {
-        bail!("no-agent command cannot be empty");
+        bail!("{label} cannot be empty");
     }
     let bin = command[0].trim();
     if bin.is_empty() || bin.chars().any(char::is_control) {
-        bail!("invalid no-agent executable `{}`", command[0]);
+        bail!("invalid {label} executable `{}`", command[0]);
     }
     if command.iter().any(|arg| arg.contains('\0')) {
-        bail!("no-agent command arguments cannot contain NUL bytes");
+        bail!("{label} arguments cannot contain NUL bytes");
     }
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-        bail!("no-agent command `{bin}` cancelled by shutdown");
+        bail!("{label} `{bin}` cancelled by shutdown");
     }
 
     let mut cmd = Command::new(bin);
@@ -3220,10 +4308,16 @@ pub fn run_no_agent_command_with_stop(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for key in SAFE_NO_AGENT_ENV {
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for key in env_allowlist {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
+    }
+    for (key, val) in extra_env {
+        cmd.env(key, val);
     }
 
     // Place the child in its own process group (`pgid == pid`) so timeout or
@@ -3241,7 +4335,7 @@ pub fn run_no_agent_command_with_stop(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("spawn no-agent command `{bin}`"))?;
+        .with_context(|| format!("spawn {label} `{bin}`"))?;
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -3257,15 +4351,15 @@ pub fn run_no_agent_command_with_stop(
             kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
-            bail!("no-agent command `{bin}` cancelled by shutdown");
+            bail!("{label} `{bin}` cancelled by shutdown");
         }
-        match child.try_wait().context("poll no-agent command")? {
+        match child.try_wait().with_context(|| format!("poll {label}"))? {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
                 kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("no-agent command `{bin}` timed out after {timeout_secs}s");
+                bail!("{label} `{bin}` timed out after {timeout_secs}s");
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -3281,12 +4375,12 @@ pub fn run_no_agent_command_with_stop(
         loop {
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 kill_process_group(pid);
-                bail!("no-agent command `{bin}` cancelled by shutdown");
+                bail!("{label} `{bin}` cancelled by shutdown");
             }
             let rem = until.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 kill_process_group(pid);
-                bail!("no-agent command `{bin}` timed out after {timeout_secs}s");
+                bail!("{label} `{bin}` timed out after {timeout_secs}s");
             }
             let slice = if stop.is_some() {
                 rem.min(Duration::from_millis(20))
@@ -3298,7 +4392,7 @@ pub fn run_no_agent_command_with_stop(
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if stop.is_none() || Instant::now() >= until {
                         kill_process_group(pid);
-                        bail!("no-agent command `{bin}` timed out after {timeout_secs}s");
+                        bail!("{label} `{bin}` timed out after {timeout_secs}s");
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
@@ -3313,14 +4407,24 @@ pub fn run_no_agent_command_with_stop(
 
     let combined = if status.success() {
         stdout_text
-    } else if stdout_text.trim().is_empty() {
-        if stderr_text.trim().is_empty() {
-            bail!("no-agent command `{bin}` exited with {status}");
-        }
-        bail!(
-            "no-agent command `{bin}` exited with {status}: {}",
+    } else if fail_on_nonzero_with_stdout || stdout_text.trim().is_empty() {
+        let detail = if !stderr_text.trim().is_empty() && !stdout_text.trim().is_empty() {
+            format!(
+                "{} | stderr: {}",
+                sanitize_outbound(stdout_text.trim()),
+                sanitize_outbound(stderr_text.trim())
+            )
+        } else if !stderr_text.trim().is_empty() {
             sanitize_outbound(stderr_text.trim())
-        );
+        } else if !stdout_text.trim().is_empty() {
+            sanitize_outbound(stdout_text.trim())
+        } else {
+            String::new()
+        };
+        if detail.is_empty() {
+            bail!("{label} `{bin}` exited with {status}");
+        }
+        bail!("{label} `{bin}` exited with {status}: {detail}");
     } else if stderr_text.trim().is_empty() {
         format!("{}\n[exit: {status}]", stdout_text.trim_end())
     } else {
@@ -3696,6 +4800,85 @@ pub fn maybe_enqueue_memory_flush(
 
 // ---------------------------------------------------------------- CLI Handlers
 
+/// Optional OS-native execution, delivery, and scheduling options for `moss cron add` / `propose`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CronJobOptions {
+    pub execution: Option<CronExecution>,
+    pub preflight_cmd: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_turns: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub delivery: Option<CronDelivery>,
+    pub failure_delivery: Option<CronFailureDelivery>,
+    pub active_hours: Option<String>,
+    pub catch_up: Option<CronCatchUpPolicy>,
+    pub workdir: Option<String>,
+}
+
+/// Validate CLI-supplied [`CronJobOptions`] (active hours, preflight tokens, execution pairing).
+pub fn validate_cron_job_options(options: &mut CronJobOptions, is_agent: bool) -> Result<()> {
+    if let Some(ref mut window) = options.active_hours {
+        let trimmed = window.trim().to_string();
+        QuietHours::parse(&trimmed)?;
+        *window = trimmed;
+    }
+    if let Some(ref cmd) = options.preflight_cmd {
+        if !is_agent {
+            bail!("--preflight requires --prompt (cannot be combined with --no-agent)");
+        }
+        if cmd.is_empty() {
+            bail!("--preflight command cannot be empty");
+        }
+        if cmd[0].trim().is_empty() || cmd[0].chars().any(char::is_control) {
+            bail!("--preflight executable cannot be empty or contain control characters");
+        }
+        if cmd
+            .iter()
+            .any(|arg| arg.contains('\0') || arg.chars().any(char::is_control))
+        {
+            bail!("--preflight arguments cannot contain NUL or control characters");
+        }
+        match options.execution {
+            None => options.execution = Some(CronExecution::TwoStage),
+            Some(CronExecution::TwoStage) => {}
+            Some(other) => {
+                bail!(
+                    "--preflight requires --execution two-stage (got `{}`)",
+                    other.as_str()
+                );
+            }
+        }
+    } else if options.execution == Some(CronExecution::TwoStage) {
+        bail!("--execution two-stage requires --preflight <CMD...>");
+    }
+
+    if let Some(ref mut model) = options.model {
+        let trimmed = model.trim().to_string();
+        if trimmed.is_empty() {
+            options.model = None;
+        } else {
+            *model = trimmed;
+        }
+    }
+    if let Some(ref mut effort) = options.effort {
+        let trimmed = effort.trim().to_string();
+        if trimmed.is_empty() {
+            options.effort = None;
+        } else {
+            *effort = trimmed;
+        }
+    }
+    if let Some(ref mut wd) = options.workdir {
+        let trimmed = wd.trim().to_string();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            bail!("--workdir cannot be empty or contain control characters");
+        }
+        *wd = trimmed;
+    }
+    Ok(())
+}
+
 /// Subcommands under `cc-moss moss cron`.
 pub enum CronAction {
     List {
@@ -3708,6 +4891,7 @@ pub enum CronAction {
         no_agent_cmd: Vec<String>,
         channel: Option<String>,
         silent_if_empty: bool,
+        options: Box<CronJobOptions>,
         json: bool,
     },
     Remove {
@@ -3925,13 +5109,22 @@ pub fn run_cron(action: CronAction) -> Result<()> {
             for job in &jobs {
                 let state_tag = if job.enabled { "enabled" } else { "disabled" };
                 let mode_tag = match &job.mode {
-                    CronMode::Agent { .. } => "agent",
+                    CronMode::Agent { .. } => match job.effective_execution() {
+                        CronExecution::LegacySession => "agent",
+                        CronExecution::Isolated => "isolated",
+                        CronExecution::TwoStage => "two-stage",
+                        CronExecution::RollingWorker => "rolling-worker",
+                    },
                     CronMode::NoAgent { .. } => "no-agent",
                 };
-                let ch = job.target_channel.as_deref().unwrap_or("home");
+                let dest = match job.effective_delivery() {
+                    CronDelivery::Slack => job.target_channel.as_deref().unwrap_or("home"),
+                    CronDelivery::Brain => "brain",
+                    CronDelivery::EscalateMoss => "escalate-moss",
+                };
                 println!(
                     "{}  [{} | {}]  {}  ({})  -> {}",
-                    job.id, state_tag, mode_tag, job.name, job.schedule, ch
+                    job.id, state_tag, mode_tag, job.name, job.schedule, dest
                 );
             }
             Ok(())
@@ -3943,9 +5136,11 @@ pub fn run_cron(action: CronAction) -> Result<()> {
             no_agent_cmd,
             channel,
             silent_if_empty,
+            options,
             json: as_json,
         } => {
             refuse_any_agent_role(&state, "register Cron jobs")?;
+            let is_agent = prompt.is_some();
             let mode = match (prompt, no_agent_cmd.is_empty()) {
                 (Some(prompt), true) => CronMode::Agent { prompt },
                 (None, false) => CronMode::NoAgent {
@@ -3958,6 +5153,8 @@ pub fn run_cron(action: CronAction) -> Result<()> {
                     bail!("must specify either --prompt or --no-agent");
                 }
             };
+            let mut options = *options;
+            validate_cron_job_options(&mut options, is_agent)?;
 
             CronSchedule::parse(&schedule)?;
             let target_channel = match channel {
@@ -3988,6 +5185,17 @@ pub fn run_cron(action: CronAction) -> Result<()> {
                 }),
                 origin_channel: None,
                 origin_thread_ts: None,
+                execution: options.execution,
+                preflight_cmd: options.preflight_cmd,
+                model: options.model,
+                effort: options.effort,
+                max_turns: options.max_turns,
+                timeout_secs: options.timeout_secs,
+                delivery: options.delivery,
+                failure_delivery: options.failure_delivery,
+                active_hours: options.active_hours,
+                catch_up: options.catch_up,
+                workdir: options.workdir,
             };
             job.validate()?;
 
@@ -4030,6 +5238,7 @@ pub fn run_cron(action: CronAction) -> Result<()> {
                 };
                 Ok(jobs.remove(pos))
             })?;
+            let _ = CronStateStore::delete(&home, &removed.id);
             if as_json {
                 println!(
                     "{}",
@@ -5418,6 +6627,7 @@ pub struct CronProposeInput {
     pub proposed_by: String,
     pub origin_channel: Option<String>,
     pub origin_thread_ts: Option<String>,
+    pub options: CronJobOptions,
     pub now_ms: i64,
 }
 
@@ -5443,12 +6653,18 @@ pub enum CronProposeOutcome {
 pub fn cmd_cron_propose(
     state: &Path,
     cfg_path: &Path,
-    input: CronProposeInput,
+    mut input: CronProposeInput,
 ) -> Result<CronProposeOutcome> {
     let prompt = input.prompt.trim().to_string();
     if prompt.is_empty() {
         bail!("cron propose requires a non-empty --prompt (NoAgent shell commands are never proposable)");
     }
+    if input.options.preflight_cmd.is_some()
+        || input.options.execution == Some(CronExecution::TwoStage)
+    {
+        bail!("cron propose cannot register two-stage preflight shell commands");
+    }
+    validate_cron_job_options(&mut input.options, true)?;
     let trigger_count = usize::from(input.schedule.is_some())
         + usize::from(input.after.is_some())
         + usize::from(input.at.is_some());
@@ -5565,6 +6781,17 @@ pub fn cmd_cron_propose(
                 target: Some(target),
                 origin_channel: input.origin_channel,
                 origin_thread_ts: input.origin_thread_ts,
+                execution: input.options.execution,
+                preflight_cmd: None,
+                model: input.options.model,
+                effort: input.options.effort,
+                max_turns: input.options.max_turns,
+                timeout_secs: input.options.timeout_secs,
+                delivery: input.options.delivery,
+                failure_delivery: input.options.failure_delivery,
+                active_hours: input.options.active_hours,
+                catch_up: input.options.catch_up,
+                workdir: input.options.workdir,
             };
             job.validate()?;
             CronStore::mutate_locked(&home, |jobs| {
@@ -5881,6 +7108,17 @@ mod tests {
             target: None,
             origin_channel: None,
             origin_thread_ts: None,
+            execution: None,
+            preflight_cmd: None,
+            model: None,
+            effort: None,
+            max_turns: None,
+            timeout_secs: None,
+            delivery: None,
+            failure_delivery: None,
+            active_hours: None,
+            catch_up: None,
+            workdir: None,
         };
         CronStore::save_atomic(&moss_home, &[job]).unwrap();
 
@@ -7802,6 +9040,7 @@ mod tests {
                 proposed_by: "moss".into(),
                 origin_channel: Some("D0OWNER01".into()),
                 origin_thread_ts: None,
+                options: CronJobOptions::default(),
                 now_ms: now,
             },
         )
@@ -7824,6 +9063,7 @@ mod tests {
                 proposed_by: "moss".into(),
                 origin_channel: None,
                 origin_thread_ts: None,
+                options: CronJobOptions::default(),
                 now_ms: now,
             },
         )
@@ -7843,6 +9083,7 @@ mod tests {
                 proposed_by: "moss".into(),
                 origin_channel: None,
                 origin_thread_ts: None,
+                options: CronJobOptions::default(),
                 now_ms: now,
             },
         )
@@ -7867,6 +9108,7 @@ mod tests {
                 proposed_by: "moss".into(),
                 origin_channel: None,
                 origin_thread_ts: None,
+                options: CronJobOptions::default(),
                 now_ms: now,
             },
         )
@@ -7904,6 +9146,17 @@ mod tests {
                 }),
                 origin_channel: None,
                 origin_thread_ts: None,
+                execution: None,
+                preflight_cmd: None,
+                model: None,
+                effort: None,
+                max_turns: None,
+                timeout_secs: None,
+                delivery: None,
+                failure_delivery: None,
+                active_hours: None,
+                catch_up: None,
+                workdir: None,
             }],
         )
         .unwrap();
@@ -7947,5 +9200,534 @@ mod tests {
         )
         .unwrap();
         assert!(CronStore::load(&moss_home).unwrap().is_empty());
+    }
+
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn base_test_cron_job(id: &str, name: &str, mode: CronMode) -> CronJob {
+        CronJob {
+            id: id.to_string(),
+            name: name.to_string(),
+            schedule: "*/5 * * * *".to_string(),
+            enabled: true,
+            mode,
+            target_channel: Some("C0123456789".to_string()),
+            silent_if_empty: true,
+            last_run_slot: None,
+            last_run_at_ms: None,
+            last_output_hash: None,
+            trigger: Some(CronTrigger::Recurring {
+                schedule: "*/5 * * * *".to_string(),
+            }),
+            target: Some(CronTarget::Slack {
+                channel_id: Some("C0123456789".to_string()),
+            }),
+            origin_channel: None,
+            origin_thread_ts: None,
+            execution: None,
+            preflight_cmd: None,
+            model: None,
+            effort: None,
+            max_turns: None,
+            timeout_secs: None,
+            delivery: None,
+            failure_delivery: None,
+            active_hours: None,
+            catch_up: None,
+            workdir: None,
+        }
+    }
+
+    #[test]
+    fn isolated_cli_argv_builders_use_verified_flags_for_agy_and_claude() {
+        let mut job = base_test_cron_job(
+            "cron-argv",
+            "Argv check",
+            CronMode::Agent {
+                prompt: "check".into(),
+            },
+        );
+        job.timeout_secs = Some(90);
+        job.model = Some("fast-model".into());
+
+        // AGY defaults to effort=low and includes verified headless print flags.
+        let agy_args = build_isolated_cli_args(AgentKind::Agy, &job, "hello prompt");
+        assert_eq!(agy_args[0], "-p");
+        assert_eq!(agy_args[1], "hello prompt");
+        assert!(agy_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy_args
+            .windows(2)
+            .any(|w| w == ["--output-format", "text"]));
+        assert!(agy_args.windows(2).any(|w| w == ["--print-timeout", "90s"]));
+        assert!(agy_args.contains(&"--sandbox".to_string()));
+        assert!(agy_args.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(agy_args.windows(2).any(|w| w == ["--model", "fast-model"]));
+
+        // Claude includes --no-session-persistence and --permission-mode dontAsk (never dangerously-skip).
+        job.effort = Some("medium".into());
+        let claude_args = build_isolated_cli_args(AgentKind::Claude, &job, "hello prompt");
+        assert_eq!(claude_args[0], "-p");
+        assert_eq!(claude_args[1], "hello prompt");
+        assert!(claude_args.contains(&"--no-session-persistence".to_string()));
+        assert!(claude_args
+            .windows(2)
+            .any(|w| w == ["--output-format", "text"]));
+        assert!(claude_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(!claude_args
+            .iter()
+            .any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(claude_args.windows(2).any(|w| w == ["--effort", "medium"]));
+        assert!(claude_args
+            .windows(2)
+            .any(|w| w == ["--model", "fast-model"]));
+    }
+
+    #[test]
+    fn isolated_cron_persists_cron_state_strips_tag_and_feeds_next_run_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        let prompt_log = tmp.path().join("captured-prompts.txt");
+        let counter_file = tmp.path().join("run-counter.txt");
+        let fake_cli = write_executable_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 PROMPT=\"\"\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"-p\" ]; then\n\
+                     PROMPT=\"$2\"\n\
+                     shift 2\n\
+                   else\n\
+                     shift\n\
+                   fi\n\
+                 done\n\
+                 printf '===RUN===\\n%s\\n' \"$PROMPT\" >> \"{}\"\n\
+                 N=0\n\
+                 if [ -f \"{}\" ]; then N=$(cat \"{}\"); fi\n\
+                 N=$((N + 1))\n\
+                 printf '%s' \"$N\" > \"{}\"\n\
+                 if [ \"$N\" = \"1\" ]; then\n\
+                   printf 'Found open PR #42\\n<cron_state>{{\"cursor\":\"pr-42\"}}</cron_state>\\n'\n\
+                 else\n\
+                   printf 'New PR #43 after cursor\\n<cron_state>{{\"cursor\":\"pr-43\"}}</cron_state>\\n'\n\
+                 fi\n",
+                prompt_log.display(),
+                counter_file.display(),
+                counter_file.display(),
+                counter_file.display(),
+            ),
+        );
+
+        let mut job = base_test_cron_job(
+            "cron-isolated-state",
+            "PR Watcher",
+            CronMode::Agent {
+                prompt: "Check new PRs".into(),
+            },
+        );
+        job.execution = Some(CronExecution::Isolated);
+        job.delivery = Some(CronDelivery::Slack);
+
+        let mut dedup = SemanticDedupCache::default();
+        let mut report1 = CronTickReport::default();
+        let fake_bin = fake_cli.to_string_lossy().into_owned();
+
+        // Run #1: outputs text + <cron_state>{"cursor":"pr-42"}</cron_state>
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_000_000_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report1,
+            &|_| {},
+        );
+        assert_eq!(report1.agent_turns_enqueued, 1);
+        assert_eq!(report1.notices_enqueued, 1);
+        assert_eq!(report1.suppressed_silent, 0);
+
+        // Delivered notice MUST have <cron_state> stripped.
+        let notices = list_pending_notices(&state).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].body, "Found open PR #42");
+        assert!(!notices[0].body.contains("<cron_state>"));
+
+        // Persisted micro-state cursor MUST be saved in CronStateStore.
+        let persisted = CronStateStore::load(&moss_home, &job.id).unwrap();
+        assert_eq!(persisted.run_count, 1);
+        assert_eq!(persisted.cursor, json!({"cursor": "pr-42"}));
+
+        // Run #2: lightContext prompt MUST include the persisted cursor from run #1!
+        let mut report2 = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_000_300_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report2,
+            &|_| {},
+        );
+        assert_eq!(report2.agent_turns_enqueued, 1);
+        assert_eq!(report2.notices_enqueued, 1);
+
+        let captured = std::fs::read_to_string(&prompt_log).unwrap();
+        assert!(
+            captured.contains("pr-42"),
+            "run #2 lightContext prompt should carry persisted cursor `pr-42`, got:\n{captured}"
+        );
+        let persisted2 = CronStateStore::load(&moss_home, &job.id).unwrap();
+        assert_eq!(persisted2.run_count, 2);
+        assert_eq!(persisted2.cursor, json!({"cursor": "pr-43"}));
+    }
+
+    #[test]
+    fn two_stage_short_circuits_zero_tokens_when_unchanged_and_escalates_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        let preflight_payload = tmp.path().join("preflight-data.txt");
+        std::fs::write(&preflight_payload, "status: steady-v1\n").unwrap();
+
+        let preflight_script = write_executable_script(
+            tmp.path(),
+            "preflight.sh",
+            &format!("#!/bin/sh\ncat \"{}\"\n", preflight_payload.display()),
+        );
+
+        let llm_invocations = tmp.path().join("llm-calls.log");
+        let fake_cli = write_executable_script(
+            tmp.path(),
+            "fake-llm.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 echo invoked >> \"{}\"\n\
+                 PROMPT=\"\"\n\
+                 while [ $# -gt 0 ]; do\n\
+                   if [ \"$1\" = \"-p\" ]; then PROMPT=\"$2\"; shift 2; else shift; fi\n\
+                 done\n\
+                 printf 'Escalated alert for: %s\\n' \"$(printf '%s' \"$PROMPT\" | grep 'status:' | head -n1)\"\n",
+                llm_invocations.display(),
+            ),
+        );
+
+        let mut job = base_test_cron_job(
+            "cron-two-stage",
+            "Service Health",
+            CronMode::Agent {
+                prompt: "Explain the status change.".into(),
+            },
+        );
+        job.execution = Some(CronExecution::TwoStage);
+        job.preflight_cmd = Some(vec![preflight_script.to_string_lossy().into_owned()]);
+        job.delivery = Some(CronDelivery::Slack);
+
+        let mut dedup = SemanticDedupCache::default();
+        let fake_bin = fake_cli.to_string_lossy().into_owned();
+
+        // Run #1: initial non-empty preflight -> escalates to LLM once.
+        let mut r1 = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_001_000_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut r1,
+            &|_| {},
+        );
+        assert_eq!(r1.agent_turns_enqueued, 1);
+        assert_eq!(r1.notices_enqueued, 1);
+        assert_eq!(
+            std::fs::read_to_string(&llm_invocations)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Run #2: identical preflight stdout -> ZERO-TOKEN short-circuit, LLM NOT invoked!
+        let mut r2 = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_001_300_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut r2,
+            &|_| {},
+        );
+        assert_eq!(r2.agent_turns_enqueued, 0);
+        assert_eq!(r2.notices_enqueued, 0);
+        assert_eq!(r2.suppressed_silent, 1);
+        assert_eq!(
+            std::fs::read_to_string(&llm_invocations)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "unchanged preflight hash must NOT invoke LLM"
+        );
+
+        // Run #3: preflight stdout changes -> escalates to LLM again with new diff!
+        std::fs::write(&preflight_payload, "status: degraded-v2\n").unwrap();
+        let mut r3 = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_001_600_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut r3,
+            &|_| {},
+        );
+        assert_eq!(r3.agent_turns_enqueued, 1);
+        assert_eq!(r3.notices_enqueued, 1);
+        assert_eq!(
+            std::fs::read_to_string(&llm_invocations)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let notices = list_pending_notices(&state).unwrap();
+        assert_eq!(notices.len(), 2);
+        assert!(notices
+            .iter()
+            .any(|n| n.body.contains("status: degraded-v2")));
+    }
+
+    #[test]
+    fn isolated_cron_silent_reply_suppresses_delivery_and_still_updates_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        let fake_cli = write_executable_script(
+            tmp.path(),
+            "fake-silent.sh",
+            "#!/bin/sh\nprintf '[[silent]]\\n<cron_state>{\"checked\":true}</cron_state>\\n'\n",
+        );
+
+        let mut job = base_test_cron_job(
+            "cron-silent",
+            "Quiet Patrol",
+            CronMode::Agent {
+                prompt: "Check inbox".into(),
+            },
+        );
+        job.execution = Some(CronExecution::Isolated);
+
+        let mut dedup = SemanticDedupCache::default();
+        let mut report = CronTickReport::default();
+        let fake_bin = fake_cli.to_string_lossy().into_owned();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            1_760_002_000_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report,
+            &|_| {},
+        );
+
+        assert_eq!(report.agent_turns_enqueued, 1);
+        assert_eq!(report.notices_enqueued, 0);
+        assert_eq!(report.suppressed_silent, 1);
+        assert!(list_pending_notices(&state).unwrap().is_empty());
+        let saved = CronStateStore::load(&moss_home, &job.id).unwrap();
+        assert_eq!(saved.run_count, 1);
+        assert_eq!(saved.cursor, json!({"checked": true}));
+    }
+
+    #[test]
+    fn cron_delivery_brain_writes_daily_markdown_without_slack_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        let fake_cli = write_executable_script(
+            tmp.path(),
+            "fake-brain.sh",
+            "#!/bin/sh\nprintf 'Daily metrics: 3 builds green, 0 failures\\n'\n",
+        );
+
+        let mut job = base_test_cron_job(
+            "cron-brain",
+            "Nightly Metrics",
+            CronMode::Agent {
+                prompt: "Summarize metrics".into(),
+            },
+        );
+        job.execution = Some(CronExecution::Isolated);
+        job.delivery = Some(CronDelivery::Brain);
+
+        let now = 1_760_003_000_000;
+        let mut dedup = SemanticDedupCache::default();
+        let mut report = CronTickReport::default();
+        let fake_bin = fake_cli.to_string_lossy().into_owned();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &job,
+            &mut dedup,
+            now,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report,
+            &|_| {},
+        );
+
+        assert_eq!(report.notices_enqueued, 0);
+        assert!(list_pending_notices(&state).unwrap().is_empty());
+
+        let local_ms = now.saturating_add(local_utc_offset_secs(now).saturating_mul(1_000));
+        let date = &rfc3339(local_ms)[..10];
+        let daily_file = moss_home
+            .join("brain")
+            .join("daily")
+            .join(format!("{date}.md"));
+        let content = std::fs::read_to_string(&daily_file).unwrap();
+        assert!(content.contains("Cron: Nightly Metrics"));
+        assert!(content.contains("Daily metrics: 3 builds green, 0 failures"));
+    }
+
+    #[test]
+    fn cron_failure_delivery_local_suppresses_slack_while_owner_dm_and_channel_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+
+        let failing_cli = write_executable_script(
+            tmp.path(),
+            "fake-fail.sh",
+            "#!/bin/sh\necho 'simulated failure' >&2\nexit 1\n",
+        );
+        let fake_bin = failing_cli.to_string_lossy().into_owned();
+
+        // 1. Default (`CronFailureDelivery::Local`): logs locally, ZERO Slack notices.
+        let mut local_job = base_test_cron_job(
+            "cron-fail-local",
+            "Local Fail",
+            CronMode::Agent {
+                prompt: "check".into(),
+            },
+        );
+        local_job.execution = Some(CronExecution::Isolated);
+        local_job.failure_delivery = Some(CronFailureDelivery::Local);
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let mut dedup = SemanticDedupCache::default();
+        let mut report = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &local_job,
+            &mut dedup,
+            1_760_004_000_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report,
+            &|msg| logs.borrow_mut().push(msg.to_string()),
+        );
+        assert_eq!(report.notices_enqueued, 0);
+        assert!(list_pending_notices(&state).unwrap().is_empty());
+        assert!(logs
+            .borrow()
+            .iter()
+            .any(|l| l.contains("cron-fail-local") && l.contains("failed")));
+
+        // 2. `CronFailureDelivery::OwnerDm`: enqueues notice with `target_channel: None`.
+        let mut dm_job = local_job.clone();
+        dm_job.id = "cron-fail-dm".into();
+        dm_job.failure_delivery = Some(CronFailureDelivery::OwnerDm);
+        let mut report_dm = CronTickReport::default();
+        execute_cron_job_with_bin(
+            &state,
+            &moss_home,
+            &dm_job,
+            &mut dedup,
+            1_760_004_100_000,
+            Some("C0HOME00001"),
+            None,
+            Some((AgentKind::Agy, fake_bin.as_str())),
+            &mut report_dm,
+            &|_| {},
+        );
+        assert_eq!(report_dm.notices_enqueued, 1);
+        let notices = list_pending_notices(&state).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].target_channel, None);
+    }
+
+    #[test]
+    fn validate_cron_job_options_enforces_active_hours_preflight_and_two_stage_auto_select() {
+        // Auto-selects TwoStage when preflight_cmd is supplied without execution.
+        let mut opts = CronJobOptions {
+            preflight_cmd: Some(vec!["/bin/echo".into(), "ok".into()]),
+            active_hours: Some("09:00-18:00".into()),
+            ..CronJobOptions::default()
+        };
+        validate_cron_job_options(&mut opts, true).unwrap();
+        assert_eq!(opts.execution, Some(CronExecution::TwoStage));
+
+        // Rejects malformed active_hours.
+        let mut bad_hours = CronJobOptions {
+            active_hours: Some("25:00-26:00".into()),
+            ..CronJobOptions::default()
+        };
+        assert!(validate_cron_job_options(&mut bad_hours, true).is_err());
+
+        // Rejects control characters in preflight args.
+        let mut bad_preflight = CronJobOptions {
+            preflight_cmd: Some(vec!["/bin/echo".into(), "bad\narg".into()]),
+            ..CronJobOptions::default()
+        };
+        assert!(validate_cron_job_options(&mut bad_preflight, true).is_err());
+
+        // Rejects TwoStage without preflight_cmd.
+        let mut missing_preflight = CronJobOptions {
+            execution: Some(CronExecution::TwoStage),
+            ..CronJobOptions::default()
+        };
+        assert!(validate_cron_job_options(&mut missing_preflight, true).is_err());
     }
 }

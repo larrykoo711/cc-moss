@@ -355,6 +355,17 @@ fn build_cron_job_from_input(
         target: Some(target),
         origin_channel: existing.and_then(|e| e.origin_channel.clone()),
         origin_thread_ts: existing.and_then(|e| e.origin_thread_ts.clone()),
+        execution: existing.and_then(|e| e.execution),
+        preflight_cmd: existing.and_then(|e| e.preflight_cmd.clone()),
+        model: existing.and_then(|e| e.model.clone()),
+        effort: existing.and_then(|e| e.effort.clone()),
+        max_turns: existing.and_then(|e| e.max_turns),
+        timeout_secs: existing.and_then(|e| e.timeout_secs),
+        delivery: existing.and_then(|e| e.delivery),
+        failure_delivery: existing.and_then(|e| e.failure_delivery),
+        active_hours: existing.and_then(|e| e.active_hours.clone()),
+        catch_up: existing.and_then(|e| e.catch_up),
+        workdir: existing.and_then(|e| e.workdir.clone()),
     };
     job.validate().map_err(|e| format!("{e:#}"))?;
     Ok(job)
@@ -1320,6 +1331,17 @@ mod tests {
                 target: None,
                 origin_channel: None,
                 origin_thread_ts: None,
+                execution: None,
+                preflight_cmd: None,
+                model: None,
+                effort: None,
+                max_turns: None,
+                timeout_secs: None,
+                delivery: None,
+                failure_delivery: None,
+                active_hours: None,
+                catch_up: None,
+                workdir: None,
             }],
         )
         .unwrap();

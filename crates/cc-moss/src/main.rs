@@ -1322,6 +1322,91 @@ enum InboxCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CronExecutionArg {
+    Isolated,
+    TwoStage,
+    RollingWorker,
+    Session,
+}
+
+impl From<CronExecutionArg> for moss_core::proactive::CronExecution {
+    fn from(arg: CronExecutionArg) -> Self {
+        match arg {
+            CronExecutionArg::Isolated => Self::Isolated,
+            CronExecutionArg::TwoStage => Self::TwoStage,
+            CronExecutionArg::RollingWorker => Self::RollingWorker,
+            CronExecutionArg::Session => Self::LegacySession,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CronEffortArg {
+    Low,
+    Medium,
+    High,
+}
+
+impl CronEffortArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CronDeliveryArg {
+    Slack,
+    Brain,
+    EscalateMoss,
+}
+
+impl From<CronDeliveryArg> for moss_core::proactive::CronDelivery {
+    fn from(arg: CronDeliveryArg) -> Self {
+        match arg {
+            CronDeliveryArg::Slack => Self::Slack,
+            CronDeliveryArg::Brain => Self::Brain,
+            CronDeliveryArg::EscalateMoss => Self::EscalateMoss,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CronFailureDeliveryArg {
+    Local,
+    OwnerDm,
+    Channel,
+}
+
+impl From<CronFailureDeliveryArg> for moss_core::proactive::CronFailureDelivery {
+    fn from(arg: CronFailureDeliveryArg) -> Self {
+        match arg {
+            CronFailureDeliveryArg::Local => Self::Local,
+            CronFailureDeliveryArg::OwnerDm => Self::OwnerDm,
+            CronFailureDeliveryArg::Channel => Self::Channel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CronCatchUpArg {
+    Skip,
+    RunOnce,
+}
+
+impl From<CronCatchUpArg> for moss_core::proactive::CronCatchUpPolicy {
+    fn from(arg: CronCatchUpArg) -> Self {
+        match arg {
+            CronCatchUpArg::Skip => Self::Skip,
+            CronCatchUpArg::RunOnce => Self::RunOnce,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum CronCommand {
     /// List configured isolated Cron jobs from `cron/jobs.json`.
@@ -1363,6 +1448,42 @@ enum CronCommand {
         /// Suppress delivery when a `--no-agent` command produces empty output.
         #[arg(long)]
         silent_if_empty: bool,
+        /// Execution strategy (`isolated`, `two-stage`, `rolling-worker`, `session`).
+        #[arg(long, value_enum, conflicts_with = "isolated")]
+        execution: Option<CronExecutionArg>,
+        /// Convenience flag equivalent to `--execution isolated`.
+        #[arg(long, conflicts_with = "execution")]
+        isolated: bool,
+        /// Zero-token Stage-1 preflight command argv (auto-selects `--execution two-stage` when omitted).
+        #[arg(long, num_args = 1.., value_name = "CMD")]
+        preflight: Vec<String>,
+        /// Explicit model override for headless / rolling-worker Cron turns.
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override (`low`, `medium`, `high`).
+        #[arg(long, value_enum)]
+        effort: Option<CronEffortArg>,
+        /// Turn budget for isolated turns (clamped 1..=32).
+        #[arg(long = "max-turns", value_name = "N")]
+        max_turns: Option<u32>,
+        /// Wall-clock timeout in seconds (clamped 10..=600).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Outbound delivery target for non-silent output (`slack`, `brain`, `escalate-moss`).
+        #[arg(long, value_enum)]
+        delivery: Option<CronDeliveryArg>,
+        /// Failure routing policy (`local`, `owner-dm`, `channel`).
+        #[arg(long = "failure-delivery", value_enum)]
+        failure_delivery: Option<CronFailureDeliveryArg>,
+        /// Local active window (`HH:MM-HH:MM`) outside which scheduled ticks are suppressed.
+        #[arg(long = "active-hours", value_name = "HH:MM-HH:MM")]
+        active_hours: Option<String>,
+        /// Missed-tick catch-up policy (`skip` or `run-once`).
+        #[arg(long = "catch-up", value_enum)]
+        catch_up: Option<CronCatchUpArg>,
+        /// Working directory for headless / preflight command execution.
+        #[arg(long, value_name = "PATH")]
+        workdir: Option<String>,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -1398,6 +1519,36 @@ enum CronCommand {
         /// Isolated agent prompt (NoAgent shell commands are never proposable).
         #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
         prompt: String,
+        /// Execution strategy (`isolated`, `rolling-worker`, `session`).
+        #[arg(long, value_enum, conflicts_with = "isolated")]
+        execution: Option<CronExecutionArg>,
+        /// Convenience flag equivalent to `--execution isolated`.
+        #[arg(long, conflicts_with = "execution")]
+        isolated: bool,
+        /// Explicit model override for headless / rolling-worker Cron turns.
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override (`low`, `medium`, `high`).
+        #[arg(long, value_enum)]
+        effort: Option<CronEffortArg>,
+        /// Turn budget for isolated turns (clamped 1..=32).
+        #[arg(long = "max-turns", value_name = "N")]
+        max_turns: Option<u32>,
+        /// Wall-clock timeout in seconds (clamped 10..=600).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Outbound delivery target for non-silent output (`slack`, `brain`, `escalate-moss`).
+        #[arg(long, value_enum)]
+        delivery: Option<CronDeliveryArg>,
+        /// Failure routing policy (`local`, `owner-dm`, `channel`).
+        #[arg(long = "failure-delivery", value_enum)]
+        failure_delivery: Option<CronFailureDeliveryArg>,
+        /// Local active window (`HH:MM-HH:MM`) outside which scheduled ticks are suppressed.
+        #[arg(long = "active-hours", value_name = "HH:MM-HH:MM")]
+        active_hours: Option<String>,
+        /// Missed-tick catch-up policy (`skip` or `run-once`).
+        #[arg(long = "catch-up", value_enum)]
+        catch_up: Option<CronCatchUpArg>,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2872,8 +3023,38 @@ fn main() -> std::process::ExitCode {
                     channel,
                     target_session,
                     silent_if_empty,
+                    execution,
+                    isolated,
+                    preflight,
+                    model,
+                    effort,
+                    max_turns,
+                    timeout,
+                    delivery,
+                    failure_delivery,
+                    active_hours,
+                    catch_up,
+                    workdir,
                     json,
                 } => {
+                    let resolved_execution = if isolated {
+                        Some(moss_core::proactive::CronExecution::Isolated)
+                    } else {
+                        execution.map(Into::into)
+                    };
+                    let options = cmd::proactive::CronJobOptions {
+                        execution: resolved_execution,
+                        preflight_cmd: (!preflight.is_empty()).then_some(preflight),
+                        model,
+                        effort: effort.map(|e| e.as_str().to_string()),
+                        max_turns,
+                        timeout_secs: timeout,
+                        delivery: delivery.map(Into::into),
+                        failure_delivery: failure_delivery.map(Into::into),
+                        active_hours,
+                        catch_up: catch_up.map(Into::into),
+                        workdir,
+                    };
                     if after.is_none() && at.is_none() && target_session.is_none() {
                         match schedule {
                             Some(schedule) => {
@@ -2884,6 +3065,7 @@ fn main() -> std::process::ExitCode {
                                     no_agent_cmd: no_agent,
                                     channel,
                                     silent_if_empty,
+                                    options: Box::new(options),
                                     json,
                                 })
                             }
@@ -2902,6 +3084,7 @@ fn main() -> std::process::ExitCode {
                             channel,
                             target_session,
                             silent_if_empty,
+                            options,
                             json,
                         )
                     }
@@ -2914,17 +3097,48 @@ fn main() -> std::process::ExitCode {
                     target_channel,
                     target_session,
                     prompt,
+                    execution,
+                    isolated,
+                    model,
+                    effort,
+                    max_turns,
+                    timeout,
+                    delivery,
+                    failure_delivery,
+                    active_hours,
+                    catch_up,
                     json,
-                } => run_cron_propose_cli(
-                    name,
-                    schedule,
-                    after,
-                    at,
-                    target_channel,
-                    target_session,
-                    prompt,
-                    json,
-                ),
+                } => {
+                    let resolved_execution = if isolated {
+                        Some(moss_core::proactive::CronExecution::Isolated)
+                    } else {
+                        execution.map(Into::into)
+                    };
+                    let options = cmd::proactive::CronJobOptions {
+                        execution: resolved_execution,
+                        preflight_cmd: None,
+                        model,
+                        effort: effort.map(|e| e.as_str().to_string()),
+                        max_turns,
+                        timeout_secs: timeout,
+                        delivery: delivery.map(Into::into),
+                        failure_delivery: failure_delivery.map(Into::into),
+                        active_hours,
+                        catch_up: catch_up.map(Into::into),
+                        workdir: None,
+                    };
+                    run_cron_propose_cli(
+                        name,
+                        schedule,
+                        after,
+                        at,
+                        target_channel,
+                        target_session,
+                        prompt,
+                        options,
+                        json,
+                    )
+                }
                 CronCommand::Remove { id, json } => {
                     cmd::proactive::run_cron(cmd::proactive::CronAction::Remove { id, json })
                 }
@@ -3512,6 +3726,7 @@ fn run_cron_add_extended(
     channel: Option<String>,
     target_session: Option<String>,
     silent_if_empty: bool,
+    mut options: cmd::proactive::CronJobOptions,
     as_json: bool,
 ) -> anyhow::Result<()> {
     use anyhow::bail;
@@ -3534,6 +3749,7 @@ fn run_cron_add_extended(
         bail!("specify exactly one of --schedule, --after, or --at");
     }
 
+    let is_agent = prompt.is_some();
     let mode = match (prompt, no_agent_cmd.is_empty()) {
         (Some(prompt), true) => CronMode::Agent { prompt },
         (None, false) => CronMode::NoAgent {
@@ -3542,6 +3758,7 @@ fn run_cron_add_extended(
         (Some(_), false) => bail!("specify either --prompt or --no-agent, not both"),
         (None, true) => bail!("must specify either --prompt or --no-agent"),
     };
+    cmd::proactive::validate_cron_job_options(&mut options, is_agent)?;
 
     let now = moss_core::slot::now_ms();
     let (schedule_str, trigger) = if let Some(sched) = schedule {
@@ -3615,6 +3832,17 @@ fn run_cron_add_extended(
         target: Some(target),
         origin_channel: None,
         origin_thread_ts: None,
+        execution: options.execution,
+        preflight_cmd: options.preflight_cmd,
+        model: options.model,
+        effort: options.effort,
+        max_turns: options.max_turns,
+        timeout_secs: options.timeout_secs,
+        delivery: options.delivery,
+        failure_delivery: options.failure_delivery,
+        active_hours: options.active_hours,
+        catch_up: options.catch_up,
+        workdir: options.workdir,
     };
     job.validate()?;
 
@@ -3653,6 +3881,7 @@ fn run_cron_propose_cli(
     target_channel: Option<String>,
     target_session: Option<String>,
     prompt: String,
+    options: cmd::proactive::CronJobOptions,
     as_json: bool,
 ) -> anyhow::Result<()> {
     use anyhow::bail;
@@ -3697,6 +3926,7 @@ fn run_cron_propose_cli(
             proposed_by,
             origin_channel,
             origin_thread_ts,
+            options,
             now_ms: moss_core::slot::now_ms(),
         },
     )?;
@@ -4019,6 +4249,113 @@ mod tests {
                         }
                     }) if name == "daily" && schedule.as_deref() == Some("0 9 * * *") && target_channel.as_deref() == Some("C0123456789") && prompt == "morning summary"
                 ));
+
+                // 8. moss cron add with OS-native low-cost runtime flags
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "cron",
+                    "add",
+                    "--name",
+                    "two-stage-watch",
+                    "--schedule",
+                    "*/10 * * * *",
+                    "--preflight",
+                    "/bin/echo",
+                    "ok",
+                    "--prompt",
+                    "summarize changes",
+                    "--model",
+                    "fast-model",
+                    "--effort",
+                    "low",
+                    "--max-turns",
+                    "6",
+                    "--timeout",
+                    "90",
+                    "--delivery",
+                    "brain",
+                    "--failure-delivery",
+                    "owner-dm",
+                    "--active-hours",
+                    "08:00-22:00",
+                    "--catch-up",
+                    "run-once",
+                    "--workdir",
+                    "/tmp",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Cron {
+                            action: CronCommand::Add {
+                                ref name,
+                                ref preflight,
+                                ref model,
+                                effort: Some(CronEffortArg::Low),
+                                max_turns: Some(6),
+                                timeout: Some(90),
+                                delivery: Some(CronDeliveryArg::Brain),
+                                failure_delivery: Some(CronFailureDeliveryArg::OwnerDm),
+                                ref active_hours,
+                                catch_up: Some(CronCatchUpArg::RunOnce),
+                                ref workdir,
+                                json: true,
+                                ..
+                            }
+                        }
+                    }) if name == "two-stage-watch"
+                        && preflight == &vec!["/bin/echo".to_string(), "ok".to_string()]
+                        && model.as_deref() == Some("fast-model")
+                        && active_hours.as_deref() == Some("08:00-22:00")
+                        && workdir.as_deref() == Some("/tmp")
+                ));
+
+                // 9. --isolated convenience flag parses cleanly and conflicts with --execution
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "cron",
+                    "add",
+                    "--name",
+                    "iso",
+                    "--schedule",
+                    "0 * * * *",
+                    "--isolated",
+                    "--prompt",
+                    "ping",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Cron {
+                            action: CronCommand::Add {
+                                isolated: true,
+                                execution: None,
+                                ..
+                            }
+                        }
+                    })
+                ));
+                assert!(Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "cron",
+                    "add",
+                    "--name",
+                    "conflict",
+                    "--schedule",
+                    "0 * * * *",
+                    "--isolated",
+                    "--execution",
+                    "two-stage",
+                    "--prompt",
+                    "ping",
+                ])
+                .is_err());
             })
             .unwrap()
             .join()
