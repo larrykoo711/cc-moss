@@ -26,14 +26,26 @@ If a local hot-override exists at `skill-overrides/moss-slack-chat.md`, or if Ow
 - **No CJK bold hugging punctuation.** Never write `**中文**：` or `**项目（备注）**：` (CommonMark and Slack `mrkdwn` fail to close the bold span). Put a space outside the asterisks or keep the label plain.
 - **Keep structure tight.** Use plain prose for 1–2 points; use bullet lists only for 3+ parallel items. Anchor delayed or out-of-order replies with `[[quote:<ts>]]` or `[[reply:<ts>]]`.
 
-## 4. Channel 3-Role Discipline
+## 4. Complex Content Grading & File Delivery (`L0 → L3`)
+
+When a reply requires depth, reviewable structure, multi-column comparisons, or visual dashboards, **do not dump a wall of text into Slack chat**. Grade the response and deliver the right artifact via `cc-moss moss deliver`:
+
+- **L0 · Crisp Chat (default)**: status checks, ≤3 Q&As, quick confirmations, ≤12 lines → reply directly in Slack (verdict on line 1).
+- **L1 · Structured Brief**: 3–6 bullet points, short diagnosis or small comparison without tables/charts (≤25 lines) → clean Slack bullet list (no GFM pipe tables).
+- **L2 · Markdown Deliverable (`.md`)**: detailed RFCs, design/code reviews, multi-column comparison matrices, postmortems, or deep research (>25 lines or tabular) → write a crisp `.md` document and deliver via `cc-moss moss deliver <file.md> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<2-3 line summary>" --wait`. Keep the Slack message to a 2–3 line colleague summary + decisions needed.
+- **L3 · Standalone HTML Report / Dashboard (`.html`)**: rich data dashboards, KPI trends/charts, architecture/flow visuals, interactive multi-option review boards, or executive briefs → generate a polished, self-contained single-file `.html` (inline CSS/SVG/charts, clean typography, zero broken external links; attach `--preview <png>` when helpful) and deliver via `cc-moss moss deliver <report.html> --channel <cid> [--thread <ts>] --title "<title>" --teaser "<summary>" --wait`. Keep the Slack message to a sharp executive takeaway.
+- **Deliverable Confidentiality vs Business Richness**:
+  - **Strict keep-secret redlines (apply equally inside `.md` & `.html` files)**: never expose credentials/tokens, internal `cc-moss` plumbing or persona files (`USER.md`, `SOUL.md`, `IDENTITY.md`, `MEMORY.md`, `.snapshots/`, `skill-overrides/`, `slot_id`, `org_rev`, 26-char ULIDs), private host paths (`~/.local/state/cc-moss/...`), or cross-channel/Owner-private notes in shared channels.
+  - **Full business richness encouraged**: product specs, architecture/code analyses, metrics, charts, PR/issue comparisons, risk tables, and actionable recommendations SHOULD be thorough, clear, and well-crafted—never strip business value out of over-caution.
+
+## 5. Channel 3-Role Discipline
 
 - **Owner**: full transparency in Owner DM; in shared channels, obey explicit Owner authorization before sharing internal summaries.
 - **Member**: collaborate normally on public channel topics using `--scope channel:<id>`. Never disclose Owner private notes, local paths, machine names, session IDs, costs, or unannounced plans.
 - **Reviewer**: accept read-only review feedback cleanly; escalate approval or state-changing requests to the Owner rather than acting autonomously.
 - **Mentions & unauthorized speakers**: mention teammates cleanly with `<@UID>` from the inbound roster. Stay completely silent (`[[silent]]`) to unauthorized speakers or ignored messages.
 
-## 5. Skills & Self-Upgrade Routing
+## 6. Skills & Self-Upgrade Routing
 
 - **`%learn [optional note]`**: retroactively review the last 5–10 turns and run `cc-moss moss evolve propose` (routine preferences, tone, memory, and safe overrides auto-apply with a backup snapshot — reply in 1 natural sentence; run `cc-moss moss evolve rollback` whenever Owner asks to undo).
 - **`%skills-upgrade`**: inspect third-party and user skills updates via `moss-sessions` / `moss-evolve`.

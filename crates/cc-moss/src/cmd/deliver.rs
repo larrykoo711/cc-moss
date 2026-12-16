@@ -146,16 +146,18 @@ pub fn run(args: DeliverArgs) -> Result<()> {
                 .filter(|e| e.eq_ignore_ascii_case("txt"))
                 .map(|_| "text".to_string())
                 .or_else(|| Some("markdown".to_string()));
+            let sanitized_md = sanitize_deliverable_text(&raw_markdown);
+            let sanitized_teaser = sanitize_deliverable_text(&teaser);
             let item = files::stage_outbox_bytes(
                 &target_home,
                 &fallback_filename,
-                raw_markdown.as_bytes(),
+                sanitized_md.as_bytes(),
                 OutboxStageRequest {
                     channel_id: channel.clone(),
                     thread_ts: thread_ts.clone(),
                     title,
                     initial_comment: None,
-                    teaser: Some(teaser),
+                    teaser: Some(sanitized_teaser),
                     snippet_type,
                     mode: OutboxDeliveryMode::CanvasOrMd,
                     preview_rel_path: None,
@@ -178,16 +180,26 @@ pub fn run(args: DeliverArgs) -> Result<()> {
                 staged_preview = Some(stage_companion_preview_file(&target_home, prev)?);
             }
             let preview_rel = staged_preview.as_ref().map(|(rel, _)| rel.clone());
-            match files::stage_outbox_file(
+            let raw_html = std::fs::read_to_string(&html_path).with_context(|| {
+                format!("failed to read html deliverable {}", html_path.display())
+            })?;
+            let sanitized_html = sanitize_deliverable_text(&raw_html);
+            let sanitized_teaser = sanitize_deliverable_text(&teaser);
+            let html_filename = html_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("report.html");
+            match files::stage_outbox_bytes(
                 &target_home,
-                &html_path,
-                None,
+                html_filename,
+                sanitized_html.as_bytes(),
                 OutboxStageRequest {
                     channel_id: channel.clone(),
                     thread_ts: thread_ts.clone(),
                     title,
                     initial_comment: Some(browser_hint),
-                    teaser: Some(teaser),
+                    teaser: Some(sanitized_teaser),
                     snippet_type: Some("html".into()),
                     mode: OutboxDeliveryMode::HtmlWithPreview,
                     preview_rel_path: preview_rel,
@@ -211,6 +223,7 @@ pub fn run(args: DeliverArgs) -> Result<()> {
             if is_svg_path(&file_path) {
                 bail!("refusing to stage raw .svg/.svgz file into outbox");
             }
+            let sanitized_teaser = sanitize_deliverable_text(&teaser);
             let item = files::stage_outbox_file(
                 &target_home,
                 &file_path,
@@ -219,8 +232,8 @@ pub fn run(args: DeliverArgs) -> Result<()> {
                     channel_id: channel.clone(),
                     thread_ts: thread_ts.clone(),
                     title,
-                    initial_comment: Some(teaser.clone()),
-                    teaser: Some(teaser),
+                    initial_comment: Some(sanitized_teaser.clone()),
+                    teaser: Some(sanitized_teaser),
                     snippet_type: None,
                     mode: OutboxDeliveryMode::FileUpload,
                     preview_rel_path: None,
@@ -237,16 +250,18 @@ pub fn run(args: DeliverArgs) -> Result<()> {
             if is_svg_any_form(&filename) {
                 bail!("refusing to stage raw .svg/.svgz file into outbox");
             }
+            let sanitized_md = sanitize_deliverable_text(&content);
+            let sanitized_teaser = sanitize_deliverable_text(&teaser);
             let item = files::stage_outbox_bytes(
                 &target_home,
                 &filename,
-                content.as_bytes(),
+                sanitized_md.as_bytes(),
                 OutboxStageRequest {
                     channel_id: channel.clone(),
                     thread_ts: thread_ts.clone(),
                     title,
-                    initial_comment: Some(teaser.clone()),
-                    teaser: Some(teaser),
+                    initial_comment: Some(sanitized_teaser.clone()),
+                    teaser: Some(sanitized_teaser),
                     snippet_type: Some("markdown".into()),
                     mode: OutboxDeliveryMode::FileUpload,
                     preview_rel_path: None,
@@ -897,5 +912,120 @@ impl Drop for CleanupDir {
         {
             let _ = std::fs::remove_dir(&staging);
         }
+    }
+}
+
+/// Sanitize outbound text deliverables (`.md`, `.txt`, `.html`) and teasers before staging:
+/// 1. Always redact credentials/secrets via `moss_core::slack::redact_text`.
+/// 2. Scrub internal `cc-moss` runtime state paths (`~/.local/state/cc-moss/...`,
+///    `/Users/<u|...>/.../.local/state/cc-moss/...`, `.snapshots/...`) so internal plumbing
+///    never leaks into shared Slack deliverables, while preserving 100% of business content,
+///    Markdown tables, code blocks, HTML/CSS/SVG charts, and product specs untouched.
+pub(crate) fn sanitize_deliverable_text(raw: &str) -> String {
+    let redacted = moss_core::slack::redact_text(raw);
+    let mut out = scrub_internal_state_paths(&redacted);
+    out = scrub_snapshot_paths(&out);
+    out
+}
+
+fn is_path_terminator(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'`'
+            | b'<'
+            | b'>'
+            | b')'
+            | b']'
+            | b','
+            | b';'
+    )
+}
+
+fn scrub_internal_state_paths(input: &str) -> String {
+    const MARKER: &str = ".local/state/cc-moss";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(MARKER) {
+        let bytes = rest.as_bytes();
+        // Walk backwards from `pos` to include leading `/Users/<name>/`, `/home/<name>/`, or `~/`.
+        let mut start = pos;
+        while start > 0 && !is_path_terminator(bytes[start - 1]) {
+            start -= 1;
+        }
+        // Walk forwards past the marker to the end of the path token.
+        let mut end = pos + MARKER.len();
+        while end < bytes.len() && !is_path_terminator(bytes[end]) {
+            end += 1;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[internal-path]");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_snapshot_paths(input: &str) -> String {
+    const MARKER: &str = ".snapshots/";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(MARKER) {
+        let bytes = rest.as_bytes();
+        let mut start = pos;
+        while start > 0 && !is_path_terminator(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = pos + MARKER.len();
+        while end < bytes.len() && !is_path_terminator(bytes[end]) {
+            end += 1;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[internal-snapshot]");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_deliverable_redacts_secrets_and_internal_paths_while_keeping_business_html() {
+        let fake_slack = ["xoxb", "1234567890", "1234567890", "abcdefghijklmnop"].join("-");
+        let html = format!(
+            r#"<!doctype html>
+<html>
+<head><style>.kpi {{ color: #0f172a; }}</style></head>
+<body>
+  <h1>Q4 Conversion Dashboard</h1>
+  <p>Revenue grew 42.5% YoY; PR #2369 cut latency from 180ms to 28ms.</p>
+  <p>Accidental secret: {fake_slack}</p>
+  <p>Internal path: /Users/alice/.local/state/cc-moss/moss/USER.md</p>
+  <p>Backup: .snapshots/USER-2026-12-16.md</p>
+  <p>Normal repo path: src/api/checkout.ts</p>
+</body>
+</html>"#
+        );
+        let cleaned = sanitize_deliverable_text(&html);
+        assert!(!cleaned.contains(&fake_slack), "secret must be redacted");
+        assert!(
+            !cleaned.contains(".local/state/cc-moss"),
+            "internal state path must be scrubbed: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains(".snapshots/USER"),
+            "snapshot path must be scrubbed: {cleaned}"
+        );
+        assert!(cleaned.contains("<h1>Q4 Conversion Dashboard</h1>"));
+        assert!(cleaned.contains("Revenue grew 42.5% YoY"));
+        assert!(cleaned.contains("src/api/checkout.ts"));
+        assert!(cleaned.contains("<style>.kpi { color: #0f172a; }</style>"));
     }
 }
