@@ -1354,3 +1354,158 @@ fn canvas_and_html_rate_limit_retries_without_duplicating_step_one() {
         "outbox backoff must respect Retry-After: 1s between HTML upload attempts"
     );
 }
+
+// ===========================================================================
+// 7. Canvas `canvas_creation_failed` Graceful Fallback, `--as-file`, and `.txt`
+// ===========================================================================
+
+#[test]
+fn canvas_creation_failed_falls_back_to_file_upload_and_supports_as_file_and_txt() {
+    let env = IsolatedEnv::new();
+    env.write_config();
+
+    let (mock_http, _guard) = spawn_bridge_daemon(
+        &env,
+        MockSlackState {
+            canvas_create_error: Some("canvas_creation_failed".into()),
+            ..MockSlackState::default()
+        },
+    );
+
+    // (a) Markdown containing Mermaid + `<br>` in tables: `canvases.create` returns
+    //     `canvas_creation_failed` -> MUST gracefully fall back to `files.uploadV2`.
+    let md_path = env.dir.path().join("guardrails-report.md");
+    std::fs::write(
+        &md_path,
+        "# Guardrails\n\n| Check | Rule |\n| --- | --- |\n| A | line1<br>line2 |\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+    )
+    .unwrap();
+    let out_md = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            md_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--title",
+            "Guardrails Report",
+            "--teaser",
+            "Canvas fallback check",
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_md.status.success(),
+        "deliver .md after canvas_creation_failed should succeed via fallback: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_md.stdout),
+        String::from_utf8_lossy(&out_md.stderr),
+    );
+    let md_json: Value = serde_json::from_slice(&out_md.stdout).unwrap();
+    assert_eq!(md_json["status"], "sent", "{md_json}");
+    assert!(
+        md_json["slack_file_id"].as_str().is_some(),
+        "expected fallback slack_file_id: {md_json}"
+    );
+    assert!(
+        md_json["canvas_id"].is_null(),
+        "canvas_id must be null on fallback: {md_json}"
+    );
+
+    let reqs_after_md = mock_http.snapshot();
+    assert_eq!(
+        reqs_after_md
+            .iter()
+            .filter(|r| r.path == "/canvases.create")
+            .count(),
+        1,
+        "expected exactly one canvases.create attempt before fallback"
+    );
+    // Verify `<br>` was sanitized out of the Canvas markdown payload sent to Slack.
+    let canvas_req = reqs_after_md
+        .iter()
+        .find(|r| r.path == "/canvases.create")
+        .unwrap();
+    assert!(
+        !canvas_req.body_text().contains("<br>"),
+        "Canvas payload must sanitize `<br>` tags: {}",
+        canvas_req.body_text()
+    );
+    assert!(
+        reqs_after_md
+            .iter()
+            .any(|r| r.path == "/files.completeUploadExternal"),
+        "fallback must complete files.uploadV2"
+    );
+
+    // (b) `--as-file` forces direct file upload on `.md` without calling `canvases.create`.
+    let count_before_as_file = mock_http.snapshot().len();
+    let out_as_file = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            md_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--as-file",
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_as_file.status.success(),
+        "deliver --as-file failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_as_file.stdout),
+        String::from_utf8_lossy(&out_as_file.stderr),
+    );
+    let as_file_json: Value = serde_json::from_slice(&out_as_file.stdout).unwrap();
+    assert_eq!(as_file_json["status"], "sent", "{as_file_json}");
+    assert_eq!(as_file_json["mode"], "file_upload", "{as_file_json}");
+    let reqs_as_file = &mock_http.snapshot()[count_before_as_file..];
+    assert!(
+        !reqs_as_file.iter().any(|r| r.path == "/canvases.create"),
+        "--as-file must bypass canvases.create completely"
+    );
+
+    // (c) Plain `.txt` bypasses `canvases.create` by default and uploads with `snippet_type=text`.
+    let txt_path = env.dir.path().join("guardrails-copy.txt");
+    std::fs::write(&txt_path, "Plain text deliverable copy\nLine 2\n").unwrap();
+    let count_before_txt = mock_http.snapshot().len();
+    let out_txt = env
+        .cli()
+        .args([
+            "moss",
+            "deliver",
+            txt_path.to_str().unwrap(),
+            "--channel",
+            OWNER_DM_ID,
+            "--wait",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_txt.status.success(),
+        "deliver .txt failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_txt.stdout),
+        String::from_utf8_lossy(&out_txt.stderr),
+    );
+    let txt_json: Value = serde_json::from_slice(&out_txt.stdout).unwrap();
+    assert_eq!(txt_json["status"], "sent", "{txt_json}");
+    assert_eq!(txt_json["mode"], "file_upload", "{txt_json}");
+    let reqs_txt = &mock_http.snapshot()[count_before_txt..];
+    assert!(
+        !reqs_txt.iter().any(|r| r.path == "/canvases.create"),
+        ".txt must bypass canvases.create by default"
+    );
+    assert!(
+        reqs_txt.iter().any(|r| {
+            r.path == "/files.getUploadURLExternal" && r.body_text().contains("snippet_type=text")
+        }),
+        ".txt upload must pass snippet_type=text"
+    );
+}

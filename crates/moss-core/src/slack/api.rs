@@ -327,6 +327,22 @@ impl SlackApiError {
                 )
         )
     }
+
+    /// Whether a failed `canvases.create` call should gracefully fall back to
+    /// uploading the original document as a regular Slack file (`files.uploadV2`).
+    ///
+    /// Covers both plan/scope unavailability (`is_canvas_unavailable()`) and Slack
+    /// Canvas parser/creation/content rejections (`canvas_creation_failed`,
+    /// `canvas_editing_failed`, `canvas_content_too_large`, `invalid_arguments`,
+    /// `internal_error`, malformed decode payloads, etc.) while keeping fatal auth
+    /// errors, HTTP 429 rate limits (defer/retry), and network transport errors distinct.
+    pub fn should_fallback_canvas_to_file(&self) -> bool {
+        match self {
+            SlackApiError::SlackErrorCode(_) => !self.is_fatal_auth(),
+            SlackApiError::Decode(_) => true,
+            SlackApiError::RateLimited { .. } | SlackApiError::Transport(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for SlackApiError {
@@ -720,11 +736,37 @@ impl Default for HttpSlackApi {
 
 impl HttpSlackApi {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_timeouts(
+            base_url,
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+        )
+    }
+
+    fn with_timeouts(
+        base_url: impl Into<String>,
+        timeout_connect: Duration,
+        timeout_read: Duration,
+        timeout_write: Duration,
+    ) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        // IMPORTANT:
+        // 1. `ureq 2.x` wipes `SO_RCVTIMEO`/`SO_SNDTIMEO` to `None` inside `Stream::reset()`
+        //    when returning keep-alive sockets to its pool and never re-applies
+        //    `timeout_read`/`timeout_write` on reuse — causing half-open sockets after macOS
+        //    sleep or Wi-Fi switches to block forever in `SSLRead`/`__recvfrom`. Disabling
+        //    idle connection pooling (`max_idle_connections(0)`) ensures every request opens
+        //    a fresh socket with bounded `SO_RCVTIMEO`/`SO_SNDTIMEO`.
+        // 2. Avoid `AgentBuilder::timeout(...)` on macOS: `ureq 2.x`'s `DeadlineStream` calls
+        //    `setsockopt(SO_RCVTIMEO)` before every header read, which returns `EINVAL`
+        //    (`os error 22`) on macOS when the peer closes a `Connection: close` socket fast.
         let mut builder = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(15))
-            .timeout_write(Duration::from_secs(15))
+            .timeout_connect(timeout_connect)
+            .timeout_read(timeout_read)
+            .timeout_write(timeout_write)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .redirects(0);
         // `ureq 2.x` never auto-enables `native-tls`: it must be attached
         // explicitly or every `https://` request fails with "no TLS backend".
@@ -2054,6 +2096,8 @@ pub fn download_avatar_bytes(
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10))
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
         .redirects(0);
     if let Ok(tls) = native_tls::TlsConnector::new() {
         builder = builder.tls_connector(Arc::new(tls));
@@ -3105,6 +3149,37 @@ mod tests {
                 "unexpected canvas-unavailable classification for {other:?}"
             );
         }
+
+        // 4. `should_fallback_canvas_to_file()` covers creation/editing/content errors too,
+        //    while keeping fatal auth, rate-limits, and transport errors distinct.
+        for fallback_err in [
+            SlackApiError::SlackErrorCode("canvas_creation_failed".into()),
+            SlackApiError::SlackErrorCode("canvas_editing_failed".into()),
+            SlackApiError::SlackErrorCode("canvas_content_too_large".into()),
+            SlackApiError::SlackErrorCode("free_teams_cannot_create_standalone_canvases".into()),
+            SlackApiError::SlackErrorCode("missing_scope".into()),
+            SlackApiError::SlackErrorCode("invalid_arguments".into()),
+            SlackApiError::SlackErrorCode("internal_error".into()),
+            SlackApiError::Decode("canvases.create missing canvas_id".into()),
+        ] {
+            assert!(
+                fallback_err.should_fallback_canvas_to_file(),
+                "expected fallback to file upload for {fallback_err:?}"
+            );
+        }
+        for no_fallback_err in [
+            SlackApiError::SlackErrorCode("invalid_auth".into()),
+            SlackApiError::SlackErrorCode("token_revoked".into()),
+            SlackApiError::RateLimited {
+                retry_after_secs: 5,
+            },
+            SlackApiError::Transport("connection reset".into()),
+        ] {
+            assert!(
+                !no_fallback_err.should_fallback_canvas_to_file(),
+                "did not expect canvas->file fallback for {no_fallback_err:?}"
+            );
+        }
     }
 
     fn spawn_response_server_with_headers(
@@ -3555,5 +3630,68 @@ mod tests {
             }
         );
         assert_eq!(h4.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn second_request_after_keep_alive_still_enforces_read_timeout() {
+        // Regression test for `ureq 2.x` pool `Stream::reset()` wiping `SO_RCVTIMEO` to `None`:
+        // Server accepts connection #1 with `Connection: keep-alive` and returns 200 OK, then
+        // holds connection #2 silent forever. Because idle pooling is disabled, request #2 MUST
+        // open a fresh socket with bounded `SO_RCVTIMEO` and time out promptly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut held_sockets = Vec::new();
+            // Request 1: reply with HTTP/1.1 keep-alive (which would have been pooled previously).
+            if let Ok((mut s1, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s1.read(&mut buf);
+                let body = r#"{"ok":true,"team":"T","team_id":"T1","user":"bot","user_id":"U1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s1.write_all(resp.as_bytes());
+                let _ = s1.flush();
+                held_sockets.push(s1);
+            }
+            // Request 2: accept and stall silently until the client times out.
+            if let Ok((mut s2, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s2.read(&mut buf);
+                held_sockets.push(s2);
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held_sockets);
+        });
+
+        let api = HttpSlackApi::with_timeouts(
+            format!("http://{addr}"),
+            Duration::from_secs(2),
+            Duration::from_millis(250),
+            Duration::from_secs(2),
+        );
+        let bot_tok = concat!("xox", "b-1234567890-keepalivetest");
+        api.auth_test(bot_tok)
+            .expect("first keep-alive call succeeds");
+
+        let started = std::time::Instant::now();
+        let err = api
+            .auth_test(bot_tok)
+            .expect_err("second stalled call must time out instead of hanging forever");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, SlackApiError::Transport(_)),
+            "expected Transport timeout error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "second request hung for {elapsed:?} instead of respecting 250ms read timeout"
+        );
+
+        let _ = done_tx.send(());
+        let _ = server.join();
     }
 }

@@ -4108,6 +4108,114 @@ fn slack_supervisor_spawns_only_when_slack_enabled() {
 }
 
 #[test]
+fn slack_supervisor_stale_heartbeat_respects_wake_grace_and_triggers_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let daemon_stop = Arc::new(AtomicBool::new(false));
+    let mut sup = SlackSupervisor::new(state_dir, cfg_path, daemon_stop);
+
+    let pid = 42424u32;
+    let t0 = Instant::now();
+    let base_ms: i64 = 1_800_000_000_000;
+
+    // 1. Fresh heartbeat (< 180s) -> healthy.
+    let fresh = SlackStatus {
+        connected: true,
+        daemon_pid: Some(pid),
+        updated_at_ms: Some(base_ms - 60_000),
+        ..SlackStatus::default()
+    };
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(t0, base_ms, Some(&fresh), pid),
+        None
+    );
+
+    // 2. First observation right after macOS sleep (e.g. 1 hour wall-clock gap) ->
+    //    MUST start monotonic grace window rather than immediately triggering recovery.
+    let stale_after_wake = SlackStatus {
+        connected: true,
+        daemon_pid: Some(pid),
+        updated_at_ms: Some(base_ms - 3_600_000),
+        ..SlackStatus::default()
+    };
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(t0, base_ms, Some(&stale_after_wake), pid),
+        None
+    );
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(
+            t0 + Duration::from_secs(20),
+            base_ms + 20_000,
+            Some(&stale_after_wake),
+            pid,
+        ),
+        None
+    );
+
+    // 3. If the worker refreshes its heartbeat during the grace window -> resets cleanly.
+    let refreshed = SlackStatus {
+        connected: true,
+        daemon_pid: Some(pid),
+        updated_at_ms: Some(base_ms + 22_000),
+        ..SlackStatus::default()
+    };
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(
+            t0 + Duration::from_secs(25),
+            base_ms + 25_000,
+            Some(&refreshed),
+            pid,
+        ),
+        None
+    );
+
+    // 4. Genuine wedged worker: heartbeat stays frozen across >= 30s continuous awake time ->
+    //    triggers recovery with accurate stale age in seconds.
+    let wedged_ts = base_ms - 240_000;
+    let wedged = SlackStatus {
+        connected: true,
+        daemon_pid: Some(pid),
+        updated_at_ms: Some(wedged_ts),
+        ..SlackStatus::default()
+    };
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(
+            t0 + Duration::from_secs(40),
+            base_ms + 40_000,
+            Some(&wedged),
+            pid
+        ),
+        None
+    );
+    let recovered_age = sup.evaluate_stale_heartbeat(
+        t0 + Duration::from_secs(71),
+        base_ms + 71_000,
+        Some(&wedged),
+        pid,
+    );
+    assert_eq!(recovered_age, Some(311));
+
+    // 5. Foreign daemon PID or disconnected status never triggers recovery.
+    let other_pid = SlackStatus {
+        connected: true,
+        daemon_pid: Some(pid + 1),
+        updated_at_ms: Some(wedged_ts),
+        ..SlackStatus::default()
+    };
+    assert_eq!(
+        sup.evaluate_stale_heartbeat(
+            t0 + Duration::from_secs(120),
+            base_ms + 120_000,
+            Some(&other_pid),
+            pid,
+        ),
+        None
+    );
+}
+
+#[test]
 fn flush_moss_replies_deletes_placeholder_and_turn_control_aborts_out_of_band() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();

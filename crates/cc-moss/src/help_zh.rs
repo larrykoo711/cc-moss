@@ -721,6 +721,11 @@ const TEXT: &[(&str, &str, &str)] = &[
     ),
     (
         "moss deliver",
+        "as_file",
+        "跳过 Slack Canvas，直接以普通 Slack 文件（files.uploadV2）上传（别名 --no-canvas）",
+    ),
+    (
+        "moss deliver",
         "wait",
         "最多等待 30 秒，直到守护进程 Slack 桥接落盘交付回执",
     ),

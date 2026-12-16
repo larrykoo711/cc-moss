@@ -17,12 +17,23 @@ pub struct SlackSupervisor {
     pub(super) respawn_backoff: Duration,
     pub(super) next_check: Instant,
     pub(super) was_enabled: Option<bool>,
+    pub(super) stale_first_seen: Option<(Instant, i64)>,
+    pub(super) detached_stale_workers: u32,
 }
 
 pub(super) const SLACK_SUPERVISOR_CHECK_EVERY: Duration = Duration::from_secs(2);
 pub(super) const SLACK_RESPAWN_BACKOFF_MIN: Duration = Duration::from_secs(2);
 pub(super) const SLACK_RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub(super) const SLACK_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
+/// Wall-clock heartbeat age (6x `STATUS_HEARTBEAT_INTERVAL`) past which a live
+/// `cc-moss-slack` worker is suspected of being wedged in a blocking syscall.
+pub(super) const SLACK_STALE_HEARTBEAT_AFTER_MS: i64 = 180_000;
+/// Continuous monotonic awake grace window required before detaching a stale worker,
+/// preventing false-positive restarts on the first tick immediately after macOS wake.
+pub(super) const SLACK_STALE_CONFIRM_GRACE: Duration = Duration::from_secs(30);
+/// Cap on detached wedged worker threads before escalating to a clean daemon restart
+/// via `launchd` (`ThrottleInterval = 5s`).
+pub(super) const SLACK_MAX_DETACHED_STALE_WORKERS: u32 = 3;
 
 impl SlackSupervisor {
     pub fn new(state: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
@@ -36,6 +47,53 @@ impl SlackSupervisor {
             respawn_backoff: SLACK_RESPAWN_BACKOFF_MIN,
             next_check: Instant::now(),
             was_enabled: None,
+            stale_first_seen: None,
+            detached_stale_workers: 0,
+        }
+    }
+
+    /// Evaluate whether the active worker's persisted `slack-status.json` heartbeat has
+    /// remained stale past [`SLACK_STALE_HEARTBEAT_AFTER_MS`] across at least
+    /// [`SLACK_STALE_CONFIRM_GRACE`] of continuous monotonic awake time.
+    ///
+    /// Returns `Some(stale_age_secs)` when recovery should trigger.
+    pub(super) fn evaluate_stale_heartbeat(
+        &mut self,
+        now: Instant,
+        now_epoch_ms: i64,
+        status: Option<&SlackStatus>,
+        current_pid: u32,
+    ) -> Option<u64> {
+        let Some(st) = status else {
+            self.stale_first_seen = None;
+            return None;
+        };
+        if !st.connected || st.daemon_pid != Some(current_pid) {
+            self.stale_first_seen = None;
+            return None;
+        }
+        let Some(updated_at_ms) = st.updated_at_ms else {
+            self.stale_first_seen = None;
+            return None;
+        };
+        let age_ms = now_epoch_ms.saturating_sub(updated_at_ms);
+        if age_ms < SLACK_STALE_HEARTBEAT_AFTER_MS {
+            self.stale_first_seen = None;
+            return None;
+        }
+        match self.stale_first_seen {
+            Some((first_at, seen_ts)) if seen_ts == updated_at_ms => {
+                if now.saturating_duration_since(first_at) >= SLACK_STALE_CONFIRM_GRACE {
+                    self.stale_first_seen = None;
+                    Some((age_ms / 1000) as u64)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.stale_first_seen = Some((now, updated_at_ms));
+                None
+            }
         }
     }
 
@@ -65,15 +123,80 @@ impl SlackSupervisor {
         self.was_enabled = Some(true);
         if let Some(handle) = self.handle.as_ref() {
             if !handle.is_finished() {
-                if self
+                let alive_for = self
                     .spawned_at
-                    .is_some_and(|t| now.saturating_duration_since(t) >= SLACK_HEALTHY_RESET_AFTER)
-                {
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or_default();
+                if alive_for >= SLACK_HEALTHY_RESET_AFTER {
                     self.respawn_backoff = SLACK_RESPAWN_BACKOFF_MIN;
+                }
+                if alive_for >= Duration::from_millis(SLACK_STALE_HEARTBEAT_AFTER_MS as u64) {
+                    let status = slack::read_status(&self.state);
+                    if let Some(age_secs) = self.evaluate_stale_heartbeat(
+                        now,
+                        now_ms(),
+                        status.as_ref(),
+                        std::process::id(),
+                    ) {
+                        // Signal the wedged worker to stop and detach its handle (never block
+                        // the daemon main loop on `.join()` while the thread may be stuck in a
+                        // kernel TLS/socket syscall).
+                        if let Some(ws) = self.worker_stop.take() {
+                            ws.store(true, Ordering::SeqCst);
+                        }
+                        if let Some(wedged) = self.handle.take() {
+                            wedged.thread().unpark();
+                            drop(wedged);
+                        }
+                        self.spawned_at = None;
+                        self.detached_stale_workers = self.detached_stale_workers.saturating_add(1);
+                        update_bridge_error(
+                            &self.state,
+                            &format!(
+                                "Slack bridge heartbeat stale for {age_secs}s; recovering worker"
+                            ),
+                        );
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Error,
+                            "slack",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Error,
+                                "slack",
+                                "bridge_heartbeat_stale_recovery",
+                            )
+                            .decision("recover")
+                            .data(serde_json::json!({
+                                "stale_secs": age_secs,
+                                "detached_count": self.detached_stale_workers,
+                            }))
+                            .emit();
+                        }
+                        if self.detached_stale_workers > SLACK_MAX_DETACHED_STALE_WORKERS {
+                            log_fn(&format!(
+                                "error: slack bridge wedged {} times (heartbeat stale {}s); requesting clean daemon restart",
+                                self.detached_stale_workers, age_secs
+                            ));
+                            self.daemon_stop.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        log_fn(&format!(
+                            "error: slack bridge heartbeat stale for {}s; detaching wedged worker (#{}) and scheduling respawn",
+                            age_secs, self.detached_stale_workers
+                        ));
+                        let wait = self.respawn_backoff;
+                        self.respawn_backoff =
+                            (self.respawn_backoff * 2).min(SLACK_RESPAWN_BACKOFF_MAX);
+                        self.next_check = now + wait;
+                        return;
+                    }
+                } else {
+                    self.stale_first_seen = None;
                 }
                 return;
             }
             // Worker thread died unexpectedly (e.g. panic or premature exit): reap and respawn.
+            self.stale_first_seen = None;
             let dead = self.handle.take().unwrap();
             if let Some(ws) = self.worker_stop.take() {
                 ws.store(true, Ordering::SeqCst);
@@ -148,6 +271,7 @@ impl SlackSupervisor {
             }
         }
         self.spawned_at = None;
+        self.stale_first_seen = None;
     }
 
     #[cfg(test)]

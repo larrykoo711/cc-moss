@@ -95,7 +95,7 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
                 converted_tables += 1;
             } else {
                 for table_line in &lines[i..end_idx] {
-                    out.push((*table_line).to_string());
+                    out.push(replace_html_br_tags(table_line, "; "));
                 }
             }
             i = end_idx;
@@ -104,7 +104,7 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
 
         // Downgrade h4–h6 headings (`#### `, `##### `, `###### `) -> `### `.
         if let Some(downgraded) = try_downgrade_heading(line) {
-            out.push(downgraded);
+            out.push(replace_html_br_tags(&downgraded, " "));
             downgraded_headings += 1;
             i += 1;
             continue;
@@ -112,13 +112,13 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
 
         // Flatten nested lists inside blockquotes (`> - ...`, `> > 1. ...`) -> `> • ...`.
         if let Some(flattened) = try_flatten_blockquote_list(line) {
-            out.push(flattened);
+            out.push(replace_html_br_tags(&flattened, " "));
             flattened_quotes += 1;
             i += 1;
             continue;
         }
 
-        out.push(line.to_string());
+        out.push(replace_html_br_tags(line, "\n"));
         i += 1;
     }
 
@@ -165,6 +165,64 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
         flattened_quotes,
         has_mermaid,
         truncated,
+    }
+}
+
+/// Replace raw HTML `<br>`, `<br/>`, `<br />` tags (case-insensitive) outside
+/// inline code spans so Slack's strict Canvas Markdown parser does not reject
+/// documents with `canvas_creation_failed`.
+fn replace_html_br_tags(line: &str, replacement: &str) -> String {
+    if !line.contains('<') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_inline_code = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_inline_code && bytes[i] == b'<' {
+            if let Some(end_rel) = match_html_br_at(&bytes[i..]) {
+                out.push_str(replacement);
+                i += end_rel;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Match `<br>`, `<br/>`, `<br />` (case-insensitive) at the start of `slice`,
+/// returning the byte length consumed on match.
+fn match_html_br_at(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 4 || slice[0] != b'<' {
+        return None;
+    }
+    if !slice[1].eq_ignore_ascii_case(&b'b') || !slice[2].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    let mut j = 3usize;
+    while j < slice.len() && slice[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j < slice.len() && slice[j] == b'/' {
+        j += 1;
+        while j < slice.len() && slice[j].is_ascii_whitespace() {
+            j += 1;
+        }
+    }
+    if j < slice.len() && slice[j] == b'>' {
+        Some(j + 1)
+    } else {
+        None
     }
 }
 
@@ -629,6 +687,45 @@ mod tests {
         assert!(
             res.markdown.ends_with(&format!("\n```{TRUNCATION_NOTICE}")),
             "closing fence must appear cleanly before truncation notice"
+        );
+    }
+
+    #[test]
+    fn normalizes_html_br_tags_outside_code_spans_and_fences() {
+        let md = "\
+| Rule | Details |
+| --- | --- |
+| A | line1<br>line2<br />line3 |
+| B | keep `<br>` inside inline code |
+
+Paragraph line1<BR/>line2.
+
+```html
+<div><br/>inside fence untouched</div>
+```
+";
+        let res = sanitize_canvas_markdown(md);
+        assert!(
+            res.markdown.contains("| A | line1; line2; line3 |"),
+            "{}",
+            res.markdown
+        );
+        assert!(
+            res.markdown
+                .contains("| B | keep `<br>` inside inline code |"),
+            "{}",
+            res.markdown
+        );
+        assert!(
+            res.markdown.contains("Paragraph line1\nline2."),
+            "{}",
+            res.markdown
+        );
+        assert!(
+            res.markdown
+                .contains("<div><br/>inside fence untouched</div>"),
+            "{}",
+            res.markdown
         );
     }
 }

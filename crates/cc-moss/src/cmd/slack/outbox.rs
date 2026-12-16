@@ -577,18 +577,6 @@ pub(super) fn execute_outbox_canvas_or_md(
         let sanitized_canvas = canvas::sanitize_canvas_markdown(&raw_md);
         match api.canvases_create(bot_token, &title, &sanitized_canvas.markdown) {
             Ok(created) => created,
-            Err(e) if e.is_canvas_unavailable() => {
-                log_daemon(
-                    paths,
-                    &format!(
-                        "canvases.create unavailable for {} ({e}); falling back to .md upload",
-                        item.id
-                    ),
-                );
-                return fallback_canvas_to_md_upload(
-                    state, home, paths, api, bot_token, item, &raw_md, &title, &teaser,
-                );
-            }
             Err(SlackApiError::RateLimited { retry_after_secs }) => {
                 log_daemon(
                     paths,
@@ -600,6 +588,32 @@ pub(super) fn execute_outbox_canvas_or_md(
                 return OutboxFlow::DeferBatch {
                     retry_after_secs: Some(retry_after_secs),
                 };
+            }
+            Err(e) if e.should_fallback_canvas_to_file() => {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "canvases.create failed for {} ({e}); gracefully falling back to file upload",
+                        item.id
+                    ),
+                );
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "slack") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Warn,
+                        "slack",
+                        "canvas_fallback_to_file",
+                    )
+                    .decision("fallback")
+                    .data(serde_json::json!({
+                        "item_id": item.id,
+                        "error": e.to_string(),
+                        "has_mermaid": sanitized_canvas.has_mermaid,
+                    }))
+                    .emit();
+                }
+                return fallback_canvas_to_md_upload(
+                    state, home, paths, api, bot_token, item, &raw_md, &title, &teaser,
+                );
             }
             Err(e) => {
                 log_daemon(paths, &format!("canvases.create {} failed: {e}", item.id));

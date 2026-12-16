@@ -52,6 +52,7 @@ pub struct DeliverArgs {
     pub teaser: Option<String>,
     pub title: Option<String>,
     pub preview: Option<PathBuf>,
+    pub as_file: bool,
     pub wait: bool,
     pub json: bool,
 }
@@ -119,12 +120,16 @@ pub fn run(args: DeliverArgs) -> Result<()> {
         outbox_root: files::outbox_dir(&target_home),
     };
 
+    let caps = DeliveryCapabilities {
+        can_canvas: !args.as_file,
+        can_upload_files: true,
+    };
     let plan = DeliveryPlanner::plan_file(
         &source_path,
         args.teaser.as_deref(),
         args.title.as_deref(),
         preview_path.as_deref(),
-        DeliveryCapabilities::default(),
+        caps,
         &SystemSvgRasterizer,
         &raster_out_dir,
     )?;
@@ -250,6 +255,12 @@ pub fn run(args: DeliverArgs) -> Result<()> {
             if is_svg_any_form(&filename) {
                 bail!("refusing to stage raw .svg/.svgz file into outbox");
             }
+            let snippet_type = source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.eq_ignore_ascii_case("txt"))
+                .map(|_| "text".to_string())
+                .or_else(|| Some("markdown".to_string()));
             let sanitized_md = sanitize_deliverable_text(&content);
             let sanitized_teaser = sanitize_deliverable_text(&teaser);
             let item = files::stage_outbox_bytes(
@@ -262,7 +273,7 @@ pub fn run(args: DeliverArgs) -> Result<()> {
                     title,
                     initial_comment: Some(sanitized_teaser.clone()),
                     teaser: Some(sanitized_teaser),
-                    snippet_type: Some("markdown".into()),
+                    snippet_type,
                     mode: OutboxDeliveryMode::FileUpload,
                     preview_rel_path: None,
                 },

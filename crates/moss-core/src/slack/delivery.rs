@@ -384,12 +384,21 @@ impl DeliveryPlanner {
                     );
                 }
                 let sanitized = sanitize_outbound(&raw);
+                let is_plain_text = lowercase_ext(path).as_deref() == Some("txt");
+                let effective_caps = if is_plain_text {
+                    DeliveryCapabilities {
+                        can_canvas: false,
+                        ..caps
+                    }
+                } else {
+                    caps
+                };
                 Ok(plan_long_markdown(
                     &sanitized,
                     title,
                     explicit_teaser,
                     Some(&filename),
-                    caps,
+                    effective_caps,
                 ))
             }
             DeliveryKind::InteractiveHtml => {
@@ -1049,6 +1058,24 @@ mod tests {
             file_md_plan,
             DeliveryPlan::CanvasWithMdFallback { .. }
         ));
+
+        // Plain `.txt` files must bypass Canvas and upload directly as files even when Canvas is enabled.
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, "Plain log dump\nLine 2\n").unwrap();
+        let file_txt_plan = DeliveryPlanner::plan_file(
+            &txt_path,
+            None,
+            None,
+            None,
+            full_caps,
+            &MockOkRasterizer,
+            &raster_dir,
+        )
+        .unwrap();
+        assert!(
+            matches!(file_txt_plan, DeliveryPlan::UploadMarkdown { ref filename, .. } if filename == "notes.txt"),
+            "expected .txt to upload directly as file, got {file_txt_plan:?}"
+        );
 
         let png_path = dir.path().join("chart.png");
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nDATA").unwrap();
