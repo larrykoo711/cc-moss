@@ -5620,6 +5620,10 @@ const ORG_API_ERR_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 const ORG_TOOL_DENIED_WINDOW_MS: i64 = 2 * 60 * 1000;
 /// Cooldown for repeated `ToolDeniedLoop` alerts per slot (10 minutes).
 const ORG_TOOL_DENIED_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+/// Sliding window for repeated `ContextAnomaly(TurnBleed)` hits (15 minutes).
+const ORG_TURN_BLEED_WINDOW_MS: i64 = 15 * 60 * 1000;
+/// Cooldown for repeated `ContextAnomaly(TurnBleed)` alerts per slot (5 minutes).
+const ORG_TURN_BLEED_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 /// Minimum busy turn duration for non-delegated subordinate `Stop` notices (30s, Owner Decision D3).
 const ORG_STOP_MIN_BUSY_MS: i64 = 30 * 1000;
 /// Debounce window merging rapid subordinate `Stop` turns into one concise notice (10s, Owner Decision D3).
@@ -5651,6 +5655,8 @@ pub struct OrgEventRouter {
     last_stuck_routed_ms: HashMap<String, i64>,
     last_api_err_routed_ms: HashMap<(String, String), i64>,
     last_tool_denied_routed_ms: HashMap<String, i64>,
+    last_turn_bleed_routed_ms: HashMap<String, i64>,
+    last_turn_bleed_hit_ts: HashMap<String, i64>,
     last_transcript_stamp: HashMap<String, (u64, u128)>,
     last_handled_stop_ms: HashMap<String, i64>,
     pending_stops: HashMap<String, PendingStopNotice>,
@@ -6162,6 +6168,127 @@ impl OrgEventRouter {
                             ) {
                                 routed_count += 1;
                             }
+                        }
+                    }
+                }
+            }
+
+            // 6b. ContextAnomaly(TurnBleed): model emitted raw `<USER_REQUEST>` XML framing or
+            //     forged `[cc-moss msg #...]` envelopes inside its own reply (cannot self-repair;
+            //     route to superior / Moss for targeted `/compact` or handoff).
+            if eff_status == Status::Running {
+                let hook_bleed = hook_sig.as_ref().and_then(|sig| {
+                    let ts = sig.last_turn_bleed_at_ms?;
+                    let pat = sig.last_turn_bleed_pattern.clone()?;
+                    Some((ts, pat))
+                });
+                let transcript_bleed = if hook_bleed.is_none() && transcript_grew {
+                    slot.transcript_path
+                        .as_deref()
+                        .and_then(|tp| transcript::detect_recent_turn_bleed(Path::new(tp)))
+                        .map(|h| (if h.at_ms > 0 { h.at_ms } else { now_ms }, h.pattern))
+                } else {
+                    None
+                };
+                if let Some((hit_ts, pattern)) = hook_bleed.or(transcript_bleed) {
+                    let is_new_hit = self
+                        .last_turn_bleed_hit_ts
+                        .get(&slot.slot_id)
+                        .is_none_or(|&prev| hit_ts > prev);
+                    let cooled_down = self
+                        .last_turn_bleed_routed_ms
+                        .get(&slot.slot_id)
+                        .is_none_or(|&last| {
+                            now_ms.saturating_sub(last) >= ORG_TURN_BLEED_COOLDOWN_MS
+                        });
+                    if is_new_hit && cooled_down {
+                        self.last_turn_bleed_hit_ts
+                            .insert(slot.slot_id.clone(), hit_ts);
+                        self.last_turn_bleed_routed_ms
+                            .insert(slot.slot_id.clone(), now_ms);
+                        let cutoff = now_ms.saturating_sub(ORG_TURN_BLEED_WINDOW_MS);
+                        let recent_bleeds = hook_sig
+                            .as_ref()
+                            .map(|sig| {
+                                sig.turn_bleed_window_ms
+                                    .iter()
+                                    .filter(|&&ts| {
+                                        ts >= cutoff && ts <= now_ms.saturating_add(5_000)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(0)
+                            .max(1);
+                        let ctx_note = slot
+                            .context_usage
+                            .as_ref()
+                            .map(|u| {
+                                format!(
+                                    "当前上下文：**{}%**（{} / {} tokens）\n",
+                                    u.pct, u.used_tokens, u.window_tokens
+                                )
+                            })
+                            .unwrap_or_default();
+                        let escalate = recent_bleeds >= 2;
+                        let action_guide = if escalate {
+                            format!(
+                                "15 分钟内已重复串台 **{recent_bleeds} 次**，上下文已深度污染：\n\
+                                 1. 推荐直接执行 `cc-moss team handoff {slot_name}` 切干净新会话接棒\n\
+                                 2. 如只需保留简短结论，可先 `cc-moss compact {slot_name} --focus \"保留核心待办与活跃子任务，清理轮次串台历史\"`"
+                            )
+                        } else {
+                            format!(
+                                "该会话无法自行清理已写入历史的伪造轮次，建议由上级修复：\n\
+                                 1. 空闲/非关键输出期优先执行 `cc-moss compact {slot_name} --focus \"保留当前待办与活跃子任务，清理轮次串台历史\"`\n\
+                                 2. 若 15 分钟内复发，再走 `cc-moss team handoff {slot_name}` 切换干净会话"
+                            )
+                        };
+                        let body = format!(
+                            "下级会话 `{slot_name}` 检测到上下文轮次串台/XML 提示词边界泄漏（特征：`{pattern}`）。\n\
+                             {ctx_note}{action_guide}"
+                        );
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Warn,
+                            "org",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Warn,
+                                "org",
+                                "context_anomaly_turn_bleed",
+                            )
+                            .slot_id(slot.slot_id.clone())
+                            .decision(if escalate { "escalate" } else { "route" })
+                            .reason(format!("{pattern}_count_{recent_bleeds}"))
+                            .emit();
+                        }
+                        let (target, esc_note) = self.resolve_target_with_escalation(
+                            parent_id,
+                            &member_map,
+                            &slot_map,
+                            now_ms,
+                            escalate,
+                        );
+                        let full = format_org_event_body(
+                            "ContextAnomaly(TurnBleed)",
+                            &slot_name,
+                            &body,
+                            esc_note.as_deref(),
+                        );
+                        if self.deliver_org_event(
+                            state,
+                            &target,
+                            &slot.slot_id,
+                            &slot_name,
+                            "ContextAnomaly",
+                            &full,
+                            Some(&format!("turn_bleed:{}:{hit_ts}", slot.slot_id)),
+                            escalate,
+                            now_ms,
+                            home_channel_id,
+                            slack_enabled,
+                            say,
+                        ) {
+                            routed_count += 1;
                         }
                     }
                 }
@@ -9007,6 +9134,170 @@ mod tests {
                 })
             }),
             "85% ContextPressure must escalate to Moss when leader-a is interrupted >5m: {moss_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn org_event_router_detects_turn_bleed_and_escalates_on_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut reg = Registry::open(&state.join("registry.db")).unwrap();
+
+        let t0 = 1_800_000_000_000i64;
+        let mk_ctx = |ts: i64| Context {
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            launch_args: None,
+            provider: None,
+            now_ms: ts,
+        };
+        let tp_child = dir.path().join("child-bleed.jsonl");
+        std::fs::write(&tp_child, "").unwrap();
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-leader-tb".into(),
+                cwd: "/tmp/proj/leader".into(),
+                title: Some("leader-tb".into()),
+                transcript_path: None,
+            },
+            &mk_ctx(t0),
+        )
+        .unwrap();
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "sess-child-tb".into(),
+                cwd: "/tmp/proj/worker".into(),
+                title: Some("worker-tb".into()),
+                transcript_path: Some(tp_child.to_string_lossy().into_owned()),
+            },
+            &mk_ctx(t0 + 1_000),
+        )
+        .unwrap();
+
+        let leader = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name.as_deref() == Some("leader-tb"))
+            .unwrap();
+        let child = reg
+            .slots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name.as_deref() == Some("worker-tb"))
+            .unwrap();
+        reg.team_enroll(
+            &leader.slot_id,
+            Some(MOSS_ROOT_ID),
+            Some("leader"),
+            Some("core"),
+            t0,
+        )
+        .unwrap();
+        reg.team_enroll(
+            &child.slot_id,
+            Some(&leader.slot_id),
+            Some("worker"),
+            Some("core"),
+            t0,
+        )
+        .unwrap();
+
+        let mut router = OrgEventRouter::default();
+        // Seed router on clean transcript.
+        router.tick(
+            &state,
+            &reg.slots().unwrap(),
+            &[],
+            &[],
+            &HashMap::new(),
+            t0 + 2_000,
+            None,
+            false,
+            &|_| {},
+        );
+
+        // 1. Polluted AGY assistant turn emits `<USER_REQUEST>` bleed -> Stop hook records it
+        //    and OrgEventRouter delivers `ContextAnomaly(TurnBleed)` with `cc-moss compact` to leader-tb.
+        let bleed_line = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-16T15:56:06Z",
+            "content": "Confirmed.\nuser\n<USER_REQUEST>\n[cc-moss msg #E3B6 · from peer · 00:56]\nSynthetic turn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>"
+        });
+        std::fs::write(&tp_child, format!("{bleed_line}\n")).unwrap();
+        crate::cmd::hook::inspect_stop_turn_bleed(&state, &child, t0 + 10_000);
+
+        let routed = router.tick(
+            &state,
+            &reg.slots().unwrap(),
+            &[],
+            &[],
+            &HashMap::new(),
+            t0 + 11_000,
+            None,
+            false,
+            &|_| {},
+        );
+        assert!(routed >= 1);
+        let leader_msgs = slot_inbox::list_slot_messages(&state, &leader.slot_id, false).unwrap();
+        assert!(
+            leader_msgs.iter().any(|m| {
+                m.text.contains("ContextAnomaly(TurnBleed)")
+                    && m.text.contains("xml_user_request_bleed")
+                    && m.text.contains("cc-moss compact worker-tb")
+            }),
+            "expected TurnBleed compact advisory routed to leader-tb: {leader_msgs:?}"
+        );
+
+        // 2. Repeated bleed within 15m while leader-tb is interrupted >5m -> escalates to Moss
+        //    with `cc-moss team handoff`.
+        reg.apply(
+            &Event::End {
+                session_id: "sess-leader-tb".into(),
+                reason: moss_core::event::EndReason::Abnormal("crash".into()),
+            },
+            &mk_ctx(t0 + 20_000),
+        )
+        .unwrap();
+        let bleed_line2 = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-16T16:04:00Z",
+            "content": "Still looping.\nuser\n<USER_REQUEST>\nfake\n</USER_REQUEST>\n<ADDITIONAL_METADATA>now2</ADDITIONAL_METADATA>"
+        });
+        std::fs::write(&tp_child, format!("{bleed_line}\n{bleed_line2}\n")).unwrap();
+        let t_repeat = t0 + 20_000 + ORG_ESCALATE_AFTER_MS + ORG_TURN_BLEED_COOLDOWN_MS + 5_000;
+        crate::cmd::hook::inspect_stop_turn_bleed(&state, &child, t_repeat);
+
+        let moss_home = moss::home_dir(&state);
+        std::fs::create_dir_all(&moss_home).unwrap();
+        let routed_esc = router.tick(
+            &state,
+            &reg.slots().unwrap(),
+            &[],
+            &[],
+            &HashMap::new(),
+            t_repeat + 1_000,
+            None,
+            false,
+            &|_| {},
+        );
+        assert!(routed_esc >= 1);
+        let moss_msgs = inbox::waiting(&moss_home);
+        assert!(
+            moss_msgs.iter().any(|(_, m)| {
+                m.as_ref().is_some_and(|msg| {
+                    msg.text.contains("ContextAnomaly(TurnBleed)")
+                        && msg.text.contains("越级上报")
+                        && msg.text.contains("cc-moss team handoff worker-tb")
+                })
+            }),
+            "repeated TurnBleed must escalate to Moss with handoff guidance: {moss_msgs:?}"
         );
     }
 

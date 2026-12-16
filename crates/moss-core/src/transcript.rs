@@ -1136,6 +1136,196 @@ pub fn detect_recent_api_or_auth_error(transcript_path: &Path) -> Option<Transcr
     }
 }
 
+/// Detected turn-boundary hallucination / raw prompt-framing XML leak emitted by
+/// the model inside its own assistant response (e.g. role separator + `<USER_REQUEST>`
+/// or forged inbound `[cc-moss msg #...]` envelope after long context accumulation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnBleedHit {
+    pub pattern: String,
+    pub snippet: String,
+    pub at_ms: i64,
+}
+
+enum TailTurnBleedScan {
+    Hit(TurnBleedHit),
+    Clean,
+}
+
+/// Strip fenced code blocks (`` ``` `` / `~~~`) and inline backtick spans from `text`
+/// so normal code/docs discussions of prompt tags never false-positive as turn bleed.
+fn strip_code_spans_for_bleed_scan(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fch, flen)) = in_fence {
+            let count = trimmed.chars().take_while(|&c| c == fch).count();
+            if count >= flen && trimmed[count..].trim().is_empty() {
+                in_fence = None;
+            }
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fch = trimmed.chars().next().unwrap();
+            let flen = trimmed.chars().take_while(|&c| c == fch).count();
+            in_fence = Some((fch, flen));
+            out.push('\n');
+            continue;
+        }
+        // Strip single-line inline backtick spans (`...`) so discussing `<USER_REQUEST>`
+        // inside backticks does not trigger false positives.
+        let mut in_inline = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_inline = !in_inline;
+                continue;
+            }
+            if !in_inline {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Inspect assistant prose (outside fenced code blocks and inline backticks) for
+/// high-confidence turn-boundary bleed / raw XML prompt-framing leakage.
+pub fn detect_turn_bleed_in_text(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        return None;
+    }
+    let prose = strip_code_spans_for_bleed_scan(text);
+
+    // 1. Model self-continued a synthetic user turn with raw `<USER_REQUEST>` XML framing.
+    if prose.contains("<USER_REQUEST>")
+        && (prose.contains("</USER_REQUEST>")
+            || prose.contains("<ADDITIONAL_METADATA>")
+            || prose.contains("\nuser\n<USER_REQUEST>")
+            || prose.contains("\r\nuser\r\n<USER_REQUEST>"))
+    {
+        return Some("xml_user_request_bleed");
+    }
+
+    // 2. Model fabricated an inbound `[cc-moss msg #...]` or `[cc-moss hook #...]` envelope line.
+    for line in prose.lines() {
+        let t = line.trim();
+        if (t.starts_with("[cc-moss msg #") || t.starts_with("[cc-moss hook #"))
+            && t.contains(" · ")
+            && t.ends_with(']')
+        {
+            return Some("forged_cc_moss_envelope");
+        }
+    }
+
+    // 3. Raw leaked tool-call XML framing or chat-template special tokens outside code blocks.
+    if (prose.contains("<function_calls>") && prose.contains("<invoke "))
+        || prose.contains("<|im_start|>user")
+        || prose.contains("<|eot_id|>")
+        || prose.contains("<|start_header_id|>user<|end_header_id|>")
+    {
+        return Some("raw_tool_xml_leak");
+    }
+
+    None
+}
+
+/// Inspect the MOST RECENT completed assistant message in the tail (last 128 KiB)
+/// of a Claude Code or Antigravity transcript for turn-boundary bleed / XML framing leak.
+/// Returns `None` once a newer clean assistant response appears.
+pub fn detect_recent_turn_bleed(transcript_path: &Path) -> Option<TurnBleedHit> {
+    let mut file = File::open(transcript_path).ok()?;
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    if size == 0 {
+        return None;
+    }
+    let fallback_at_ms = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    match scan_back_at(&mut file, 0, size, CONTEXT_USAGE_BUDGET, |line, _| {
+        scan_turn_bleed_line(line, fallback_at_ms)
+    })
+    .ok()
+    .flatten()?
+    {
+        TailTurnBleedScan::Hit(hit) => Some(hit),
+        TailTurnBleedScan::Clean => None,
+    }
+}
+
+fn scan_turn_bleed_line(line: &[u8], fallback_at_ms: i64) -> Option<TailTurnBleedScan> {
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let rec_type = v.get("type").and_then(|t| t.as_str())?;
+    match rec_type {
+        "assistant" => {
+            if !trusted_assistant(&v) {
+                return None;
+            }
+            let text = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(extract_all_text_blocks)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            if let Some(pattern) = detect_turn_bleed_in_text(&text) {
+                return Some(TailTurnBleedScan::Hit(TurnBleedHit {
+                    pattern: pattern.to_string(),
+                    snippet: sanitize_error_summary(&text),
+                    at_ms: parse_line_timestamp_ms(&v).unwrap_or(fallback_at_ms),
+                }));
+            }
+            Some(TailTurnBleedScan::Clean)
+        }
+        "PLANNER_RESPONSE" => {
+            if v.get("status").and_then(|s| s.as_str()) != Some("DONE") {
+                return None;
+            }
+            let text = v.get("content").and_then(agy_content_text)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            if let Some(pattern) = detect_turn_bleed_in_text(&text) {
+                return Some(TailTurnBleedScan::Hit(TurnBleedHit {
+                    pattern: pattern.to_string(),
+                    snippet: sanitize_error_summary(&text),
+                    at_ms: agy_timestamp_ms(&v).unwrap_or(fallback_at_ms),
+                }));
+            }
+            Some(TailTurnBleedScan::Clean)
+        }
+        _ => None,
+    }
+}
+
+fn extract_all_text_blocks(content: &serde_json::Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    let arr = content.as_array()?;
+    let mut joined = String::new();
+    for item in arr {
+        if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+            if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(t);
+            }
+        }
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
 fn scan_error_line(line: &[u8], fallback_at_ms: i64) -> Option<TailErrorScan> {
     let v: serde_json::Value = serde_json::from_slice(line).ok()?;
     let rec_type = v.get("type").and_then(|t| t.as_str())?;
@@ -1521,5 +1711,68 @@ mod agy_turn_and_activity_tests {
         );
         std::fs::write(&tp, recovered).unwrap();
         assert_eq!(detect_recent_api_or_auth_error(&tp), None);
+    }
+
+    #[test]
+    fn detect_recent_turn_bleed_catches_xml_and_forged_envelopes_without_code_block_false_positives(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let tp = dir.path().join("agy-transcript.jsonl");
+
+        // 1. Exact long-context AGY turn-boundary bleed (`user\n<USER_REQUEST>...</USER_REQUEST>`).
+        let bleed_line = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-16T15:56:06Z",
+            "content": "Confirmed ready.\nuser\n<USER_REQUEST>\n[cc-moss msg #E3B6 · from peer-a (subordinate) · 00:56]\nSynthetic turn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-17T00:56:58+09:00.\n</ADDITIONAL_METADATA>"
+        });
+        std::fs::write(&tp, format!("{bleed_line}\n")).unwrap();
+        let hit = detect_recent_turn_bleed(&tp).expect("must detect xml_user_request_bleed");
+        assert_eq!(hit.pattern, "xml_user_request_bleed");
+        assert!(hit.at_ms > 0);
+
+        // 2. Forged inbound envelope line emitted by model without XML wrapper.
+        assert_eq!(
+            detect_turn_bleed_in_text(
+                "Done.\n[cc-moss msg #ABCD · from worker-1 (subordinate) · 01:02]\nFake body"
+            ),
+            Some("forged_cc_moss_envelope")
+        );
+
+        // 3. Raw tool XML / chat template token leak outside code fences.
+        assert_eq!(
+            detect_turn_bleed_in_text("Running now <function_calls><invoke name=\"Bash\">"),
+            Some("raw_tool_xml_leak")
+        );
+        assert_eq!(
+            detect_turn_bleed_in_text("Done<|im_start|>user\nnext prompt"),
+            Some("raw_tool_xml_leak")
+        );
+
+        // 4. Negative cases: XML / prompt tags inside fenced code blocks or inline backticks NEVER trigger.
+        let code_discussion = "\
+Root cause analysis:
+```xml
+user
+<USER_REQUEST>
+[cc-moss msg #E3B6 · from worker (subordinate) · 00:56]
+</USER_REQUEST>
+<ADDITIONAL_METADATA>ts</ADDITIONAL_METADATA>
+```
+Inline mention of `<USER_REQUEST>` and `</USER_REQUEST>` with `<ADDITIONAL_METADATA>` is safe.
+";
+        assert_eq!(detect_turn_bleed_in_text(code_discussion), None);
+
+        // 5. Recovery: once a newer clean assistant response is recorded, tail scan clears cleanly.
+        let mut recovered = std::fs::read_to_string(&tp).unwrap();
+        let clean_line = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-16T15:59:00Z",
+            "content": "Compacted and recovered cleanly."
+        });
+        recovered.push_str(&format!("{clean_line}\n"));
+        std::fs::write(&tp, recovered).unwrap();
+        assert_eq!(detect_recent_turn_bleed(&tp), None);
     }
 }

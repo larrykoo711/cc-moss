@@ -34,9 +34,11 @@ const HOOK_SIGNALS_DIR: &str = "hook-signals";
 const HOOK_SIGNAL_MAX_BYTES: usize = 32 * 1024;
 const TOOL_DENIAL_RING_MAX: usize = 16;
 const TOOL_DENIAL_RETENTION_MS: i64 = 10 * 60 * 1000;
+const TURN_BLEED_RETENTION_MS: i64 = 15 * 60 * 1000;
 
 /// Lightweight per-slot hook telemetry stored at `<state>/daemon/hook-signals/<slot_id>.json`
-/// so the daemon's `OrgEventRouter` detects `ToolDeniedLoop` (>=3 denials in 2m) and
+/// so the daemon's `OrgEventRouter` detects `ToolDeniedLoop` (>=3 denials in 2m),
+/// `ContextAnomaly(TurnBleed)` (XML prompt-framing / forged envelope leaks at Stop), and
 /// substantive `Stop` turns (busy duration >= 30s, Owner Decision D3) without bloating SQLite.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HookSignalState {
@@ -50,6 +52,12 @@ pub(crate) struct HookSignalState {
     pub last_stop_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stop_busy_duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_bleed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_bleed_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_bleed_window_ms: Vec<i64>,
 }
 
 fn hook_signal_path(state_dir: &Path, slot_id: &str) -> Option<PathBuf> {
@@ -113,6 +121,44 @@ pub(crate) fn record_stop_signal(state_dir: &Path, slot_id: &str, now_ms: i64) {
         sig.last_stop_busy_duration_ms = dur;
         sig.last_busy_started_at_ms = None;
     });
+}
+
+/// Inspect the tail of a slot's transcript right when its `Stop` hook fires to catch
+/// long-context turn-boundary bleed (raw `<USER_REQUEST>` XML framing or forged
+/// `[cc-moss msg #...]` envelopes emitted inside model prose) within 1 second of turn end.
+pub(crate) fn inspect_stop_turn_bleed(state_dir: &Path, slot: &Slot, now_ms: i64) {
+    let Some(tp) = slot.transcript_path.as_deref() else {
+        return;
+    };
+    let Some(hit) = moss_core::transcript::detect_recent_turn_bleed(Path::new(tp)) else {
+        return;
+    };
+    let hit_ts = if hit.at_ms > 0 { hit.at_ms } else { now_ms };
+    mutate_hook_signal(state_dir, &slot.slot_id, |sig| {
+        if sig.last_turn_bleed_at_ms == Some(hit_ts) {
+            return;
+        }
+        sig.last_turn_bleed_at_ms = Some(hit_ts);
+        sig.last_turn_bleed_pattern = Some(hit.pattern.clone());
+        let cutoff = now_ms.saturating_sub(TURN_BLEED_RETENTION_MS);
+        sig.turn_bleed_window_ms.retain(|&ts| ts >= cutoff);
+        sig.turn_bleed_window_ms.push(now_ms);
+        if sig.turn_bleed_window_ms.len() > TOOL_DENIAL_RING_MAX {
+            let drain = sig.turn_bleed_window_ms.len() - TOOL_DENIAL_RING_MAX;
+            sig.turn_bleed_window_ms.drain(0..drain);
+        }
+    });
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Warn, "org") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Warn,
+            "org",
+            "stop_hook_turn_bleed_detected",
+        )
+        .slot_id(slot.slot_id.clone())
+        .decision("flag")
+        .reason(hit.pattern)
+        .emit();
+    }
 }
 
 pub(crate) fn record_tool_denial(
@@ -438,8 +484,10 @@ fn handle_agy_inner(kind: HookKind) -> Result<Option<String>> {
         let session_id = parsed.session_id();
         if let Some(slot) = registry.slot_for_event(session_id, &ctx)? {
             if kind == HookKind::Stop {
-                record_stop_signal(&store_dir::state_dir(), &slot.slot_id, ctx.now_ms);
+                let state = store_dir::state_dir();
+                record_stop_signal(&state, &slot.slot_id, ctx.now_ms);
                 refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+                inspect_stop_turn_bleed(&state, &slot, ctx.now_ms);
             } else if matches!(kind, HookKind::SessionEnd | HookKind::Notification) {
                 refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
             }
@@ -878,6 +926,7 @@ fn handle(event: &str) -> Result<()> {
             if let Ok(Some(slot)) = registry.slot_for_event(session_id, &ctx) {
                 record_stop_signal(&state, &slot.slot_id, ctx.now_ms);
                 refresh_slot_context_usage(&registry, &slot, None, ctx.now_ms);
+                inspect_stop_turn_bleed(&state, &slot, ctx.now_ms);
             }
         }
         Event::Attention { session_id, .. } => {

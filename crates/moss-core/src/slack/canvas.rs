@@ -75,8 +75,15 @@ pub fn sanitize_canvas_markdown(raw: &str) -> CanvasSanitized {
             let lang = info.split_whitespace().next().unwrap_or("");
             if lang.eq_ignore_ascii_case("mermaid") {
                 has_mermaid = true;
+                // Slack `canvases.create` rejects unknown `mermaid` fence info strings with
+                // `canvas_creation_failed`; strip the language tag in the Canvas copy so the
+                // document still renders natively as a clean Canvas code block.
+                let indent_len = line.len() - line.trim_start().len();
+                let marker = ch.to_string().repeat(len);
+                out.push(format!("{}{marker}", &line[..indent_len]));
+            } else {
+                out.push(line.to_string());
             }
-            out.push(line.to_string());
             i += 1;
             continue;
         }
@@ -595,7 +602,12 @@ mod tests {
         assert!(res
             .markdown
             .contains("> - Quote list inside fence stays untouched"));
-        assert!(res.markdown.contains("```mermaid\ngraph TD"));
+        assert!(
+            res.markdown.contains("```\ngraph TD"),
+            "mermaid fence language tag must be stripped for Slack Canvas compatibility:\n{}",
+            res.markdown
+        );
+        assert!(!res.markdown.contains("```mermaid"));
         assert!(!res.markdown.contains("```text"));
         assert!(res.markdown.contains("| svc-99 | ok | v1 |"));
     }
