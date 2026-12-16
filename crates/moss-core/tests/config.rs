@@ -126,6 +126,7 @@ mod setting {
                 "moss.model",
                 "host.prevent_sleep",
                 "host.auto_restore_on_boot",
+                "host.auto_restore_on_tmux_loss",
                 "host.auto_restore_limit",
                 "sessions.default_agent",
                 "sessions.default_effort",
@@ -751,6 +752,7 @@ mod setting {
             HostConfig {
                 prevent_sleep: true,
                 auto_restore_on_boot: false,
+                auto_restore_on_tmux_loss: false,
                 auto_restore_limit: 4,
             }
         );

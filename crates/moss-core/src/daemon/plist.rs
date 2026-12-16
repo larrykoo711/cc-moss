@@ -15,7 +15,7 @@ pub struct Agent {
 }
 
 /// Seconds launchd waits before starting the daemon again after it exits.
-pub const THROTTLE_SECONDS: u32 = 30;
+pub const THROTTLE_SECONDS: u32 = 5;
 
 /// The plist text: started at login, kept alive, throttled, normal priority
 /// (`Background` would slow Moss and every program it starts).
@@ -122,7 +122,7 @@ mod tests {
             "<string>/opt/homebrew/bin/cc-moss</string>\n        <string>daemon</string>\n        <string>run</string>",
             "<key>RunAtLoad</key>\n    <true/>",
             "<key>KeepAlive</key>\n    <true/>",
-            "<key>ThrottleInterval</key>\n    <integer>30</integer>",
+            "<key>ThrottleInterval</key>\n    <integer>5</integer>",
             "<key>ProcessType</key>\n    <string>Standard</string>",
             "<key>StandardOutPath</key>\n    <string>/s/daemon/stdout.log</string>",
             "<key>StandardErrorPath</key>\n    <string>/s/daemon/stderr.log</string>",

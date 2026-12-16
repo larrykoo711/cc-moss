@@ -67,6 +67,14 @@ pub const MAX_ONCE_CRON_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const MAX_ACTIVE_ONCE_CRONS: usize = 5;
 /// Subdirectory under `<moss_home>/` holding isolated Cron definitions.
 pub const CRON_DIR: &str = "cron";
+/// Subdirectory under `<moss_home>/cron/` holding per-job micro-state cursor JSON files.
+pub const CRON_STATE_DIR: &str = "state";
+/// JSON schema version for [`CronJobState`] files under `<moss_home>/cron/state/<job_id>.json`.
+pub const CRON_STATE_SCHEMA: u32 = 1;
+/// Maximum allowed serialized size for a [`CronJobState`] file (8 KiB).
+pub const CRON_STATE_MAX_BYTES: usize = 8 * 1024;
+/// Maximum lookback window (24 hours = 1,440 minutes) for [`CronCatchUpPolicy::RunOnce`].
+pub const CRON_CATCH_UP_MAX_LOOKBACK_MINS: i64 = 1_440;
 /// Relative path to Cron job definitions under `<moss_home>/`.
 pub const CRON_JOBS_REL: &str = "cron/jobs.json";
 /// JSON schema version for [`CronStore`] files.
@@ -1069,6 +1077,49 @@ impl CronDateTime {
             dow: tm.tm_wday.clamp(0, 6) as u8,
         }
     }
+
+    /// Convert a minute epoch slot (`floor(unix_ms / 60_000)`) into local wall-clock [`CronDateTime`].
+    pub fn from_local_minute_slot(slot: i64) -> Self {
+        Self::from_local_unix_ms(slot.saturating_mul(60_000))
+    }
+
+    /// Step backward by `delta_minutes` (up to 1,440 minutes) on synthetic [`CronDateTime`] values.
+    fn sub_minutes(self, delta_minutes: u32) -> Self {
+        let total_mins = i32::from(self.hour) * 60 + i32::from(self.minute);
+        let shifted = total_mins - (delta_minutes as i32);
+        if shifted >= 0 {
+            return Self {
+                minute: (shifted % 60) as u8,
+                hour: (shifted / 60) as u8,
+                ..self
+            };
+        }
+        let days_back = ((-shifted - 1) / 1_440) + 1;
+        let day_mins = shifted + days_back * 1_440;
+        let dow = ((i32::from(self.dow) - (days_back % 7) + 7) % 7) as u8;
+        let mut dom = i32::from(self.dom) - days_back;
+        let mut month = self.month;
+        while dom < 1 {
+            month = if month == 1 { 12 } else { month - 1 };
+            dom += i32::from(days_in_month_non_leap(month));
+        }
+        Self {
+            minute: (day_mins % 60) as u8,
+            hour: (day_mins / 60) as u8,
+            dom: dom.clamp(1, 31) as u8,
+            month,
+            dow,
+        }
+    }
+}
+
+fn days_in_month_non_leap(month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28,
+        _ => 31,
+    }
 }
 
 /// Canonical per-minute epoch slot (`floor(now_ms / 60_000)`) for exact once-per-minute Cron dedup.
@@ -1340,6 +1391,102 @@ pub enum CronMode {
     NoAgent { command: Vec<String> },
 }
 
+/// Low-cost OS-native execution strategy for an agent-backed [`CronJob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronExecution {
+    /// Default when `execution: None` on legacy `jobs.json` — preserves existing behavior.
+    LegacySession,
+    /// One-shot headless local CLI `-p` turn with `lightContext` and zero chat history.
+    Isolated,
+    /// 0-token `preflight_cmd` first; only escalates changed/failing output to an `Isolated` turn.
+    TwoStage,
+    /// Dedicated warm `moss-cron-worker` session that auto-resets clean every N runs.
+    RollingWorker,
+}
+
+impl CronExecution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacySession => "legacy_session",
+            Self::Isolated => "isolated",
+            Self::TwoStage => "two_stage",
+            Self::RollingWorker => "rolling_worker",
+        }
+    }
+}
+
+/// Outbound delivery routing for non-silent [`CronJob`] results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronDelivery {
+    /// Default: deliver non-silent results via Slack.
+    Slack,
+    /// Append concise timestamped digest to `<moss_home>/brain/daily/YYYY-MM-DD.md`.
+    Brain,
+    /// Wake Moss OwnerMain only when non-silent.
+    EscalateMoss,
+}
+
+impl CronDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slack => "slack",
+            Self::Brain => "brain",
+            Self::EscalateMoss => "escalate_moss",
+        }
+    }
+}
+
+/// Routing policy when a [`CronJob`] execution fails or times out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronFailureDelivery {
+    /// Default: log locally only, never spam channels.
+    Local,
+    /// Notify Owner DM on failure.
+    OwnerDm,
+    /// Notify the job's target channel on failure.
+    Channel,
+}
+
+impl CronFailureDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::OwnerDm => "owner_dm",
+            Self::Channel => "channel",
+        }
+    }
+}
+
+/// Catch-up behavior when one or more scheduled recurring ticks were missed while asleep/offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronCatchUpPolicy {
+    /// Default: skip missed ticks and wait for the next scheduled fire time.
+    Skip,
+    /// Fire at most once if >=1 scheduled tick was missed between `last_run_slot + 1`
+    /// and `minute_slot` (capped to 24h = 1,440 minutes lookback).
+    RunOnce,
+}
+
+impl CronCatchUpPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::RunOnce => "run_once",
+        }
+    }
+}
+
+/// Return `true` when `(hour, minute)` falls inside the `HH:MM-HH:MM` active window.
+/// Supports both daytime (`08:00-22:00`) and overnight (`22:00-06:00`) ranges;
+/// fails closed (`false`) on malformed windows or out-of-range times.
+pub fn is_within_active_hours(window: &str, hour: u8, minute: u8) -> bool {
+    QuietHours::parse(window).is_ok_and(|qh| qh.contains_hhmm(hour, minute))
+}
+
 /// Persisted Cron job entry in `<moss_home>/cron/jobs.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJob {
@@ -1373,6 +1520,39 @@ pub struct CronJob {
     /// Optional originating Slack thread timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_ts: Option<String>,
+    /// Optional OS-native execution strategy (`None` defaults to `LegacySession`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<CronExecution>,
+    /// Optional 0-token argv preflight probe for [`CronExecution::TwoStage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_cmd: Option<Vec<String>>,
+    /// Optional explicit model override for isolated / rolling worker turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort override for isolated / rolling worker turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Optional turn budget for isolated turns (default 8, clamped 1..=32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Optional wall-clock timeout in seconds (default 120, clamped 10..=600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Optional delivery target for non-silent output (`None` defaults to `Slack`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<CronDelivery>,
+    /// Optional delivery target when execution fails (`None` defaults to `Local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_delivery: Option<CronFailureDelivery>,
+    /// Optional local active window (`HH:MM-HH:MM`) outside which ticks are suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hours: Option<String>,
+    /// Optional missed-tick catch-up policy (`None` defaults to `Skip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CronCatchUpPolicy>,
+    /// Optional working directory for headless / preflight command execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1400,6 +1580,36 @@ impl CronJob {
         }
     }
 
+    /// Resolve the effective execution strategy (`LegacySession` when unset).
+    pub fn effective_execution(&self) -> CronExecution {
+        self.execution.unwrap_or(CronExecution::LegacySession)
+    }
+
+    /// Resolve the effective non-silent delivery routing (`Slack` when unset).
+    pub fn effective_delivery(&self) -> CronDelivery {
+        self.delivery.unwrap_or(CronDelivery::Slack)
+    }
+
+    /// Resolve the effective failure delivery routing (`Local` when unset).
+    pub fn effective_failure_delivery(&self) -> CronFailureDelivery {
+        self.failure_delivery.unwrap_or(CronFailureDelivery::Local)
+    }
+
+    /// Resolve the effective missed-tick catch-up policy (`Skip` when unset).
+    pub fn effective_catch_up(&self) -> CronCatchUpPolicy {
+        self.catch_up.unwrap_or(CronCatchUpPolicy::Skip)
+    }
+
+    /// Resolve the effective turn budget (default `8`, clamped `1..=32`).
+    pub fn effective_max_turns(&self) -> u32 {
+        self.max_turns.unwrap_or(8).clamp(1, 32)
+    }
+
+    /// Resolve the effective wall-clock timeout in seconds (default `120`, clamped `10..=600`).
+    pub fn effective_timeout_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(120).clamp(10, 600)
+    }
+
     /// Whether this job is a one-shot timer.
     pub fn is_once(&self) -> bool {
         matches!(self.trigger, Some(CronTrigger::Once { .. }))
@@ -1416,7 +1626,8 @@ impl CronJob {
         )
     }
 
-    /// Validate job ID, name, trigger (5-field Cron or Once timestamp), target, origin, and mode payload.
+    /// Validate job ID, name, trigger (5-field Cron or Once timestamp), target, origin,
+    /// execution metadata, and mode payload.
     pub fn validate(&self) -> Result<()> {
         validate_safe_id("cron job id", &self.id)?;
         let name = self.name.trim();
@@ -1451,6 +1662,49 @@ impl CronJob {
         }
         if let Some(ref ts) = self.origin_thread_ts {
             validate_thread_ts(ts.trim())?;
+        }
+        if let Some(ref window) = self.active_hours {
+            QuietHours::parse(window)
+                .with_context(|| format!("cron job `{}` invalid active_hours", self.id))?;
+        }
+        if let Some(ref cmd) = self.preflight_cmd {
+            if cmd.is_empty() {
+                bail!("cron job `{}` preflight_cmd cannot be empty", self.id);
+            }
+            let bin = &cmd[0];
+            if bin.trim().is_empty() || bin.chars().any(char::is_control) {
+                bail!("cron job `{}` has invalid preflight executable", self.id);
+            }
+            if cmd.iter().any(|arg| arg.contains('\0')) {
+                bail!(
+                    "cron job `{}` preflight_cmd argument contains NUL byte",
+                    self.id
+                );
+            }
+        }
+        if let Some(ref model) = self.model {
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || trimmed.starts_with('-')
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                bail!("cron job `{}` has invalid model `{model}`", self.id);
+            }
+        }
+        if let Some(ref effort) = self.effort {
+            let trimmed = effort.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 32
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                bail!("cron job `{}` has invalid effort `{effort}`", self.id);
+            }
+        }
+        if let Some(ref wd) = self.workdir {
+            if wd.trim().is_empty() || wd.chars().any(char::is_control) {
+                bail!("cron job `{}` has invalid workdir `{wd}`", self.id);
+            }
         }
         match &self.mode {
             CronMode::Agent { prompt } => {
@@ -1557,12 +1811,17 @@ impl CronStore {
     }
 
     /// Return every enabled recurring job whose 5-field [`CronSchedule`] matches `now_dt`
-    /// and that has NOT already executed in `minute_slot`.
+    /// and that has NOT already executed in `minute_slot` (respecting `active_hours`).
     pub fn due_jobs(jobs: &[CronJob], now_dt: CronDateTime, minute_slot: i64) -> Vec<&CronJob> {
         jobs.iter()
             .filter(|job| {
                 if !job.enabled || job.last_run_slot == Some(minute_slot) {
                     return false;
+                }
+                if let Some(ref window) = job.active_hours {
+                    if !is_within_active_hours(window, now_dt.hour, now_dt.minute) {
+                        return false;
+                    }
                 }
                 match job.effective_trigger() {
                     CronTrigger::Recurring { schedule } => CronSchedule::parse(&schedule)
@@ -1573,25 +1832,70 @@ impl CronStore {
             .collect()
     }
 
-    /// Return every enabled recurring OR one-shot job due at `(now_ms, now_dt, minute_slot)`.
+    /// Return every enabled recurring OR one-shot job due at `(now_ms, now_dt, minute_slot)`,
+    /// respecting per-job `active_hours` and [`CronCatchUpPolicy::RunOnce`] (capped to 24h).
     pub fn due_jobs_at(
         jobs: &[CronJob],
         now_ms: i64,
         now_dt: CronDateTime,
         minute_slot: i64,
     ) -> Vec<&CronJob> {
+        let use_real_local = CronDateTime::from_local_minute_slot(minute_slot) == now_dt;
         jobs.iter()
             .filter(|job| {
                 if !job.enabled {
                     return false;
+                }
+                if let Some(ref window) = job.active_hours {
+                    if !is_within_active_hours(window, now_dt.hour, now_dt.minute) {
+                        return false;
+                    }
                 }
                 match job.effective_trigger() {
                     CronTrigger::Recurring { schedule } => {
                         if job.last_run_slot == Some(minute_slot) {
                             return false;
                         }
-                        CronSchedule::parse(&schedule)
-                            .is_ok_and(|parsed| parsed.matches_datetime(now_dt))
+                        let Ok(parsed) = CronSchedule::parse(&schedule) else {
+                            return false;
+                        };
+                        if parsed.matches_datetime(now_dt) {
+                            return true;
+                        }
+                        if job.effective_catch_up() == CronCatchUpPolicy::RunOnce {
+                            if let Some(last_slot) = job.last_run_slot {
+                                if minute_slot > last_slot.saturating_add(1) {
+                                    let min_slot = last_slot
+                                        .max(
+                                            minute_slot
+                                                .saturating_sub(CRON_CATCH_UP_MAX_LOOKBACK_MINS),
+                                        )
+                                        .saturating_add(1);
+                                    for slot in (min_slot..minute_slot).rev() {
+                                        let slot_dt = if use_real_local {
+                                            CronDateTime::from_local_minute_slot(slot)
+                                        } else {
+                                            let delta = u32::try_from(minute_slot - slot)
+                                                .unwrap_or(CRON_CATCH_UP_MAX_LOOKBACK_MINS as u32);
+                                            now_dt.sub_minutes(delta)
+                                        };
+                                        if let Some(ref window) = job.active_hours {
+                                            if !is_within_active_hours(
+                                                window,
+                                                slot_dt.hour,
+                                                slot_dt.minute,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                        if parsed.matches_datetime(slot_dt) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        false
                     }
                     CronTrigger::Once {
                         run_at_ms,
@@ -1614,6 +1918,183 @@ impl CronStore {
             _ => true,
         });
         before - jobs.len()
+    }
+}
+
+// ---------------------------------------------------------------- Cron Micro-State Cursor Store
+
+fn default_cron_state_schema() -> u32 {
+    CRON_STATE_SCHEMA
+}
+
+fn default_empty_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// External bounded micro-state cursor persisted at `<moss_home>/cron/state/<job_id>.json`.
+///
+/// Lets stateless isolated or two-stage Cron turns persist small cursors (e.g. last processed
+/// ID, preflight content hash, run counters) without keeping a bloated chat history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobState {
+    #[serde(default = "default_cron_state_schema")]
+    pub schema: u32,
+    pub job_id: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preflight_hash: Option<String>,
+    #[serde(default = "default_empty_json_object")]
+    pub cursor: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl CronJobState {
+    /// Clean initial micro-state for `job_id` when no state file exists yet.
+    pub fn empty(job_id: impl Into<String>) -> Self {
+        Self {
+            schema: CRON_STATE_SCHEMA,
+            job_id: job_id.into(),
+            updated_at_ms: 0,
+            run_count: 0,
+            last_preflight_hash: None,
+            cursor: default_empty_json_object(),
+            notes: None,
+        }
+    }
+}
+
+/// Atomic, `0o600`, symlink-safe persistence for per-job Cron micro-state files at
+/// `<moss_home>/cron/state/<job_id>.json`.
+pub struct CronStateStore;
+
+impl CronStateStore {
+    /// `<moss_home>/cron/state/<job_id>.json` after strict `job_id` validation.
+    pub fn state_path(moss_home: &Path, job_id: &str) -> Result<PathBuf> {
+        let valid_id = validate_safe_id("cron job id", job_id)?;
+        Ok(moss_home
+            .join(CRON_DIR)
+            .join(CRON_STATE_DIR)
+            .join(format!("{valid_id}.json")))
+    }
+
+    /// Load `<moss_home>/cron/state/<job_id>.json` without following symlinks.
+    /// Returns an empty initial [`CronJobState`] (`run_count: 0`, `cursor: {}`) when absent.
+    pub fn load(moss_home: &Path, job_id: &str) -> Result<CronJobState> {
+        let valid_id = validate_safe_id("cron job id", job_id)?;
+        let Some(state_dir) = verify_existing_dir_chain(moss_home, &[CRON_DIR, CRON_STATE_DIR])?
+        else {
+            return Ok(CronJobState::empty(valid_id));
+        };
+        let path = state_dir.join(format!("{valid_id}.json"));
+        let Some(raw) = read_regular_no_follow(&path, CRON_STATE_MAX_BYTES)? else {
+            return Ok(CronJobState::empty(valid_id));
+        };
+        if raw.trim().is_empty() {
+            return Ok(CronJobState::empty(valid_id));
+        }
+        let parsed: CronJobState =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if parsed.schema != CRON_STATE_SCHEMA {
+            bail!(
+                "unsupported cron job state schema {} in {} (expected {CRON_STATE_SCHEMA})",
+                parsed.schema,
+                path.display()
+            );
+        }
+        if parsed.job_id != valid_id {
+            bail!(
+                "cron job state job_id mismatch in {} (expected `{valid_id}`, got `{}`)",
+                path.display(),
+                parsed.job_id
+            );
+        }
+        Ok(parsed)
+    }
+
+    /// Atomically persist [`CronJobState`] (`0o600`, `O_NOFOLLOW`, `fsync`, rename)
+    /// enforcing the [`CRON_STATE_MAX_BYTES`] (8 KiB) size cap.
+    pub fn save(moss_home: &Path, state: &CronJobState) -> Result<()> {
+        let valid_id = validate_safe_id("cron job id", &state.job_id)?;
+        let mut payload = state.clone();
+        payload.schema = CRON_STATE_SCHEMA;
+        let mut text =
+            serde_json::to_string_pretty(&payload).context("serialize cron job state JSON")?;
+        text.push('\n');
+        if text.len() > CRON_STATE_MAX_BYTES {
+            bail!(
+                "cron job state `{valid_id}` exceeds maximum size ({} > {CRON_STATE_MAX_BYTES} bytes)",
+                text.len()
+            );
+        }
+        let state_dir = ensure_real_dir_chain(moss_home, &[CRON_DIR, CRON_STATE_DIR])?;
+        let filename = format!("{valid_id}.json");
+        write_atomic_file_no_follow(&state_dir, &filename, text.as_bytes())
+    }
+
+    /// Delete `<moss_home>/cron/state/<job_id>.json` without following symlinks.
+    /// Succeeds as a no-op if the directory or state file does not exist.
+    pub fn delete(moss_home: &Path, job_id: &str) -> Result<()> {
+        let valid_id = validate_safe_id("cron job id", job_id)?;
+        let Some(state_dir) = verify_existing_dir_chain(moss_home, &[CRON_DIR, CRON_STATE_DIR])?
+        else {
+            return Ok(());
+        };
+        let target = state_dir.join(format!("{valid_id}.json"));
+        if !refuse_symlink_at(&target, false)? {
+            return Ok(());
+        }
+        match std::fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", target.display())),
+        }
+    }
+}
+
+/// Extract an optional `<cron_state>{...}</cron_state>` JSON object block from agent stdout.
+///
+/// Returns `(cleaned_human_output, Some(json_object))` when a valid JSON object block is
+/// present (preferring the last valid block if earlier prose mentions the tags), or
+/// `(raw.trim().to_string(), None)` when no valid JSON object block exists.
+pub fn extract_cron_state_block(raw: &str) -> (String, Option<serde_json::Value>) {
+    const OPEN_TAG: &str = "<cron_state>";
+    const CLOSE_TAG: &str = "</cron_state>";
+
+    let mut found: Option<(usize, usize, serde_json::Value)> = None;
+    let mut search_from = 0usize;
+    while let Some(rel_open) = raw[search_from..].find(OPEN_TAG) {
+        let open_start = search_from + rel_open;
+        let open_end = open_start + OPEN_TAG.len();
+        let Some(rel_close) = raw[open_end..].find(CLOSE_TAG) else {
+            break;
+        };
+        let close_start = open_end + rel_close;
+        let close_end = close_start + CLOSE_TAG.len();
+        let inner = raw[open_end..close_start].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(inner) {
+            if val.is_object() {
+                found = Some((open_start, close_end, val));
+            }
+        }
+        search_from = close_end;
+    }
+
+    if let Some((start, end, val)) = found {
+        let before = raw[..start].trim();
+        let after = raw[end..].trim();
+        let cleaned = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => before.to_string(),
+            (true, false) => after.to_string(),
+            (false, false) => format!("{before}\n{after}"),
+        };
+        (cleaned, Some(val))
+    } else {
+        (raw.trim().to_string(), None)
     }
 }
 
@@ -1892,6 +2373,17 @@ impl CronProposalStore {
                 target: Some(proposal.target.clone()),
                 origin_channel: proposal.origin_channel.clone(),
                 origin_thread_ts: proposal.origin_thread_ts.clone(),
+                execution: None,
+                preflight_cmd: None,
+                model: None,
+                effort: None,
+                max_turns: None,
+                timeout_secs: None,
+                delivery: None,
+                failure_delivery: None,
+                active_hours: None,
+                catch_up: None,
+                workdir: None,
             };
             job.validate()?;
             CronStore::mutate_locked(home, |jobs| {
@@ -3548,6 +4040,17 @@ mod tests {
             target: None,
             origin_channel: None,
             origin_thread_ts: None,
+            execution: None,
+            preflight_cmd: None,
+            model: None,
+            effort: None,
+            max_turns: None,
+            timeout_secs: None,
+            delivery: None,
+            failure_delivery: None,
+            active_hours: None,
+            catch_up: None,
+            workdir: None,
         };
         CronStore::save_atomic(&home, std::slice::from_ref(&job)).unwrap();
 
@@ -3966,6 +4469,17 @@ mod tests {
             }),
             origin_channel: Some("D0OWNER01".into()),
             origin_thread_ts: Some("1765000001.000100".into()),
+            execution: None,
+            preflight_cmd: None,
+            model: None,
+            effort: None,
+            max_turns: None,
+            timeout_secs: None,
+            delivery: None,
+            failure_delivery: None,
+            active_hours: None,
+            catch_up: None,
+            workdir: None,
         };
         once_job.validate().unwrap();
         let dt = CronDateTime::from_local_unix_ms(10_000);
@@ -4068,5 +4582,295 @@ mod tests {
             decide_cron_proposal(&state, &home, &prop2.id, false, "U0OWNER").unwrap();
         assert_eq!(rejected.status, CronProposalStatus::Rejected);
         assert!(maybe_job.is_none());
+    }
+
+    #[test]
+    fn cron_execution_schema_helpers_active_hours_and_catch_up() {
+        // 1. Legacy JSON without new fields uses safe defaults.
+        let legacy_json = r#"{
+            "id": "legacy-brief",
+            "name": "Morning brief",
+            "schedule": "0 9 * * *",
+            "enabled": true,
+            "mode": { "type": "agent", "prompt": "Summarize status" }
+        }"#;
+        let legacy: CronJob = serde_json::from_str(legacy_json).unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.effective_execution(), CronExecution::LegacySession);
+        assert_eq!(legacy.effective_delivery(), CronDelivery::Slack);
+        assert_eq!(
+            legacy.effective_failure_delivery(),
+            CronFailureDelivery::Local
+        );
+        assert_eq!(legacy.effective_catch_up(), CronCatchUpPolicy::Skip);
+        assert_eq!(legacy.effective_max_turns(), 8);
+        assert_eq!(legacy.effective_timeout_secs(), 120);
+
+        // 2. Full OS-native job serialization roundtrip + clamping helpers.
+        let mut rich = legacy.clone();
+        rich.id = "two-stage-watch".into();
+        rich.execution = Some(CronExecution::TwoStage);
+        rich.preflight_cmd = Some(vec!["git".into(), "status".into(), "--short".into()]);
+        rich.model = Some("claude-haiku-4-5".into());
+        rich.effort = Some("low".into());
+        rich.max_turns = Some(99);
+        rich.timeout_secs = Some(2);
+        rich.delivery = Some(CronDelivery::Brain);
+        rich.failure_delivery = Some(CronFailureDelivery::OwnerDm);
+        rich.active_hours = Some("08:00-22:00".into());
+        rich.catch_up = Some(CronCatchUpPolicy::RunOnce);
+        rich.workdir = Some("/tmp/repo".into());
+        rich.validate().unwrap();
+        assert_eq!(rich.effective_execution(), CronExecution::TwoStage);
+        assert_eq!(rich.effective_delivery(), CronDelivery::Brain);
+        assert_eq!(
+            rich.effective_failure_delivery(),
+            CronFailureDelivery::OwnerDm
+        );
+        assert_eq!(rich.effective_catch_up(), CronCatchUpPolicy::RunOnce);
+        assert_eq!(rich.effective_max_turns(), 32);
+        assert_eq!(rich.effective_timeout_secs(), 10);
+
+        rich.max_turns = Some(0);
+        rich.timeout_secs = Some(9_999);
+        assert_eq!(rich.effective_max_turns(), 1);
+        assert_eq!(rich.effective_timeout_secs(), 600);
+
+        let serialized = serde_json::to_string(&rich).unwrap();
+        assert!(serialized.contains(r#""execution":"two_stage""#));
+        assert!(serialized.contains(r#""delivery":"brain""#));
+        assert!(serialized.contains(r#""failure_delivery":"owner_dm""#));
+        assert!(serialized.contains(r#""catch_up":"run_once""#));
+        let roundtrip: CronJob = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, rich);
+
+        // Invalid active_hours or empty preflight_cmd fail validation.
+        let mut bad_window = rich.clone();
+        bad_window.active_hours = Some("08:00-08:00".into());
+        assert!(bad_window.validate().is_err());
+
+        let mut bad_cmd = rich.clone();
+        bad_cmd.preflight_cmd = Some(Vec::new());
+        assert!(bad_cmd.validate().is_err());
+
+        // 3. is_within_active_hours: daytime, overnight, and malformed inputs.
+        assert!(is_within_active_hours("08:00-22:00", 8, 0));
+        assert!(is_within_active_hours("08:00-22:00", 21, 59));
+        assert!(!is_within_active_hours("08:00-22:00", 22, 0));
+        assert!(!is_within_active_hours("08:00-22:00", 7, 59));
+
+        assert!(is_within_active_hours("22:00-06:00", 22, 0));
+        assert!(is_within_active_hours("22:00-06:00", 2, 30));
+        assert!(is_within_active_hours("22:00-06:00", 5, 59));
+        assert!(!is_within_active_hours("22:00-06:00", 6, 0));
+        assert!(!is_within_active_hours("22:00-06:00", 14, 0));
+
+        assert!(!is_within_active_hours("bad", 12, 0));
+        assert!(!is_within_active_hours("08:00-22:00", 24, 0));
+
+        // 4. due_jobs_at respects active_hours.
+        let mut daytime_job = legacy.clone();
+        daytime_job.schedule = "0 * * * *".into();
+        daytime_job.active_hours = Some("08:00-22:00".into());
+        let dt_inside = CronDateTime {
+            minute: 0,
+            hour: 10,
+            dom: 10,
+            month: 12,
+            dow: 4,
+        };
+        let dt_outside = CronDateTime {
+            minute: 0,
+            hour: 23,
+            dom: 10,
+            month: 12,
+            dow: 4,
+        };
+        assert_eq!(
+            CronStore::due_jobs_at(std::slice::from_ref(&daytime_job), 0, dt_inside, 5000).len(),
+            1
+        );
+        assert!(
+            CronStore::due_jobs_at(std::slice::from_ref(&daytime_job), 0, dt_outside, 5000)
+                .is_empty()
+        );
+
+        // 5. CronCatchUpPolicy::RunOnce catches missed ticks within 24h using real local slots.
+        let base_ms = 1_765_768_800_000i64;
+        let base_slot = minute_slot(base_ms);
+        let missed_slot = base_slot + 10;
+        let missed_dt = CronDateTime::from_local_minute_slot(missed_slot);
+        let wake_slot = missed_slot + 15;
+        let wake_ms = wake_slot * 60_000;
+        let wake_dt = CronDateTime::from_local_minute_slot(wake_slot);
+
+        let mut catchup_job = legacy.clone();
+        catchup_job.schedule = format!("{} {} * * *", missed_dt.minute, missed_dt.hour);
+        catchup_job.last_run_slot = Some(base_slot);
+
+        // Skip policy does not fire at wake_slot (15 minutes after scheduled minute).
+        catchup_job.catch_up = Some(CronCatchUpPolicy::Skip);
+        assert!(CronStore::due_jobs_at(
+            std::slice::from_ref(&catchup_job),
+            wake_ms,
+            wake_dt,
+            wake_slot,
+        )
+        .is_empty());
+
+        // RunOnce fires once when a scheduled tick was missed within 24h!
+        catchup_job.catch_up = Some(CronCatchUpPolicy::RunOnce);
+        assert_eq!(
+            CronStore::due_jobs_at(
+                std::slice::from_ref(&catchup_job),
+                wake_ms,
+                wake_dt,
+                wake_slot,
+            )
+            .len(),
+            1
+        );
+
+        // Once recorded at wake_slot, same slot does not double-fire.
+        catchup_job.last_run_slot = Some(wake_slot);
+        assert!(CronStore::due_jobs_at(
+            std::slice::from_ref(&catchup_job),
+            wake_ms,
+            wake_dt,
+            wake_slot,
+        )
+        .is_empty());
+
+        // Lookback cap: a tick missed > 24h (1,440 minutes) ago does NOT trigger catch-up.
+        let mut stale_job = legacy.clone();
+        stale_job.schedule = format!(
+            "{} {} {} {} *",
+            missed_dt.minute, missed_dt.hour, missed_dt.dom, missed_dt.month
+        );
+        stale_job.catch_up = Some(CronCatchUpPolicy::RunOnce);
+        stale_job.last_run_slot = Some(base_slot);
+        let way_later_slot = missed_slot + CRON_CATCH_UP_MAX_LOOKBACK_MINS + 30;
+        let way_later_ms = way_later_slot * 60_000;
+        let way_later_dt = CronDateTime::from_local_minute_slot(way_later_slot);
+        assert!(CronStore::due_jobs_at(
+            std::slice::from_ref(&stale_job),
+            way_later_ms,
+            way_later_dt,
+            way_later_slot,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn cron_state_store_roundtrip_limits_validation_and_extractor() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("moss");
+
+        // 1. Missing state returns clean empty defaults without creating directories.
+        let empty = CronStateStore::load(&home, "repo-watcher").unwrap();
+        assert_eq!(empty.schema, CRON_STATE_SCHEMA);
+        assert_eq!(empty.job_id, "repo-watcher");
+        assert_eq!(empty.run_count, 0);
+        assert_eq!(empty.cursor, serde_json::json!({}));
+        assert_eq!(empty.last_preflight_hash, None);
+        assert_eq!(empty.notes, None);
+
+        // 2. Save -> load roundtrip + 0600 permissions.
+        let saved = CronJobState {
+            schema: CRON_STATE_SCHEMA,
+            job_id: "repo-watcher".into(),
+            updated_at_ms: 1_765_800_000_000,
+            run_count: 4,
+            last_preflight_hash: Some("abcdef0123456789".into()),
+            cursor: serde_json::json!({"last_pr": 42, "seen": ["a", "b"]}),
+            notes: Some("clean".into()),
+        };
+        CronStateStore::save(&home, &saved).unwrap();
+        let path = CronStateStore::state_path(&home, "repo-watcher").unwrap();
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "cron state file must be 0600, got {mode:o}");
+        assert_eq!(CronStateStore::load(&home, "repo-watcher").unwrap(), saved);
+
+        // 3. Enforce CRON_STATE_MAX_BYTES (8 KiB).
+        let oversized = CronJobState {
+            notes: Some("x".repeat(CRON_STATE_MAX_BYTES + 64)),
+            ..saved.clone()
+        };
+        assert!(CronStateStore::save(&home, &oversized).is_err());
+
+        // 4. Reject invalid job_id / path traversal.
+        for bad_id in [
+            "",
+            "../escape",
+            "a/b",
+            "job\0x",
+            "-leading-dash",
+            "has space",
+        ] {
+            assert!(CronStateStore::state_path(&home, bad_id).is_err());
+            assert!(CronStateStore::load(&home, bad_id).is_err());
+            assert!(CronStateStore::delete(&home, bad_id).is_err());
+        }
+
+        // 5. Delete removes state file and is idempotent.
+        CronStateStore::delete(&home, "repo-watcher").unwrap();
+        assert!(!path.exists());
+        CronStateStore::delete(&home, "repo-watcher").unwrap();
+        assert_eq!(
+            CronStateStore::load(&home, "repo-watcher")
+                .unwrap()
+                .run_count,
+            0
+        );
+
+        // 6. Symlink refusal at state file.
+        let decoy = dir.path().join("decoy-state.json");
+        std::fs::write(&decoy, "{}\n").unwrap();
+        symlink(&decoy, &path).unwrap();
+        assert!(CronStateStore::load(&home, "repo-watcher").is_err());
+        assert!(CronStateStore::save(&home, &saved).is_err());
+        assert!(CronStateStore::delete(&home, "repo-watcher").is_err());
+
+        // 7. extract_cron_state_block handles normal, silent, multiline, invalid, and multi-block cases.
+        let (clean, state) = extract_cron_state_block("Plain alert without state");
+        assert_eq!(clean, "Plain alert without state");
+        assert_eq!(state, None);
+
+        let (clean, state) = extract_cron_state_block(
+            "Alert: 2 build failures\n\n<cron_state>\n{\n  \"last_build\": 108\n}\n</cron_state>\n",
+        );
+        assert_eq!(clean, "Alert: 2 build failures");
+        assert_eq!(state, Some(serde_json::json!({"last_build": 108})));
+
+        let (clean, state) =
+            extract_cron_state_block("HEARTBEAT_OK\n<cron_state>{\"cursor\":\"c1\"}</cron_state>");
+        assert_eq!(clean, "HEARTBEAT_OK");
+        assert!(is_heartbeat_ok_or_silent(&clean));
+        assert_eq!(state, Some(serde_json::json!({"cursor": "c1"})));
+
+        let (clean, state) = extract_cron_state_block("<cron_state>{\"only\":true}</cron_state>");
+        assert!(clean.is_empty());
+        assert!(is_heartbeat_ok_or_silent(&clean));
+        assert_eq!(state, Some(serde_json::json!({"only": true})));
+
+        let (clean, state) =
+            extract_cron_state_block("Line 1\n<cron_state>{\"a\":1}</cron_state>\nLine 2");
+        assert_eq!(clean, "Line 1\nLine 2");
+        assert_eq!(state, Some(serde_json::json!({"a": 1})));
+
+        // Non-object JSON or malformed JSON inside tag is ignored.
+        let (clean, state) = extract_cron_state_block("Note <cron_state>[1,2,3]</cron_state>");
+        assert_eq!(clean, "Note <cron_state>[1,2,3]</cron_state>");
+        assert_eq!(state, None);
+
+        let (clean, state) = extract_cron_state_block(
+            "Use <cron_state>not-json</cron_state> format.\n<cron_state>{\"ok\":1}</cron_state>",
+        );
+        assert_eq!(clean, "Use <cron_state>not-json</cron_state> format.");
+        assert_eq!(state, Some(serde_json::json!({"ok": 1})));
     }
 }

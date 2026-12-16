@@ -5,7 +5,7 @@
 //! settings automatically. `host tune` only prints the recommended command and
 //! explains each flag.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -15,15 +15,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use moss_core::command::{run_with_timeout, run_with_timeout_and_stop};
-use moss_core::config::Config;
+use moss_core::command::{run_with_timeout, run_with_timeout_and_stop, RunError};
+use moss_core::config::{Config, MossMode};
 use moss_core::daemon::{self as core_daemon, Paths as DaemonPaths};
+use moss_core::debug::{DebugEvent, DebugLevel};
+use moss_core::host::BackendKind;
 use moss_core::moss::tcc;
 use moss_core::platform::{find_on_path, Platform};
+use moss_core::proactive::{
+    enqueue_notice, new_notice_id, ProactiveNotice, ProactiveNoticeKind, PROACTIVE_NOTICE_SCHEMA,
+};
 use moss_core::proc;
 use moss_core::registry::Registry;
 use moss_core::restore::{plan_with_policy, Verdict};
-use moss_core::slot::{now_ms, rfc3339};
+use moss_core::slot::{now_ms, rfc3339, Slot, Status};
+use moss_core::team::TeamMember;
+use moss_core::tmux::Socket as TmuxSocket;
 use serde::{Deserialize, Serialize};
 
 use super::{app, daemon, install};
@@ -41,6 +48,14 @@ const KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(5);
 const BOOT_RECOVERY_DELAY: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(90);
+const TMUX_LOSS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const TMUX_LOSS_STARTUP_GRACE: Duration = Duration::from_secs(15);
+const TMUX_LOSS_COOLDOWN: Duration = Duration::from_secs(60);
+const TMUX_SERVER_PID_TIMEOUT: Duration = Duration::from_secs(2);
+const TMUX_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const TMUX_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TMUX_HEALTH_ALERT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const TMUX_HEALTH_TIMEOUT_THRESHOLD: u32 = 2;
 
 static HOST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1255,6 +1270,34 @@ fn run_boot_recovery(
     }
 }
 
+/// Topological priority sort key for batch session auto-recovery:
+/// - Tier `0`: enrolled team leader (`enrolled == true` and `org_role` matches `"leader"` case-insensitively)
+/// - Tier `1`: other enrolled team members (`enrolled == true`)
+/// - Tier `2`: standalone / unenrolled slots
+///
+/// Within the same tier, most recently active sessions come first (`Reverse(last_active_at_ms)`).
+pub(crate) fn restore_priority_key(
+    slot: &Slot,
+    member: Option<&TeamMember>,
+) -> (u8, std::cmp::Reverse<i64>) {
+    let tier = match member {
+        Some(m) if m.enrolled => {
+            let is_leader = m
+                .org_role
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|r| r.eq_ignore_ascii_case("leader"));
+            if is_leader {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 2,
+    };
+    (tier, std::cmp::Reverse(slot.last_active_at_ms))
+}
+
 fn select_boot_restore_slots(state: &Path, cfg: &Config, limit: usize) -> Vec<String> {
     let db = state.join("registry.db");
     if !db.exists() {
@@ -1266,6 +1309,12 @@ fn select_boot_restore_slots(state: &Path, cfg: &Config, limit: usize) -> Vec<St
     let Ok(slots) = registry.slots() else {
         return Vec::new();
     };
+    let team_members: HashMap<String, TeamMember> = registry
+        .team_members()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.slot_id.clone(), m))
+        .collect();
     let rows: Vec<_> = slots
         .into_iter()
         .map(|s| (crate::reconcile::slot_effective_status(&s), s))
@@ -1301,12 +1350,594 @@ fn select_boot_restore_slots(state: &Path, cfg: &Config, limit: usize) -> Vec<St
             cwd.is_dir() && super::act::check_tcc_tmux_guardrail(cwd).is_ok()
         })
         .collect();
-    eligible.sort_by_key(|a| std::cmp::Reverse(a.slot.last_active_at_ms));
+    eligible.sort_by_key(|c| restore_priority_key(c.slot, team_members.get(&c.slot.slot_id)));
     eligible
         .into_iter()
         .take(limit)
         .map(|c| c.slot.slot_id.clone())
         .collect()
+}
+
+// ---------------------------------------------------------------- mid-uptime tmux mass-loss recovery (daemon)
+
+/// Pure decision helper for mid-uptime `tmux` server mass-loss detection.
+///
+/// Triggers only when:
+/// - not inside recovery cooldown (`!recently_recovered`), AND
+/// - at least 2 live non-Moss tmux sessions were running (`prev_running >= 2`), AND
+/// - all of them dropped to 0 simultaneously (`cur_running == 0`), AND
+/// - the tmux server disappeared (`cur_server_pid.is_none()`) OR its PID changed
+///   (`prev_server_pid.is_some_and(|p| Some(p) != cur_server_pid)`).
+pub(crate) fn detect_tmux_mass_loss(
+    prev_running: usize,
+    prev_server_pid: Option<u32>,
+    cur_running: usize,
+    cur_server_pid: Option<u32>,
+    recently_recovered: bool,
+) -> bool {
+    !recently_recovered
+        && prev_running >= 2
+        && cur_running == 0
+        && (cur_server_pid.is_none() || prev_server_pid.is_some_and(|p| Some(p) != cur_server_pid))
+}
+
+/// Whether mid-uptime tmux mass-loss should automatically trigger batch session restore.
+pub(crate) fn should_auto_restore_on_tmux_loss(cfg: &Config) -> bool {
+    cfg.host.auto_restore_on_tmux_loss
+        || (cfg.host.auto_restore_on_boot && cfg.moss.mode == MossMode::Host)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TmuxLossSnapshot {
+    running_slots: usize,
+    server_pid: Option<u32>,
+    timed_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TmuxPidProbe {
+    pid: Option<u32>,
+    timed_out: bool,
+}
+
+fn tmux_loss_check_interval() -> Duration {
+    app::test_override("CC_MOSS_TMUX_LOSS_CHECK_MS")
+        .and_then(|v| v.to_str()?.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(TMUX_LOSS_CHECK_INTERVAL)
+}
+
+fn query_tmux_server_pid(socket: Option<&str>, stop: &AtomicBool) -> TmuxPidProbe {
+    let mut cmd = Command::new("tmux");
+    cmd.env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(TmuxSocket::from_config(socket).args())
+        .args(["display-message", "-p", "#{pid}"]);
+    match run_with_timeout_and_stop(&mut cmd, TMUX_SERVER_PID_TIMEOUT, stop) {
+        Ok(out) if out.status.success() => {
+            let pid = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&p| p > 0);
+            TmuxPidProbe {
+                pid,
+                timed_out: false,
+            }
+        }
+        Ok(_) => TmuxPidProbe {
+            pid: None,
+            timed_out: false,
+        },
+        Err(RunError::TimedOut) => TmuxPidProbe {
+            pid: None,
+            timed_out: true,
+        },
+        Err(RunError::NotStarted(_) | RunError::Stopped) => TmuxPidProbe {
+            pid: None,
+            timed_out: false,
+        },
+    }
+}
+
+fn count_live_user_tmux_slots(state: &Path) -> usize {
+    let db = state.join("registry.db");
+    if !db.exists() {
+        return 0;
+    }
+    let Ok(registry) = Registry::open_read_only(&db) else {
+        return 0;
+    };
+    let Ok(slots) = registry.slots() else {
+        return 0;
+    };
+    let moss_sock_suffix = format!("/{}", moss_core::moss::SOCKET);
+    slots
+        .into_iter()
+        .filter(|s| {
+            !s.is_moss()
+                && !s.is_archived()
+                && s.backend == BackendKind::Tmux
+                && s.tmux.as_ref().is_some_and(|t| {
+                    t.socket != moss_core::moss::SOCKET && !t.socket.ends_with(&moss_sock_suffix)
+                })
+                && crate::reconcile::slot_effective_status(s) == Status::Running
+        })
+        .count()
+}
+
+/// Watches the user `tmux` server mid-uptime and triggers one aggregated
+/// topologically-prioritized recovery if all live sessions disappear together
+/// (e.g. `tmux kill-server`, `brew upgrade tmux`, or tmux OOM).
+pub struct TmuxLossWatcher {
+    state: PathBuf,
+    daemon_dir: PathBuf,
+    cfg_path: PathBuf,
+    started_at: Instant,
+    interval: Duration,
+    startup_grace: Duration,
+    cooldown: Duration,
+    last_check: Option<Instant>,
+    last_healthy_running_slots: usize,
+    last_healthy_server_pid: Option<u32>,
+    last_recovery_at: Option<Instant>,
+    stop: Arc<AtomicBool>,
+    probe: Option<std::thread::JoinHandle<TmuxLossSnapshot>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TmuxLossWatcher {
+    pub fn new(state: &Path, cfg_path: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        TmuxLossWatcher {
+            state: state.to_path_buf(),
+            daemon_dir: DaemonPaths::new(state).dir,
+            cfg_path,
+            started_at: Instant::now(),
+            interval: tmux_loss_check_interval(),
+            startup_grace: TMUX_LOSS_STARTUP_GRACE,
+            cooldown: TMUX_LOSS_COOLDOWN,
+            last_check: None,
+            last_healthy_running_slots: 0,
+            last_healthy_server_pid: None,
+            last_recovery_at: None,
+            stop,
+            probe: None,
+            worker: None,
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, log: &impl Fn(&str)) {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+
+        if self.probe.as_ref().is_some_and(|p| p.is_finished()) {
+            if let Some(handle) = self.probe.take() {
+                if let Ok(snap) = handle.join() {
+                    self.handle_snapshot(snap, now, log);
+                }
+            }
+        }
+
+        // Guard against real OS reboot: BootRecovery owns the startup window (< 15s).
+        if now.saturating_duration_since(self.started_at) < self.startup_grace {
+            return;
+        }
+        if self.probe.is_some() || self.worker.is_some() {
+            return;
+        }
+        if self
+            .last_check
+            .is_some_and(|prev| now.saturating_duration_since(prev) < self.interval)
+        {
+            return;
+        }
+        self.last_check = Some(now);
+
+        let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+        if cfg.multiplexer.backend != BackendKind::Tmux {
+            return;
+        }
+        if !self.state.join("registry.db").exists() {
+            return;
+        }
+
+        let state = self.state.clone();
+        let socket = cfg.tmux_socket();
+        let stop = Arc::clone(&self.stop);
+        match std::thread::Builder::new()
+            .name("cc-moss-tmux-loss-probe".into())
+            .spawn(move || {
+                let running_slots = count_live_user_tmux_slots(&state);
+                let pid_probe = query_tmux_server_pid(socket.as_deref(), &stop);
+                TmuxLossSnapshot {
+                    running_slots,
+                    server_pid: pid_probe.pid,
+                    timed_out: pid_probe.timed_out,
+                }
+            }) {
+            Ok(handle) => self.probe = Some(handle),
+            Err(e) => log(&format!(
+                "host: failed to spawn tmux-loss probe thread: {e}"
+            )),
+        }
+    }
+
+    fn handle_snapshot(&mut self, snap: TmuxLossSnapshot, now: Instant, log: &impl Fn(&str)) {
+        if snap.timed_out {
+            // Server is wedged rather than gone; TmuxHealthWatch handles wedged alerts.
+            return;
+        }
+
+        if snap.running_slots > 0 {
+            self.last_healthy_running_slots = snap.running_slots;
+            if snap.server_pid.is_some() {
+                self.last_healthy_server_pid = snap.server_pid;
+            }
+            return;
+        }
+
+        let prev_running = self.last_healthy_running_slots;
+        let prev_server_pid = self.last_healthy_server_pid;
+        let recently_recovered = self.worker.is_some()
+            || self
+                .last_recovery_at
+                .is_some_and(|t| now.saturating_duration_since(t) < self.cooldown);
+
+        // Always update baseline once cur_running reaches 0 so cooldown expiry
+        // never re-triggers for an old event.
+        self.last_healthy_running_slots = 0;
+        self.last_healthy_server_pid = snap.server_pid;
+
+        if !detect_tmux_mass_loss(
+            prev_running,
+            prev_server_pid,
+            snap.running_slots,
+            snap.server_pid,
+            recently_recovered,
+        ) {
+            return;
+        }
+
+        self.last_recovery_at = Some(now);
+        let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+        let should_restore = should_auto_restore_on_tmux_loss(&cfg);
+
+        log(&format!(
+            "host: tmux server mass-loss detected (prev_running={prev_running}, prev_pid={prev_server_pid:?}, cur_pid={:?}, should_restore={should_restore})",
+            snap.server_pid
+        ));
+        DebugEvent::builder(DebugLevel::Warn, "host", "tmux_server_mass_loss")
+            .decision(if should_restore {
+                "auto_restore"
+            } else {
+                "notify_only"
+            })
+            .reason(format!(
+                "prev_running={prev_running}, prev_pid={prev_server_pid:?}, cur_pid={:?}",
+                snap.server_pid
+            ))
+            .emit();
+
+        if should_restore {
+            let state = self.state.clone();
+            let daemon_dir = self.daemon_dir.clone();
+            let stop = Arc::clone(&self.stop);
+            match std::thread::Builder::new()
+                .name("cc-moss-tmux-recovery".into())
+                .spawn(move || {
+                    run_tmux_loss_recovery(&state, &daemon_dir, &cfg, prev_running, &stop);
+                }) {
+                Ok(h) => self.worker = Some(h),
+                Err(e) => log(&format!(
+                    "host: failed to spawn tmux mass-loss recovery thread: {e}"
+                )),
+            }
+        } else if cfg.slack.enabled && cfg.slack.owner_user_id.is_some() {
+            let notice = tr!(
+                format!(
+                    "tmux server disappeared mid-uptime ({prev_running} running session(s) dropped). Run `cc-moss restore --all` to recover them, or enable `host.auto_restore_on_tmux_loss = true`."
+                ),
+                format!(
+                    "tmux 服务运行中异常退出（{prev_running} 个运行中会话同时中断）。请运行 `cc-moss restore --all` 恢复，或开启 `host.auto_restore_on_tmux_loss = true`。"
+                )
+            );
+            let _ = write_private_atomically(
+                &self.daemon_dir.join(PENDING_BOOT_NOTICE_FILE),
+                format!("{notice}\n").as_bytes(),
+            );
+        }
+    }
+
+    pub fn join(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            let _ = probe.join();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_tmux_loss_recovery(
+    state: &Path,
+    daemon_dir: &Path,
+    cfg: &Config,
+    prev_running: usize,
+    stop: &Arc<AtomicBool>,
+) {
+    let limit = cfg.host.auto_restore_limit.clamp(1, 32) as usize;
+    let selected = select_boot_restore_slots(state, cfg, limit);
+
+    let mut attempted: u32 = 0;
+    let mut restored: u32 = 0;
+    let mut failed: u32 = 0;
+    let exe = std::env::current_exe().ok();
+
+    for slot_id in selected {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        attempted += 1;
+        let Some(ref bin) = exe else {
+            failed += 1;
+            continue;
+        };
+        match restore_slot_via_cli(bin, &slot_id, stop) {
+            Ok(()) => {
+                restored += 1;
+                log_daemon_line(
+                    daemon_dir,
+                    &format!("host: tmux-loss-restored slot {slot_id}"),
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                log_daemon_line(
+                    daemon_dir,
+                    &format!("host: tmux-loss-restore failed for slot {slot_id}: {e}"),
+                );
+            }
+        }
+    }
+
+    log_daemon_line(
+        daemon_dir,
+        &format!(
+            "host: tmux mass-loss auto-recovery finished (prev_running={prev_running}, attempted={attempted}, restored={restored}, failed={failed})"
+        ),
+    );
+
+    if cfg.slack.enabled && cfg.slack.owner_user_id.is_some() {
+        let notice = if attempted == 0 {
+            tr!(
+                format!(
+                    "tmux server disappeared mid-uptime ({prev_running} session(s) dropped); no eligible sessions could be auto-restored. Run `cc-moss restore --all` to check."
+                ),
+                format!(
+                    "tmux 服务运行中异常退出（{prev_running} 个会话中断）；未找到可自动恢复的会话。请运行 `cc-moss restore --all` 检查。"
+                )
+            )
+        } else if failed == 0 {
+            tr!(
+                format!(
+                    "tmux server disappeared mid-uptime: auto-restored {restored}/{attempted} interrupted session(s)."
+                ),
+                format!(
+                    "tmux 服务运行中异常退出：已自动恢复 {restored}/{attempted} 个中断会话。"
+                )
+            )
+        } else {
+            tr!(
+                format!(
+                    "tmux server disappeared mid-uptime: auto-restored {restored}/{attempted} interrupted session(s), {failed} failed. Run `cc-moss restore --all` to retry."
+                ),
+                format!(
+                    "tmux 服务运行中异常退出：已自动恢复 {restored}/{attempted} 个中断会话，{failed} 个失败。请运行 `cc-moss restore --all` 重试。"
+                )
+            )
+        };
+        let _ = write_private_atomically(
+            &daemon_dir.join(PENDING_BOOT_NOTICE_FILE),
+            format!("{notice}\n").as_bytes(),
+        );
+    }
+}
+
+// ---------------------------------------------------------------- periodic tmux 2s hang watch (daemon)
+
+/// Outcome of a bounded 2-second `tmux` responsiveness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TmuxProbeOutcome {
+    /// `tmux` returned within 2s (exit 0 or clean non-zero such as "no server running").
+    Responsive,
+    /// `tmux` did not finish within 2s (server likely wedged, e.g. macOS TCC block).
+    TimedOut,
+    /// Probe could not run or was cancelled (e.g. `tmux` missing or daemon stopping).
+    Skipped,
+}
+
+/// Pure state machine tracking consecutive `tmux` probe timeouts and alert cooldown.
+#[derive(Debug, Default)]
+pub(crate) struct TmuxHealthState {
+    consecutive_timeouts: u32,
+    last_alert_at: Option<Instant>,
+}
+
+impl TmuxHealthState {
+    /// Record one probe outcome and return `true` when a `tmux_server_wedged` alert should fire.
+    pub(crate) fn record(
+        &mut self,
+        outcome: TmuxProbeOutcome,
+        now: Instant,
+        cooldown: Duration,
+    ) -> bool {
+        match outcome {
+            TmuxProbeOutcome::Responsive => {
+                self.consecutive_timeouts = 0;
+                false
+            }
+            TmuxProbeOutcome::Skipped => false,
+            TmuxProbeOutcome::TimedOut => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                if self.consecutive_timeouts < TMUX_HEALTH_TIMEOUT_THRESHOLD {
+                    return false;
+                }
+                if self
+                    .last_alert_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < cooldown)
+                {
+                    return false;
+                }
+                self.last_alert_at = Some(now);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn consecutive_timeouts(&self) -> u32 {
+        self.consecutive_timeouts
+    }
+}
+
+fn tmux_health_check_interval() -> Duration {
+    app::test_override("CC_MOSS_TMUX_HEALTH_CHECK_MS")
+        .and_then(|v| v.to_str()?.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(TMUX_HEALTH_CHECK_INTERVAL)
+}
+
+fn probe_tmux_responsiveness(socket: Option<&str>, stop: &AtomicBool) -> TmuxProbeOutcome {
+    let mut cmd = Command::new("tmux");
+    cmd.env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(TmuxSocket::from_config(socket).args())
+        .arg("list-sessions");
+    match run_with_timeout_and_stop(&mut cmd, TMUX_HEALTH_PROBE_TIMEOUT, stop) {
+        Ok(_) => TmuxProbeOutcome::Responsive,
+        Err(RunError::TimedOut) => TmuxProbeOutcome::TimedOut,
+        Err(RunError::NotStarted(_) | RunError::Stopped) => TmuxProbeOutcome::Skipped,
+    }
+}
+
+/// Periodic non-blocking `tmux` 2-second hang watcher ticked in `daemon::run()`.
+///
+/// Spawns at most one short-lived probe thread every 60s when `multiplexer.backend == Tmux`.
+/// Two consecutive 2s timeouts emit a `tmux_server_wedged` [`DebugEvent`] and enqueue one
+/// [`ProactiveNotice`] (rate-limited to once per 30 minutes).
+pub struct TmuxHealthWatch {
+    state: PathBuf,
+    cfg_path: PathBuf,
+    interval: Duration,
+    alert_cooldown: Duration,
+    last_check: Instant,
+    health: TmuxHealthState,
+    stop: Arc<AtomicBool>,
+    probe: Option<std::thread::JoinHandle<TmuxProbeOutcome>>,
+}
+
+impl TmuxHealthWatch {
+    pub fn new(state: &Path, cfg_path: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        TmuxHealthWatch {
+            state: state.to_path_buf(),
+            cfg_path,
+            interval: tmux_health_check_interval(),
+            alert_cooldown: TMUX_HEALTH_ALERT_COOLDOWN,
+            last_check: Instant::now(),
+            health: TmuxHealthState::default(),
+            stop,
+            probe: None,
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, log: &impl Fn(&str)) {
+        if self.probe.as_ref().is_some_and(|p| p.is_finished()) {
+            if let Some(handle) = self.probe.take() {
+                if let Ok(outcome) = handle.join() {
+                    if self.health.record(outcome, now, self.alert_cooldown) {
+                        self.emit_wedged_alert(log);
+                    }
+                }
+            }
+        }
+
+        if self.probe.is_some() {
+            return;
+        }
+        if now.saturating_duration_since(self.last_check) < self.interval {
+            return;
+        }
+        self.last_check = now;
+
+        let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+        if cfg.multiplexer.backend != BackendKind::Tmux {
+            return;
+        }
+
+        let socket = cfg.tmux_socket();
+        let stop = Arc::clone(&self.stop);
+        match std::thread::Builder::new()
+            .name("cc-moss-tmux-health-probe".into())
+            .spawn(move || probe_tmux_responsiveness(socket.as_deref(), &stop))
+        {
+            Ok(handle) => self.probe = Some(handle),
+            Err(e) => log(&format!(
+                "host: failed to spawn tmux-health probe thread: {e}"
+            )),
+        }
+    }
+
+    fn emit_wedged_alert(&self, log: &impl Fn(&str)) {
+        let count = self.health.consecutive_timeouts();
+        let secs = TMUX_HEALTH_PROBE_TIMEOUT.as_secs();
+        log(&format!(
+            "host: tmux server appears wedged (consecutive_timeouts={count}, timeout={secs}s)"
+        ));
+        DebugEvent::builder(DebugLevel::Warn, "host", "tmux_server_wedged")
+            .decision("alert")
+            .reason(format!("consecutive_timeouts={count}"))
+            .emit();
+
+        if !self.state.is_absolute() {
+            return;
+        }
+        let now_millis = now_ms();
+        let notice = ProactiveNotice {
+            schema: PROACTIVE_NOTICE_SCHEMA,
+            id: new_notice_id(now_millis),
+            kind: ProactiveNoticeKind::EnvHygiene,
+            title: tr!(
+                "tmux server unresponsive (>2s)",
+                "tmux 服务无响应（超时 >2s）"
+            )
+            .to_string(),
+            body: tr!(
+                format!(
+                    "The tmux server timed out {count} times in a row (>{secs}s per probe). On macOS this usually means a TCC folder permission block (e.g. ~/Documents). Run `cc-moss doctor` to diagnose or restart tmux after verifying permissions."
+                ),
+                format!(
+                    "tmux 服务已连续 {count} 次探测超时（每次 >{secs}s）。在 macOS 上通常与 TCC 目录权限阻塞（如 ~/Documents）有关。请运行 `cc-moss doctor` 排查，或在确认权限后重启 tmux。"
+                )
+            ),
+            target_channel: None,
+            target_thread_ts: None,
+            dedup_key: Some("host:tmux_server_wedged".to_string()),
+            created_at_ms: now_millis,
+        };
+        if let Err(e) = enqueue_notice(&self.state, &notice) {
+            log(&format!(
+                "host: failed to enqueue tmux_server_wedged proactive notice: {e:#}"
+            ));
+        }
+    }
+
+    pub fn join(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            let _ = probe.join();
+        }
+    }
 }
 
 fn restore_slot_via_cli(
@@ -1589,5 +2220,305 @@ AC Power:
 
         let selected = select_boot_restore_slots(&state, &cfg, 2);
         assert_eq!(selected, vec![ok_2_slot, ok_3_slot]);
+    }
+
+    fn test_slot(slot_id: &str, last_active_at_ms: i64) -> Slot {
+        Slot {
+            slot_id: slot_id.into(),
+            agent: "claude".into(),
+            session_id: format!("sess-{slot_id}"),
+            session_ids: vec![format!("sess-{slot_id}")],
+            name: Some(slot_id.into()),
+            cwd: "/tmp".into(),
+            pid: None,
+            pid_start: None,
+            tmux: None,
+            status: Status::Interrupted,
+            end_reason: None,
+            notes: Default::default(),
+            launch_args: Vec::new(),
+            transcript_path: None,
+            busy: false,
+            attention: None,
+            last_prompt: None,
+            restore_started_at_ms: None,
+            role: None,
+            created_at_ms: 1_000,
+            last_active_at_ms,
+            ended_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+            provider_started: None,
+            provider_seen_keys: None,
+            osc_state: None,
+            osc_updated_at_ms: None,
+            backend: BackendKind::Tmux,
+            host_handle: None,
+            context_usage: None,
+            stop_notify_muted: false,
+        }
+    }
+
+    fn test_team_member(slot_id: &str, enrolled: bool, org_role: Option<&str>) -> TeamMember {
+        TeamMember {
+            slot_id: slot_id.into(),
+            parent_slot_id: Some("moss".into()),
+            org_role: org_role.map(str::to_string),
+            team_group: None,
+            enrolled,
+            org_rev: 1,
+            injected_rev: 1,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn restore_priority_key_orders_leader_before_worker_before_standalone() {
+        let leader_old = test_slot("leader-old", 1_000);
+        let leader_new = test_slot("leader-new", 2_000);
+        let worker_mid = test_slot("worker-mid", 5_000);
+        let enrolled_plain = test_slot("enrolled-plain", 4_000);
+        let standalone_newest = test_slot("standalone-newest", 9_000);
+        let unenrolled_stale_leader = test_slot("unenrolled-stale", 8_000);
+
+        let members: HashMap<&str, TeamMember> = [
+            (
+                "leader-old",
+                test_team_member("leader-old", true, Some("leader")),
+            ),
+            (
+                "leader-new",
+                test_team_member("leader-new", true, Some(" Leader ")),
+            ),
+            (
+                "worker-mid",
+                test_team_member("worker-mid", true, Some("worker")),
+            ),
+            (
+                "enrolled-plain",
+                test_team_member("enrolled-plain", true, None),
+            ),
+            (
+                "unenrolled-stale",
+                test_team_member("unenrolled-stale", false, Some("leader")),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut slots = [
+            standalone_newest,
+            unenrolled_stale_leader,
+            worker_mid,
+            leader_old,
+            enrolled_plain,
+            leader_new,
+        ];
+        slots.sort_by_key(|s| restore_priority_key(s, members.get(s.slot_id.as_str())));
+
+        let ordered: Vec<&str> = slots.iter().map(|s| s.slot_id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "leader-new",
+                "leader-old",
+                "worker-mid",
+                "enrolled-plain",
+                "standalone-newest",
+                "unenrolled-stale",
+            ]
+        );
+    }
+
+    #[test]
+    fn select_boot_restore_slots_prioritizes_leader_over_worker_and_standalone() {
+        use moss_core::event::{Context as EventContext, Event, StartSource};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let dir_leader = temp.path().join("proj-leader");
+        let dir_worker = temp.path().join("proj-worker");
+        let dir_standalone = temp.path().join("proj-standalone");
+        for d in [&dir_leader, &dir_worker, &dir_standalone] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let t_leader = temp.path().join("leader.jsonl");
+        let t_worker = temp.path().join("worker.jsonl");
+        let t_standalone = temp.path().join("standalone.jsonl");
+        for t in [&t_leader, &t_worker, &t_standalone] {
+            std::fs::write(t, "{}\n").unwrap();
+        }
+
+        let mut registry = Registry::open(&state.join("registry.db")).unwrap();
+        let mut insert_interrupted =
+            |sid: &str, cwd: &Path, transcript: &Path, ts: i64| -> String {
+                let mut child = Command::new("true").spawn().unwrap();
+                let dead_pid = child.id();
+                child.wait().unwrap();
+                let ctx = EventContext {
+                    pid: Some(dead_pid),
+                    pid_start: Some(format!("1970-01-01-{ts}")),
+                    tmux: None,
+                    launch_args: None,
+                    provider: None,
+                    now_ms: ts,
+                };
+                registry
+                    .apply(
+                        &Event::Start {
+                            session_id: sid.into(),
+                            cwd: cwd.to_string_lossy().into_owned(),
+                            title: Some(sid.into()),
+                            transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                            source: StartSource::Startup,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                registry
+                    .apply(
+                        &Event::Prompt {
+                            session_id: sid.into(),
+                            title: Some(sid.into()),
+                            prompt: Some("work".into()),
+                        },
+                        &EventContext {
+                            now_ms: ts + 1,
+                            ..ctx
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .slots()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == sid)
+                    .unwrap()
+                    .slot_id
+            };
+
+        // Standalone is newest (3000), worker is middle (2000), leader is oldest (1000).
+        let leader_slot = insert_interrupted("sess-leader", &dir_leader, &t_leader, 1_000);
+        let worker_slot = insert_interrupted("sess-worker", &dir_worker, &t_worker, 2_000);
+        let standalone_slot =
+            insert_interrupted("sess-standalone", &dir_standalone, &t_standalone, 3_000);
+
+        registry
+            .team_enroll(&leader_slot, None, Some("leader"), Some("core"), 1_500)
+            .unwrap();
+        registry
+            .team_enroll(
+                &worker_slot,
+                Some(&leader_slot),
+                Some("worker"),
+                Some("core"),
+                2_500,
+            )
+            .unwrap();
+
+        let cfg = Config::default();
+        assert_eq!(
+            select_boot_restore_slots(&state, &cfg, 2),
+            vec![leader_slot.clone(), worker_slot.clone()]
+        );
+        assert_eq!(
+            select_boot_restore_slots(&state, &cfg, 3),
+            vec![leader_slot, worker_slot, standalone_slot]
+        );
+    }
+
+    #[test]
+    fn detect_tmux_mass_loss_handles_normal_crash_single_exit_and_cooldown() {
+        // Normal running state: no trigger.
+        assert!(!detect_tmux_mass_loss(3, Some(100), 3, Some(100), false));
+        // Partial drop (3 -> 1): no trigger.
+        assert!(!detect_tmux_mass_loss(3, Some(100), 1, Some(100), false));
+        // Single session exit when tmux auto-exits (1 -> 0, None): no trigger.
+        assert!(!detect_tmux_mass_loss(1, Some(100), 0, None, false));
+        // Clean exit of 2 sessions while same tmux server stays alive: no trigger.
+        assert!(!detect_tmux_mass_loss(2, Some(100), 0, Some(100), false));
+        // Server crash / kill-server with 3 running sessions: triggers!
+        assert!(detect_tmux_mass_loss(3, Some(100), 0, None, false));
+        // Server crashed and restarted with a new PID while sessions dropped: triggers!
+        assert!(detect_tmux_mass_loss(2, Some(100), 0, Some(200), false));
+        // Cooldown active suppresses trigger even on server crash.
+        assert!(!detect_tmux_mass_loss(3, Some(100), 0, None, true));
+    }
+
+    #[test]
+    fn should_auto_restore_on_tmux_loss_respects_host_config_and_mode() {
+        let mut cfg = Config::default();
+        assert!(!should_auto_restore_on_tmux_loss(&cfg));
+
+        // auto_restore_on_boot in steward mode does not implicitly enable tmux-loss restore.
+        cfg.host.auto_restore_on_boot = true;
+        cfg.moss.mode = MossMode::Steward;
+        assert!(!should_auto_restore_on_tmux_loss(&cfg));
+
+        // auto_restore_on_boot in host mode enables tmux-loss restore.
+        cfg.moss.mode = MossMode::Host;
+        assert!(should_auto_restore_on_tmux_loss(&cfg));
+
+        // Explicit auto_restore_on_tmux_loss works regardless of moss mode.
+        cfg.host.auto_restore_on_boot = false;
+        cfg.moss.mode = MossMode::Steward;
+        cfg.host.auto_restore_on_tmux_loss = true;
+        assert!(should_auto_restore_on_tmux_loss(&cfg));
+    }
+
+    #[test]
+    fn tmux_health_state_machine_tracks_consecutive_timeouts_cooldown_and_recovery() {
+        let mut state = TmuxHealthState::default();
+        let cooldown = Duration::from_secs(1800);
+        let t0 = Instant::now();
+
+        // 1st timeout -> no alert.
+        assert!(!state.record(TmuxProbeOutcome::TimedOut, t0, cooldown));
+        assert_eq!(state.consecutive_timeouts(), 1);
+
+        // Skipped does not reset or trigger.
+        assert!(!state.record(
+            TmuxProbeOutcome::Skipped,
+            t0 + Duration::from_secs(30),
+            cooldown
+        ));
+        assert_eq!(state.consecutive_timeouts(), 1);
+
+        // 2nd consecutive timeout -> alert fires!
+        assert!(state.record(
+            TmuxProbeOutcome::TimedOut,
+            t0 + Duration::from_secs(60),
+            cooldown
+        ));
+        assert_eq!(state.consecutive_timeouts(), 2);
+
+        // 3rd timeout inside 30-min cooldown -> suppressed.
+        assert!(!state.record(
+            TmuxProbeOutcome::TimedOut,
+            t0 + Duration::from_secs(120),
+            cooldown
+        ));
+        assert_eq!(state.consecutive_timeouts(), 3);
+
+        // Recovery resets consecutive timeout counter to 0.
+        assert!(!state.record(
+            TmuxProbeOutcome::Responsive,
+            t0 + Duration::from_secs(180),
+            cooldown
+        ));
+        assert_eq!(state.consecutive_timeouts(), 0);
+
+        // After cooldown expires, a single timeout still does not alert until 2 consecutive.
+        let after_cooldown = t0 + Duration::from_secs(60 + 1800);
+        assert!(!state.record(TmuxProbeOutcome::TimedOut, after_cooldown, cooldown));
+        assert_eq!(state.consecutive_timeouts(), 1);
+        assert!(state.record(
+            TmuxProbeOutcome::TimedOut,
+            after_cooldown + Duration::from_secs(60),
+            cooldown
+        ));
+        assert_eq!(state.consecutive_timeouts(), 2);
     }
 }

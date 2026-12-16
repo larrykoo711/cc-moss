@@ -378,6 +378,9 @@ pub struct HostConfig {
     pub prevent_sleep: bool,
     /// Automatically restore interrupted sessions once after a macOS reboot (opt-in for 24/7 Host Macs).
     pub auto_restore_on_boot: bool,
+    /// Automatically restore interrupted sessions when a live tmux server suddenly disappears
+    /// mid-uptime (mass-loss auto-recovery; opt-in for 24/7 Host Macs, default `false`).
+    pub auto_restore_on_tmux_loss: bool,
     /// Maximum number of interrupted sessions to auto-restore on boot (1..=32, default 8).
     pub auto_restore_limit: u32,
 }
@@ -387,6 +390,7 @@ impl Default for HostConfig {
         HostConfig {
             prevent_sleep: false,
             auto_restore_on_boot: false,
+            auto_restore_on_tmux_loss: false,
             auto_restore_limit: DEFAULT_AUTO_RESTORE_LIMIT,
         }
     }
@@ -973,6 +977,7 @@ pub const KEYS: &[&str] = &[
     "moss.model",
     "host.prevent_sleep",
     "host.auto_restore_on_boot",
+    "host.auto_restore_on_tmux_loss",
     "host.auto_restore_limit",
     "sessions.default_agent",
     "sessions.default_effort",
@@ -1174,6 +1179,7 @@ const BOOL_KEYS: &[&str] = &[
     "moss.model",
     "host.prevent_sleep",
     "host.auto_restore_on_boot",
+    "host.auto_restore_on_tmux_loss",
     "slack.enabled",
     "slack.allow_dm",
     "slack.presence_route",
@@ -1388,6 +1394,7 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         | "moss.search_history"
         | "host.prevent_sleep"
         | "host.auto_restore_on_boot"
+        | "host.auto_restore_on_tmux_loss"
         | "slack.enabled"
         | "slack.allow_dm"
         | "slack.presence_route"
@@ -1441,6 +1448,7 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "moss.model" => Ok(config.moss.model.clone().unwrap_or_default()),
         "host.prevent_sleep" => Ok(config.host.prevent_sleep.to_string()),
         "host.auto_restore_on_boot" => Ok(config.host.auto_restore_on_boot.to_string()),
+        "host.auto_restore_on_tmux_loss" => Ok(config.host.auto_restore_on_tmux_loss.to_string()),
         "host.auto_restore_limit" => Ok(config.host.auto_restore_limit.to_string()),
         "sessions.default_agent" => Ok(config.sessions.default_agent.as_str().into()),
         "sessions.default_effort" => Ok(config
@@ -1572,6 +1580,7 @@ mod tests {
             HostConfig {
                 prevent_sleep: false,
                 auto_restore_on_boot: false,
+                auto_restore_on_tmux_loss: false,
                 auto_restore_limit: 8,
             }
         );
@@ -1580,11 +1589,16 @@ mod tests {
             get_setting(&def, "host.auto_restore_on_boot"),
             Ok("false".into())
         );
+        assert_eq!(
+            get_setting(&def, "host.auto_restore_on_tmux_loss"),
+            Ok("false".into())
+        );
         assert_eq!(get_setting(&def, "host.auto_restore_limit"), Ok("8".into()));
 
         let partial: Config = toml::from_str("[host]\nprevent_sleep = true\n").unwrap();
         assert!(partial.host.prevent_sleep);
         assert!(!partial.host.auto_restore_on_boot);
+        assert!(!partial.host.auto_restore_on_tmux_loss);
         assert_eq!(partial.host.auto_restore_limit, 8);
     }
 
@@ -1597,6 +1611,14 @@ mod tests {
         assert_eq!(
             check_setting("host.auto_restore_on_boot", "false"),
             Ok("false".into())
+        );
+        assert_eq!(
+            check_setting("host.auto_restore_on_tmux_loss", " TRUE "),
+            Ok("true".into())
+        );
+        assert_eq!(
+            check_setting("host.auto_restore_on_tmux_loss", "yes"),
+            Err(SettingError::BadValue(BOOLS))
         );
         assert_eq!(
             check_setting("host.prevent_sleep", "yes"),
@@ -1620,6 +1642,7 @@ mod tests {
         for (k, v) in [
             ("host.prevent_sleep", "true"),
             ("host.auto_restore_on_boot", "true"),
+            ("host.auto_restore_on_tmux_loss", "true"),
             ("host.auto_restore_limit", "12"),
         ] {
             let checked = check_setting(k, v).unwrap();
@@ -1627,11 +1650,13 @@ mod tests {
         }
         assert!(text.contains("prevent_sleep = true"), "{text}");
         assert!(text.contains("auto_restore_on_boot = true"), "{text}");
+        assert!(text.contains("auto_restore_on_tmux_loss = true"), "{text}");
         assert!(text.contains("auto_restore_limit = 12"), "{text}");
 
         let parsed: Config = toml::from_str(&text).unwrap();
         assert!(parsed.host.prevent_sleep);
         assert!(parsed.host.auto_restore_on_boot);
+        assert!(parsed.host.auto_restore_on_tmux_loss);
         assert_eq!(parsed.host.auto_restore_limit, 12);
         assert_eq!(
             get_setting(&parsed, "host.prevent_sleep"),
@@ -1639,6 +1664,10 @@ mod tests {
         );
         assert_eq!(
             get_setting(&parsed, "host.auto_restore_on_boot"),
+            Ok("true".into())
+        );
+        assert_eq!(
+            get_setting(&parsed, "host.auto_restore_on_tmux_loss"),
             Ok("true".into())
         );
         assert_eq!(

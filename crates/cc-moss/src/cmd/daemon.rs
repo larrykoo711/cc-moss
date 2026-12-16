@@ -179,8 +179,16 @@ pub fn run() -> Result<bool> {
     let mut tidy = super::archive::Tidy::new(&state_dir);
     let mut provider = super::provider::Watcher::new(&state_dir);
     let mut keep_awake = super::host::KeepAwake::new(&state_dir, cfg_path.clone(), pid);
-    let mut boot_recovery =
-        super::host::BootRecovery::new(&state_dir, cfg_path, prev_heartbeat_ms, Arc::clone(&stop));
+    let mut boot_recovery = super::host::BootRecovery::new(
+        &state_dir,
+        cfg_path.clone(),
+        prev_heartbeat_ms,
+        Arc::clone(&stop),
+    );
+    let mut tmux_loss_watcher =
+        super::host::TmuxLossWatcher::new(&state_dir, cfg_path.clone(), Arc::clone(&stop));
+    let mut tmux_health_watch =
+        super::host::TmuxHealthWatch::new(&state_dir, cfg_path, Arc::clone(&stop));
     let mut slot_courier = super::slot_courier::SlotCourier::new(state_dir.clone());
     const SLOT_COURIER_EVERY: Duration = Duration::from_millis(500);
     let mut next_slot_courier = Instant::now();
@@ -231,6 +239,8 @@ pub fn run() -> Result<bool> {
         provider.tick(now, &say);
         keep_awake.tick(now, &say);
         boot_recovery.tick(now, &say);
+        tmux_loss_watcher.tick(now, &say);
+        tmux_health_watch.tick(now, &say);
         if now >= next_slot_courier {
             next_slot_courier = now + SLOT_COURIER_EVERY;
             tick_slot_courier_and_compact_watchdog(&state_dir, &mut slot_courier, &say);
@@ -303,6 +313,8 @@ pub fn run() -> Result<bool> {
     }
     keep_awake.stop(&say);
     boot_recovery.join();
+    tmux_loss_watcher.join();
+    tmux_health_watch.join();
     web_supervisor.stop_and_join();
     proactive_supervisor.stop_and_join(&say);
     slack_supervisor.stop_and_join(&say);
@@ -1737,7 +1749,7 @@ mod tests {
             "<array>\n        <string>/Users/someone/My Tools/cc-moss</string>\n        <string>daemon</string>\n        <string>run</string>\n    </array>",
             "<key>KeepAlive</key>\n    <true/>",
             "<key>RunAtLoad</key>\n    <true/>",
-            "<key>ThrottleInterval</key>\n    <integer>30</integer>",
+            "<key>ThrottleInterval</key>\n    <integer>5</integer>",
             "<key>ProcessType</key>\n    <string>Standard</string>",
             "<key>PATH</key>\n        <string>/opt/homebrew/bin:/usr/bin:/bin</string>",
             "<string>/Users/someone/.local/state/cc-moss/daemon/stdout.log</string>",

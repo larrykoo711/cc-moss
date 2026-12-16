@@ -12,7 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 use tungstenite::protocol::WebSocketConfig;
@@ -21,6 +21,10 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 /// Idle watchdog timeout (macOS sleep/wake half-open connection detector).
 pub const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(120);
+/// Wall-clock jump beyond monotonic elapsed time indicating macOS sleep/wake.
+pub const SLEEP_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+/// Maximum wait for a Pong reply after sending an active post-wake Ping probe.
+pub const WAKE_PING_DEADLINE: Duration = Duration::from_secs(5);
 /// Minimum reconnect backoff.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(2);
 /// Maximum reconnect backoff.
@@ -152,6 +156,24 @@ pub fn next_backoff(current: Duration) -> Duration {
     } else {
         current.saturating_mul(2).min(BACKOFF_MAX)
     }
+}
+
+/// Detect a macOS sleep/wake wall-clock jump: on macOS `Instant` (`mach_absolute_time`)
+/// pauses during system sleep while `SystemTime` advances across the sleep interval.
+/// Returns `true` when `wall_elapsed` exceeds `mono_elapsed` by more than
+/// [`SLEEP_WAKE_JUMP_THRESHOLD`] (15s).
+pub fn detect_sleep_wake_jump(mono_elapsed: Duration, wall_elapsed: Duration) -> bool {
+    wall_elapsed > mono_elapsed.saturating_add(SLEEP_WAKE_JUMP_THRESHOLD)
+}
+
+/// Return `true` when either monotonic or wall-clock idle time since the last valid
+/// frame meets or exceeds `watchdog_timeout`.
+pub fn watchdog_expired(
+    mono_elapsed: Duration,
+    wall_elapsed: Duration,
+    watchdog_timeout: Duration,
+) -> bool {
+    mono_elapsed >= watchdog_timeout || wall_elapsed >= watchdog_timeout
 }
 
 /// Why a single Socket Mode connection ended.
@@ -467,6 +489,10 @@ where
         .name("cc-moss-slack-ws".into())
         .spawn(move || {
             let mut last_activity = Instant::now();
+            let mut last_activity_wall = SystemTime::now();
+            let mut last_loop_mono = Instant::now();
+            let mut last_loop_wall = SystemTime::now();
+            let mut pending_wake_ping: Option<Instant> = None;
             loop {
                 if stop_bg.load(Ordering::Relaxed) || reader_stop_bg.load(Ordering::Relaxed) {
                     let _ = socket.close(None);
@@ -474,7 +500,13 @@ where
                 }
                 match socket.read() {
                     Ok(Message::Text(text)) => {
-                        last_activity = Instant::now();
+                        let now_mono = Instant::now();
+                        let now_wall = SystemTime::now();
+                        last_activity = now_mono;
+                        last_activity_wall = now_wall;
+                        last_loop_mono = now_mono;
+                        last_loop_wall = now_wall;
+                        pending_wake_ping = None;
                         match parse_frame(&text) {
                             Ok(frame) => {
                                 // ACK IMMEDIATELY before forwarding to the worker queue
@@ -518,13 +550,25 @@ where
                         }
                     }
                     Ok(Message::Ping(data)) => {
-                        last_activity = Instant::now();
+                        let now_mono = Instant::now();
+                        let now_wall = SystemTime::now();
+                        last_activity = now_mono;
+                        last_activity_wall = now_wall;
+                        last_loop_mono = now_mono;
+                        last_loop_wall = now_wall;
+                        pending_wake_ping = None;
                         if let Err(e) = socket.send(Message::Pong(data)) {
                             return SessionExit::Closed(format!("send pong failed: {e}"));
                         }
                     }
                     Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {
-                        last_activity = Instant::now();
+                        let now_mono = Instant::now();
+                        let now_wall = SystemTime::now();
+                        last_activity = now_mono;
+                        last_activity_wall = now_wall;
+                        last_loop_mono = now_mono;
+                        last_loop_wall = now_wall;
+                        pending_wake_ping = None;
                     }
                     Ok(Message::Close(frame)) => {
                         let reason = frame
@@ -539,7 +583,32 @@ where
                             let _ = socket.close(None);
                             return SessionExit::Stopped;
                         }
-                        if last_activity.elapsed() >= watchdog_timeout {
+                        let now_mono = Instant::now();
+                        let now_wall = SystemTime::now();
+                        let mono_step = now_mono.saturating_duration_since(last_loop_mono);
+                        let wall_step = now_wall.duration_since(last_loop_wall).unwrap_or_default();
+                        last_loop_mono = now_mono;
+                        last_loop_wall = now_wall;
+
+                        if detect_sleep_wake_jump(mono_step, wall_step)
+                            && pending_wake_ping.is_none()
+                        {
+                            if let Err(e) = socket.send(Message::Ping(b"wake".to_vec())) {
+                                return SessionExit::Closed(format!("wake ping failed: {e}"));
+                            }
+                            pending_wake_ping = Some(Instant::now());
+                        }
+                        if let Some(ping_sent) = pending_wake_ping {
+                            if ping_sent.elapsed() >= WAKE_PING_DEADLINE {
+                                let _ = socket.close(None);
+                                return SessionExit::WatchdogTimeout;
+                            }
+                        }
+                        let mono_idle = now_mono.saturating_duration_since(last_activity);
+                        let wall_idle = now_wall
+                            .duration_since(last_activity_wall)
+                            .unwrap_or_default();
+                        if watchdog_expired(mono_idle, wall_idle, watchdog_timeout) {
                             let _ = socket.close(None);
                             return SessionExit::WatchdogTimeout;
                         }
@@ -854,5 +923,60 @@ mod tests {
         assert_eq!(exit, SessionExit::Disconnect("refresh_requested".into()));
         assert_eq!(received.len(), 2);
         assert!(matches!(received[1], SocketFrame::Interactive { .. }));
+    }
+
+    #[test]
+    fn sleep_wake_jump_and_wall_clock_watchdog_detection() {
+        // Normal poll ticks (wall matches monotonic, or small jitter <= 15s) -> false.
+        assert!(!detect_sleep_wake_jump(
+            Duration::from_millis(250),
+            Duration::from_millis(260)
+        ));
+        assert!(!detect_sleep_wake_jump(
+            Duration::from_secs(2),
+            Duration::from_secs(17)
+        ));
+
+        // Sleep/wake jump: monotonic paused (2s) while wall-clock jumped (60s) -> true.
+        assert!(detect_sleep_wake_jump(
+            Duration::from_secs(2),
+            Duration::from_secs(60)
+        ));
+        assert!(detect_sleep_wake_jump(
+            Duration::from_millis(250),
+            Duration::from_secs(16)
+        ));
+
+        // Clock skew backwards (`duration_since` falls back to ZERO) -> false.
+        assert!(!detect_sleep_wake_jump(
+            Duration::from_secs(2),
+            Duration::ZERO
+        ));
+        assert!(!detect_sleep_wake_jump(
+            Duration::from_secs(10),
+            Duration::from_secs(1)
+        ));
+
+        // Watchdog triggers when EITHER monotonic or wall-clock meets/exceeds timeout.
+        assert!(!watchdog_expired(
+            Duration::from_secs(5),
+            Duration::from_secs(119),
+            WATCHDOG_TIMEOUT
+        ));
+        assert!(watchdog_expired(
+            Duration::from_secs(1),
+            Duration::from_secs(120),
+            WATCHDOG_TIMEOUT
+        ));
+        assert!(watchdog_expired(
+            Duration::from_secs(120),
+            Duration::ZERO,
+            WATCHDOG_TIMEOUT
+        ));
+        assert!(watchdog_expired(
+            Duration::from_secs(1),
+            Duration::from_secs(8 * 3600),
+            WATCHDOG_TIMEOUT
+        ));
     }
 }
