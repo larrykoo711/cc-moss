@@ -1,4 +1,3 @@
-// @larry-ui-source: components/console/search-model.ts
 /**
  * Pure TypeScript search model shared across inline SearchInputBar,
  * SearchTrigger, global SpotlightSearch, and full-page URL handoff.
@@ -146,11 +145,44 @@ export interface SearchPreviewField {
   label: string
   value: string
   mono?: boolean
+  /** Layout role inside SpotlightPreviewPane: `'path'` renders in a dedicated muted bottom path block. */
+  kind?: 'default' | 'path'
+}
+
+export type SearchPreviewMediaKind =
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'pdf'
+  | 'html'
+  | 'code'
+  | 'markdown'
+
+export interface SearchPreviewMedia {
+  kind: SearchPreviewMediaKind
+  /** Preview URL (`https:`, `http:`, `/` relative path, `blob:`, or `data:image/` for image/poster). */
+  src?: string
+  /** Inline markup (`html` srcDoc) or text snippet (`code` / `markdown`). */
+  content?: string
+  /** Accessible alt text or iframe title (defaults to item title). */
+  alt?: string
+  /** Optional poster image URL for video previews. */
+  poster?: string
+  /** Language or format badge displayed on code / markdown / document previews. */
+  language?: string
+  /** Optional MIME type metadata badge. */
+  mimeType?: string
+  /** Optional CSS aspect-ratio hint (e.g. `'16 / 9'`, `'4 / 3'`, `'1 / 1'`). */
+  aspectRatio?: string
+  /** Allow script execution in HTML iframe sandbox (defaults to `false` -> strict `sandbox=""`). */
+  allowScripts?: boolean
 }
 
 export interface SearchResultPreview {
   /** Concise eyebrow / category label above title. */
   eyebrow?: string
+  /** Optional rich media or web-previewable file stage rendered beneath Hero Header. */
+  media?: SearchPreviewMedia
   /** Optional rich summary paragraph displayed inside Quick Look pane. */
   summary?: string
   /** Optional body / code / log snippet lines. */
@@ -1094,4 +1126,72 @@ export function createAsyncSearchGuard(): AsyncSearchGuard {
       controller = null
     },
   }
+}
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|avif|svg\+xml);/i
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
+/**
+ * Validates and normalizes preview media URLs against a strict protocol allowlist:
+ * - `https:` / `http:`
+ * - root-relative paths starting with `/` (rejecting protocol-relative `//` or `/\`)
+ * - `blob:` object URLs
+ * - optionally `data:image/*` when `allowDataImage` is explicitly enabled (images/posters only)
+ */
+export function sanitizeSearchPreviewUrl(
+  raw: string | undefined | null,
+  options?: Readonly<{ allowDataImage?: boolean }>,
+): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return null
+    return trimmed
+  }
+
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('blob:')) {
+    return trimmed
+  }
+
+  if (options?.allowDataImage && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed
+  }
+
+  return null
+}
+
+/**
+ * Appends clean PDF viewer fragment parameters (`#toolbar=0&navpanes=0`) when absent.
+ */
+export function buildPdfPreviewSrc(safeSrc: string): string {
+  if (safeSrc.includes('#')) return safeSrc
+  return `${safeSrc}#toolbar=0&navpanes=0`
+}
+
+/**
+ * Resolves the iframe `sandbox` attribute for embeddable preview media.
+ * HTML defaults to strict empty `sandbox=""` (zero script execution, zero same-origin);
+ * PDF uses `allow-same-origin` without `allow-scripts`.
+ */
+export function resolvePreviewMediaSandbox(
+  media: Readonly<Pick<SearchPreviewMedia, 'kind' | 'allowScripts'>>,
+): string {
+  if (media.kind === 'html') {
+    return media.allowScripts ? 'allow-scripts' : ''
+  }
+  if (media.kind === 'pdf') {
+    return 'allow-same-origin'
+  }
+  return ''
+}
+
+/**
+ * Heavy embedded media kinds benefit from a short mount debounce when navigating
+ * rapidly with ArrowUp/ArrowDown keys to avoid iframe/decoder thrashing.
+ */
+export function isHeavyPreviewMediaKind(kind: SearchPreviewMediaKind | undefined): boolean {
+  return kind === 'pdf' || kind === 'html' || kind === 'video'
 }

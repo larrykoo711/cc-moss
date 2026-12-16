@@ -4,6 +4,7 @@ import {
   appendDownloadQuery,
   buildDemoPreview,
   buildSpaceDriveModel,
+  buildSpaceSpotlightMedia,
   inferDeliverableMime,
   inferDriveCategory,
   resolveInitialSpaceFolderId,
@@ -164,4 +165,89 @@ test('buildSpaceDriveModel constructs virtual root, flat gallery, nested inbox t
   assert.equal(model.quota.usedBytes, 1_000_000 + 48_200 + 186_400)
   const segSum = model.quota.segments.reduce((acc, s) => acc + s.bytes, 0)
   assert.equal(segSum, model.quota.usedBytes)
+})
+
+test('buildSpaceSpotlightMedia maps all browser-previewable file types for SpotlightPreviewPane', () => {
+  assert.equal(
+    buildSpaceSpotlightMedia({ id: 'f', parentId: null, kind: 'folder', name: '成品画廊', updatedAt: '12-08' }),
+    undefined,
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'img',
+      parentId: 'root:gallery',
+      kind: 'file',
+      name: 'iphone-duo.webp',
+      category: 'image',
+      mimeType: 'image/webp',
+      src: '/api/deliverables/1/raw',
+      updatedAt: '12-08',
+    }),
+    { kind: 'image', src: '/api/deliverables/1/raw', alt: 'iphone-duo.webp', mimeType: 'image/webp' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'pdf',
+      parentId: 'root:inbox',
+      kind: 'file',
+      name: 'invoice.pdf',
+      category: 'document',
+      mimeType: 'application/pdf',
+      src: '/api/inbox/2/raw',
+      updatedAt: '12-08',
+    }),
+    { kind: 'pdf', src: '/api/inbox/2/raw', alt: 'invoice.pdf', mimeType: 'application/pdf' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'html',
+      parentId: 'root:gallery',
+      kind: 'file',
+      name: 'dashboard.html',
+      category: 'document',
+      mimeType: 'text/html',
+      src: '/api/deliverables/3/raw',
+      updatedAt: '12-08',
+    }),
+    { kind: 'html', src: '/api/deliverables/3/raw', alt: 'dashboard.html', mimeType: 'text/html' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'md',
+      parentId: 'root:gallery',
+      kind: 'file',
+      name: 'rfc.md',
+      category: 'document',
+      mimeType: 'text/markdown',
+      excerpt: '# RFC\nDetails',
+      updatedAt: '12-08',
+    }),
+    { kind: 'markdown', content: '# RFC\nDetails', language: 'Markdown', alt: 'rfc.md', mimeType: 'text/markdown' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'vid',
+      parentId: 'root:inbox',
+      kind: 'file',
+      name: 'demo.mp4',
+      category: 'video',
+      mimeType: 'video/mp4',
+      src: '/api/inbox/4/raw',
+      updatedAt: '12-08',
+    }),
+    { kind: 'video', src: '/api/inbox/4/raw', poster: undefined, alt: 'demo.mp4', mimeType: 'video/mp4' },
+  )
+  assert.deepEqual(
+    buildSpaceSpotlightMedia({
+      id: 'aud',
+      parentId: 'root:inbox',
+      kind: 'file',
+      name: 'voice.mp3',
+      category: 'other',
+      mimeType: 'audio/mpeg',
+      src: '/api/inbox/5/raw',
+      updatedAt: '12-08',
+    }),
+    { kind: 'audio', src: '/api/inbox/5/raw', alt: 'voice.mp3', mimeType: 'audio/mpeg' },
+  )
 })

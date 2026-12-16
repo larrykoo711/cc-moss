@@ -5,6 +5,7 @@ import type {
   DriveQuotaConfig,
   DriveStorageSegment,
 } from '../../components/larry-ui'
+import type { SearchPreviewMedia } from '../../larry-ui/console/search-model'
 import type { DeliverableItem, InboxMediaItem, InboxResponse } from '../../lib/types'
 
 export const SPACE_GALLERY_FOLDER_ID = 'root:gallery'
@@ -48,6 +49,9 @@ export interface SpaceDriveModel {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif|svg|bmp|ico|tiff?)$/i
 const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv|avi|mpeg|mpg)$/i
+const AUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|flac|aac|opus)$/i
+const PDF_EXT_RE = /\.pdf$/i
+const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i
 const ARCHIVE_EXT_RE = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|dmg|pkg|iso)$/i
 const HTML_EXT_RE = /\.html?$/i
 const DOC_EXT_RE = /\.(md|markdown|mdx|txt|pdf|docx?|pptx?|xlsx?|rtf|pages|numbers|key|csv|tsv)$/i
@@ -165,6 +169,108 @@ export function appendDownloadQuery(url: string): string {
   if (!url) return url
   if (/[?&]download=1(?:&|$)/.test(url)) return url
   return `${url}${url.includes('?') ? '&' : '?'}download=1`
+}
+
+/**
+ * Derive a structured `SearchPreviewMedia` payload for `SpotlightPreviewPane` (larry-ui v3.11.6)
+ * so every browser-previewable file in Space (image, video, audio, PDF, HTML, Markdown, code)
+ * renders an interactive live preview directly in the Spotlight right pane.
+ */
+export function buildSpaceSpotlightMedia(entry: DriveEntry): SearchPreviewMedia | undefined {
+  if (entry.kind !== 'file') return undefined
+  const mime = (entry.mimeType ?? '').toLowerCase().split(';')[0] ?? ''
+  const name = entry.name
+
+  if (entry.html) {
+    return {
+      kind: 'html',
+      content: entry.html,
+      alt: name,
+      mimeType: entry.mimeType ?? 'text/html',
+    }
+  }
+
+  if (entry.category === 'image' || mime.startsWith('image/') || IMAGE_EXT_RE.test(name)) {
+    const src = entry.src ?? entry.thumbnailUrl
+    if (src) {
+      return { kind: 'image', src, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime.startsWith('audio/') || AUDIO_EXT_RE.test(name)) {
+    if (entry.src) {
+      return { kind: 'audio', src: entry.src, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (entry.category === 'video' || mime.startsWith('video/') || VIDEO_EXT_RE.test(name)) {
+    if (entry.src) {
+      return {
+        kind: 'video',
+        src: entry.src,
+        poster: entry.thumbnailUrl,
+        alt: name,
+        mimeType: entry.mimeType,
+      }
+    }
+    if (entry.thumbnailUrl) {
+      return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime === 'application/pdf' || PDF_EXT_RE.test(name)) {
+    if (entry.src) {
+      return {
+        kind: 'pdf',
+        src: entry.src,
+        alt: name,
+        mimeType: entry.mimeType ?? 'application/pdf',
+      }
+    }
+    if (entry.thumbnailUrl) {
+      return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime === 'text/html' || HTML_EXT_RE.test(name)) {
+    if (entry.src) {
+      return {
+        kind: 'html',
+        src: entry.src,
+        alt: name,
+        mimeType: entry.mimeType ?? 'text/html',
+      }
+    }
+  }
+
+  if ((mime === 'text/markdown' || MARKDOWN_EXT_RE.test(name)) && entry.excerpt) {
+    return {
+      kind: 'markdown',
+      content: entry.excerpt,
+      language: 'Markdown',
+      alt: name,
+      mimeType: entry.mimeType,
+    }
+  }
+
+  if (
+    (entry.category === 'code' ||
+      CODE_EXT_RE.test(name) ||
+      mime === 'application/json' ||
+      mime === 'text/plain') &&
+    entry.excerpt
+  ) {
+    const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toUpperCase() : undefined
+    return {
+      kind: 'code',
+      content: entry.excerpt,
+      language: ext,
+      alt: name,
+      mimeType: entry.mimeType,
+    }
+  }
+
+  return undefined
 }
 
 function normalizeRelPath(raw: string): string {

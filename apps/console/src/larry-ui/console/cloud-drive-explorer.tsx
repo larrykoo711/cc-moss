@@ -1,4 +1,3 @@
-// @larry-ui-source: components/console/cloud-drive-explorer.tsx
 import {
   RiArrowLeftSLine,
   RiArrowRightSLine,
@@ -89,6 +88,7 @@ import { SearchInputBar } from './search-input-bar'
 import {
   createSearchState,
   type SearchPreviewField,
+  type SearchPreviewMedia,
   type SearchQueryState,
   type SearchResultItem,
 } from './search-model'
@@ -705,6 +705,103 @@ function buildLightboxItem(
     downloadUrl: entry.src,
     meta,
   }
+}
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|svg|bmp|ico)$/i
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|ogv)$/i
+const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a|flac|aac)$/i
+const HTML_EXT_RE = /\.(?:html?)$/i
+const MARKDOWN_EXT_RE = /\.(?:mdx?|markdown)$/i
+const PDF_EXT_RE = /\.pdf$/i
+
+function extractFileExtLabel(name: string): string | undefined {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot >= name.length - 1) return undefined
+  return name.slice(dot + 1).toUpperCase()
+}
+
+function buildDriveSpotlightMedia(entry: DriveEntry): SearchPreviewMedia | undefined {
+  if (entry.kind !== 'file') return undefined
+  const mime = entry.mimeType?.toLowerCase() ?? ''
+  const name = entry.name
+
+  if (entry.html) {
+    return {
+      kind: 'html',
+      content: entry.html,
+      alt: name,
+      mimeType: entry.mimeType ?? 'text/html',
+    }
+  }
+
+  if (entry.category === 'image' || mime.startsWith('image/') || IMAGE_EXT_RE.test(name)) {
+    const src = entry.src ?? entry.thumbnailUrl
+    if (src) {
+      return { kind: 'image', src, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime.startsWith('audio/') || AUDIO_EXT_RE.test(name)) {
+    if (entry.src) {
+      return { kind: 'audio', src: entry.src, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (entry.category === 'video' || mime.startsWith('video/') || VIDEO_EXT_RE.test(name)) {
+    if (entry.src) {
+      return {
+        kind: 'video',
+        src: entry.src,
+        poster: entry.thumbnailUrl,
+        alt: name,
+        mimeType: entry.mimeType,
+      }
+    }
+    if (entry.thumbnailUrl) {
+      return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime === 'application/pdf' || PDF_EXT_RE.test(name)) {
+    if (entry.src) {
+      return { kind: 'pdf', src: entry.src, alt: name, mimeType: entry.mimeType ?? 'application/pdf' }
+    }
+    if (entry.thumbnailUrl) {
+      return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
+    }
+  }
+
+  if (mime === 'text/html' || HTML_EXT_RE.test(name)) {
+    if (entry.src) {
+      return { kind: 'html', src: entry.src, alt: name, mimeType: entry.mimeType ?? 'text/html' }
+    }
+  }
+
+  if ((mime === 'text/markdown' || MARKDOWN_EXT_RE.test(name)) && entry.excerpt) {
+    return {
+      kind: 'markdown',
+      content: entry.excerpt,
+      language: 'Markdown',
+      alt: name,
+      mimeType: entry.mimeType,
+    }
+  }
+
+  if (entry.category === 'code' && entry.excerpt) {
+    return {
+      kind: 'code',
+      content: entry.excerpt,
+      language: extractFileExtLabel(name) ?? 'Code',
+      alt: name,
+      mimeType: entry.mimeType,
+    }
+  }
+
+  if (entry.thumbnailUrl) {
+    return { kind: 'image', src: entry.thumbnailUrl, alt: name, mimeType: entry.mimeType }
+  }
+
+  return undefined
 }
 
 interface EntryActionLabels {
@@ -1661,7 +1758,7 @@ export function CloudDriveExplorer({
           mono: true,
         },
         { label: ui.meta.updated, value: entry.updatedAt, mono: true },
-        { label: ui.meta.path, value: entry.path ?? parentPath, mono: true },
+        { label: ui.meta.path, value: entry.path ?? parentPath, mono: true, kind: 'path' },
       ]
       if (entry.owner) {
         fields.push({ label: ui.meta.owner, value: entry.owner })
@@ -1672,6 +1769,8 @@ export function CloudDriveExplorer({
       if (entry.dimensions) {
         fields.push({ label: ui.meta.dimensions, value: entry.dimensions, mono: true })
       }
+
+      const previewMedia = buildDriveSpotlightMedia(entry)
 
       return {
         id: entry.id,
@@ -1691,6 +1790,7 @@ export function CloudDriveExplorer({
         primaryActionLabel: isFolder ? ui.open : ui.quickLook,
         preview: {
           eyebrow: parentPath,
+          media: previewMedia,
           excerpt: entry.excerpt,
           fields,
           tags: [
@@ -2629,46 +2729,37 @@ export function CloudDriveExplorer({
       if (!item || !entry) {
         return <SpotlightPreviewPane item={item} query={state.text} />
       }
-      const spec = resolveFileTypeSpec({
-        name: entry.name,
-        mimeType: entry.mimeType,
-        kind: entry.kind,
-        category: entry.category,
-        thumbnailUrl: entry.thumbnailUrl,
-        src: entry.src,
-        hasCustomThumbnail: Boolean(entry.renderThumbnail),
-      })
-      const hasVisual = entry.kind === 'file' && spec.supportsGridThumbnail
-      if (!hasVisual) {
-        return (
-          <SpotlightPreviewPane
-            item={item}
-            query={state.text}
-            icon={renderSpotlightItemIcon(item)}
-          />
-        )
-      }
+      const hasCustomRenderer = entry.kind === 'file' && Boolean(entry.renderThumbnail)
       return (
-        <div className="flex flex-col">
-          <div className="px-6 pt-6">
-            <div className="aspect-[16/10] w-full overflow-hidden rounded-xl border border-border bg-muted/30">
-              {renderFilePreviewSurface(
-                entry,
-                'inspector',
-                categoryLabels[entry.category ?? 'other'],
-                { iconVariant: fileIconVariant, iconTone: fileIconTone },
-              )}
-            </div>
-          </div>
-          <SpotlightPreviewPane
-            item={item}
-            query={state.text}
-            icon={renderSpotlightItemIcon(item)}
-          />
-        </div>
+        <SpotlightPreviewPane
+          item={item}
+          query={state.text}
+          icon={renderSpotlightItemIcon(item)}
+          onOpenMedia={entry.kind === 'file' ? handleSpotlightSelect : undefined}
+          renderMedia={
+            hasCustomRenderer
+              ? () => (
+                  <button
+                    type="button"
+                    data-slot="spotlight-preview-media-trigger"
+                    aria-label={`${ui.quickLook} ${entry.name}`}
+                    onClick={() => handleSpotlightSelect(item)}
+                    className="group/media relative block aspect-[16/10] max-h-[240px] w-full cursor-pointer overflow-hidden bg-muted/30 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed"
+                  >
+                    {renderFilePreviewSurface(
+                      entry,
+                      'inspector',
+                      categoryLabels[entry.category ?? 'other'],
+                      { iconVariant: fileIconVariant, iconTone: fileIconTone },
+                    )}
+                  </button>
+                )
+              : undefined
+          }
+        />
       )
     },
-    [categoryLabels, fileIconVariant, renderSpotlightItemIcon],
+    [categoryLabels, fileIconTone, fileIconVariant, handleSpotlightSelect, renderSpotlightItemIcon, ui.quickLook],
   )
 
   const registerItemNode = useCallback((id: string, node: HTMLElement | null) => {

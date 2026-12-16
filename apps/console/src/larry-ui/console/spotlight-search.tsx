@@ -1,4 +1,3 @@
-// @larry-ui-source: components/console/spotlight-search.tsx
 import {
   RiApps2Line,
   RiArrowDownSLine,
@@ -7,17 +6,26 @@ import {
   RiArrowUpDownLine,
   RiCheckLine,
   RiCloseLine,
+  RiCodeSSlashLine,
   RiCommandLine,
   RiCornerDownLeftLine,
   RiDeleteBin6Line,
+  RiFilePdf2Line,
   RiFileTextLine,
+  RiFilmLine,
   RiFireLine,
+  RiFullscreenLine,
   RiHistoryLine,
+  RiImageLine,
   RiLoader4Line,
+  RiMarkdownLine,
+  RiMusic2Line,
   RiSearchLine,
+  RiShieldCheckLine,
   RiSparkling2Line,
   RiStarFill,
   RiStarLine,
+  RiZoomInLine,
 } from '@remixicon/react'
 import { Dialog, Popover } from 'radix-ui'
 import {
@@ -28,6 +36,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from 'react'
 import { isComposingKey, useComposingKeyGuard } from '../hooks/use-composed-input'
@@ -36,6 +45,7 @@ import { useIsMobile, useIsTabletOrBelow } from '../hooks/use-media-query'
 import { HIDDEN_SCROLLBAR, useScrollFade } from '../hooks/use-scroll-fade'
 import {
   buildFilterToken,
+  buildPdfPreviewSrc,
   commitTrailingQualifier,
   computeResultTabCounts,
   createAsyncSearchGuard,
@@ -48,8 +58,11 @@ import {
   getQualifierCompletion,
   getSearchHistoryWeightTier,
   hasActiveSearchQuery,
+  isHeavyPreviewMediaKind,
   matchScopeAlias,
+  resolvePreviewMediaSandbox,
   sameFilterToken,
+  sanitizeSearchPreviewUrl,
   toggleFilterToken,
   tokenizeHighlight,
   type SearchControlSize,
@@ -57,6 +70,7 @@ import {
   type SearchHistoryEntry,
   type SearchItemAction,
   type SearchNavFrame,
+  type SearchPreviewMedia,
   type SearchQualifierDef,
   type SearchQueryState,
   type SearchQuickBadge,
@@ -334,9 +348,651 @@ function SpotlightPreviewSkeleton() {
   )
 }
 
+const PREVIEW_CHECKERBOARD_STYLE: CSSProperties = {
+  backgroundImage:
+    'repeating-conic-gradient(color-mix(in oklch, var(--foreground) 4.5%, transparent) 0% 25%, transparent 0% 50%)',
+  backgroundSize: '14px 14px',
+}
+
+const AUDIO_WAVEFORM_BARS: readonly number[] = [
+  32, 58, 86, 44, 96, 68, 38, 78, 100, 62, 48, 84, 54, 72, 40, 90, 64, 34, 76, 50,
+]
+
+const HEAVY_PREVIEW_DEBOUNCE_MS = 110
+
+function renderMarkdownPreviewBlocks(content: string, query: string): ReactNode {
+  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  const nodes: ReactNode[] = []
+  let idx = 0
+
+  while (idx < lines.length) {
+    const raw = lines[idx] ?? ''
+    const trimmed = raw.trim()
+
+    if (!trimmed) {
+      idx += 1
+      continue
+    }
+
+    if (trimmed.startsWith('```')) {
+      const codeLines: string[] = []
+      idx += 1
+      while (idx < lines.length && !(lines[idx] ?? '').trim().startsWith('```')) {
+        codeLines.push(lines[idx] ?? '')
+        idx += 1
+      }
+      if (idx < lines.length) idx += 1
+      nodes.push(
+        <pre
+          key={`code-${idx}`}
+          className="overflow-x-auto rounded-lg border border-border/60 bg-muted/55 px-2.5 py-2 font-mono text-[10.5px] leading-[1.5] text-foreground/90"
+        >
+          <code>
+            <HighlightText text={codeLines.join('\n')} query={query} />
+          </code>
+        </pre>,
+      )
+      continue
+    }
+
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed)
+    if (headingMatch) {
+      const level = headingMatch[1]?.length ?? 1
+      const headingText = headingMatch[2] ?? ''
+      nodes.push(
+        <p
+          key={`h-${idx}`}
+          className={joinClass(
+            'font-semibold tracking-tight text-foreground',
+            level === 1 ? 'text-[13px] leading-snug' : level === 2 ? 'text-xs leading-snug' : 'text-[11.5px]',
+          )}
+        >
+          <HighlightText text={headingText} query={query} />
+        </p>,
+      )
+      idx += 1
+      continue
+    }
+
+    if (trimmed.startsWith('>')) {
+      const quoteText = trimmed.replace(/^>\s?/, '')
+      nodes.push(
+        <blockquote
+          key={`q-${idx}`}
+          className="border-l-2 border-brand-accent/45 pl-2.5 text-[11.5px] leading-relaxed text-muted-foreground"
+        >
+          <HighlightText text={quoteText} query={query} />
+        </blockquote>,
+      )
+      idx += 1
+      continue
+    }
+
+    if (/^[-*+]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
+      const listItems: string[] = []
+      while (
+        idx < lines.length &&
+        (/^[-*+]\s+/.test((lines[idx] ?? '').trim()) || /^\d+\.\s+/.test((lines[idx] ?? '').trim()))
+      ) {
+        listItems.push((lines[idx] ?? '').trim().replace(/^(?:[-*+]|\d+\.)\s+/, ''))
+        idx += 1
+      }
+      nodes.push(
+        <ul key={`ul-${idx}`} className="list-disc space-y-1 pl-3.5 text-[11.5px] leading-relaxed text-foreground/85">
+          {listItems.map((entry, itemIdx) => (
+            <li key={itemIdx}>
+              <HighlightText text={entry} query={query} />
+            </li>
+          ))}
+        </ul>,
+      )
+      continue
+    }
+
+    nodes.push(
+      <p key={`p-${idx}`} className="text-[11.5px] leading-relaxed text-foreground/85">
+        <HighlightText text={trimmed} query={query} />
+      </p>,
+    )
+    idx += 1
+  }
+
+  return nodes
+}
+
+function SpotlightPreviewMediaFallback({
+  icon,
+  title,
+  detail,
+  onOpen,
+}: Readonly<{
+  icon: ReactNode
+  title: string
+  detail?: string
+  onOpen?: () => void
+}>) {
+  return (
+    <div
+      data-slot="spotlight-preview-media-fallback"
+      className="flex min-h-[124px] flex-col items-center justify-center gap-2 px-4 py-5 text-center"
+    >
+      <div className="inline-flex size-9 items-center justify-center rounded-xl border border-border/70 bg-card text-muted-foreground shadow-2xs">
+        {icon}
+      </div>
+      <div className="space-y-0.5">
+        <p className="text-xs font-medium text-foreground">{title}</p>
+        {detail ? (
+          <p className="font-mono text-[10.5px] text-muted-foreground">{detail}</p>
+        ) : null}
+      </div>
+      {onOpen ? (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="mt-1 inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed"
+        >
+          <RiFullscreenLine className="size-3.5" aria-hidden="true" />
+          <span>打开预览</span>
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+function SpotlightPreviewMediaStage<TMeta = unknown>({
+  item,
+  media,
+  query,
+  onOpenMedia,
+}: Readonly<{
+  item: SearchResultItem<TMeta>
+  media: SearchPreviewMedia
+  query: string
+  onOpenMedia?: (item: SearchResultItem<TMeta>) => void
+}>) {
+  const stageKey = `${item.id}:${media.kind}:${media.src ?? ''}:${media.content?.length ?? 0}`
+  const isHeavy = isHeavyPreviewMediaKind(media.kind)
+  const mountedOnceRef = useRef(false)
+  const [settledHeavyKey, setSettledHeavyKey] = useState<string>(() => stageKey)
+
+  useEffect(() => {
+    if (!mountedOnceRef.current) {
+      mountedOnceRef.current = true
+      setSettledHeavyKey(stageKey)
+      return
+    }
+    if (!isHeavy) {
+      setSettledHeavyKey(stageKey)
+      return
+    }
+    const timer = setTimeout(() => {
+      setSettledHeavyKey(stageKey)
+    }, HEAVY_PREVIEW_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [stageKey, isHeavy])
+
+  const safeImageSrc = useMemo(
+    () => sanitizeSearchPreviewUrl(media.src, { allowDataImage: true }),
+    [media.src],
+  )
+  const safePosterSrc = useMemo(
+    () => sanitizeSearchPreviewUrl(media.poster, { allowDataImage: true }),
+    [media.poster],
+  )
+  const safeEmbedSrc = useMemo(
+    () => sanitizeSearchPreviewUrl(media.src, { allowDataImage: false }),
+    [media.src],
+  )
+
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const [imgState, setImgState] = useState<'loading' | 'loaded' | 'error'>('loading')
+
+  useLayoutEffect(() => {
+    if (media.kind !== 'image') return
+    if (!safeImageSrc) {
+      setImgState('error')
+      return
+    }
+    const el = imgRef.current
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgState('loaded')
+      return
+    }
+    setImgState('loading')
+  }, [media.kind, safeImageSrc])
+
+  const openHandler = onOpenMedia ? () => onOpenMedia(item) : undefined
+  const mediaLabel = media.alt ?? item.title
+  const waitingHeavy = isHeavy && settledHeavyKey !== stageKey
+  const aspectStyle: CSSProperties | undefined = media.aspectRatio
+    ? { aspectRatio: media.aspectRatio }
+    : undefined
+
+  if (waitingHeavy) {
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind={media.kind}
+        className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        <div
+          data-slot="spotlight-preview-media-loading"
+          className="flex h-[200px] flex-col items-center justify-center gap-2.5 p-4"
+        >
+          <div className="h-24 w-3/4 rounded-lg larry-shimmer" />
+          <div className="h-2.5 w-1/3 rounded larry-shimmer opacity-70" />
+        </div>
+      </div>
+    )
+  }
+
+  if (media.kind === 'image') {
+    if (!safeImageSrc || imgState === 'error') {
+      return (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="image"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          <SpotlightPreviewMediaFallback
+            icon={<RiImageLine className="size-4.5" aria-hidden="true" />}
+            title="图片预览暂不可用"
+            detail={media.mimeType ?? item.title}
+            onOpen={openHandler}
+          />
+        </div>
+      )
+    }
+
+    const imageBody = (
+      <div
+        style={{ ...PREVIEW_CHECKERBOARD_STYLE, ...aspectStyle }}
+        className="relative flex min-h-[136px] max-h-[240px] w-full items-center justify-center overflow-hidden bg-muted/35 p-2"
+      >
+        {imgState === 'loading' ? (
+          <div
+            data-slot="spotlight-preview-media-loading"
+            className="pointer-events-none absolute inset-3 rounded-lg larry-shimmer"
+          />
+        ) : null}
+        <img
+          ref={imgRef}
+          key={safeImageSrc}
+          src={safeImageSrc}
+          alt={mediaLabel}
+          decoding="async"
+          onLoad={() => setImgState('loaded')}
+          onError={() => setImgState('error')}
+          className={joinClass(
+            'max-h-[224px] w-full object-contain transition-opacity duration-200',
+            imgState === 'loaded' ? 'opacity-100' : 'opacity-0',
+          )}
+        />
+        {openHandler ? (
+          <span
+            data-slot="spotlight-preview-media-zoom"
+            className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1 rounded-full border border-border/80 bg-popover/90 px-2 py-0.5 text-[10.5px] font-medium text-foreground shadow-xs backdrop-blur-xs transition-[opacity,transform] delay-0 opacity-0 group-hover/media:opacity-100 group-hover/media:delay-[90ms] group-focus-visible/media:opacity-100 group-focus-visible/media:delay-0 [@media(hover:none)]:opacity-95"
+          >
+            <RiZoomInLine className="size-3" aria-hidden="true" />
+            <span>点击放大</span>
+          </span>
+        ) : null}
+      </div>
+    )
+
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind="image"
+        className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        {openHandler ? (
+          <button
+            type="button"
+            data-slot="spotlight-preview-media-trigger"
+            aria-label={`放大预览 ${mediaLabel}`}
+            onClick={openHandler}
+            className="group/media block w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed"
+          >
+            {imageBody}
+          </button>
+        ) : (
+          imageBody
+        )}
+      </div>
+    )
+  }
+
+  if (media.kind === 'video') {
+    if (!safeEmbedSrc) {
+      return (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="video"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          <SpotlightPreviewMediaFallback
+            icon={<RiFilmLine className="size-4.5" aria-hidden="true" />}
+            title="视频预览暂不可用"
+            detail={media.mimeType ?? item.title}
+            onOpen={openHandler}
+          />
+        </div>
+      )
+    }
+
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind="video"
+        className="group/media relative overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        <video
+          key={stageKey}
+          src={safeEmbedSrc}
+          poster={safePosterSrc ?? undefined}
+          controls
+          playsInline
+          preload="metadata"
+          aria-label={mediaLabel}
+          style={aspectStyle}
+          className="block max-h-[240px] w-full bg-background/85 object-contain"
+        />
+        {openHandler ? (
+          <button
+            type="button"
+            data-slot="spotlight-preview-media-trigger"
+            aria-label={`打开视频完整预览 ${mediaLabel}`}
+            onClick={openHandler}
+            className="absolute top-2 right-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-full border border-border/80 bg-popover/90 text-foreground shadow-xs backdrop-blur-xs transition-[opacity,background-color] delay-0 opacity-0 hover:bg-accent group-hover/media:opacity-100 group-hover/media:delay-[90ms] focus-visible:opacity-100 focus-visible:delay-0 [@media(hover:none)]:opacity-95 disabled:cursor-not-allowed"
+          >
+            <RiFullscreenLine className="size-3.5" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (media.kind === 'audio') {
+    if (!safeEmbedSrc) {
+      return (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="audio"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          <SpotlightPreviewMediaFallback
+            icon={<RiMusic2Line className="size-4.5" aria-hidden="true" />}
+            title="音频预览暂不可用"
+            detail={media.mimeType ?? item.title}
+            onOpen={openHandler}
+          />
+        </div>
+      )
+    }
+
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind="audio"
+        className="overflow-hidden rounded-xl border border-border/70 bg-card/85 p-3.5 shadow-2xs"
+      >
+        <div className="mb-3 flex items-center gap-3">
+          <div className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-brand-accent/25 bg-brand-accent-bg text-brand-accent">
+            <RiMusic2Line className="size-4.5" aria-hidden="true" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <p className="truncate text-xs font-medium text-foreground">{mediaLabel}</p>
+              {media.mimeType ? (
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {media.mimeType}
+                </span>
+              ) : null}
+            </div>
+            <div className="mt-1.5 flex h-4 items-end gap-[3px]" aria-hidden="true">
+              {AUDIO_WAVEFORM_BARS.map((pct, barIdx) => (
+                <span
+                  key={barIdx}
+                  style={{ height: `${Math.max(20, pct)}%` }}
+                  className="w-[3px] flex-1 rounded-full bg-brand-accent/40"
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+        <audio
+          key={stageKey}
+          src={safeEmbedSrc}
+          controls
+          preload="metadata"
+          aria-label={mediaLabel}
+          className="h-9 w-full"
+        />
+      </div>
+    )
+  }
+
+  if (media.kind === 'pdf') {
+    if (!safeEmbedSrc) {
+      return (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="pdf"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          <SpotlightPreviewMediaFallback
+            icon={<RiFilePdf2Line className="size-4.5" aria-hidden="true" />}
+            title="PDF 文档预览暂不可用"
+            detail={media.mimeType ?? 'application/pdf'}
+            onOpen={openHandler}
+          />
+        </div>
+      )
+    }
+
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind="pdf"
+        className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        <div className="flex h-7 items-center justify-between gap-2 border-b border-border/60 bg-card/90 px-2.5">
+          <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-muted-foreground">
+            <RiFilePdf2Line className="size-3.5 text-brand-accent" aria-hidden="true" />
+            <span>PDF 预览</span>
+          </span>
+          {openHandler ? (
+            <button
+              type="button"
+              data-slot="spotlight-preview-media-trigger"
+              aria-label={`打开 PDF 完整预览 ${mediaLabel}`}
+              onClick={openHandler}
+              className="inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed"
+            >
+              <RiFullscreenLine className="size-3" aria-hidden="true" />
+              <span>放大</span>
+            </button>
+          ) : null}
+        </div>
+        <iframe
+          key={stageKey}
+          src={buildPdfPreviewSrc(safeEmbedSrc)}
+          title={mediaLabel}
+          sandbox={resolvePreviewMediaSandbox(media)}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          className="block h-[212px] w-full border-0 bg-card"
+        />
+      </div>
+    )
+  }
+
+  if (media.kind === 'html') {
+    const hasInlineHtml = typeof media.content === 'string' && media.content.trim().length > 0
+    if (!hasInlineHtml && !safeEmbedSrc) {
+      return (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="html"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          <SpotlightPreviewMediaFallback
+            icon={<RiCodeSSlashLine className="size-4.5" aria-hidden="true" />}
+            title="HTML 预览暂不可用"
+            detail={media.mimeType ?? 'text/html'}
+            onOpen={openHandler}
+          />
+        </div>
+      )
+    }
+
+    const sandboxValue = resolvePreviewMediaSandbox(media)
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind="html"
+        className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        <div className="flex h-7 items-center justify-between gap-2 border-b border-border/60 bg-card/90 px-2.5">
+          <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-muted-foreground">
+            <RiCodeSSlashLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+            <span>{media.language ?? 'HTML'}</span>
+            {!media.allowScripts ? (
+              <span className="inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-px text-[10px] text-muted-foreground">
+                <RiShieldCheckLine className="size-2.5" aria-hidden="true" />
+                <span>安全沙箱</span>
+              </span>
+            ) : null}
+          </div>
+          {openHandler ? (
+            <button
+              type="button"
+              data-slot="spotlight-preview-media-trigger"
+              aria-label={`打开 HTML 完整预览 ${mediaLabel}`}
+              onClick={openHandler}
+              className="inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed"
+            >
+              <RiFullscreenLine className="size-3" aria-hidden="true" />
+              <span>放大</span>
+            </button>
+          ) : null}
+        </div>
+        {hasInlineHtml ? (
+          <iframe
+            key={stageKey}
+            srcDoc={media.content}
+            title={mediaLabel}
+            sandbox={sandboxValue}
+            referrerPolicy="no-referrer"
+            loading="lazy"
+            className="block h-[212px] w-full border-0 bg-card"
+          />
+        ) : (
+          <iframe
+            key={stageKey}
+            src={safeEmbedSrc ?? undefined}
+            title={mediaLabel}
+            sandbox={sandboxValue}
+            referrerPolicy="no-referrer"
+            loading="lazy"
+            className="block h-[212px] w-full border-0 bg-card"
+          />
+        )}
+      </div>
+    )
+  }
+
+  // code | markdown
+  const textContent = media.content?.trim() ?? ''
+  if (!textContent) {
+    return (
+      <div
+        data-slot="spotlight-preview-media"
+        data-media-kind={media.kind}
+        className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+      >
+        <SpotlightPreviewMediaFallback
+          icon={
+            media.kind === 'markdown' ? (
+              <RiMarkdownLine className="size-4.5" aria-hidden="true" />
+            ) : (
+              <RiCodeSSlashLine className="size-4.5" aria-hidden="true" />
+            )
+          }
+          title={media.kind === 'markdown' ? '暂无 Markdown 预览片段' : '暂无代码预览片段'}
+          detail={media.language ?? media.mimeType}
+          onOpen={openHandler}
+        />
+      </div>
+    )
+  }
+
+  const lineCount = textContent.split(/\r?\n/).length
+  const badgeLabel = media.language ?? (media.kind === 'markdown' ? 'Markdown' : 'Code')
+
+  return (
+    <div
+      data-slot="spotlight-preview-media"
+      data-media-kind={media.kind}
+      className="overflow-hidden rounded-xl border border-border/70 bg-card/85 shadow-2xs"
+    >
+      <div className="flex h-7 items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5">
+        <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-muted-foreground">
+          {media.kind === 'markdown' ? (
+            <RiMarkdownLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+          ) : (
+            <RiCodeSSlashLine className="size-3.5 text-brand-accent" aria-hidden="true" />
+          )}
+          <span className="font-mono">{badgeLabel}</span>
+        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {lineCount} 行
+          </span>
+          {openHandler ? (
+            <button
+              type="button"
+              data-slot="spotlight-preview-media-trigger"
+              aria-label={`打开完整预览 ${mediaLabel}`}
+              onClick={openHandler}
+              className="inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed"
+            >
+              <RiFullscreenLine className="size-3" aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      <div className="scrollbar-slim max-h-[200px] overflow-y-auto overscroll-contain px-3 py-2.5">
+        {media.kind === 'markdown' ? (
+          <div className="space-y-2">{renderMarkdownPreviewBlocks(textContent, query)}</div>
+        ) : (
+          <pre className="font-mono text-[11px] leading-[1.55] whitespace-pre-wrap break-words text-foreground/90">
+            <code>
+              <HighlightText text={textContent} query={query} />
+            </code>
+          </pre>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export interface SpotlightPreviewPaneProps<TMeta = unknown> {
+  item: SearchResultItem<TMeta> | null
+  query: string
+  icon?: ReactNode
+  qualifiers?: readonly SearchQualifierDef[]
+  loading?: boolean
+  /** Fired when user clicks an interactive media stage (e.g. image) or expand trigger to open full Lightbox/viewer. */
+  onOpenMedia?: (item: SearchResultItem<TMeta>) => void
+  /** Optional escape-hatch renderer for a custom media stage beneath Hero Header. */
+  renderMedia?: (item: SearchResultItem<TMeta>) => ReactNode
+}
+
 /**
  * Editorial Quick Look / Raycast-style right preview pane with clear hierarchy:
- * hero icon + eyebrow + 15px title -> lead summary -> recessed excerpt -> hairline metadata rows.
+ * hero icon + eyebrow + 15px title -> optional live media stage -> lead summary -> recessed excerpt -> compact metadata + muted path block.
  */
 export function SpotlightPreviewPane<TMeta = unknown>({
   item,
@@ -344,13 +1000,9 @@ export function SpotlightPreviewPane<TMeta = unknown>({
   icon,
   qualifiers = [],
   loading = false,
-}: Readonly<{
-  item: SearchResultItem<TMeta> | null
-  query: string
-  icon?: ReactNode
-  qualifiers?: readonly SearchQualifierDef[]
-  loading?: boolean
-}>) {
+  onOpenMedia,
+  renderMedia,
+}: Readonly<SpotlightPreviewPaneProps<TMeta>>) {
   if (loading && !item) {
     return <SpotlightPreviewSkeleton />
   }
@@ -381,10 +1033,34 @@ export function SpotlightPreviewPane<TMeta = unknown>({
     preview?.eyebrow ??
     (item.breadcrumbs && item.breadcrumbs.length > 0 ? item.breadcrumbs.join(' / ') : item.group)
 
+  const customMediaNode = renderMedia ? renderMedia(item) : null
+  const hasMediaStage = Boolean(customMediaNode || preview?.media)
+  const standardFields = preview?.fields
+    ? preview.fields.filter((field) => field.kind !== 'path')
+    : []
+  const pathFields = preview?.fields
+    ? preview.fields.filter((field) => field.kind === 'path')
+    : []
+  const hasFields = standardFields.length > 0 || pathFields.length > 0
+
+  const subtitleMatchesPath =
+    Boolean(item.subtitle) && pathFields.some((field) => field.value === item.subtitle)
+  const leadSummaryText = preview?.summary ?? (subtitleMatchesPath ? undefined : item.subtitle)
+  const showExcerpt =
+    Boolean(preview?.excerpt) &&
+    !(
+      (preview?.media?.kind === 'code' || preview?.media?.kind === 'markdown') &&
+      preview.media.content?.trim() === preview.excerpt?.trim()
+    )
+
   return (
-    <div data-slot="spotlight-preview-pane" className="flex flex-col gap-5 p-6">
+    <div
+      data-slot="spotlight-preview-pane"
+      data-has-media={hasMediaStage ? 'true' : 'false'}
+      className={joinClass('flex flex-col', hasMediaStage ? 'gap-3.5 p-5' : 'gap-5 p-6')}
+    >
       {/* Hero Header */}
-      <div className="flex items-start gap-3.5">
+      <div className="flex items-start gap-3">
         <div className="inline-flex size-10 shrink-0 items-center justify-center rounded-xl border border-brand-accent/25 bg-brand-accent-bg text-brand-accent shadow-2xs">
           {icon ?? <RiFileTextLine className="size-5" aria-hidden="true" />}
         </div>
@@ -406,44 +1082,101 @@ export function SpotlightPreviewPane<TMeta = unknown>({
               )}
             </div>
           </div>
-          <h3 className="text-[15px] leading-snug font-semibold tracking-tight text-foreground">
+          <h3 className="break-words text-[15px] leading-snug font-semibold tracking-tight text-foreground">
             <HighlightText text={item.title} query={query} />
           </h3>
         </div>
       </div>
 
+      {/* Live Rich Media / Previewable File Stage */}
+      {customMediaNode ? (
+        <div
+          data-slot="spotlight-preview-media"
+          data-media-kind="custom"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/35"
+        >
+          {customMediaNode}
+        </div>
+      ) : preview?.media ? (
+        <SpotlightPreviewMediaStage
+          item={item}
+          media={preview.media}
+          query={query}
+          onOpenMedia={onOpenMedia}
+        />
+      ) : null}
+
       {/* Lead Summary */}
-      {(preview?.summary ?? item.subtitle) && (
-        <p className="text-[13px] leading-relaxed text-foreground/85">
-          <HighlightText text={preview?.summary ?? item.subtitle ?? ''} query={query} />
+      {leadSummaryText && (
+        <p className="text-[12.5px] leading-relaxed text-foreground/85">
+          <HighlightText text={leadSummaryText} query={query} />
         </p>
       )}
 
       {/* Recessed Excerpt / Snippet */}
-      {preview?.excerpt && (
-        <div className="rounded-xl border border-border/70 bg-card p-3.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-foreground shadow-2xs">
+      {showExcerpt && preview?.excerpt && (
+        <div className="rounded-xl border border-border/70 bg-card p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-foreground shadow-2xs">
           <HighlightText text={preview.excerpt} query={query} />
         </div>
       )}
 
-      {/* Raycast Inspector Hairline Metadata Rows */}
-      {preview?.fields && preview.fields.length > 0 && (
-        <dl className="divide-y divide-border/60 rounded-xl border border-border/70 bg-card px-3.5">
-          {preview.fields.map((field) => (
-            <div key={field.label} className="flex items-center justify-between gap-3 py-2 text-xs">
-              <dt className="shrink-0 text-muted-foreground">{field.label}</dt>
-              <dd
-                title={field.value}
-                className={joinClass(
-                  'min-w-0 truncate text-right font-medium text-foreground',
-                  field.mono && 'font-mono tabular-nums',
-                )}
-              >
-                {field.value}
-              </dd>
+      {/* Raycast Inspector Metadata Card + Muted Path Block */}
+      {hasFields && (
+        <div className="overflow-hidden rounded-xl border border-border/70 bg-card">
+          {standardFields.length > 0 && (
+            <dl
+              className={joinClass(
+                'px-3.5',
+                hasMediaStage ? 'py-1' : 'divide-y divide-border/60',
+              )}
+            >
+              {standardFields.map((field) => (
+                <div
+                  key={field.label}
+                  className={joinClass(
+                    'flex items-start justify-between gap-3 text-xs',
+                    hasMediaStage ? 'py-1.5' : 'py-2',
+                  )}
+                >
+                  <dt className="shrink-0 text-[11px] text-muted-foreground">{field.label}</dt>
+                  <dd
+                    className={joinClass(
+                      'min-w-0 break-words text-right text-[11.5px] font-medium text-foreground',
+                      field.mono && 'break-all font-mono text-[11px] tabular-nums',
+                    )}
+                  >
+                    {field.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {pathFields.length > 0 && (
+            <div
+              data-slot="spotlight-preview-path-section"
+              className={joinClass(
+                'bg-muted/45 px-3.5 py-2',
+                standardFields.length > 0 && 'border-t border-border/70',
+              )}
+            >
+              <div className="space-y-1.5">
+                {pathFields.map((field) => (
+                  <div key={field.label} className="flex flex-col gap-0.5">
+                    <span className="text-[10.5px] font-medium text-muted-foreground">
+                      {field.label}
+                    </span>
+                    <p
+                      data-slot="spotlight-preview-path-value"
+                      className="max-h-[4.6em] select-text overflow-y-auto overscroll-contain break-all font-mono text-[10.5px] leading-[1.45] text-muted-foreground"
+                    >
+                      {field.value}
+                    </p>
+                  </div>
+                ))}
+              </div>
             </div>
-          ))}
-        </dl>
+          )}
+        </div>
       )}
 
       {/* Tags & Drill-Down Affordance */}
@@ -525,6 +1258,10 @@ export interface SpotlightSearchProps<TMeta = unknown> {
   closeOnEscape?: boolean
   /** Optional custom Quick Look preview renderer for `layout="split"`. */
   renderPreview?: (item: SearchResultItem<TMeta> | null, state: SearchQueryState) => ReactNode
+  /** Fired when user clicks the right preview media stage (or expand button) to open full Lightbox/viewer. */
+  onOpenPreviewMedia?: (item: SearchResultItem<TMeta>) => void
+  /** Optional custom media stage renderer passed to the built-in `SpotlightPreviewPane`. */
+  renderPreviewMedia?: (item: SearchResultItem<TMeta>) => ReactNode
   /** Optional category tabs rendered above search results (e.g. model vendors, modalities, or mail folders). */
   resultTabs?: readonly SpotlightResultTab<TMeta>[]
   /** Auto-derive category tabs from current result groups when `resultTabs` is not provided. */
@@ -622,6 +1359,8 @@ export function SpotlightSearch<TMeta = unknown>({
   closeOnOutsideClick = true,
   closeOnEscape = true,
   renderPreview,
+  onOpenPreviewMedia,
+  renderPreviewMedia,
   resultTabs,
   autoResultTabs = false,
   activeResultTab,
@@ -715,7 +1454,10 @@ export function SpotlightSearch<TMeta = unknown>({
 
   const isLoading = loading || asyncLoading
   const desktopLayout: SpotlightLayout =
-    layout ?? (renderPreview || items.some((i) => Boolean(i.preview)) ? 'split' : 'list')
+    layout ??
+    (renderPreview || renderPreviewMedia || items.some((i) => Boolean(i.preview))
+      ? 'split'
+      : 'list')
   // Split Quick Look aligns with Tailwind lg: (>=1024px) so 768-1023px portrait tablets stay clean single-column with breadcrumbs.
   const resolvedLayout: SpotlightLayout = isTabletOrBelow ? 'list' : desktopLayout
   const isSplit = resolvedLayout === 'split'
@@ -3185,6 +3927,8 @@ export function SpotlightSearch<TMeta = unknown>({
                     icon={previewItem && renderItemIcon ? renderItemIcon(previewItem) : undefined}
                     qualifiers={qualifiers}
                     loading={showInitialSkeleton}
+                    onOpenMedia={onOpenPreviewMedia}
+                    renderMedia={renderPreviewMedia}
                   />
                 )}
               </aside>

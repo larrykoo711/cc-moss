@@ -30,8 +30,13 @@ import { useMossEvents } from '../../lib/sse'
 import type { DeliverableItem, InboxResponse } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import {
+  MediaLightbox,
+  type MediaLightboxItem,
+} from '../../larry-ui/ai/media-lightbox-and-versions'
+import {
   buildDemoPreview,
   buildSpaceDriveModel,
+  buildSpaceSpotlightMedia,
   MAX_PREVIEW_FETCH_BYTES,
   resolveInitialSpaceFolderId,
   resolveSpaceTopSection,
@@ -256,6 +261,7 @@ export function SpacePage({
     resolveInitialSpaceFolderId(initialFolder),
   )
   const [previewCache, setPreviewCache] = useState<Record<string, SpacePreviewData>>({})
+  const [spotlightLightboxItem, setSpotlightLightboxItem] = useState<MediaLightboxItem | null>(null)
 
   const loadAbortRef = useRef<AbortController | null>(null)
   const previewInFlightRef = useRef<Set<string>>(new Set())
@@ -552,6 +558,7 @@ export function SpacePage({
         const categoryLabel = isFolder
           ? '文件夹'
           : (SPACE_DRIVE_LABELS.categories?.[entry.category ?? 'other'] ?? '文件')
+        const previewMedia = buildSpaceSpotlightMedia(entry)
 
         return {
           id: `space:${entry.id}`,
@@ -579,6 +586,7 @@ export function SpacePage({
           },
           preview: {
             eyebrow: isFolder ? '空间目录' : meta?.source === 'gallery' ? '成品画廊' : '资料箱',
+            media: previewMedia,
             summary: entry.excerpt
               ? entry.excerpt.slice(0, 160)
               : `${categoryLabel} · ${isFolder ? `${entry.itemCount ?? 0} 项` : formatDriveBytes(entry.sizeBytes)}`,
@@ -587,7 +595,7 @@ export function SpacePage({
               { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
               ...(entry.dimensions ? [{ label: '尺寸', value: entry.dimensions, mono: true }] : []),
               { label: '时间', value: entry.updatedAt, mono: true },
-              { label: '路径', value: displayPath, mono: true },
+              { label: '路径', value: displayPath, mono: true, kind: 'path' as const },
             ],
           },
           icon: isFolder ? (
@@ -610,6 +618,32 @@ export function SpacePage({
               })
             }
           },
+          onOpenMedia:
+            !isFolder && previewMedia
+              ? () => {
+                  handleFolderChange(entry.parentId)
+                  if (previewMedia.kind === 'image' && previewMedia.src) {
+                    setSpotlightLightboxItem({
+                      id: entry.id,
+                      kind: 'image',
+                      src: previewMedia.src,
+                      alt: entry.name,
+                      caption: entry.name,
+                      dimensions: entry.dimensions,
+                      downloadUrl: meta?.downloadUrl ?? previewMedia.src,
+                      meta: [
+                        { label: '类型', value: entry.mimeType ?? categoryLabel, mono: Boolean(entry.mimeType) },
+                        { label: '大小', value: formatDriveBytes(entry.sizeBytes), mono: true },
+                        ...(entry.dimensions ? [{ label: '尺寸', value: entry.dimensions, mono: true }] : []),
+                        { label: '时间', value: entry.updatedAt, mono: true },
+                        { label: '位置', value: displayPath, mono: true, kind: 'path' },
+                      ],
+                    })
+                  } else if (meta?.previewUrl) {
+                    window.open(meta.previewUrl, '_blank', 'noopener,noreferrer')
+                  }
+                }
+              : undefined,
         }
       }),
     [driveModel.entries, driveModel.metaById, handleFolderChange],
@@ -762,6 +796,18 @@ export function SpacePage({
           onDownload={handleDownload}
           onShare={handleCopyPaths}
           className="min-h-0 flex-1"
+        />
+      )}
+
+      {spotlightLightboxItem && (
+        <MediaLightbox
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setSpotlightLightboxItem(null)
+          }}
+          items={[spotlightLightboxItem]}
+          activeIndex={0}
+          onIndexChange={() => {}}
         />
       )}
     </div>

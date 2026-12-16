@@ -30,6 +30,8 @@ export interface PageSearchItem {
   preview?: SearchResultItem['preview']
   icon?: ReactNode
   onSelect: () => void
+  /** Optional handler when user clicks the right-side rich media preview stage. */
+  onOpenMedia?: () => void
 }
 
 export interface PageSearchConfig {

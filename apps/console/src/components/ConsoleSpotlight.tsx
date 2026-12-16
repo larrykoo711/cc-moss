@@ -46,6 +46,7 @@ export function consumeSpaceCommandAlias(
 
 interface SpotlightMeta {
   onSelect: () => void
+  onOpenMedia?: () => void
   icon?: ReactNode
 }
 
@@ -199,6 +200,7 @@ export function ConsoleSpotlight({
       preview: item.preview,
       meta: {
         onSelect: item.onSelect,
+        onOpenMedia: item.onOpenMedia,
         icon: item.icon,
       },
     }))
@@ -251,6 +253,18 @@ export function ConsoleSpotlight({
     [search.commandAliases],
   )
 
+  const handleOpenPreviewMedia = useCallback(
+    (item: SearchResultItem<SpotlightMeta>) => {
+      setSpotlightOpen(false)
+      if (item.meta?.onOpenMedia) {
+        item.meta.onOpenMedia()
+      } else {
+        item.meta?.onSelect()
+      }
+    },
+    [setSpotlightOpen],
+  )
+
   const renderPreview = useCallback(
     (item: SearchResultItem<SpotlightMeta> | null, state: SearchQueryState) => (
       <SpotlightPreviewPane
@@ -258,9 +272,10 @@ export function ConsoleSpotlight({
         query={state.text}
         icon={item?.meta?.icon}
         qualifiers={search.qualifiers}
+        onOpenMedia={handleOpenPreviewMedia}
       />
     ),
-    [search.qualifiers],
+    [handleOpenPreviewMedia, search.qualifiers],
   )
 
   const activeLayout = search.layout ?? 'list'
