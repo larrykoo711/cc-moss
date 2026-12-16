@@ -65,7 +65,9 @@ use moss_core::config::{
 };
 use moss_core::daemon::{self as core_daemon, Paths};
 use moss_core::moss::act::{append_audit, audit_path};
-use moss_core::moss::evolution::{self, EvolveProposal, EvolveStatus, EvolveTarget};
+use moss_core::moss::evolution::{
+    self, EvolveDecision, EvolveProposal, EvolveStatus, EvolveTarget,
+};
 use moss_core::moss::{self, chat, inbox, progress};
 use moss_core::proactive;
 use moss_core::registry::Registry;
@@ -78,6 +80,10 @@ use moss_core::slack::api::{
 use moss_core::slack::app_home::{
     self, HomeInteraction, HomeSessionRow, HomeTodoRow, OwnerHomeSnapshot, MAX_HOME_SESSIONS,
     MAX_HOME_TODOS,
+};
+use moss_core::slack::approval::{
+    classify_reaction_intent, classify_text_approval_intent, scrub_internal_leaks_for_human,
+    ApprovalIntent,
 };
 use moss_core::slack::blockkit::{
     self, CronInteraction, EvolveInteraction, PlanTask, PlanTaskStatus, ResolvedStatus,

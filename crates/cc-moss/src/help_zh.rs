@@ -517,19 +517,19 @@ const TEXT: &[(&str, &str, &str)] = &[
     (
         "moss evolve",
         "",
-        "提交或管理 `%learn` 1-Tap 自进化提案（evolve-proposals/）",
+        "提交、自动应用或撤回 `%learn` 自进化更新（evolve-proposals/）",
     ),
     (
         "moss evolve propose",
         "",
-        "发起 1-Tap 进化提案（用户偏好、人设、内置技能热叠加、长期记忆或 cc-moss 自升级建议）",
+        "提交或直接生效进化更新（常规偏好/记忆自动生效并留底，高风险改动暂停等 Owner 确认）",
     ),
     (
         "moss evolve propose",
         "target",
         "目标类型：user | soul | memory | override:<builtin> | upgrade",
     ),
-    ("moss evolve propose", "summary", "在 Slack 确认卡片上展示的简短摘要"),
+    ("moss evolve propose", "summary", "本次进化更新的简短摘要"),
     ("moss evolve propose", "from", "位于 drafts/ 下的提案草稿文件路径"),
     (
         "moss evolve propose",
@@ -551,7 +551,23 @@ const TEXT: &[(&str, &str, &str)] = &[
         "dev_session",
         "可选：配合 --target upgrade 派发目标开发会话名称或槽位 ID",
     ),
+    (
+        "moss evolve propose",
+        "require_approval",
+        "强制暂停等待 Owner 在 Slack 确认，跳过低风险自动生效",
+    ),
     ("moss evolve propose", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss evolve rollback",
+        "",
+        "撤回最近一次生效的 `%learn` 进化更新并从快照恢复",
+    ),
+    (
+        "moss evolve rollback",
+        "target",
+        "可选过滤目标：user | soul | memory | override:<builtin>",
+    ),
+    ("moss evolve rollback", "json", "机器可读的输出（schema 1）"),
     ("moss evolve list", "", "列出待处理的 `%learn` 进化提案"),
     ("moss evolve list", "json", "机器可读的输出（schema 1）"),
     (

@@ -1653,12 +1653,12 @@ enum SkillCommand {
 
 #[derive(Subcommand)]
 enum EvolveCommand {
-    /// Propose a 1-Tap evolution update (persona, built-in skill override, memory, or cc-moss upgrade idea).
+    /// Propose or auto-apply a `%learn` evolution update (persona, built-in skill override, memory, or cc-moss upgrade idea).
     Propose {
         /// Target: `user`, `soul`, `memory`, `override:<builtin>`, or `upgrade`.
         #[arg(long)]
         target: String,
-        /// Concise summary shown on the Slack 1-Tap approval card.
+        /// Concise summary describing this evolution update.
         #[arg(long)]
         summary: String,
         /// Draft file under `drafts/` containing the proposed content.
@@ -1676,6 +1676,18 @@ enum EvolveCommand {
         /// Optional target development session name or ID (`--target upgrade`).
         #[arg(long)]
         dev_session: Option<String>,
+        /// Force pausing for Owner confirmation in Slack instead of auto-applying low-risk updates.
+        #[arg(long)]
+        require_approval: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back the most recently applied `%learn` evolution update from its backup snapshot.
+    Rollback {
+        /// Optional target filter: `user`, `soul`, `memory`, or `override:<builtin>`.
+        #[arg(long)]
+        target: Option<String>,
         /// Machine-readable output (schema 1).
         #[arg(long)]
         json: bool,
@@ -2599,6 +2611,7 @@ fn main() -> std::process::ExitCode {
                     overlay_builtin,
                     overlay_from,
                     dev_session,
+                    require_approval,
                     json,
                 } => cmd::moss::evolve_propose(cmd::moss::EvolveProposeArgs {
                     target,
@@ -2608,8 +2621,12 @@ fn main() -> std::process::ExitCode {
                     overlay_builtin,
                     overlay_from,
                     dev_session,
+                    require_approval,
                     json,
                 }),
+                EvolveCommand::Rollback { target, json } => {
+                    cmd::moss::evolve_rollback(target.as_deref(), json)
+                }
                 EvolveCommand::List { json } => cmd::moss::evolve_list(json),
                 EvolveCommand::Approve {
                     proposal_id,

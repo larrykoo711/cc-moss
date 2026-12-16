@@ -526,3 +526,126 @@ fn moss_switch_lives_where_the_daemon_reads_it() {
         serde_json::from_slice(&run(&["moss", "status", "--json"]).stdout).unwrap();
     assert_eq!(st["enabled"], false);
 }
+
+#[test]
+fn moss_evolve_auto_applies_low_risk_rolls_back_and_pauses_on_upgrade_or_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let config = dir.path().join("config.toml");
+    let home = state.join("moss");
+    let drafts = home.join("drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::write(home.join("USER.md"), "# User\n- Original preference\n").unwrap();
+    std::fs::write(
+        drafts.join("user.md"),
+        "# User\n- Original preference\n- Skip robotic closings.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        drafts.join("upgrade.md"),
+        "# Upgrade Idea\nAdd streaming telemetry.\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        bin()
+            .env("CC_MOSS_STATE_DIR", &state)
+            .env("CC_MOSS_CONFIG", &config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Low-risk `--target user` auto-applies directly with ZERO pending Slack proposals!
+    let out = run(&[
+        "moss",
+        "evolve",
+        "propose",
+        "--target",
+        "user",
+        "--summary",
+        "Skip robotic closings",
+        "--from",
+        drafts.join("user.md").to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "evolve propose user failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["mode"], "auto_applied");
+    assert_eq!(parsed["status"], "applied");
+    assert!(
+        std::fs::read_to_string(home.join("USER.md"))
+            .unwrap()
+            .contains("Skip robotic closings"),
+        "USER.md should be updated immediately"
+    );
+    let list_after_auto: serde_json::Value =
+        serde_json::from_slice(&run(&["moss", "evolve", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after_auto["proposals"].as_array().unwrap().len(), 0);
+
+    // 2. `moss evolve rollback --target user` restores the snapshot cleanly!
+    let rb = run(&["moss", "evolve", "rollback", "--target", "user", "--json"]);
+    assert!(
+        rb.status.success(),
+        "evolve rollback failed: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb.stdout).unwrap();
+    assert_eq!(rb_json["ok"], true);
+    assert_eq!(rb_json["status"], "rolled_back");
+    let restored = std::fs::read_to_string(home.join("USER.md")).unwrap();
+    assert!(restored.contains("Original preference"), "{restored}");
+    assert!(!restored.contains("Skip robotic closings"), "{restored}");
+
+    // 3. High-risk `--target upgrade` still pauses for Owner confirmation!
+    let up = run(&[
+        "moss",
+        "evolve",
+        "propose",
+        "--target",
+        "upgrade",
+        "--summary",
+        "Streaming telemetry",
+        "--from",
+        drafts.join("upgrade.md").to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        up.status.success(),
+        "evolve propose upgrade failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_json: serde_json::Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["status"], "pending");
+
+    // 4. `--require-approval` forces low-risk `--target user` to pause for Owner confirmation!
+    let forced = run(&[
+        "moss",
+        "evolve",
+        "propose",
+        "--target",
+        "user",
+        "--require-approval",
+        "--summary",
+        "Forced confirm",
+        "--from",
+        drafts.join("user.md").to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        forced.status.success(),
+        "evolve propose --require-approval failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(forced_json["status"], "pending");
+
+    let list_after_pending: serde_json::Value =
+        serde_json::from_slice(&run(&["moss", "evolve", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after_pending["proposals"].as_array().unwrap().len(), 2);
+}

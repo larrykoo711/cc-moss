@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod app_home;
+pub mod approval;
 pub mod blockkit;
 pub mod burst;
 pub mod canvas;

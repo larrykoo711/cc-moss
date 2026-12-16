@@ -358,16 +358,881 @@ pub(super) fn handle_feedback_reason_interaction(
     }
 }
 
+/// Maximum age (30 minutes) for matching an unambiguous single pending confirmation
+/// from a top-level Owner DM text reply (when `thread_ts` is absent).
+pub(super) const APPROVAL_DM_AMBIGUITY_WINDOW_MS: i64 = 30 * 60 * 1_000;
+
+#[derive(Debug, Clone)]
+enum PendingApprovalCandidate {
+    Evolve {
+        id: String,
+        channel: String,
+        ts: String,
+        thread_ts: Option<String>,
+        pushed_at_ms: i64,
+    },
+    StepUp {
+        id: String,
+        channel: String,
+        ts: String,
+        thread_ts: Option<String>,
+        pushed_at_ms: i64,
+    },
+    Cron {
+        id: String,
+        channel: String,
+        ts: String,
+        thread_ts: Option<String>,
+        pushed_at_ms: i64,
+    },
+    Skill {
+        id: String,
+        channel: String,
+        ts: String,
+        thread_ts: Option<String>,
+        pushed_at_ms: i64,
+    },
+    Ask {
+        id: String,
+        channel: String,
+        ts: String,
+        thread_ts: Option<String>,
+        pushed_at_ms: i64,
+    },
+}
+
+impl PendingApprovalCandidate {
+    fn channel(&self) -> &str {
+        match self {
+            Self::Evolve { channel, .. }
+            | Self::StepUp { channel, .. }
+            | Self::Cron { channel, .. }
+            | Self::Skill { channel, .. }
+            | Self::Ask { channel, .. } => channel,
+        }
+    }
+
+    fn ts(&self) -> &str {
+        match self {
+            Self::Evolve { ts, .. }
+            | Self::StepUp { ts, .. }
+            | Self::Cron { ts, .. }
+            | Self::Skill { ts, .. }
+            | Self::Ask { ts, .. } => ts,
+        }
+    }
+
+    fn thread_ts(&self) -> Option<&str> {
+        match self {
+            Self::Evolve { thread_ts, .. }
+            | Self::StepUp { thread_ts, .. }
+            | Self::Cron { thread_ts, .. }
+            | Self::Skill { thread_ts, .. }
+            | Self::Ask { thread_ts, .. } => thread_ts.as_deref(),
+        }
+    }
+
+    fn pushed_at_ms(&self) -> i64 {
+        match self {
+            Self::Evolve { pushed_at_ms, .. }
+            | Self::StepUp { pushed_at_ms, .. }
+            | Self::Cron { pushed_at_ms, .. }
+            | Self::Skill { pushed_at_ms, .. }
+            | Self::Ask { pushed_at_ms, .. } => *pushed_at_ms,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Evolve { id, .. }
+            | Self::StepUp { id, .. }
+            | Self::Cron { id, .. }
+            | Self::Skill { id, .. }
+            | Self::Ask { id, .. } => id,
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Evolve { .. } => "evolve",
+            Self::StepUp { .. } => "step_up",
+            Self::Cron { .. } => "cron",
+            Self::Skill { .. } => "skill",
+            Self::Ask { .. } => "ask",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_live_pending_approvals(
+    state: &Path,
+    now_epoch: i64,
+    pushed_asks: &HashMap<String, PushedAsk>,
+    pushed_skills: &HashMap<String, PushedSkillCard>,
+    pushed_evolves: &HashMap<String, PushedEvolveCard>,
+    pushed_crons: &HashMap<String, PushedCronCard>,
+) -> Vec<PendingApprovalCandidate> {
+    let mut out = Vec::new();
+    let home = moss::home_dir(state);
+    let ask_store = ask::Store::new(state);
+
+    for (id, card) in pushed_evolves {
+        if card.channel.is_empty() || card.ts.is_empty() {
+            continue;
+        }
+        if evolution::load(state, id).is_ok_and(|p| p.status == EvolveStatus::Pending) {
+            out.push(PendingApprovalCandidate::Evolve {
+                id: id.clone(),
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                thread_ts: card.thread_ts.clone(),
+                pushed_at_ms: card.pushed_at_ms,
+            });
+        }
+    }
+
+    if let Ok(pending_step_ups) = StepUpStore::list_pending(state, now_epoch) {
+        for req in pending_step_ups {
+            let (Some(ch), Some(ts)) = (
+                req.pushed_channel_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                req.pushed_message_ts
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            out.push(PendingApprovalCandidate::StepUp {
+                id: req.id,
+                channel: ch.to_string(),
+                ts: ts.to_string(),
+                thread_ts: req
+                    .pushed_thread_ts
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                pushed_at_ms: req.created_at_ms,
+            });
+        }
+    }
+
+    for (id, card) in pushed_crons {
+        if card.channel.is_empty() || card.ts.is_empty() {
+            continue;
+        }
+        if proactive::get_cron_proposal(state, id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.status == proactive::CronProposalStatus::Pending)
+        {
+            out.push(PendingApprovalCandidate::Cron {
+                id: id.clone(),
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                thread_ts: card.thread_ts.clone(),
+                pushed_at_ms: card.pushed_at_ms,
+            });
+        }
+    }
+
+    for (id, card) in pushed_skills {
+        if card.channel.is_empty() || card.ts.is_empty() {
+            continue;
+        }
+        if skills_user::get_proposal(&home, id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.status == ProposalStatus::Pending)
+        {
+            out.push(PendingApprovalCandidate::Skill {
+                id: id.clone(),
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                thread_ts: card.thread_ts.clone(),
+                pushed_at_ms: card.pushed_at_ms,
+            });
+        }
+    }
+
+    for (id, card) in pushed_asks {
+        if card.pending_confirm.is_some() || card.channel.is_empty() || card.ts.is_empty() {
+            continue;
+        }
+        if ask_store
+            .get(id)
+            .is_some_and(|a| ask_store.is_open(&a, now_epoch) && a.kind == ask::Kind::Permission)
+        {
+            out.push(PendingApprovalCandidate::Ask {
+                id: id.clone(),
+                channel: card.channel.clone(),
+                ts: card.ts.clone(),
+                thread_ts: card.thread_ts.clone(),
+                pushed_at_ms: card.pushed_at_ms,
+            });
+        }
+    }
+
+    out
+}
+
+fn record_conversational_approval_audit(
+    state: &Path,
+    actor_user_id: &str,
+    candidate: &PendingApprovalCandidate,
+    intent: ApprovalIntent,
+    source_label: &str,
+    now_epoch: i64,
+) {
+    let decision = match intent {
+        ApprovalIntent::Approve => "approve",
+        ApprovalIntent::Deny => "deny",
+    };
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_epoch),
+        "by": actor_user_id,
+        "action": "slack.approval_resolved",
+        "kind": candidate.kind_label(),
+        "target_id": candidate.id(),
+        "decision": decision,
+        "source": source_label,
+        "channel_id": candidate.channel(),
+        "message_ts": candidate.ts(),
+    });
+    let _ = append_audit(&audit_path(state), &audit_line.to_string());
+
+    moss_core::debug::DebugEvent::builder(
+        moss_core::debug::DebugLevel::Info,
+        "guard",
+        "approval_resolved",
+    )
+    .decision(decision)
+    .reason(source_label.to_string())
+    .data(json!({
+        "kind": candidate.kind_label(),
+        "channel_id": candidate.channel(),
+    }))
+    .emit();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pending_approval_resolution(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    candidate: PendingApprovalCandidate,
+    actor_user_id: &str,
+    intent: ApprovalIntent,
+    source_label: &str,
+    reply_channel: &str,
+    reply_thread_ts: Option<&str>,
+    now_epoch: i64,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    pushed_crons: &mut HashMap<String, PushedCronCard>,
+) -> bool {
+    let approve = matches!(intent, ApprovalIntent::Approve);
+    let zh = crate::i18n::lang() == crate::i18n::Lang::Zh;
+    let home = moss::home_dir(state);
+    let owner_id = cfg.slack.owner_user_id.as_deref().unwrap_or("");
+    let orig_channel = candidate.channel().to_string();
+    let orig_ts = candidate.ts().to_string();
+
+    let human_reply: String = match &candidate {
+        PendingApprovalCandidate::Evolve { id, .. } => {
+            let Ok(existing) = evolution::load(state, id) else {
+                return false;
+            };
+            if existing.status != EvolveStatus::Pending {
+                pushed_evolves.remove(id);
+                return false;
+            }
+            let decision = if approve {
+                match &existing.target {
+                    EvolveTarget::UpgradeIdea {
+                        dev_session: Some(_),
+                        ..
+                    } => EvolveDecision::DispatchUpgrade,
+                    EvolveTarget::UpgradeIdea { .. } => EvolveDecision::SaveUpgradeIdea,
+                    EvolveTarget::Memory => EvolveDecision::SaveMemory,
+                    EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. } => {
+                        EvolveDecision::Apply
+                    }
+                }
+            } else {
+                EvolveDecision::Discard
+            };
+            let decided =
+                match evolution::apply_verified(state, &home, id, None, decision, actor_user_id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        log_daemon(
+                            paths,
+                            &format!(
+                            "conversational evolve approval ({source_label}) failed for {id}: {}",
+                            redact_text(&e.to_string())
+                        ),
+                        );
+                        return false;
+                    }
+                };
+            let dispatch_note = finalize_evolve_side_effects(state, paths, &home, &decided, zh);
+            pushed_evolves.remove(id);
+
+            let mut blocks = blockkit::render_evolve_resolved_blocks(&decided, zh);
+            if let Some(ref note) = dispatch_note {
+                blocks.push(json!({
+                    "type": "context",
+                    "elements": [{
+                        "type": "mrkdwn",
+                        "text": note
+                    }]
+                }));
+            }
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: orig_channel.clone(),
+                    ts: orig_ts.clone(),
+                    text: blockkit::evolve_proposal_fallback_text(&decided, zh),
+                    blocks: Some(blocks),
+                },
+            );
+
+            if approve {
+                if let Some(note) = dispatch_note {
+                    note
+                } else if matches!(decided.target, EvolveTarget::UpgradeIdea { .. }) {
+                    if zh {
+                        "收到，这个升级建议已经记下来推进了。".to_string()
+                    } else {
+                        "Got it — saved and queued that upgrade idea.".to_string()
+                    }
+                } else if zh {
+                    "好，已经生效了，之后按这个来。".to_string()
+                } else {
+                    "Got it — applied and active now.".to_string()
+                }
+            } else if zh {
+                "好，那先不改了。".to_string()
+            } else {
+                "Okay, cancelled — left as is.".to_string()
+            }
+        }
+        PendingApprovalCandidate::StepUp { id, .. } => {
+            let outcome = if approve {
+                StepUpStore::approve_verified(state, id, None, actor_user_id, owner_id, now_epoch)
+            } else {
+                StepUpStore::deny_request(
+                    state,
+                    id,
+                    actor_user_id,
+                    owner_id,
+                    &format!("denied by owner via {source_label}"),
+                    now_epoch,
+                )
+            };
+            let updated = match outcome {
+                Ok(u) => u,
+                Err(e) => {
+                    log_daemon(
+                        paths,
+                        &format!(
+                            "conversational step-up approval ({source_label}) failed for {id}: {}",
+                            redact_text(&e.to_string())
+                        ),
+                    );
+                    return false;
+                }
+            };
+            update_step_up_card_receipt(
+                paths,
+                api,
+                bot_token,
+                &updated,
+                Some(&orig_channel),
+                Some(&orig_ts),
+                approve,
+                actor_user_id,
+            );
+            if approve {
+                maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now_epoch);
+                if zh {
+                    "收到，已确认，我继续执行刚才那步。".to_string()
+                } else {
+                    "Confirmed — continuing with that step now.".to_string()
+                }
+            } else if zh {
+                "明白，已取消这项操作。".to_string()
+            } else {
+                "Understood — cancelled that action.".to_string()
+            }
+        }
+        PendingApprovalCandidate::Cron { id, .. } => {
+            let decided =
+                match proactive::decide_cron_proposal(state, &home, id, approve, actor_user_id) {
+                    Ok((d, _)) => d,
+                    Err(e) => {
+                        log_daemon(
+                            paths,
+                            &format!(
+                                "conversational cron approval ({source_label}) failed for {id}: {}",
+                                redact_text(&e.to_string())
+                            ),
+                        );
+                        return false;
+                    }
+                };
+            pushed_crons.remove(id);
+            let blocks = blockkit::render_cron_resolved_blocks(&decided, zh);
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: orig_channel.clone(),
+                    ts: orig_ts.clone(),
+                    text: blockkit::cron_proposal_fallback_text(&decided, zh),
+                    blocks: Some(blocks),
+                },
+            );
+            if approve {
+                if zh {
+                    "好，这个定时安排已经建好了。".to_string()
+                } else {
+                    "Done — scheduled reminder is now set.".to_string()
+                }
+            } else if zh {
+                "好，这个定时先不建了。".to_string()
+            } else {
+                "Okay, skipped that scheduled reminder.".to_string()
+            }
+        }
+        PendingApprovalCandidate::Skill { id, .. } => {
+            let outcome = if approve {
+                skills_user::approve_proposal_verified(&home, id, actor_user_id, None)
+            } else {
+                skills_user::reject_proposal(&home, id, actor_user_id)
+            };
+            let decided = match outcome {
+                Ok(d) => d,
+                Err(e) => {
+                    log_daemon(
+                        paths,
+                        &format!(
+                            "conversational skill approval ({source_label}) failed for {id}: {}",
+                            redact_text(&e.to_string())
+                        ),
+                    );
+                    return false;
+                }
+            };
+            pushed_skills.remove(id);
+            let blocks =
+                blockkit::render_skill_resolved_blocks(&decided.skill_name, approve, actor_user_id);
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: orig_channel.clone(),
+                    ts: orig_ts.clone(),
+                    text: blockkit::skill_proposal_fallback_text(&decided),
+                    blocks: Some(blocks),
+                },
+            );
+            if approve {
+                if zh {
+                    "收到，已经收进常用技能库了。".to_string()
+                } else {
+                    "Got it — saved to your reusable skills.".to_string()
+                }
+            } else if zh {
+                "好，先不保存这个技能。".to_string()
+            } else {
+                "Okay, skipped saving that skill.".to_string()
+            }
+        }
+        PendingApprovalCandidate::Ask { id, .. } => {
+            let ask_store = ask::Store::new(state);
+            let Some(ask_obj) = ask_store
+                .get(id)
+                .filter(|a| ask_store.is_open(a, now_epoch))
+            else {
+                pushed_asks.remove(id);
+                return false;
+            };
+            if ask_obj.kind != ask::Kind::Permission {
+                return false;
+            }
+            let action = SlackAskAction::Permission {
+                user_id: actor_user_id.to_string(),
+                ask_id: id.clone(),
+                allow: approve,
+                channel_id: orig_channel.clone(),
+                message_ts: orig_ts.clone(),
+            };
+            let Ok((answer, summary, resolved_status)) =
+                blockkit::build_ask_answer(&ask_obj, &action)
+            else {
+                return false;
+            };
+            if ask_store.answer(id, &answer).is_err() {
+                return false;
+            }
+            let header = pushed_asks
+                .get(id)
+                .map(|c| c.header.clone())
+                .unwrap_or_else(|| blockkit::ask_card_header(&ask_obj));
+            let blocks = blockkit::render_resolved_blocks(&header, &summary, resolved_status);
+            let _ = api.chat_update(
+                bot_token,
+                &UpdateMessageRequest {
+                    channel: orig_channel.clone(),
+                    ts: orig_ts.clone(),
+                    text: header.clone(),
+                    blocks: Some(blocks),
+                },
+            );
+            if ask_store.closed(id).is_some() {
+                pushed_asks.remove(id);
+            } else if let Some(card) = pushed_asks.get_mut(id) {
+                card.pending_confirm = Some(PendingAskConfirm {
+                    summary,
+                    intended_status: resolved_status,
+                    reply_target: None,
+                    deadline: Instant::now() + ASK_CONFIRM_TIMEOUT,
+                });
+            }
+            if approve {
+                if zh {
+                    "收到，已经帮会话确认放行了。".to_string()
+                } else {
+                    "Got it — confirmed and unblocked the session.".to_string()
+                }
+            } else if zh {
+                "明白，已经帮会话拒绝了。".to_string()
+            } else {
+                "Understood — declined that request for the session.".to_string()
+            }
+        }
+    };
+
+    // Best-effort confirmation emoji reaction on the original Slack confirmation message.
+    let confirm_emoji = if approve {
+        "white_check_mark"
+    } else {
+        "no_entry_sign"
+    };
+    let _ = api.reactions_add(bot_token, &orig_channel, &orig_ts, confirm_emoji);
+
+    // Post crisp 1-line human colleague receipt in the target thread/DM.
+    let req = PostMessageRequest {
+        channel: reply_channel.to_string(),
+        text: human_reply,
+        thread_ts: reply_thread_ts
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        blocks: None,
+    };
+    if let Err(e) = api.chat_post_message(bot_token, &req) {
+        log_daemon(
+            paths,
+            &format!("failed to post conversational approval reply: {e}"),
+        );
+    }
+
+    record_conversational_approval_audit(
+        state,
+        actor_user_id,
+        &candidate,
+        intent,
+        source_label,
+        now_epoch,
+    );
+    log_daemon(
+        paths,
+        &format!(
+            "resolved pending {} approval ({}) via {source_label} by Owner",
+            candidate.kind_label(),
+            if approve { "approve" } else { "deny" }
+        ),
+    );
+    true
+}
+
+/// True if `(channel_id, thread_ts)` holds at least one live pushed confirmation
+/// across the 5 pending approval stores, allowing the Owner to reply in-thread
+/// without repeating `@Moss`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn has_pending_approval_in_thread(
+    state: &Path,
+    channel_id: &str,
+    thread_ts: &str,
+    pushed_asks: &HashMap<String, PushedAsk>,
+    pushed_skills: &HashMap<String, PushedSkillCard>,
+    pushed_evolves: &HashMap<String, PushedEvolveCard>,
+    pushed_crons: &HashMap<String, PushedCronCard>,
+) -> bool {
+    collect_live_pending_approvals(
+        state,
+        now_ms(),
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    )
+    .iter()
+    .any(|c| c.channel() == channel_id && (c.ts() == thread_ts || c.thread_ts() == Some(thread_ts)))
+}
+
+/// Resolve a pending confirmation across all 5 approval stores by exact Slack message
+/// coordinates (`channel_id` + `message_ts`), triggered by an Owner emoji reaction.
+///
+/// Strictly Owner-only: any non-Owner `actor_user_id` returns `false` without mutating state.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_pending_approval_by_message(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    channel_id: &str,
+    message_ts: &str,
+    actor_user_id: &str,
+    intent: ApprovalIntent,
+    source_label: &str,
+    now_epoch: i64,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    pushed_crons: &mut HashMap<String, PushedCronCard>,
+) -> bool {
+    if !policy::authorize_ask_interaction(&cfg.slack, actor_user_id) {
+        return false;
+    }
+    let candidates = collect_live_pending_approvals(
+        state,
+        now_epoch,
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    );
+    let Some(matched) = candidates
+        .into_iter()
+        .find(|c| c.channel() == channel_id && c.ts() == message_ts)
+    else {
+        return false;
+    };
+    let reply_thread = if channel_id.starts_with('D') {
+        matched.thread_ts().map(str::to_string)
+    } else {
+        Some(
+            matched
+                .thread_ts()
+                .unwrap_or_else(|| matched.ts())
+                .to_string(),
+        )
+    };
+    execute_pending_approval_resolution(
+        state,
+        paths,
+        api,
+        bot_token,
+        cfg,
+        matched,
+        actor_user_id,
+        intent,
+        source_label,
+        channel_id,
+        reply_thread.as_deref(),
+        now_epoch,
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    )
+}
+
+/// Resolve a pending confirmation across all 5 approval stores from a short Owner natural
+/// language reply (`"好"`, `"行"`, `"取消"`, `"算了"`, etc.).
+///
+/// Safety invariants:
+/// - Strictly Owner-only; non-Owner replies always return `false`.
+/// - In-thread replies match ONLY live pending confirmations in that exact `(channel, thread_ts)`
+///   and require an unambiguous single match (`len == 1`).
+/// - Top-level Owner DM replies (`thread_ts == None`) match ONLY if there is **EXACTLY 1**
+///   live pending confirmation pushed into Owner DM within the last 30 minutes. If 0 or >= 2
+///   are open, returns `false` without guessing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_pending_approval_by_text(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    channel_id: &str,
+    channel_kind: ChannelKind,
+    reply_thread_ts: Option<&str>,
+    actor_user_id: &str,
+    intent: ApprovalIntent,
+    now_epoch: i64,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    pushed_crons: &mut HashMap<String, PushedCronCard>,
+) -> bool {
+    if !policy::authorize_ask_interaction(&cfg.slack, actor_user_id) {
+        return false;
+    }
+    let candidates = collect_live_pending_approvals(
+        state,
+        now_epoch,
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    );
+    let clean_thread = reply_thread_ts.map(str::trim).filter(|s| !s.is_empty());
+    let matched: Vec<PendingApprovalCandidate> = if let Some(thread_ts) = clean_thread {
+        candidates
+            .into_iter()
+            .filter(|c| {
+                c.channel() == channel_id
+                    && (c.ts() == thread_ts || c.thread_ts() == Some(thread_ts))
+            })
+            .collect()
+    } else if channel_kind == ChannelKind::Dm {
+        candidates
+            .into_iter()
+            .filter(|c| {
+                c.channel() == channel_id
+                    && now_epoch.saturating_sub(c.pushed_at_ms()) <= APPROVAL_DM_AMBIGUITY_WINDOW_MS
+            })
+            .collect()
+    } else {
+        return false;
+    };
+
+    if matched.len() != 1 {
+        return false;
+    }
+    let only = matched.into_iter().next().unwrap();
+    execute_pending_approval_resolution(
+        state,
+        paths,
+        api,
+        bot_token,
+        cfg,
+        only,
+        actor_user_id,
+        intent,
+        "slack_text",
+        channel_id,
+        clean_thread,
+        now_epoch,
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    )
+}
+
 /// Handle inbound Slack `reaction_added` events with fail-closed security gating:
 /// - Ignores external shared channels, bot self-reactions, non-Owner reactors,
 ///   and reactions on messages not authored by the bot (`item_user != bot_user_id`).
-/// - Maps Owner `thumbsup`/`+1` and `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`.
+/// - First checks whether the reacted message is a live pending Owner confirmation
+///   across all 5 approval stores (Evolve, Step-Up, Cron, Skill, Ask) and resolves it
+///   immediately without polluting `feedback-log.jsonl`.
+/// - Otherwise maps Owner `thumbsup`/`+1` and `thumbsdown`/`-1` into `feedback-log.jsonl` + `audit.jsonl`.
 /// - Logs actionable Owner signals (`eyes`, `white_check_mark`, `x`, `question`) to
 ///   `audit.jsonl` and daemon logs without posting noisy Slack reply loops.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_reaction_added_event(
     state: &Path,
     paths: &Paths,
+    cfg: &Config,
+    bot_user_id: &str,
+    event: &Value,
+    is_ext_shared: bool,
+    now: Instant,
+    dedup: &mut EventDedup,
+    context_cache: &WorkspaceContextCache,
+) {
+    handle_reaction_added_event_inner(
+        state,
+        paths,
+        None,
+        cfg,
+        bot_user_id,
+        event,
+        is_ext_shared,
+        now,
+        dedup,
+        context_cache,
+    );
+}
+
+pub(super) struct ReactionApprovalCtx<'a> {
+    pub(super) api: &'a dyn SlackApi,
+    pub(super) bot_token: &'a str,
+    pub(super) pushed_asks: &'a mut HashMap<String, PushedAsk>,
+    pub(super) pushed_skills: &'a mut HashMap<String, PushedSkillCard>,
+    pub(super) pushed_evolves: &'a mut HashMap<String, PushedEvolveCard>,
+    pub(super) pushed_crons: &'a mut HashMap<String, PushedCronCard>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_reaction_added_event_with_approvals(
+    state: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    bot_token: &str,
+    cfg: &Config,
+    bot_user_id: &str,
+    event: &Value,
+    is_ext_shared: bool,
+    now: Instant,
+    dedup: &mut EventDedup,
+    context_cache: &WorkspaceContextCache,
+    pushed_asks: &mut HashMap<String, PushedAsk>,
+    pushed_skills: &mut HashMap<String, PushedSkillCard>,
+    pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+    pushed_crons: &mut HashMap<String, PushedCronCard>,
+) {
+    let mut ctx = ReactionApprovalCtx {
+        api,
+        bot_token,
+        pushed_asks,
+        pushed_skills,
+        pushed_evolves,
+        pushed_crons,
+    };
+    handle_reaction_added_event_inner(
+        state,
+        paths,
+        Some(&mut ctx),
+        cfg,
+        bot_user_id,
+        event,
+        is_ext_shared,
+        now,
+        dedup,
+        context_cache,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reaction_added_event_inner(
+    state: &Path,
+    paths: &Paths,
+    approval_ctx: Option<&mut ReactionApprovalCtx<'_>>,
     cfg: &Config,
     bot_user_id: &str,
     event: &Value,
@@ -473,6 +1338,29 @@ pub(super) fn handle_reaction_added_event(
     }
 
     let now_epoch = now_ms();
+    if let (Some(intent), Some(ctx)) = (classify_reaction_intent(&raw_reaction), approval_ctx) {
+        let source_label = format!("slack_reaction:{base_reaction}");
+        if resolve_pending_approval_by_message(
+            state,
+            paths,
+            ctx.api,
+            ctx.bot_token,
+            cfg,
+            channel_id,
+            item_ts,
+            actor,
+            intent,
+            &source_label,
+            now_epoch,
+            ctx.pushed_asks,
+            ctx.pushed_skills,
+            ctx.pushed_evolves,
+            ctx.pushed_crons,
+        ) {
+            return;
+        }
+    }
+
     match base_reaction {
         "+1" | "thumbsup" | "-1" | "thumbsdown" => {
             let rating = if matches!(base_reaction, "+1" | "thumbsup") {
@@ -1139,7 +2027,7 @@ pub(super) fn map_ask_confirm_outcome(
 }
 
 pub(super) fn format_thread_ask_confirm_reply(
-    ask_id: &str,
+    _ask_id: &str,
     allow: bool,
     reason: Option<Reason>,
 ) -> String {
@@ -1147,36 +2035,38 @@ pub(super) fn format_thread_ask_confirm_reply(
         Some(Reason::Answered) => {
             if allow {
                 tr!(
-                    format!("Approved request `{ask_id}`."),
-                    format!("已批准请求 `{ask_id}`。")
+                    "Got it — confirmed and unblocked the session.",
+                    "收到，已经帮会话确认放行了。"
                 )
+                .to_string()
             } else {
                 tr!(
-                    format!("Denied request `{ask_id}`."),
-                    format!("已拒绝请求 `{ask_id}`。")
+                    "Understood — declined that request for the session.",
+                    "明白，已经帮会话拒绝了。"
                 )
+                .to_string()
             }
         }
         Some(Reason::Timeout) => tr!(
-            format!("Request `{ask_id}` timed out — please confirm in the terminal."),
-            format!("请求 `{ask_id}` 已超时，请在终端确认。")
-        ),
+            "That confirmation already timed out.",
+            "这条确认已经超时了。"
+        )
+        .to_string(),
         Some(Reason::AnsweredInSession | Reason::SessionEnded) => tr!(
-            format!("Too late: session is no longer waiting on `{ask_id}`."),
-            format!("晚了一步：会话已不再等待请求 `{ask_id}`。")
-        ),
+            "Too late — the session is no longer waiting on this.",
+            "晚了一步，会话已经不再等这条确认了。"
+        )
+        .to_string(),
         Some(Reason::InvalidAnswer) => tr!(
-            format!(
-                "Session could not apply answer for `{ask_id}` — please confirm in the terminal."
-            ),
-            format!("会话未能应用请求 `{ask_id}` 的回答，请在终端确认。")
-        ),
+            "The session couldn't apply that answer.",
+            "会话没能应用刚才的回复。"
+        )
+        .to_string(),
         None => tr!(
-            format!(
-                "Recorded answer for `{ask_id}`, but the session is not waiting right now — please confirm in the terminal."
-            ),
-            format!("请求 `{ask_id}` 答案已记录，但会话当前未在等待，请在终端确认。")
-        ),
+            "Recorded your answer, though the session isn't waiting right now.",
+            "已经记下你的回复了，不过会话目前没在等待。"
+        )
+        .to_string(),
     }
 }
 
@@ -1448,6 +2338,64 @@ pub(super) fn dispatch_upgrade_idea_to_dev_session(
     }
 }
 
+fn finalize_evolve_side_effects(
+    state: &Path,
+    paths: &Paths,
+    home: &Path,
+    decided: &EvolveProposal,
+    zh: bool,
+) -> Option<String> {
+    match decided.status {
+        EvolveStatus::Applied => {
+            if matches!(
+                decided.target,
+                EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. }
+            ) {
+                crate::cmd::moss::propagate_persona_changes(state, home);
+                if let Ok(brain) = moss_core::brain::Brain::open(home) {
+                    let _ = brain.reindex();
+                }
+            }
+            None
+        }
+        EvolveStatus::SavedMemory => {
+            if let Ok(brain) = moss_core::brain::Brain::open(home) {
+                let _ = brain.reindex();
+            }
+            None
+        }
+        EvolveStatus::DispatchedUpgrade => {
+            if let EvolveTarget::UpgradeIdea {
+                ref dev_session,
+                ref overlay_builtin,
+                ref overlay_draft,
+            } = decided.target
+            {
+                if overlay_builtin.is_some() && overlay_draft.is_some() {
+                    crate::cmd::moss::propagate_persona_changes(state, home);
+                    if let Ok(brain) = moss_core::brain::Brain::open(home) {
+                        let _ = brain.reindex();
+                    }
+                }
+                if let Some(dev_name) = dev_session.as_deref() {
+                    if !dispatch_upgrade_idea_to_dev_session(state, paths, dev_name, decided) {
+                        let safe_dev = policy::sanitize_outbound(dev_name);
+                        return Some(if zh {
+                            format!("⚠️ 开发会话 `{safe_dev}` 当前不在线，升级建议已先保存下来。")
+                        } else {
+                            format!(
+                                "⚠️ Dev session `{safe_dev}` is currently offline — saved the upgrade idea for later."
+                            )
+                        });
+                    }
+                }
+            }
+            None
+        }
+        EvolveStatus::SavedUpgradeIdea | EvolveStatus::Discarded | EvolveStatus::Pending => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_evolve_interaction(
     state: &Path,
@@ -1483,55 +2431,7 @@ pub(super) fn handle_evolve_interaction(
 
     match outcome {
         Ok(decided) => {
-            let mut dispatch_note: Option<String> = None;
-            match decided.status {
-                EvolveStatus::Applied => {
-                    if matches!(
-                        decided.target,
-                        EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. }
-                    ) {
-                        crate::cmd::moss::propagate_persona_changes(state, &home);
-                        if let Ok(brain) = moss_core::brain::Brain::open(&home) {
-                            let _ = brain.reindex();
-                        }
-                    }
-                }
-                EvolveStatus::SavedMemory => {
-                    if let Ok(brain) = moss_core::brain::Brain::open(&home) {
-                        let _ = brain.reindex();
-                    }
-                }
-                EvolveStatus::DispatchedUpgrade => {
-                    if let EvolveTarget::UpgradeIdea {
-                        ref dev_session,
-                        ref overlay_builtin,
-                        ref overlay_draft,
-                    } = decided.target
-                    {
-                        if overlay_builtin.is_some() && overlay_draft.is_some() {
-                            crate::cmd::moss::propagate_persona_changes(state, &home);
-                            if let Ok(brain) = moss_core::brain::Brain::open(&home) {
-                                let _ = brain.reindex();
-                            }
-                        }
-                        if let Some(dev_name) = dev_session.as_deref() {
-                            if !dispatch_upgrade_idea_to_dev_session(
-                                state, paths, dev_name, &decided,
-                            ) {
-                                let safe_dev = policy::sanitize_outbound(dev_name);
-                                dispatch_note = Some(if zh {
-                                    format!("⚠️ 开发会话 `{safe_dev}` 当前不在线，升级建议已保留在 `upgrade-ideas/`。")
-                                } else {
-                                    format!("⚠️ Dev session `{safe_dev}` is offline; upgrade idea was saved under `upgrade-ideas/`.")
-                                });
-                            }
-                        }
-                    }
-                }
-                EvolveStatus::SavedUpgradeIdea
-                | EvolveStatus::Discarded
-                | EvolveStatus::Pending => {}
-            }
+            let dispatch_note = finalize_evolve_side_effects(state, paths, &home, &decided, zh);
 
             let saved = pushed_evolves.remove(&action.proposal_id);
             let channel = if !action.channel_id.is_empty() {
@@ -1741,16 +2641,16 @@ pub(super) fn resolve_step_up_thread_command(
             let msg = if allow {
                 maybe_wake_moss_after_step_up_approval(state, paths, cfg, &updated, now);
                 tr!(
-                    format!("Approved step-up request `{}`.", updated.id),
-                    format!("已批准敏感操作请求 `{}`。", updated.id)
+                    "Confirmed — continuing with that step now.",
+                    "收到，已确认，我继续执行刚才那步。"
                 )
             } else {
                 tr!(
-                    format!("Denied step-up request `{}`.", updated.id),
-                    format!("已拒绝敏感操作请求 `{}`。", updated.id)
+                    "Understood — cancelled that action.",
+                    "明白，已取消这项操作。"
                 )
             };
-            post_reply(&msg);
+            post_reply(msg);
         }
         Err(e) => {
             log_daemon(
@@ -2061,7 +2961,8 @@ pub(super) fn handle_ask_interaction(
                         reply_target: None,
                         deadline: Instant::now() + ASK_CONFIRM_TIMEOUT,
                     };
-                    let thread_ts = tracked.and_then(|p| p.thread_ts);
+                    let thread_ts = tracked.as_ref().and_then(|p| p.thread_ts.clone());
+                    let pushed_at_ms = tracked.as_ref().map_or_else(now_ms, |p| p.pushed_at_ms);
                     if let Some(closed) = ask_store.closed(&ask_id) {
                         pushed_asks.remove(&ask_id);
                         let card = PushedAsk {
@@ -2070,6 +2971,7 @@ pub(super) fn handle_ask_interaction(
                             thread_ts,
                             header,
                             pending_confirm: None,
+                            pushed_at_ms,
                         };
                         let _ = finalize_ask_confirmation(
                             paths,
@@ -2089,6 +2991,7 @@ pub(super) fn handle_ask_interaction(
                                 thread_ts,
                                 header,
                                 pending_confirm: Some(pending),
+                                pushed_at_ms,
                             },
                         );
                     }

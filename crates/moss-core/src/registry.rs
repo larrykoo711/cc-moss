@@ -1357,7 +1357,7 @@ impl Registry {
         let encoded_handle = HostHandle::from_tmux_loc(tmux).encode();
         let tx = self.write_tx()?;
         let changed = tx.execute(
-            "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', end_reason = NULL,
+            "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', busy = 0, end_reason = NULL,
                ended_at = NULL, tmux_socket = ?4, tmux_session_id = ?5, tmux_session_name = ?6,
                tmux_pane = ?7, backend = 'tmux', host_handle = ?8,
                last_active_at = ?9, attention = NULL,

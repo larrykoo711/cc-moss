@@ -1536,14 +1536,20 @@ pub(super) fn sync_asks(
             None,
         ) {
             Ok(posted) => {
+                let channel = if posted.response.channel.trim().is_empty() {
+                    dm_channel.clone()
+                } else {
+                    posted.response.channel
+                };
                 pushed_asks.insert(
                     a.id.clone(),
                     PushedAsk {
-                        channel: posted.response.channel,
+                        channel,
                         ts: posted.response.ts,
                         thread_ts: posted.thread_ts,
                         header,
                         pending_confirm: None,
+                        pushed_at_ms: now,
                     },
                 );
             }
@@ -1667,12 +1673,19 @@ pub(super) fn sync_skill_proposals(
             None,
         ) {
             Ok(posted) => {
+                let channel = if posted.response.channel.trim().is_empty() {
+                    dm_channel.clone()
+                } else {
+                    posted.response.channel
+                };
                 pushed_skills.insert(
                     p.id.clone(),
                     PushedSkillCard {
-                        channel: posted.response.channel,
+                        channel,
                         ts: posted.response.ts,
+                        thread_ts: posted.thread_ts,
                         skill_name: p.skill_name,
+                        pushed_at_ms: now_ms(),
                     },
                 );
             }
@@ -1801,7 +1814,7 @@ pub(super) fn sync_evolve_proposals(
             None
         };
 
-        let post_result: Result<(String, String), SlackApiError> = match origin_ch {
+        let post_result: Result<(String, String, Option<String>), SlackApiError> = match origin_ch {
             Some(ch) if owner_dm_ch.as_deref() == Some(ch) => post_to_owner_dm(
                 paths,
                 api,
@@ -1811,9 +1824,17 @@ pub(super) fn sync_evolve_proposals(
                 Some(blocks),
                 origin_thread,
             )
-            .map(|r| (r.response.channel, r.response.ts)),
-            Some(ch) if !ch.starts_with('D') => api
-                .chat_post_message(
+            .map(|r| {
+                let eff_ch = if r.response.channel.trim().is_empty() {
+                    ch.to_string()
+                } else {
+                    r.response.channel
+                };
+                (eff_ch, r.response.ts, r.thread_ts)
+            }),
+            Some(ch) if !ch.starts_with('D') => {
+                let th = origin_thread.clone();
+                api.chat_post_message(
                     bot_token,
                     &PostMessageRequest {
                         channel: ch.to_string(),
@@ -1822,7 +1843,15 @@ pub(super) fn sync_evolve_proposals(
                         blocks: Some(blocks),
                     },
                 )
-                .map(|r| (r.channel, r.ts)),
+                .map(|r| {
+                    let eff_ch = if r.channel.trim().is_empty() {
+                        ch.to_string()
+                    } else {
+                        r.channel
+                    };
+                    (eff_ch, r.ts, th)
+                })
+            }
             _ => {
                 let Some(dm_ch) = owner_dm_ch else {
                     continue;
@@ -1836,13 +1865,28 @@ pub(super) fn sync_evolve_proposals(
                     Some(blocks),
                     origin_thread,
                 )
-                .map(|r| (r.response.channel, r.response.ts))
+                .map(|r| {
+                    let eff_ch = if r.response.channel.trim().is_empty() {
+                        dm_ch.clone()
+                    } else {
+                        r.response.channel
+                    };
+                    (eff_ch, r.response.ts, r.thread_ts)
+                })
             }
         };
 
         match post_result {
-            Ok((channel, ts)) => {
-                pushed_evolves.insert(p.id.clone(), PushedEvolveCard { channel, ts });
+            Ok((channel, ts, thread_ts)) => {
+                pushed_evolves.insert(
+                    p.id.clone(),
+                    PushedEvolveCard {
+                        channel,
+                        ts,
+                        thread_ts,
+                        pushed_at_ms: now_ms(),
+                    },
+                );
             }
             Err(e) => {
                 log_daemon(
@@ -2162,7 +2206,7 @@ pub(super) fn sync_cron_proposals(
             None
         };
 
-        let post_result: Result<(String, String), SlackApiError> = match origin_ch {
+        let post_result: Result<(String, String, Option<String>), SlackApiError> = match origin_ch {
             Some(ch) if owner_dm_ch.as_deref() == Some(ch) => post_to_owner_dm(
                 paths,
                 api,
@@ -2172,9 +2216,17 @@ pub(super) fn sync_cron_proposals(
                 Some(blocks),
                 origin_thread,
             )
-            .map(|r| (r.response.channel, r.response.ts)),
-            Some(ch) if !ch.starts_with('D') => api
-                .chat_post_message(
+            .map(|r| {
+                let eff_ch = if r.response.channel.trim().is_empty() {
+                    ch.to_string()
+                } else {
+                    r.response.channel
+                };
+                (eff_ch, r.response.ts, r.thread_ts)
+            }),
+            Some(ch) if !ch.starts_with('D') => {
+                let th = origin_thread.clone();
+                api.chat_post_message(
                     bot_token,
                     &PostMessageRequest {
                         channel: ch.to_string(),
@@ -2183,7 +2235,15 @@ pub(super) fn sync_cron_proposals(
                         blocks: Some(blocks),
                     },
                 )
-                .map(|r| (r.channel, r.ts)),
+                .map(|r| {
+                    let eff_ch = if r.channel.trim().is_empty() {
+                        ch.to_string()
+                    } else {
+                        r.channel
+                    };
+                    (eff_ch, r.ts, th)
+                })
+            }
             _ => {
                 let Some(dm_ch) = owner_dm_ch else {
                     continue;
@@ -2197,13 +2257,28 @@ pub(super) fn sync_cron_proposals(
                     Some(blocks),
                     origin_thread,
                 )
-                .map(|r| (r.response.channel, r.response.ts))
+                .map(|r| {
+                    let eff_ch = if r.response.channel.trim().is_empty() {
+                        dm_ch.clone()
+                    } else {
+                        r.response.channel
+                    };
+                    (eff_ch, r.response.ts, r.thread_ts)
+                })
             }
         };
 
         match post_result {
-            Ok((channel, ts)) => {
-                pushed_crons.insert(p.id.clone(), PushedCronCard { channel, ts });
+            Ok((channel, ts, thread_ts)) => {
+                pushed_crons.insert(
+                    p.id.clone(),
+                    PushedCronCard {
+                        channel,
+                        ts,
+                        thread_ts,
+                        pushed_at_ms: now_ms(),
+                    },
+                );
             }
             Err(e) => {
                 log_daemon(

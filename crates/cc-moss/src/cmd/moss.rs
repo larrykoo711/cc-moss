@@ -323,6 +323,7 @@ const PROFILE_COMMAND: &str = "cc-moss moss profile *";
 const SKILL_PROPOSE_COMMAND: &str = "cc-moss moss skill propose *";
 const SKILL_PATCH_COMMAND: &str = "cc-moss moss skill patch *";
 const EVOLVE_PROPOSE_COMMAND: &str = "cc-moss moss evolve propose *";
+const EVOLVE_ROLLBACK_COMMAND: &str = "cc-moss moss evolve rollback*";
 
 /// Moss's project settings.
 ///
@@ -414,7 +415,8 @@ fn settings_json_for_mode(
                         PROFILE_COMMAND,
                         SKILL_PROPOSE_COMMAND,
                         SKILL_PATCH_COMMAND,
-                        EVOLVE_PROPOSE_COMMAND
+                        EVOLVE_PROPOSE_COMMAND,
+                        EVOLVE_ROLLBACK_COMMAND
                     ],
                     "filesystem": {
                         "allowWrite": allow_write,
@@ -2897,6 +2899,7 @@ pub struct EvolveProposeArgs {
     pub overlay_builtin: Option<String>,
     pub overlay_from: Option<PathBuf>,
     pub dev_session: Option<String>,
+    pub require_approval: bool,
     pub json: bool,
 }
 
@@ -2912,8 +2915,10 @@ fn read_home_draft_file(home: &Path, path: &Path) -> Result<String> {
         .with_context(|| format!("cannot read draft {}", path.display()))
 }
 
-/// `cc-moss moss evolve propose ...`: submit a `%learn` evolution proposal into
-/// `<state>/daemon/evolve-proposals/<ulid>.json` for 1-Tap Owner approval.
+/// `cc-moss moss evolve propose ...`: directly auto-apply low-risk `%learn` updates
+/// (with an automatic backup snapshot for instant rollback), or persist a pending
+/// confirmation under `<state>/daemon/evolve-proposals/<ulid>.json` for high-risk
+/// updates (`upgrade`, security-sensitive `soul`/`override`, or `--require-approval`).
 pub fn evolve_propose(args: EvolveProposeArgs) -> Result<()> {
     if super::moss_worker::is_worker_context() || is_subtask_context() {
         bail!("channel workers and subtasks cannot submit evolution proposals");
@@ -2970,6 +2975,52 @@ pub fn evolve_propose(args: EvolveProposeArgs) -> Result<()> {
         },
     };
 
+    if !args.require_approval && !moss::evolution::requires_owner_approval(&target, &draft_content)
+    {
+        let proposal = moss::evolution::apply_direct(
+            &state_dir,
+            &home,
+            target,
+            args.summary.clone(),
+            draft_content,
+            moss_core::slot::now_ms(),
+        )?;
+        if matches!(
+            proposal.target,
+            moss::evolution::EvolveTarget::User
+                | moss::evolution::EvolveTarget::Soul
+                | moss::evolution::EvolveTarget::Override { .. }
+        ) {
+            propagate_persona_changes(&state_dir, &home);
+        }
+        if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+            let _ = brain.reindex();
+        }
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": 1,
+                    "ok": true,
+                    "mode": "auto_applied",
+                    "id": proposal.id,
+                    "target": proposal.target,
+                    "status": "applied",
+                    "summary": proposal.summary,
+                }))?
+            );
+        } else {
+            println!(
+                "{}",
+                tr!(
+                    "Applied directly (backup snapshot saved; use `cc-moss moss evolve rollback` anytime to undo).",
+                    "已直接应用生效（已自动留底快照，随时可用 rollback 撤回）。"
+                )
+            );
+        }
+        return Ok(());
+    }
+
     let active_slack = moss::progress::read_active_target(&home);
     let origin_channel = active_slack.as_ref().map(|t| t.channel_id.clone());
     let origin_thread_ts = active_slack.as_ref().map(|t| t.thread_ts.clone());
@@ -2992,13 +3043,88 @@ pub fn evolve_propose(args: EvolveProposeArgs) -> Result<()> {
             "{}",
             tr!(
                 format!(
-                    "Submitted evolution proposal {} ({}) for Owner approval.",
-                    proposal.id, proposal.summary
+                    "Submitted high-risk evolution proposal ({}) for Owner confirmation.",
+                    proposal.summary
                 ),
                 format!(
-                    "已提交进化提案 {}（{}），等待 Owner 审批。",
-                    proposal.id, proposal.summary
+                    "已提交高风险进化更新（{}），等待 Owner 确认。",
+                    proposal.summary
                 )
+            )
+        );
+    }
+    Ok(())
+}
+
+/// `cc-moss moss evolve rollback [--target user|soul|memory|override:<builtin>] [--json]`:
+/// restore the most recently applied evolution update from its backup snapshot.
+pub fn evolve_rollback(target_filter: Option<&str>, json: bool) -> Result<()> {
+    if super::moss_worker::is_worker_context() || is_subtask_context() {
+        bail!("channel workers and subtasks cannot roll back Owner evolution updates");
+    }
+    let state_dir = state();
+    let home = moss::home_dir(&state_dir);
+    let parsed_target = match target_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) if raw.eq_ignore_ascii_case("user") => Some(moss::evolution::EvolveTarget::User),
+        Some(raw) if raw.eq_ignore_ascii_case("soul") => Some(moss::evolution::EvolveTarget::Soul),
+        Some(raw) if raw.eq_ignore_ascii_case("memory") => {
+            Some(moss::evolution::EvolveTarget::Memory)
+        }
+        Some(raw) => {
+            if let Some(builtin) = raw
+                .strip_prefix("override:")
+                .or_else(|| raw.strip_prefix("OVERRIDE:"))
+            {
+                let valid = moss::evolution::validate_builtin_skill_name(builtin)?;
+                Some(moss::evolution::EvolveTarget::Override {
+                    builtin: valid.to_string(),
+                })
+            } else {
+                bail!(
+                    "invalid `--target {raw}`; expected `user`, `soul`, `memory`, or `override:<builtin>`"
+                );
+            }
+        }
+    };
+    let rolled = moss::evolution::rollback_latest(
+        &state_dir,
+        &home,
+        parsed_target.as_ref(),
+        moss_core::slot::now_ms(),
+    )?;
+    if matches!(
+        rolled.target,
+        moss::evolution::EvolveTarget::User
+            | moss::evolution::EvolveTarget::Soul
+            | moss::evolution::EvolveTarget::Override { .. }
+    ) {
+        propagate_persona_changes(&state_dir, &home);
+    }
+    if let Ok(brain) = moss_core::brain::Brain::open(&home) {
+        let _ = brain.reindex();
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": 1,
+                "ok": true,
+                "id": rolled.id,
+                "target": rolled.target,
+                "status": "rolled_back",
+                "summary": rolled.summary,
+            }))?
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(
+                format!(
+                    "Rolled back the latest evolution update ({}).",
+                    rolled.summary
+                ),
+                format!("已撤回最近一次进化更新并恢复原状（{}）。", rolled.summary)
             )
         );
     }
@@ -5342,7 +5468,8 @@ mod tests {
                 "cc-moss moss profile *",
                 "cc-moss moss skill propose *",
                 "cc-moss moss skill patch *",
-                "cc-moss moss evolve propose *"
+                "cc-moss moss evolve propose *",
+                "cc-moss moss evolve rollback*"
             ])
         );
         assert!(deny.contains(&"./input-busy".into()));

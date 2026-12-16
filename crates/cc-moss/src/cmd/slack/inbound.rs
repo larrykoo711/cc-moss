@@ -560,9 +560,11 @@ pub(super) fn handle_socket_frame_full(
             }
 
             if ev_type == "reaction_added" {
-                handle_reaction_added_event(
+                handle_reaction_added_event_with_approvals(
                     state,
                     paths,
+                    api,
+                    bot_token,
                     cfg,
                     bot_user_id,
                     event,
@@ -570,6 +572,10 @@ pub(super) fn handle_socket_frame_full(
                     now,
                     dedup,
                     context_cache,
+                    pushed_asks,
+                    pushed_skills,
+                    pushed_evolves,
+                    pushed_crons,
                 );
                 return;
             }
@@ -741,10 +747,26 @@ pub(super) fn handle_socket_frame_full(
                     (inbound, ts.clone(), ts, false)
                 };
 
-            let in_active_thread = inbound
-                .thread_ts
+            let owner_uid_opt = cfg
+                .slack
+                .owner_user_id
                 .as_deref()
-                .is_some_and(|root_ts| active_threads.is_active(&channel_id, root_ts, now));
+                .map(str::trim)
+                .filter(|id| is_valid_slack_user_id(id));
+            let in_active_thread = inbound.thread_ts.as_deref().is_some_and(|root_ts| {
+                active_threads.is_active(&channel_id, root_ts, now)
+                    || (owner_uid_opt.is_some()
+                        && inbound.user_id.as_deref() == owner_uid_opt
+                        && has_pending_approval_in_thread(
+                            state,
+                            &channel_id,
+                            root_ts,
+                            pushed_asks,
+                            pushed_skills,
+                            pushed_evolves,
+                            pushed_crons,
+                        ))
+            });
 
             // Check authorization & mention/active-thread gating BEFORE deduplicating so an
             // ignored non-mention `message.channels` event never poisons the paired `app_mention`.
@@ -996,6 +1018,42 @@ pub(super) fn handle_socket_frame_full(
                     owner_dm_cache,
                 );
                 return;
+            }
+
+            // Conversational Owner natural-language approval (`"好"`, `"行"`, `"取消"`, `"算了"`, etc.):
+            // resolves an unambiguous pending confirmation in-thread or in Owner DM without
+            // forwarding the bare confirmation word as a redundant chat turn to Moss.
+            if from_owner && !inbound.is_ext_shared_channel && inbound_files.is_empty() {
+                if let Some(intent) = classify_text_approval_intent(&clean_text) {
+                    let sender_id = inbound.user_id.as_deref().unwrap_or_default();
+                    let in_thread_ts = inbound
+                        .thread_ts
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && *t != ts.as_str());
+                    if resolve_pending_approval_by_text(
+                        state,
+                        paths,
+                        api,
+                        bot_token,
+                        cfg,
+                        &channel_id,
+                        inbound.channel_kind,
+                        in_thread_ts,
+                        sender_id,
+                        intent,
+                        now_ms(),
+                        pushed_asks,
+                        pushed_skills,
+                        pushed_evolves,
+                        pushed_crons,
+                    ) {
+                        if is_owner_top_level_dm {
+                            record_latest_dm_inbound_ts(latest_dm_inbound_ts, &channel_id, &ts);
+                        }
+                        return;
+                    }
+                }
             }
 
             // Enforce Host-mode remote command kill-switch before forwarding into OwnerMain.
@@ -2091,8 +2149,8 @@ pub(super) fn handle_thread_command(
             };
             if ask_obj.kind != ask::Kind::Permission {
                 post_reply(tr!(
-                    "`!approve` / `!deny` only applies to permission requests; please answer multiple-choice questions on the card.",
-                    "`!approve` / `!deny` 仅用于权限请求；选择题请直接在卡片按钮上作答。"
+                    "`!approve` / `!deny` only applies to permission requests; please reply with your chosen option.",
+                    "`!approve` / `!deny` 仅用于权限请求；选择题请直接回复你的选择。"
                 ));
                 return;
             }
@@ -2137,6 +2195,7 @@ pub(super) fn handle_thread_command(
                                 thread_ts: None,
                                 header: blockkit::ask_card_header(&ask_obj),
                                 pending_confirm: None,
+                                pushed_at_ms: now,
                             });
                         let _ = finalize_ask_confirmation(
                             paths,
@@ -2158,6 +2217,7 @@ pub(super) fn handle_thread_command(
                                 thread_ts: None,
                                 header: blockkit::ask_card_header(&ask_obj),
                                 pending_confirm: Some(pending),
+                                pushed_at_ms: now,
                             },
                         );
                     }

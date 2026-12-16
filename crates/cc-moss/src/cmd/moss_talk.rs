@@ -450,8 +450,8 @@ impl Talk {
         log(&format!("moss: no reply taken for {}: {why}", sent.id));
         let text = if let Some(err) = why.strip_prefix(reply::BACKEND_ERROR_PREFIX) {
             tr!(
-                format!("Backend returned an error ({err}) and couldn't finish this turn. The queue is clear — send it again or check the terminal."),
-                format!("刚后台模型返回了个报错（{err}），这条没能正常跑完。队列我已经疏通好了，可以再发一次试试，或在终端看一眼。")
+                format!("Backend returned an error ({err}) and couldn't finish this turn. The queue is clear — feel free to send it again."),
+                format!("刚才后台模型返回了个报错（{err}），这条没能正常跑完。队列已经疏通好了，方便的话再发我一次接着处理。")
             )
         } else if why.contains("restarted before") {
             tr!(
@@ -463,9 +463,11 @@ impl Talk {
             let persona = super::moss::resolve_persona_name(&self.state, &self.home);
             tr!(
                 format!(
-                    "{persona} is still working on this in the background and will follow up once done."
+                    "{persona} hit a snag fetching the full reply — feel free to nudge me again and I'll pick it right back up."
                 ),
-                format!("{persona} 仍在后台处理中，完成后会同步给你。")
+                format!(
+                    "{persona} 刚才这边卡了一下没取到完整回复，方便的话再说一声我接着处理。"
+                )
             )
         };
         let line = Line {
@@ -976,16 +978,20 @@ impl Talk {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(0, |m| m.len());
+        let persona = super::moss::resolve_persona_name(&self.state, &self.home);
         let (text, fallback) = if back {
             (
-                tr!("Compacted Moss's conversation.", "已压缩 Moss 的对话。"),
+                tr!(
+                    format!("Compacted {persona}'s conversation."),
+                    format!("已压缩整理好 {persona} 的对话上下文。")
+                ),
                 false,
             )
         } else {
             (
                 tr!(
-                    "Moss is still compacting; see its terminal.",
-                    "Moss 还在压缩对话；去它的终端看看。"
+                    format!("{persona} is still compacting conversation context — give me a moment and try again."),
+                    format!("{persona} 还在压缩整理上下文，稍等片刻再说一声。")
                 ),
                 true,
             )
@@ -998,7 +1004,7 @@ impl Talk {
                 &inbox::new_id(now_ms),
                 &rfc3339(now_ms),
                 chat::FROM_MOSS,
-                text,
+                &text,
             )
         };
         self.record(&line, log);

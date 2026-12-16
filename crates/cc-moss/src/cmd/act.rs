@@ -2070,22 +2070,61 @@ impl Hands {
             },
             Action::Restart(_) => self.restart(&slot),
             Action::Adopt(_) => self.adopt(&slot),
-            Action::Send(_, text) => {
-                super::send::send_to_slot(&self.state, &slot, text).map(|()| {
-                    let mut msg = "sent".to_string();
-                    let pane_id = slot.tmux.as_ref().map(|t| t.pane_id.clone());
-                    if let Some(del_id) = self.record_delegation(
-                        &slot.slot_id,
-                        slot.name.clone(),
-                        pane_id,
-                        "send",
-                        &delegation,
-                    ) {
-                        msg.push_str(&format!(" (delegation {del_id})"));
-                    }
-                    msg
-                })
-            }
+            Action::Send(_, text) => (|| -> Result<String> {
+                // Route through durable SlotInbox + SlotCourier (4 safety gates: alive,
+                // idle, TUI prompt-ready, post-paste readback) instead of raw blind-pasting
+                // into a freshly restored/booting TUI pane. If the target is already idle at
+                // its prompt, `try_deliver_one_now` delivers immediately with zero extra delay.
+                let moss_home = moss::home_dir(&self.state);
+                let bot_name = super::web::api_overview_todos::resolve_bot_display_name(
+                    &self.state,
+                    &moss_home,
+                    None,
+                );
+                let msg = moss_core::slot_inbox::SlotMessage::new(
+                    slot.slot_id.clone(),
+                    Some(moss_core::team::MOSS_ROOT_ID.to_string()),
+                    bot_name,
+                    moss_core::slot_inbox::SenderRelation::Superior,
+                    moss_core::slot_inbox::SlotMessageKind::Chat,
+                    moss_core::slot_inbox::SlotMessagePriority::Normal,
+                    text,
+                );
+                let queued = moss_core::slot_inbox::enqueue(&self.state, msg)?;
+                let delivered = super::slot_courier::try_deliver_one_now(
+                    &self.state,
+                    &slot,
+                    &queued.id,
+                    moss_core::slot::now_ms(),
+                )
+                .unwrap_or(queued);
+                if delivered.status == moss_core::slot_inbox::SlotMessageStatus::Failed {
+                    return Err(anyhow::anyhow!(
+                        "{}",
+                        delivered
+                            .last_error
+                            .as_deref()
+                            .unwrap_or("message delivery failed")
+                    ));
+                }
+                let mut status_msg =
+                    if delivered.status == moss_core::slot_inbox::SlotMessageStatus::Delivered {
+                        "sent".to_string()
+                    } else {
+                        "queued for delivery once prompt is ready".to_string()
+                    };
+                let pane_id = slot.tmux.as_ref().map(|t| t.pane_id.clone());
+                if let Some(del_id) = self.record_delegation(
+                    &slot.slot_id,
+                    slot.name.clone(),
+                    pane_id,
+                    "send",
+                    &delegation,
+                ) {
+                    status_msg.push_str(&format!(" (delegation {del_id})"));
+                }
+                Ok(status_msg)
+            })(),
             Action::TeamEnroll {
                 parent,
                 role,

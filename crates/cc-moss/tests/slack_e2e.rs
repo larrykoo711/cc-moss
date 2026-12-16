@@ -20,8 +20,7 @@ use moss_core::config::{MossMode, SlackConfig};
 use moss_core::moss::{self, chat, inbox};
 use moss_core::slack::api::{HttpSlackApi, PostMessageRequest, SlackApi};
 use moss_core::slack::blockkit::{
-    self, PresenceHint, PresenceState, ResolvedStatus, ACTION_CUSTOM_MODAL, ACTION_PERM_ALLOW,
-    ACTION_PERM_DENY, ACTION_PICK_PREFIX, ACTION_SUBMIT_FORM, MODAL_CUSTOM_CALLBACK_ID,
+    self, PresenceHint, PresenceState, ResolvedStatus, MODAL_CUSTOM_CALLBACK_ID,
 };
 use moss_core::slack::keychain::{
     self, FileSecretStore, SecretError, SecretStore, SlackTokens, FORBID_KEYCHAIN_ENV,
@@ -492,17 +491,21 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         wait_secs: 300,
     };
 
-    // Permission card
+    // Permission card: clean conversational 2-block format (zero mechanical actions buttons).
     let perm =
         mk("perm11111111").permission("Bash", &json!({"command": "git push origin feature-x"}));
     let perm_blocks = blockkit::render_ask_blocks(&perm);
-    let perm_elems = perm_blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
-        .as_array()
-        .unwrap();
-    assert_eq!(perm_elems[0]["action_id"], ACTION_PERM_ALLOW);
-    assert_eq!(perm_elems[1]["action_id"], ACTION_PERM_DENY);
+    assert_eq!(perm_blocks.len(), 2);
+    assert!(perm_blocks.iter().all(|b| b["type"] != "actions"));
+    let perm_json = serde_json::to_string(&perm_blocks).unwrap();
+    assert!(perm_json.contains("👍 同意"), "{perm_json}");
+    assert!(
+        perm_json.contains("git push origin feature-x"),
+        "{perm_json}"
+    );
+    assert!(!perm_json.contains("perm11111111"), "{perm_json}");
 
-    // 2-4 options: 1-tap buttons + custom modal trigger
+    // 2-4 options: clean numbered conversational prompt + minimal context footer.
     let small = mk("small1111111")
         .question(&json!({
             "questions": [{
@@ -517,20 +520,14 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         }))
         .unwrap();
     let small_blocks = blockkit::render_ask_blocks(&small);
-    let small_elems = small_blocks
-        .iter()
-        .find(|b| b["type"] == "actions")
-        .unwrap()["elements"]
-        .as_array()
-        .unwrap();
-    assert!(small_elems[0]["action_id"]
-        .as_str()
-        .unwrap()
-        .starts_with(ACTION_PICK_PREFIX));
-    assert_eq!(small_elems[0]["style"], "primary");
-    assert_eq!(small_elems[2]["action_id"], ACTION_CUSTOM_MODAL);
+    assert_eq!(small_blocks.len(), 2);
+    assert!(small_blocks.iter().all(|b| b["type"] != "actions"));
+    let small_json = serde_json::to_string(&small_blocks).unwrap();
+    assert!(small_json.contains("Redis (Recommended)"), "{small_json}");
+    assert!(small_json.contains("SQLite"), "{small_json}");
+    assert!(small_json.contains("👍 同意"), "{small_json}");
 
-    // 5+ options: radio_buttons
+    // 5+ options: numbered conversational list (no radio_buttons clutter).
     let five = mk("five11111111")
         .question(&json!({
             "questions": [{
@@ -548,11 +545,14 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         }))
         .unwrap();
     let five_blocks = blockkit::render_ask_blocks(&five);
+    assert_eq!(five_blocks.len(), 2);
     assert!(five_blocks
         .iter()
-        .any(|b| b["accessory"]["type"] == "radio_buttons"));
+        .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+    let five_json = serde_json::to_string(&five_blocks).unwrap();
+    assert!(five_json.contains("us-east-1") && five_json.contains("ap-southeast-1"));
 
-    // Multi-select: checkboxes
+    // Multi-select: conversational numbered prompt without checkboxes clutter.
     let multi = mk("multi1111111")
         .question(&json!({
             "questions": [{
@@ -567,11 +567,12 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         }))
         .unwrap();
     let multi_blocks = blockkit::render_ask_blocks(&multi);
+    assert_eq!(multi_blocks.len(), 2);
     assert!(multi_blocks
         .iter()
-        .any(|b| b["accessory"]["type"] == "checkboxes"));
+        .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
 
-    // Multi-question: ONE card with dividers + ONE submit button
+    // Multi-question: ONE clean conversational message listing all questions.
     let batch = mk("batch1111111")
         .question(&json!({
             "questions": [
@@ -591,27 +592,12 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
         }))
         .unwrap();
     let batch_blocks = blockkit::render_ask_blocks(&batch);
-    assert!(
-        batch_blocks
-            .iter()
-            .filter(|b| b["type"] == "divider")
-            .count()
-            >= 2
-    );
-    assert_eq!(
-        batch_blocks
-            .iter()
-            .filter(|b| b["type"] == "actions")
-            .count(),
-        1
-    );
-    let submit_btn = &batch_blocks
-        .iter()
-        .find(|b| b["type"] == "actions")
-        .unwrap()["elements"][0];
-    assert_eq!(submit_btn["action_id"], ACTION_SUBMIT_FORM);
+    assert_eq!(batch_blocks.len(), 2);
+    assert!(batch_blocks.iter().all(|b| b["type"] != "actions"));
+    let batch_json = serde_json::to_string(&batch_blocks).unwrap();
+    assert!(batch_json.contains("First?") && batch_json.contains("Second?"));
 
-    // Custom Reply Modal
+    // Custom Reply Modal (backward-compatible helper remains intact).
     let modal = blockkit::render_custom_reply_modal(
         "small1111111",
         0,
@@ -621,7 +607,7 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
     );
     assert_eq!(modal["callback_id"], MODAL_CUSTOM_CALLBACK_ID);
 
-    // Read-only receipt sent via chat.update removes all interactive elements.
+    // Read-only receipt sent via chat.update removes all interactive elements and avoids leaks.
     let receipt = blockkit::render_resolved_blocks(
         &blockkit::ask_card_header(&small),
         "已选：Redis (Recommended)",
@@ -630,6 +616,8 @@ fn slack_blockkit_renders_all_question_types_and_resolves_with_chat_update() {
     assert!(receipt
         .iter()
         .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+    let receipt_json = serde_json::to_string(&receipt).unwrap();
+    assert!(!receipt_json.contains("此提案卡片已锁定"), "{receipt_json}");
 }
 
 // ===========================================================================
@@ -1080,11 +1068,10 @@ fn slack_daemon_bridge_forwards_host_mode_ask_and_updates_card_on_owner_click() 
             .map(|(idx, r)| {
                 let v: Value = serde_json::from_str(&r.body).unwrap();
                 assert_eq!(v["channel"], DM_CHANNEL_ID);
-                assert!(v["blocks"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|b| b["type"] == "actions"));
+                let blocks = v["blocks"].as_array().unwrap();
+                assert_eq!(blocks.len(), 2);
+                assert!(blocks.iter().all(|b| b["type"] != "actions"));
+                assert!(v.to_string().contains("👍 同意"));
                 format!("1700000000.{:06}", idx + 1)
             })
     });

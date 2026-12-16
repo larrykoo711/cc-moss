@@ -2208,25 +2208,28 @@ fn skill_proposal_sync_and_owner_only_callback_enforces_auth() {
     assert_eq!(pushed_skills.len(), 1);
     let card_ts = pushed_skills[&prop.id].ts.clone();
     let card_channel = pushed_skills[&prop.id].channel.clone();
-    let approve_action_id = format!("{}{}", blockkit::ACTION_SKILL_APPROVE_PREFIX, prop.id);
-    let approve_button_value = {
+    {
         let posted = api.posted.lock().unwrap();
-        posted[0]
-            .blocks
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|b| b["type"] == "actions")
-            .flat_map(|b| b["elements"].as_array().into_iter().flatten())
-            .find(|el| el["action_id"] == approve_action_id)
-            .and_then(|el| el["value"].as_str())
-            .map(str::to_string)
-            .expect("rendered diff card must carry approve button value")
-    };
-    assert_eq!(
-        approve_button_value,
-        format!("{}:{}", prop.id, prop.content_sha256)
-    );
+        let blocks = posted[0].blocks.as_ref().unwrap();
+        assert_eq!(blocks.len(), 2, "conversational card must have 2 blocks");
+        assert!(
+            blocks.iter().all(|b| b["type"] != "actions"),
+            "conversational skill confirmation must have zero actions buttons: {blocks:?}"
+        );
+        let blocks_json = serde_json::to_string(blocks).unwrap();
+        assert!(
+            blocks_json.contains("👍 同意") || blocks_json.contains("👍 Approve"),
+            "{blocks_json}"
+        );
+        assert!(
+            !blocks_json.contains(&prop.id),
+            "must not leak ULID: {blocks_json}"
+        );
+        assert!(!blocks_json.contains(".snapshots/"), "{blocks_json}");
+    }
+    // Backward-compatible legacy `block_actions` payload construction.
+    let approve_action_id = format!("{}{}", blockkit::ACTION_SKILL_APPROVE_PREFIX, prop.id);
+    let approve_button_value = format!("{}:{}", prop.id, prop.content_sha256);
 
     // 2. Non-owner click is denied; live skill stays absent and proposal stays Pending.
     let non_owner = SocketFrame::Interactive {
@@ -2388,20 +2391,7 @@ fn skill_proposal_sync_and_owner_only_callback_enforces_auth() {
     let card2_ts = pushed_skills[&prop2.id].ts.clone();
     let card2_channel = pushed_skills[&prop2.id].channel.clone();
     let approve2_action_id = format!("{}{}", blockkit::ACTION_SKILL_APPROVE_PREFIX, prop2.id);
-    let approve2_button_value = {
-        let posted = api.posted.lock().unwrap();
-        posted[1]
-            .blocks
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|b| b["type"] == "actions")
-            .flat_map(|b| b["elements"].as_array().into_iter().flatten())
-            .find(|el| el["action_id"] == approve2_action_id)
-            .and_then(|el| el["value"].as_str())
-            .map(str::to_string)
-            .expect("second rendered diff card must carry approve button value")
-    };
+    let approve2_button_value = format!("{}:{}", prop2.id, prop2.content_sha256);
 
     let prop2_path = skills_user::proposals_dir(&home).join(format!("{}.json", prop2.id));
     let mut tampered: serde_json::Value =
@@ -6970,10 +6960,10 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("会话已不再等待"),
+            blocks_json.contains("会话当前未在等待") && blocks_json.contains("⌛ 已过期"),
             "unpicked answer must render NotWaiting receipt: {blocks_json}"
         );
-        assert!(!blocks_json.contains("已在 Slack 回答"), "{blocks_json}");
+        assert!(!blocks_json.contains("✅ 已同意"), "{blocks_json}");
     }
 
     // 4. Happy path: hook delivers answer and closes with Reason::Answered -> card locks as success!
@@ -7033,7 +7023,7 @@ fn handle_ask_interaction_keeps_tracking_on_validation_error_and_confirms_hook_o
         assert_eq!(updated.len(), 1);
         let blocks_json = serde_json::to_string(&updated[0].blocks).unwrap();
         assert!(
-            blocks_json.contains("已在 Slack 回答"),
+            blocks_json.contains("✅ 已同意"),
             "delivered ask must render AnsweredInSlack receipt: {blocks_json}"
         );
     }
@@ -9374,17 +9364,29 @@ fn evolve_proposal_sync_and_1tap_interaction_applies_memory_and_d4_upgrade() {
     assert_eq!(pushed_evolves.len(), 1);
     let posted = api.posted.lock().unwrap().clone();
     assert_eq!(posted.len(), 1);
-    let actions = posted[0]
-        .blocks
-        .as_ref()
-        .unwrap()
-        .iter()
-        .find(|b| b["type"] == "actions")
-        .unwrap()["elements"]
-        .as_array()
-        .unwrap();
-    let apply_action_id = actions[0]["action_id"].as_str().unwrap().to_string();
-    let apply_value = actions[0]["value"].as_str().unwrap().to_string();
+    {
+        let blocks = posted[0].blocks.as_ref().unwrap();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "conversational evolve card must have 2 blocks"
+        );
+        assert!(
+            blocks.iter().all(|b| b["type"] != "actions"),
+            "conversational evolve confirmation must have zero actions buttons: {blocks:?}"
+        );
+        let blocks_json = serde_json::to_string(blocks).unwrap();
+        assert!(
+            blocks_json.contains("👍 同意") || blocks_json.contains("👍 Approve"),
+            "{blocks_json}"
+        );
+        assert!(!blocks_json.contains("USER.md"), "{blocks_json}");
+        assert!(!blocks_json.contains(".snapshots/"), "{blocks_json}");
+        assert!(!blocks_json.contains(&prop.id), "{blocks_json}");
+    }
+    // Backward-compatible legacy `block_actions` payload construction.
+    let apply_action_id = format!("{}{}", blockkit::ACTION_EVOLVE_APPLY_PREFIX, prop.id);
+    let apply_value = format!("{}:{}", prop.id, &prop.content_sha256[..16]);
 
     // 2. Non-owner click fails closed.
     let non_owner_payload = json!({
@@ -9703,4 +9705,833 @@ fn cron_proposal_1tap_sync_and_owner_decisions() {
     assert!(pushed_crons.is_empty());
     assert_eq!(CronStore::load(&home).unwrap().len(), 1);
     assert_eq!(api.updated.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn owner_emoji_reactions_resolve_all_five_approval_stores_and_ignore_non_owner() {
+    use moss_core::ask::NewAsk;
+    use moss_core::proactive::{
+        CronProposal, CronProposalStatus, CronStore, CronTarget, CronTrigger,
+    };
+    use moss_core::slack::step_up::{StepUpActionKind, StepUpStatus, StepUpStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("USER.md"), "# User\n- Initial rule\n").unwrap();
+
+    let api = MockSlackApi::default();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let bot_uid = "U0BOT12345";
+    let owner_uid = "U0123456789";
+    let non_owner_uid = "U0222222222";
+    let dm_ch = "D0OWNERDM01";
+    let mut dedup = EventDedup::default();
+    let mut active_threads = ActiveThreadTracker::default();
+    let mut context_cache = WorkspaceContextCache::new();
+    let mut burst_state = BurstState::immediate();
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_evolves = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut pending_replies = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    let mut latest_dm_inbound_ts = HashMap::new();
+    let mut backoff = RetryBackoff::default();
+    let mut last_taker = None;
+    let mut last_step_up_try = None;
+    let t0 = Instant::now();
+
+    // Seed all 5 pending confirmation types and sync them to Owner DM.
+    let evolve_prop = evolution::propose(
+        state,
+        &home,
+        EvolveTarget::User,
+        "Prefer concise replies",
+        "# User\n- Keep every reply concise.\n",
+        None,
+        Some(dm_ch),
+        None,
+    )
+    .unwrap();
+    sync_evolve_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_evolves,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    assert!(pushed_evolves.contains_key(&evolve_prop.id));
+
+    let step_up_req = StepUpStore::create_request(
+        state,
+        "turn-stepup-1",
+        StepUpActionKind::MossAct,
+        "act send worker 'deploy'",
+        r#"{"action":"send","args":["worker","deploy"]}"#,
+        vec!["channel:C01".into()],
+        Some(dm_ch),
+        None,
+        now_ms(),
+    )
+    .unwrap();
+    sync_step_up_requests(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut owner_dm_cache,
+        &mut last_step_up_try,
+    );
+    let step_up_loaded = StepUpStore::load_request(state, &step_up_req.id)
+        .unwrap()
+        .unwrap();
+    assert!(step_up_loaded.pushed_message_ts.is_some());
+
+    let cron_prop = proactive::propose_cron(
+        state,
+        CronProposal {
+            schema: proactive::CRON_PROPOSAL_SCHEMA,
+            id: "01JCRONREACT01".into(),
+            name: "Daily Status Check".into(),
+            trigger: CronTrigger::Recurring {
+                schedule: "0 9 * * 1-5".into(),
+            },
+            prompt: "Summarize active sessions".into(),
+            target: CronTarget::Slack { channel_id: None },
+            proposed_by: "moss".into(),
+            origin_channel: Some(dm_ch.into()),
+            origin_thread_ts: None,
+            next_fires: Vec::new(),
+            created_at_ms: now_ms(),
+            status: CronProposalStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            created_job_id: None,
+        },
+    )
+    .unwrap();
+    sync_cron_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_crons,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    assert!(pushed_crons.contains_key(&cron_prop.id));
+
+    let skill_prop = skills_user::propose_skill(
+        &home,
+        "clean-notes",
+        "Format notes cleanly",
+        "---\nname: clean-notes\ndescription: Format notes\n---\n\n1. Bullet items.\n",
+    )
+    .unwrap();
+    sync_skill_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_skills,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    assert!(pushed_skills.contains_key(&skill_prop.id));
+
+    let ask_store = ask::Store::new(state);
+    let perm_ask = NewAsk {
+        id: "askreact0001".into(),
+        session_id: "sess-1",
+        prompt_id: "p-1",
+        tool_use_id: Some("toolu_1"),
+        session_name: Some("worker".into()),
+        cwd: "/work/demo",
+        now_ms: now_ms() - 6_000,
+        wait_secs: 300,
+    }
+    .permission("Bash", &json!({"command": "cargo test"}));
+    ask_store.create(&perm_ask).unwrap();
+    sync_asks(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_asks,
+        &mut owner_dm_cache,
+        &mut last_taker,
+        &mut backoff,
+    );
+    // Assign distinct realistic Slack message timestamps to each of the 5 pushed cards
+    // (MockSlackApi::chat_post_message returns a static ts by default).
+    let evolve_ts = "1733001001.000100".to_string();
+    pushed_evolves.get_mut(&evolve_prop.id).unwrap().ts = evolve_ts.clone();
+
+    let step_up_ts = "1733001002.000100".to_string();
+    StepUpStore::mark_pushed_in_thread(state, &step_up_req.id, dm_ch, &step_up_ts, None).unwrap();
+
+    let cron_ts = "1733001003.000100".to_string();
+    pushed_crons.get_mut(&cron_prop.id).unwrap().ts = cron_ts.clone();
+
+    let skill_ts = "1733001004.000100".to_string();
+    pushed_skills.get_mut(&skill_prop.id).unwrap().ts = skill_ts.clone();
+
+    let ask_ts = "1733001005.000100".to_string();
+    pushed_asks.get_mut(&perm_ask.id).unwrap().ts = ask_ts.clone();
+
+    let send_reaction =
+        |env_id: &str,
+         reactor: &str,
+         reaction: &str,
+         item_ts: &str,
+         dedup: &mut EventDedup,
+         active_threads: &mut ActiveThreadTracker,
+         context_cache: &mut WorkspaceContextCache,
+         burst_state: &mut BurstState,
+         pushed_asks: &mut HashMap<String, PushedAsk>,
+         pushed_skills: &mut HashMap<String, PushedSkillCard>,
+         pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+         pushed_crons: &mut HashMap<String, PushedCronCard>,
+         pending_replies: &mut HashMap<String, PendingReply>,
+         owner_dm_cache: &mut Option<(String, String)>,
+         non_owner_dm_guard: &mut NonOwnerDmGuard,
+         latest_dm_inbound_ts: &mut HashMap<String, String>| {
+            let frame = SocketFrame::EventsApi {
+                envelope_id: env_id.into(),
+                accepts_response_payload: false,
+                payload: json!({
+                    "event": {
+                        "type": "reaction_added",
+                        "user": reactor,
+                        "reaction": reaction,
+                        "item_user": bot_uid,
+                        "item": { "type": "message", "channel": dm_ch, "ts": item_ts },
+                        "event_ts": format!("{item_ts}.9")
+                    }
+                }),
+            };
+            handle_socket_frame_full(
+                state,
+                &paths,
+                &api,
+                concat!("xox", "b-test"),
+                &cfg,
+                bot_uid,
+                "T01",
+                frame,
+                dedup,
+                active_threads,
+                context_cache,
+                burst_state,
+                pushed_asks,
+                pushed_skills,
+                pushed_evolves,
+                pushed_crons,
+                pending_replies,
+                owner_dm_cache,
+                non_owner_dm_guard,
+                latest_dm_inbound_ts,
+                t0,
+            );
+        };
+
+    // 1. Non-Owner reactions MUST be strictly ignored across all 5 stores!
+    for (idx, ts) in [&evolve_ts, &step_up_ts, &cron_ts, &skill_ts, &ask_ts]
+        .iter()
+        .enumerate()
+    {
+        send_reaction(
+            &format!("env-nonowner-{idx}"),
+            non_owner_uid,
+            "+1",
+            ts,
+            &mut dedup,
+            &mut active_threads,
+            &mut context_cache,
+            &mut burst_state,
+            &mut pushed_asks,
+            &mut pushed_skills,
+            &mut pushed_evolves,
+            &mut pushed_crons,
+            &mut pending_replies,
+            &mut owner_dm_cache,
+            &mut non_owner_dm_guard,
+            &mut latest_dm_inbound_ts,
+        );
+    }
+    assert_eq!(
+        evolution::load(state, &evolve_prop.id).unwrap().status,
+        EvolveStatus::Pending
+    );
+    assert_eq!(
+        StepUpStore::load_request(state, &step_up_req.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        StepUpStatus::Pending
+    );
+    assert_eq!(
+        proactive::get_cron_proposal(state, &cron_prop.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        CronProposalStatus::Pending
+    );
+    assert_eq!(
+        skills_user::get_proposal(&home, &skill_prop.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ProposalStatus::Pending
+    );
+    assert!(ask_store.read_answer(&perm_ask.id).is_none());
+
+    api.posted.lock().unwrap().clear();
+    api.updated.lock().unwrap().clear();
+    api.reactions_added.lock().unwrap().clear();
+
+    // 2. Owner reactions resolve all 5 types:
+    // - Evolve: `+1` -> Approve
+    send_reaction(
+        "env-owner-evolve",
+        owner_uid,
+        "+1",
+        &evolve_ts,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    // - Step-Up: `white_check_mark` -> Approve + auto-resume KIND_STEP_UP_RESUME
+    send_reaction(
+        "env-owner-stepup",
+        owner_uid,
+        "white_check_mark",
+        &step_up_ts,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    // - Cron: `+1::skin-tone-3` -> Approve & activate job
+    send_reaction(
+        "env-owner-cron",
+        owner_uid,
+        "+1::skin-tone-3",
+        &cron_ts,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    // - Skill: `-1` -> Deny
+    send_reaction(
+        "env-owner-skill",
+        owner_uid,
+        "-1",
+        &skill_ts,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    // - Ask: `x` -> Deny permission ask
+    send_reaction(
+        "env-owner-ask",
+        owner_uid,
+        "x",
+        &ask_ts,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+
+    assert_eq!(
+        evolution::load(state, &evolve_prop.id).unwrap().status,
+        EvolveStatus::Applied
+    );
+    assert!(std::fs::read_to_string(home.join("USER.md"))
+        .unwrap()
+        .contains("Keep every reply concise"));
+    assert_eq!(
+        StepUpStore::load_request(state, &step_up_req.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        StepUpStatus::Approved
+    );
+    // Step-Up approval must enqueue KIND_STEP_UP_RESUME into OwnerMain inbox.
+    let queued = inbox::waiting(&home);
+    assert!(
+        queued
+            .iter()
+            .any(|(_, m)| m.as_ref().and_then(|msg| msg.kind.as_deref())
+                == Some(inbox::KIND_STEP_UP_RESUME)),
+        "expected KIND_STEP_UP_RESUME in OwnerMain inbox: {queued:?}"
+    );
+    assert_eq!(
+        proactive::get_cron_proposal(state, &cron_prop.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        CronProposalStatus::Approved
+    );
+    assert_eq!(CronStore::load(&home).unwrap().len(), 1);
+    assert_eq!(
+        skills_user::get_proposal(&home, &skill_prop.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ProposalStatus::Rejected
+    );
+    assert!(ask_store.read_answer(&perm_ask.id).is_some());
+
+    // Confirmation reactions posted on original messages (3 white_check_mark + 2 no_entry_sign).
+    let added = api.reactions_added.lock().unwrap().clone();
+    assert_eq!(
+        added.len(),
+        5,
+        "expected 5 confirmation reactions: {added:?}"
+    );
+    assert_eq!(
+        added
+            .iter()
+            .filter(|(_, _, e)| e == "white_check_mark")
+            .count(),
+        3
+    );
+    assert_eq!(
+        added
+            .iter()
+            .filter(|(_, _, e)| e == "no_entry_sign")
+            .count(),
+        2
+    );
+
+    // 5 human replies posted, ZERO internal leaks!
+    let replies = api.posted.lock().unwrap().clone();
+    assert_eq!(replies.len(), 5);
+    for r in &replies {
+        for forbidden in [
+            "USER.md",
+            ".snapshots/",
+            "此提案卡片已锁定",
+            "空时回「",
+            &evolve_prop.id,
+            &step_up_req.id,
+            &cron_prop.id,
+            &skill_prop.id,
+            &perm_ask.id,
+        ] {
+            assert!(
+                !r.text.contains(forbidden),
+                "approval reply leaked `{forbidden}`: {}",
+                r.text
+            );
+        }
+    }
+    // Original cards updated in place (5 updates).
+    assert_eq!(api.updated.lock().unwrap().len(), 5);
+
+    // Audit recorded all 5 resolutions, and feedback-log.jsonl was NOT polluted!
+    let audit_raw = std::fs::read_to_string(audit_path(state)).unwrap();
+    let resolved_count = audit_raw
+        .lines()
+        .filter(|l| l.contains("\"slack.approval_resolved\""))
+        .count();
+    assert_eq!(resolved_count, 5, "{audit_raw}");
+    assert!(
+        !home.join("feedback-log.jsonl").exists(),
+        "approval reactions must NOT pollute feedback-log.jsonl"
+    );
+}
+
+#[test]
+fn owner_natural_text_approvals_resolve_thread_and_single_dm_and_refuse_ambiguous_or_long() {
+    use moss_core::proactive::{CronProposal, CronProposalStatus, CronTarget, CronTrigger};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let paths = Paths::new(state);
+    let home = moss::home_dir(state);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("USER.md"), "# User\n- Base\n").unwrap();
+
+    let api = MockSlackApi::default();
+    let cfg = base_slack_cfg(MossMode::Host, true);
+    let bot_uid = "U0BOT12345";
+    let owner_uid = "U0123456789";
+    let dm_ch = "D0OWNERDM01";
+    let mut dedup = EventDedup::default();
+    let mut active_threads = ActiveThreadTracker::default();
+    let mut context_cache = WorkspaceContextCache::new();
+    let mut burst_state = BurstState::immediate();
+    let mut pushed_asks = HashMap::new();
+    let mut pushed_skills = HashMap::new();
+    let mut pushed_evolves = HashMap::new();
+    let mut pushed_crons = HashMap::new();
+    let mut pending_replies = HashMap::new();
+    let mut owner_dm_cache = Some((owner_uid.to_string(), dm_ch.to_string()));
+    let mut non_owner_dm_guard = NonOwnerDmGuard::default();
+    let mut latest_dm_inbound_ts = HashMap::new();
+    let mut backoff = RetryBackoff::default();
+    let t0 = Instant::now();
+
+    let send_dm = |env_id: &str,
+                   text: &str,
+                   ts: &str,
+                   thread_ts: Option<&str>,
+                   dedup: &mut EventDedup,
+                   active_threads: &mut ActiveThreadTracker,
+                   context_cache: &mut WorkspaceContextCache,
+                   burst_state: &mut BurstState,
+                   pushed_asks: &mut HashMap<String, PushedAsk>,
+                   pushed_skills: &mut HashMap<String, PushedSkillCard>,
+                   pushed_evolves: &mut HashMap<String, PushedEvolveCard>,
+                   pushed_crons: &mut HashMap<String, PushedCronCard>,
+                   pending_replies: &mut HashMap<String, PendingReply>,
+                   owner_dm_cache: &mut Option<(String, String)>,
+                   non_owner_dm_guard: &mut NonOwnerDmGuard,
+                   latest_dm_inbound_ts: &mut HashMap<String, String>| {
+        let mut ev = json!({
+            "type": "message",
+            "channel": dm_ch,
+            "channel_type": "im",
+            "user": owner_uid,
+            "text": text,
+            "ts": ts,
+        });
+        if let Some(th) = thread_ts {
+            ev["thread_ts"] = json!(th);
+        }
+        let frame = SocketFrame::EventsApi {
+            envelope_id: env_id.into(),
+            accepts_response_payload: false,
+            payload: json!({ "event": ev }),
+        };
+        handle_socket_frame_full(
+            state,
+            &paths,
+            &api,
+            concat!("xox", "b-test"),
+            &cfg,
+            bot_uid,
+            "T01",
+            frame,
+            dedup,
+            active_threads,
+            context_cache,
+            burst_state,
+            pushed_asks,
+            pushed_skills,
+            pushed_evolves,
+            pushed_crons,
+            pending_replies,
+            owner_dm_cache,
+            non_owner_dm_guard,
+            latest_dm_inbound_ts,
+            t0,
+        );
+    };
+
+    // 1. Single unambiguous pending proposal in Owner DM -> top-level `"行"` approves without queueing Moss inbox!
+    let p1 = evolution::propose(
+        state,
+        &home,
+        EvolveTarget::User,
+        "No filler",
+        "# User\n- Skip filler.\n",
+        None,
+        Some(dm_ch),
+        None,
+    )
+    .unwrap();
+    sync_evolve_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_evolves,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    send_dm(
+        "env-dm-single-approve",
+        "行",
+        "1733090001.000100",
+        None,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    assert_eq!(
+        evolution::load(state, &p1.id).unwrap().status,
+        EvolveStatus::Applied
+    );
+    assert!(
+        inbox::waiting(&home).is_empty(),
+        "bare approval text must NOT be forwarded as a redundant turn to Moss"
+    );
+
+    // 2. Two pending proposals in Owner DM -> top-level `"取消"` MUST refuse ambiguity!
+    let p2 = evolution::propose(
+        state,
+        &home,
+        EvolveTarget::Soul,
+        "Tone tweak",
+        "# Soul\n- Crisp tone.\n",
+        None,
+        Some(dm_ch),
+        None,
+    )
+    .unwrap();
+    let c1 = proactive::propose_cron(
+        state,
+        CronProposal {
+            schema: proactive::CRON_PROPOSAL_SCHEMA,
+            id: "01JCRONTEXT01".into(),
+            name: "Evening Wrap".into(),
+            trigger: CronTrigger::Recurring {
+                schedule: "0 18 * * 1-5".into(),
+            },
+            prompt: "Wrap up".into(),
+            target: CronTarget::Slack { channel_id: None },
+            proposed_by: "moss".into(),
+            origin_channel: Some(dm_ch.into()),
+            origin_thread_ts: None,
+            next_fires: Vec::new(),
+            created_at_ms: now_ms(),
+            status: CronProposalStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            created_job_id: None,
+        },
+    )
+    .unwrap();
+    sync_evolve_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_evolves,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    sync_cron_proposals(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        &mut pushed_crons,
+        &mut owner_dm_cache,
+        &mut backoff,
+    );
+    let p2_ts = "1733002001.000100".to_string();
+    pushed_evolves.get_mut(&p2.id).unwrap().ts = p2_ts.clone();
+    let c1_ts = "1733002002.000100".to_string();
+    pushed_crons.get_mut(&c1.id).unwrap().ts = c1_ts.clone();
+
+    send_dm(
+        "env-dm-ambiguous",
+        "取消",
+        "1733090002.000100",
+        None,
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    // Both must remain Pending!
+    assert_eq!(
+        evolution::load(state, &p2.id).unwrap().status,
+        EvolveStatus::Pending
+    );
+    assert_eq!(
+        proactive::get_cron_proposal(state, &c1.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        CronProposalStatus::Pending
+    );
+
+    // 3. In-thread reply `"算了"` on c1's thread resolves ONLY c1; `"好"` on p2's thread resolves ONLY p2!
+    send_dm(
+        "env-thread-deny-c1",
+        "算了",
+        "1733090003.000100",
+        Some(&c1_ts),
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    assert_eq!(
+        proactive::get_cron_proposal(state, &c1.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        CronProposalStatus::Rejected
+    );
+    assert_eq!(
+        evolution::load(state, &p2.id).unwrap().status,
+        EvolveStatus::Pending
+    );
+
+    // 4. Long normal message in p2's thread is NEVER misclassified as approval!
+    let before_inbox = inbox::waiting(&home).len();
+    send_dm(
+        "env-thread-long-msg",
+        "好的，顺便帮我把测试也跑一遍，然后把结果发出来看看",
+        "1733090004.000100",
+        Some(&p2_ts),
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    assert_eq!(
+        evolution::load(state, &p2.id).unwrap().status,
+        EvolveStatus::Pending
+    );
+    // Flush burst to verify long message went to Moss inbox normally.
+    flush_due_bursts(
+        state,
+        &paths,
+        &api,
+        concat!("xox", "b-test"),
+        &cfg,
+        bot_uid,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pending_replies,
+        t0 + Duration::from_secs(5),
+    );
+    assert!(inbox::waiting(&home).len() > before_inbox);
+
+    // Now short `"好"` in p2's thread approves p2!
+    send_dm(
+        "env-thread-approve-p2",
+        "好",
+        "1733090005.000100",
+        Some(&p2_ts),
+        &mut dedup,
+        &mut active_threads,
+        &mut context_cache,
+        &mut burst_state,
+        &mut pushed_asks,
+        &mut pushed_skills,
+        &mut pushed_evolves,
+        &mut pushed_crons,
+        &mut pending_replies,
+        &mut owner_dm_cache,
+        &mut non_owner_dm_guard,
+        &mut latest_dm_inbound_ts,
+    );
+    assert_eq!(
+        evolution::load(state, &p2.id).unwrap().status,
+        EvolveStatus::Applied
+    );
+}
+
+#[test]
+fn outbound_slack_reply_strips_no_reply_and_scrubs_snapshot_leaks() {
+    assert_eq!(sanitize_outbound_reply_for_slack("NO_REPLY"), "");
+    assert_eq!(
+        sanitize_outbound_reply_for_slack("已经处理好了。\nNO_REPLY"),
+        "已经处理好了。"
+    );
+    let leaky = "已更新 `USER.md`，快照在 `/Users/demo/.local/state/cc-moss/moss/.snapshots/USER-2026-12-16.md` 编号 `01JEVOLVE0123456789ABCDEFG`";
+    let clean = sanitize_outbound_reply_for_slack(leaky);
+    assert!(!clean.contains("USER.md"), "{clean}");
+    assert!(!clean.contains(".snapshots/"), "{clean}");
+    assert!(!clean.contains("01JEVOLVE0123456789ABCDEFG"), "{clean}");
+    assert!(clean.contains("已更新"), "{clean}");
 }

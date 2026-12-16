@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::ask::{self, Answer, Ask, Behavior, By, Kind};
 use crate::config::{is_valid_slack_user_id, MossMode, SlackConfig};
 use crate::moss::chat;
+use crate::slack::approval::scrub_internal_leaks_for_human;
 use crate::slack::format::SLACK_MAX_BLOCKS_PER_MSG;
 use crate::slack::policy::sanitize_outbound;
 
@@ -55,12 +56,38 @@ const BLOCK_QUESTION_PREFIX: &str = "ask_q:";
 /// Slack Block Kit length limits.
 const HEADER_MAX: usize = 150;
 const BUTTON_TEXT_MAX: usize = 75;
-const OPTION_TEXT_MAX: usize = 75;
 const SECTION_TEXT_MAX: usize = 2900;
 const MAX_BUTTONS_PER_ACTIONS_BLOCK: usize = 5;
 const REPLY_BTN_VALUE_LABEL_MAX: usize = 1400;
 /// Slack's hard limit for a Block Kit button's `value` string (bytes/characters).
 const BUTTON_VALUE_MAX_BYTES: usize = 2000;
+
+const PENDING_FOOTER_ZH: &str = "👍 同意 · 👎 取消 · 也可直接回复我";
+const PENDING_FOOTER_EN: &str = "👍 Approve · 👎 Cancel · or just reply";
+const PENDING_OPTIONS_FOOTER_ZH: &str = "回复序号 / 直接回答，或 👍 同意 · 👎 拒绝";
+
+fn conversational_blocks(body: &str, footer: &str) -> Vec<Value> {
+    vec![
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": clip(body, SECTION_TEXT_MAX)
+            }
+        }),
+        json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": clip(footer, SECTION_TEXT_MAX)
+            }]
+        }),
+    ]
+}
+
+fn clean_human_text(raw: &str) -> String {
+    scrub_internal_leaks_for_human(&sanitize_outbound(raw.trim()))
+}
 
 /// User presence on macOS, matching `SlackPresenceState` in `SlackPresence.swift`
 /// (accepts both `snake_case` and `camelCase` on deserialization).
@@ -284,54 +311,104 @@ fn session_label(ask: &Ask) -> String {
     sanitize_outbound(&raw)
 }
 
-/// Canonical redacted card header for `ask` (reused in the resolved receipt).
+/// Canonical redacted short title for `ask` (reused in the resolved receipt).
 pub fn ask_card_header(ask: &Ask) -> String {
-    let who = session_label(ask);
+    let who = scrub_internal_leaks_for_human(&session_label(ask));
     match ask.kind {
-        Kind::Permission => clip(&format!("🔐 权限审批 · {who}"), HEADER_MAX),
+        Kind::Permission => clip(&format!("💬 会话「{who}」等待权限确认"), HEADER_MAX),
+        Kind::Question => clip(&format!("💬 会话「{who}」等你确认"), HEADER_MAX),
+    }
+}
+
+fn ask_conversational_body(ask: &Ask) -> (String, bool) {
+    let who = scrub_internal_leaks_for_human(&session_label(ask));
+    match ask.kind {
+        Kind::Permission => {
+            let tool_name = ask.tool.as_ref().map(|t| t.name.as_str()).unwrap_or("Tool");
+            let preview = ask.tool.as_ref().map(|t| t.preview.as_str()).unwrap_or("");
+            let safe_tool = sanitize_outbound(tool_name);
+            let safe_preview = clip(&clean_human_text(preview).replace("```", "'''"), 600);
+            let body = if safe_preview.is_empty() {
+                format!("💬 会话「{who}」这边卡住等你确认：想执行 `{safe_tool}`，可以放行吗？")
+            } else {
+                format!(
+                    "💬 会话「{who}」这边卡住等你确认：想执行 `{safe_tool}`：\n`{safe_preview}`"
+                )
+            };
+            (body, false)
+        }
         Kind::Question => {
             let questions = ask.questions.as_deref().unwrap_or_default();
-            if questions.len() > 1 {
-                clip(
-                    &format!("📋 待确认（{} 题）· {who}", questions.len()),
-                    HEADER_MAX,
-                )
-            } else if let Some(q) = questions.first() {
-                let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
-                let title = q
-                    .get("header")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&who);
-                let icon = if multi { "☑️" } else { "❓" };
-                clip(&format!("{icon} {title} · {who}"), HEADER_MAX)
-            } else {
-                clip(&format!("❓ 待确认 · {who}"), HEADER_MAX)
+            if questions.is_empty() {
+                return (
+                    format!("💬 会话「{who}」这边卡住等你确认，方便的话回我一下怎么处理。"),
+                    false,
+                );
             }
+            if questions.len() == 1 {
+                let q = &questions[0];
+                let prompt = clean_human_text(
+                    q.get("question")
+                        .and_then(Value::as_str)
+                        .unwrap_or("等你确认"),
+                );
+                let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
+                let opts = extract_options(q);
+                let mut body = format!("💬 会话「{who}」这边卡住等你确认：{}", clip(&prompt, 1000));
+                if !opts.is_empty() {
+                    if multi {
+                        body.push_str("（可多选）");
+                    }
+                    for (i, opt) in opts.iter().enumerate() {
+                        let lbl = clip(&clean_human_text(&opt.label), 120);
+                        let desc = clip(&clean_human_text(&opt.description), 200);
+                        if desc.is_empty() {
+                            body.push_str(&format!("\n{}. {lbl}", i + 1));
+                        } else {
+                            body.push_str(&format!("\n{}. {lbl} — {desc}", i + 1));
+                        }
+                    }
+                }
+                return (body, !opts.is_empty());
+            }
+
+            let mut body = format!(
+                "💬 会话「{who}」这边有 {} 个问题等你确认：",
+                questions.len()
+            );
+            let mut has_opts = false;
+            for (qi, q) in questions.iter().enumerate() {
+                let prompt = clean_human_text(
+                    q.get("question")
+                        .and_then(Value::as_str)
+                        .unwrap_or("等你确认"),
+                );
+                let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
+                let hint = if multi { "（可多选）" } else { "" };
+                body.push_str(&format!("\n\n*{}. {}{hint}*", qi + 1, clip(&prompt, 400)));
+                let opts = extract_options(q);
+                if !opts.is_empty() {
+                    has_opts = true;
+                    for (oi, opt) in opts.iter().enumerate() {
+                        let lbl = clip(&clean_human_text(&opt.label), 120);
+                        let desc = clip(&clean_human_text(&opt.description), 160);
+                        if desc.is_empty() {
+                            body.push_str(&format!("\n  {}. {lbl}", oi + 1));
+                        } else {
+                            body.push_str(&format!("\n  {}. {lbl} — {desc}", oi + 1));
+                        }
+                    }
+                }
+            }
+            (body, has_opts)
         }
     }
 }
 
 /// Fallback plain text (for Slack push notifications) paired with `render_ask_blocks`.
 pub fn ask_fallback_text(ask: &Ask) -> String {
-    let header = ask_card_header(ask);
-    match ask.kind {
-        Kind::Permission => {
-            let tool = ask.tool.as_ref().map(|t| t.name.as_str()).unwrap_or("Tool");
-            clip(&format!("{header}: wants to run {tool}"), 200)
-        }
-        Kind::Question => {
-            let first = ask
-                .questions
-                .as_deref()
-                .and_then(|qs| qs.first())
-                .and_then(|q| q.get("question"))
-                .and_then(Value::as_str)
-                .unwrap_or("Session is waiting for your answer");
-            clip(&format!("{header}: {first}"), 200)
-        }
-    }
+    let (body, _) = ask_conversational_body(ask);
+    clip(&body, 200)
 }
 
 struct ParsedOption {
@@ -362,320 +439,16 @@ fn extract_options(q: &Value) -> Vec<ParsedOption> {
         .collect()
 }
 
-fn is_recommended(opt: &ParsedOption) -> bool {
-    let lower = opt.label.to_ascii_lowercase();
-    lower.contains("recommended") || opt.label.contains("推荐")
-}
-
-fn block_kit_option(idx: usize, opt: &ParsedOption) -> Value {
-    let mut obj = json!({
-        "text": {
-            "type": "plain_text",
-            "text": clip(&opt.label, OPTION_TEXT_MAX),
-            "emoji": true
-        },
-        "value": idx.to_string()
-    });
-    if !opt.description.is_empty() {
-        obj["description"] = json!({
-            "type": "plain_text",
-            "text": clip(&opt.description, OPTION_TEXT_MAX),
-            "emoji": true
-        });
-    }
-    obj
-}
-
-fn context_block(ask: &Ask, extra: Option<&str>) -> Value {
-    let who = session_label(ask);
-    let cwd = clip(&ask.cwd, 120);
-    let text = match extra {
-        Some(e) => format!(
-            "*会话*: `{who}`  ·  *目录*: `{cwd}`  ·  {}",
-            sanitize_outbound(e)
-        ),
-        None => format!("*会话*: `{who}`  ·  *目录*: `{cwd}`"),
-    };
-    json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": text
-        }]
-    })
-}
-
-/// Render native Slack Block Kit blocks for any [`Ask`]:
-/// - `Kind::Permission`: Approve (`primary`) / Deny (`danger`) buttons + redacted command summary.
-/// - Single-select (2–4 options): 1-tap action buttons (recommended item `primary`) + Custom Reply modal button.
-/// - Single-select (5+ options): native `radio_buttons` accessory + Submit + Custom Reply modal button.
-/// - Multi-select (`multiSelect: true`): native `checkboxes` accessory + Submit + Custom Reply modal button.
-/// - Multi-question (`questions.len() > 1`): ONE card with `divider`-separated `radio_buttons`/`checkboxes` + ONE bottom submit button.
+/// Render a clean conversational Slack message (1 natural `section` + 1 minimal
+/// `context` footer, zero mechanical confirm buttons) for any [`Ask`].
 pub fn render_ask_blocks(ask: &Ask) -> Vec<Value> {
-    let mut blocks = Vec::new();
-    blocks.push(json!({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": ask_card_header(ask),
-            "emoji": true
-        }
-    }));
-
-    match ask.kind {
-        Kind::Permission => {
-            let tool_name = ask.tool.as_ref().map(|t| t.name.as_str()).unwrap_or("Tool");
-            let preview = ask.tool.as_ref().map(|t| t.preview.as_str()).unwrap_or("");
-            blocks.push(context_block(ask, Some(&format!("*工具*: `{tool_name}`"))));
-            let safe_preview = clip(preview, SECTION_TEXT_MAX.saturating_sub(20));
-            blocks.push(json!({
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": format!("请求执行 `{}`：\n```{}```", sanitize_outbound(tool_name), safe_preview)
-                }
-            }));
-            blocks.push(json!({
-                "type": "actions",
-                "block_id": format!("ask_perm:{}", ask.id),
-                "elements": [
-                    {
-                        "type": "button",
-                        "style": "primary",
-                        "text": { "type": "plain_text", "text": "✅ 允许", "emoji": true },
-                        "action_id": ACTION_PERM_ALLOW,
-                        "value": ask.id
-                    },
-                    {
-                        "type": "button",
-                        "style": "danger",
-                        "text": { "type": "plain_text", "text": "❌ 拒绝", "emoji": true },
-                        "action_id": ACTION_PERM_DENY,
-                        "value": ask.id
-                    }
-                ]
-            }));
-        }
-        Kind::Question => {
-            let questions = ask.questions.as_deref().unwrap_or_default();
-            blocks.push(context_block(ask, None));
-
-            if questions.len() == 1 {
-                let q = &questions[0];
-                let prompt = q
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .unwrap_or("请选择回答");
-                let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
-                let opts = extract_options(q);
-
-                if multi {
-                    // Multi-select: native checkboxes accessory + Submit + Custom Reply.
-                    let checkbox_opts: Vec<Value> = opts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, o)| block_kit_option(i, o))
-                        .collect();
-                    let mut section = json!({
-                        "type": "section",
-                        "block_id": format!("{BLOCK_QUESTION_PREFIX}{}:0", ask.id),
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": format!("*{}*\n_可多选，勾选后点击下方提交_", clip(prompt, SECTION_TEXT_MAX - 40))
-                        }
-                    });
-                    if !checkbox_opts.is_empty() {
-                        section["accessory"] = json!({
-                            "type": "checkboxes",
-                            "action_id": format!("{ACTION_CHECK_PREFIX}0"),
-                            "options": checkbox_opts
-                        });
-                    }
-                    blocks.push(section);
-                    blocks.push(json!({
-                        "type": "actions",
-                        "block_id": format!("ask_submit:{}", ask.id),
-                        "elements": [
-                            {
-                                "type": "button",
-                                "style": "primary",
-                                "text": { "type": "plain_text", "text": "✅ 提交所选", "emoji": true },
-                                "action_id": ACTION_SUBMIT_FORM,
-                                "value": ask.id
-                            },
-                            {
-                                "type": "button",
-                                "text": { "type": "plain_text", "text": "✏️ 补充说明…", "emoji": true },
-                                "action_id": ACTION_CUSTOM_MODAL,
-                                "value": format!("{}:0", ask.id)
-                            }
-                        ]
-                    }));
-                } else if (2..=4).contains(&opts.len()) {
-                    // Single-select (2-4 options): bold question + descriptions + 1-tap buttons + custom reply.
-                    let mut body = format!("*{}*", clip(prompt, 1200));
-                    for (i, opt) in opts.iter().enumerate() {
-                        body.push('\n');
-                        if opt.description.is_empty() {
-                            body.push_str(&format!("{}. *{}*", i + 1, clip(&opt.label, 120)));
-                        } else {
-                            body.push_str(&format!(
-                                "{}. *{}* — {}",
-                                i + 1,
-                                clip(&opt.label, 120),
-                                clip(&opt.description, 240)
-                            ));
-                        }
-                    }
-                    blocks.push(json!({
-                        "type": "section",
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": clip(&body, SECTION_TEXT_MAX)
-                        }
-                    }));
-
-                    let primary_idx = opts.iter().position(is_recommended).unwrap_or(0);
-                    let mut elements: Vec<Value> = opts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, opt)| {
-                            let mut btn = json!({
-                                "type": "button",
-                                "text": {
-                                    "type": "plain_text",
-                                    "text": clip(&opt.label, BUTTON_TEXT_MAX),
-                                    "emoji": true
-                                },
-                                "action_id": format!("{ACTION_PICK_PREFIX}{i}"),
-                                "value": format!("{}:{i}", ask.id)
-                            });
-                            if i == primary_idx {
-                                btn["style"] = json!("primary");
-                            }
-                            btn
-                        })
-                        .collect();
-                    elements.push(json!({
-                        "type": "button",
-                        "text": { "type": "plain_text", "text": "✏️ 自定义回复…", "emoji": true },
-                        "action_id": ACTION_CUSTOM_MODAL,
-                        "value": format!("{}:0", ask.id)
-                    }));
-                    blocks.push(json!({
-                        "type": "actions",
-                        "block_id": format!("ask_single:{}", ask.id),
-                        "elements": elements
-                    }));
-                } else {
-                    // Single-select (5+ options or 0-1 options): native radio_buttons + Confirm + Custom Reply.
-                    let radio_opts: Vec<Value> = opts
-                        .iter()
-                        .enumerate()
-                        .take(10) // Slack radio_buttons supports up to 10 options
-                        .map(|(i, o)| block_kit_option(i, o))
-                        .collect();
-                    let mut section = json!({
-                        "type": "section",
-                        "block_id": format!("{BLOCK_QUESTION_PREFIX}{}:0", ask.id),
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": format!("*{}*", clip(prompt, SECTION_TEXT_MAX - 40))
-                        }
-                    });
-                    if !radio_opts.is_empty() {
-                        section["accessory"] = json!({
-                            "type": "radio_buttons",
-                            "action_id": format!("{ACTION_RADIO_PREFIX}0"),
-                            "options": radio_opts
-                        });
-                    }
-                    blocks.push(section);
-                    let mut elements = Vec::new();
-                    if !radio_opts.is_empty() {
-                        elements.push(json!({
-                            "type": "button",
-                            "style": "primary",
-                            "text": { "type": "plain_text", "text": "✅ 确认选择", "emoji": true },
-                            "action_id": ACTION_SUBMIT_FORM,
-                            "value": ask.id
-                        }));
-                    }
-                    elements.push(json!({
-                        "type": "button",
-                        "text": { "type": "plain_text", "text": "✏️ 自定义回复…", "emoji": true },
-                        "action_id": ACTION_CUSTOM_MODAL,
-                        "value": format!("{}:0", ask.id)
-                    }));
-                    blocks.push(json!({
-                        "type": "actions",
-                        "block_id": format!("ask_submit:{}", ask.id),
-                        "elements": elements
-                    }));
-                }
-            } else if questions.len() > 1 {
-                // Multi-question batch: ONE card with divider-separated radio_buttons/checkboxes + ONE submit button.
-                for (qi, q) in questions.iter().enumerate() {
-                    if qi > 0 {
-                        blocks.push(json!({ "type": "divider" }));
-                    }
-                    let prompt = q
-                        .get("question")
-                        .and_then(Value::as_str)
-                        .unwrap_or("请选择回答");
-                    let multi = q.get("multiSelect").and_then(Value::as_bool) == Some(true);
-                    let opts = extract_options(q);
-                    let bk_opts: Vec<Value> = opts
-                        .iter()
-                        .enumerate()
-                        .take(10)
-                        .map(|(i, o)| block_kit_option(i, o))
-                        .collect();
-                    let hint = if multi { "（可多选）" } else { "" };
-                    let mut section = json!({
-                        "type": "section",
-                        "block_id": format!("{BLOCK_QUESTION_PREFIX}{}:{qi}", ask.id),
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": format!("*{}. {}{hint}*", qi + 1, clip(prompt, 1000))
-                        }
-                    });
-                    if !bk_opts.is_empty() {
-                        section["accessory"] = if multi {
-                            json!({
-                                "type": "checkboxes",
-                                "action_id": format!("{ACTION_CHECK_PREFIX}{qi}"),
-                                "options": bk_opts
-                            })
-                        } else {
-                            json!({
-                                "type": "radio_buttons",
-                                "action_id": format!("{ACTION_RADIO_PREFIX}{qi}"),
-                                "options": bk_opts
-                            })
-                        };
-                    }
-                    blocks.push(section);
-                }
-                blocks.push(json!({ "type": "divider" }));
-                blocks.push(json!({
-                    "type": "actions",
-                    "block_id": format!("ask_submit:{}", ask.id),
-                    "elements": [
-                        {
-                            "type": "button",
-                            "style": "primary",
-                            "text": { "type": "plain_text", "text": "✅ 确认并提交全部回答", "emoji": true },
-                            "action_id": ACTION_SUBMIT_FORM,
-                            "value": ask.id
-                        }
-                    ]
-                }));
-            }
-        }
-    }
-
-    blocks
+    let (body, has_options) = ask_conversational_body(ask);
+    let footer = if has_options {
+        PENDING_OPTIONS_FOOTER_ZH
+    } else {
+        PENDING_FOOTER_ZH
+    };
+    conversational_blocks(&body, footer)
 }
 
 /// Native Slack Modal JSON for `views.open` custom free-text reply.
@@ -735,56 +508,31 @@ pub enum ResolvedStatus {
 }
 
 impl ResolvedStatus {
-    fn badge(self) -> &'static str {
+    fn footer_badge(self) -> &'static str {
         match self {
-            ResolvedStatus::AnsweredInSlack => "✅ 已在 Slack 回答",
-            ResolvedStatus::AnsweredLocally => "💻 已在 Mac 本地处理",
-            ResolvedStatus::Expired => "⏱️ 已超时失效",
-            ResolvedStatus::Denied => "❌ 已拒绝",
-            ResolvedStatus::NotWaiting => "⚠️ 会话已不再等待",
+            ResolvedStatus::AnsweredInSlack | ResolvedStatus::AnsweredLocally => "✅ 已同意",
+            ResolvedStatus::Denied => "🚫 已取消",
+            ResolvedStatus::Expired | ResolvedStatus::NotWaiting => "⌛ 已过期",
         }
     }
 }
 
-/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
-/// accessories) used with `chat.update` to replace buttons immediately once
-/// answered, resolved locally, or expired.
+/// Render a clean settled conversational receipt (ZERO interactive elements)
+/// used with `chat.update` once answered, resolved locally, or expired.
 pub fn render_resolved_blocks(
     header: &str,
     selection_summary: &str,
     status: ResolvedStatus,
 ) -> Vec<Value> {
-    let safe_header = clip(header, HEADER_MAX);
-    let safe_summary = clip(selection_summary, SECTION_TEXT_MAX);
-    let body = if safe_summary.is_empty() {
-        format!("*{}*", status.badge())
-    } else {
-        format!("*{}*\n{}", status.badge(), safe_summary)
+    let safe_header = clip(&clean_human_text(header), HEADER_MAX);
+    let safe_summary = clip(&clean_human_text(selection_summary), SECTION_TEXT_MAX);
+    let body = match (safe_header.is_empty(), safe_summary.is_empty()) {
+        (false, false) => format!("{safe_header}\n{safe_summary}"),
+        (false, true) => safe_header,
+        (true, false) => safe_summary,
+        (true, true) => "会话确认已更新".to_string(),
     };
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": safe_header,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": body
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": "此交互卡片已锁定，无需重复操作。"
-            }]
-        }),
-    ]
+    conversational_blocks(&body, status.footer_badge())
 }
 
 /// Typed action parsed from a Slack `block_actions` or `view_submission` payload.
@@ -1472,188 +1220,58 @@ pub struct SlackSkillAction {
     pub is_ext_shared_channel: bool,
 }
 
+fn skill_conversational_body(proposal: &crate::skills_user::SkillProposal) -> String {
+    use crate::skills_user::GuardVerdict;
+
+    let safe_skill = clip(&clean_human_text(&proposal.skill_name), 120);
+    let safe_summary = clip(&clean_human_text(&proposal.summary), 400);
+    let mut body = if safe_summary.is_empty() {
+        format!("📝 我把这套做法整理成了可复用技能「{safe_skill}」。要保存下来以后直接用吗？")
+    } else {
+        format!(
+            "📝 我把这套做法整理成了可复用技能「{safe_skill}」：{safe_summary}。要保存下来以后直接用吗？"
+        )
+    };
+    if proposal.guard.verdict != GuardVerdict::Safe && !proposal.guard.findings.is_empty() {
+        let notes: Vec<String> = proposal
+            .guard
+            .findings
+            .iter()
+            .take(2)
+            .map(|f| clip(&clean_human_text(&f.detail), 140))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !notes.is_empty() {
+            body.push_str(&format!("\n⚠️ 顺便提醒：{}", notes.join("；")));
+        }
+    }
+    body
+}
+
 /// Fallback plain text (for Slack push notifications) paired with
 /// [`render_skill_proposal_blocks`].
 pub fn skill_proposal_fallback_text(proposal: &crate::skills_user::SkillProposal) -> String {
-    let summary = proposal.summary.trim();
-    if summary.is_empty() {
-        clip(
-            &format!("技能更新提案 · {}（等待 Owner 审批）", proposal.skill_name),
-            200,
-        )
-    } else {
-        clip(
-            &format!("技能更新提案 · {}：{}", proposal.skill_name, summary),
-            200,
-        )
-    }
+    clip(&skill_conversational_body(proposal), 200)
 }
 
-/// Render a native Slack Block Kit Diff approval card for a pending
+/// Render a clean conversational Slack message (1 natural `section` + 1 minimal
+/// `context` footer, zero mechanical confirm buttons) for a pending
 /// [`crate::skills_user::SkillProposal`].
-///
-/// Surfaces the `skills_guard` verdict, any advisory linter warnings, a
-/// sanitized & bounded diff preview code block, and Approve (`"批准生效"`,
-/// `primary`) / Reject (`"拒绝"`, `danger`) buttons.
 pub fn render_skill_proposal_blocks(proposal: &crate::skills_user::SkillProposal) -> Vec<Value> {
-    use crate::skills_user::GuardVerdict;
-
-    let mut blocks = Vec::new();
-    let header_text = clip(
-        &format!("🧠 技能更新提案 · {}", proposal.skill_name),
-        HEADER_MAX,
-    );
-    blocks.push(json!({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": header_text,
-            "emoji": true
-        }
-    }));
-
-    let verdict_badge = match proposal.guard.verdict {
-        GuardVerdict::Safe => "✅ 安全 (Safe)",
-        GuardVerdict::Caution => "⚠️ 需留意 (Caution)",
-        GuardVerdict::Dangerous => "🚫 高危 (Dangerous)",
-    };
-    let safe_id = clip(&proposal.id, 120);
-    let safe_skill = sanitize_outbound(&proposal.skill_name);
-    let safe_summary = clip(&proposal.summary, 240);
-    let ctx_text = if safe_summary.is_empty() {
-        format!("*技能*: `{safe_skill}`  ·  *安全扫描*: {verdict_badge}  ·  *提案*: `{safe_id}`")
-    } else {
-        format!(
-            "*技能*: `{safe_skill}`  ·  *安全扫描*: {verdict_badge}  ·  *提案*: `{safe_id}`\n*说明*: {safe_summary}"
-        )
-    };
-    blocks.push(json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": clip(&ctx_text, SECTION_TEXT_MAX)
-        }]
-    }));
-
-    if !proposal.guard.findings.is_empty() || !proposal.lint_warnings.is_empty() {
-        let mut lines = Vec::new();
-        for f in proposal.guard.findings.iter().take(6) {
-            lines.push(format!(
-                "• [{}] `{}` — {}",
-                f.severity.as_str(),
-                sanitize_outbound(&f.rule),
-                sanitize_outbound(&f.detail)
-            ));
-        }
-        for w in proposal.lint_warnings.iter().take(6) {
-            lines.push(format!(
-                "• [lint:{}] {}",
-                w.code.as_str(),
-                sanitize_outbound(&w.message)
-            ));
-        }
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(&format!("*提醒与检查项*：\n{}", lines.join("\n")), SECTION_TEXT_MAX)
-            }
-        }));
-    }
-
-    let safe_diff = sanitize_outbound(&proposal.diff_preview).replace("```", "'''");
-    let diff_body = clip_raw(&safe_diff, SECTION_TEXT_MAX.saturating_sub(80));
-    blocks.push(json!({
-        "type": "section",
-        "text": {
-            "type": "mrkdwn",
-            "text": format!("*Diff 预览*：\n```\n{diff_body}\n```")
-        }
-    }));
-
-    let button_value = {
-        let sha = proposal.content_sha256.trim();
-        if sha.is_empty() {
-            safe_id.clone()
-        } else {
-            format!("{safe_id}:{}", sanitize_outbound(sha))
-        }
-    };
-
-    blocks.push(json!({
-        "type": "actions",
-        "block_id": format!("moss_skill_proposal:{safe_id}"),
-        "elements": [
-            {
-                "type": "button",
-                "style": "primary",
-                "text": {
-                    "type": "plain_text",
-                    "text": clip("批准生效", BUTTON_TEXT_MAX),
-                    "emoji": true
-                },
-                "action_id": format!("{ACTION_SKILL_APPROVE_PREFIX}{safe_id}"),
-                "value": button_value
-            },
-            {
-                "type": "button",
-                "style": "danger",
-                "text": {
-                    "type": "plain_text",
-                    "text": clip("拒绝", BUTTON_TEXT_MAX),
-                    "emoji": true
-                },
-                "action_id": format!("{ACTION_SKILL_REJECT_PREFIX}{safe_id}"),
-                "value": button_value
-            }
-        ]
-    }));
-
-    blocks
+    conversational_blocks(&skill_conversational_body(proposal), PENDING_FOOTER_ZH)
 }
 
-/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
-/// accessories) replacing a skill proposal card via `chat.update`.
-pub fn render_skill_resolved_blocks(skill_name: &str, approved: bool, actor: &str) -> Vec<Value> {
-    let safe_skill = sanitize_outbound(skill_name);
-    let safe_actor = sanitize_outbound(actor.trim());
-    let actor_label = if safe_actor.is_empty() {
-        "Owner".to_string()
+/// Render a clean settled conversational receipt (ZERO interactive elements)
+/// replacing a skill proposal message via `chat.update`.
+pub fn render_skill_resolved_blocks(skill_name: &str, approved: bool, _actor: &str) -> Vec<Value> {
+    let safe_skill = clip(&clean_human_text(skill_name), 120);
+    let body = format!("📝 可复用技能「{safe_skill}」");
+    let footer = if approved {
+        "✅ 已同意"
     } else {
-        safe_actor
+        "🚫 已取消"
     };
-    let header = clip(&format!("🧠 技能提案已处理 · {safe_skill}"), HEADER_MAX);
-    let body = if approved {
-        format!(
-            "*✅ 已批准生效*\n技能 `{safe_skill}` 已写入 `skills-user/`（操作人：{actor_label}）。"
-        )
-    } else {
-        format!("*❌ 已拒绝*\n技能 `{safe_skill}` 未生效（操作人：{actor_label}）。")
-    };
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": header,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(&body, SECTION_TEXT_MAX)
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": "此审批卡片已锁定，无需重复操作。"
-            }]
-        }),
-    ]
+    conversational_blocks(&body, footer)
 }
 
 /// Standalone parser for Slack Skill Proposal approval/rejection `block_actions`
@@ -1930,195 +1548,63 @@ fn humanize_taint_source(raw: &str) -> String {
     clip(&clean, 80)
 }
 
-/// Format a Slack user ID (`U...` / `W...`) as a native Slack mention `<@UID>`
-/// so Slack displays the person's real name instead of an opaque user ID.
-fn format_step_up_actor(actor_label: &str) -> String {
-    let trimmed = actor_label.trim();
-    if !trimmed.is_empty()
-        && trimmed.len() >= 9
-        && trimmed.len() <= 16
-        && (trimmed.starts_with('U') || trimmed.starts_with('W'))
-        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return format!("<@{trimmed}>");
+fn step_up_conversational_body(req: &crate::slack::step_up::StepUpRequest) -> String {
+    let (raw_headline, detail) = humanize_step_up_summary(req.action_kind, &req.action_summary);
+    let headline = clean_human_text(&raw_headline);
+    let mut body = format!("🔐 接下来需要执行一项敏感操作：{headline}");
+    if !req.taint_sources.is_empty() {
+        let mut reasons: Vec<String> = Vec::new();
+        for src in &req.taint_sources {
+            let h = clean_human_text(&humanize_taint_source(src));
+            if !h.is_empty() && !reasons.contains(&h) {
+                reasons.push(h);
+            }
+            if reasons.len() >= 2 {
+                break;
+            }
+        }
+        if !reasons.is_empty() {
+            body.push_str(&format!("（{}）", reasons.join("、")));
+        }
     }
-    let safe = sanitize_outbound(trimmed);
-    if safe.is_empty() {
-        "Owner".to_string()
-    } else {
-        safe
+    body.push_str("。确认没问题我就继续。");
+    if let Some(d) = detail {
+        let clean_d = clean_human_text(&d);
+        if !clean_d.is_empty() {
+            body.push_str(&format!("\n`{clean_d}`"));
+        }
     }
+    body
 }
 
 /// Fallback plain text (for Slack push notifications) paired with
 /// [`build_step_up_approval_blocks`].
 pub fn step_up_fallback_text(req: &crate::slack::step_up::StepUpRequest) -> String {
-    let (headline, _) = humanize_step_up_summary(req.action_kind, &req.action_summary);
-    clip(
-        &format!("需要确认 · {}：{headline}", req.action_kind.label_zh()),
-        200,
-    )
+    clip(&step_up_conversational_body(req), 200)
 }
 
-/// Render a native Slack Block Kit Step-Up approval card for a pending
+/// Render a clean conversational Slack message (1 natural `section` + 1 minimal
+/// `context` footer, zero mechanical confirm buttons) for a pending
 /// [`crate::slack::step_up::StepUpRequest`].
-///
-/// Redacts all outbound text via [`sanitize_outbound`], displays a concise
-/// human-readable action description, plain-language reason, 300-second
-/// fail-closed timeout, and Approve (`"批准本次操作"`, `primary`) / Deny
-/// (`"拒绝"`, `danger`) buttons bound to `value = "<id>:<sha16>"`.
 pub fn build_step_up_approval_blocks(req: &crate::slack::step_up::StepUpRequest) -> Vec<Value> {
-    use crate::slack::step_up::STEP_UP_TIMEOUT_SECS;
-
-    let mut blocks = Vec::new();
-    let header_text = clip(
-        &format!("🛡️ 需要你确认 · {}", req.action_kind.label_zh()),
-        HEADER_MAX,
-    );
-    blocks.push(json!({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": header_text,
-            "emoji": true
-        }
-    }));
-
-    let (headline, detail) = humanize_step_up_summary(req.action_kind, &req.action_summary);
-    let mut main_lines = vec![format!("*拟执行*：{headline}")];
-    if let Some(d) = detail {
-        main_lines.push(format!("`{d}`"));
-    }
-    if !req.taint_sources.is_empty() {
-        let mut reasons: Vec<String> = Vec::new();
-        for src in &req.taint_sources {
-            let h = humanize_taint_source(src);
-            if !reasons.contains(&h) {
-                reasons.push(h);
-            }
-            if reasons.len() >= 3 {
-                break;
-            }
-        }
-        main_lines.push(format!(
-            "*安全提示*：{}（需由你本人确认放行）",
-            reasons.join("、")
-        ));
-    }
-    blocks.push(json!({
-        "type": "section",
-        "text": {
-            "type": "mrkdwn",
-            "text": clip(&main_lines.join("\n"), SECTION_TEXT_MAX)
-        }
-    }));
-
-    let safe_id = clip(&req.id, 64);
-    let digest_prefix = req.digest_prefix();
-    let button_value = format!("{safe_id}:{digest_prefix}");
-    blocks.push(json!({
-        "type": "actions",
-        "block_id": format!("moss_stepup:{safe_id}"),
-        "elements": [
-            {
-                "type": "button",
-                "style": "primary",
-                "text": {
-                    "type": "plain_text",
-                    "text": clip("批准本次操作", BUTTON_TEXT_MAX),
-                    "emoji": true
-                },
-                "action_id": format!("{ACTION_STEP_UP_APPROVE_PREFIX}{safe_id}:{digest_prefix}"),
-                "value": button_value
-            },
-            {
-                "type": "button",
-                "style": "danger",
-                "text": {
-                    "type": "plain_text",
-                    "text": clip("拒绝", BUTTON_TEXT_MAX),
-                    "emoji": true
-                },
-                "action_id": format!("{ACTION_STEP_UP_DENY_PREFIX}{safe_id}:{digest_prefix}"),
-                "value": button_value
-            }
-        ]
-    }));
-
-    let short_id = safe_id.chars().take(10).collect::<String>();
-    let ctx_text = format!(
-        "仅 Owner 可批准 · {STEP_UP_TIMEOUT_SECS} 秒内有效（超时自动取消） · 编号 `{short_id}`"
-    );
-    blocks.push(json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": clip(&ctx_text, SECTION_TEXT_MAX)
-        }]
-    }));
-
-    blocks
+    conversational_blocks(&step_up_conversational_body(req), PENDING_FOOTER_ZH)
 }
 
-/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
-/// accessories) replacing a Step-Up approval card via `chat.update`.
+/// Render a clean settled conversational receipt (ZERO interactive elements)
+/// replacing a Step-Up confirmation message via `chat.update`.
 pub fn build_step_up_receipt_blocks(
     req: &crate::slack::step_up::StepUpRequest,
     approved: bool,
-    actor_label: &str,
+    _actor_label: &str,
 ) -> Vec<Value> {
-    let actor = format_step_up_actor(actor_label);
-    let short_id: String = req.id.chars().take(10).collect();
-    let (headline, _) = humanize_step_up_summary(req.action_kind, &req.action_summary);
-    let is_expired = !approved && req.status == crate::slack::step_up::StepUpStatus::Expired;
-    let header = if is_expired {
-        clip(
-            &format!("⏱️ 确认已超时 · {}", req.action_kind.label_zh()),
-            HEADER_MAX,
-        )
+    let footer = if approved {
+        "✅ 已同意"
+    } else if req.status == crate::slack::step_up::StepUpStatus::Expired {
+        "⌛ 已过期"
     } else {
-        clip(
-            &format!("🛡️ 确认已处理 · {}", req.action_kind.label_zh()),
-            HEADER_MAX,
-        )
+        "🚫 已取消"
     };
-    let badge = if approved {
-        "✅ 已批准本次操作"
-    } else if is_expired {
-        "⏱️ 本次确认已超时失效"
-    } else {
-        "❌ 已拒绝本次操作"
-    };
-    let body = format!("*{badge}*\n{headline}");
-    let footer = if is_expired {
-        format!("状态：超时自动失效 · 编号 `{short_id}` · 如需继续请重新发起")
-    } else {
-        format!("处理人：{actor} · 编号 `{short_id}` · 单次确认不可重放")
-    };
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": header,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(&body, SECTION_TEXT_MAX)
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": clip(&footer, SECTION_TEXT_MAX)
-            }]
-        }),
-    ]
+    conversational_blocks(&step_up_conversational_body(req), footer)
 }
 
 /// Standalone fail-closed parser for Slack Step-Up approval/denial `block_actions`
@@ -2635,119 +2121,52 @@ pub struct EvolveInteraction {
     pub is_ext_shared_channel: bool,
 }
 
-fn evolve_header_text(target: &crate::moss::evolution::EvolveTarget, zh: bool) -> String {
+fn evolve_conversational_body(
+    proposal: &crate::moss::evolution::EvolveProposal,
+    zh: bool,
+) -> String {
     use crate::moss::evolution::EvolveTarget;
-    let raw = match target {
-        EvolveTarget::User => {
-            if zh {
-                "✨ 进化提案 · USER.md".to_string()
-            } else {
-                "✨ Evolution Proposal · USER.md".to_string()
-            }
-        }
-        EvolveTarget::Soul => {
-            if zh {
-                "✨ 进化提案 · SOUL.md".to_string()
-            } else {
-                "✨ Evolution Proposal · SOUL.md".to_string()
-            }
-        }
-        EvolveTarget::Override { builtin } => {
-            let safe = sanitize_outbound(builtin);
-            if zh {
-                format!("✨ 进化提案 · 热叠加 {safe}")
-            } else {
-                format!("✨ Evolution Proposal · Override {safe}")
-            }
-        }
-        EvolveTarget::Memory => {
-            if zh {
-                "✨ 进化提案 · 长期记忆".to_string()
-            } else {
-                "✨ Evolution Proposal · Long-term Memory".to_string()
-            }
-        }
-        EvolveTarget::UpgradeIdea { .. } => {
-            if zh {
-                "✨ 进化提案 · cc-moss 自升级建议".to_string()
-            } else {
-                "✨ Evolution Proposal · cc-moss Upgrade Idea".to_string()
-            }
-        }
-    };
-    clip(&raw, HEADER_MAX)
-}
 
-fn evolve_context_line(proposal: &crate::moss::evolution::EvolveProposal, zh: bool) -> String {
-    use crate::moss::evolution::EvolveTarget;
-    let short_id: String = proposal.id.chars().take(10).collect();
-    let draft_chars = proposal.draft_content.chars().count();
-    let draft_bytes = proposal.draft_content.len();
-    let target_desc = match &proposal.target {
-        EvolveTarget::User => {
+    let safe_summary = clip(&clean_human_text(&proposal.summary), 600);
+    match &proposal.target {
+        EvolveTarget::UpgradeIdea { dev_session, .. } => {
+            let clean_dev = dev_session
+                .as_deref()
+                .map(clean_human_text)
+                .filter(|s| !s.is_empty());
             if zh {
-                format!("目标：`USER.md`  ·  字数预算：`{draft_chars} / 1375` 字符")
+                match clean_dev {
+                    Some(dev) => format!(
+                        "💡 刚才发现一个可以给系统补齐的改进：{safe_summary}，要不要我记下来并转给「{dev}」跟进？"
+                    ),
+                    None => format!(
+                        "💡 刚才发现一个可以给系统补齐的改进：{safe_summary}，要不要我记下来并转给开发会话跟进？"
+                    ),
+                }
             } else {
-                format!("Target: `USER.md`  ·  Budget: `{draft_chars} / 1375` chars")
+                match clean_dev {
+                    Some(dev) => format!(
+                        "💡 Spotted an improvement we could add: {safe_summary}. Want me to log it and pass it to \"{dev}\"?"
+                    ),
+                    None => format!(
+                        "💡 Spotted an improvement we could add: {safe_summary}. Want me to log it for a dev session to follow up?"
+                    ),
+                }
             }
         }
-        EvolveTarget::Soul => {
+        EvolveTarget::User
+        | EvolveTarget::Soul
+        | EvolveTarget::Override { .. }
+        | EvolveTarget::Memory => {
             if zh {
-                format!("目标：`SOUL.md`  ·  字数预算：`{draft_chars} / 1500` 字符")
+                format!("💡 我想调整一下这方面的处理方式：{safe_summary}。确认没问题我就改掉。")
             } else {
-                format!("Target: `SOUL.md`  ·  Budget: `{draft_chars} / 1500` chars")
+                format!(
+                    "💡 I'd like to adjust how I handle this: {safe_summary}. Let me know if that looks good."
+                )
             }
         }
-        EvolveTarget::Override { builtin } => {
-            let safe = sanitize_outbound(builtin);
-            if zh {
-                format!("目标：`skill-overrides/{safe}.md`  ·  大小：`{draft_bytes} B / 32 KiB`")
-            } else {
-                format!("Target: `skill-overrides/{safe}.md`  ·  Size: `{draft_bytes} B / 32 KiB`")
-            }
-        }
-        EvolveTarget::Memory => {
-            if zh {
-                format!("目标：`memory/learned.md`  ·  长度：`{draft_chars}` 字符")
-            } else {
-                format!("Target: `memory/learned.md`  ·  Length: `{draft_chars}` chars")
-            }
-        }
-        EvolveTarget::UpgradeIdea {
-            dev_session,
-            overlay_builtin,
-            ..
-        } => {
-            let mut parts = vec![if zh {
-                "目标：`upgrade-ideas/`".to_string()
-            } else {
-                "Target: `upgrade-ideas/`".to_string()
-            }];
-            if let Some(dev) = dev_session.as_deref().filter(|s| !s.trim().is_empty()) {
-                let safe_dev = sanitize_outbound(dev);
-                parts.push(if zh {
-                    format!("开发会话：`{safe_dev}`")
-                } else {
-                    format!("Dev session: `{safe_dev}`")
-                });
-            }
-            if let Some(ov) = overlay_builtin.as_deref().filter(|s| !s.trim().is_empty()) {
-                let safe_ov = sanitize_outbound(ov);
-                parts.push(if zh {
-                    format!("临时热叠加：`{safe_ov}`")
-                } else {
-                    format!("Temp overlay: `{safe_ov}`")
-                });
-            }
-            parts.join("  ·  ")
-        }
-    };
-    let tail = if zh {
-        format!("仅 Owner 可确认  ·  编号 `{short_id}`")
-    } else {
-        format!("Owner only  ·  ID `{short_id}`")
-    };
-    clip(&format!("{target_desc}  ·  {tail}"), SECTION_TEXT_MAX)
+    }
 }
 
 /// Fallback plain text (for Slack push notifications) paired with
@@ -2756,281 +2175,59 @@ pub fn evolve_proposal_fallback_text(
     proposal: &crate::moss::evolution::EvolveProposal,
     zh: bool,
 ) -> String {
-    let header = evolve_header_text(&proposal.target, zh);
-    clip(&format!("{header}: {}", proposal.summary), 200)
+    clip(&evolve_conversational_body(proposal, zh), 200)
 }
 
-/// Render a native Slack Block Kit 1-Tap approval card for a pending `%learn`
+/// Render a clean conversational Slack message (1 natural `section` + 1 minimal
+/// `context` footer, zero mechanical confirm buttons) for a high-risk `%learn`
 /// [`crate::moss::evolution::EvolveProposal`].
 pub fn render_evolve_proposal_blocks(
     proposal: &crate::moss::evolution::EvolveProposal,
     zh: bool,
 ) -> Vec<Value> {
-    use crate::moss::evolution::EvolveTarget;
-
-    let mut blocks = Vec::new();
-    blocks.push(json!({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": evolve_header_text(&proposal.target, zh),
-            "emoji": true
-        }
-    }));
-
-    blocks.push(json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": evolve_context_line(proposal, zh)
-        }]
-    }));
-
-    let summary_label = if zh { "摘要" } else { "Summary" };
-    let safe_summary = clip(&proposal.summary, 400);
-    blocks.push(json!({
-        "type": "section",
-        "text": {
-            "type": "mrkdwn",
-            "text": format!("*{summary_label}*：{safe_summary}")
-        }
-    }));
-
-    // Bounded, sanitized diff preview inside a fenced code block (escape embedded ```).
-    let raw_diff = if proposal.diff_preview.trim().is_empty() {
-        proposal.draft_content.as_str()
+    let footer = if zh {
+        PENDING_FOOTER_ZH
     } else {
-        proposal.diff_preview.as_str()
+        PENDING_FOOTER_EN
     };
-    let safe_diff = sanitize_outbound(raw_diff).replace("```", "'''");
-    let bounded_diff = clip_raw(safe_diff.trim(), 2_200);
-    if !bounded_diff.is_empty() {
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!("```diff\n{bounded_diff}\n```")
-            }
-        }));
-    }
-
-    let safe_id: String = proposal
-        .id
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(64)
-        .collect();
-    let sha_prefix: String = proposal
-        .content_sha256
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .take(16)
-        .collect();
-    let button_value = format!("{safe_id}:{sha_prefix}");
-
-    let make_btn = |prefix: &str, label: &str, style: Option<&str>| -> Value {
-        let mut btn = json!({
-            "type": "button",
-            "text": {
-                "type": "plain_text",
-                "text": clip(label, BUTTON_TEXT_MAX),
-                "emoji": true
-            },
-            "action_id": format!("{prefix}{safe_id}"),
-            "value": button_value,
-        });
-        if let Some(st) = style {
-            btn["style"] = json!(st);
-        }
-        btn
-    };
-
-    let buttons: Vec<Value> = match &proposal.target {
-        EvolveTarget::User | EvolveTarget::Soul | EvolveTarget::Override { .. } => vec![
-            make_btn(
-                ACTION_EVOLVE_APPLY_PREFIX,
-                if zh { "应用生效" } else { "Apply" },
-                Some("primary"),
-            ),
-            make_btn(
-                ACTION_EVOLVE_MEMORY_PREFIX,
-                if zh {
-                    "仅记入记忆"
-                } else {
-                    "Save to Memory"
-                },
-                None,
-            ),
-            make_btn(
-                ACTION_EVOLVE_DISCARD_PREFIX,
-                if zh { "放弃" } else { "Discard" },
-                Some("danger"),
-            ),
-        ],
-        EvolveTarget::Memory => vec![
-            make_btn(
-                ACTION_EVOLVE_APPLY_PREFIX,
-                if zh {
-                    "写入长期记忆"
-                } else {
-                    "Save to Memory"
-                },
-                Some("primary"),
-            ),
-            make_btn(
-                ACTION_EVOLVE_DISCARD_PREFIX,
-                if zh { "放弃" } else { "Discard" },
-                Some("danger"),
-            ),
-        ],
-        EvolveTarget::UpgradeIdea {
-            dev_session,
-            overlay_builtin,
-            ..
-        } => {
-            let mut elems = vec![make_btn(
-                ACTION_EVOLVE_UPGRADE_SAVE_PREFIX,
-                if zh {
-                    "记入升级清单"
-                } else {
-                    "Save Upgrade Idea"
-                },
-                Some("primary"),
-            )];
-            if dev_session.is_some() || overlay_builtin.is_some() {
-                elems.push(make_btn(
-                    ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX,
-                    if zh {
-                        "热叠加止血 + 派给开发会话"
-                    } else {
-                        "Overlay + Dispatch to Dev"
-                    },
-                    None,
-                ));
-            }
-            elems.push(make_btn(
-                ACTION_EVOLVE_DISCARD_PREFIX,
-                if zh { "忽略" } else { "Ignore" },
-                Some("danger"),
-            ));
-            elems
-        }
-    };
-
-    blocks.push(json!({
-        "type": "actions",
-        "block_id": format!("moss_evolve:{safe_id}"),
-        "elements": buttons
-    }));
-
-    blocks
+    conversational_blocks(&evolve_conversational_body(proposal, zh), footer)
 }
 
-/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
-/// accessories) replacing an evolution proposal card via `chat.update`.
+/// Render a clean settled conversational receipt (ZERO interactive elements)
+/// replacing an evolution proposal message via `chat.update`.
 pub fn render_evolve_resolved_blocks(
     proposal: &crate::moss::evolution::EvolveProposal,
     zh: bool,
 ) -> Vec<Value> {
     use crate::moss::evolution::EvolveStatus;
 
-    let actor = format_step_up_actor(proposal.decided_by.as_deref().unwrap_or("Owner"));
-    let short_id: String = proposal.id.chars().take(10).collect();
-    let header = evolve_header_text(&proposal.target, zh);
-    let badge = match proposal.status {
-        EvolveStatus::Applied => {
+    let footer = match proposal.status {
+        EvolveStatus::Applied
+        | EvolveStatus::SavedMemory
+        | EvolveStatus::SavedUpgradeIdea
+        | EvolveStatus::DispatchedUpgrade => {
             if zh {
-                "✅ 已应用生效"
+                "✅ 已同意"
             } else {
-                "✅ Applied"
-            }
-        }
-        EvolveStatus::SavedMemory => {
-            if zh {
-                "📝 已写入长期记忆"
-            } else {
-                "📝 Saved to Long-term Memory"
-            }
-        }
-        EvolveStatus::SavedUpgradeIdea => {
-            if zh {
-                "📌 已记入自升级清单"
-            } else {
-                "📌 Saved to Upgrade Ideas"
-            }
-        }
-        EvolveStatus::DispatchedUpgrade => {
-            if zh {
-                "🚀 已记录并派发自升级"
-            } else {
-                "🚀 Saved & Dispatched Upgrade"
+                "✅ Approved"
             }
         }
         EvolveStatus::Discarded => {
             if zh {
-                "❌ 已放弃"
+                "🚫 已取消"
             } else {
-                "❌ Discarded"
+                "🚫 Cancelled"
             }
         }
         EvolveStatus::Pending => {
             if zh {
-                "⏳ 待处理"
+                "⏳ 等待确认"
             } else {
                 "⏳ Pending"
             }
         }
     };
-
-    let mut lines = vec![format!("*{badge}*\n{}", clip(&proposal.summary, 400))];
-    if let Some(ref snap) = proposal.snapshot_path {
-        let safe_snap = clip(snap, 200);
-        if zh {
-            lines.push(format!("• 快照备份：`{safe_snap}`"));
-        } else {
-            lines.push(format!("• Snapshot backup: `{safe_snap}`"));
-        }
-    }
-    if let Some(ref idea) = proposal.upgrade_idea_path {
-        let safe_idea = clip(idea, 200);
-        if zh {
-            lines.push(format!("• 升级提案文件：`{safe_idea}`"));
-        } else {
-            lines.push(format!("• Upgrade idea file: `{safe_idea}`"));
-        }
-    }
-    let footer = if zh {
-        format!("处理人：{actor} · 编号 `{short_id}` · 此提案卡片已锁定")
-    } else {
-        format!("By {actor} · ID `{short_id}` · Locked receipt")
-    };
-
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": header,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(&lines.join("\n"), SECTION_TEXT_MAX)
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": clip(&footer, SECTION_TEXT_MAX)
-            }]
-        }),
-    ]
+    conversational_blocks(&evolve_conversational_body(proposal, zh), footer)
 }
 
 /// Standalone fail-closed parser for Slack `%learn` Evolution Proposal button
@@ -3165,263 +2362,131 @@ fn format_cron_fire_local(unix_ms: i64, now_dt: crate::proactive::CronDateTime) 
     }
 }
 
-/// Fallback plain text for notifications / screen readers when posting a Cron proposal card.
-pub fn cron_proposal_fallback_text(proposal: &crate::proactive::CronProposal, zh: bool) -> String {
-    let safe_name = sanitize_outbound(proposal.name.trim());
-    if zh {
-        clip(&format!("⏰ 定时任务提案 · {safe_name}"), 200)
-    } else {
-        clip(&format!("⏰ Cron Proposal · {safe_name}"), 200)
+fn humanize_cron_schedule(
+    trigger: &crate::proactive::CronTrigger,
+    now_dt: crate::proactive::CronDateTime,
+    zh: bool,
+) -> String {
+    use crate::proactive::CronTrigger;
+    match trigger {
+        CronTrigger::Once { run_at_ms, .. } => {
+            let when = format_cron_fire_local(*run_at_ms, now_dt);
+            if zh {
+                format!("仅一次，{when}")
+            } else {
+                format!("once at {when}")
+            }
+        }
+        CronTrigger::Recurring { schedule } => {
+            let clean = sanitize_outbound(schedule.trim());
+            let parts: Vec<&str> = clean.split_whitespace().collect();
+            if parts.len() == 5 {
+                if let (Ok(min), Ok(hour)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                    if min < 60 && hour < 24 && parts[2] == "*" && parts[3] == "*" {
+                        let hhmm = format!("{hour:02}:{min:02}");
+                        match parts[4] {
+                            "*" => {
+                                return if zh {
+                                    format!("每天 {hhmm}")
+                                } else {
+                                    format!("daily at {hhmm}")
+                                };
+                            }
+                            "1-5" => {
+                                return if zh {
+                                    format!("工作日 {hhmm}")
+                                } else {
+                                    format!("weekdays at {hhmm}")
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            clean
+        }
     }
 }
 
-/// Render a native Slack Block Kit 1-Tap approval card for a pending
+fn cron_conversational_body(proposal: &crate::proactive::CronProposal, zh: bool) -> String {
+    let now_dt = crate::proactive::CronDateTime::from_local_unix_ms(crate::slot::now_ms());
+    let safe_name = clip(&clean_human_text(&proposal.name), 160);
+    let safe_prompt = clip(&clean_human_text(&proposal.prompt), 400);
+    let sched = humanize_cron_schedule(&proposal.trigger, now_dt, zh);
+    let has_extra_prompt = !safe_prompt.is_empty() && safe_prompt != safe_name;
+
+    if zh {
+        if has_extra_prompt {
+            format!(
+                "⏰ 我想加一个定时安排：{safe_name}（{sched}）——{safe_prompt}。可以的话我就帮你建好。"
+            )
+        } else {
+            format!("⏰ 我想加一个定时安排：{safe_name}（{sched}）。可以的话我就帮你建好。")
+        }
+    } else if has_extra_prompt {
+        format!(
+            "⏰ I'd like to set up a scheduled reminder: {safe_name} ({sched}) — {safe_prompt}. Let me know if you want me to create it."
+        )
+    } else {
+        format!(
+            "⏰ I'd like to set up a scheduled reminder: {safe_name} ({sched}). Let me know if you want me to create it."
+        )
+    }
+}
+
+/// Fallback plain text for notifications / screen readers when posting a Cron proposal.
+pub fn cron_proposal_fallback_text(proposal: &crate::proactive::CronProposal, zh: bool) -> String {
+    clip(&cron_conversational_body(proposal, zh), 200)
+}
+
+/// Render a clean conversational Slack message (1 natural `section` + 1 minimal
+/// `context` footer, zero mechanical confirm buttons) for a pending
 /// [`crate::proactive::CronProposal`].
 pub fn render_cron_proposal_blocks(
     proposal: &crate::proactive::CronProposal,
     zh: bool,
 ) -> Vec<Value> {
-    use crate::proactive::{CronDateTime, CronTarget, CronTrigger};
-
-    let now_dt = CronDateTime::from_local_unix_ms(crate::slot::now_ms());
-    let safe_name = sanitize_outbound(proposal.name.trim());
-    let header_text = if zh {
-        clip(&format!("⏰ 定时任务提案 · {safe_name}"), HEADER_MAX)
+    let footer = if zh {
+        PENDING_FOOTER_ZH
     } else {
-        clip(&format!("⏰ Cron Proposal · {safe_name}"), HEADER_MAX)
+        PENDING_FOOTER_EN
     };
-
-    let trigger_str = match &proposal.trigger {
-        CronTrigger::Recurring { schedule } => {
-            let safe_sched = sanitize_outbound(schedule.trim());
-            if zh {
-                format!("周期：`{safe_sched}`")
-            } else {
-                format!("Recurring: `{safe_sched}`")
-            }
-        }
-        CronTrigger::Once { run_at_ms, .. } => {
-            let when = format_cron_fire_local(*run_at_ms, now_dt);
-            if zh {
-                format!("一次性：`{when}`")
-            } else {
-                format!("Once: `{when}`")
-            }
-        }
-    };
-
-    let target_str = match &proposal.target {
-        CronTarget::Slack { channel_id } => match channel_id.as_deref() {
-            Some(ch) if !ch.trim().is_empty() => {
-                let safe_ch = sanitize_outbound(ch.trim());
-                if zh {
-                    format!("目标：Slack `<#{safe_ch}>`")
-                } else {
-                    format!("Target: Slack `<#{safe_ch}>`")
-                }
-            }
-            _ => {
-                if zh {
-                    "目标：Slack（主频道 / 私信）".to_string()
-                } else {
-                    "Target: Slack (home)".to_string()
-                }
-            }
-        },
-        CronTarget::Session { slot_id } => {
-            let safe_slot = sanitize_outbound(slot_id.trim());
-            if zh {
-                format!("目标：会话 `{safe_slot}`")
-            } else {
-                format!("Target: Session `{safe_slot}`")
-            }
-        }
-    };
-
-    let fires: Vec<String> = proposal
-        .next_fires
-        .iter()
-        .take(3)
-        .map(|ts| format!("`{}`", format_cron_fire_local(*ts, now_dt)))
-        .collect();
-    let fires_str = if fires.is_empty() {
-        String::new()
-    } else if zh {
-        format!(" · 接下来触发：{}", fires.join(" / "))
-    } else {
-        format!(" · Next fires: {}", fires.join(" / "))
-    };
-
-    let proposer = sanitize_outbound(proposal.proposed_by.trim());
-    let proposer_str = if zh {
-        format!(" · 发起：`{proposer}`")
-    } else {
-        format!(" · Proposed by `{proposer}`")
-    };
-
-    let context_line = clip(
-        &format!("{trigger_str} · {target_str}{fires_str}{proposer_str}"),
-        SECTION_TEXT_MAX,
-    );
-
-    let safe_prompt = sanitize_outbound(proposal.prompt.trim()).replace("```", "'''");
-    let bounded_prompt = clip_raw(safe_prompt.trim(), 1_600);
-    let prompt_label = if zh { "执行指令" } else { "Prompt" };
-
-    let safe_id: String = proposal
-        .id
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(64)
-        .collect();
-
-    let approve_label = if zh {
-        "✓ 批准生效"
-    } else {
-        "✓ Approve"
-    };
-    let reject_label = if zh { "✕ 拒绝" } else { "✕ Reject" };
-
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": header_text,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": context_line
-            }]
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!("*{prompt_label}*：\n```\n{bounded_prompt}\n```")
-            }
-        }),
-        json!({
-            "type": "actions",
-            "block_id": format!("moss_cron:{safe_id}"),
-            "elements": [
-                {
-                    "type": "button",
-                    "text": {
-                        "type": "plain_text",
-                        "text": clip(approve_label, BUTTON_TEXT_MAX),
-                        "emoji": true
-                    },
-                    "style": "primary",
-                    "action_id": format!("{ACTION_CRON_APPROVE_PREFIX}{safe_id}"),
-                    "value": safe_id,
-                },
-                {
-                    "type": "button",
-                    "text": {
-                        "type": "plain_text",
-                        "text": clip(reject_label, BUTTON_TEXT_MAX),
-                        "emoji": true
-                    },
-                    "style": "danger",
-                    "action_id": format!("{ACTION_CRON_REJECT_PREFIX}{safe_id}"),
-                    "value": safe_id,
-                }
-            ]
-        }),
-    ]
+    conversational_blocks(&cron_conversational_body(proposal, zh), footer)
 }
 
-/// Render a strictly read-only Block Kit receipt (ZERO interactive actions or
-/// accessories) replacing a Cron proposal card via `chat.update`.
+/// Render a clean settled conversational receipt (ZERO interactive elements)
+/// replacing a Cron proposal message via `chat.update`.
 pub fn render_cron_resolved_blocks(
     proposal: &crate::proactive::CronProposal,
     zh: bool,
 ) -> Vec<Value> {
     use crate::proactive::CronProposalStatus;
 
-    let safe_name = sanitize_outbound(proposal.name.trim());
-    let header_text = if zh {
-        clip(&format!("⏰ 定时任务提案 · {safe_name}"), HEADER_MAX)
-    } else {
-        clip(&format!("⏰ Cron Proposal · {safe_name}"), HEADER_MAX)
-    };
-    let actor = format_step_up_actor(proposal.decided_by.as_deref().unwrap_or("Owner"));
-    let short_id: String = proposal.id.chars().take(10).collect();
-
-    let badge = match proposal.status {
+    let footer = match proposal.status {
         CronProposalStatus::Approved => {
             if zh {
-                "✅ 已批准生效"
+                "✅ 已同意"
             } else {
-                "✅ Approved & Scheduled"
+                "✅ Approved"
             }
         }
         CronProposalStatus::Rejected => {
             if zh {
-                "❌ 已拒绝"
+                "🚫 已取消"
             } else {
-                "❌ Rejected"
+                "🚫 Cancelled"
             }
         }
         CronProposalStatus::Pending => {
             if zh {
-                "⏳ 待审批"
+                "⏳ 等待确认"
             } else {
                 "⏳ Pending"
             }
         }
     };
-
-    let mut lines = vec![format!("*{badge}*")];
-    if let Some(ref job_id) = proposal.created_job_id {
-        let safe_job = sanitize_outbound(job_id.trim());
-        if zh {
-            lines.push(format!("• 任务编号：`{safe_job}`"));
-        } else {
-            lines.push(format!("• Job ID: `{safe_job}`"));
-        }
-    }
-    let prompt_preview = clip(&sanitize_outbound(proposal.prompt.trim()), 260);
-    if !prompt_preview.is_empty() {
-        lines.push(format!("• {prompt_preview}"));
-    }
-
-    let footer = if zh {
-        format!("审批人：{actor} · 提案 `{short_id}` · 此卡片已锁定")
-    } else {
-        format!("By {actor} · Proposal `{short_id}` · Locked receipt")
-    };
-
-    vec![
-        json!({
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": header_text,
-                "emoji": true
-            }
-        }),
-        json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": clip(&lines.join("\n"), SECTION_TEXT_MAX)
-            }
-        }),
-        json!({
-            "type": "context",
-            "elements": [{
-                "type": "mrkdwn",
-                "text": clip(&footer, SECTION_TEXT_MAX)
-            }]
-        }),
-    ]
+    conversational_blocks(&cron_conversational_body(proposal, zh), footer)
 }
 
 /// Standalone fail-closed parser for Slack Cron 1-Tap approval button interactions
@@ -3740,24 +2805,55 @@ mod tests {
             Some(&active)
         ));
 
-        // 2. Permission card: redacts secrets and renders Allow(primary) / Deny(danger).
+        fn assert_conversational_zero_leak(blocks: &[Value]) {
+            assert_eq!(
+                blocks.len(),
+                2,
+                "conversational confirmation must be exactly [section, context]: {blocks:?}"
+            );
+            assert_eq!(blocks[0]["type"], "section");
+            assert_eq!(blocks[1]["type"], "context");
+            assert!(
+                blocks.iter().all(|b| b["type"] != "actions"
+                    && b["type"] != "header"
+                    && b.get("accessory").is_none()),
+                "must have zero buttons, headers, or interactive accessories: {blocks:?}"
+            );
+            let serialized = serde_json::to_string(blocks).unwrap();
+            for forbidden in [
+                "USER.md",
+                "SOUL.md",
+                "IDENTITY.md",
+                "MEMORY.md",
+                "SECURITY.md",
+                ".snapshots/",
+                "/Users/",
+                "此提案卡片已锁定",
+                "此审批卡片已锁定",
+                "此交互卡片已锁定",
+                "此卡片已锁定",
+                "进化提案",
+            ] {
+                assert!(
+                    !serialized.contains(forbidden),
+                    "internal leak `{forbidden}` found in blocks: {serialized}"
+                );
+            }
+        }
+
+        // 2. Permission confirmation: conversational, redacts secrets, zero buttons.
         let perm = mk_new("askperm01").permission(
             "Bash",
             &json!({"command": concat!("curl -H 'Authorization: ", "Bearer secret_token_12345' https://example.com")}),
         );
         let perm_blocks = render_ask_blocks(&perm);
+        assert_conversational_zero_leak(&perm_blocks);
         let perm_str = serde_json::to_string(&perm_blocks).unwrap();
         assert!(!perm_str.contains("secret_token_12345"), "secret leaked");
-        assert_eq!(perm_blocks[0]["type"], "header");
-        let perm_actions = perm_blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
-            .as_array()
-            .unwrap();
-        assert_eq!(perm_actions[0]["action_id"], ACTION_PERM_ALLOW);
-        assert_eq!(perm_actions[0]["style"], "primary");
-        assert_eq!(perm_actions[1]["action_id"], ACTION_PERM_DENY);
-        assert_eq!(perm_actions[1]["style"], "danger");
+        assert!(perm_str.contains("api"), "{perm_str}");
+        assert!(perm_str.contains(PENDING_FOOTER_ZH), "{perm_str}");
 
-        // 3. Single-select (2-4 options): 1-tap buttons + recommended primary + custom reply button.
+        // 3. Single-select (2-4 options): numbered natural text + options footer.
         let single_small = mk_new("asksmall1")
             .question(&json!({
                 "questions": [{
@@ -3773,18 +2869,17 @@ mod tests {
             }))
             .unwrap();
         let small_blocks = render_ask_blocks(&single_small);
-        let small_elems = small_blocks
-            .iter()
-            .find(|b| b["type"] == "actions")
-            .unwrap()["elements"]
-            .as_array()
-            .unwrap();
-        assert_eq!(small_elems.len(), 4); // 3 choices + custom reply
-        assert!(small_elems[0].get("style").is_none());
-        assert_eq!(small_elems[1]["style"], "primary");
-        assert_eq!(small_elems[3]["action_id"], ACTION_CUSTOM_MODAL);
+        assert_conversational_zero_leak(&small_blocks);
+        let small_str = serde_json::to_string(&small_blocks).unwrap();
+        assert!(small_str.contains("Which DB should we use?"), "{small_str}");
+        assert!(small_str.contains("1. SQLite"), "{small_str}");
+        assert!(
+            small_str.contains("2. Postgres (Recommended)"),
+            "{small_str}"
+        );
+        assert!(small_str.contains(PENDING_OPTIONS_FOOTER_ZH), "{small_str}");
 
-        // 4. Single-select (5+ options): native radio_buttons + Confirm + Custom Reply.
+        // 4. Single-select (5+ options): numbered natural text, zero radio_buttons.
         let single_big = mk_new("askbig001")
             .question(&json!({
                 "questions": [{
@@ -3802,20 +2897,12 @@ mod tests {
             }))
             .unwrap();
         let big_blocks = render_ask_blocks(&single_big);
-        let radio_section = big_blocks
-            .iter()
-            .find(|b| b.get("accessory").is_some())
-            .unwrap();
-        assert_eq!(radio_section["accessory"]["type"], "radio_buttons");
-        assert_eq!(
-            radio_section["accessory"]["options"]
-                .as_array()
-                .unwrap()
-                .len(),
-            5
-        );
+        assert_conversational_zero_leak(&big_blocks);
+        let big_str = serde_json::to_string(&big_blocks).unwrap();
+        assert!(big_str.contains("5. ap-southeast-1"), "{big_str}");
+        assert!(big_str.contains(PENDING_OPTIONS_FOOTER_ZH), "{big_str}");
 
-        // 5. Multi-select: native checkboxes + Submit + Custom Reply.
+        // 5. Multi-select: mentions multi-select cleanly, zero checkboxes.
         let multi = mk_new("askmulti1")
             .question(&json!({
                 "questions": [{
@@ -3831,13 +2918,12 @@ mod tests {
             }))
             .unwrap();
         let multi_blocks = render_ask_blocks(&multi);
-        let check_section = multi_blocks
-            .iter()
-            .find(|b| b.get("accessory").is_some())
-            .unwrap();
-        assert_eq!(check_section["accessory"]["type"], "checkboxes");
+        assert_conversational_zero_leak(&multi_blocks);
+        let multi_str = serde_json::to_string(&multi_blocks).unwrap();
+        assert!(multi_str.contains("可多选"), "{multi_str}");
+        assert!(multi_str.contains("1. Auth"), "{multi_str}");
 
-        // 6. Multi-question batch: ONE card with divider-separated accessories + ONE bottom submit button.
+        // 6. Multi-question batch: clean natural summary in 1 section + 1 context footer.
         let batch = mk_new("askbatch1")
             .question(&json!({
                 "questions": [
@@ -3857,21 +2943,11 @@ mod tests {
             }))
             .unwrap();
         let batch_blocks = render_ask_blocks(&batch);
-        let dividers = batch_blocks
-            .iter()
-            .filter(|b| b["type"] == "divider")
-            .count();
-        assert!(
-            dividers >= 2,
-            "expected dividers between questions and submit"
-        );
-        let actions_count = batch_blocks
-            .iter()
-            .filter(|b| b["type"] == "actions")
-            .count();
-        assert_eq!(actions_count, 1, "exactly ONE bottom submit actions block");
+        assert_conversational_zero_leak(&batch_blocks);
+        let batch_str = serde_json::to_string(&batch_blocks).unwrap();
+        assert!(batch_str.contains("Language?") && batch_str.contains("Linters?"));
 
-        // Parse batch form submission and verify Answer builds cleanly.
+        // Historical batch form submission parser stays intact.
         let form_payload = json!({
             "type": "block_actions",
             "user": { "id": "U0123456789" },
@@ -3935,25 +3011,21 @@ mod tests {
         );
         assert!(modal_summary.contains("Use LibSQL instead"));
 
-        // 8. Read-only receipt has ZERO actions or interactive accessories.
-        for resolved_status in [
-            ResolvedStatus::AnsweredInSlack,
-            ResolvedStatus::AnsweredLocally,
-            ResolvedStatus::Expired,
-            ResolvedStatus::Denied,
-            ResolvedStatus::NotWaiting,
+        // 8. Settled receipt is conversational with minimal footer and zero leaks.
+        for (resolved_status, expected_footer) in [
+            (ResolvedStatus::AnsweredInSlack, "✅ 已同意"),
+            (ResolvedStatus::AnsweredLocally, "✅ 已同意"),
+            (ResolvedStatus::Expired, "⌛ 已过期"),
+            (ResolvedStatus::Denied, "🚫 已取消"),
+            (ResolvedStatus::NotWaiting, "⌛ 已过期"),
         ] {
             let receipt = render_resolved_blocks(
                 &ask_card_header(&single_small),
                 "已选：Postgres",
                 resolved_status,
             );
-            assert!(
-                receipt
-                    .iter()
-                    .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
-                "resolved receipt must contain zero interactive elements: {receipt:?}"
-            );
+            assert_conversational_zero_leak(&receipt);
+            assert_eq!(receipt[1]["elements"][0]["text"], expected_footer);
         }
     }
 
@@ -4262,62 +3334,52 @@ mod tests {
         };
 
         let blocks = render_skill_proposal_blocks(&proposal);
-        assert!(blocks.len() <= SLACK_MAX_BLOCKS_PER_MSG);
-        assert_eq!(blocks[0]["type"], "header");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "section");
+        assert_eq!(blocks[1]["type"], "context");
+        assert!(blocks.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
 
         let serialized = serde_json::to_string(&blocks).unwrap();
         assert!(
             !serialized.contains("super_secret_token_99999"),
-            "Bearer secret leaked in diff card: {serialized}"
+            "Bearer secret leaked in skill message: {serialized}"
         );
         assert!(
             !serialized.contains(concat!("xox", "b-1234567890")),
-            "Slack token leaked in diff card: {serialized}"
+            "Slack token leaked in skill message: {serialized}"
         );
         assert!(
             !serialized.contains("<!here>"),
             "broadcast mention must be neutralized: {serialized}"
         );
-        assert!(serialized.contains("oversized-body"), "{serialized}");
-        assert!(serialized.contains("caution-chmod"), "{serialized}");
+        assert!(
+            !serialized.contains(&proposal.id),
+            "ULID leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("skills-user/"),
+            "path leaked: {serialized}"
+        );
+        assert!(serialized.contains("deploy-check"), "{serialized}");
+        assert!(serialized.contains(PENDING_FOOTER_ZH), "{serialized}");
 
-        let actions = blocks
-            .iter()
-            .find(|b| b["type"] == "actions")
-            .expect("actions block present");
-        let elems = actions["elements"].as_array().unwrap();
-        assert_eq!(elems.len(), 2);
+        // Historical button click payload still roundtrips cleanly through `parse_skill_approval_interaction`.
         let expected_val = format!("{}:{sha}", proposal.id);
-        assert_eq!(elems[0]["style"], "primary");
-        assert_eq!(elems[0]["text"]["text"], "批准生效");
-        assert_eq!(
-            elems[0]["action_id"],
-            format!("{ACTION_SKILL_APPROVE_PREFIX}{}", proposal.id)
-        );
-        assert_eq!(elems[0]["value"], expected_val);
-
-        assert_eq!(elems[1]["style"], "danger");
-        assert_eq!(elems[1]["text"]["text"], "拒绝");
-        assert_eq!(
-            elems[1]["action_id"],
-            format!("{ACTION_SKILL_REJECT_PREFIX}{}", proposal.id)
-        );
-        assert_eq!(elems[1]["value"], expected_val);
-
-        // Roundtrip rendered button payload through `parse_skill_approval_interaction`.
-        let rendered_click = json!({
+        let legacy_click = json!({
             "type": "block_actions",
             "user": { "id": "U0OWNER123" },
             "channel": { "id": "D0OWNER123" },
             "message": { "ts": "1700000000.000100" },
             "actions": [{
-                "action_id": elems[0]["action_id"],
-                "value": elems[0]["value"],
+                "action_id": format!("{ACTION_SKILL_APPROVE_PREFIX}{}", proposal.id),
+                "value": expected_val,
             }]
         });
-        let roundtrip = parse_skill_approval_interaction(&rendered_click)
+        let roundtrip = parse_skill_approval_interaction(&legacy_click)
             .unwrap()
-            .expect("should roundtrip rendered skill button");
+            .expect("should roundtrip legacy skill button");
         assert_eq!(roundtrip.proposal_id, proposal.id);
         assert_eq!(
             roundtrip.expected_content_sha256.as_deref(),
@@ -4330,21 +3392,20 @@ mod tests {
         assert!(!fallback.contains("<!here>"));
         assert!(fallback.contains("deploy-check"));
 
-        // Resolved receipts contain zero interactive elements.
-        for approved in [true, false] {
+        // Settled receipts contain zero interactive elements and minimal footer.
+        for (approved, expected_footer) in [(true, "✅ 已同意"), (false, "🚫 已取消")] {
             let receipt = render_skill_resolved_blocks("deploy-check", approved, "U0OWNER123");
+            assert_eq!(receipt.len(), 2);
             assert!(
-                receipt
-                    .iter()
-                    .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
+                receipt.iter().all(|b| b["type"] != "actions"
+                    && b["type"] != "header"
+                    && b.get("accessory").is_none()),
                 "resolved receipt must have zero interactive elements: {receipt:?}"
             );
             let txt = serde_json::to_string(&receipt).unwrap();
-            if approved {
-                assert!(txt.contains("已批准生效"), "{txt}");
-            } else {
-                assert!(txt.contains("已拒绝"), "{txt}");
-            }
+            assert!(!txt.contains("skills-user/"), "{txt}");
+            assert!(!txt.contains("已锁定"), "{txt}");
+            assert_eq!(receipt[1]["elements"][0]["text"], expected_footer);
         }
     }
 
@@ -4509,8 +3570,12 @@ mod tests {
         };
 
         let blocks = build_step_up_approval_blocks(&req);
-        assert!(blocks.len() <= SLACK_MAX_BLOCKS_PER_MSG);
-        assert_eq!(blocks[0]["type"], "header");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "section");
+        assert_eq!(blocks[1]["type"], "context");
+        assert!(blocks.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
 
         let serialized = serde_json::to_string(&blocks).unwrap();
         assert!(
@@ -4529,49 +3594,25 @@ mod tests {
             !serialized.contains("<!here>"),
             "broadcast mention leaked: {serialized}"
         );
-        assert!(
-            serialized.contains("300"),
-            "timeout note missing: {serialized}"
-        );
+        assert!(!serialized.contains(&req.id), "ULID leaked: {serialized}");
+        assert!(serialized.contains(PENDING_FOOTER_ZH), "{serialized}");
 
         let fallback = step_up_fallback_text(&req);
         assert!(!fallback.contains(concat!("xox", "b-1234567890")));
         assert!(!fallback.contains("<!here>"));
 
-        let actions = blocks
-            .iter()
-            .find(|b| b["type"] == "actions")
-            .expect("actions block present");
-        let elems = actions["elements"].as_array().unwrap();
-        assert_eq!(elems.len(), 2);
-
         let expected_prefix = &digest[..16];
         let expected_val = format!("{}:{expected_prefix}", req.id);
-        assert_eq!(elems[0]["style"], "primary");
-        assert_eq!(elems[0]["text"]["text"], "批准本次操作");
-        assert_eq!(elems[0]["value"], expected_val);
-        assert_eq!(
-            elems[0]["action_id"],
-            format!("{ACTION_STEP_UP_APPROVE_PREFIX}{expected_val}")
-        );
 
-        assert_eq!(elems[1]["style"], "danger");
-        assert_eq!(elems[1]["text"]["text"], "拒绝");
-        assert_eq!(elems[1]["value"], expected_val);
-        assert_eq!(
-            elems[1]["action_id"],
-            format!("{ACTION_STEP_UP_DENY_PREFIX}{expected_val}")
-        );
-
-        // Round-trip Approve click.
+        // Historical Approve button click still parses cleanly.
         let approve_payload = json!({
             "type": "block_actions",
             "user": { "id": "U0123456789" },
             "channel": { "id": "D0123456789" },
             "message": { "ts": "1760000000.000200" },
             "actions": [{
-                "action_id": elems[0]["action_id"],
-                "value": elems[0]["value"],
+                "action_id": format!("{ACTION_STEP_UP_APPROVE_PREFIX}{expected_val}"),
+                "value": expected_val,
             }]
         });
         let parsed = parse_step_up_interaction(&approve_payload).expect("should parse approve");
@@ -4583,15 +3624,15 @@ mod tests {
         assert_eq!(parsed.message_ts.as_deref(), Some("1760000000.000200"));
         assert!(!parsed.is_ext_shared_channel);
 
-        // Round-trip Deny click on an externally shared channel.
+        // Historical Deny click on an externally shared channel still parses cleanly.
         let deny_payload = json!({
             "type": "block_actions",
             "user": { "id": "U0999999999" },
             "channel": { "id": "C0123456789", "is_ext_shared": true },
             "message": { "ts": "1760000000.000300" },
             "actions": [{
-                "action_id": elems[1]["action_id"],
-                "value": elems[1]["value"],
+                "action_id": format!("{ACTION_STEP_UP_DENY_PREFIX}{expected_val}"),
+                "value": expected_val,
             }]
         });
         let parsed_deny = parse_step_up_interaction(&deny_payload).expect("should parse deny");
@@ -4654,38 +3695,36 @@ mod tests {
         });
         assert_eq!(parse_step_up_interaction(&unrelated), None);
 
-        // Read-only receipt has ZERO interactive elements and redacts secrets.
-        for approved in [true, false] {
+        // Settled receipt has ZERO interactive elements, zero internal leaks, and minimal footer.
+        for (approved, expected_footer) in [(true, "✅ 已同意"), (false, "🚫 已取消")] {
             let receipt = build_step_up_receipt_blocks(&req, approved, "U0123456789");
+            assert_eq!(receipt.len(), 2);
             assert!(
-                receipt
-                    .iter()
-                    .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
+                receipt.iter().all(|b| b["type"] != "actions"
+                    && b["type"] != "header"
+                    && b.get("accessory").is_none()),
                 "step-up receipt must have zero interactive elements: {receipt:?}"
             );
             let txt = serde_json::to_string(&receipt).unwrap();
             assert!(!txt.contains(concat!("xox", "b-1234567890")), "{txt}");
             assert!(!txt.contains("secret_tok_999"), "{txt}");
             assert!(!txt.contains("<!here>"), "{txt}");
-            if approved {
-                assert!(txt.contains("已批准本次操作"), "{txt}");
-            } else {
-                assert!(txt.contains("已拒绝本次操作"), "{txt}");
-            }
+            assert!(!txt.contains(&req.id), "{txt}");
+            assert_eq!(receipt[1]["elements"][0]["text"], expected_footer);
         }
 
-        // Expired Step-Up receipt renders dedicated timeout badge with zero buttons.
+        // Expired Step-Up receipt renders dedicated expired footer with zero buttons.
         let mut expired_req = req.clone();
         expired_req.status = crate::slack::step_up::StepUpStatus::Expired;
         let expired_receipt = build_step_up_receipt_blocks(&expired_req, false, "expired");
+        assert_eq!(expired_receipt.len(), 2);
         assert!(
-            expired_receipt
-                .iter()
-                .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
+            expired_receipt.iter().all(|b| b["type"] != "actions"
+                && b["type"] != "header"
+                && b.get("accessory").is_none()),
             "expired receipt must have zero interactive elements: {expired_receipt:?}"
         );
-        let expired_txt = serde_json::to_string(&expired_receipt).unwrap();
-        assert!(expired_txt.contains("本次确认已超时失效"), "{expired_txt}");
+        assert_eq!(expired_receipt[1]["elements"][0]["text"], "⌛ 已过期");
     }
 
     #[test]
@@ -4881,45 +3920,39 @@ mod tests {
                 decided_at_ms: None,
                 snapshot_path: None,
                 upgrade_idea_path: None,
+                rolled_back_at_ms: None,
             }
         };
 
-        // 1. User proposal renders Apply / Save to Memory / Discard.
+        // 1. User proposal renders conversational section + minimal footer with ZERO USER.md / buttons / ULIDs.
         let user_prop = make_prop(EvolveTarget::User, "# User\nAlways lead with conclusion.\n");
         let blocks = render_evolve_proposal_blocks(&user_prop, true);
-        assert_eq!(blocks[0]["type"], "header");
-        assert!(blocks[0]["text"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("USER.md"));
-        let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
-            .as_array()
-            .unwrap();
-        assert_eq!(actions.len(), 3);
-        assert_eq!(
-            actions[0]["action_id"],
-            format!("{ACTION_EVOLVE_APPLY_PREFIX}01JEVOLVE0001")
-        );
-        assert_eq!(actions[0]["style"], "primary");
-        assert_eq!(
-            actions[1]["action_id"],
-            format!("{ACTION_EVOLVE_MEMORY_PREFIX}01JEVOLVE0001")
-        );
-        assert_eq!(
-            actions[2]["action_id"],
-            format!("{ACTION_EVOLVE_DISCARD_PREFIX}01JEVOLVE0001")
-        );
-        assert_eq!(actions[2]["style"], "danger");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "section");
+        assert_eq!(blocks[1]["type"], "context");
+        assert!(blocks.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
+        let rendered_zh = serde_json::to_string(&blocks).unwrap();
+        assert!(!rendered_zh.contains("USER.md"), "{rendered_zh}");
+        assert!(!rendered_zh.contains("进化提案"), "{rendered_zh}");
+        assert!(!rendered_zh.contains(&user_prop.id), "{rendered_zh}");
+        assert!(rendered_zh.contains("Prefer conclusion-first concise replies"));
+        assert_eq!(blocks[1]["elements"][0]["text"], PENDING_FOOTER_ZH);
 
-        // Parse interaction round-trip for Apply.
+        let blocks_en = render_evolve_proposal_blocks(&user_prop, false);
+        assert_eq!(blocks_en[1]["elements"][0]["text"], PENDING_FOOTER_EN);
+
+        // Historical button click still parses cleanly for Apply.
+        let sha16 = &user_prop.content_sha256[..16];
         let click_payload = json!({
             "type": "block_actions",
             "user": { "id": "U0123456789" },
             "channel": { "id": "D0123456789" },
             "message": { "ts": "1733000100.000200" },
             "actions": [{
-                "action_id": actions[0]["action_id"],
-                "value": actions[0]["value"],
+                "action_id": format!("{ACTION_EVOLVE_APPLY_PREFIX}01JEVOLVE0001"),
+                "value": format!("01JEVOLVE0001:{sha16}"),
             }]
         });
         let parsed = parse_evolve_interaction(&click_payload).expect("valid apply click");
@@ -4930,7 +3963,7 @@ mod tests {
             .content_sha256
             .starts_with(&parsed.expected_sha256));
 
-        // 2. UpgradeIdea with dev_session renders D4 dispatch button too.
+        // 2. UpgradeIdea renders natural upgrade suggestion with ZERO buttons / paths.
         let upg_prop = make_prop(
             EvolveTarget::UpgradeIdea {
                 dev_session: Some("cc-moss-dev".into()),
@@ -4940,26 +3973,23 @@ mod tests {
             "# Upgrade Idea\nAdd retry.\n",
         );
         let upg_blocks = render_evolve_proposal_blocks(&upg_prop, true);
-        let upg_actions = upg_blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
-            .as_array()
-            .unwrap();
-        assert_eq!(upg_actions.len(), 3);
-        assert_eq!(
-            upg_actions[0]["action_id"],
-            format!("{ACTION_EVOLVE_UPGRADE_SAVE_PREFIX}01JEVOLVE0001")
-        );
-        assert_eq!(
-            upg_actions[1]["action_id"],
-            format!("{ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX}01JEVOLVE0001")
-        );
+        assert_eq!(upg_blocks.len(), 2);
+        assert!(upg_blocks.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
+        let upg_json = serde_json::to_string(&upg_blocks).unwrap();
+        assert!(upg_json.contains("cc-moss-dev"), "{upg_json}");
+        assert!(!upg_json.contains("upgrade-ideas/"), "{upg_json}");
+
+        let upg_sha16 = &upg_prop.content_sha256[..16];
         let dispatch_click = json!({
             "type": "block_actions",
             "user": { "id": "U0123456789" },
             "channel": { "id": "D0123456789" },
             "message": { "ts": "1733000100.000300" },
             "actions": [{
-                "action_id": upg_actions[1]["action_id"],
-                "value": upg_actions[1]["value"],
+                "action_id": format!("{ACTION_EVOLVE_UPGRADE_DISPATCH_PREFIX}01JEVOLVE0001"),
+                "value": format!("01JEVOLVE0001:{upg_sha16}"),
             }]
         });
         let parsed_dispatch = parse_evolve_interaction(&dispatch_click).unwrap();
@@ -4976,19 +4006,23 @@ mod tests {
         });
         assert!(parse_evolve_interaction(&bad_sha).is_none());
 
-        // 4. Read-only receipt has zero interactive elements and displays snapshot/idea paths.
+        // 4. Settled receipt has ZERO interactive elements and NEVER leaks snapshot/idea paths or ULIDs.
         let mut resolved = upg_prop;
         resolved.status = EvolveStatus::DispatchedUpgrade;
         resolved.decided_by = Some("U0123456789".into());
         resolved.snapshot_path = Some("/tmp/moss/.snapshots/OVERRIDE-MOSS-SLACK-CHAT.md".into());
         resolved.upgrade_idea_path = Some("/tmp/moss/upgrade-ideas/01JEVOLVE0001.md".into());
         let receipt = render_evolve_resolved_blocks(&resolved, true);
-        assert!(receipt
-            .iter()
-            .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+        assert_eq!(receipt.len(), 2);
+        assert!(receipt.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
         let receipt_json = serde_json::to_string(&receipt).unwrap();
-        assert!(receipt_json.contains("OVERRIDE-MOSS-SLACK-CHAT.md"));
-        assert!(receipt_json.contains("upgrade-ideas/01JEVOLVE0001.md"));
+        assert!(!receipt_json.contains(".snapshots/"), "{receipt_json}");
+        assert!(!receipt_json.contains("upgrade-ideas/"), "{receipt_json}");
+        assert!(!receipt_json.contains(&resolved.id), "{receipt_json}");
+        assert!(!receipt_json.contains("此提案卡片已锁定"), "{receipt_json}");
+        assert_eq!(receipt[1]["elements"][0]["text"], "✅ 已同意");
     }
 
     #[test]
@@ -5020,33 +4054,35 @@ mod tests {
         };
 
         let blocks = render_cron_proposal_blocks(&proposal, true);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "section");
+        assert_eq!(blocks[1]["type"], "context");
+        assert!(blocks.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
         let rendered = serde_json::to_string(&blocks).unwrap();
-        assert!(rendered.contains("定时任务提案"));
-        assert!(rendered.contains("Daily Standup Check"));
-        assert!(rendered.contains("0 9 * * 1-5"));
-        assert!(rendered.contains("Summarize open PRs and CI status"));
-
-        let actions = blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]
-            .as_array()
-            .unwrap();
-        assert_eq!(actions.len(), 2);
-        assert_eq!(
-            actions[0]["action_id"],
-            format!("{ACTION_CRON_APPROVE_PREFIX}01JCRONPROP001")
+        assert!(!rendered.contains("定时任务提案"), "{rendered}");
+        assert!(!rendered.contains(&proposal.id), "{rendered}");
+        assert!(rendered.contains("Daily Standup Check"), "{rendered}");
+        assert!(rendered.contains("工作日 09:00"), "{rendered}");
+        assert!(
+            rendered.contains("Summarize open PRs and CI status"),
+            "{rendered}"
         );
-        assert_eq!(
-            actions[1]["action_id"],
-            format!("{ACTION_CRON_REJECT_PREFIX}01JCRONPROP001")
-        );
+        assert_eq!(blocks[1]["elements"][0]["text"], PENDING_FOOTER_ZH);
 
+        let blocks_en = render_cron_proposal_blocks(&proposal, false);
+        assert_eq!(blocks_en[1]["elements"][0]["text"], PENDING_FOOTER_EN);
+
+        // Historical Cron button clicks still parse cleanly.
         let approve_payload = json!({
             "type": "block_actions",
             "user": { "id": "U0123456789" },
             "channel": { "id": "D0123456789" },
             "message": { "ts": "1733000100.000400" },
             "actions": [{
-                "action_id": actions[0]["action_id"],
-                "value": actions[0]["value"],
+                "action_id": format!("{ACTION_CRON_APPROVE_PREFIX}01JCRONPROP001"),
+                "value": "01JCRONPROP001",
             }]
         });
         let parsed = parse_cron_interaction(&approve_payload).expect("valid approve click");
@@ -5061,8 +4097,8 @@ mod tests {
             "channel": { "id": "C0SHARED001", "is_ext_shared": true },
             "message": { "ts": "1733000100.000400" },
             "actions": [{
-                "action_id": actions[1]["action_id"],
-                "value": actions[1]["value"],
+                "action_id": format!("{ACTION_CRON_REJECT_PREFIX}01JCRONPROP001"),
+                "value": "01JCRONPROP001",
             }]
         });
         let parsed_reject = parse_cron_interaction(&reject_payload).expect("valid reject click");
@@ -5080,17 +4116,19 @@ mod tests {
         });
         assert!(parse_cron_interaction(&tampered).is_none());
 
-        // Resolved receipt has zero interactive elements and renders created job ID.
+        // Settled receipt has zero interactive elements and never leaks internal job IDs or locked boilerplate.
         let mut resolved = proposal;
         resolved.status = CronProposalStatus::Approved;
         resolved.decided_by = Some("U0123456789".to_string());
         resolved.created_job_id = Some("cron-01jcreated".to_string());
         let receipt = render_cron_resolved_blocks(&resolved, true);
-        assert!(receipt
-            .iter()
-            .all(|b| b["type"] != "actions" && b.get("accessory").is_none()));
+        assert_eq!(receipt.len(), 2);
+        assert!(receipt.iter().all(|b| b["type"] != "actions"
+            && b["type"] != "header"
+            && b.get("accessory").is_none()));
         let receipt_json = serde_json::to_string(&receipt).unwrap();
-        assert!(receipt_json.contains("cron-01jcreated"));
-        assert!(receipt_json.contains("已批准生效"));
+        assert!(!receipt_json.contains("cron-01jcreated"), "{receipt_json}");
+        assert!(!receipt_json.contains("此卡片已锁定"), "{receipt_json}");
+        assert_eq!(receipt[1]["elements"][0]["text"], "✅ 已同意");
     }
 }

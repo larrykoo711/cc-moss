@@ -231,6 +231,7 @@ pub(super) struct PushedAsk {
     pub(super) thread_ts: Option<String>,
     pub(super) header: String,
     pub(super) pending_confirm: Option<PendingAskConfirm>,
+    pub(super) pushed_at_ms: i64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -242,12 +243,16 @@ pub(super) struct ProgressSayRetry {
 pub(super) struct PushedSkillCard {
     pub(super) channel: String,
     pub(super) ts: String,
+    pub(super) thread_ts: Option<String>,
     pub(super) skill_name: String,
+    pub(super) pushed_at_ms: i64,
 }
 
 pub(super) struct PushedCard {
     pub(super) channel: String,
     pub(super) ts: String,
+    pub(super) thread_ts: Option<String>,
+    pub(super) pushed_at_ms: i64,
 }
 
 pub(super) type PushedEvolveCard = PushedCard;

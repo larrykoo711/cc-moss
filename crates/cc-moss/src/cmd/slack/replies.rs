@@ -1,6 +1,62 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Strip any accidental literal `NO_REPLY` token/line from an outbound Slack reply,
+/// and scrub internal leaks (persona filenames, `.snapshots/` paths, ULIDs) whenever
+/// a `.snapshots/` path appears in the outbound text.
+pub(super) fn sanitize_outbound_reply_for_slack(raw: &str) -> String {
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '*' | '_' | '"' | '\'' | '“' | '”' | '.' | '!' | '。' | '！'
+            )
+        });
+        if trimmed.eq_ignore_ascii_case("NO_REPLY") {
+            continue;
+        }
+        if line.contains("NO_REPLY") || line.contains("no_reply") {
+            let kept: Vec<&str> = line
+                .split_whitespace()
+                .filter(|tok| {
+                    let clean_tok = tok.trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            '`' | '*'
+                                | '_'
+                                | '"'
+                                | '\''
+                                | '“'
+                                | '”'
+                                | '.'
+                                | '!'
+                                | '。'
+                                | '！'
+                                | ','
+                                | '，'
+                                | ';'
+                                | '；'
+                        )
+                    });
+                    !clean_tok.eq_ignore_ascii_case("NO_REPLY")
+                })
+                .collect();
+            let joined = kept.join(" ");
+            if !joined.trim().is_empty() {
+                cleaned_lines.push(joined);
+            }
+        } else {
+            cleaned_lines.push(line.to_string());
+        }
+    }
+    let mut cleaned = cleaned_lines.join("\n").trim().to_string();
+    if cleaned.contains(".snapshots/") {
+        cleaned = scrub_internal_leaks_for_human(&cleaned);
+    }
+    cleaned.trim().to_string()
+}
+
 /// Split `text` into UTF-8-safe chunks of ~`chunk_chars` characters, preferring newline/space boundaries.
 pub(super) fn split_stream_chunks(text: &str, chunk_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
@@ -476,6 +532,12 @@ pub(super) fn flush_moss_replies_with_context(
                     } else {
                         text
                     };
+                    outbound_text = sanitize_outbound_reply_for_slack(&outbound_text);
+                    if outbound_text.is_empty() {
+                        done.push(msg_id.clone());
+                        dirty = true;
+                        continue;
+                    }
                     // Apply explicit `[[quote:<ts>]]` / `[[quote]]` (scoped to same channel),
                     // or automatically quote the trigger message when an Owner top-level DM
                     // reply arrives out-of-order (strictly older than the latest inbound DM ts).

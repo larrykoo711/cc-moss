@@ -30,7 +30,7 @@ use moss_core::registry::Registry;
 use moss_core::skills_user;
 use moss_core::slack::blockkit::{
     build_step_up_approval_blocks, build_step_up_receipt_blocks, parse_step_up_interaction,
-    step_up_fallback_text, ACTION_STEP_UP_APPROVE_PREFIX, ACTION_STEP_UP_DENY_PREFIX,
+    step_up_fallback_text, ACTION_STEP_UP_APPROVE_PREFIX,
 };
 use moss_core::slack::context::{build_enriched_slack_prompt_with_taint, PromptContext};
 use moss_core::slack::keychain::{
@@ -450,14 +450,22 @@ fn step_up_cards_and_status_never_leak_secrets() {
     let req_disk = std::fs::read_to_string(&req_path).unwrap();
     assert_no_leaked_secrets("StepUpRequest on disk", &req_disk);
 
-    // 3. Build Block Kit Step-Up approval card, fallback text, and read-only receipt -> ZERO secrets!
+    // 3. Build Block Kit Step-Up conversational confirmation, fallback text, and receipt -> ZERO secrets, ZERO buttons!
     let blocks = build_step_up_approval_blocks(&req);
     let blocks_json = serde_json::to_string(&blocks).unwrap();
     assert_no_leaked_secrets("Step-Up Block Kit approval card", &blocks_json);
+    assert_eq!(
+        blocks.len(),
+        2,
+        "Step-Up card must have 2 conversational blocks"
+    );
     assert!(
-        blocks_json.contains(ACTION_STEP_UP_APPROVE_PREFIX)
-            && blocks_json.contains(ACTION_STEP_UP_DENY_PREFIX),
-        "Step-Up card must include approve & deny buttons: {blocks_json}"
+        blocks.iter().all(|b| b["type"] != "actions"),
+        "Step-Up conversational message must have zero actions buttons: {blocks_json}"
+    );
+    assert!(
+        blocks_json.contains("👍 同意") && !blocks_json.contains(&req.id),
+        "Step-Up card must show clean emoji footer and hide ULIDs: {blocks_json}"
     );
 
     let fallback = step_up_fallback_text(&req);

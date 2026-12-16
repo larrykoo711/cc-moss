@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use moss_core::agent::AgentKind;
 use moss_core::moss::home::{self, File, Kind};
 use moss_core::skills_user::{self, ProposalStatus};
-use moss_core::slack::blockkit::{ACTION_SKILL_APPROVE_PREFIX, ACTION_SKILL_REJECT_PREFIX};
+use moss_core::slack::blockkit::ACTION_SKILL_APPROVE_PREFIX;
 use moss_core::slack::keychain::{
     self, FileSecretStore, SlackTokens, FORBID_KEYCHAIN_ENV, TEST_SECRETS_FILE_ENV,
 };
@@ -416,19 +416,6 @@ impl IsolatedEnv {
     }
 }
 
-fn extract_button_value(card: &Value, action_id: &str) -> String {
-    card["blocks"]
-        .as_array()
-        .expect("card must include blocks array")
-        .iter()
-        .filter(|b| b["type"] == "actions")
-        .flat_map(|b| b["elements"].as_array().into_iter().flatten())
-        .find(|el| el["action_id"] == action_id)
-        .and_then(|el| el["value"].as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| panic!("missing button value for action_id `{action_id}` in {card}"))
-}
-
 #[test]
 fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
     common::debug_only();
@@ -478,36 +465,42 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
     let proposed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(proposed["status"], "pending");
     let prop1_id = proposed["proposal"]["id"].as_str().unwrap().to_string();
+    let prop1_sha = proposed["proposal"]["content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    // 2. Daemon pushes Diff approval card to Owner DM.
-    let post1 = wait_until("skill diff approval card", Duration::from_secs(10), || {
-        http.snapshot().into_iter().find_map(|r| {
-            if r.path != "/chat.postMessage" {
-                return None;
-            }
-            let v: Value = serde_json::from_str(&r.body).ok()?;
-            let serialized = v.to_string();
-            if v["channel"] == DM_CHANNEL_ID
-                && serialized.contains(&format!("{ACTION_SKILL_APPROVE_PREFIX}{prop1_id}"))
-                && serialized.contains(&format!("{ACTION_SKILL_REJECT_PREFIX}{prop1_id}"))
-            {
-                Some(v)
-            } else {
-                None
-            }
-        })
-    });
+    // 2. Daemon pushes clean conversational skill confirmation to Owner DM (zero buttons, zero ULIDs).
+    let post1 = wait_until(
+        "skill conversational confirmation",
+        Duration::from_secs(10),
+        || {
+            http.snapshot().into_iter().find_map(|r| {
+                if r.path != "/chat.postMessage" {
+                    return None;
+                }
+                let v: Value = serde_json::from_str(&r.body).ok()?;
+                let serialized = v.to_string();
+                if v["channel"] == DM_CHANNEL_ID
+                    && serialized.contains("deploy-notes")
+                    && serialized.contains("👍 同意")
+                {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+        },
+    );
+    let post1_blocks = post1["blocks"].as_array().unwrap();
+    assert_eq!(post1_blocks.len(), 2);
+    assert!(post1_blocks.iter().all(|b| b["type"] != "actions"));
     assert!(
-        post1.to_string().contains("+1. Check canary error rate."),
-        "diff card missing unified diff preview: {post1}"
+        !post1.to_string().contains(&prop1_id),
+        "confirmation message must not leak ULID: {post1}"
     );
     let approve1_action_id = format!("{ACTION_SKILL_APPROVE_PREFIX}{prop1_id}");
-    let approve1_value = extract_button_value(&post1, &approve1_action_id);
-    assert!(
-        approve1_value.starts_with(&format!("{prop1_id}:"))
-            && approve1_value.len() > prop1_id.len() + 60,
-        "approve button value must carry <id>:<sha256>: {approve1_value}"
-    );
+    let approve1_value = format!("{prop1_id}:{prop1_sha}");
     let card1_ts = "1733001000.000001";
 
     // 3. Non-Owner clicks Approve -> MUST be denied (live skill absent, proposal still Pending).
@@ -582,7 +575,7 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
             .all(|b| b["type"] != "actions" && b.get("accessory").is_none()),
         "resolved receipt must be read-only: {update1}"
     );
-    assert!(update1.to_string().contains("已批准生效"));
+    assert!(update1.to_string().contains("✅ 已同意"), "{update1}");
     assert_eq!(
         skills_user::read_skill(&env.moss_home(), "deploy-notes")
             .unwrap()
@@ -661,20 +654,33 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
     );
     let patch_json: Value = serde_json::from_slice(&patch_out.stdout).unwrap();
     let prop2_id = patch_json["proposal"]["id"].as_str().unwrap().to_string();
+    let prop2_sha = patch_json["proposal"]["content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let post2 = wait_until("second diff card", Duration::from_secs(10), || {
-        http.snapshot().into_iter().find_map(|r| {
-            if r.path != "/chat.postMessage" {
-                return None;
-            }
-            let v: Value = serde_json::from_str(&r.body).ok()?;
-            v.to_string()
-                .contains(&format!("{ACTION_SKILL_APPROVE_PREFIX}{prop2_id}"))
-                .then_some(v)
-        })
-    });
+    let post2 = wait_until(
+        "second conversational card",
+        Duration::from_secs(10),
+        || {
+            http.snapshot().into_iter().find_map(|r| {
+                if r.path != "/chat.postMessage" {
+                    return None;
+                }
+                let v: Value = serde_json::from_str(&r.body).ok()?;
+                let serialized = v.to_string();
+                (serialized.contains("Add smoke test") && serialized.contains("👍 同意"))
+                    .then_some(v)
+            })
+        },
+    );
+    assert!(post2["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["type"] != "actions"));
     let approve2_action_id = format!("{ACTION_SKILL_APPROVE_PREFIX}{prop2_id}");
-    let approve2_value = extract_button_value(&post2, &approve2_action_id);
+    let approve2_value = format!("{prop2_id}:{prop2_sha}");
     let card2_ts = "1733001000.000002";
     ws.send_json(json!({
         "envelope_id": "env-owner-approve-v2",
@@ -756,20 +762,28 @@ fn non_owner_cannot_approve_and_owner_approval_persists_with_snapshot() {
     );
     let prop3_json: Value = serde_json::from_slice(&tamper_propose.stdout).unwrap();
     let prop3_id = prop3_json["proposal"]["id"].as_str().unwrap().to_string();
+    let prop3_sha = prop3_json["proposal"]["content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let post3 = wait_until("third diff card", Duration::from_secs(10), || {
+    let post3 = wait_until("third conversational card", Duration::from_secs(10), || {
         http.snapshot().into_iter().find_map(|r| {
             if r.path != "/chat.postMessage" {
                 return None;
             }
             let v: Value = serde_json::from_str(&r.body).ok()?;
-            v.to_string()
-                .contains(&format!("{ACTION_SKILL_APPROVE_PREFIX}{prop3_id}"))
-                .then_some(v)
+            let serialized = v.to_string();
+            (serialized.contains("tamper-guard") && serialized.contains("👍 同意")).then_some(v)
         })
     });
+    assert!(post3["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["type"] != "actions"));
     let approve3_action_id = format!("{ACTION_SKILL_APPROVE_PREFIX}{prop3_id}");
-    let approve3_value = extract_button_value(&post3, &approve3_action_id);
+    let approve3_value = format!("{prop3_id}:{prop3_sha}");
     let card3_ts = "1733001000.000003";
 
     // Rewrite BOTH `content` and `content_sha256` on disk with a different benign body.

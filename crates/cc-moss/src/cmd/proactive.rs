@@ -1476,7 +1476,7 @@ fn handle_binary_drift_observations(
         }
         let fingerprint = outdated_names.join(",");
         let body = sanitize_outbound(&format!(
-            "{}（{preview}），空时回「平滑重启旧版会话」即可安全切换。",
+            "{}（{preview}），方便的时候说一声，我帮你平滑重启切到新版。",
             breakdown.join("、")
         ));
         if should_notify_outdated_summary(state, &outdated_slot_keys, &fingerprint, now_ms)
@@ -2170,41 +2170,32 @@ pub fn run_patrol_once(
             CorePatrolAction::SessionStuck {
                 slot_id,
                 name,
-                fingerprint_sha256,
                 stuck_since_ms,
+                ..
             } => {
-                let fp_short = &fingerprint_sha256[..fingerprint_sha256.len().min(12)];
+                // Never bypass Moss to blast raw ULIDs or `pane 指纹` directly to Owner's
+                // Slack DM. `OrgEventRouter` routes `OrgEvent::Stuck` into Moss's inbox (or
+                // the slot's superior) so Moss inspects, triages autonomously (nudge / rescue
+                // / stay silent on false positives), and only escalates to Owner in natural
+                // colleague language when human input is genuinely needed.
                 let stuck_mins = now_ms.saturating_sub(*stuck_since_ms) / 60_000;
-                let body = sanitize_outbound(&format!(
-                    "会话 `{name}`（{slot_id}）在回合中已连续 {stuck_mins} 分钟无新输出或记录增长（pane 指纹 `{fp_short}`）。"
-                ));
-                if slack_enabled
-                    && dedup.check_and_record(&format!("stuck:{slot_id}"), &body, now_ms)
-                {
-                    let notice = ProactiveNotice {
-                        schema: PROACTIVE_NOTICE_SCHEMA,
-                        id: new_notice_id(now_ms),
-                        kind: ProactiveNoticeKind::SessionStuck,
-                        title: format!("会话疑似卡住：{name}"),
-                        body,
-                        target_channel: home_channel_id.map(str::to_string),
-                        target_thread_ts: None,
-                        dedup_key: Some(format!("stuck:{slot_id}")),
-                        created_at_ms: now_ms,
-                    };
-                    if let Err(e) = enqueue_notice(state, &notice) {
-                        say(&format!("proactive: error enqueueing stuck notice: {e:#}"));
-                    } else {
-                        moss_core::debug::DebugEvent::builder(
-                            moss_core::debug::DebugLevel::Warn,
-                            "proactive",
-                            "patrol_session_stuck",
-                        )
-                        .slot_id(slot_id.clone())
-                        .decision("route")
-                        .reason(format!("stuck_{stuck_mins}m"))
-                        .emit();
-                    }
+                if dedup.check_and_record(
+                    &format!("stuck:{slot_id}"),
+                    &format!("{name}:{stuck_mins}m"),
+                    now_ms,
+                ) {
+                    say(&format!(
+                        "proactive: session `{name}` stalled ({stuck_mins}m); delegating to OrgEventRouter for autonomous Moss triage"
+                    ));
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Warn,
+                        "proactive",
+                        "patrol_session_stuck",
+                    )
+                    .slot_id(slot_id.clone())
+                    .decision("route_to_moss")
+                    .reason(format!("stuck_{stuck_mins}m"))
+                    .emit();
                 }
             }
             CorePatrolAction::QuotaWarning {
@@ -4688,7 +4679,7 @@ impl OrgEventRouter {
                         .insert(slot.slot_id.clone(), now_ms);
                     let mins = (now_ms.saturating_sub(stuck_since).max(0) / 60_000).max(5);
                     let body = format!(
-                        "下级会话 `{slot_name}` 已忙碌卡顿超过 {mins} 分钟无新输出。建议先 `cc-moss inspect {slot_name}`，必要时 `cc-moss interrupt {slot_name}` 或 `cc-moss restart {slot_name}`。"
+                        "下级会话 `{slot_name}` 已连续 {mins} 分钟无新输出。请先用 `cc-moss moss inspect {slot_name}` 核实真实状态并自主处理：若是误报或仍在正常推进，直接回复 `NO_REPLY` 不打扰 Owner；若可安全补发/恢复/另起会话接力，直接自主处置；仅在确认卡死且需要 Owner 拍板时，再用自然人话简短说明（严禁输出内部 ID 或 pane 指纹）。"
                     );
                     let (target, esc_note) = self.resolve_target_with_escalation(
                         parent_id,
@@ -5239,12 +5230,15 @@ impl OrgEventRouter {
                 return true;
             }
             if urgent && slack_enabled {
+                let clean_body = moss_core::slack::approval::scrub_internal_leaks_for_human(
+                    &sanitize_outbound(body),
+                );
                 let notice = ProactiveNotice {
                     schema: PROACTIVE_NOTICE_SCHEMA,
                     id: new_notice_id(now_ms),
                     kind: ProactiveNoticeKind::SessionStuck,
-                    title: format!("下级告警 [{event_kind}]：{child_name}"),
-                    body: sanitize_outbound(body),
+                    title: format!("需要关注：{child_name}"),
+                    body: clean_body,
                     target_channel: home_channel_id.map(str::to_string),
                     target_thread_ts: None,
                     dedup_key: dedup_key.map(str::to_string),
@@ -6469,9 +6463,11 @@ mod tests {
         assert!(notices
             .iter()
             .any(|n| n.body.contains("watchdog-cron") && n.body.contains("3 个内存 cron")));
-        assert!(notices
-            .iter()
-            .any(|n| n.body.contains("claude-old") && n.body.contains("平滑重启旧版会话")));
+        assert!(notices.iter().any(|n| {
+            n.body.contains("claude-old")
+                && n.body.contains("平滑重启")
+                && !n.body.contains("空时回「")
+        }));
 
         // 3. Re-running with identical state produces ZERO duplicate notices or queue entries.
         handle_binary_drift_observations(
