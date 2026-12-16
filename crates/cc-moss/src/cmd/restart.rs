@@ -1143,24 +1143,116 @@ pub fn wait_for_start(registry: &Registry, slot: &Slot) -> Result<bool> {
     wait_for_start_in_pane(registry, slot, None)
 }
 
+fn is_agy_command_line(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    matches!(base, "agy" | "antigravity")
+}
+
+fn is_descendant_of(
+    mut pid: u32,
+    ancestor: u32,
+    parents: &std::collections::HashMap<u32, u32>,
+) -> bool {
+    for _ in 0..32 {
+        let Some(&ppid) = parents.get(&pid) else {
+            return false;
+        };
+        if ppid == ancestor {
+            return true;
+        }
+        if ppid == 0 || ppid == pid {
+            return false;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+/// Find the live `agy`/`antigravity` process inside `expected_pane` (either the
+/// pane root process itself or a direct/indirect child spawned under a shell).
+fn find_live_agy_pid_in_pane(
+    expected_pane: Option<&moss_core::event::TmuxLoc>,
+    old_pid: Option<u32>,
+) -> Option<u32> {
+    let loc = expected_pane?;
+    let tmux = Tmux::with_socket(Socket::Path(loc.socket.clone()));
+    let (pane_pid, dead) = tmux.pane_process(&loc.pane_id)?;
+    if dead {
+        return None;
+    }
+    if Some(pane_pid) != old_pid
+        && proc::command_args(pane_pid).is_some_and(|cmd| is_agy_command_line(&cmd))
+    {
+        return Some(pane_pid);
+    }
+    // Shell-hosted pane: walk descendants of `pane_pid` to find the spawned `agy`/`antigravity`.
+    let parents = proc::parents();
+    let mut candidates: Vec<u32> = parents
+        .keys()
+        .copied()
+        .filter(|&p| {
+            Some(p) != old_pid
+                && p != pane_pid
+                && is_descendant_of(p, pane_pid, &parents)
+                && proc::command_args(p).is_some_and(|cmd| {
+                    is_agy_command_line(&cmd) && !moss_core::agent::agy::is_headless_cmdline(&cmd)
+                })
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.into_iter().next()
+}
+
+/// Find the root non-headless `agy`/`antigravity` holder of `presence/<session_id>.lock`.
+fn find_live_agy_presence_holder(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    old_pid: Option<u32>,
+) -> Option<u32> {
+    let mut pids: Vec<u32> = moss_core::agent::agy::live_presence_holders(data_dir)
+        .into_iter()
+        .filter(|(pid, cid)| cid == session_id && Some(*pid) != old_pid)
+        .map(|(pid, _)| pid)
+        .filter(|&pid| {
+            proc::command_args(pid)
+                .is_none_or(|cmd| !moss_core::agent::agy::is_headless_cmdline(&cmd))
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return None;
+    }
+    let parents = proc::parents();
+    pids.into_iter().min_by_key(|&pid| {
+        let has_parent_in_set = parents
+            .get(&pid)
+            .is_some_and(|ppid| proc::command_args(*ppid).is_some_and(|c| is_agy_command_line(&c)));
+        let is_agy = proc::command_args(pid).is_some_and(|c| is_agy_command_line(&c));
+        (has_parent_in_set, !is_agy, pid)
+    })
+}
+
 fn wait_for_start_in_pane(
     registry: &Registry,
     slot: &Slot,
     expected_pane: Option<&moss_core::event::TmuxLoc>,
 ) -> Result<bool> {
     if slot.agent == "agy" {
-        // `agy --conversation <id>` emits no `SessionStart` hook (P1 probe),
-        // but acquires an exclusive OS `flock` on `presence/<id>.lock` as soon
-        // as it opens the conversation. Confirm on that lock so `restore_started_at`
-        // clears cleanly instead of lingering until the first user prompt.
-        let Some(data_dir) = moss_core::agent::agy::data_dir() else {
-            return Ok(false);
-        };
-        if !data_dir.join("presence").is_dir() {
-            return Ok(false);
-        }
-        let lock_path = moss_core::agent::agy::presence_lock_path(&data_dir, &slot.session_id);
-        let until = Instant::now() + Duration::from_secs(3);
+        // `agy --conversation <id>` emits no `SessionStart` hook when resuming an
+        // existing conversation. Poll for the newly spawned `agy`/`antigravity` PID
+        // in the target tmux pane (or holding `presence/<id>.lock`) and rebind the
+        // slot's PID in `registry.db` immediately so `doctor`, `inspect`, and
+        // `OrgEventRouter` see the live process right away instead of the exited old PID.
+        let data_dir = moss_core::agent::agy::data_dir();
+        let lock_path = data_dir
+            .as_deref()
+            .filter(|d| d.join("presence").is_dir())
+            .map(|d| moss_core::agent::agy::presence_lock_path(d, &slot.session_id));
+        let until = Instant::now() + Duration::from_secs(6);
+        let mut observed_pane_pid: Option<u32> = None;
+        let mut pane_pid_first_seen: Option<Instant> = None;
         loop {
             let fresh = registry
                 .slots()?
@@ -1169,18 +1261,72 @@ fn wait_for_start_in_pane(
             let Some(fresh) = fresh else {
                 return Ok(false);
             };
-            let new_alive = fresh.pid.is_some_and(|pid| {
-                fresh.pid != slot.pid
+            let lock_held = lock_path
+                .as_deref()
+                .is_some_and(|p| moss_core::agent::agy::is_presence_locked(p) == Some(true));
+
+            // 1. If a hook already updated the registry to a new live PID, confirm once lock is held.
+            let hook_bound_pid = fresh.pid.filter(|&pid| {
+                Some(pid) != slot.pid
                     && proc::liveness(pid, fresh.pid_start.as_deref()) == Liveness::Alive
             });
-            if !new_alive {
-                return Ok(false);
+            if let Some(new_pid) = hook_bound_pid {
+                if lock_held || lock_path.is_none() {
+                    let _ = registry.clear_restore_started(&slot.slot_id);
+                    return Ok(true);
+                }
+                observed_pane_pid = Some(new_pid);
+                pane_pid_first_seen.get_or_insert_with(Instant::now);
             }
-            if moss_core::agent::agy::is_presence_locked(&lock_path) == Some(true) {
-                let _ = registry.clear_restore_started(&slot.slot_id);
-                return Ok(true);
+
+            // 2. Actively discover the newly respawned `agy`/`antigravity` PID from the tmux pane
+            //    or `presence/<id>.lock` holder and rebind it into `registry.db`.
+            let discovered = find_live_agy_pid_in_pane(expected_pane, slot.pid).or_else(|| {
+                if lock_held {
+                    data_dir
+                        .as_deref()
+                        .and_then(|d| find_live_agy_presence_holder(d, &slot.session_id, slot.pid))
+                } else {
+                    None
+                }
+            });
+            if let Some(new_pid) = discovered {
+                let start = proc::start_time(new_pid);
+                if proc::liveness(new_pid, start.as_deref()) == Liveness::Alive {
+                    if observed_pane_pid != Some(new_pid) {
+                        observed_pane_pid = Some(new_pid);
+                        pane_pid_first_seen = Some(Instant::now());
+                    }
+                    // Confirm immediately once presence lock is held (or after 1.5s if no presence dir).
+                    let lock_settled = lock_held
+                        || lock_path.is_none()
+                        || pane_pid_first_seen
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
+                    if lock_settled {
+                        let _ = registry.rebind_live_pid(
+                            &slot.slot_id,
+                            new_pid,
+                            start.as_deref(),
+                            now_ms(),
+                        );
+                        return Ok(true);
+                    }
+                }
             }
             if Instant::now() >= until {
+                // Best-effort rebind if we saw a live new PID right before timeout.
+                if let Some(new_pid) = observed_pane_pid {
+                    let start = proc::start_time(new_pid);
+                    if proc::liveness(new_pid, start.as_deref()) == Liveness::Alive {
+                        let _ = registry.rebind_live_pid(
+                            &slot.slot_id,
+                            new_pid,
+                            start.as_deref(),
+                            now_ms(),
+                        );
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(50));

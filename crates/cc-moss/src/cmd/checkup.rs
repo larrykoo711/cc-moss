@@ -220,7 +220,7 @@ pub fn report() -> Result<Value> {
     let open: Vec<(&Slot, Status)> = slots
         .iter()
         .filter(|s| !s.is_moss() && !s.is_archived())
-        .map(|s| (s, s.effective_status(moss_core::proc::is_alive)))
+        .map(|s| (s, crate::reconcile::slot_effective_status(s)))
         .filter(|(_, st)| *st != Status::Closed)
         .collect();
     let names = name_facts(&open.iter().map(|(s, _)| *s).collect::<Vec<_>>());

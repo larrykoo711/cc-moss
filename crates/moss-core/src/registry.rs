@@ -1458,6 +1458,30 @@ impl Registry {
         Ok(())
     }
 
+    /// Rebind an open slot to a newly observed live process (e.g. after `cc-moss restart`
+    /// resumes an `agy --conversation <id>` session that emits no `SessionStart` hook, or
+    /// when `reconcile` detects a live `presence/<id>.lock` holder for a slot whose old PID
+    /// exited). Clears `restore_started_at`, `end_reason`, `ended_at`, and `lost_reported_at`
+    /// without creating a duplicate slot or resetting user metadata.
+    pub fn rebind_live_pid(
+        &self,
+        slot_id: &str,
+        pid: u32,
+        pid_start: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE slots SET pid = ?2, pid_start = ?3, status = 'running', end_reason = NULL,
+               ended_at = NULL, restore_started_at = NULL, lost_reported_at = NULL,
+               last_active_at = MAX(last_active_at, ?4)
+             WHERE slot_id = ?1 AND status <> 'closed'",
+            params![slot_id, pid, pid_start, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     /// Record the tmux session name after cc-moss renamed it.
     pub fn set_tmux_session_name(&self, slot_id: &str, name: &str) -> Result<()> {
         let tx = self.write_tx()?;
@@ -4948,5 +4972,47 @@ mod tests {
         rw.set_stop_notify_muted("01JLEGACY00000000000000001", false)
             .unwrap();
         assert!(!rw.slots().unwrap()[0].stop_notify_muted);
+    }
+
+    #[test]
+    fn rebind_live_pid_updates_pid_and_clears_restore_and_interrupted_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("registry.db");
+        let mut reg = Registry::open(&db).unwrap();
+        let ctx = Context {
+            now_ms: 1_000,
+            pid: Some(11111),
+            pid_start: Some("old-start".into()),
+            tmux: None,
+            launch_args: None,
+            provider: None,
+        };
+        reg.apply(
+            &Event::Start {
+                source: StartSource::Startup,
+                session_id: "conv-agy-1".into(),
+                cwd: "/tmp/demo".into(),
+                title: Some("worker-alpha".into()),
+                transcript_path: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let slot = reg.slots().unwrap().pop().unwrap();
+        assert!(reg.claim_restore(&slot, 2_000).unwrap());
+        reg.record_lost_of(&slot.slot_id, Some(11111), 3_000)
+            .unwrap();
+
+        assert!(reg
+            .rebind_live_pid(&slot.slot_id, 22222, Some("new-start"), 4_000)
+            .unwrap());
+        let after = reg.slots().unwrap().pop().unwrap();
+        assert_eq!(after.pid, Some(22222));
+        assert_eq!(after.pid_start.as_deref(), Some("new-start"));
+        assert_eq!(after.status, Status::Running);
+        assert!(after.restore_started_at_ms.is_none());
+        assert!(after.ended_at_ms.is_none());
+        assert!(after.end_reason.is_none());
+        assert_eq!(after.name.as_deref(), Some("worker-alpha"));
     }
 }

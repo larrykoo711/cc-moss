@@ -834,9 +834,13 @@ fn adopt_agy_if_needed(registry: &mut Registry) -> Result<()> {
                 return false;
             }
         }
-        !known
-            .iter()
-            .any(|k| k.agent == "agy" && k.session_id == *cid && k.status == Status::Running)
+        !known.iter().any(|k| {
+            k.agent == "agy"
+                && k.session_id == *cid
+                && k.status == Status::Running
+                && k.pid
+                    .is_some_and(|p| proc::is_alive(p, k.pid_start.as_deref()))
+        })
     });
     if !needs_adoption {
         return Ok(());
@@ -893,10 +897,28 @@ fn adopt_agy_if_needed(registry: &mut Registry) -> Result<()> {
         if summary.is_some_and(|s| s.is_subagent) {
             continue;
         }
-        let already_running = known
+        let already_running_with_live_pid = known.iter().any(|k| {
+            k.agent == "agy"
+                && k.session_id == cid
+                && k.status == Status::Running
+                && k.pid
+                    .is_some_and(|p| proc::is_alive(p, k.pid_start.as_deref()))
+        });
+        if already_running_with_live_pid {
+            continue;
+        }
+        // Self-heal an existing non-closed AGY slot whose recorded PID died (e.g. after
+        // `cc-moss restart` or external `agy --conversation` resume without a `SessionStart`
+        // hook): rebind it in place to the live lock holder instead of leaving a dead PID
+        // or creating a duplicate slot.
+        if let Some(stale_slot) = known
             .iter()
-            .any(|k| k.agent == "agy" && k.session_id == cid && k.status == Status::Running);
-        if already_running {
+            .filter(|k| k.agent == "agy" && k.session_id == cid && k.status != Status::Closed)
+            .max_by_key(|k| k.last_active_at_ms)
+        {
+            let pid_start = proc::start_time(pid);
+            let _ =
+                registry.rebind_live_pid(&stale_slot.slot_id, pid, pid_start.as_deref(), now_ms());
             continue;
         }
         let tmux_loc = locate_in_panes(pid, &parents, &panes, &socket_path);
