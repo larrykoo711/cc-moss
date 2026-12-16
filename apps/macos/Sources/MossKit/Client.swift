@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// The app's only way to the session registry: the cc-moss CLI.
 public struct MossClient: Sendable {
@@ -21,27 +22,56 @@ public struct MossClient: Sendable {
     }
 
     public func snapshot() async throws -> Snapshot {
+        let signpostID = MossLog.ipcSignposter.makeSignpostID()
+        let interval = MossLog.ipcSignposter.beginInterval("cli.snapshot", id: signpostID)
+        let started = ContinuousClock.now
+        defer { MossLog.ipcSignposter.endInterval("cli.snapshot", interval) }
+
         let result: CommandResult
         do {
             result = try await runner.run(executable, ["ls", "--json"], timeout: timeout)
         } catch RunError.timedOut {
+            let elapsedMs = Self.elapsedMilliseconds(since: started)
+            MossLog.ipc.error("cli.snapshot timed out after \(elapsedMs, privacy: .public)ms")
+            if runner is ProcessRunner {
+                emitDebugEvent(component: "ui", level: "error", event: "ipc_timeout", reason: "ls", durationMs: elapsedMs)
+            }
             throw Failure.timedOut
         } catch {
+            let elapsedMs = Self.elapsedMilliseconds(since: started)
+            MossLog.ipc.error("cli.snapshot launch error after \(elapsedMs, privacy: .public)ms: \(String(describing: error), privacy: .private)")
+            if runner is ProcessRunner {
+                emitDebugEvent(component: "ui", level: "error", event: "ipc_error", reason: "ls", durationMs: elapsedMs)
+            }
             throw Failure.command("\(error)")
         }
+        let elapsedMs = Self.elapsedMilliseconds(since: started)
         guard result.status == 0 else {
             let out = String(decoding: result.stdout, as: UTF8.self)
-            throw Failure.command(
-                firstLine(result.stderr)
-                    ?? extractJSONError(from: out)
-                    ?? L.t("cc-moss exited with \(result.status)", "cc-moss 退出码 \(result.status)")
-            )
+            let message = firstLine(result.stderr)
+                ?? extractJSONError(from: out)
+                ?? L.t("cc-moss exited with \(result.status)", "cc-moss 退出码 \(result.status)")
+            MossLog.ipc.error("cli.snapshot failed status=\(result.status, privacy: .public) duration=\(elapsedMs, privacy: .public)ms message=\(message, privacy: .private)")
+            if runner is ProcessRunner {
+                emitDebugEvent(
+                    component: "ui",
+                    level: "error",
+                    event: "ipc_exit_nonzero",
+                    reason: "ls:status=\(result.status)",
+                    durationMs: elapsedMs
+                )
+            }
+            throw Failure.command(message)
+        }
+        if elapsedMs > 1500 {
+            MossLog.ipc.notice("cli.snapshot slow duration=\(elapsedMs, privacy: .public)ms")
         }
         do {
             return try Snapshot.decode(result.stdout)
         } catch SnapshotError.newerSchema(let n) {
             throw Failure.newerSchema(n)
         } catch {
+            MossLog.ipc.error("cli.snapshot unreadable payload: \(String(describing: error), privacy: .private)")
             throw Failure.unreadable("\(error)")
         }
     }
@@ -132,6 +162,13 @@ extension MossClient {
 
     /// Run a command and return its output, or its error line as a failure.
     func plain(_ args: [String], stdin: Data? = nil, timeout: Double? = nil) async throws -> String {
+        let subcommand = Self.subcommandLabel(for: args)
+        let isDebugCommand = args.first == "debug"
+        let signpostID = MossLog.ipcSignposter.makeSignpostID()
+        let interval = MossLog.ipcSignposter.beginInterval("cli.plain", id: signpostID, "\(subcommand, privacy: .public)")
+        let started = ContinuousClock.now
+        defer { MossLog.ipcSignposter.endInterval("cli.plain", interval) }
+
         let r: CommandResult
         do {
             if let stdin {
@@ -140,19 +177,58 @@ extension MossClient {
                 r = try await runner.run(executable, args, timeout: timeout ?? self.timeout)
             }
         } catch RunError.timedOut {
+            let elapsedMs = Self.elapsedMilliseconds(since: started)
+            MossLog.ipc.error("cli '\(subcommand, privacy: .public)' timed out after \(elapsedMs, privacy: .public)ms")
+            if !isDebugCommand, runner is ProcessRunner {
+                emitDebugEvent(component: "ui", level: "error", event: "ipc_timeout", reason: subcommand, durationMs: elapsedMs)
+            }
             throw Failure.timedOut
+        } catch {
+            let elapsedMs = Self.elapsedMilliseconds(since: started)
+            MossLog.ipc.error("cli '\(subcommand, privacy: .public)' launch error after \(elapsedMs, privacy: .public)ms: \(String(describing: error), privacy: .private)")
+            if !isDebugCommand, runner is ProcessRunner {
+                emitDebugEvent(component: "ui", level: "error", event: "ipc_error", reason: subcommand, durationMs: elapsedMs)
+            }
+            throw error
         }
+        let elapsedMs = Self.elapsedMilliseconds(since: started)
         let out = String(decoding: r.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard r.status == 0 else {
             let fallbackOut = firstLine(out).flatMap { ($0 == "{" || $0 == "[") ? nil : $0 }
-            throw Failure.command(
-                firstLine(r.stderr)
-                    ?? extractJSONError(from: out)
-                    ?? fallbackOut
-                    ?? "exit \(r.status)"
-            )
+            let message = firstLine(r.stderr)
+                ?? extractJSONError(from: out)
+                ?? fallbackOut
+                ?? "exit \(r.status)"
+            MossLog.ipc.error("cli '\(subcommand, privacy: .public)' failed status=\(r.status, privacy: .public) duration=\(elapsedMs, privacy: .public)ms message=\(message, privacy: .private)")
+            if !isDebugCommand, runner is ProcessRunner {
+                emitDebugEvent(
+                    component: "ui",
+                    level: "error",
+                    event: "ipc_exit_nonzero",
+                    reason: "\(subcommand):status=\(r.status)",
+                    durationMs: elapsedMs
+                )
+            }
+            throw Failure.command(message)
+        }
+        if elapsedMs > 1500 {
+            MossLog.ipc.notice("cli '\(subcommand, privacy: .public)' slow duration=\(elapsedMs, privacy: .public)ms")
         }
         return out
+    }
+
+    private static func subcommandLabel(for args: [String]) -> String {
+        let verbs = args.prefix(while: { !$0.hasPrefix("-") }).prefix(2)
+        if !verbs.isEmpty {
+            return verbs.joined(separator: " ")
+        }
+        return args.first ?? "cli"
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = start.duration(to: .now)
+        let comps = elapsed.components
+        return Int(comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000)
     }
 }
 

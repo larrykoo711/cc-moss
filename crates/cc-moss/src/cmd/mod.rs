@@ -13,6 +13,7 @@ pub mod close;
 pub mod config;
 pub mod confirm;
 pub mod daemon;
+pub mod debug;
 pub mod deliver;
 pub mod doctor;
 pub mod end;

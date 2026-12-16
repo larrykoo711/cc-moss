@@ -541,7 +541,10 @@ fn rex_backend_full_lifecycle_and_osc7501_bridge_with_stub() {
         String::from_utf8_lossy(&send_out.stderr)
     );
     let sent_log = fs::read_to_string(w.stub_dir.join("sessions/session:1/sent.log")).unwrap();
-    assert_eq!(sent_log.trim(), "hello from rex");
+    assert!(
+        sent_log.contains("[cc-moss msg #") && sent_log.trim_end().ends_with("hello from rex"),
+        "expected enveloped send payload ending with 'hello from rex', got: {sent_log:?}"
+    );
     let keys_log = fs::read_to_string(w.stub_dir.join("sessions/session:1/keys.log")).unwrap();
     assert_eq!(keys_log.trim(), "enter");
 

@@ -247,6 +247,10 @@ public enum CommandID: Equatable, Hashable, Sendable {
     case goQueue
     case goMoss
     case openSettings
+    case exportDiagnostics
+    case copyDiagnosticSummary
+    case openLogsFolder
+    case openDiagnosticsSettings
 }
 
 /// Pure, view-independent description of one command palette item.
@@ -595,6 +599,46 @@ public enum CommandRegistry {
                 shortcut: "⌘,",
                 keywords: ["settings", "preferences", "options", "设置", "偏好", "选项"],
                 help: t("Open the cc-moss Settings window.", "打开 cc-moss 设置窗口。")
+            ),
+            CommandDescriptor(
+                id: .exportDiagnostics,
+                group: .app,
+                title: t("Export Diagnostic Bundle…", "导出诊断包…"),
+                icon: "archivebox",
+                keywords: ["debug", "diagnostics", "export", "bundle", "zip", "log", "诊断", "导出", "日志", "排障"],
+                disabled: cliBlocked,
+                blocksInteraction: cliBlocked,
+                help: cliBlocked
+                    ? t("Finish installing cc-moss in Terminal first.", "先装好终端里的 cc-moss。")
+                    : t("Save a redacted ZIP of recent logs and reveal it in Finder.", "导出脱敏日志压缩包并在访达中显示。")
+            ),
+            CommandDescriptor(
+                id: .copyDiagnosticSummary,
+                group: .app,
+                title: t("Copy Diagnostic Summary", "复制诊断摘要"),
+                icon: "doc.on.clipboard",
+                keywords: ["debug", "diagnostics", "report", "summary", "copy", "诊断", "摘要", "报告", "复制"],
+                disabled: cliBlocked,
+                blocksInteraction: cliBlocked,
+                help: cliBlocked
+                    ? t("Finish installing cc-moss in Terminal first.", "先装好终端里的 cc-moss。")
+                    : t("Copy a redacted 24-hour diagnostic digest.", "复制最近 24 小时的脱敏诊断摘要。")
+            ),
+            CommandDescriptor(
+                id: .openLogsFolder,
+                group: .app,
+                title: t("Open Logs Folder", "打开日志目录"),
+                icon: "folder",
+                keywords: ["logs", "finder", "debug", "diagnostics", "日志", "目录", "访达"],
+                help: t("Reveal the local cc-moss logs folder in Finder.", "在访达中打开本地日志目录。")
+            ),
+            CommandDescriptor(
+                id: .openDiagnosticsSettings,
+                group: .app,
+                title: t("Diagnostics Settings…", "诊断设置…"),
+                icon: "stethoscope",
+                keywords: ["debug", "diagnostics", "settings", "调试", "诊断", "设置"],
+                help: t("Open Debug Mode and diagnostics settings.", "打开调试模式与诊断设置。")
             ),
         ]
     }

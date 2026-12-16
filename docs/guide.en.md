@@ -1132,6 +1132,7 @@ Mo can make a sound too, under Settings › Mo › Voice:
 | Permissions | Everything cc-moss asks macOS for, on one page: Accessibility, Full Disk Access, notifications, control of your terminal (Automation). Accessibility (dragging `cc-moss.app`) and Full Disk Access (dragging the symlink-resolved `cc-moss` CLI binary) show a drag card beneath the row so you can **drag the icon straight into System Settings**—the drag card itself carries no extra fallback button, while each permission row keeps its standard **Allow** button on the right to open System Settings directly; Full Disk Access status is unified across Welcome, Permissions, and Host Mode setup using the daemon CLI check (`host check --json`). When one is off and something uses it, a small dot shows beside the page |
 | Moss | Moss's switch and status (how long it has run, how often it restarted), Moss backend switch (Claude Code / Antigravity, restarts automatically while preserving memory), permission mode (Steward / Host), macOS Documents TCC banner (see [Moss](#moss)); Daily checkup and Daily brief (see [Checkup](#checkup)); Let Moss search conversations; and whether the daemon is running, with Start when it isn't (see [The daemon](#the-daemon)) |
 | Slack | Connection & OAuth (copy pre-filled manifest, open Slack Apps, connect/test/disconnect, Keychain locked banner), Identity & Access (`Owner`, Allow DMs, allowed member & channel ID lists), Presence & Forwarding (auto-route when away, away threshold, alert target, forward approvals), and the Remote Host Control kill switch (see [Slack local bridge](#slack-local-bridge)) |
+| Diagnostics | Debug Mode switch, auto-expiry timer, per-module tracing, one-click Export Diagnostic Bundle (`.zip`), and Copy 24h Summary (see [Debug Mode and Diagnostics](#debug-mode-and-diagnostics)) |
 | About | App and command line versions, software update, where the `cc-moss` program is, the welcome again |
 
 The search field at the top of the sidebar finds any setting.
@@ -1294,6 +1295,44 @@ cc-moss find 退款 --json
   and tells you the matches come from your conversations; the few words it finds go to the model with your
   question. Moss can't read the index itself.
 
+## Debug Mode and Diagnostics
+
+You don't need to keep debug logging on day to day. cc-moss keeps a lightweight anomaly guard running quietly in the background, and when something is hard to reproduce you can turn on Debug Mode for a bounded window—it turns itself back off automatically so logs never fill your disk.
+
+- **Where logs live:** `~/Library/Logs/cc-moss/` on macOS, and `~/.local/state/cc-moss/logs/` on Linux (readable only by you).
+- **Two size caps:**
+  - **Always-on anomaly guard** (on by default): records unexpected errors, warnings, and failure clues, capped at **5 MiB** with automatic rotation.
+  - **Debug Mode** (opt-in): captures detailed per-module traces and timelines, defaults to a **7-day TTL** (auto-off when it expires), and is capped at **50 MiB**.
+- **Automatic redaction:** secrets, tokens, Authorization headers, and URL credentials are scrubbed before anything hits disk or enters a bundle, and raw private messages are omitted by default. The local Web Console doesn't duplicate debug switches in its UI—it only forwards redacted client runtime errors and unexpected disconnects passively to the local daemon.
+
+### One-click export in the menubar app
+
+Open **Settings › Diagnostics** to toggle Debug Mode, pick modules to trace, and check disk usage. From any page in the panel, press **⌘⇧P** to open the command palette and run:
+
+- **Export Diagnostic Bundle:** creates a `.zip` archive combining recent Apple `OSLogStore` entries, the Flight Recorder log, `cc-moss doctor` output, and redacted state snapshots.
+- **Copy 24h Summary:** copies a plain-text overview of the last 24 hours of anomalies and counts straight to your clipboard.
+
+### CLI commands
+
+```sh
+cc-moss debug on [--ttl 7d] [--modules slack,courier] [--include-snippets]
+cc-moss debug status
+cc-moss debug off
+cc-moss debug tail [--component daemon] [--trace <id>] [--follow]
+cc-moss debug report [--since 24h] [--save]
+cc-moss debug bundle [--since 24h]
+cc-moss debug collect --hosts host-a,host-b [--since 24h] [--bundles]
+cc-moss debug clean [--include-bundles]
+```
+
+- `debug on` enables Debug Mode with an optional auto-expiry (`--ttl`, default `7d`) and module filter (`--modules slack,courier`). Add `--include-snippets` only when you need short redacted excerpts while reproducing an issue.
+- `debug status` and `debug off` inspect the active window or return immediately to the always-on anomaly guard.
+- `debug tail` filters structured logs by `--component` or `--trace`, with `--follow` for live streaming.
+- `debug report` prints a summary for the time window (default `24h`; add `--save` to write it to a file), and `debug bundle` builds a complete `.zip` diagnostic bundle.
+- `debug collect` gathers 24h summaries across machines over SSH (for example `--hosts host-a,host-b`), with `--bundles` to pull each host's diagnostic archive as well.
+- `debug clean` removes rotated debug logs; add `--include-bundles` to clear older `.zip` bundles too.
+- **One-off environment override:** set `CC_MOSS_DEBUG=1` (all modules) or `CC_MOSS_DEBUG=slack,courier` (specific modules) for a single command or process without changing your config.
+
 ## Privacy
 
 cc-moss runs locally and sends nothing about you anywhere. It keeps:
@@ -1303,6 +1342,7 @@ cc-moss runs locally and sends nothing about you anywhere. It keeps:
   session events, without prompts (a permission prompt's text is kept to 200 characters).
 - `~/.local/state/cc-moss/hook.log`: hook errors, capped at 1 MB.
 - `~/.local/state/cc-moss/daemon/`: the daemon's status, heartbeat, logs, non-secret Slack runtime files (`slack-status.json`, in-flight turns `slack-pending.json`, active Owner DM thread `slack-owner-dm-thread.json`, and locally cached bot avatar `bot-avatar.*`), and local Web Console auth token `web-token` (`0600`, macOS), each log capped at 1 MB.
+- `~/Library/Logs/cc-moss/` (macOS) or `~/.local/state/cc-moss/logs/` (Linux): the always-on anomaly guard (5 MiB cap) and opt-in Debug Mode logs and diagnostic bundles (50 MiB cap, 7-day default auto-off); redacted automatically before writing, with zero secrets or raw private messages (see [Debug Mode and Diagnostics](#debug-mode-and-diagnostics)).
 - `~/.local/state/cc-moss/desktop/presence.json`: local presence hint written by the menubar app (screen-locked or idle state for Slack presence routing; no keystrokes are logged).
 - `~/.local/state/cc-moss/moss/`: [Moss](#moss)'s home: its persona, roles, decisions, daily journal, memory, knowledge base, contacts, local FTS5 index `brain.db`, the session overview it
   reads, your conversation with it in `chat.jsonl` (the older part set aside past 2,000 lines), and its Todos Kanban `todos/`, scheduled jobs `cron/`, managed user skills `skills-user/`, deliverables `outbox/`, and inbound `media-inbox/` (macOS).
@@ -1436,6 +1476,7 @@ You can also change the interface language and common settings without opening t
 | `CC_MOSS_REX_BIN` | Optional path to the `rex` binary for the experimental `rex` backend (defaults to `PATH`) |
 | `REX_BLOCK`, `REX_SESSION` | Read inside Rex terminals by `hook` and `whoami` to locate the current block/session |
 | `CC_MOSS_NO_UPDATE_CHECK` | `1` turns off the daily version check, like `[update] check = false` |
+| `CC_MOSS_DEBUG` | Temporary debug logging override: `1` for all modules, or a comma-separated list such as `slack,courier` |
 | `CLAUDE_CONFIG_DIR` | Where Claude Code's `settings.json` is (default `~/.claude`) |
 | `GEMINI_CONFIG_DIR` | Where Antigravity (`agy`) keeps its config (default `~/.gemini`; hooks live at `<dir>/config/hooks.json`) |
 | `ZDOTDIR`, `STARSHIP_CONFIG`, `XDG_CONFIG_HOME` | Respected when finding `.zshrc`, the starship config and `~/.config` |

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { notify } from './notify'
 import { isDemoMode } from './api'
+import { reportClientEvent } from './telemetry'
 import type {
   MossEventKind,
   MossPulseEvent,
@@ -80,6 +81,8 @@ class MossSseClient {
   private status: MossSseStatus = isDemoMode() ? 'demo' : 'offline'
   private lastEvent: MossPulseEvent | null = null
   private lastOpenAtMs = 0
+  private hasConnected = false
+  private connectedAtMs = 0
   private sessionExpired = false
   private authExpiredNotified = false
   private authProbeGeneration = 0
@@ -199,6 +202,8 @@ class MossSseClient {
     this.closeSource()
     this.detachNetworkListeners()
     this.attempt = 0
+    this.hasConnected = false
+    this.connectedAtMs = 0
     this.sessionExpired = false
     this.authExpiredNotified = false
     if (!isDemoMode()) {
@@ -276,6 +281,10 @@ class MossSseClient {
 
   private handleIncoming(raw: string, eventType: MossSseEventType): void {
     this.attempt = 0
+    this.hasConnected = true
+    if (this.connectedAtMs === 0) {
+      this.connectedAtMs = Date.now()
+    }
     this.clearReconnectTimer()
     this.setStatus('connected')
 
@@ -313,6 +322,8 @@ class MossSseClient {
     es.onopen = () => {
       if (this.source !== es) return
       this.attempt = 0
+      this.hasConnected = true
+      this.connectedAtMs = Date.now()
       this.sessionExpired = false
       this.authExpiredNotified = false
       this.clearReconnectTimer()
@@ -349,12 +360,13 @@ class MossSseClient {
 
     es.onerror = () => {
       if (this.source !== es) return
+      const wasConnected = this.status === 'connected'
       this.closeSource()
-      void this.probeSessionOrReconnect()
+      void this.probeSessionOrReconnect(wasConnected)
     }
   }
 
-  private async probeSessionOrReconnect(): Promise<void> {
+  private async probeSessionOrReconnect(wasConnected = false): Promise<void> {
     if (this.holders <= 0 || isDemoMode()) return
     if (isBrowserOffline()) {
       this.setStatus('offline')
@@ -411,10 +423,10 @@ class MossSseClient {
       }
     }
 
-    this.scheduleReconnect()
+    this.scheduleReconnect(wasConnected)
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(wasConnected = false): void {
     if (this.holders <= 0 || isDemoMode() || this.sessionExpired) return
     if (typeof window === 'undefined') return
 
@@ -425,6 +437,25 @@ class MossSseClient {
     const delayMs = Math.max(250, Math.round(baseDelayMs * jitterFactor))
     const nextAttempt = this.attempt + 1
     this.attempt = nextAttempt
+
+    if (!isBrowserOffline() && (wasConnected || nextAttempt >= 2)) {
+      const connectedDurationMs =
+        wasConnected && this.connectedAtMs > 0 ? Math.max(0, Date.now() - this.connectedAtMs) : undefined
+      this.connectedAtMs = 0
+      reportClientEvent({
+        level: 'warn',
+        event: 'sse_disconnected',
+        reason: wasConnected ? 'SSE stream dropped unexpectedly' : 'SSE repeated reconnect backoff',
+        ...(connectedDurationMs !== undefined ? { duration_ms: connectedDurationMs } : {}),
+        data: {
+          attempt: nextAttempt,
+          next_delay_ms: delayMs,
+          had_connected: this.hasConnected,
+        },
+      })
+    } else if (wasConnected) {
+      this.connectedAtMs = 0
+    }
 
     if (isBrowserOffline() || nextAttempt > SSE_BACKOFF_DELAYS_MS.length) {
       this.setStatus('offline')

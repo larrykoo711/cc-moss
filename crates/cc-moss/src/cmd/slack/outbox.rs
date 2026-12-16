@@ -1368,6 +1368,17 @@ pub(super) fn record_outbox_settlement(
     canvas_id: Option<String>,
     error: Option<&str>,
 ) {
+    if let Some(err) = error {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Error,
+            "slack",
+            "outbox_delivery_failed",
+        )
+        .trace_id(id)
+        .decision("fail")
+        .reason(err)
+        .emit();
+    }
     let res = OutboxResult {
         schema: files::OUTBOX_SCHEMA,
         id: id.to_string(),

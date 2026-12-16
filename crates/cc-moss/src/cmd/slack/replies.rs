@@ -131,8 +131,21 @@ pub(super) fn post_rendered_reply_chunk(
         thread_ts: thread_ts.map(str::to_string),
         blocks: Some(msg.blocks),
     };
+    let started = Instant::now();
     match api.chat_post_message(bot_token, &req) {
-        Ok(_) => {}
+        Ok(_) => {
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "slack") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Debug,
+                    "slack",
+                    "post_message",
+                )
+                .decision("deliver")
+                .duration_ms(started.elapsed().as_millis() as u64)
+                .data(serde_json::json!({ "channel": channel }))
+                .emit();
+            }
+        }
         Err(SlackApiError::SlackErrorCode(ref code))
             if matches!(code.as_str(), "invalid_blocks" | "msg_too_long") =>
         {
@@ -151,10 +164,39 @@ pub(super) fn post_rendered_reply_chunk(
                     paths,
                     &format!("failed to post Moss legacy fallback reply: {e}"),
                 );
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Error,
+                    "slack",
+                    "post_message_failed",
+                )
+                .decision("fail")
+                .reason(format!("fallback_failed: {e}"))
+                .duration_ms(started.elapsed().as_millis() as u64)
+                .emit();
+            } else if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "slack")
+            {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Debug,
+                    "slack",
+                    "post_message",
+                )
+                .decision("deliver")
+                .reason(format!("legacy_fallback:{code}"))
+                .duration_ms(started.elapsed().as_millis() as u64)
+                .emit();
             }
         }
         Err(e) => {
             log_daemon(paths, &format!("failed to post Moss reply: {e}"));
+            moss_core::debug::DebugEvent::builder(
+                moss_core::debug::DebugLevel::Error,
+                "slack",
+                "post_message_failed",
+            )
+            .decision("fail")
+            .reason(e.to_string())
+            .duration_ms(started.elapsed().as_millis() as u64)
+            .emit();
         }
     }
 }
@@ -328,12 +370,37 @@ pub(super) fn flush_moss_replies_with_context(
             let raw_text = directives.text.as_str();
             let allowed_targets = [target.chat_key.clone()];
             let verdict = if reply.silent || proactive::is_heartbeat_ok_or_silent(raw_text) {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "slack") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "slack",
+                        "reply_suppressed",
+                    )
+                    .trace_id(msg_id.clone())
+                    .decision("skip")
+                    .reason("no_reply_or_silent")
+                    .emit();
+                }
                 OutboundVerdict::Muted
             } else {
                 match routing::evaluate_outbound_gate(target.origin, raw_text, &allowed_targets) {
                     OutboundVerdict::Deliver { ref text, .. }
                         if proactive::is_heartbeat_ok_or_silent(text) =>
                     {
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Info,
+                            "slack",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Info,
+                                "slack",
+                                "reply_suppressed",
+                            )
+                            .trace_id(msg_id.clone())
+                            .decision("skip")
+                            .reason("no_reply_or_silent")
+                            .emit();
+                        }
                         OutboundVerdict::Muted
                     }
                     other => other,

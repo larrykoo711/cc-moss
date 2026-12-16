@@ -371,6 +371,19 @@ pub(super) fn run_bridge(
                             paths,
                             &format!("connected to {} (@{})", auth.team, auth.user),
                         );
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Info,
+                            "slack",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Info,
+                                "slack",
+                                "socket_connected",
+                            )
+                            .decision("allow")
+                            .data(serde_json::json!({ "team_id": team_id }))
+                            .emit();
+                        }
                         let initial_brain = moss_core::brain::Brain::open(&brain_home).ok();
                         let (users_synced, channels_synced) = st.context_cache.sync_initial(
                             api,
@@ -637,6 +650,13 @@ pub(super) fn run_bridge(
             Ok(SessionExit::Disconnect(reason)) => {
                 let clean = socket::strip_ws_query_strings(&reason);
                 log_daemon(paths, &format!("socket disconnect requested: {clean}"));
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "slack",
+                    "socket_disconnect",
+                )
+                .reason(clean.clone())
+                .emit();
                 if reason == "link_disabled" {
                     clear_all_active_indicators(
                         paths,
@@ -656,6 +676,14 @@ pub(super) fn run_bridge(
             }
             Ok(SessionExit::WatchdogTimeout) => {
                 log_daemon(paths, "socket idle watchdog timed out (120s); reconnecting");
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "slack",
+                    "socket_idle_watchdog_timeout",
+                )
+                .decision("retry")
+                .reason("idle_120s")
+                .emit();
                 persist_pending_replies(state, &st.pending_replies);
                 update_bridge_disconnected(state, None);
                 sleep_interruptible(stop, BACKOFF_MIN);
@@ -667,6 +695,14 @@ pub(super) fn run_bridge(
                 persist_pending_replies(state, &st.pending_replies);
                 let clean = socket::strip_ws_query_strings(&reason);
                 log_daemon(paths, &format!("socket closed: {clean}"));
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "slack",
+                    "socket_closed",
+                )
+                .decision("retry")
+                .reason(clean.clone())
+                .emit();
                 update_bridge_error(state, &clean);
                 sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);
@@ -674,6 +710,14 @@ pub(super) fn run_bridge(
             Err(err) => {
                 let clean = socket::strip_ws_query_strings(&err);
                 log_daemon(paths, &format!("socket connect error: {clean}"));
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Error,
+                    "slack",
+                    "socket_connect_error",
+                )
+                .decision("fail")
+                .reason(clean.clone())
+                .emit();
                 update_bridge_error(state, &clean);
                 sleep_interruptible(stop, jittered_backoff(backoff));
                 backoff = socket::next_backoff(backoff);

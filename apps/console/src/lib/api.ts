@@ -1,3 +1,4 @@
+import { isTelemetryEndpoint, reportClientEvent, sanitizeErrorReason } from './telemetry'
 import type {
   AgentDispatchAck,
   AuditBoardResponse,
@@ -135,6 +136,14 @@ async function ensureCsrfToken(): Promise<string> {
   return session.csrf_token
 }
 
+function stripQuery(path: string): string {
+  return path.split('?')[0] ?? path
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError')
+}
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -146,6 +155,7 @@ async function requestJson<T>(
 ): Promise<T> {
   const method = options.method ?? 'GET'
   const isMutation = method !== 'GET'
+  const startedAt = Date.now()
   const headers: Record<string, string> = {
     Accept: 'application/json',
   }
@@ -161,13 +171,32 @@ async function requestJson<T>(
     }
   }
 
-  const res = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    signal: options.signal,
-  })
+  let res: Response
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
+    })
+  } catch (err) {
+    if (!options.signal?.aborted && !isAbortError(err) && !isTelemetryEndpoint(path)) {
+      const cleanPath = stripQuery(path)
+      reportClientEvent({
+        level: 'error',
+        event: 'api_request_failed',
+        reason: `${method} ${cleanPath}: ${sanitizeErrorReason(err, 'network_error')}`,
+        duration_ms: Date.now() - startedAt,
+        data: {
+          method,
+          path: cleanPath,
+          kind: 'network',
+        },
+      })
+    }
+    throw err
+  }
 
   if (!res.ok) {
     const apiErr = await parseErrorResponse(res)
@@ -183,6 +212,21 @@ async function requestJson<T>(
       if (refreshed.csrf_token && !options.signal?.aborted) {
         return requestJson<T>(path, { ...options, _csrfRetried: true })
       }
+    }
+    if (apiErr.status >= 500 && !options.signal?.aborted && !isTelemetryEndpoint(path)) {
+      const cleanPath = stripQuery(path)
+      reportClientEvent({
+        level: 'error',
+        event: 'api_request_failed',
+        reason: `${method} ${cleanPath} (${apiErr.status}): ${sanitizeErrorReason(apiErr.message, 'server_error')}`,
+        duration_ms: Date.now() - startedAt,
+        data: {
+          method,
+          path: cleanPath,
+          status: apiErr.status,
+          ...(apiErr.code ? { code: apiErr.code } : {}),
+        },
+      })
     }
     throw apiErr
   }

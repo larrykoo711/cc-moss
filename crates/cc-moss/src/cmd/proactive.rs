@@ -1482,6 +1482,14 @@ fn handle_binary_drift_observations(
         if should_notify_outdated_summary(state, &outdated_slot_keys, &fingerprint, now_ms)
             && dedup.check_and_record("binary-outdated-summary", &fingerprint, now_ms)
         {
+            moss_core::debug::DebugEvent::builder(
+                moss_core::debug::DebugLevel::Warn,
+                "proactive",
+                "runtime_outdated_detected",
+            )
+            .decision("route")
+            .reason(format!("outdated_total={outdated_total}"))
+            .emit();
             let notice = ProactiveNotice {
                 schema: PROACTIVE_NOTICE_SCHEMA,
                 id: new_notice_id(now_ms),
@@ -1899,6 +1907,17 @@ fn should_notify_outdated_summary(
                     .iter()
                     .all(|k| current.outdated_notified_slots.iter().any(|prev| prev == k));
             if is_subset {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "proactive")
+                {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Debug,
+                        "proactive",
+                        "runtime_outdated_subset_skipped",
+                    )
+                    .decision("skip")
+                    .reason("subset_already_notified")
+                    .emit();
+                }
                 return false;
             }
         } else if !current.outdated_summary_fingerprint.is_empty() {
@@ -2175,6 +2194,16 @@ pub fn run_patrol_once(
                     };
                     if let Err(e) = enqueue_notice(state, &notice) {
                         say(&format!("proactive: error enqueueing stuck notice: {e:#}"));
+                    } else {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Warn,
+                            "proactive",
+                            "patrol_session_stuck",
+                        )
+                        .slot_id(slot_id.clone())
+                        .decision("route")
+                        .reason(format!("stuck_{stuck_mins}m"))
+                        .emit();
                     }
                 }
             }
@@ -2218,6 +2247,20 @@ pub fn run_patrol_once(
             } => match archive_slot_offline(state, slot_id, now_ms) {
                 Ok(true) => {
                     let _ = GrantStore::revoke_all_for_slot(state, slot_id);
+                    if moss_core::debug::should_record(
+                        moss_core::debug::DebugLevel::Info,
+                        "proactive",
+                    ) {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Info,
+                            "proactive",
+                            "patrol_auto_archive",
+                        )
+                        .slot_id(slot_id.clone())
+                        .decision("allow")
+                        .reason(format!("idle_{idle_secs}s"))
+                        .emit();
+                    }
                     say(&format!(
                             "proactive: archived idle session {name} ({slot_id}) offline after {idle_secs}s (working directory preserved)"
                         ));
@@ -3057,6 +3100,20 @@ fn execute_cron_job(
                 match slot_inbox::enqueue(state, msg) {
                     Ok(_) => {
                         report.agent_turns_enqueued += 1;
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Info,
+                            "cron",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Info,
+                                "cron",
+                                "cron_fired",
+                            )
+                            .slot_id(slot_id.clone())
+                            .decision("route")
+                            .reason(job.name.clone())
+                            .emit();
+                        }
                         say(&format!(
                             "proactive: enqueued session cron `{}` -> slot `{}`",
                             job.name, slot_id
@@ -3097,6 +3154,19 @@ fn execute_cron_job(
                 match inbox::put(moss_home, &msg) {
                     Ok(_) => {
                         report.agent_turns_enqueued += 1;
+                        if moss_core::debug::should_record(
+                            moss_core::debug::DebugLevel::Info,
+                            "cron",
+                        ) {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Info,
+                                "cron",
+                                "cron_fired",
+                            )
+                            .decision("route")
+                            .reason(job.name.clone())
+                            .emit();
+                        }
                         say(&format!("proactive: enqueued isolated cron `{}`", job.name));
                     }
                     Err(e) => {
@@ -4835,6 +4905,15 @@ impl OrgEventRouter {
                         if band > usage.tier_notified {
                             usage.tier_notified = band;
                             let _ = registry.set_context_usage(&slot.slot_id, &usage);
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Warn,
+                                "org",
+                                "context_pressure_tier",
+                            )
+                            .slot_id(slot.slot_id.clone())
+                            .decision(if band >= 85 { "escalate" } else { "route" })
+                            .reason(format!("band_{band}_pct_{}", usage.pct))
+                            .emit();
                             let task_hint = slot
                                 .notes
                                 .goal
@@ -4929,6 +5008,24 @@ impl OrgEventRouter {
                                     },
                                 );
                             } else {
+                                if moss_core::debug::should_record(
+                                    moss_core::debug::DebugLevel::Debug,
+                                    "org",
+                                ) {
+                                    moss_core::debug::DebugEvent::builder(
+                                        moss_core::debug::DebugLevel::Debug,
+                                        "org",
+                                        "org_stop_suppressed",
+                                    )
+                                    .slot_id(slot.slot_id.clone())
+                                    .decision("skip")
+                                    .reason(if already_handled_by_moss_delegation {
+                                        "handled_by_delegation"
+                                    } else {
+                                        "short_turn_non_substantive"
+                                    })
+                                    .emit();
+                                }
                                 self.last_handled_stop_ms
                                     .insert(slot.slot_id.clone(), stop_ms);
                             }
@@ -4957,6 +5054,17 @@ impl OrgEventRouter {
                 .get(sid.as_str())
                 .is_some_and(|s| s.stop_notify_muted || s.busy)
             {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "org") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Debug,
+                        "org",
+                        "org_stop_suppressed",
+                    )
+                    .slot_id(sid.clone())
+                    .decision("skip")
+                    .reason("muted_or_busy")
+                    .emit();
+                }
                 continue;
             }
             let excerpt = latest_session_excerpt(state, &sid)
@@ -5114,6 +5222,17 @@ impl OrgEventRouter {
                 }
             }
             if inbox::put(&moss_home, &msg).is_ok() {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "org") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "org",
+                        "org_event_routed",
+                    )
+                    .slot_id(child_slot_id)
+                    .decision(if urgent { "escalate" } else { "route" })
+                    .reason(event_kind)
+                    .emit();
+                }
                 say(&format!(
                     "org-router: routed {event_kind} from `{child_name}` -> Moss inbox (urgent={urgent})"
                 ));
@@ -5157,6 +5276,17 @@ impl OrgEventRouter {
         }
         match slot_inbox::enqueue(state, msg) {
             Ok(_) => {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "org") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "org",
+                        "org_event_routed",
+                    )
+                    .slot_id(child_slot_id)
+                    .decision("route")
+                    .reason(event_kind)
+                    .emit();
+                }
                 say(&format!(
                     "org-router: routed {event_kind} from `{child_name}` -> superior `{target}` (urgent={urgent})"
                 ));
@@ -5457,6 +5587,17 @@ pub fn cmd_cron_propose(
                 "message": format!("Host 模式自动放行一次性定时复查 `{}`（{}）", job.name, job.id),
             });
             let _ = append_audit(&audit_path(state), &audit_line.to_string());
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "cron") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Info,
+                    "cron",
+                    "cron_propose_auto_allowed",
+                )
+                .trace_id(job.id.clone())
+                .decision("allow")
+                .reason(job.name.clone())
+                .emit();
+            }
             return Ok(CronProposeOutcome::AutoAllowed { job });
         }
     }
@@ -5481,6 +5622,17 @@ pub fn cmd_cron_propose(
             created_job_id: None,
         },
     )?;
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "cron") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Info,
+            "cron",
+            "cron_propose_pending_approval",
+        )
+        .trace_id(proposal.id.clone())
+        .decision("defer")
+        .reason(proposal.name.clone())
+        .emit();
+    }
     Ok(CronProposeOutcome::PendingApproval { proposal })
 }
 

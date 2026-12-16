@@ -34,7 +34,7 @@ struct SettingsView: View {
     /// The sections, in the sidebar's order. Everyday things first, one
     /// subject per page; About stands apart at the bottom of the list.
     enum Tab: String, CaseIterable, Hashable {
-        case general, shortcuts, menuBar, mo, notifications, permissions, moss, slack, about
+        case general, shortcuts, menuBar, mo, notifications, permissions, moss, slack, diagnostics, about
 
         var title: String {
             switch self {
@@ -46,6 +46,7 @@ struct SettingsView: View {
             case .permissions: L.t("Permissions", "权限")
             case .moss: "Moss"
             case .slack: "Slack"
+            case .diagnostics: L.t("Diagnostics", "诊断")
             case .about: L.t("About", "关于")
             }
         }
@@ -60,12 +61,13 @@ struct SettingsView: View {
             case .permissions: Icons.permissions
             case .moss: "server.rack"
             case .slack: "bubble.left.and.bubble.right"
+            case .diagnostics: "stethoscope"
             case .about: "infinity"
             }
         }
 
         /// A little room above this one in the sidebar: it starts a group.
-        var startsGroup: Bool { self == .about }
+        var startsGroup: Bool { self == .diagnostics }
 
         /// Words that find this section from the search field.
         var keywords: [String] {
@@ -86,6 +88,8 @@ struct SettingsView: View {
             case .slack: [title, "Slack", "Bot", "OAuth", "Socket Mode", "Owner", "DM",
                           L.t("slack bot oauth socket mode owner direct message dm channel home channel daily brief quiet hours overnight do not disturb allowlist whitelist presence away forward approval remote host keychain files documents attachments reinstall skill skills habits safety check confirmation",
                               "Slack Bot OAuth Socket Mode Owner 私信 DM 频道 汇报频道 专属频道 日报 安静时段 夜间 静默 勿扰 白名单 成员 在场 离开 自动转推 代答 远程 主人模式 钥匙串 文件权限 文件 文档 附件 重装 技能审批 技能 习惯 安全确认 待批")]
+            case .diagnostics: [title, "debug", "diagnostics", "log", "logs", "export", "report", "bundle", "console", "crash", "trace", "improve", "feedback", "flight recorder",
+                                "调试", "诊断", "日志", "导出", "报告", "排障", "控制台", "改进", "崩溃", "异常"]
             case .about: [title, "cc-moss", "GitHub", L.t("version update license command line program path", "版本 更新 许可 命令行 程序 位置 路径")]
             }
         }
@@ -145,6 +149,7 @@ struct SettingsView: View {
                         case .permissions: PermissionsSettings(model: model)
                         case .moss: MossSettings(model: model, demo: daemonDemo, mossDemo: mossDemo)
                         case .slack: SlackSettingsView(model: model, demo: slackDemo)
+                        case .diagnostics: DiagnosticsSettings(model: model)
                         case .about: AboutSettings(model: model)
                         }
                     }

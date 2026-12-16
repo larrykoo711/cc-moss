@@ -168,13 +168,18 @@ pub fn run(fix: bool) -> Result<bool> {
     Ok(broken == 0)
 }
 
-/// `cc-moss doctor --json`: structured health checks (schema 1), including
-/// Antigravity (`agy`) binary and `~/.gemini/config/hooks.json` status.
-pub fn run_json() -> Result<bool> {
+/// Collect structured `doctor --json` health check snapshot without printing.
+/// Returns `(ok, issues, payload)`.
+pub fn collect_json_snapshot() -> Result<(bool, Vec<String>, serde_json::Value)> {
     let mux_probe = probe_multiplexer();
     let runtime_bins = super::runtime_binaries::scan_all();
     let checks = checks(&mux_probe, &runtime_bins)?;
     let broken = checks.iter().filter(|c| c.mark == Mark::Fail).count();
+    let issues: Vec<String> = checks
+        .iter()
+        .filter(|c| matches!(c.mark, Mark::Fail | Mark::Warn))
+        .map(|c| format!("[{}] {}: {}", c.mark.as_str(), c.what, c.detail))
+        .collect();
     let agy_bin = super::launch::agy_bin().ok();
     let agy_hooks_json = if agy_bin.is_some()
         || moss_core::agy_hooks_json::hooks_path().is_some_and(|p| p.exists())
@@ -229,33 +234,38 @@ pub fn run_json() -> Result<bool> {
     let tcc_documents_access = moss_core::moss::tcc::probe_current_home();
     let sandbox = moss_core::sandbox::detect();
     let toolkit_targets = skills::status_for(setup::SetupAgent::All).unwrap_or_default();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "schema": 1,
-            "ok": broken == 0,
-            "checks": check_rows,
-            "tcc_documents_access": tcc_documents_access,
-            "runtime_binaries": runtime_bins,
-            "sandbox": sandbox,
-            "multiplexer": {
-                "backend": mux_probe.backend.as_str(),
-                "rex_installed": mux_probe.rex_installed,
-                "rex_version": mux_probe.rex_version,
-            },
-            "agy": {
-                "installed": agy_bin.is_some(),
-                "binary": agy_bin,
-                "hooks": agy_hooks_json,
-            },
-            "toolkit_skill": {
-                "name": skills::SKILL_NAME,
-                "expected_version": env!("CARGO_PKG_VERSION"),
-                "targets": toolkit_targets,
-            },
-        }))?
-    );
-    Ok(broken == 0)
+    let payload = serde_json::json!({
+        "schema": 1,
+        "ok": broken == 0,
+        "checks": check_rows,
+        "tcc_documents_access": tcc_documents_access,
+        "runtime_binaries": runtime_bins,
+        "sandbox": sandbox,
+        "multiplexer": {
+            "backend": mux_probe.backend.as_str(),
+            "rex_installed": mux_probe.rex_installed,
+            "rex_version": mux_probe.rex_version,
+        },
+        "agy": {
+            "installed": agy_bin.is_some(),
+            "binary": agy_bin,
+            "hooks": agy_hooks_json,
+        },
+        "toolkit_skill": {
+            "name": skills::SKILL_NAME,
+            "expected_version": env!("CARGO_PKG_VERSION"),
+            "targets": toolkit_targets,
+        },
+    });
+    Ok((broken == 0, issues, payload))
+}
+
+/// `cc-moss doctor --json`: structured health checks (schema 1), including
+/// Antigravity (`agy`) binary and `~/.gemini/config/hooks.json` status.
+pub fn run_json() -> Result<bool> {
+    let (ok, _issues, payload) = collect_json_snapshot()?;
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(ok)
 }
 
 /// Optional Antigravity CLI (`agy`) binary and `~/.gemini/config/hooks.json`

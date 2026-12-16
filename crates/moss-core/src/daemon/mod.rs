@@ -19,8 +19,15 @@ pub const LABEL: &str = "io.github.larrykoo711.cc-moss.daemon";
 /// How often the daemon refreshes its heartbeat.
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
-/// Logs are started afresh past this size, as `hook.log` is.
+/// Logs are rotated to `<name>.1` past this size, preserving one prior generation.
 pub const LOG_MAX_BYTES: u64 = 1 << 20;
+
+/// Path of the single rotated backup generation for `path` (e.g. `daemon.log` -> `daemon.log.1`).
+pub fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
 
 /// The daemon's files, all under `<state>/daemon/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,24 +60,37 @@ impl Paths {
     }
 }
 
-/// Append one line to `path` in a single write, starting the file afresh
-/// once it is past [`LOG_MAX_BYTES`].
+/// Append one line to `path` in a single write, rotating `path` to `<name>.1`
+/// once it is past [`LOG_MAX_BYTES`] so the previous generation is preserved.
 pub fn append_log(path: &Path, line: &str) -> std::io::Result<()> {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
-        // Another writer may have started it afresh a moment ago.
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        let backup = rotated_log_path(path);
+        match std::fs::rename(path, &backup) {
+            Ok(()) => {
+                crate::store_dir::make_private(&backup, 0o600);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Another writer already rotated it a moment ago.
+            }
+            Err(_) => {
+                // Fall back to removing only if rename cannot succeed.
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
         }
     }
     let mut text = line.trim_end_matches('\n').to_string();
     text.push('\n');
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(path)?
-        .write_all(text.as_bytes())
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    crate::store_dir::make_private(path, 0o600);
+    Ok(())
 }
 
 /// Empty a file someone else holds open for appending (launchd's output
@@ -102,13 +122,36 @@ mod tests {
 
     #[test]
     fn log_starts_afresh_past_the_limit() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("daemon.log");
-        std::fs::write(&log, vec![b'x'; LOG_MAX_BYTES as usize + 1]).unwrap();
+        let backup = rotated_log_path(&log);
+        assert_eq!(backup, dir.path().join("daemon.log.1"));
+
+        let gen1 = vec![b'x'; LOG_MAX_BYTES as usize + 1];
+        std::fs::write(&log, &gen1).unwrap();
         append_log(&log, "fresh").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "fresh\n");
+        assert_eq!(std::fs::read(&backup).unwrap(), gen1);
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o077,
+            0
+        );
+
         append_log(&log, "again\n").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "fresh\nagain\n");
+
+        // Second rotation atomically replaces `.1` with the newer generation.
+        let gen2 = vec![b'y'; LOG_MAX_BYTES as usize + 2];
+        std::fs::write(&log, &gen2).unwrap();
+        append_log(&log, "gen3").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "gen3\n");
+        assert_eq!(std::fs::read(&backup).unwrap(), gen2);
     }
 
     #[test]

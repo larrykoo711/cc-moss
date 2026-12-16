@@ -1,5 +1,6 @@
 import { RiErrorWarningLine, RiRefreshLine, RiRestartLine } from '@remixicon/react'
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { reportClientEvent, sanitizeErrorReason } from '../lib/telemetry'
 
 export interface ErrorBoundaryProps {
   children: ReactNode
@@ -34,6 +35,22 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (import.meta.env.DEV) {
       console.error('[ErrorBoundary]', error, info.componentStack)
     }
+    const componentStack = info.componentStack
+      ?.split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(' > ')
+    reportClientEvent({
+      level: 'error',
+      event: 'react_error_boundary',
+      reason: sanitizeErrorReason(error, 'react_render_error'),
+      data: {
+        error_name: error.name || 'Error',
+        ...(componentStack ? { component_stack: componentStack } : {}),
+        ...(this.props.compact ? { compact: true } : {}),
+      },
+    })
   }
 
   componentDidUpdate(prevProps: Readonly<ErrorBoundaryProps>): void {

@@ -19,6 +19,7 @@ struct SettingsTabCache {
     var mossSearchOn: Bool?
     var mossCheckupOn: Bool?
     var mossBriefOn: Bool?
+    var debugStatus: DebugStatus?
 }
 
 /// What the panel shows, refreshed from `cc-moss ls --json`.
@@ -1011,6 +1012,82 @@ final class AppModel {
     func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // MARK: - Diagnostics
+
+    /// Canonical local logs directory (`~/Library/Logs/cc-moss/`).
+    var defaultLogsDirectoryURL: URL {
+        if let cached = settingsCache.debugStatus?.logDirectoryURL {
+            return cached
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/cc-moss", isDirectory: true)
+    }
+
+    /// Exports recent macOS App `OSLogStore` entries to a private temp file, builds a
+    /// redacted diagnostic bundle via `cc-moss debug bundle`, cleans up the temp file,
+    /// and reveals the resulting archive in Finder.
+    func exportDiagnosticsBundle(since: String = "24h") async -> Result<DebugBundleResult, Error> {
+        guard let client else {
+            return .failure(MossClient.Failure.command(L.t("cc-moss not found", "没找到 cc-moss")))
+        }
+        let tempLogURL = await Task.detached(priority: .utility) {
+            OSLogCollector.writeRecentLogsToTempFile(windowSeconds: 7200)
+        }.value
+        defer {
+            if let tempLogURL {
+                try? FileManager.default.removeItem(at: tempLogURL)
+            }
+        }
+        do {
+            let result = try await client.exportDebugBundle(since: since, oslogPath: tempLogURL?.path)
+            MossLog.settings.info(
+                "exported diagnostic bundle \(result.filename, privacy: .public) bytes=\(result.bytes, privacy: .public) oslog=\(result.oslogIncluded, privacy: .public)"
+            )
+            NSWorkspace.shared.activateFileViewerSelecting([result.fileURL])
+            if let updated = try? await client.debugStatus() {
+                settingsCache.debugStatus = updated
+            }
+            return .success(result)
+        } catch {
+            MossLog.settings.error("failed to export diagnostic bundle: \(String(describing: error), privacy: .private)")
+            return .failure(error)
+        }
+    }
+
+    /// Generates a redacted 24-hour Markdown diagnostic summary and copies it to the clipboard.
+    func copyDiagnosticsSummary(since: String = "24h") async -> Result<String, Error> {
+        guard let client else {
+            return .failure(MossClient.Failure.command(L.t("cc-moss not found", "没找到 cc-moss")))
+        }
+        do {
+            let report = try await client.debugReport(since: since)
+            copy(report.markdown)
+            MossLog.settings.info("copied diagnostic summary (\(report.markdown.utf8.count, privacy: .public) bytes)")
+            return .success(report.markdown)
+        } catch {
+            MossLog.settings.error("failed to generate diagnostic summary: \(String(describing: error), privacy: .private)")
+            return .failure(error)
+        }
+    }
+
+    /// Ensures the local cc-moss logs folder exists and reveals it in Finder.
+    func openLogsFolder() {
+        let url = defaultLogsDirectoryURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Launches macOS Console.app for inspecting live unified logs.
+    func openConsoleApp() {
+        let consoleURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Console")
+            ?? URL(fileURLWithPath: "/System/Applications/Utilities/Console.app")
+        NSWorkspace.shared.openApplication(at: consoleURL, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error {
+                MossLog.settings.error("failed to open Console.app: \(error.localizedDescription, privacy: .private)")
+            }
+        }
     }
 }
 

@@ -430,3 +430,147 @@ pub fn handle_runtime_dispatch_upgrade(ctx: &WebContext, body: &[u8]) -> WebResp
         }),
     )
 }
+
+const MAX_CLIENT_DEBUG_EVENT_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ClientDebugEventPayload {
+    #[serde(default)]
+    level: Option<String>,
+    event: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+/// `POST /api/v1/debug/client-event` — passive Web Console client telemetry into Flight Recorder.
+/// Protected by auth + Origin/Sec-Fetch-Site + CSRF in `web/mod.rs`.
+pub fn handle_debug_client_event(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    if body.len() > MAX_CLIENT_DEBUG_EVENT_BYTES {
+        return ctx.json_error(
+            413,
+            "payload_too_large",
+            "Client debug event payload exceeds 4 KiB limit",
+        );
+    }
+    let payload: ClientDebugEventPayload = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => {
+            return ctx.json_error(
+                400,
+                "invalid_json",
+                &format!("Invalid client debug event JSON: {e}"),
+            );
+        }
+    };
+    let event_name = payload.event.trim();
+    if event_name.is_empty() {
+        return ctx.json_error(400, "missing_event", "Field `event` is required");
+    }
+
+    let level = payload
+        .level
+        .as_deref()
+        .and_then(moss_core::debug::DebugLevel::parse)
+        .unwrap_or(moss_core::debug::DebugLevel::Error);
+
+    let data = match (payload.data, payload.route.filter(|r| !r.trim().is_empty())) {
+        (Some(Value::Object(mut map)), Some(route)) => {
+            map.entry("route".to_string()).or_insert(json!(route));
+            Some(Value::Object(map))
+        }
+        (Some(other), Some(route)) => Some(json!({ "route": route, "detail": other })),
+        (None, Some(route)) => Some(json!({ "route": route })),
+        (data, None) => data,
+    };
+
+    let ev = moss_core::debug::DebugEvent::builder(level, "web", event_name)
+        .opt_reason(payload.reason)
+        .opt_duration_ms(payload.duration_ms)
+        .opt_data(data)
+        .build();
+
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let log_root = moss_core::debug::log_dir_for_state(&ctx.state_dir);
+    let recorded = moss_core::debug::record_event(&log_root, &cfg.debug, ev);
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "recorded": recorded,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+
+    use crate::cmd::web::auth::AuthState;
+
+    fn test_ctx(dir: &std::path::Path) -> WebContext {
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        WebContext {
+            state_dir,
+            cfg_path: dir.join("config.toml"),
+            port: 39181,
+            auth: Mutex::new(AuthState::new("deadbeef".to_string())),
+            auth_epoch: AtomicU64::new(1),
+            web_stop: Arc::new(AtomicBool::new(false)),
+            daemon_stop: Arc::new(AtomicBool::new(false)),
+            sse_active: Arc::new(AtomicUsize::new(0)),
+            sse_workers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[test]
+    fn debug_client_event_validates_bounds_and_records_redacted_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+
+        // Oversized payload (> 4 KiB) -> 413
+        let huge = vec![b'a'; MAX_CLIENT_DEBUG_EVENT_BYTES + 1];
+        let resp_big = handle_debug_client_event(&ctx, &huge);
+        assert_eq!(resp_big.status, 413);
+
+        // Missing event -> 400
+        let resp_empty = handle_debug_client_event(&ctx, br#"{"event":"   "}"#);
+        assert_eq!(resp_empty.status, 400);
+
+        // Valid error event (recorded even when debug mode is off via always-on anomaly capture)
+        let fake_tok = concat!("sk-", "1234567890abcdef12345678");
+        let body = serde_json::to_vec(&json!({
+            "level": "error",
+            "event": "sse_disconnected",
+            "reason": format!("lost stream with {fake_tok}"),
+            "route": "/runtime",
+            "duration_ms": 250,
+            "data": { "status": 502 }
+        }))
+        .unwrap();
+        let resp_ok = handle_debug_client_event(&ctx, &body);
+        assert_eq!(resp_ok.status, 200);
+        let parsed: Value = serde_json::from_slice(&resp_ok.body).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["recorded"], true);
+
+        let log_root = moss_core::debug::log_dir_for_state(&ctx.state_dir);
+        let events =
+            moss_core::debug::read_events(&log_root, &moss_core::debug::EventFilter::default())
+                .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].component, "web");
+        assert_eq!(events[0].event, "sse_disconnected");
+        assert_eq!(events[0].duration_ms, Some(250));
+        let reason = events[0].reason.as_deref().unwrap();
+        assert!(!reason.contains(fake_tok));
+        assert!(reason.contains("[REDACTED]"));
+        assert_eq!(events[0].data.as_ref().unwrap()["route"], "/runtime");
+    }
+}

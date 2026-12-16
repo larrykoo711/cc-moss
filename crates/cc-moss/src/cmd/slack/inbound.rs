@@ -759,6 +759,14 @@ pub(super) fn handle_socket_frame_full(
                     ) {
                         AuthDecision::Allow { from_owner } => (from_owner, None),
                         AuthDecision::Deny(DenyReason::NonOwnerDmBlocked) => {
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Warn,
+                                "slack",
+                                "inbound_denied",
+                            )
+                            .decision("skip")
+                            .reason("non_owner_dm_blocked")
+                            .emit();
                             handle_non_owner_dm_blocked(
                                 state,
                                 paths,
@@ -773,7 +781,22 @@ pub(super) fn handle_socket_frame_full(
                             );
                             return;
                         }
-                        AuthDecision::Deny(_) => return,
+                        AuthDecision::Deny(reason) => {
+                            if moss_core::debug::should_record(
+                                moss_core::debug::DebugLevel::Debug,
+                                "slack",
+                            ) {
+                                moss_core::debug::DebugEvent::builder(
+                                    moss_core::debug::DebugLevel::Debug,
+                                    "slack",
+                                    "inbound_ignored",
+                                )
+                                .decision("skip")
+                                .reason(format!("{reason:?}"))
+                                .emit();
+                            }
+                            return;
+                        }
                     },
                     ChannelKind::Channel | ChannelKind::Group => {
                         let moss_home = moss::home_dir(state);
@@ -848,7 +871,22 @@ pub(super) fn handle_socket_frame_full(
                             role_reviewers,
                         ) {
                             Ok(role) => (role == policy::ChannelSpeakerRole::Owner, Some(role)),
-                            Err(_) => return,
+                            Err(reason) => {
+                                if moss_core::debug::should_record(
+                                    moss_core::debug::DebugLevel::Debug,
+                                    "slack",
+                                ) {
+                                    moss_core::debug::DebugEvent::builder(
+                                        moss_core::debug::DebugLevel::Debug,
+                                        "slack",
+                                        "inbound_channel_ignored",
+                                    )
+                                    .decision("skip")
+                                    .reason(format!("{reason:?}"))
+                                    .emit();
+                                }
+                                return;
+                            }
                         }
                     }
                     ChannelKind::Mpim | ChannelKind::Unknown => return,
@@ -2527,6 +2565,14 @@ pub(super) fn flush_due_bursts(
         let now_epoch = now_ms();
         let msg_id = inbox::new_id(now_epoch);
         let slack_target_thread = (!is_top_level_dm).then_some(reply_thread.as_str());
+        let taint_count = taint_sources.len();
+        let taint_preview = if taint_count > 0
+            && moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "slack")
+        {
+            Some(taint_sources.clone())
+        } else {
+            None
+        };
         if enqueue_to_home_with_id(
             &worker_home,
             &msg_id,
@@ -2540,6 +2586,32 @@ pub(super) fn flush_due_bursts(
         )
         .is_ok()
         {
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "slack") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Info,
+                    "slack",
+                    "inbound_routed",
+                )
+                .trace_id(msg_id.clone())
+                .decision("route")
+                .data(serde_json::json!({
+                    "channel_id": channel_id,
+                    "from_owner": meta.from_owner,
+                    "taint_count": taint_count,
+                }))
+                .emit();
+                if let Some(sources) = taint_preview {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "slack",
+                        "inbound_tainted",
+                    )
+                    .trace_id(msg_id.clone())
+                    .decision("route")
+                    .data(serde_json::json!({ "sources": sources }))
+                    .emit();
+                }
+            }
             pending_replies.insert(
                 msg_id,
                 PendingReply {

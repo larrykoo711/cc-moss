@@ -887,6 +887,9 @@ fn route_api(
         (Method::Post, "/api/v1/runtime/dispatch-upgrade") => {
             api_runtime_watch::handle_runtime_dispatch_upgrade(ctx, body)
         }
+        (Method::Post, "/api/v1/debug/client-event") => {
+            api_runtime_watch::handle_debug_client_event(ctx, body)
+        }
 
         // Footer 3 Exclusive Runtime Switches & Unified Fleet Cron
         (Method::Get, "/api/v1/switches") => api_switches_sse::handle_switches_get(ctx),

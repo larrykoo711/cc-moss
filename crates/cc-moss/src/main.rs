@@ -548,6 +548,11 @@ enum Command {
         #[command(subcommand)]
         action: RuntimeCommand,
     },
+    /// Opt-in Debug Mode and structured Flight Recorder diagnostics (on/off/status/tail/emit/report/bundle/collect/clean).
+    Debug {
+        #[command(subcommand)]
+        action: DebugCommand,
+    },
     /// Entry point for agent hooks. Always exits 0.
     #[command(hide = true)]
     Hook {
@@ -706,6 +711,151 @@ enum HostCommand {
         /// Print the recommended command and flag explanations without making any changes.
         #[arg(long)]
         print: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DebugCommand {
+    /// Enable opt-in Debug Mode with optional TTL expiry and module allowlist.
+    On {
+        /// Auto-expiry duration (e.g. 1h, 24h, 7d, or never/off/0).
+        #[arg(long, default_value = "7d", value_name = "DURATION")]
+        ttl: String,
+        /// Comma-separated component allowlist (e.g. slack,courier,org); omit for all components.
+        #[arg(long, value_name = "CSV")]
+        modules: Option<String>,
+        /// Allow redacted, truncated (<=240 char) snippet fields in flight-recorder events.
+        #[arg(long)]
+        include_snippets: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable opt-in Debug Mode (always-on warn/error anomaly capture stays active).
+    Off {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show live Debug Mode state, TTL remaining, disk usage, and 24h anomaly counts.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read or stream filtered Flight Recorder events.
+    Tail {
+        /// Filter to one component (e.g. slack, courier, org, guard, web).
+        #[arg(long, value_name = "COMPONENT")]
+        component: Option<String>,
+        /// Minimum severity level: debug, info, warn, or error.
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// Filter to one ULID trace/correlation ID.
+        #[arg(long, value_name = "TRACE_ID")]
+        trace: Option<String>,
+        /// Filter to one session slot ID.
+        #[arg(long, value_name = "SLOT_ID")]
+        slot: Option<String>,
+        /// Maximum number of recent events to print initially.
+        #[arg(short = 'n', long = "lines", default_value_t = 50, value_name = "N")]
+        lines: usize,
+        /// Keep streaming new events as they are written to the Flight Recorder.
+        #[arg(long)]
+        follow: bool,
+        /// Output one JSON object per line (JSONL).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record one structured event into the Flight Recorder (for apps, hooks, and scripts).
+    Emit {
+        /// Component name (e.g. app, slack, courier, hook).
+        #[arg(long, value_name = "COMPONENT")]
+        component: String,
+        /// Severity level: debug, info, warn, or error.
+        #[arg(long, value_name = "LEVEL")]
+        level: String,
+        /// Short snake_case event name.
+        #[arg(long, value_name = "EVENT")]
+        event: String,
+        /// Optional correlation/trace ID.
+        #[arg(long, value_name = "TRACE_ID")]
+        trace: Option<String>,
+        /// Optional session slot ID.
+        #[arg(long, value_name = "SLOT_ID")]
+        slot: Option<String>,
+        /// Optional decision outcome (e.g. allow, skip, defer, deny, route, deliver).
+        #[arg(long, value_name = "DECISION")]
+        decision: Option<String>,
+        /// Optional human-readable reason (automatically redacted).
+        #[arg(long, allow_hyphen_values = true, value_name = "REASON")]
+        reason: Option<String>,
+        /// Optional operation latency in milliseconds.
+        #[arg(long, value_name = "MS")]
+        duration_ms: Option<u64>,
+        /// Optional structured JSON metadata object (automatically redacted).
+        #[arg(long, allow_hyphen_values = true, value_name = "JSON")]
+        data: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build an aggregated diagnostic report over a recent time window.
+    Report {
+        /// Lookback window (e.g. 1h, 24h, 7d).
+        #[arg(long, default_value = "24h", value_name = "DURATION")]
+        since: String,
+        /// Also save the rendered Markdown report under the logs `reports/` directory.
+        #[arg(long)]
+        save: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a redacted diagnostic bundle (.zip on macOS, .tar.gz fallback) with 0600 permissions.
+    Bundle {
+        /// Lookback window for flight-recorder events (e.g. 1h, 24h, 7d).
+        #[arg(long, default_value = "24h", value_name = "DURATION")]
+        since: String,
+        /// Destination archive path (defaults to `<log_dir>/bundles/cc-moss-diag-<host>-<ts>.zip`).
+        #[arg(long, value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+        /// Optional macOS `log show` text file to redact and include as `macos-oslog.txt` (max 2 MiB).
+        #[arg(long, value_name = "PATH")]
+        oslog: Option<std::path::PathBuf>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Collect diagnostic reports (and optionally bundles) across multiple SSH hosts in parallel.
+    Collect {
+        /// Comma-separated SSH host aliases or `user@host` targets.
+        #[arg(long, allow_hyphen_values = true, value_name = "HOSTS")]
+        hosts: String,
+        /// Lookback window (e.g. 1h, 24h, 7d).
+        #[arg(long, default_value = "24h", value_name = "DURATION")]
+        since: String,
+        /// Also generate and download each host's diagnostic bundle via scp.
+        #[arg(long)]
+        bundles: bool,
+        /// Local directory for downloaded fleet bundles.
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+        /// Machine-readable JSON array output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune Flight Recorder logs (and optionally saved bundles and reports).
+    Clean {
+        /// Keep logs from the last N days (`0` removes all flight-recorder files).
+        #[arg(long, default_value_t = 0, value_name = "DAYS")]
+        keep_days: u32,
+        /// Also prune files under `bundles/` and `reports/`.
+        #[arg(long)]
+        include_bundles: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -3048,6 +3198,97 @@ fn main() -> std::process::ExitCode {
                 restart_idle,
                 dry_run,
                 yes,
+                json,
+            },
+        })),
+        Command::Debug { action } => report(cmd::debug::run(match action {
+            DebugCommand::On {
+                ttl,
+                modules,
+                include_snippets,
+                json,
+            } => cmd::debug::DebugAction::On {
+                ttl,
+                modules,
+                include_snippets,
+                json,
+            },
+            DebugCommand::Off { json } => cmd::debug::DebugAction::Off { json },
+            DebugCommand::Status { json } => cmd::debug::DebugAction::Status { json },
+            DebugCommand::Tail {
+                component,
+                level,
+                trace,
+                slot,
+                lines,
+                follow,
+                json,
+            } => cmd::debug::DebugAction::Tail {
+                component,
+                level,
+                trace,
+                slot,
+                lines,
+                follow,
+                json,
+            },
+            DebugCommand::Emit {
+                component,
+                level,
+                event,
+                trace,
+                slot,
+                decision,
+                reason,
+                duration_ms,
+                data,
+                json,
+            } => cmd::debug::DebugAction::Emit {
+                component,
+                level,
+                event,
+                trace,
+                slot,
+                decision,
+                reason,
+                duration_ms,
+                data,
+                json,
+            },
+            DebugCommand::Report { since, save, json } => {
+                cmd::debug::DebugAction::Report { since, save, json }
+            }
+            DebugCommand::Bundle {
+                since,
+                out,
+                oslog,
+                json,
+            } => cmd::debug::DebugAction::Bundle {
+                since,
+                out,
+                oslog,
+                json,
+            },
+            DebugCommand::Collect {
+                hosts,
+                since,
+                bundles,
+                out,
+                json,
+            } => cmd::debug::DebugAction::Collect {
+                hosts,
+                since,
+                bundles,
+                out,
+                json,
+            },
+            DebugCommand::Clean {
+                keep_days,
+                include_bundles,
+                json,
+            } => cmd::debug::DebugAction::Clean {
+                keep_days,
+                include_bundles,
                 json,
             },
         })),

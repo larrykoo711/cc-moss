@@ -356,6 +356,21 @@ pub fn run_interrupt(
         Some("still_busy_after_timeout")
     };
 
+    let lvl = if interrupted {
+        moss_core::debug::DebugLevel::Info
+    } else {
+        moss_core::debug::DebugLevel::Warn
+    };
+    if moss_core::debug::should_record(lvl, "org") {
+        moss_core::debug::DebugEvent::builder(lvl, "org", "interrupt_dispatched")
+            .slot_id(slot.slot_id.clone())
+            .opt_trace_id(delivered_msg_id.clone())
+            .decision(if interrupted { "allow" } else { "fail" })
+            .opt_reason(reason.map(str::to_string))
+            .duration_ms(aborted_ms)
+            .emit();
+    }
+
     if json {
         println!(
             "{}",
@@ -465,6 +480,18 @@ pub fn run_compact(target: &str, focus: Option<&str>, json: bool) -> ExitCode {
         now,
     ) {
         return emit_json_error(json, "watchdog_error", &e.to_string());
+    }
+
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "org") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Info,
+            "org",
+            "compact_dispatched",
+        )
+        .slot_id(slot.slot_id.clone())
+        .trace_id(queued.id.clone())
+        .decision("allow")
+        .emit();
     }
 
     if json {

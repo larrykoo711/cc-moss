@@ -229,6 +229,7 @@ fn deliver_one_message(
     msg.attempts = msg.attempts.saturating_add(1);
     slot_inbox::update_message(state_dir, msg)?;
 
+    let started = std::time::Instant::now();
     let attempt_res = (|| -> Result<()> {
         ops.send_text(slot, state_dir, &payload)?;
         let settle = if payload.contains('\n')
@@ -263,16 +264,41 @@ fn deliver_one_message(
 
     match attempt_res {
         Ok(()) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             msg.status = SlotMessageStatus::Delivered;
             msg.delivered_at_ms = Some(now_ms);
             msg.last_error = None;
             slot_inbox::update_message(state_dir, msg)?;
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Info,
+                    "courier",
+                    "delivered",
+                )
+                .trace_id(msg.id.clone())
+                .slot_id(slot.slot_id.clone())
+                .decision("deliver")
+                .duration_ms(elapsed_ms)
+                .emit();
+            }
             Ok(true)
         }
         Err(err) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let reason = err.to_string();
             if msg.attempts >= MAX_ATTEMPTS {
                 msg.status = SlotMessageStatus::Failed;
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Error,
+                    "courier",
+                    "dead_letter",
+                )
+                .trace_id(msg.id.clone())
+                .slot_id(slot.slot_id.clone())
+                .decision("fail")
+                .reason(reason.clone())
+                .duration_ms(elapsed_ms)
+                .emit();
             } else {
                 msg.status = SlotMessageStatus::Queued;
                 msg.next_attempt_at_ms = now_ms.saturating_add(retry_backoff_ms(msg.attempts));
@@ -413,6 +439,16 @@ impl SlotCourier {
                         m.last_error = Some(reason.to_string());
                         if slot_inbox::update_message(&self.state_dir, &m).is_ok() {
                             report.failed += 1;
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Error,
+                                "courier",
+                                "dead_letter",
+                            )
+                            .trace_id(m.id.clone())
+                            .slot_id(slot_id.clone())
+                            .decision("fail")
+                            .reason(reason)
+                            .emit();
                         }
                     }
                     log(&format!(
@@ -420,8 +456,22 @@ impl SlotCourier {
                     ));
                     continue;
                 }
-                GateVerdict::Defer(_) => {
+                GateVerdict::Defer(gate_reason) => {
                     report.deferred += 1;
+                    if moss_core::debug::should_record(
+                        moss_core::debug::DebugLevel::Debug,
+                        "courier",
+                    ) {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Debug,
+                            "courier",
+                            "gate_deferred",
+                        )
+                        .slot_id(slot_id.clone())
+                        .decision("defer")
+                        .reason(gate_reason)
+                        .emit();
+                    }
                     continue;
                 }
                 GateVerdict::Ready => {}
@@ -664,6 +714,17 @@ fn emit_compact_hung_alert(
             (MOSS_ROOT_ID.to_string(), persisted)
         }
     };
+
+    moss_core::debug::DebugEvent::builder(
+        moss_core::debug::DebugLevel::Warn,
+        "org",
+        "compact_hung",
+    )
+    .slot_id(watch.slot_id.clone())
+    .opt_trace_id(msg_id.clone())
+    .decision("escalate")
+    .reason(format!("stuck_compacting_{elapsed_secs}s"))
+    .emit();
 
     CompactHungAlert {
         slot_id: watch.slot_id.clone(),

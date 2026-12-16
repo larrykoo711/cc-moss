@@ -1029,8 +1029,49 @@ struct PanelView: View {
             model.showMoss()
         case .openSettings:
             showSettings()
+        case .exportDiagnostics:
+            exportDiagnosticsBundle()
+        case .copyDiagnosticSummary:
+            copyDiagnosticsSummary()
+        case .openLogsFolder:
+            model.openLogsFolder()
+            closePanel()
+        case .openDiagnosticsSettings:
+            showSettings(.diagnostics)
         case .sessionAction, .sessionPin:
             break
+        }
+    }
+
+    private func exportDiagnosticsBundle() {
+        model.say(L.t("Exporting diagnostic bundle…", "正在导出诊断包…"))
+        Task {
+            switch await model.exportDiagnosticsBundle() {
+            case .success(let res):
+                model.say(L.t(
+                    "Exported \(res.filename) (\(res.formattedBytes)).",
+                    "已导出 \(res.filename)（\(res.formattedBytes)）。"
+                ))
+            case .failure(let error):
+                model.say(L.t(
+                    "Couldn't export diagnostics: \(AppModel.describe(error))",
+                    "导出诊断包失败：\(AppModel.describe(error))"
+                ))
+            }
+        }
+    }
+
+    private func copyDiagnosticsSummary() {
+        Task {
+            switch await model.copyDiagnosticsSummary() {
+            case .success:
+                model.say(L.t("Diagnostic summary copied.", "已复制 24 小时诊断摘要。"))
+            case .failure(let error):
+                model.say(L.t(
+                    "Couldn't copy summary: \(AppModel.describe(error))",
+                    "复制诊断摘要失败：\(AppModel.describe(error))"
+                ))
+            }
         }
     }
 

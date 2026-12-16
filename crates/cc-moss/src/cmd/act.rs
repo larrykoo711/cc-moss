@@ -1702,7 +1702,20 @@ impl Hands {
             &canonical_payload,
             now,
         ) {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(_)) => {
+                if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "guard") {
+                    moss_core::debug::DebugEvent::builder(
+                        moss_core::debug::DebugLevel::Info,
+                        "guard",
+                        "step_up_resumed",
+                    )
+                    .trace_id(taint.turn_id.clone())
+                    .decision("allow")
+                    .reason(r.action.clone())
+                    .emit();
+                }
+                return Ok(());
+            }
             Ok(None) => {}
             Err(e) => {
                 return Err((
@@ -1760,7 +1773,18 @@ impl Hands {
                     eff_origin_thread,
                     now,
                 ) {
-                    Ok(req) => req.id,
+                    Ok(req) => {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Warn,
+                            "guard",
+                            "step_up_challenged",
+                        )
+                        .trace_id(req.id.clone())
+                        .decision("deny")
+                        .reason(r.action.clone())
+                        .emit();
+                        req.id
+                    }
                     Err(e) => {
                         return Err((
                             "refused",

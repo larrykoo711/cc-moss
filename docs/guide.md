@@ -802,6 +802,7 @@ Homebrew 和 macOS 的 Releases 下载包里都带着 App；从源码装（`carg
 | 权限 | cc-moss 向 macOS 要的所有权限，一页看全：辅助功能、完全磁盘访问权限、通知、控制你的终端（自动化）。辅助功能（拖 `cc-moss.app`）与完全磁盘访问权限（拖规范解析后的 `cc-moss` 程序）在权限行下方提供拖放卡片，支持**直接把图标拖进系统设置列表完成授权**，拖放卡片本身不带额外按钮，每条权限行右侧保留标准的「去允许」按钮直达系统设置；完全磁盘访问探测与欢迎引导、主人模式弹窗统一以守护进程 CLI（`host check --json`）口径为准。有一项被关掉、又正好用得上时，侧栏这一页旁边会有个小圆点 |
 | Moss | Moss 的开关和状态（运行了多久、重启过几次）、后端助手切换（Claude Code / Antigravity，切换自动重启并保留记忆）、权限模式（管家 / 主人）、文稿目录 TCC 权限提示（见 [Moss](#moss)）；「每天体检」和「每天发体检简报」（见[体检](#体检)）；「允许 Moss 搜索对话内容」；守护进程在不在运行，没在运行时点「启动」（见[守护进程](#守护进程)） |
 | Slack | 连接与授权（复制预填 Manifest、打开 Slack 后台、连接/测试/断开、钥匙串锁定提示）、身份与权限（`Owner`、允许私信、允许的成员与频道白名单）、在场路由与代答（离开电脑自动转推、离开判定时长、通知目标、转推审批）、远程主人模式总闸（见[Slack 本机直连](#slack-本机直连)） |
+| 诊断 | 调试模式开关、自动到期时间与分模块追踪、一键导出诊断包（`.zip`）与复制 24 小时摘要（见[调试模式与诊断报告](#调试模式与诊断报告)） |
 | 关于 | App 和命令行的版本、检查更新、`cc-moss` 程序的位置、再看一遍欢迎引导 |
 
 侧栏顶上的搜索框能直接搜设置项。
@@ -927,6 +928,43 @@ cc-moss find login page --json
 - 状态栏 App 的会话搜索里，名字和备注没对上时，下面会多出「在对话内容里找到」一组，就是这个。
 - 让 Moss 帮你找时，它默认只看会话名、目录和备注。在设置 ›「Moss」里打开「允许 Moss 搜索对话内容」后，它会经守护进程用同样的方式去搜，并告诉你结果来自你的对话记录；它找到的几小段原话会随你的问题发给模型。Moss 自己读不到索引。
 
+## 调试模式与诊断报告
+
+平时不用特意开调试，cc-moss 会在后台静默记下异常线索；遇到难复现的问题时，再按需打开调试模式，用完自动关掉，不用担心日志撑爆硬盘。
+
+- **日志放在哪**：macOS 在 `~/Library/Logs/cc-moss/`（与系统「控制台」和 `OSLogStore` 一致），Linux 在 `~/.local/state/cc-moss/logs/`（目录仅本人可读）。
+- **两档容量上限**：
+  - **常驻异常记录**（默认开启）：只记异常、告警与关键故障线索，上限 **5 MiB**，滚动覆盖。
+  - **调试模式**（按需开启）：记下更细的模块轨迹与时间线，默认 **7 天后自动关闭**（可自定义 `--ttl`），上限 **50 MiB**，到期或手动关闭后自动回到轻量化常驻档。
+- **默认自动脱敏**：所有日志、报告与导出包落盘前都会自动遮掉密钥、令牌、Authorization 标头与 URL 凭据，且默认不保存原始私信或聊天正文。本机 Web 控制台不单独重复暴露调试开关，仅在页面出现意外错误或断连时被动向本机守护进程上报脱敏后的故障线索。
+
+### 在状态栏 App 里一键导出
+
+在 **设置 ›「诊断」** 里可以开关调试模式、选要盯的模块并查看当前占用；在任意页面按 **⌘⇧P** 打开全局命令面板，也可以直接执行：
+
+- **导出诊断包**：一键生成 `.zip` 压缩包，内含 macOS `OSLogStore` 近期系统日志、飞行记录（Flight Recorder）、`cc-moss doctor` 体检结果与脱敏后的运行状态快照。
+- **复制 24 小时摘要**：把最近 24 小时的异常与关键统计整理成一段可直接贴给排查工具或工单的纯文本摘要。
+
+### 命令行用法
+
+```sh
+cc-moss debug on [--ttl 7d] [--modules slack,courier] [--include-snippets]
+cc-moss debug status
+cc-moss debug off
+cc-moss debug tail [--component daemon] [--trace <id>] [--follow]
+cc-moss debug report [--since 24h] [--save]
+cc-moss debug bundle [--since 24h]
+cc-moss debug collect --hosts host-a,host-b [--since 24h] [--bundles]
+cc-moss debug clean [--include-bundles]
+```
+
+- `debug on` 打开调试模式：用 `--ttl` 调整自动关闭时长（默认 `7d`），用 `--modules` 只追踪指定模块（例如 `slack,courier`）；需要带短片段对照排障时再显式加 `--include-snippets`（仍会先脱敏）。
+- `debug tail` 按组件（`--component`）或链路编号（`--trace`）查看日志，加 `--follow` 持续滚动。
+- `debug report` 输出时间窗口内（默认 `24h`）的诊断摘要，加 `--save` 另存成文件；`debug bundle` 打包完整 `.zip` 诊断包。
+- `debug collect` 通过 SSH 一次拉取多台机器（如 `--hosts host-a,host-b`）的 24 小时摘要，加 `--bundles` 连同各机诊断包一起收回汇总。
+- `debug clean` 清理已轮转的调试日志，加 `--include-bundles` 一并删掉历史诊断包。
+- **临时环境变量覆盖**：单次命令或进程排障可直接设 `CC_MOSS_DEBUG=1`（全部模块）或 `CC_MOSS_DEBUG=slack,courier`（指定模块），无需改配置。
+
 ## 隐私
 
 cc-moss 只在本机运行，不往任何地方发送关于你的数据。它保存：
@@ -934,6 +972,7 @@ cc-moss 只在本机运行，不往任何地方发送关于你的数据。它保
 - `~/.local/state/cc-moss/registry.db`：每个会话的 id、名字、目录、启动参数、进程 id、复用后端句柄（tmux / 实验性 rex）、经校验的 OSC 7501 状态、你的备注，以及最近一次提问的前 200 个字符（在选择器里显示）；还有最近 7 天的会话事件，不含提示词，权限提示的说明文字最多存 200 个字符。
 - `~/.local/state/cc-moss/hook.log`：钩子的错误日志，最多 1 MB。
 - `~/.local/state/cc-moss/daemon/`：守护进程的状态、心跳、日志、不含凭据的 Slack 状态快照（`slack-status.json`、在途回复 `slack-pending.json`、Owner 活跃私信线索 `slack-owner-dm-thread.json` 与本机缓存的机器人头像 `bot-avatar.*`），以及仅本机可读的 Web 控制台认证令牌 `web-token`（`0600`，macOS），日志各自最多 1 MB。
+- `~/Library/Logs/cc-moss/`（macOS）或 `~/.local/state/cc-moss/logs/`（Linux）：常驻异常记录（上限 5 MiB）与按需开启的调试日志及诊断包（调试模式上限 50 MiB，默认 7 天自动关闭）；写入前自动脱敏，不含密钥与原始私信正文（见[调试模式与诊断报告](#调试模式与诊断报告)）。
 - `~/.local/state/cc-moss/desktop/presence.json`：状态栏 App 写入的本机在场状态（是否锁屏或空闲，供 Slack 在场路由判断，不含按键记录）。
 - `~/.local/state/cc-moss/moss/`：[Moss](#moss) 的家：它的人设、角色、决策、每天的日志、记忆、知识库、通讯录、本地 FTS5 索引 `brain.db`、给它读的会话一览、对话记录 `chat.jsonl`（超过 2000 行另存一份旧的），以及任务看板 `todos/`、定时任务 `cron/`、用户托管技能 `skills-user/`、成品发件箱 `outbox/` 与入站资料箱 `media-inbox/`（macOS）。
 - `~/.local/state/cc-moss/audit.jsonl`：Moss 替你做过的事和 `cc-moss adopt` 的记录：时间、动作、对象、结果，只有你自己能读。
@@ -1048,6 +1087,7 @@ auto_open = false            # 守护进程启动时是否自动在浏览器打�
 | `CC_MOSS_REX_BIN` | 可选：实验性 `rex` 后端使用的 `rex` 可执行文件路径（默认查找 `PATH`） |
 | `REX_BLOCK`、`REX_SESSION` | 在 Rex 终端内运行时，供 `hook` 与 `whoami` 定位当前会话块 |
 | `CC_MOSS_NO_UPDATE_CHECK` | 设为 `1` 关闭每天的新版本检查，同 `[update] check = false` |
+| `CC_MOSS_DEBUG` | 临时开启调试日志：`1` 开启全部模块，或写逗号分隔的模块名（如 `slack,courier`） |
 | `CLAUDE_CONFIG_DIR` | Claude Code 的 `settings.json` 所在目录（默认 `~/.claude`） |
 | `GEMINI_CONFIG_DIR` | Antigravity（`agy`）的配置目录（默认 `~/.gemini`，钩子位于 `<dir>/config/hooks.json`） |
 | `ZDOTDIR`、`STARSHIP_CONFIG`、`XDG_CONFIG_HOME` | 查找 `.zshrc`、starship 配置和 `~/.config` 时会遵循 |

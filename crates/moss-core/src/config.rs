@@ -28,6 +28,7 @@ pub struct Config {
     pub slack: SlackConfig,
     pub team: TeamConfig,
     pub web: WebConfig,
+    pub debug: DebugConfig,
     /// Native aliases: `name = "subcommand args…"` (see [`crate::aliases`]).
     /// An entry that is not a string is skipped (doctor names it) instead of
     /// making the whole file unreadable for every command.
@@ -562,6 +563,77 @@ impl Default for WebConfig {
     }
 }
 
+/// `[debug]`: structured Flight Recorder and opt-in debug tracing settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugConfig {
+    /// Master toggle for full debug/decision-trace recording (always-on anomaly capture stays active at low cap even when false).
+    pub enabled: bool,
+    /// Optional Unix epoch ms when debug mode auto-disables (`0` = never expires).
+    pub expires_at_ms: i64,
+    /// Optional component allowlist (empty = all components). E.g. `["slack", "courier", "org"]`.
+    #[serde(deserialize_with = "debug_module_list_or_csv")]
+    pub modules: Vec<String>,
+    /// Option A default: `false` (metadata + redacted summary only). When `true`, callers may attach truncated redacted snippets (<=240 chars).
+    pub include_snippets: bool,
+    /// Maximum retention in days for daily rolling flight-recorder JSONL files (clamped 1..=90, default 7).
+    pub max_days: u32,
+    /// Maximum total bytes across flight-recorder JSONL files when debug is enabled (clamped 1 MiB..=500 MiB, default 50 MiB).
+    pub max_bytes: u64,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            expires_at_ms: 0,
+            modules: Vec::new(),
+            include_snippets: false,
+            max_days: DEFAULT_DEBUG_MAX_DAYS,
+            max_bytes: DEFAULT_DEBUG_MAX_BYTES,
+        }
+    }
+}
+
+impl DebugConfig {
+    /// Whether full debug recording is active at `now_ms` (respecting optional TTL expiry).
+    pub fn is_effectively_enabled(&self, now_ms: i64) -> bool {
+        self.enabled && (self.expires_at_ms <= 0 || now_ms < self.expires_at_ms)
+    }
+
+    /// Remaining seconds before auto-expiry, or `None` when disabled, expired, or non-expiring (`expires_at_ms <= 0`).
+    pub fn remaining_secs(&self, now_ms: i64) -> Option<u64> {
+        if !self.enabled || self.expires_at_ms <= 0 || now_ms >= self.expires_at_ms {
+            return None;
+        }
+        let rem_ms = u64::try_from(self.expires_at_ms - now_ms).unwrap_or(0);
+        Some(rem_ms.div_ceil(1000))
+    }
+
+    /// Whether `component` is permitted by `modules` (empty list allows all components).
+    pub fn allows_component(&self, component: &str) -> bool {
+        if self.modules.is_empty() {
+            return true;
+        }
+        let target = component.trim();
+        self.modules.iter().any(|m| {
+            let m = m.trim();
+            m == "*" || m.eq_ignore_ascii_case("all") || m.eq_ignore_ascii_case(target)
+        })
+    }
+
+    /// `max_days` clamped to `1..=90`.
+    pub fn clamped_max_days(&self) -> u32 {
+        self.max_days.clamp(MIN_DEBUG_MAX_DAYS, MAX_DEBUG_MAX_DAYS)
+    }
+
+    /// `max_bytes` clamped to `1 MiB..=500 MiB`.
+    pub fn clamped_max_bytes(&self) -> u64 {
+        self.max_bytes
+            .clamp(MIN_DEBUG_MAX_BYTES, MAX_DEBUG_MAX_BYTES)
+    }
+}
+
 /// Whether to draw Nerd Font icons.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -687,6 +759,27 @@ where
     Ok(items)
 }
 
+fn debug_module_list_or_csv<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrCsv {
+        List(Vec<String>),
+        Csv(String),
+    }
+    let raw = Option::<ListOrCsv>::deserialize(d)?;
+    let items = match raw {
+        None => Vec::new(),
+        Some(ListOrCsv::List(list)) => {
+            dedup_trimmed(list.into_iter().map(|s| s.to_ascii_lowercase()))
+        }
+        Some(ListOrCsv::Csv(csv)) => parse_debug_modules(&csv),
+    };
+    Ok(items)
+}
+
 fn dedup_exact(items: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
@@ -728,6 +821,22 @@ pub fn parse_path_list(raw: &str) -> Vec<String> {
 /// Split a comma/semicolon/whitespace-separated flag list, trimming and deduplicating.
 pub fn parse_flag_list(raw: &str) -> Vec<String> {
     parse_id_list(raw)
+}
+
+/// Split a comma/semicolon/whitespace-separated debug module list, lowercasing, trimming, and deduplicating.
+pub fn parse_debug_modules(raw: &str) -> Vec<String> {
+    dedup_trimmed(
+        raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(|s| s.to_ascii_lowercase()),
+    )
+}
+
+/// Valid `[debug] modules` entry: 1..=32 ASCII lowercase alphanumeric, `-`, or `_` chars.
+pub fn is_valid_debug_module(raw: &str) -> bool {
+    let s = raw.trim();
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 /// Valid `[restore] allowed_dirs` / `denied_dirs` entry:
@@ -868,6 +977,12 @@ pub const KEYS: &[&str] = &[
     "web.enabled",
     "web.port",
     "web.auto_open",
+    "debug.enabled",
+    "debug.expires_at_ms",
+    "debug.modules",
+    "debug.include_snippets",
+    "debug.max_days",
+    "debug.max_bytes",
     "restore.allowed_dirs",
     "restore.denied_dirs",
     "restore.bypass_policy",
@@ -925,6 +1040,35 @@ pub const DEFAULT_WEB_PORT: u16 = 17420;
 /// What `web.port` may be (`0` for ephemeral test binding, or `1024..=65535`).
 pub const WEB_PORTS: &[&str] = &["0 (ephemeral)", "1024", "…", "65535"];
 
+/// Default retention days for `[debug] max_days`.
+pub const DEFAULT_DEBUG_MAX_DAYS: u32 = 7;
+/// Minimum allowed value for `[debug] max_days`.
+pub const MIN_DEBUG_MAX_DAYS: u32 = 1;
+/// Maximum allowed value for `[debug] max_days`.
+pub const MAX_DEBUG_MAX_DAYS: u32 = 90;
+
+/// Default max bytes for `[debug] max_bytes` (50 MiB).
+pub const DEFAULT_DEBUG_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Minimum allowed value for `[debug] max_bytes` (1 MiB).
+pub const MIN_DEBUG_MAX_BYTES: u64 = 1024 * 1024;
+/// Maximum allowed value for `[debug] max_bytes` (500 MiB).
+pub const MAX_DEBUG_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
+/// What `debug.expires_at_ms` may be.
+pub const DEBUG_EXPIRES_MS: &[&str] = &["0 (never)", "<unix-epoch-ms>"];
+
+/// What `debug.modules` may be.
+pub const DEBUG_MODULES: &[&str] = &[
+    "comma-separated component names (e.g. slack,courier)",
+    "empty",
+];
+
+/// What `debug.max_days` may be.
+pub const DEBUG_MAX_DAYS: &[&str] = &["1", "…", "90"];
+
+/// What `debug.max_bytes` may be.
+pub const DEBUG_MAX_BYTES: &[&str] = &["1048576 (1 MiB)", "…", "524288000 (500 MiB)"];
+
 /// What `slack.owner_user_id` may be.
 pub const SLACK_USER_ID: &[&str] = &["U.../W... (8-16 uppercase alnum)", "empty"];
 
@@ -973,8 +1117,14 @@ const HOST_LIMIT_KEYS: &[&str] = &["host.auto_restore_limit"];
 /// Keys stored as TOML integers (TCP port).
 const PORT_KEYS: &[&str] = &["web.port"];
 
+/// Keys stored as TOML integers (debug settings).
+const DEBUG_INT_KEYS: &[&str] = &["debug.expires_at_ms", "debug.max_days", "debug.max_bytes"];
+
 /// Keys stored as TOML string arrays (comma-separated on the CLI).
 const LIST_KEYS: &[&str] = &["slack.allowed_user_ids", "slack.allowed_channel_ids"];
+
+/// Keys stored as TOML string arrays of lowercase debug component names.
+const DEBUG_MODULE_LIST_KEYS: &[&str] = &["debug.modules"];
 
 /// Keys stored as TOML string arrays of filesystem paths (comma-separated ONLY, preserving spaces).
 const PATH_LIST_KEYS: &[&str] = &["restore.allowed_dirs", "restore.denied_dirs"];
@@ -1015,6 +1165,8 @@ const BOOL_KEYS: &[&str] = &[
     "team.auto_enroll",
     "web.enabled",
     "web.auto_open",
+    "debug.enabled",
+    "debug.include_snippets",
 ];
 
 /// Why a key or value is refused.
@@ -1060,6 +1212,35 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         };
     }
     match key {
+        "debug.expires_at_ms" => {
+            return match value.trim().parse::<i64>() {
+                Ok(n) if n >= 0 => Ok(n.to_string()),
+                _ => Err(SettingError::BadValue(DEBUG_EXPIRES_MS)),
+            };
+        }
+        "debug.max_days" => {
+            return match value.trim().parse::<u32>() {
+                Ok(n) if (MIN_DEBUG_MAX_DAYS..=MAX_DEBUG_MAX_DAYS).contains(&n) => {
+                    Ok(n.to_string())
+                }
+                _ => Err(SettingError::BadValue(DEBUG_MAX_DAYS)),
+            };
+        }
+        "debug.max_bytes" => {
+            return match value.trim().parse::<u64>() {
+                Ok(n) if (MIN_DEBUG_MAX_BYTES..=MAX_DEBUG_MAX_BYTES).contains(&n) => {
+                    Ok(n.to_string())
+                }
+                _ => Err(SettingError::BadValue(DEBUG_MAX_BYTES)),
+            };
+        }
+        "debug.modules" => {
+            let mods = parse_debug_modules(value);
+            if mods.iter().all(|m| is_valid_debug_module(m)) {
+                return Ok(mods.join(","));
+            }
+            return Err(SettingError::BadValue(DEBUG_MODULES));
+        }
         "slack.owner_user_id" => {
             let trimmed = value.trim();
             if trimmed.is_empty() {
@@ -1196,7 +1377,9 @@ pub fn check_setting(key: &str, value: &str) -> Result<String, SettingError> {
         | "slack.join_intro"
         | "team.auto_enroll"
         | "web.enabled"
-        | "web.auto_open" => BOOLS,
+        | "web.auto_open"
+        | "debug.enabled"
+        | "debug.include_snippets" => BOOLS,
         _ => return Err(SettingError::UnknownKey),
     };
     let value = value.trim().to_ascii_lowercase();
@@ -1263,6 +1446,12 @@ pub fn get_setting(config: &Config, key: &str) -> Result<String, SettingError> {
         "web.enabled" => Ok(config.web.enabled.to_string()),
         "web.port" => Ok(config.web.port.to_string()),
         "web.auto_open" => Ok(config.web.auto_open.to_string()),
+        "debug.enabled" => Ok(config.debug.enabled.to_string()),
+        "debug.expires_at_ms" => Ok(config.debug.expires_at_ms.to_string()),
+        "debug.modules" => Ok(config.debug.modules.join(",")),
+        "debug.include_snippets" => Ok(config.debug.include_snippets.to_string()),
+        "debug.max_days" => Ok(config.debug.clamped_max_days().to_string()),
+        "debug.max_bytes" => Ok(config.debug.clamped_max_bytes().to_string()),
         "restore.allowed_dirs" => Ok(config.restore.allowed_dirs.join(",")),
         "restore.denied_dirs" => Ok(config.restore.denied_dirs.join(",")),
         "restore.bypass_policy" => Ok(config.restore.bypass_policy.as_str().into()),
@@ -1306,6 +1495,12 @@ pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
             arr.push(item);
         }
         toml_edit::Value::Array(arr)
+    } else if DEBUG_MODULE_LIST_KEYS.contains(&key) {
+        let mut arr = toml_edit::Array::new();
+        for item in parse_debug_modules(value) {
+            arr.push(item);
+        }
+        toml_edit::Value::Array(arr)
     } else {
         match (BOOL_KEYS.contains(&key), value) {
             (true, "true") => toml_edit::Value::from(true),
@@ -1315,7 +1510,8 @@ pub fn set_in_text(text: &str, key: &str, value: &str) -> Result<String> {
                     if DAY_KEYS.contains(&key)
                         || MINUTE_KEYS.contains(&key)
                         || HOST_LIMIT_KEYS.contains(&key)
-                        || PORT_KEYS.contains(&key) =>
+                        || PORT_KEYS.contains(&key)
+                        || DEBUG_INT_KEYS.contains(&key) =>
                 {
                     toml_edit::Value::from(n)
                 }
@@ -1716,6 +1912,112 @@ mod tests {
         assert_eq!(
             get_setting(&parsed, "sessions.default_effort"),
             Ok("xhigh".into())
+        );
+    }
+
+    #[test]
+    fn debug_config_defaults_ttl_and_roundtrip() {
+        let def = Config::default();
+        assert_eq!(
+            def.debug,
+            DebugConfig {
+                enabled: false,
+                expires_at_ms: 0,
+                modules: Vec::new(),
+                include_snippets: false,
+                max_days: DEFAULT_DEBUG_MAX_DAYS,
+                max_bytes: DEFAULT_DEBUG_MAX_BYTES,
+            }
+        );
+        assert!(!def.debug.is_effectively_enabled(1_000_000));
+        assert_eq!(def.debug.remaining_secs(1_000_000), None);
+        assert!(def.debug.allows_component("slack"));
+        assert_eq!(get_setting(&def, "debug.enabled"), Ok("false".into()));
+        assert_eq!(get_setting(&def, "debug.expires_at_ms"), Ok("0".into()));
+        assert_eq!(get_setting(&def, "debug.modules"), Ok(String::new()));
+        assert_eq!(
+            get_setting(&def, "debug.include_snippets"),
+            Ok("false".into())
+        );
+        assert_eq!(get_setting(&def, "debug.max_days"), Ok("7".into()));
+        assert_eq!(
+            get_setting(&def, "debug.max_bytes"),
+            Ok((50 * 1024 * 1024).to_string())
+        );
+
+        // TTL expiry behavior.
+        let timed = DebugConfig {
+            enabled: true,
+            expires_at_ms: 10_000,
+            modules: vec!["slack".into(), "courier".into()],
+            include_snippets: true,
+            max_days: 200,
+            max_bytes: 128,
+        };
+        assert!(timed.is_effectively_enabled(9_500));
+        assert_eq!(timed.remaining_secs(9_500), Some(1));
+        assert!(!timed.is_effectively_enabled(10_000));
+        assert_eq!(timed.remaining_secs(10_000), None);
+        assert!(!timed.is_effectively_enabled(12_000));
+        assert!(timed.allows_component("SLACK"));
+        assert!(timed.allows_component("courier"));
+        assert!(!timed.allows_component("org"));
+        assert_eq!(timed.clamped_max_days(), MAX_DEBUG_MAX_DAYS);
+        assert_eq!(timed.clamped_max_bytes(), MIN_DEBUG_MAX_BYTES);
+
+        // Validation checks.
+        assert_eq!(check_setting("debug.enabled", " TRUE "), Ok("true".into()));
+        assert_eq!(
+            check_setting("debug.expires_at_ms", "-1"),
+            Err(SettingError::BadValue(DEBUG_EXPIRES_MS))
+        );
+        assert_eq!(
+            check_setting("debug.max_days", "0"),
+            Err(SettingError::BadValue(DEBUG_MAX_DAYS))
+        );
+        assert_eq!(
+            check_setting("debug.max_days", "91"),
+            Err(SettingError::BadValue(DEBUG_MAX_DAYS))
+        );
+        assert_eq!(
+            check_setting("debug.max_bytes", "1024"),
+            Err(SettingError::BadValue(DEBUG_MAX_BYTES))
+        );
+        assert_eq!(
+            check_setting("debug.modules", "Slack, courier, slack"),
+            Ok("slack,courier".into())
+        );
+        assert_eq!(
+            check_setting("debug.modules", "bad/mod"),
+            Err(SettingError::BadValue(DEBUG_MODULES))
+        );
+
+        // Roundtrip through check_setting -> set_in_text -> TOML parse -> get_setting.
+        let mut text = String::new();
+        for (k, v) in [
+            ("debug.enabled", "true"),
+            ("debug.expires_at_ms", "1799999999000"),
+            ("debug.modules", "slack, courier"),
+            ("debug.include_snippets", "true"),
+            ("debug.max_days", "14"),
+            ("debug.max_bytes", "10485760"),
+        ] {
+            let checked = check_setting(k, v).unwrap();
+            text = set_in_text(&text, k, &checked).unwrap();
+        }
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.debug.enabled);
+        assert_eq!(parsed.debug.expires_at_ms, 1_799_999_999_000);
+        assert_eq!(
+            parsed.debug.modules,
+            vec!["slack".to_string(), "courier".to_string()]
+        );
+        assert!(parsed.debug.include_snippets);
+        assert_eq!(parsed.debug.max_days, 14);
+        assert_eq!(parsed.debug.max_bytes, 10_485_760);
+        assert_eq!(
+            get_setting(&parsed, "debug.modules"),
+            Ok("slack,courier".into())
         );
     }
 }

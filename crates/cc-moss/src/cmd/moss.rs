@@ -3161,10 +3161,26 @@ pub fn guard_hook(args: &[std::ffi::OsString]) -> ExitCode {
         AgentKind::Claude => match decision {
             Ok(Decision::Allow) => ExitCode::SUCCESS,
             Ok(Decision::Deny(reason)) => {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "guard",
+                    "pre_tool_denied",
+                )
+                .decision("deny")
+                .reason(reason.clone())
+                .emit();
                 eprintln!("cc-moss: {reason}");
                 ExitCode::from(2)
             }
             Err(e) => {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Error,
+                    "guard",
+                    "pre_tool_guard_error",
+                )
+                .decision("deny")
+                .reason(format!("{e:#}"))
+                .emit();
                 eprintln!("cc-moss: the guard could not check this ({e:#}), so it is not allowed");
                 ExitCode::from(2)
             }
@@ -3172,6 +3188,14 @@ pub fn guard_hook(args: &[std::ffi::OsString]) -> ExitCode {
         AgentKind::Agy => match decision {
             Ok(Decision::Allow) => ExitCode::SUCCESS,
             Ok(Decision::Deny(reason)) => {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "guard",
+                    "pre_tool_denied",
+                )
+                .decision("deny")
+                .reason(reason.clone())
+                .emit();
                 let out = serde_json::json!({
                     "decision": "deny",
                     "reason": format!("cc-moss: {reason}"),

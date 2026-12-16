@@ -5,7 +5,7 @@ import SwiftUI
 
 /// cc-moss:// links on their way to the panel, for watching a cold start:
 /// `log stream --level debug --predicate 'subsystem == "io.github.larrykoo711.cc-moss" && category == "link"'`
-let linkLog = Logger(subsystem: "io.github.larrykoo711.cc-moss", category: "link")
+let linkLog = MossLog.link
 
 /// Owns the menu bar item. We drive an `NSStatusItem` ourselves rather than
 /// SwiftUI's `MenuBarExtra`: a label change there costs a full scene update

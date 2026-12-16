@@ -13,6 +13,7 @@ pub mod brain;
 pub mod command;
 pub mod config;
 pub mod daemon;
+pub mod debug;
 pub mod event;
 pub mod fs_atomic;
 pub mod host;

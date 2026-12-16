@@ -496,6 +496,18 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
 
     let slot = super::resolve(&slots, target)?;
 
+    // Claude Code background jobs have no interactive host pane and cannot accept typing.
+    if slot.resolved_host_handle().is_none() && super::attach::background_job(slot).is_some() {
+        bail!(tr!(
+            format!(
+                "`{target}` runs in Claude Code's background; open it with `cc-moss attach {target}` and type there"
+            ),
+            format!(
+                "`{target}` 在 Claude Code 后台运行，先用 `cc-moss attach {target}` 打开它，再在里面输入"
+            )
+        ));
+    }
+
     // Legacy immediate escape hatch (`--raw-immediate`).
     if opts.raw_immediate {
         if crate::reconcile::slot_effective_status(slot) != Status::Running {
@@ -504,16 +516,6 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
                     "`{target}` is not running; bring it back first with `cc-moss restore {target}`"
                 ),
                 format!("`{target}` 现在没在运行，先用 `cc-moss restore {target}` 把它找回来")
-            ));
-        }
-        if slot.resolved_host_handle().is_none() && super::attach::background_job(slot).is_some() {
-            bail!(tr!(
-                format!(
-                    "`{target}` runs in Claude Code's background; open it with `cc-moss attach {target}` and type there"
-                ),
-                format!(
-                    "`{target}` 在 Claude Code 后台运行，先用 `cc-moss attach {target}` 打开它，再在里面输入"
-                )
             ));
         }
         send_to_slot(&state_dir, slot, text)?;
@@ -574,6 +576,18 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
         text,
     );
     let queued = slot_inbox::enqueue(&state_dir, msg)?;
+    if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Info,
+            "courier",
+            "enqueued",
+        )
+        .trace_id(queued.id.clone())
+        .slot_id(slot.slot_id.clone())
+        .decision("allow")
+        .data(serde_json::json!({ "priority": opts.priority.as_str() }))
+        .emit();
+    }
 
     // Zero-latency fast path: deliver right away if target passes all 4 safety gates.
     let mut latest =

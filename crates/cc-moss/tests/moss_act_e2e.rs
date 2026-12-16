@@ -531,7 +531,18 @@ fn act_find_needs_the_switch_and_says_where_it_looked() {
     let recorded = line["message"].as_str().unwrap();
     assert!(recorded.contains("1 session(s)"), "{recorded}");
     assert!(!recorded.contains("split refunds"), "{recorded}");
-    let log = std::fs::read_to_string(w.state().join("daemon/daemon.log")).unwrap_or_default();
+    let log = {
+        let mut content = String::new();
+        for _ in 0..50 {
+            content =
+                std::fs::read_to_string(w.state().join("daemon/daemon.log")).unwrap_or_default();
+            if content.contains("act find: done") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        content
+    };
     assert!(log.contains("act find: done"), "{log}");
     assert!(!log.contains("split refunds"), "{log}");
 }
