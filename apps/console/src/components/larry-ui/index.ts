@@ -44,3 +44,18 @@ export {
   type RankingBarColumn,
   type RankingBarRow,
 } from '../../larry-ui/console/ranking-bar-table'
+export {
+  CloudDriveExplorer,
+  FileTypeIcon,
+  formatDriveBytes,
+  resolveFileTypeSpec,
+  type CloudDriveExplorerProps,
+  type DriveAccessScope,
+  type DriveEntry,
+  type DriveFileCategory,
+  type DriveGridDensity,
+  type DriveLabels,
+  type DriveQuotaConfig,
+  type DriveStorageSegment,
+  type DriveViewMode,
+} from '../../larry-ui/console/cloud-drive-explorer'

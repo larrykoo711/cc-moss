@@ -1,3 +1,4 @@
+// @larry-ui-source: components/hooks/focus-recovery-model.ts
 /**
  * Framework-free focus recovery calculations for list deletion, tab close,
  * and roving keyboard navigation.

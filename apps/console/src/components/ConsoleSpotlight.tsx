@@ -1,6 +1,7 @@
 import {
   RiBookOpenLine,
   RiDashboardLine,
+  RiFolder3Line,
   RiKanbanView2,
   RiRadarLine,
   RiSearchLine,
@@ -45,6 +46,25 @@ const QUICK_ROUTES: readonly QuickRouteDef[] = [
     subtitle: '看板任务流、子步骤与派单编排',
     keywords: ['todos', 'tasks', 'kanban', 'renwu', '待办', '看板'],
     icon: <RiKanbanView2 className="size-4" aria-hidden="true" />,
+  },
+  {
+    path: '/space',
+    title: '空间',
+    subtitle: '成品画廊、资料箱与 Finder 文件系统浏览',
+    keywords: [
+      'space',
+      'files',
+      'finder',
+      'drive',
+      'gallery',
+      'inbox',
+      'kongjian',
+      '空间',
+      '画廊',
+      '资料箱',
+      '文件',
+    ],
+    icon: <RiFolder3Line className="size-4" aria-hidden="true" />,
   },
   {
     path: '/knowledge',

@@ -20,7 +20,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
-import { CronManagerPanel } from '../../components/CronManagerPanel'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
@@ -298,10 +297,12 @@ function HygieneTile({
   )
 }
 
-let cachedWatchSnapshot: RuntimeWatchResponse | null = null
+type WatchSnapshot = RuntimeWatchResponse & { disable_agy_autoupdater?: boolean }
+
+let cachedWatchSnapshot: WatchSnapshot | null = null
 
 export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPageProps>) {
-  const [data, setData] = useState<RuntimeWatchResponse | null>(() => cachedWatchSnapshot)
+  const [data, setData] = useState<WatchSnapshot | null>(() => cachedWatchSnapshot)
   const [loading, setLoading] = useState(() => cachedWatchSnapshot === null)
   const [checking, setChecking] = useState(false)
   const [reconciling, setReconciling] = useState(false)
@@ -971,6 +972,11 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               <span className="rounded-md border border-border/75 bg-card px-2 py-0.5">
                 Claude 自升抑制：{data.disable_claude_autoupdater ? '已开启' : '默认'}
               </span>
+              {typeof data.disable_agy_autoupdater === 'boolean' && (
+                <span className="rounded-md border border-border/75 bg-card px-2 py-0.5">
+                  AGY 自升抑制：{data.disable_agy_autoupdater ? '已开启' : '默认'}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -1069,11 +1075,6 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             </div>
           </div>
         </div>
-      </section>
-
-      {/* Row 3: Full Fleet Cron CRUD Manager (T8.16) */}
-      <section aria-label="舰队定时任务管理">
-        <CronManagerPanel botName={botName} />
       </section>
 
       {/* Upgraded Visual Watch Station DetailSheet */}

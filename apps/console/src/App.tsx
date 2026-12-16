@@ -2,6 +2,7 @@ import {
   RiBookOpenLine,
   RiDashboardLine,
   RiEqualizerLine,
+  RiFolder3Line,
   RiFolderOpenLine,
   RiKanbanView2,
   RiRadarLine,
@@ -44,10 +45,11 @@ import type {
 } from './lib/types'
 import { OverviewPage } from './pages/Overview/OverviewPage'
 import type { TeamTab } from './pages/Team/TeamPage'
-import type { TodosSubView } from './pages/Todos/TodosPage'
 
 const loadTodosPage = () =>
   import('./pages/Todos/TodosPage').then((m) => ({ default: m.TodosPage }))
+const loadSpacePage = () =>
+  import('./pages/Space/SpacePage').then((m) => ({ default: m.SpacePage }))
 const loadKnowledgePage = () =>
   import('./pages/Knowledge/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
 const loadTeamPage = () =>
@@ -60,6 +62,7 @@ const loadWatchPage = () =>
   import('./pages/Watch/WatchPage').then((m) => ({ default: m.WatchPage }))
 
 const TodosPage = lazy(loadTodosPage)
+const SpacePage = lazy(loadSpacePage)
 const KnowledgePage = lazy(loadKnowledgePage)
 const TeamPage = lazy(loadTeamPage)
 const AuditPage = lazy(loadAuditPage)
@@ -87,13 +90,14 @@ function RouteLoadingFallback() {
 }
 
 interface ParsedRoute {
-  path: '/' | '/todos' | '/knowledge' | '/team' | '/audit' | '/skills' | '/watch'
+  path: '/' | '/todos' | '/space' | '/knowledge' | '/team' | '/audit' | '/skills' | '/watch'
   search: string
 }
 
 const VALID_PATHS = new Set<ParsedRoute['path']>([
   '/',
   '/todos',
+  '/space',
   '/knowledge',
   '/team',
   '/audit',
@@ -115,6 +119,23 @@ function parseLocationHref(raw: string): ParsedRoute {
     return { path: '/team', search: qs ? `?${qs}` : '' }
   }
 
+  // Seamless legacy alias: /todos?view=gallery|inbox -> /space?folder=gallery|inbox
+  if (normalizedPath === '/todos' && rawSearch) {
+    const sp = new URLSearchParams(rawSearch)
+    const legacyView = sp.get('view')
+    if (legacyView === 'gallery' || legacyView === 'inbox') {
+      sp.delete('view')
+      sp.set('folder', legacyView)
+      const qs = sp.toString()
+      return { path: '/space', search: qs ? `?${qs}` : '' }
+    }
+    if (legacyView === 'kanban') {
+      sp.delete('view')
+      const qs = sp.toString()
+      return { path: '/todos', search: qs ? `?${qs}` : '' }
+    }
+  }
+
   const path = VALID_PATHS.has(normalizedPath as ParsedRoute['path'])
     ? (normalizedPath as ParsedRoute['path'])
     : '/'
@@ -132,6 +153,7 @@ function readCurrentRoute(): ParsedRoute {
 const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
   '/': '概览',
   '/todos': '任务',
+  '/space': '空间',
   '/knowledge': '知识',
   '/team': '团队',
   '/audit': '审计',
@@ -142,6 +164,7 @@ const PAGE_TITLES: Record<ParsedRoute['path'], string> = {
 const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
   '/': '概览',
   '/todos': '任务看板',
+  '/space': '空间',
   '/knowledge': '知识与记忆',
   '/team': '团队与协作',
   '/audit': '安全审计',
@@ -152,11 +175,12 @@ const DOCUMENT_TITLES: Record<ParsedRoute['path'], string> = {
 const ROUTE_ORDER: Record<ParsedRoute['path'], number> = {
   '/': 0,
   '/todos': 1,
-  '/knowledge': 2,
-  '/team': 3,
-  '/audit': 4,
-  '/skills': 5,
-  '/watch': 6,
+  '/space': 2,
+  '/knowledge': 3,
+  '/team': 4,
+  '/audit': 5,
+  '/skills': 6,
+  '/watch': 7,
 }
 
 type NavTransitionDirection = 'forward' | 'backward' | 'fade'
@@ -315,6 +339,19 @@ function ConsoleAppInner() {
         if (!sp.has('tab')) sp.set('tab', 'colleagues')
         const qs = sp.toString()
         window.history.replaceState({}, '', `/team${qs ? `?${qs}` : ''}`)
+      } else if (normalizedPathname === '/todos' && window.location.search) {
+        const sp = new URLSearchParams(window.location.search)
+        const legacyView = sp.get('view')
+        if (legacyView === 'gallery' || legacyView === 'inbox') {
+          sp.delete('view')
+          sp.set('folder', legacyView)
+          const qs = sp.toString()
+          window.history.replaceState({}, '', `/space${qs ? `?${qs}` : ''}`)
+        } else if (legacyView === 'kanban') {
+          sp.delete('view')
+          const qs = sp.toString()
+          window.history.replaceState({}, '', `/todos${qs ? `?${qs}` : ''}`)
+        }
       }
     }
     const sync = () => applyRouteTransition(readCurrentRoute())
@@ -561,6 +598,7 @@ function ConsoleAppInner() {
             badge: activeTodosCount !== null && activeTodosCount > 0 ? activeTodosCount : undefined,
             badgeTone: 'primary',
           },
+          { id: 'space', title: '空间', href: '/space', icon: RiFolder3Line },
           { id: 'knowledge', title: '知识', href: '/knowledge', icon: RiBookOpenLine },
           { id: 'team', title: '团队', href: '/team', icon: RiTeamLine },
           {
@@ -604,11 +642,22 @@ function ConsoleAppInner() {
   )
 
   const routeParams = useMemo(() => new URLSearchParams(route.search), [route.search])
-  const todosInitialView = ((): TodosSubView | undefined => {
-    const v = routeParams.get('view')
-    if (v === 'kanban' || v === 'gallery' || v === 'inbox') return v
-    return undefined
-  })()
+  const spaceInitialFolder = routeParams.get('folder')
+  const handleSpaceFolderChange = useCallback((nextFolderParam: string | null) => {
+    if (typeof window === 'undefined') return
+    const sp = new URLSearchParams(window.location.search)
+    if (!nextFolderParam) {
+      sp.delete('folder')
+    } else {
+      sp.set('folder', nextFolderParam)
+    }
+    const qs = sp.toString()
+    const nextUrl = `/space${qs ? `?${qs}` : ''}`
+    window.history.replaceState({}, '', nextUrl)
+    setRoute((prev) =>
+      prev.path === '/space' ? { path: '/space', search: qs ? `?${qs}` : '' } : prev,
+    )
+  }, [])
   const teamInitialTab = ((): TeamTab | undefined => {
     const t = routeParams.get('tab')
     if (t === 'colleagues' || t === 'channels' || t === 'org') return t
@@ -895,9 +944,17 @@ function ConsoleAppInner() {
               {route.path === '/todos' && (
                 <TodosPage
                   botName={botName}
-                  initialView={todosInitialView}
                   refreshSeq={recoverySeq}
                   onTodosCountChange={setActiveTodosCount}
+                  onNavigate={navigate}
+                />
+              )}
+              {route.path === '/space' && (
+                <SpacePage
+                  botName={botName}
+                  initialFolder={spaceInitialFolder}
+                  refreshSeq={recoverySeq}
+                  onFolderParamChange={handleSpaceFolderChange}
                 />
               )}
               {route.path === '/knowledge' && (

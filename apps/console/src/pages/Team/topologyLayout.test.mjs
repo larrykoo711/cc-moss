@@ -726,9 +726,9 @@ test('multi-squad 12-member tall squad + 4-member flat squad + 2 standalones ali
   const deltaCard = built.nodes.find((n) => n.id === sessionNodeId('delta'))
   assert.ok(alphaFleet && betaFleet && gammaCard && deltaCard)
 
-  // Flat 4-member beta-studio wraps into balanced 2x2 grid (~644x436), not skinny 4x1 ribbon (~1268x252)
-  assert.equal(betaFleet.width, 644, `expected 2x2 beta-studio width 644, got ${betaFleet.width}`)
-  assert.equal(betaFleet.height, 436, `expected 2x2 beta-studio height 436, got ${betaFleet.height}`)
+  // Flat 4-member beta-studio wraps into balanced 2x2 grid (660x408), not skinny 4x1 ribbon
+  assert.equal(betaFleet.width, 660, `expected 2x2 beta-studio width 660, got ${betaFleet.width}`)
+  assert.equal(betaFleet.height, 408, `expected 2x2 beta-studio height 408, got ${betaFleet.height}`)
 
   // All 4 top-level workspaces sit cleanly side-by-side on Row 1 (identical Y)
   assert.equal(betaFleet.position.y, alphaFleet.position.y)

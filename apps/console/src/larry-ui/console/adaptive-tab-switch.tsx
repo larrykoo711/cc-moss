@@ -1,6 +1,5 @@
 // @larry-ui-source: components/console/adaptive-tab-switch.tsx
 import { RiArrowDownSLine, RiCheckLine, RiCloseLine } from '@remixicon/react'
-import { joinClass } from '../../lib/cn'
 import { Dialog, Popover, Tooltip } from 'radix-ui'
 import {
   useCallback,
@@ -120,6 +119,10 @@ const SIZE_TOKENS: Record<
   },
 }
 
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
+
 function useIsSmallViewport(): boolean {
   const [small, setSmall] = useState(false)
   useEffect(() => {
@@ -176,8 +179,14 @@ export function AdaptiveTabSwitch<T extends string = string>({
 
   const [collapsed, setCollapsed] = useState(false)
   const [open, setOpen] = useState(false)
-  const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null)
+  const [indicator, setIndicator] = useState<{ left: number; width: number; animate: boolean } | null>(
+    null,
+  )
   const collapsedRef = useRef(false)
+  const itemsSig = items.map((it) => it.value).join('\0')
+  const prevItemsSigRef = useRef(itemsSig)
+  const prevValueRef = useRef(value)
+  const prevCollapsedRef = useRef(collapsed)
 
   const sz = SIZE_TOKENS[size]
   const activeItem = items.find((item) => item.value === value) ?? items[0]
@@ -243,21 +252,48 @@ export function AdaptiveTabSwitch<T extends string = string>({
     return () => ro.disconnect()
   }, [evaluateWidth, items, size, variant, collapseStrategy, resolvedForcePx])
 
-  // Measure active sliding pill / thumb whenever expanded, value, or items change
+  // Measure active sliding pill / thumb whenever expanded, value, or items change.
+  // Only animate smoothly when `value` changes within the same item set; snap cleanly
+  // on initial mount, uncollapse, or item-list structural change to prevent bounce-back.
   useLayoutEffect(() => {
-    if (collapsed) return
+    if (collapsed) {
+      prevCollapsedRef.current = true
+      return
+    }
     const track = trackRef.current
     if (!track) return
-    const measureIndicator = () => {
+
+    const sameItemSet = prevItemsSigRef.current === itemsSig
+    const valueChanged = prevValueRef.current !== value
+    const wasCollapsed = prevCollapsedRef.current
+    prevItemsSigRef.current = itemsSig
+    prevValueRef.current = value
+    prevCollapsedRef.current = false
+
+    const shouldAnimate = sameItemSet && valueChanged && !wasCollapsed
+
+    const measureIndicator = (animate: boolean) => {
       const activeEl = track.querySelector<HTMLElement>('[data-active="true"]')
-      setIndicator(activeEl ? { left: activeEl.offsetLeft, width: activeEl.offsetWidth } : null)
+      if (!activeEl) {
+        setIndicator((prev) => (prev === null ? prev : null))
+        return
+      }
+      const nextLeft = activeEl.offsetLeft
+      const nextWidth = activeEl.offsetWidth
+      setIndicator((prev) => {
+        if (prev && prev.left === nextLeft && prev.width === nextWidth && prev.animate === animate) {
+          return prev
+        }
+        return { left: nextLeft, width: nextWidth, animate: Boolean(prev) && animate }
+      })
     }
-    measureIndicator()
+
+    measureIndicator(shouldAnimate)
     if (typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(measureIndicator)
+    const ro = new ResizeObserver(() => measureIndicator(false))
     ro.observe(track)
     return () => ro.disconnect()
-  }, [collapsed, value, items, size, variant])
+  }, [collapsed, value, itemsSig, size, variant])
 
   function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (disabled) return
@@ -445,6 +481,8 @@ export function AdaptiveTabSwitch<T extends string = string>({
     </button>
   )
 
+  const isNeverCollapse = collapseStrategy === 'never'
+
   return (
     <div
       ref={hostRef}
@@ -452,36 +490,43 @@ export function AdaptiveTabSwitch<T extends string = string>({
       data-variant={variant}
       data-size={size}
       data-collapsed={collapsed ? 'true' : 'false'}
-      className={joinClass('relative flex w-full min-w-0 items-center', className)}
+      className={joinClass(
+        isNeverCollapse
+          ? 'relative inline-flex w-fit shrink-0 items-center'
+          : 'relative flex w-full min-w-0 items-center',
+        className,
+      )}
     >
       {/* Clipped invisible clone matching expanded geometry 1:1 for exact ResizeObserver measurement without inflating ancestor scrollWidth */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 overflow-hidden"
-      >
+      {!isNeverCollapse && (
         <div
-          ref={measureRef}
-          className={joinClass(
-            'pointer-events-none invisible absolute top-0 left-0 inline-flex w-max shrink-0 items-center gap-1 rounded-[10px]',
-            sz.height,
-            sz.trackPad,
-          )}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 overflow-hidden"
         >
-          {items.map((item) => {
-            const Icon = item.icon
-            return (
-              <span
-                key={item.value}
-                className={joinClass('inline-flex items-center rounded-md font-medium whitespace-nowrap', sz.btn)}
-              >
-                {Icon && <Icon aria-hidden="true" className={joinClass(sz.icon, 'shrink-0')} />}
-                <span>{item.label}</span>
-                {renderCountBadge(item.count, false, 'expanded')}
-              </span>
-            )
-          })}
+          <div
+            ref={measureRef}
+            className={joinClass(
+              'pointer-events-none invisible absolute top-0 left-0 inline-flex w-max shrink-0 items-center gap-1 rounded-[10px]',
+              sz.height,
+              sz.trackPad,
+            )}
+          >
+            {items.map((item) => {
+              const Icon = item.icon
+              return (
+                <span
+                  key={item.value}
+                  className={joinClass('inline-flex items-center rounded-md font-medium whitespace-nowrap', sz.btn)}
+                >
+                  {Icon && <Icon aria-hidden="true" className={joinClass(sz.icon, 'shrink-0')} />}
+                  <span>{item.label}</span>
+                  {renderCountBadge(item.count, false, 'expanded')}
+                </span>
+              )
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
       {collapsed ? (
         useMobileSheet ? (
@@ -564,13 +609,16 @@ export function AdaptiveTabSwitch<T extends string = string>({
                 aria-hidden="true"
                 data-slot={variant === 'pill-tabs' ? 'pill-indicator' : 'segmented-thumb'}
                 className={joinClass(
-                  'pointer-events-none absolute left-0 rounded-md border border-transparent transition-[transform,width] duration-200 ease-[var(--ease-spring-soft)] motion-reduce:transition-none',
+                  'pointer-events-none absolute left-0 rounded-md border border-transparent motion-reduce:transition-none',
+                  indicator.animate
+                    ? 'transition-[transform,width] duration-150 ease-out'
+                    : 'transition-none',
                   sz.inset,
                   variant === 'pill-tabs' ? 'bg-primary' : 'bg-card shadow-xs',
                 )}
                 style={{
                   width: indicator.width,
-                  transform: `translateX(${indicator.left}px)`,
+                  transform: `translate3d(${indicator.left}px, 0, 0)`,
                 }}
               />
             )}
@@ -591,6 +639,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
                   aria-selected={variant === 'pill-tabs' ? active : undefined}
                   aria-checked={variant === 'segmented' ? active : undefined}
                   data-active={active ? 'true' : 'false'}
+                  data-no-press=""
                   tabIndex={active ? 0 : -1}
                   disabled={itemDisabled}
                   onClick={(event) => {
@@ -599,7 +648,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
                     onChange(item.value)
                   }}
                   className={joinClass(
-                    'relative z-10 inline-flex cursor-pointer items-center rounded-md font-medium whitespace-nowrap transition-[color,background-color] duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+                    'relative z-10 inline-flex cursor-pointer items-center rounded-md font-medium whitespace-nowrap transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
                     sz.btn,
                     active
                       ? variant === 'pill-tabs'
@@ -607,7 +656,7 @@ export function AdaptiveTabSwitch<T extends string = string>({
                         : 'text-foreground'
                       : variant === 'segmented'
                         ? 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
-                        : 'text-muted-foreground hover:bg-accent/85 hover:text-accent-foreground',
+                        : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
                   {Icon && <Icon aria-hidden="true" className={joinClass(sz.icon, 'shrink-0')} />}

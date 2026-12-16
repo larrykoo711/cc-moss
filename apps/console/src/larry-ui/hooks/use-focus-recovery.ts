@@ -1,3 +1,4 @@
+// @larry-ui-source: components/hooks/use-focus-recovery.ts
 import { useCallback, useEffect, useRef, type KeyboardEvent, type RefObject } from 'react'
 import {
   computeRovingIndex,

@@ -5,8 +5,6 @@ import {
   RiCloseLine,
   RiFilter3Line,
   RiFlagLine,
-  RiFolderReceivedLine,
-  RiGalleryView2,
   RiKanbanView2,
   RiLayoutGridLine,
   RiLayoutRowLine,
@@ -17,42 +15,27 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
-  AdaptiveTabSwitch,
   FacetedFilter,
   MossTooltip,
-  SwapStage,
   useDashboardRefresh,
-  type AdaptiveTabItem,
   type FacetedFilterOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
-import { formatBytes } from '../../lib/format'
 import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
-import type {
-  DeliverableItem,
-  InboxResponse,
-  TodoColumn,
-  TodoItem,
-  TodoPriority,
-  TodoStep,
-} from '../../lib/types'
+import type { TodoColumn, TodoItem, TodoPriority, TodoStep } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { isBoolean, isOneOf, usePersistedState } from '../../lib/usePersistedState'
 import { FleetDeliveryVisualStrip } from './FleetDeliveryVisualStrip'
-import { InboxPanel } from './InboxPanel'
 import { KanbanBoard, TODO_COLUMN_LABEL } from './KanbanBoard'
-import { OutboxGallery } from './OutboxGallery'
 import { TodoCreateModal, type CreateModalMode } from './TodoCreateModal'
 import { TodoDetailSheet } from './TodoDetailSheet'
 
-export type TodosSubView = 'kanban' | 'gallery' | 'inbox'
-
 export interface TodosPageProps {
   botName?: string
-  initialView?: TodosSubView
   refreshSeq?: number
   onTodosCountChange?: (activeCount: number) => void
+  onNavigate?: (href: string) => void
 }
 
 const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority>[] = [
@@ -62,28 +45,17 @@ const PRIORITY_FILTER_OPTIONS: readonly FacetedFilterOption<'ALL' | TodoPriority
   { value: 'P2', label: 'P2 常规', dotColor: 'var(--subtle)' },
 ]
 
-const isTodosSubView = isOneOf<TodosSubView>(['kanban', 'gallery', 'inbox'])
 const isTodoPriorityFilter = isOneOf<'ALL' | TodoPriority>(['ALL', 'P0', 'P1', 'P2'])
 
 export function TodosPage({
   botName = 'Moss',
-  initialView,
   refreshSeq = 0,
   onTodosCountChange,
+  onNavigate,
 }: Readonly<TodosPageProps>) {
-  const [persistedSubView, setPersistedSubView] = usePersistedState<TodosSubView>(
-    'todos.subView',
-    'kanban',
-    { validate: isTodosSubView },
-  )
-  const [subView, setSubViewState] = useState<TodosSubView>(initialView ?? persistedSubView)
   const [todos, setTodos] = useState<TodoItem[]>([])
-  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([])
-  const [inbox, setInbox] = useState<InboxResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [deliverablesError, setDeliverablesError] = useState<string | null>(null)
-  const [inboxError, setInboxError] = useState<string | null>(null)
 
   // Kanban filters & density (persisted, rendered as compact icon controls in Global Header)
   const [priorityFilter, setPriorityFilter] = usePersistedState<'ALL' | TodoPriority>(
@@ -117,21 +89,6 @@ export function TodosPage({
   const [priority, setPriority] = useState<TodoPriority>('P1')
   const [creating, setCreating] = useState(false)
 
-  const setSubView = useCallback(
-    (next: TodosSubView) => {
-      setSubViewState(next)
-      setPersistedSubView(next)
-    },
-    [setPersistedSubView],
-  )
-
-  useEffect(() => {
-    if (initialView !== undefined) {
-      setSubViewState(initialView)
-      setPersistedSubView(initialView)
-    }
-  }, [initialView, setPersistedSubView])
-
   const prevRefreshSeqRef = useRef(refreshSeq)
   const todosRef = useRef<TodoItem[]>(todos)
   todosRef.current = todos
@@ -164,39 +121,18 @@ export function TodosPage({
     }
 
     try {
-      const [todosRes, delRes, inboxRes] = await Promise.allSettled([
-        api.getTodos(controller.signal),
-        api.getDeliverables(controller.signal),
-        api.getInbox(controller.signal),
-      ])
-
+      const todosRes = await api.getTodos(controller.signal)
       if (controller.signal.aborted) return
 
-      if (todosRes.status === 'fulfilled') {
-        if (pendingMutationsRef.current === 0 && mutationEpochRef.current === startEpoch) {
-          hasLoadedTodosRef.current = true
-          setTodos(todosRes.value.items)
-        }
-        setError(null)
-      } else if (!silent) {
-        const err = todosRes.reason
+      if (pendingMutationsRef.current === 0 && mutationEpochRef.current === startEpoch) {
+        hasLoadedTodosRef.current = true
+        setTodos(todosRes.items)
+      }
+      setError(null)
+    } catch (err) {
+      if (controller.signal.aborted) return
+      if (!silent) {
         setError(err instanceof Error ? err.message : '加载任务数据失败')
-      }
-
-      if (delRes.status === 'fulfilled') {
-        setDeliverables(delRes.value.items)
-        setDeliverablesError(null)
-      } else {
-        const err = delRes.reason
-        setDeliverablesError(err instanceof Error ? err.message : '加载成品画廊失败')
-      }
-
-      if (inboxRes.status === 'fulfilled') {
-        setInbox(inboxRes.value)
-        setInboxError(null)
-      } else {
-        const err = inboxRes.reason
-        setInboxError(err instanceof Error ? err.message : '加载资料箱失败')
       }
     } finally {
       if (loadAbortRef.current === controller) {
@@ -262,11 +198,10 @@ export function TodosPage({
         ),
         icon: <RiKanbanView2 className="size-4" aria-hidden="true" />,
         onSelect: () => {
-          setSubView('kanban')
           setSelectedTodoId(todo.id)
         },
       })),
-    [todos, setSubView],
+    [todos],
   )
 
   usePageSearch({
@@ -457,44 +392,6 @@ export function TodosPage({
     }
   }
 
-  const tabs: readonly AdaptiveTabItem<TodosSubView>[] = useMemo(
-    () => [
-      {
-        value: 'kanban',
-        label: '看板',
-        count: todos.length,
-        icon: RiKanbanView2,
-      },
-      {
-        value: 'gallery',
-        label: '成品画廊',
-        count: deliverables.length,
-        icon: RiGalleryView2,
-      },
-      {
-        value: 'inbox',
-        label: '资料箱',
-        count: inbox ? formatBytes(inbox.used_bytes) : '0 B',
-        icon: RiFolderReceivedLine,
-      },
-    ],
-    [todos.length, deliverables.length, inbox],
-  )
-
-  const headerCenter = useMemo(
-    () => (
-      <AdaptiveTabSwitch
-        size="sm"
-        variant="pill-tabs"
-        label="任务子视图"
-        items={tabs}
-        value={subView}
-        onChange={setSubView}
-      />
-    ),
-    [tabs, subView],
-  )
-
   const activeKanbanFilters =
     (priorityFilter !== 'ALL' ? 1 : 0) + (onlyWithArtifacts ? 1 : 0) + (compact ? 1 : 0)
 
@@ -507,236 +404,229 @@ export function TodosPage({
   const headerRight = useMemo(
     () => (
       <div className="flex items-center gap-1.5">
-        {subView === 'kanban' && (
-          <>
-            {/* Desktop expanded view controls */}
-            <div className="hidden items-center gap-1.5 md:flex">
-              <FacetedFilter
-                compact="lit"
-                align="end"
-                label="优先级"
-                value={priorityFilter}
-                allValue="ALL"
-                onChange={setPriorityFilter}
-                options={PRIORITY_FILTER_OPTIONS}
-                icon={<RiFlagLine className="size-3.5 shrink-0" aria-hidden="true" />}
-              />
+        {/* Desktop expanded view controls */}
+        <div className="hidden items-center gap-1.5 md:flex">
+          <FacetedFilter
+            compact="lit"
+            align="end"
+            label="优先级"
+            value={priorityFilter}
+            allValue="ALL"
+            onChange={setPriorityFilter}
+            options={PRIORITY_FILTER_OPTIONS}
+            icon={<RiFlagLine className="size-3.5 shrink-0" aria-hidden="true" />}
+          />
 
-              <MossTooltip side="bottom" content={onlyWithArtifacts ? '取消仅看有成品' : '仅看有成品'}>
+          <MossTooltip side="bottom" content={onlyWithArtifacts ? '取消仅看有成品' : '仅看有成品'}>
+            <button
+              type="button"
+              aria-label="仅看有成品"
+              aria-pressed={onlyWithArtifacts}
+              onClick={() => setOnlyWithArtifacts((v) => !v)}
+              className={[
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                onlyWithArtifacts
+                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+              ].join(' ')}
+            >
+              <RiAttachment2 className="size-3.5" aria-hidden="true" />
+            </button>
+          </MossTooltip>
+
+          <MossTooltip side="bottom" content={showVisualStrip ? '收起交付概览条' : '展开交付概览条'}>
+            <button
+              type="button"
+              aria-label={showVisualStrip ? '收起交付概览条' : '展开交付概览条'}
+              aria-pressed={showVisualStrip}
+              onClick={() => setShowVisualStrip((v) => !v)}
+              className={[
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                showVisualStrip
+                  ? 'border-primary-border bg-primary-soft text-primary-ink shadow-2xs'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+              ].join(' ')}
+            >
+              <RiBarChartHorizontalLine className="size-3.5" aria-hidden="true" />
+            </button>
+          </MossTooltip>
+
+          <MossTooltip side="bottom" content={compact ? '切换舒适视图' : '切换紧凑视图'}>
+            <button
+              type="button"
+              aria-label={compact ? '切换舒适视图' : '切换紧凑视图'}
+              aria-pressed={compact}
+              onClick={() => setCompact((v) => !v)}
+              className={[
+                'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                compact
+                  ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+              ].join(' ')}
+            >
+              {compact ? (
+                <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
+              ) : (
+                <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </MossTooltip>
+
+          {activeKanbanFilters > 0 && (
+            <MossTooltip side="bottom" content="重置筛选">
+              <button
+                type="button"
+                aria-label="重置筛选"
+                onClick={handleResetKanbanFilters}
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+              >
+                <RiCloseLine className="size-3.5" aria-hidden="true" />
+              </button>
+            </MossTooltip>
+          )}
+        </div>
+
+        {/* Mobile grouped filter & view options popover */}
+        <PopoverPrimitive.Root>
+          <PopoverPrimitive.Trigger asChild>
+            <button
+              type="button"
+              aria-label="看板筛选与视图选项"
+              className={[
+                'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors md:hidden',
+                activeKanbanFilters > 0
+                  ? 'border-primary-border bg-primary-soft text-primary-ink'
+                  : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
+              ].join(' ')}
+            >
+              <RiFilter3Line className="size-3.5" aria-hidden="true" />
+              {activeKanbanFilters > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+                />
+              )}
+            </button>
+          </PopoverPrimitive.Trigger>
+          <PopoverPrimitive.Portal>
+            <PopoverPrimitive.Content
+              tabIndex={-1}
+              align="end"
+              sideOffset={6}
+              onOpenAutoFocus={(e) => e.preventDefault()}
+              onCloseAutoFocus={(e) => e.preventDefault()}
+              className="console-popover-surface z-50 w-56 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-muted-foreground">优先级筛选</span>
+                  {activeKanbanFilters > 0 && (
+                    <MossTooltip side="top" content="重置筛选">
+                      <button
+                        type="button"
+                        aria-label="重置筛选"
+                        onClick={handleResetKanbanFilters}
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
+                      >
+                        <RiCloseLine className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </MossTooltip>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PRIORITY_FILTER_OPTIONS.map((opt) => {
+                    const active = priorityFilter === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setPriorityFilter(opt.value)}
+                        className={[
+                          'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] transition-colors',
+                          active
+                            ? 'border-primary bg-primary font-semibold text-primary-foreground shadow-2xs'
+                            : 'border-border bg-card font-medium text-foreground hover:bg-surface-stage',
+                        ].join(' ')}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              <div className="space-y-1.5 border-t border-border pt-2.5">
                 <button
                   type="button"
-                  aria-label="仅看有成品"
                   aria-pressed={onlyWithArtifacts}
                   onClick={() => setOnlyWithArtifacts((v) => !v)}
                   className={[
-                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
                     onlyWithArtifacts
-                      ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
-                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                      ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
+                      : 'border-border bg-card text-foreground hover:bg-surface-stage',
                   ].join(' ')}
                 >
-                  <RiAttachment2 className="size-3.5" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <RiAttachment2 className="size-3.5" aria-hidden="true" />
+                    <span>仅看有成品</span>
+                  </span>
+                  <span className="text-[11px]">{onlyWithArtifacts ? '已开' : '关'}</span>
                 </button>
-              </MossTooltip>
-
-              <MossTooltip side="bottom" content={showVisualStrip ? '收起交付概览条' : '展开交付概览条'}>
                 <button
                   type="button"
-                  aria-label={showVisualStrip ? '收起交付概览条' : '展开交付概览条'}
                   aria-pressed={showVisualStrip}
                   onClick={() => setShowVisualStrip((v) => !v)}
                   className={[
-                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
                     showVisualStrip
-                      ? 'border-primary-border bg-primary-soft text-primary-ink shadow-2xs'
-                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                      ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
+                      : 'border-border bg-card text-foreground hover:bg-surface-stage',
                   ].join(' ')}
                 >
-                  <RiBarChartHorizontalLine className="size-3.5" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <RiBarChartHorizontalLine className="size-3.5" aria-hidden="true" />
+                    <span>交付概览条</span>
+                  </span>
+                  <span className="text-[11px]">{showVisualStrip ? '显示' : '隐藏'}</span>
                 </button>
-              </MossTooltip>
-
-              <MossTooltip side="bottom" content={compact ? '切换舒适视图' : '切换紧凑视图'}>
                 <button
                   type="button"
-                  aria-label={compact ? '切换舒适视图' : '切换紧凑视图'}
                   aria-pressed={compact}
                   onClick={() => setCompact((v) => !v)}
                   className={[
-                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors',
+                    'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
                     compact
-                      ? 'border-primary bg-primary text-primary-foreground shadow-2xs hover:bg-primary-hover'
-                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                      ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
+                      : 'border-border bg-card text-foreground hover:bg-surface-stage',
                   ].join(' ')}
                 >
-                  {compact ? (
-                    <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
-                  ) : (
-                    <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
-                  )}
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    {compact ? (
+                      <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>紧凑卡片视图</span>
+                  </span>
+                  <span className="text-[11px]">{compact ? '已开' : '关'}</span>
                 </button>
-              </MossTooltip>
+              </div>
+            </PopoverPrimitive.Content>
+          </PopoverPrimitive.Portal>
+        </PopoverPrimitive.Root>
 
-              {activeKanbanFilters > 0 && (
-                <MossTooltip side="bottom" content="重置筛选">
-                  <button
-                    type="button"
-                    aria-label="重置筛选"
-                    onClick={handleResetKanbanFilters}
-                    className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card-soft text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
-                  >
-                    <RiCloseLine className="size-3.5" aria-hidden="true" />
-                  </button>
-                </MossTooltip>
-              )}
-            </div>
-
-            {/* Mobile grouped filter & view options popover (keeps header spacious) */}
-            <PopoverPrimitive.Root>
-              <PopoverPrimitive.Trigger asChild>
-                <button
-                  type="button"
-                  aria-label="看板筛选与视图选项"
-                  className={[
-                    'relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border transition-colors md:hidden',
-                    activeKanbanFilters > 0
-                      ? 'border-primary-border bg-primary-soft text-primary-ink'
-                      : 'border-border bg-card text-muted-foreground hover:border-primary-border hover:text-foreground',
-                  ].join(' ')}
-                >
-                  <RiFilter3Line className="size-3.5" aria-hidden="true" />
-                  {activeKanbanFilters > 0 && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
-                    />
-                  )}
-                </button>
-              </PopoverPrimitive.Trigger>
-              <PopoverPrimitive.Portal>
-                <PopoverPrimitive.Content
-                  tabIndex={-1}
-                  align="end"
-                  sideOffset={6}
-                  onOpenAutoFocus={(e) => e.preventDefault()}
-                  onCloseAutoFocus={(e) => e.preventDefault()}
-                  className="console-popover-surface z-50 w-56 space-y-3 rounded-[var(--r-popover)] border border-border bg-popover p-3 text-xs text-popover-foreground shadow-[var(--shadow-md)] outline-none"
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-muted-foreground">优先级筛选</span>
-                      {activeKanbanFilters > 0 && (
-                        <MossTooltip side="top" content="重置筛选">
-                          <button
-                            type="button"
-                            aria-label="重置筛选"
-                            onClick={handleResetKanbanFilters}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-micro)] text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
-                          >
-                            <RiCloseLine className="size-3.5" aria-hidden="true" />
-                          </button>
-                        </MossTooltip>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {PRIORITY_FILTER_OPTIONS.map((opt) => {
-                        const active = priorityFilter === opt.value
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() => setPriorityFilter(opt.value)}
-                            className={[
-                              'inline-flex h-7.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border px-2 text-[11.5px] transition-colors',
-                              active
-                                ? 'border-primary bg-primary font-semibold text-primary-foreground shadow-2xs'
-                                : 'border-border bg-card font-medium text-foreground hover:bg-surface-stage',
-                            ].join(' ')}
-                          >
-                            {opt.label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                  <div className="space-y-1.5 border-t border-border pt-2.5">
-                    <button
-                      type="button"
-                      aria-pressed={onlyWithArtifacts}
-                      onClick={() => setOnlyWithArtifacts((v) => !v)}
-                      className={[
-                        'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
-                        onlyWithArtifacts
-                          ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
-                          : 'border-border bg-card text-foreground hover:bg-surface-stage',
-                      ].join(' ')}
-                    >
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <RiAttachment2 className="size-3.5" aria-hidden="true" />
-                        <span>仅看有成品</span>
-                      </span>
-                      <span className="text-[11px]">{onlyWithArtifacts ? '已开' : '关'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={showVisualStrip}
-                      onClick={() => setShowVisualStrip((v) => !v)}
-                      className={[
-                        'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
-                        showVisualStrip
-                          ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
-                          : 'border-border bg-card text-foreground hover:bg-surface-stage',
-                      ].join(' ')}
-                    >
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <RiBarChartHorizontalLine className="size-3.5" aria-hidden="true" />
-                        <span>交付概览条</span>
-                      </span>
-                      <span className="text-[11px]">{showVisualStrip ? '显示' : '隐藏'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={compact}
-                      onClick={() => setCompact((v) => !v)}
-                      className={[
-                        'flex w-full cursor-pointer items-center justify-between rounded-[var(--r-control-sm)] border px-2.5 py-1.5 text-left transition-colors',
-                        compact
-                          ? 'border-primary bg-primary-soft font-semibold text-primary-ink'
-                          : 'border-border bg-card text-foreground hover:bg-surface-stage',
-                      ].join(' ')}
-                    >
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        {compact ? (
-                          <RiLayoutRowLine className="size-3.5" aria-hidden="true" />
-                        ) : (
-                          <RiLayoutGridLine className="size-3.5" aria-hidden="true" />
-                        )}
-                        <span>紧凑卡片视图</span>
-                      </span>
-                      <span className="text-[11px]">{compact ? '已开' : '关'}</span>
-                    </button>
-                  </div>
-                </PopoverPrimitive.Content>
-              </PopoverPrimitive.Portal>
-            </PopoverPrimitive.Root>
-          </>
-        )}
-
-        {subView === 'kanban' && (
-          <button
-            type="button"
-            aria-label="新建任务"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
-          >
-            <RiAddLine className="size-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">新建任务</span>
-          </button>
-        )}
+        <button
+          type="button"
+          aria-label="新建任务"
+          onClick={() => setCreateOpen(true)}
+          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
+        >
+          <RiAddLine className="size-3.5" aria-hidden="true" />
+          <span className="hidden sm:inline">新建任务</span>
+        </button>
       </div>
     ),
     [
-      subView,
       priorityFilter,
       setPriorityFilter,
       onlyWithArtifacts,
@@ -751,28 +641,16 @@ export function TodosPage({
   )
 
   usePageChrome({
-    center: headerCenter,
     right: headerRight,
-    layoutMode: subView === 'kanban' ? 'fixed' : 'scroll',
+    layoutMode: 'fixed',
     contentMaxWidth: 'full',
-    contentPadding: subView === 'kanban' ? 'compact' : 'comfortable',
+    contentPadding: 'compact',
   })
   useDashboardRefresh(() => loadAll(), { mode: 'auto', label: '刷新任务看板' })
 
   return (
-    <div
-      className={
-        subView === 'kanban' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
-      }
-    >
-      <SwapStage
-        activeKey={subView}
-        slot="todos-tab-stage"
-        className={
-          subView === 'kanban' ? 'flex min-h-0 flex-1 flex-col gap-3' : 'space-y-4'
-        }
-      >
-        {error && todos.length === 0 && subView === 'kanban' ? (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {error && todos.length === 0 ? (
         <div className="rounded-[var(--r-card)] border border-crimson-border bg-crimson-soft p-5 text-xs text-crimson-ink">
           <div className="font-semibold">任务数据加载失败</div>
           <p className="mt-1 opacity-90">{error}</p>
@@ -785,7 +663,7 @@ export function TodosPage({
             <span>重试</span>
           </button>
         </div>
-      ) : subView === 'kanban' ? (
+      ) : (
         <>
           {error && todos.length > 0 && (
             <div
@@ -829,53 +707,7 @@ export function TodosPage({
             </>
           )}
         </>
-      ) : subView === 'gallery' ? (
-        <div className="space-y-3">
-          {deliverablesError && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
-            >
-              <span>
-                成品画廊刷新失败{deliverables.length > 0 ? '，已保留已加载条目' : ''}：
-                {deliverablesError}
-              </span>
-              <button
-                type="button"
-                onClick={() => void loadAll()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-              >
-                <RiRefreshLine className="size-3" aria-hidden="true" />
-                <span>重试</span>
-              </button>
-            </div>
-          )}
-          <OutboxGallery botName={botName} items={deliverables} loading={loading} />
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {inboxError && (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3.5 py-2 text-xs text-crimson-ink"
-            >
-              <span>
-                资料箱刷新失败{inbox ? '，已保留已加载数据' : ''}：{inboxError}
-              </span>
-              <button
-                type="button"
-                onClick={() => void loadAll()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] border border-crimson-border bg-card px-2 py-0.5 text-[11px] font-semibold text-crimson-ink transition-colors hover:bg-crimson-soft"
-              >
-                <RiRefreshLine className="size-3" aria-hidden="true" />
-                <span>重试</span>
-              </button>
-            </div>
-          )}
-          <InboxPanel botName={botName} inbox={inbox} loading={loading} />
-        </div>
       )}
-      </SwapStage>
 
       {/* Task Detail Sheet */}
       <TodoDetailSheet
@@ -888,9 +720,10 @@ export function TodosPage({
         onMove={handleMoveTodo}
         onUpdateSteps={handleUpdateSteps}
         onDelete={handleDeleteTodo}
+        onNavigate={onNavigate}
       />
 
-      {/* Minimal Centered Task Dispatch Modal (Agent-first + lightweight manual toggle) */}
+      {/* Minimal Centered Task Dispatch Modal */}
       <TodoCreateModal
         open={createOpen}
         botName={botName}

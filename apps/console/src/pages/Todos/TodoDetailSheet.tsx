@@ -29,6 +29,7 @@ export interface TodoDetailSheetProps {
   onMove: (id: string, column: TodoColumn) => Promise<void>
   onUpdateSteps: (id: string, steps: TodoStep[]) => Promise<void>
   onDelete: (id: string) => Promise<void>
+  onNavigate?: (href: string) => void
 }
 
 type DispatchMode = 'advance' | 'decompose'
@@ -141,6 +142,7 @@ export function TodoDetailSheet({
   onMove,
   onUpdateSteps,
   onDelete,
+  onNavigate,
 }: Readonly<TodoDetailSheetProps>) {
   const [newStepText, setNewStepText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -516,7 +518,22 @@ export function TodoDetailSheet({
       {/* Linked Deliverables */}
       {todo.artifact_paths.length > 0 && (
         <section className="space-y-2">
-          <div className="text-xs font-semibold text-muted-foreground">关联交付成品</div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-muted-foreground">关联交付成品</div>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false)
+                  onNavigate('/space?folder=gallery')
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-micro)] px-1.5 py-0.5 text-[11px] font-medium text-primary-ink transition-colors hover:bg-primary-soft"
+              >
+                <span>在空间画廊查看</span>
+                <RiExternalLinkLine className="size-3" aria-hidden="true" />
+              </button>
+            )}
+          </div>
           <div className="space-y-2">
             {todo.artifact_paths.map((relPath) => {
               const url = `/api/v1/files/media?scope=outbox&path=${encodeURIComponent(relPath)}`

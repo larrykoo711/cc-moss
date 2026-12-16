@@ -331,10 +331,10 @@ export function OverviewRightRail({
           </h3>
           <button
             type="button"
-            onClick={() => onNavigate('/todos?view=gallery')}
+            onClick={() => onNavigate('/space?folder=gallery')}
             className="inline-flex cursor-pointer items-center gap-0.5 rounded-[var(--r-micro)] px-1.5 py-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-primary-soft hover:text-primary-ink"
           >
-            <span>画廊</span>
+            <span>空间画廊</span>
             <RiArrowRightSLine className="size-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -352,7 +352,7 @@ export function OverviewRightRail({
               >
                 <button
                   type="button"
-                  onClick={() => onNavigate('/todos?view=gallery')}
+                  onClick={() => onNavigate('/space?folder=gallery')}
                   className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-control-sm)] px-2 py-2 text-left transition-colors hover:bg-primary-soft/70"
                 >
                   <div className="min-w-0">

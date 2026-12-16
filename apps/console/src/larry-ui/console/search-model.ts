@@ -1,3 +1,4 @@
+// @larry-ui-source: components/console/search-model.ts
 /**
  * Pure TypeScript search model shared across inline SearchInputBar,
  * SearchTrigger, global SpotlightSearch, and full-page URL handoff.

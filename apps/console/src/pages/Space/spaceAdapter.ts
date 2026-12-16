@@ -1,0 +1,615 @@
+import type {
+  DriveAccessScope,
+  DriveEntry,
+  DriveFileCategory,
+  DriveQuotaConfig,
+  DriveStorageSegment,
+} from '../../components/larry-ui'
+import type { DeliverableItem, InboxMediaItem, InboxResponse } from '../../lib/types'
+
+export const SPACE_GALLERY_FOLDER_ID = 'root:gallery'
+export const SPACE_INBOX_FOLDER_ID = 'root:inbox'
+export const DEFAULT_INBOX_QUOTA_BYTES = 524_288_000
+export const MAX_PREVIEW_FETCH_BYTES = 256 * 1024
+
+export type SpaceTopSection = 'all' | 'gallery' | 'inbox'
+
+export interface SpacePreviewData {
+  html?: string
+  excerpt?: string
+}
+
+export interface SpaceEntryMeta {
+  id: string
+  source: 'gallery' | 'inbox' | 'folder'
+  relPath: string
+  canonicalPath: string
+  previewUrl?: string
+  downloadUrl?: string
+  isHtml: boolean
+  isTextPreviewable: boolean
+  sizeBytes: number
+  deliverable?: DeliverableItem
+  inboxItem?: InboxMediaItem
+}
+
+export interface SpaceDriveModel {
+  entries: DriveEntry[]
+  metaById: Record<string, SpaceEntryMeta>
+  quota: DriveQuotaConfig
+  stats: {
+    galleryCount: number
+    inboxCount: number
+    totalCount: number
+    galleryBytes: number
+    inboxBytes: number
+  }
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif|svg|bmp|ico|tiff?)$/i
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv|avi|mpeg|mpg)$/i
+const ARCHIVE_EXT_RE = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|dmg|pkg|iso)$/i
+const HTML_EXT_RE = /\.html?$/i
+const DOC_EXT_RE = /\.(md|markdown|mdx|txt|pdf|docx?|pptx?|xlsx?|rtf|pages|numbers|key|csv|tsv)$/i
+const CODE_EXT_RE =
+  /\.(log|json|jsonc|jsonl|xml|toml|ya?ml|ini|env|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|sass|less|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|hpp|cs|swift|kt|graphql|gql)$/i
+const TEXT_PREVIEW_EXT_RE =
+  /\.(md|markdown|mdx|txt|log|json|jsonc|jsonl|xml|toml|ya?ml|ini|csv|tsv|rs|ts|tsx|js|jsx|mjs|cjs|css|scss|py|sh|bash|zsh|sql|go|rb|java|php|c|h|cpp|swift|kt|graphql)$/i
+
+export function isOwnerScope(scope: string): boolean {
+  return scope.trim().toLowerCase() === 'owner'
+}
+
+export function formatInboxOwner(scope: string): string {
+  const trimmed = scope.trim()
+  if (!trimmed || isOwnerScope(trimmed)) return 'Owner 私聊'
+  if (trimmed.startsWith('channel:')) {
+    return trimmed.slice('channel:'.length)
+  }
+  return trimmed
+}
+
+export function inferDriveCategory(
+  filename: string,
+  mimeOrKind?: string,
+): DriveFileCategory {
+  const lower = filename.toLowerCase()
+  const hint = (mimeOrKind ?? '').trim().toLowerCase().split(';')[0] ?? ''
+
+  if (hint === 'image' || hint.startsWith('image/') || IMAGE_EXT_RE.test(lower)) {
+    return 'image'
+  }
+  if (hint === 'video' || hint.startsWith('video/') || VIDEO_EXT_RE.test(lower)) {
+    return 'video'
+  }
+  if (
+    hint === 'html' ||
+    hint === 'text/html' ||
+    HTML_EXT_RE.test(lower) ||
+    hint === 'md' ||
+    hint === 'canvas' ||
+    hint === 'text/markdown' ||
+    hint === 'application/pdf' ||
+    DOC_EXT_RE.test(lower)
+  ) {
+    return 'document'
+  }
+  if (
+    hint.includes('zip') ||
+    hint.includes('gzip') ||
+    hint.includes('tar') ||
+    hint.includes('rar') ||
+    hint.includes('7z') ||
+    ARCHIVE_EXT_RE.test(lower)
+  ) {
+    return 'archive'
+  }
+  if (
+    hint.includes('json') ||
+    hint.includes('javascript') ||
+    hint.includes('typescript') ||
+    hint.includes('xml') ||
+    hint.includes('yaml') ||
+    hint.includes('sql') ||
+    CODE_EXT_RE.test(lower)
+  ) {
+    return 'code'
+  }
+  if (hint.startsWith('text/')) {
+    return 'document'
+  }
+  return 'other'
+}
+
+export function inferDeliverableMime(filename: string, kind: string): string {
+  const lower = filename.toLowerCase()
+  const k = kind.trim().toLowerCase()
+
+  if (k === 'html' || HTML_EXT_RE.test(lower)) return 'text/html'
+  if (k === 'md' || k === 'canvas' || /\.(md|markdown|mdx)$/.test(lower)) return 'text/markdown'
+  if (/\.png$/.test(lower)) return 'image/png'
+  if (/\.jpe?g$/.test(lower)) return 'image/jpeg'
+  if (/\.webp$/.test(lower)) return 'image/webp'
+  if (/\.gif$/.test(lower)) return 'image/gif'
+  if (/\.svg$/.test(lower)) return 'image/svg+xml'
+  if (/\.pdf$/.test(lower)) return 'application/pdf'
+  if (/\.jsonc?$/.test(lower) || /\.jsonl$/.test(lower)) return 'application/json'
+  if (/\.csv$/.test(lower)) return 'text/csv'
+  if (/\.(txt|log)$/.test(lower)) return 'text/plain'
+  if (/\.zip$/.test(lower)) return 'application/zip'
+  if (k === 'image') return 'image/png'
+  return 'application/octet-stream'
+}
+
+export function isHtmlFilenameOrMime(filename: string, mime?: string): boolean {
+  const m = (mime ?? '').toLowerCase().split(';')[0] ?? ''
+  return m === 'text/html' || HTML_EXT_RE.test(filename)
+}
+
+export function isTextPreviewableFile(filename: string, mime?: string): boolean {
+  if (isHtmlFilenameOrMime(filename, mime)) return false
+  const m = (mime ?? '').toLowerCase().split(';')[0] ?? ''
+  if (
+    m.startsWith('text/') ||
+    m === 'application/json' ||
+    m === 'application/xml' ||
+    m === 'application/javascript' ||
+    m === 'application/typescript'
+  ) {
+    return true
+  }
+  return TEXT_PREVIEW_EXT_RE.test(filename)
+}
+
+export function appendDownloadQuery(url: string): string {
+  if (!url) return url
+  if (/[?&]download=1(?:&|$)/.test(url)) return url
+  return `${url}${url.includes('?') ? '&' : '?'}download=1`
+}
+
+function normalizeRelPath(raw: string): string {
+  return raw
+    .replaceAll('\\', '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+    .join('/')
+}
+
+function parseIsoMs(iso: string | undefined): number {
+  if (!iso) return 0
+  const parsed = Date.parse(iso)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function formatDimensions(width?: number | null, height?: number | null): string | undefined {
+  if (
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  ) {
+    return `${Math.round(width)} × ${Math.round(height)}`
+  }
+  return undefined
+}
+
+export function resolveSpaceTopSection(folderId: string | null): SpaceTopSection {
+  if (folderId === null) return 'all'
+  if (folderId === SPACE_GALLERY_FOLDER_ID || folderId.startsWith('dir:gallery:')) {
+    return 'gallery'
+  }
+  if (folderId === SPACE_INBOX_FOLDER_ID || folderId.startsWith('dir:inbox:')) {
+    return 'inbox'
+  }
+  return 'all'
+}
+
+export function resolveInitialSpaceFolderId(param: string | null | undefined): string | null {
+  if (!param) return null
+  const trimmed = param.trim()
+  if (!trimmed) return null
+  if (trimmed === 'gallery' || trimmed === SPACE_GALLERY_FOLDER_ID) {
+    return SPACE_GALLERY_FOLDER_ID
+  }
+  if (trimmed === 'inbox' || trimmed === SPACE_INBOX_FOLDER_ID) {
+    return SPACE_INBOX_FOLDER_ID
+  }
+  if (trimmed.startsWith('dir:inbox:') || trimmed.startsWith('dir:gallery:')) {
+    return trimmed
+  }
+  return null
+}
+
+export function serializeSpaceFolderParam(folderId: string | null): string | null {
+  if (folderId === null) return null
+  if (folderId === SPACE_GALLERY_FOLDER_ID) return 'gallery'
+  if (folderId === SPACE_INBOX_FOLDER_ID) return 'inbox'
+  return folderId
+}
+
+export function buildDemoPreview(meta: SpaceEntryMeta): SpacePreviewData | undefined {
+  if (meta.isHtml) {
+    const title = meta.deliverable?.filename ?? meta.inboxItem?.filename ?? 'HTML Preview'
+    const summary =
+      meta.deliverable?.summary ?? '本地沙箱 HTML 预览（演示数据）'
+    return {
+      html: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><style>body{margin:0;padding:28px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:oklch(0.985 0.004 80);color:oklch(0.24 0.01 250);line-height:1.6}header{border-bottom:1px solid oklch(0.9 0.008 80);padding-bottom:14px;margin-bottom:18px}h1{margin:0 0 6px;font-size:18px}p{margin:0 0 12px;color:oklch(0.48 0.01 250);font-size:13px}.badge{display:inline-block;padding:2px 8px;border-radius:999px;background:oklch(0.94 0.04 150);color:oklch(0.42 0.1 150);font-size:11px;font-weight:600}pre{background:oklch(1 0 0);border:1px solid oklch(0.9 0.008 80);border-radius:10px;padding:14px;font-size:12px;overflow:auto}</style></head><body><header><span class="badge">Sandboxed Preview</span><h1>${title}</h1><p>${summary}</p></header><pre>Status: PASS\nHigh-severity vulnerabilities: 0\nRegression suite: 100% green</pre></body></html>`,
+    }
+  }
+  if (meta.isTextPreviewable) {
+    if (meta.deliverable) {
+      return {
+        excerpt: `# ${meta.deliverable.filename}\n\n${meta.deliverable.summary}\n\n- 投递渠道：${meta.deliverable.channel}\n- 归档路径：${meta.canonicalPath}\n`,
+      }
+    }
+    if (meta.inboxItem) {
+      return {
+        excerpt: `[${meta.inboxItem.received_at}] INFO gateway: retry backoff=200ms attempt=1/3\n[${meta.inboxItem.received_at}] INFO gateway: upstream healthy (p95=42ms)\n# Source: ${meta.canonicalPath}`,
+      }
+    }
+  }
+  return undefined
+}
+
+function defaultFormatTimestamp(raw: string | undefined, fallback = '—'): string {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return fallback
+  const match = trimmed.match(/^\d{4}-(\d{2}-\d{2})[T ](\d{2}:\d{2})/)
+  if (match) return `${match[1]} ${match[2]}`
+  return trimmed
+}
+
+export function buildSpaceDriveModel(options: {
+  deliverables: readonly DeliverableItem[]
+  inbox: InboxResponse | null
+  botName?: string
+  previewCache?: Readonly<Record<string, SpacePreviewData>>
+  formatTimestamp?: (raw: string | undefined, fallback?: string) => string
+}): SpaceDriveModel {
+  const {
+    deliverables,
+    inbox,
+    botName = 'Moss',
+    previewCache = {},
+    formatTimestamp = defaultFormatTimestamp,
+  } = options
+  const inboxItems = inbox?.items ?? []
+
+  const entries: DriveEntry[] = []
+  const metaById: Record<string, SpaceEntryMeta> = {}
+
+  const bucketBytes = {
+    image: 0,
+    document: 0,
+    code: 0,
+    videoArchive: 0,
+    other: 0,
+  }
+
+  const recordCategoryBytes = (category: DriveFileCategory, sizeBytes: number) => {
+    const safeBytes = Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes : 0
+    if (category === 'image') bucketBytes.image += safeBytes
+    else if (category === 'document') bucketBytes.document += safeBytes
+    else if (category === 'code') bucketBytes.code += safeBytes
+    else if (category === 'video' || category === 'archive') bucketBytes.videoArchive += safeBytes
+    else bucketBytes.other += safeBytes
+  }
+
+  // 1. Deliverables -> flat smart folder under root:gallery
+  let galleryBytes = 0
+  let galleryLatestMs = 0
+  let galleryLatestIso = ''
+  const galleryEntries: DriveEntry[] = []
+
+  for (const item of deliverables) {
+    const id = `del:${item.id}`
+    const relPath = normalizeRelPath(item.rel_path || item.filename)
+    const canonicalPath = `outbox/${relPath}`
+    const mimeType = inferDeliverableMime(item.filename, item.kind)
+    const category = inferDriveCategory(item.filename, item.kind || mimeType)
+    const updatedAtMs = parseIsoMs(item.created_at)
+    const updatedAt = formatTimestamp(item.created_at, item.created_at || '—')
+    const sizeBytes = Math.max(0, item.size_bytes || 0)
+
+    galleryBytes += sizeBytes
+    if (updatedAtMs >= galleryLatestMs) {
+      galleryLatestMs = updatedAtMs
+      galleryLatestIso = item.created_at
+    }
+    recordCategoryBytes(category, sizeBytes)
+
+    const isHtml = isHtmlFilenameOrMime(item.filename, mimeType)
+    const isTextPreviewable = isTextPreviewableFile(item.filename, mimeType)
+    const cached = previewCache[id]
+
+    metaById[id] = {
+      id,
+      source: 'gallery',
+      relPath,
+      canonicalPath,
+      previewUrl: item.preview_url,
+      downloadUrl: appendDownloadQuery(item.download_url || item.preview_url),
+      isHtml,
+      isTextPreviewable,
+      sizeBytes,
+      deliverable: item,
+    }
+
+    galleryEntries.push({
+      id,
+      parentId: SPACE_GALLERY_FOLDER_ID,
+      kind: 'file',
+      name: item.filename,
+      category,
+      sizeBytes,
+      updatedAt,
+      updatedAtMs,
+      owner: item.channel || botName,
+      scope: 'shared',
+      mimeType,
+      dimensions: formatDimensions(item.width, item.height),
+      src: item.preview_url,
+      html: cached?.html,
+      excerpt: cached?.excerpt ?? (item.summary || undefined),
+    })
+  }
+
+  // 2. Inbox -> preserve nested directory hierarchy under root:inbox
+  let inboxFileBytes = 0
+  let inboxLatestMs = 0
+  let inboxLatestIso = ''
+
+  interface InboxDirAgg {
+    id: string
+    parentId: string
+    name: string
+    relPath: string
+    sizeBytes: number
+    latestMs: number
+    latestIso: string
+    hasPrivate: boolean
+    hasIsolated: boolean
+  }
+
+  const inboxDirs = new Map<string, InboxDirAgg>()
+  const inboxFileEntries: DriveEntry[] = []
+
+  const ensureInboxDirChain = (
+    dirSegments: readonly string[],
+    sizeBytes: number,
+    updatedAtMs: number,
+    iso: string,
+    ownerScoped: boolean,
+  ): string => {
+    let parentId = SPACE_INBOX_FOLDER_ID
+    let prefix = ''
+
+    for (const seg of dirSegments) {
+      prefix = prefix ? `${prefix}/${seg}` : seg
+      const dirId = `dir:inbox:${prefix}`
+      const existing = inboxDirs.get(dirId)
+      if (!existing) {
+        inboxDirs.set(dirId, {
+          id: dirId,
+          parentId,
+          name: seg,
+          relPath: prefix,
+          sizeBytes,
+          latestMs: updatedAtMs,
+          latestIso: iso,
+          hasPrivate: ownerScoped,
+          hasIsolated: !ownerScoped,
+        })
+      } else {
+        existing.sizeBytes += sizeBytes
+        if (updatedAtMs >= existing.latestMs) {
+          existing.latestMs = updatedAtMs
+          existing.latestIso = iso
+        }
+        if (ownerScoped) existing.hasPrivate = true
+        else existing.hasIsolated = true
+      }
+      parentId = dirId
+    }
+
+    return parentId
+  }
+
+  for (const item of inboxItems) {
+    const id = `in:${item.id}`
+    const relPath = normalizeRelPath(item.rel_path || item.filename)
+    const canonicalPath = `media-inbox/${relPath}`
+    const segments = relPath.split('/').filter(Boolean)
+    const dirSegments = segments.length > 1 ? segments.slice(0, -1) : []
+    const ownerScoped = isOwnerScope(item.scope)
+    const scope: DriveAccessScope = ownerScoped ? 'private' : 'isolated'
+    const updatedAtMs = parseIsoMs(item.received_at)
+    const updatedAt = formatTimestamp(item.received_at, item.received_at || '—')
+    const sizeBytes = Math.max(0, item.size_bytes || 0)
+    const category = inferDriveCategory(item.filename, item.mime)
+
+    inboxFileBytes += sizeBytes
+    if (updatedAtMs >= inboxLatestMs) {
+      inboxLatestMs = updatedAtMs
+      inboxLatestIso = item.received_at
+    }
+    recordCategoryBytes(category, sizeBytes)
+
+    const parentId = ensureInboxDirChain(
+      dirSegments,
+      sizeBytes,
+      updatedAtMs,
+      item.received_at,
+      ownerScoped,
+    )
+
+    const isHtml = isHtmlFilenameOrMime(item.filename, item.mime)
+    const isTextPreviewable = isTextPreviewableFile(item.filename, item.mime)
+    const cached = previewCache[id]
+
+    metaById[id] = {
+      id,
+      source: 'inbox',
+      relPath,
+      canonicalPath,
+      previewUrl: item.preview_url,
+      downloadUrl: appendDownloadQuery(item.preview_url),
+      isHtml,
+      isTextPreviewable,
+      sizeBytes,
+      inboxItem: item,
+    }
+
+    inboxFileEntries.push({
+      id,
+      parentId,
+      kind: 'file',
+      name: item.filename,
+      category,
+      sizeBytes,
+      updatedAt,
+      updatedAtMs,
+      owner: formatInboxOwner(item.scope),
+      scope,
+      mimeType: item.mime || undefined,
+      dimensions: formatDimensions(item.width, item.height),
+      src: item.preview_url,
+      html: cached?.html,
+      excerpt: cached?.excerpt,
+    })
+  }
+
+  // Compute direct child counts for inbox folders
+  const directChildCounts = new Map<string, number>()
+  const bumpChild = (parentId: string) => {
+    directChildCounts.set(parentId, (directChildCounts.get(parentId) ?? 0) + 1)
+  }
+  for (const dir of inboxDirs.values()) {
+    bumpChild(dir.parentId)
+  }
+  for (const file of inboxFileEntries) {
+    if (file.parentId) bumpChild(file.parentId)
+  }
+
+  const inboxEffectiveBytes = Math.max(inbox?.used_bytes ?? 0, inboxFileBytes)
+  const totalQuotaBytes =
+    inbox?.quota_bytes && inbox.quota_bytes > 0 ? inbox.quota_bytes : DEFAULT_INBOX_QUOTA_BYTES
+
+  // Top-level virtual folders at root (parentId: null)
+  entries.push(
+    {
+      id: SPACE_GALLERY_FOLDER_ID,
+      parentId: null,
+      kind: 'folder',
+      name: '成品画廊',
+      sizeBytes: galleryBytes,
+      itemCount: galleryEntries.length,
+      updatedAt: galleryLatestIso ? formatTimestamp(galleryLatestIso, '—') : '—',
+      updatedAtMs: galleryLatestMs,
+      owner: botName,
+      scope: 'shared',
+    },
+    {
+      id: SPACE_INBOX_FOLDER_ID,
+      parentId: null,
+      kind: 'folder',
+      name: '资料箱',
+      sizeBytes: inboxEffectiveBytes,
+      itemCount: directChildCounts.get(SPACE_INBOX_FOLDER_ID) ?? 0,
+      updatedAt: inboxLatestIso ? formatTimestamp(inboxLatestIso, '—') : '—',
+      updatedAtMs: inboxLatestMs,
+      owner: 'Owner',
+      scope: 'private',
+    },
+  )
+
+  metaById[SPACE_GALLERY_FOLDER_ID] = {
+    id: SPACE_GALLERY_FOLDER_ID,
+    source: 'folder',
+    relPath: '',
+    canonicalPath: 'outbox/',
+    isHtml: false,
+    isTextPreviewable: false,
+    sizeBytes: galleryBytes,
+  }
+  metaById[SPACE_INBOX_FOLDER_ID] = {
+    id: SPACE_INBOX_FOLDER_ID,
+    source: 'folder',
+    relPath: '',
+    canonicalPath: 'media-inbox/',
+    isHtml: false,
+    isTextPreviewable: false,
+    sizeBytes: inboxEffectiveBytes,
+  }
+
+  for (const dir of inboxDirs.values()) {
+    const dirScope: DriveAccessScope =
+      dir.hasIsolated && !dir.hasPrivate ? 'isolated' : 'private'
+    entries.push({
+      id: dir.id,
+      parentId: dir.parentId,
+      kind: 'folder',
+      name: dir.name,
+      sizeBytes: dir.sizeBytes,
+      itemCount: directChildCounts.get(dir.id) ?? 0,
+      updatedAt: dir.latestIso ? formatTimestamp(dir.latestIso, '—') : '—',
+      updatedAtMs: dir.latestMs,
+      owner: dirScope === 'isolated' ? '频道隔离' : 'Owner',
+      scope: dirScope,
+    })
+    metaById[dir.id] = {
+      id: dir.id,
+      source: 'folder',
+      relPath: dir.relPath,
+      canonicalPath: `media-inbox/${dir.relPath}/`,
+      isHtml: false,
+      isTextPreviewable: false,
+      sizeBytes: dir.sizeBytes,
+    }
+  }
+
+  entries.push(...galleryEntries, ...inboxFileEntries)
+
+  // Account for unenumerated cached bytes (e.g. paginated or historical cache) cleanly
+  const enumeratedTotal =
+    bucketBytes.image +
+    bucketBytes.document +
+    bucketBytes.code +
+    bucketBytes.videoArchive +
+    bucketBytes.other
+  const totalUsedBytes = Math.max(enumeratedTotal, inboxEffectiveBytes + galleryBytes)
+  const remainderBytes = Math.max(0, totalUsedBytes - enumeratedTotal)
+
+  const segments: DriveStorageSegment[] = [
+    { id: 'image', label: '图片', bytes: bucketBytes.image, tone: 'teal' },
+    { id: 'document', label: '文档', bytes: bucketBytes.document, tone: 'indigo' },
+    { id: 'code', label: '代码', bytes: bucketBytes.code, tone: 'orange' },
+    { id: 'video_archive', label: '视频与归档', bytes: bucketBytes.videoArchive, tone: 'rose' },
+    {
+      id: 'other',
+      label: remainderBytes > 0 ? '其他与缓存' : '其他',
+      bytes: bucketBytes.other + remainderBytes,
+      tone: 'neutral',
+    },
+  ]
+
+  return {
+    entries,
+    metaById,
+    quota: {
+      usedBytes: totalUsedBytes,
+      totalBytes: totalQuotaBytes,
+      segments,
+      label: '空间存储配额',
+    },
+    stats: {
+      galleryCount: deliverables.length,
+      inboxCount: inboxItems.length,
+      totalCount: deliverables.length + inboxItems.length,
+      galleryBytes,
+      inboxBytes: inboxEffectiveBytes,
+    },
+  }
+}

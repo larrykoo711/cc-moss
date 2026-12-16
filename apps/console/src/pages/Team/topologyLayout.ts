@@ -248,7 +248,7 @@ export const SLACK_AGENTS_GROUP_ID = 'slack-agents-group'
 export const NODE_DIMENSIONS = {
   owner: { width: 240, height: 78 },
   moss: { width: 280, height: 112 },
-  session: { width: 280, height: 158 },
+  session: { width: 288, height: 144 },
   directFleet: { width: 320, height: 52 },
   subTeamGroup: { width: 320, height: 30 },
   orphanPool: { width: 320, height: 54 },

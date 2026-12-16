@@ -1,4 +1,4 @@
-import { joinClass } from '../../lib/cn'
+// @larry-ui-source: components/console/spotlight-search.tsx
 import {
   RiApps2Line,
   RiArrowDownSLine,
@@ -70,6 +70,10 @@ import {
   type SearchResultTabDef,
   type SearchScopeDef,
 } from './search-model'
+
+function joinClass(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
 
 function Keycap({
   children,
