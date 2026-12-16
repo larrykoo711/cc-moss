@@ -1132,8 +1132,7 @@ Mo can make a sound too, under Settings › Mo › Voice:
 | Permissions | Everything cc-moss asks macOS for, on one page: Accessibility, Full Disk Access, notifications, control of your terminal (Automation). Accessibility (dragging `cc-moss.app`) and Full Disk Access (dragging the symlink-resolved `cc-moss` CLI binary) show a drag card beneath the row so you can **drag the icon straight into System Settings**—the drag card itself carries no extra fallback button, while each permission row keeps its standard **Allow** button on the right to open System Settings directly; Full Disk Access status is unified across Welcome, Permissions, and Host Mode setup using the daemon CLI check (`host check --json`). When one is off and something uses it, a small dot shows beside the page |
 | Moss | Moss's switch and status (how long it has run, how often it restarted), Moss backend switch (Claude Code / Antigravity, restarts automatically while preserving memory), permission mode (Steward / Host), macOS Documents TCC banner (see [Moss](#moss)); Daily checkup and Daily brief (see [Checkup](#checkup)); Let Moss search conversations; and whether the daemon is running, with Start when it isn't (see [The daemon](#the-daemon)) |
 | Slack | Connection & OAuth (copy pre-filled manifest, open Slack Apps, connect/test/disconnect, Keychain locked banner), Identity & Access (`Owner`, Allow DMs, allowed member & channel ID lists), Presence & Forwarding (auto-route when away, away threshold, alert target, forward approvals), and the Remote Host Control kill switch (see [Slack local bridge](#slack-local-bridge)) |
-| Diagnostics | Debug Mode switch, auto-expiry timer, per-module tracing, one-click Export Diagnostic Bundle (`.zip`), and Copy 24h Summary (see [Debug Mode and Diagnostics](#debug-mode-and-diagnostics)) |
-| About | App and command line versions, software update, where the `cc-moss` program is, the welcome again |
+| About | App and command line versions, software update, where the `cc-moss` program is, the one-switch Debug diagnostics toggle (pre-configured with 7-day auto-off and automatic redaction), Export Diagnostics, and the welcome again |
 
 The search field at the top of the sidebar finds any setting.
 
@@ -1307,7 +1306,7 @@ You don't need to keep debug logging on day to day. cc-moss keeps a lightweight 
 
 ### One-click export in the menubar app
 
-Open **Settings › Diagnostics** to toggle Debug Mode, pick modules to trace, and check disk usage. From any page in the panel, press **⌘⇧P** to open the command palette and run:
+Open **Settings › About** to flip the single **Debug diagnostics** switch (everything is pre-configured to best practices: 7-day auto-off, redacted metadata only, 50 MiB cap), or click **Export Diagnostics…** under Help. From any page in the panel, press **⌘⇧P** to open the command palette and run:
 
 - **Export Diagnostic Bundle:** creates a `.zip` archive combining recent Apple `OSLogStore` entries, the Flight Recorder log, `cc-moss doctor` output, and redacted state snapshots.
 - **Copy 24h Summary:** copies a plain-text overview of the last 24 hours of anomalies and counts straight to your clipboard.

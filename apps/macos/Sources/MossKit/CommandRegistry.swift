@@ -250,7 +250,6 @@ public enum CommandID: Equatable, Hashable, Sendable {
     case exportDiagnostics
     case copyDiagnosticSummary
     case openLogsFolder
-    case openDiagnosticsSettings
 }
 
 /// Pure, view-independent description of one command palette item.
@@ -631,14 +630,6 @@ public enum CommandRegistry {
                 icon: "folder",
                 keywords: ["logs", "finder", "debug", "diagnostics", "日志", "目录", "访达"],
                 help: t("Reveal the local cc-moss logs folder in Finder.", "在访达中打开本地日志目录。")
-            ),
-            CommandDescriptor(
-                id: .openDiagnosticsSettings,
-                group: .app,
-                title: t("Diagnostics Settings…", "诊断设置…"),
-                icon: "stethoscope",
-                keywords: ["debug", "diagnostics", "settings", "调试", "诊断", "设置"],
-                help: t("Open Debug Mode and diagnostics settings.", "打开调试模式与诊断设置。")
             ),
         ]
     }

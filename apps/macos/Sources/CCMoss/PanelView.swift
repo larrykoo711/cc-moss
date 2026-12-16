@@ -1036,8 +1036,6 @@ struct PanelView: View {
         case .openLogsFolder:
             model.openLogsFolder()
             closePanel()
-        case .openDiagnosticsSettings:
-            showSettings(.diagnostics)
         case .sessionAction, .sessionPin:
             break
         }

@@ -34,7 +34,7 @@ struct SettingsView: View {
     /// The sections, in the sidebar's order. Everyday things first, one
     /// subject per page; About stands apart at the bottom of the list.
     enum Tab: String, CaseIterable, Hashable {
-        case general, shortcuts, menuBar, mo, notifications, permissions, moss, slack, diagnostics, about
+        case general, shortcuts, menuBar, mo, notifications, permissions, moss, slack, about
 
         var title: String {
             switch self {
@@ -46,7 +46,6 @@ struct SettingsView: View {
             case .permissions: L.t("Permissions", "权限")
             case .moss: "Moss"
             case .slack: "Slack"
-            case .diagnostics: L.t("Diagnostics", "诊断")
             case .about: L.t("About", "关于")
             }
         }
@@ -61,13 +60,12 @@ struct SettingsView: View {
             case .permissions: Icons.permissions
             case .moss: "server.rack"
             case .slack: "bubble.left.and.bubble.right"
-            case .diagnostics: "stethoscope"
             case .about: "infinity"
             }
         }
 
         /// A little room above this one in the sidebar: it starts a group.
-        var startsGroup: Bool { self == .diagnostics }
+        var startsGroup: Bool { self == .about }
 
         /// Words that find this section from the search field.
         var keywords: [String] {
@@ -88,9 +86,9 @@ struct SettingsView: View {
             case .slack: [title, "Slack", "Bot", "OAuth", "Socket Mode", "Owner", "DM",
                           L.t("slack bot oauth socket mode owner direct message dm channel home channel daily brief quiet hours overnight do not disturb allowlist whitelist presence away forward approval remote host keychain files documents attachments reinstall skill skills habits safety check confirmation",
                               "Slack Bot OAuth Socket Mode Owner 私信 DM 频道 汇报频道 专属频道 日报 安静时段 夜间 静默 勿扰 白名单 成员 在场 离开 自动转推 代答 远程 主人模式 钥匙串 文件权限 文件 文档 附件 重装 技能审批 技能 习惯 安全确认 待批")]
-            case .diagnostics: [title, "debug", "diagnostics", "log", "logs", "export", "report", "bundle", "console", "crash", "trace", "improve", "feedback", "flight recorder",
-                                "调试", "诊断", "日志", "导出", "报告", "排障", "控制台", "改进", "崩溃", "异常"]
-            case .about: [title, "cc-moss", "GitHub", L.t("version update license command line program path", "版本 更新 许可 命令行 程序 位置 路径")]
+            case .about: [title, "cc-moss", "GitHub", "debug", "diagnostics", "log", "logs", "export", "improve",
+                          L.t("version update license command line program path debug diagnostics log export improve",
+                              "版本 更新 许可 命令行 程序 位置 路径 调试 诊断 日志 导出 改进 排障")]
             }
         }
     }
@@ -149,7 +147,6 @@ struct SettingsView: View {
                         case .permissions: PermissionsSettings(model: model)
                         case .moss: MossSettings(model: model, demo: daemonDemo, mossDemo: mossDemo)
                         case .slack: SlackSettingsView(model: model, demo: slackDemo)
-                        case .diagnostics: DiagnosticsSettings(model: model)
                         case .about: AboutSettings(model: model)
                         }
                     }
@@ -949,12 +946,21 @@ struct AboutSettings: View {
     @State private var update: UpdateState = .idle
     @State private var problem: String?
     @State private var aligning = false
+    @State private var debugStatus: DebugStatus?
+    @State private var debugBusy = false
+    @State private var debugMessage: String?
+    @State private var exportingDiagnostics = false
 
     enum UpdateState: Equatable {
         case idle, checking
         case current(String)
         case available(UpdateInfo)
         case failed(String)
+    }
+
+    init(model: AppModel) {
+        self.model = model
+        _debugStatus = State(initialValue: model.settingsCache.debugStatus)
     }
 
     var body: some View {
@@ -969,6 +975,20 @@ struct AboutSettings: View {
                 }
                 ProgramRow(model: model)
             }
+            SettingsCard(title: L.t("Diagnostics", "诊断与改进")) {
+                CardRow(title: L.t("Debug diagnostics", "协助改进与诊断记录"),
+                        detail: debugDetail,
+                        divider: false) {
+                    Toggle("", isOn: Binding(
+                        get: { debugStatus?.enabled ?? false },
+                        set: { toggleDebug($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(model.client == nil || debugBusy)
+                }
+            }
             SettingsCard(title: L.t("Help", "帮助")) {
                 LinkRow(icon: "book", title: L.t("User Guide", "使用手册"),
                         url: L.t("https://github.com/larrykoo711/cc-moss/blob/main/docs/guide.en.md",
@@ -977,6 +997,12 @@ struct AboutSettings: View {
                         url: "https://github.com/larrykoo711/cc-moss/blob/main/CHANGELOG.md")
                 LinkRow(icon: "exclamationmark.bubble", title: L.t("Report a Problem", "报告问题"),
                         url: "https://github.com/larrykoo711/cc-moss/issues/new/choose")
+                LinkRow(icon: "archivebox",
+                        title: exportingDiagnostics
+                            ? L.t("Exporting Diagnostics…", "正在导出诊断包…")
+                            : L.t("Export Diagnostics…", "导出诊断包…")) {
+                    exportDiagnostics()
+                }
                 LinkRow(icon: "sparkles", title: L.t("Show the Welcome Again", "再看一遍欢迎引导"), divider: false) {
                     WelcomeWindow.show(model: model)
                 }
@@ -986,7 +1012,82 @@ struct AboutSettings: View {
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity)
         }
-        .task(id: model.cliPath) { cliVersion = try? await model.client?.version() }
+        .task(id: model.cliPath) {
+            async let ver = try? model.client?.version()
+            async let dbg = try? model.client?.debugStatus()
+            cliVersion = await ver
+            if let fresh = await dbg {
+                debugStatus = fresh
+                model.settingsCache.debugStatus = fresh
+            }
+        }
+    }
+
+    // MARK: Diagnostics
+
+    private var debugDetail: String {
+        if let debugMessage { return debugMessage }
+        if let status = debugStatus, status.enabled {
+            let rem = status.formattedRemaining()
+            if status.remainingSecs != nil {
+                return L.t(
+                    "Active (\(rem) left) · Redacted logs in ~/Library/Logs/cc-moss",
+                    "已开启（剩余 \(rem)）· 脱敏日志存于 ~/Library/Logs/cc-moss"
+                )
+            }
+            return L.t(
+                "Active · Redacted local logs in ~/Library/Logs/cc-moss",
+                "已开启 · 脱敏日志仅存于 ~/Library/Logs/cc-moss"
+            )
+        }
+        return L.t(
+            "Record redacted local traces to troubleshoot and improve cc-moss. Turns off after 7 days.",
+            "在本地记录脱敏事件与耗时以协助排障和改进产品，7 天后自动关闭。"
+        )
+    }
+
+    private func toggleDebug(_ enable: Bool) {
+        guard let client = model.client, !debugBusy else { return }
+        debugBusy = true
+        debugMessage = nil
+        Task {
+            do {
+                let updated = enable
+                    ? try await client.enableDebugMode(ttl: .days7, includeSnippets: false)
+                    : try await client.disableDebugMode()
+                debugStatus = updated
+                model.settingsCache.debugStatus = updated
+            } catch {
+                debugMessage = L.t("Couldn't update: \(AppModel.describe(error))",
+                                   "更新失败：\(AppModel.describe(error))")
+            }
+            debugBusy = false
+        }
+    }
+
+    private func exportDiagnostics() {
+        guard !exportingDiagnostics else { return }
+        exportingDiagnostics = true
+        debugMessage = nil
+        Task {
+            switch await model.exportDiagnosticsBundle() {
+            case .success(let res):
+                debugMessage = L.t(
+                    "Saved \(res.filename) (\(res.formattedBytes)) and revealed in Finder.",
+                    "已导出 \(res.filename)（\(res.formattedBytes)），已在访达中定位。"
+                )
+                if let fresh = try? await model.client?.debugStatus() {
+                    debugStatus = fresh
+                    model.settingsCache.debugStatus = fresh
+                }
+            case .failure(let error):
+                debugMessage = L.t(
+                    "Export failed: \(AppModel.describe(error))",
+                    "导出失败：\(AppModel.describe(error))"
+                )
+            }
+            exportingDiagnostics = false
+        }
     }
 
     // MARK: Hero

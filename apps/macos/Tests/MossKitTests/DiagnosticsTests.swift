@@ -267,25 +267,22 @@ private actor DiagnosticsRecordingRunner: CommandRunner {
         #expect(enDebugHits.contains(.exportDiagnostics))
         #expect(enDebugHits.contains(.copyDiagnosticSummary))
         #expect(enDebugHits.contains(.openLogsFolder))
-        #expect(enDebugHits.contains(.openDiagnosticsSettings))
 
         let zhDiagHits = Set(CommandRegistry.search("诊断", in: zhCommands).map(\.id))
         #expect(zhDiagHits.contains(.exportDiagnostics))
         #expect(zhDiagHits.contains(.copyDiagnosticSummary))
-        #expect(zhDiagHits.contains(.openDiagnosticsSettings))
 
         #expect(CommandRegistry.search("export", in: enCommands).first?.id == .exportDiagnostics)
         #expect(CommandRegistry.search("导出", in: zhCommands).first?.id == .exportDiagnostics)
         #expect(CommandRegistry.search("日志", in: zhCommands).contains { $0.id == .openLogsFolder })
 
         // When CLI is unavailable, CLI-backed diagnostics actions stay non-interactive
-        // while Finder logs and Diagnostics Settings remain openable.
+        // while Finder logs remain openable.
         let noCliCtx = CommandCatalogContext(phaseReady: false, cliAvailable: false)
         let noCliCommands = CommandRegistry.globalCommands(context: noCliCtx, lang: .en)
         #expect(noCliCommands.first { $0.id == .exportDiagnostics }?.blocksInteraction == true)
         #expect(noCliCommands.first { $0.id == .copyDiagnosticSummary }?.blocksInteraction == true)
         #expect(noCliCommands.first { $0.id == .openLogsFolder }?.blocksInteraction == false)
-        #expect(noCliCommands.first { $0.id == .openDiagnosticsSettings }?.blocksInteraction == false)
     }
 
     // MARK: - OSLogCollector
