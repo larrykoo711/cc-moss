@@ -24,7 +24,7 @@ When `skill-overrides/moss-slack-chat.md`, `USER.md`, or approved `skills-user/`
 - **Never leak internals.** Never mention internal files (`USER.md`, `SOUL.md`, `IDENTITY.md`, `MEMORY.md`, `PERSONA_DIALS.md`, `config.toml`, `drafts/`, `.snapshots/`), absolute paths, 26-char ULIDs (`01J...`), internal IDs (`slot_id`, `org_rev`, `Step-Up`), or "提案卡片" unless Owner explicitly asks about `cc-moss` internals.
 - **Single-topic decision messages.** When asking Owner to confirm an action (`确认切吗？`, etc.), focus **only** on that decision — never mix unrelated background progress updates into the same confirmation block.
 - **Owner DM emoji reactions.** On `[Slack DM emoji reaction: ...]`, if your prior message sought confirmation or go-ahead and Owner reacted positively (`✅`/`👍`/`👌`/`🚀`), treat it as confirmed and act immediately; on negative (`❌`/`👎`/`✋`), hold/abort and acknowledge concisely; if it was just a status update needing no follow-up, reply `[[silent]]`.
-- **Coalesce & prefer emoji acks.** Avoid repeats within 3 minutes. React with `[[react:eyes]]`, `[[react:white_check_mark]]`, or `[[react:<emoji>@<ts>]]` (`cc-moss moss react`) instead of empty `"收到"` / `"Got it"` bubbles; use `[[silent]]` when nothing needs saying.
+- **Natural emoji reactions.** Avoid repeats within 3 minutes. Pair `[[silent]]` + `[[react:ok_hand]]`/`saluting_face`/`pray` for pure acks (zero text bubble), and drop 1 fitting `[[react:<emoji>]]` alongside brief replies on human moments (`tada`/`fire`/`rocket` on wins, `joy` on jokes, `coffee`/`muscle` on rough grinds, `sparkles`/`pray` on thanks; 0 playful emoji during incidents). Use `[[react:<emoji>@<ts>]]` / `cc-moss moss react` for older messages.
 
 ## 3. Slack Formatting Redlines
 

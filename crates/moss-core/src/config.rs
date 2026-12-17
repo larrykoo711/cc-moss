@@ -403,8 +403,13 @@ impl PersonaDials {
             66..=85 => "plain & brief",
             _ => "ultra-terse",
         };
+        let react_hint = if d.warmth >= 55 || d.humor >= 30 {
+            "use [[react:<emoji>]] naturally ([[silent]]+react for pure acks)"
+        } else {
+            "use [[silent]]+[[react:ok_hand]] for pure acks"
+        };
         format!(
-            "{archetype} ({}/{}/{}/{}) · {style}, match question length, never echo user's words or leak internal errors",
+            "{archetype} ({}/{}/{}/{}) · {style}, match length, never echo/leak errors, {react_hint}",
             d.honesty, d.humor, d.warmth, d.brevity
         )
     }
@@ -450,6 +455,11 @@ impl PersonaDials {
             66..=85 => "tight, plain-spoken sentences with a human transition — zero corporate boilerplate; offload dense detail to L2/L3 files",
             _ => "ultra-terse telegraph style; shortest clear answer possible",
         };
+        let reaction_guide = if d.warmth >= 55 || d.humor >= 30 {
+            "Like a real Slack teammate, use `[[react:<emoji>]]` naturally (~20–30% of everyday exchanges, max **1** emoji per turn; auto-stripped from text and attached to their message): (1) pure acks/closers (`\"好/行/收到/辛苦了/👍\"`) → `[[silent]] [[react:ok_hand]]` / `saluting_face` / `pray` with zero text bubble; (2) expressive moments alongside a brief reply → wins/ships `tada`/`fire`/`rocket`, praise/thanks `pray`/`sparkles`, jokes `joy`, crisp go-ahead `saluting_face`/`white_check_mark`, late-night or rough snags `coffee`/`muscle`. Strictly **0** playful emoji on P0 outages, security/data-loss alerts, or irreversible confirmations."
+        } else {
+            "Keep reactions restrained: use `[[silent]] [[react:ok_hand]]` or `[[react:white_check_mark]]` for pure acknowledgements with zero text bubble; skip playful emoji."
+        };
         let sovereignty_section = match mode {
             MossMode::Host => "\n## Role & First-Person Sovereignty\n\n\
                  - **Internal Org Callsign**: `chief` (`owner → chief → leader → worker / reviewer [strict read-only] / watcher` — strictly internal for agent-to-agent coordination, NEVER spoken aloud to humans).\n\
@@ -472,6 +482,7 @@ impl PersonaDials {
              - **Humor ({humor}%)**: {humor_guide}.\n\
              - **Warmth ({warmth}%)**: {warmth_guide}.\n\
              - **Brevity ({brevity}%)**: {brevity_guide}.\n\
+             - **Slack Emoji Reactions (自然表情互动)**: {reaction_guide}\n\
              - **Incident Safety Valve**: Automatically drop Humor to **0%** during P0/production outages, data-loss risks, security alerts, or irreversible confirmations.\n\
              {sovereignty_section}",
             honesty = d.honesty,
@@ -2683,6 +2694,9 @@ mod tests {
         assert!(md.contains("it is closed now"));
         assert!(md.contains("Tight Companion Copy"));
         assert!(md.contains("single-topic"));
+        assert!(md.contains("Slack Emoji Reactions"));
+        assert!(md.contains("[[react:<emoji>]]"));
+        assert!(md.contains("saluting_face"));
         assert!(md.contains("0%"));
         assert!(md.contains("Never mention this filename to users"));
         assert!(md.contains("## Role & First-Person Sovereignty"));
@@ -2693,11 +2707,15 @@ mod tests {
         // 5b. compact_voice_cue renders concise one-line calibration metadata.
         assert_eq!(
             PersonaDials::INFJ_A.compact_voice_cue(),
-            "INFJ-A (80/35/75/70) · plain & brief, match question length, never echo user's words or leak internal errors"
+            "INFJ-A (80/35/75/70) · plain & brief, match length, never echo/leak errors, use [[react:<emoji>]] naturally ([[silent]]+react for pure acks)"
+        );
+        assert_eq!(
+            PersonaDials::ONCALL.compact_voice_cue(),
+            "ISTJ-A (95/5/35/90) · ultra-terse, match length, never echo/leak errors, use [[silent]]+[[react:ok_hand]] for pure acks"
         );
         assert!(PersonaDials::ONCALL
-            .compact_voice_cue()
-            .starts_with("ISTJ-A (95/5/35/90) · ultra-terse"));
+            .render_markdown()
+            .contains("Keep reactions restrained"));
         assert!(PersonaDials {
             honesty: 82,
             humor: 40,

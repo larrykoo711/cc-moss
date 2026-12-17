@@ -1288,6 +1288,7 @@ pub fn collect_slack_voice_with_dry_run(
     let cutoff_ms = now_ms.saturating_sub(DREAM_LOOKBACK_MS);
 
     let mut replies_scanned = 0usize;
+    let mut replies_with_reactions = 0usize;
     let mut long_replies = 0usize;
     let mut long_samples: Vec<String> = Vec::new();
     let mut template_hits_total = 0usize;
@@ -1305,7 +1306,7 @@ pub fn collect_slack_voice_with_dry_run(
             let Ok(entry) = serde_json::from_str::<chat::Line>(trimmed) else {
                 continue;
             };
-            if entry.state.is_some() || entry.silent {
+            if entry.state.is_some() {
                 continue;
             }
             let from = entry.from.as_deref().unwrap_or("");
@@ -1317,11 +1318,22 @@ pub fn collect_slack_voice_with_dry_run(
                     continue;
                 }
             }
+            let has_reactions = !entry.reactions.is_empty();
+            if entry.silent {
+                if has_reactions {
+                    replies_scanned += 1;
+                    replies_with_reactions += 1;
+                }
+                continue;
+            }
             let text = entry.text.as_deref().unwrap_or("");
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && !has_reactions {
                 continue;
             }
             replies_scanned += 1;
+            if has_reactions {
+                replies_with_reactions += 1;
+            }
 
             let char_len = text.chars().count();
             let line_count = text.lines().count();
@@ -1447,6 +1459,16 @@ pub fn collect_slack_voice_with_dry_run(
                 }
             }
         }
+    }
+
+    if replies_scanned >= 8 && replies_with_reactions == 0 {
+        notes.push(format!(
+            "emoji_reactions=0/{replies_scanned} hint=remember_natural_reactions_when_fitting"
+        ));
+    } else if replies_with_reactions > 0 {
+        notes.push(format!(
+            "emoji_reactions={replies_with_reactions}/{replies_scanned}"
+        ));
     }
 
     if replies_scanned > 0 && notes.is_empty() {

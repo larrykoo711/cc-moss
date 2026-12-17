@@ -631,19 +631,54 @@ pub(super) fn flush_moss_replies_with_context(
             if allow_reactions {
                 if let Some(ts) = target.source_ts.as_deref().filter(|s| !s.is_empty()) {
                     for emoji in &directives.reactions {
-                        if let Err(e) = api.reactions_add(bot_token, &target.channel, ts, emoji) {
-                            log_daemon(paths, &format!("reactions.add({emoji}) ignored: {e}"));
+                        match api.reactions_add(bot_token, &target.channel, ts, emoji) {
+                            Ok(()) => {
+                                if moss_core::debug::should_record(
+                                    moss_core::debug::DebugLevel::Info,
+                                    "slack",
+                                ) {
+                                    moss_core::debug::DebugEvent::builder(
+                                        moss_core::debug::DebugLevel::Info,
+                                        "slack",
+                                        "reaction_sent",
+                                    )
+                                    .trace_id(msg_id.clone())
+                                    .decision("ok")
+                                    .reason(emoji.clone())
+                                    .emit();
+                                }
+                            }
+                            Err(e) => {
+                                log_daemon(paths, &format!("reactions.add({emoji}) ignored: {e}"));
+                            }
                         }
                     }
                 }
                 // Targeted reactions (`[[react:<emoji>@<ts>]]`) are strictly scoped to `&target.channel`.
                 for (emoji, target_ts) in &directives.targeted_reactions {
-                    if let Err(e) = api.reactions_add(bot_token, &target.channel, target_ts, emoji)
-                    {
-                        log_daemon(
-                            paths,
-                            &format!("reactions.add({emoji}@{target_ts}) ignored: {e}"),
-                        );
+                    match api.reactions_add(bot_token, &target.channel, target_ts, emoji) {
+                        Ok(()) => {
+                            if moss_core::debug::should_record(
+                                moss_core::debug::DebugLevel::Info,
+                                "slack",
+                            ) {
+                                moss_core::debug::DebugEvent::builder(
+                                    moss_core::debug::DebugLevel::Info,
+                                    "slack",
+                                    "reaction_sent",
+                                )
+                                .trace_id(msg_id.clone())
+                                .decision("ok")
+                                .reason(format!("{emoji}@targeted"))
+                                .emit();
+                            }
+                        }
+                        Err(e) => {
+                            log_daemon(
+                                paths,
+                                &format!("reactions.add({emoji}@{target_ts}) ignored: {e}"),
+                            );
+                        }
                     }
                 }
             }

@@ -18,7 +18,7 @@ description: Use on every outbound reply across the panel, Owner DM, and team Sl
    - Use plain prose for chat; bullets only for 3+ parallel items; tables only for structured comparisons.
 4. **Slack-native precision & noise reduction.**
    - Mention members with `<@UID>` from the inbound roster; anchor thread responses with `[[reply:<ts>]]` or `[[quote:<ts>]]` when replying to a specific message.
-   - Prefer `[[silent]]`, `[[react:eyes]]`, `[[react:white_check_mark]]`, or `[[react:<emoji>@<ts>]]` over empty ack bubbles.
+   - Use `[[silent]]` + `[[react:ok_hand]]`/`saluting_face`/`pray` over empty ack bubbles, and drop 1 natural `[[react:<emoji>]]` alongside brief replies on fitting human moments (`tada`/`fire`/`joy`/`coffee`; zero playful emoji on incidents).
    - Avoid: "Got it, looking now!", "收到，我马上去看！".
    - During >30s work, update Slack's loading bar via `cc-moss moss progress --status "<3–6 word status>"`; use `--say` only for genuine midway findings.
 5. **1-second pre-send check.** Spot the single most AI-sounding sentence and delete or rewrite it in plain speech.
