@@ -1186,7 +1186,9 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
     };
 
     let persona_name = resolve_persona_name(state, main_home);
-    let dials = switches().map(|c| c.persona).unwrap_or_default();
+    let (dials, mode) = switches()
+        .map(|c| (c.persona, c.mode))
+        .unwrap_or((PersonaDials::default(), MossMode::Steward));
     let identity_text = read_plain_bootstrap_file(main_home, "IDENTITY.md")
         .map(|s| format!("{s}\n"))
         .unwrap_or_else(|| render_default_identity_md(&persona_name));
@@ -1211,7 +1213,7 @@ pub(crate) fn sync_persona_to_active_workers(state: &Path, main_home: &Path) {
         };
         let _ = worker_dir.write("IDENTITY.md", &identity_text);
         let _ = worker_dir.write("SOUL.md", &soul_text);
-        let _ = home::sync_persona_dials_file(&worker_home, dials);
+        let _ = home::sync_persona_dials_file_for_mode(&worker_home, dials, mode);
         if std::fs::symlink_metadata(worker_home.join("CLAUDE.md"))
             .is_ok_and(|m| m.file_type().is_file())
         {
@@ -1561,10 +1563,10 @@ pub fn restart() -> Result<()> {
     {
         let _ = sync_persona_identity_with_slack(&state, &home, &slack_name, false);
     }
-    let _ = home::sync_persona_dials_file(&home, cfg.persona);
+    let _ = home::sync_persona_dials_file_for_mode(&home, cfg.persona, mode);
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, &exe, &state))
         .with_context(|| format!("cannot lay out {}", home.display()))?;
-    let _ = home::sync_persona_dials_everywhere(&state, cfg.persona);
+    let _ = home::sync_persona_dials_everywhere_for_mode(&state, cfg.persona, mode);
 
     if !cfg.enabled {
         println!(
@@ -2966,16 +2968,13 @@ fn persona_set_in(
     state_dir: &Path,
     args: &PersonaSetArgs,
 ) -> Result<(PersonaDials, usize)> {
-    let current = Config::load_from(config_path)
-        .map(|c| c.moss.persona)
-        .unwrap_or_default();
+    let loaded = Config::load_from(config_path).unwrap_or_default();
+    let current = loaded.moss.persona;
+    let mode = loaded.moss.mode;
     let next = apply_persona_set(current, args)?;
     let saved = moss_core::config::save_persona_dials_to_path(config_path, next)?;
-    let synced_homes = home::sync_persona_dials_everywhere(state_dir, saved)?;
+    let synced_homes = home::sync_persona_dials_everywhere_for_mode(state_dir, saved, mode)?;
     let owner_home = moss::home_dir(state_dir);
-    let mode = Config::load_from(config_path)
-        .map(|c| c.moss.mode)
-        .unwrap_or(MossMode::Steward);
     refresh_owner_bootstrap_with_mode(mode, state_dir, &owner_home);
     Ok((saved, synced_homes))
 }
@@ -3689,7 +3688,7 @@ pub fn install_step(dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let _ = upgrade_stock_persona_templates(&state, &home);
-    let _ = home::sync_persona_dials_file(&home, cfg.persona);
+    let _ = home::sync_persona_dials_file_for_mode(&home, cfg.persona, mode);
     match setup::hook_exe().and_then(|exe| {
         Ok(home::lay_out_for(
             &home,
@@ -3698,7 +3697,7 @@ pub fn install_step(dry_run: bool) -> Result<()> {
         )?)
     }) {
         Ok(_) => {
-            let _ = home::sync_persona_dials_everywhere(&state, cfg.persona);
+            let _ = home::sync_persona_dials_everywhere_for_mode(&state, cfg.persona, mode);
             if fresh {
                 println!(
                     "\n{}",
@@ -4547,7 +4546,7 @@ impl Looker {
                             let home = working.canonical().to_path_buf();
                             let _ = upgrade_stock_persona_templates(&self.state, &home);
                             let dials = switches().map(|c| c.persona).unwrap_or_default();
-                            let _ = home::sync_persona_dials_file(&home, dials);
+                            let _ = home::sync_persona_dials_file_for_mode(&home, dials, self.mode);
                             if let Err(e) = home::lay_out_for(
                                 &home,
                                 self.backend,
@@ -4557,7 +4556,11 @@ impl Looker {
                                     "moss: error refreshing Moss home during upgrade handoff: {e:#}"
                                 ));
                             } else {
-                                let _ = home::sync_persona_dials_everywhere(&self.state, dials);
+                                let _ = home::sync_persona_dials_everywhere_for_mode(
+                                    &self.state,
+                                    dials,
+                                    self.mode,
+                                );
                             }
                         }
                     }
@@ -5021,11 +5024,11 @@ fn launch_moss(
         let _ = sync_persona_identity_with_slack(state, &home, &slack_name, false);
     }
     let dials = switches().map(|c| c.persona).unwrap_or_default();
-    let _ = home::sync_persona_dials_file(&home, dials);
+    let _ = home::sync_persona_dials_file_for_mode(&home, dials, mode);
     home::lay_out_for(&home, backend, &files_for_mode(backend, mode, exe, state))
         .with_context(|| format!("cannot lay out {}", home.display()))
         .map_err(Launch::Failed)?;
-    let _ = home::sync_persona_dials_everywhere(state, dials);
+    let _ = home::sync_persona_dials_everywhere_for_mode(state, dials, mode);
     if backend == AgentKind::Claude {
         // The provider it starts with is the user's now.
         sync_provider(state, exe, url_told, log)
@@ -7278,13 +7281,15 @@ mod tests {
         assert_eq!(reloaded.moss.mode, MossMode::Host);
         assert_eq!(reloaded.moss.persona, saved);
 
-        // Both OwnerMain and channel worker received PERSONA_DIALS.md; SOUL.md untouched.
+        // Both OwnerMain and channel worker received Host-mode PERSONA_DIALS.md; SOUL.md untouched.
         let owner_dials =
             std::fs::read_to_string(owner_home.join(home::PERSONA_DIALS_FILE)).unwrap();
         let worker_dials =
             std::fs::read_to_string(worker_home.join(home::PERSONA_DIALS_FILE)).unwrap();
-        assert_eq!(owner_dials, saved.render_markdown());
-        assert_eq!(worker_dials, saved.render_markdown());
+        assert_eq!(owner_dials, saved.render_markdown_for_mode(MossMode::Host));
+        assert_eq!(worker_dials, saved.render_markdown_for_mode(MossMode::Host));
+        assert!(owner_dials.contains("`chief`"));
+        assert!(owner_dials.contains("我的 Mac"));
         assert_eq!(
             std::fs::read_to_string(owner_home.join("SOUL.md")).unwrap(),
             "my custom soul\n"
@@ -7306,6 +7311,27 @@ mod tests {
         .unwrap();
         assert_eq!(reset_dials, PersonaDials::INFJ_A);
         assert_eq!(reset_synced, 2);
+
+        // 2b. Steward mode renders Steward-mode sovereignty into PERSONA_DIALS.md.
+        std::fs::write(&cfg_path, "[moss]\nmode = \"steward\"\n").unwrap();
+        let (steward_dials, steward_synced) = persona_set_in(
+            &cfg_path,
+            &state,
+            &PersonaSetArgs {
+                warmth: Some(72),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(steward_synced, 2);
+        let owner_steward =
+            std::fs::read_to_string(owner_home.join(home::PERSONA_DIALS_FILE)).unwrap();
+        assert_eq!(
+            owner_steward,
+            steward_dials.render_markdown_for_mode(MossMode::Steward)
+        );
+        assert!(owner_steward.contains("`steward`"));
+        assert!(!owner_steward.contains("`chief`"));
 
         // 3. Reject conflicting or empty invocations.
         assert!(persona_set_in(&cfg_path, &state, &PersonaSetArgs::default()).is_err());

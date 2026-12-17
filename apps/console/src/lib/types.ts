@@ -374,6 +374,18 @@ export interface SyncPersonaIdentityResponse {
 
 /* ── 04 Contacts ──────────────────────────────────────────────────────── */
 
+export type ContactPresence = 'active' | 'away' | 'offline'
+export type ContactLocalPeriod = 'working' | 'evening' | 'off_hours'
+export type ContactMbtiConfidence = 'low' | 'medium' | 'high' | 'confirmed'
+export type ContactRequiredTag = 'language' | 'timezone'
+
+export interface ContactLocalTime {
+  hhmm: string
+  offset_label: string
+  period: ContactLocalPeriod | string
+  hour: number
+}
+
 export interface ContactColleague {
   uid: string
   name: string
@@ -393,6 +405,35 @@ export interface ContactColleague {
   activity_7d: number[]
   has_private_notes: boolean
   public_summary: string
+  language?: string | null
+  timezone?: string | null
+  tz_offset_secs?: number | null
+  local_time?: ContactLocalTime | null
+  presence?: ContactPresence | string | null
+  presence_updated_at?: string | null
+  status_emoji?: string | null
+  status_text?: string | null
+  mbti?: string | null
+  mbti_confidence?: ContactMbtiConfidence | string | null
+  mbti_notes?: string | null
+  tags?: string[]
+  missing_required_tags?: ContactRequiredTag[]
+}
+
+export interface ContactProfileUpdateInput {
+  language?: string
+  timezone?: string
+  mbti?: string | null
+  mbti_confidence?: ContactMbtiConfidence
+  mbti_notes?: string
+  tags?: string[]
+  role?: string
+  notes?: string
+}
+
+export interface ContactProfileUpdateResponse {
+  ok: boolean
+  contact: ContactColleague
 }
 
 export interface ChannelMemberInfo {

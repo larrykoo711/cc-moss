@@ -9,6 +9,7 @@ import {
   RiHashtag,
   RiIdCardLine,
   RiLock2Line,
+  RiPriceTag3Line,
   RiRefreshLine,
   RiShieldCheckLine,
   RiSlackLine,
@@ -16,6 +17,7 @@ import {
   RiStarLine,
   RiTeamLine,
   RiTimeLine,
+  RiTranslate2,
   RiVipCrownFill,
 } from '@remixicon/react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
@@ -33,6 +35,15 @@ import type {
 } from '../../lib/types'
 import { isOneOf } from '../../lib/usePersistedState'
 import { ChannelRoleModal } from './ChannelRoleModal'
+import {
+  ContactProfileDrawer,
+  computeLiveLocalTime,
+  formatLanguageLabel,
+  formatLocalPeriodMeta,
+  formatMbtiConfidenceLabel,
+  formatPresenceMeta,
+  isInferredMbti,
+} from './ContactProfileDrawer'
 import { MemberAvatar, MemberProfileTooltip } from './MemberAvatar'
 
 export type ContactsTab = 'colleagues' | 'channels'
@@ -134,6 +145,9 @@ export function ContactsDirectoryView({
   const [revealedNotes, setRevealedNotes] = useState<Record<string, string>>({})
   const [revealingUids, setRevealingUids] = useState<Set<string>>(() => new Set())
   const [roleModalChannelId, setRoleModalChannelId] = useState<string | null>(null)
+  const [editingProfileUid, setEditingProfileUid] = useState<string | null>(null)
+  const [profileOverrides, setProfileOverrides] = useState<Record<string, ContactColleague>>({})
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now())
 
   const mountedRef = useRef(true)
   const sealEpochRef = useRef(sealEpoch)
@@ -160,6 +174,7 @@ export function ContactsDirectoryView({
 
   useEffect(() => {
     if (!data) return
+    setProfileOverrides({})
     const validUids = new Set(
       data.colleagues.filter((c) => c.has_private_notes).map((c) => c.uid),
     )
@@ -174,7 +189,20 @@ export function ContactsDirectoryView({
     })
   }, [data])
 
-  const colleagues = useMemo(() => data?.colleagues ?? [], [data?.colleagues])
+  useEffect(() => {
+    if (tab !== 'colleagues' || typeof window === 'undefined') return
+    setClockNowMs(Date.now())
+    const timer = window.setInterval(() => {
+      setClockNowMs(Date.now())
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [tab])
+
+  const colleagues = useMemo(() => {
+    const raw = data?.colleagues ?? []
+    if (Object.keys(profileOverrides).length === 0) return raw
+    return raw.map((item) => profileOverrides[item.uid] ?? item)
+  }, [data?.colleagues, profileOverrides])
   const channels = useMemo(() => data?.channels ?? [], [data?.channels])
 
   const colleaguesMap = useMemo(() => {
@@ -216,6 +244,11 @@ export function ContactsDirectoryView({
         p.role,
         p.primary_channel,
         p.public_summary,
+        p.language ?? '',
+        p.timezone ?? '',
+        p.mbti ?? '',
+        p.status_text ?? '',
+        ...(p.tags ?? []),
         kind === 'agent' ? 'agent 机器人' : 'human 真人',
       ]
         .join(' ')
@@ -241,6 +274,19 @@ export function ContactsDirectoryView({
     () => (roleModalChannelId ? channels.find((c) => c.id === roleModalChannelId) ?? null : null),
     [channels, roleModalChannelId],
   )
+
+  const activeProfilePerson = useMemo(
+    () => (editingProfileUid ? colleagues.find((c) => c.uid === editingProfileUid) ?? null : null),
+    [colleagues, editingProfileUid],
+  )
+
+  const handleProfileSaved = (updated: ContactColleague) => {
+    setProfileOverrides((prev) => ({
+      ...prev,
+      [updated.uid]: updated,
+    }))
+    void onReload({ manual: false })
+  }
 
   const handleCopyUserId = (person: ContactColleague) => {
     void copyToClipboard(person.uid).then((ok) => {
@@ -408,6 +454,29 @@ export function ContactsDirectoryView({
             (cleanRole && cleanRole !== '团队成员' ? cleanRole : null) ||
             person.public_summary?.trim() ||
             (isAgent ? 'Slack 协作 Agent' : '工作区成员')
+          const presenceMeta = formatPresenceMeta(person.presence)
+          const statusLine = [person.status_emoji, person.status_text].filter(Boolean).join(' ')
+          const presenceTooltip = statusLine
+            ? `Slack 状态：${presenceMeta.label} · ${statusLine}`
+            : `Slack 状态：${presenceMeta.label}`
+          const langLabel = formatLanguageLabel(person.language)
+          const localTime =
+            computeLiveLocalTime(person.tz_offset_secs, person.timezone, clockNowMs) ??
+            person.local_time ??
+            null
+          const periodMeta = localTime ? formatLocalPeriodMeta(localTime.period) : null
+          const mbtiInferred = isInferredMbti(person.mbti_confidence)
+          const mbtiTooltip = person.mbti
+            ? [
+                `MBTI ${person.mbti}（${formatMbtiConfidenceLabel(person.mbti_confidence)}）`,
+                person.mbti_notes?.trim(),
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : ''
+          const customTags = person.tags ?? []
+          const visibleTags = customTags.slice(0, 3)
+          const overflowTags = customTags.slice(3)
 
           return (
             <article
@@ -416,6 +485,7 @@ export function ContactsDirectoryView({
               data-owner={person.is_owner ? 'true' : undefined}
               data-followed={isFollowed ? 'true' : undefined}
               data-member-kind={isAgent ? 'agent' : 'human'}
+              data-presence={person.presence ?? 'unknown'}
               className={[
                 'group relative flex flex-col gap-2.5 rounded-[var(--r-card)] border bg-card p-3.5 shadow-[var(--dl-card-shadow)] transition-[border-color,box-shadow,transform] duration-150 hover:border-primary-border hover:shadow-[var(--dl-card-hover-shadow)]',
                 person.is_owner
@@ -428,14 +498,29 @@ export function ContactsDirectoryView({
               {/* Main Identity Row */}
               <div className="flex items-start justify-between gap-2.5">
                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <MemberAvatar
-                    member={person}
-                    size="md"
-                    idx={idx}
-                    ringClassName={
-                      person.is_owner ? 'ring-2 ring-primary/50 ring-offset-1 ring-offset-card' : undefined
-                    }
-                  />
+                  <MossTooltip content={presenceTooltip}>
+                    <span className="relative inline-flex shrink-0">
+                      <MemberAvatar
+                        member={person}
+                        size="md"
+                        idx={idx}
+                        ringClassName={
+                          person.is_owner
+                            ? 'ring-2 ring-primary/50 ring-offset-1 ring-offset-card'
+                            : undefined
+                        }
+                      />
+                      <span
+                        data-slot="colleague-presence-dot"
+                        data-presence={person.presence ?? 'unknown'}
+                        aria-label={presenceTooltip}
+                        className={[
+                          'pointer-events-none absolute -top-0.5 -right-0.5 size-2.5 rounded-full ring-[1.5px]',
+                          presenceMeta.dotClass,
+                        ].join(' ')}
+                      />
+                    </span>
+                  </MossTooltip>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[13.5px] leading-snug font-semibold text-foreground">
@@ -463,6 +548,18 @@ export function ContactsDirectoryView({
 
                 {/* Top-Right Micro-Action Cluster */}
                 <div className="flex shrink-0 items-center gap-1">
+                  <MossTooltip content="编辑语言、时区、MBTI 与自定义标签">
+                    <button
+                      type="button"
+                      data-slot="colleague-edit-profile-btn"
+                      aria-label={`编辑 ${person.name} 的标签与画像`}
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex size-6.5 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-transparent bg-transparent text-muted-foreground opacity-65 transition-[opacity,background-color,border-color,color] duration-150 group-focus-within:opacity-100 group-hover:opacity-100 hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink [@media(hover:none)]:opacity-100"
+                    >
+                      <RiPriceTag3Line className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </MossTooltip>
+
                   <MossTooltip content={isCopied ? '已复制 User ID' : '复制 User ID'}>
                     <button
                       type="button"
@@ -524,6 +621,128 @@ export function ContactsDirectoryView({
                     </MossTooltip>
                   ) : null}
                 </div>
+              </div>
+
+              {/* Required Tags (Language + Live Local Time), Optional MBTI, Custom Tags */}
+              <div
+                data-slot="colleague-profile-tags"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {/* Language Tag (Required) */}
+                {langLabel ? (
+                  <MossTooltip content={`沟通语言：${langLabel}（点击编辑）`}>
+                    <button
+                      type="button"
+                      data-slot="colleague-language-pill"
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border border-border-control bg-surface-stage/85 px-2 text-[10.5px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink"
+                    >
+                      <RiTranslate2 className="size-2.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span>{langLabel}</span>
+                    </button>
+                  </MossTooltip>
+                ) : (
+                  <MossTooltip content="尚未设置沟通语言，点击快速补充">
+                    <button
+                      type="button"
+                      data-slot="colleague-missing-language"
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border border-dashed border-amber-border/85 bg-amber-soft/60 px-2 text-[10.5px] font-medium text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft"
+                    >
+                      <span>待补语言</span>
+                    </button>
+                  </MossTooltip>
+                )}
+
+                {/* Timezone & Live Local Clock (Required) */}
+                {localTime && periodMeta ? (
+                  <MossTooltip
+                    content={`${person.timezone ?? localTime.offset_label} · ${localTime.offset_label} · ${periodMeta.label}（点击编辑时区）`}
+                  >
+                    <button
+                      type="button"
+                      data-slot="colleague-localtime-pill"
+                      data-period={localTime.period}
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className={[
+                        'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border px-2 font-mono text-[10.5px] font-medium tabular-nums transition-colors',
+                        periodMeta.pillClass,
+                      ].join(' ')}
+                    >
+                      <span>{localTime.hhmm}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-sans">{periodMeta.label}</span>
+                    </button>
+                  </MossTooltip>
+                ) : person.timezone ? (
+                  <MossTooltip content={`所在时区：${person.timezone}（点击编辑）`}>
+                    <button
+                      type="button"
+                      data-slot="colleague-localtime-pill"
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex h-5.5 max-w-[140px] cursor-pointer items-center truncate rounded-full border border-border-control bg-muted/75 px-2 font-mono text-[10.5px] text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground"
+                    >
+                      <span className="truncate">{person.timezone}</span>
+                    </button>
+                  </MossTooltip>
+                ) : (
+                  <MossTooltip content="尚未设置所在时区，点击快速补充">
+                    <button
+                      type="button"
+                      data-slot="colleague-missing-timezone"
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border border-dashed border-amber-border/85 bg-amber-soft/60 px-2 text-[10.5px] font-medium text-amber-ink transition-colors hover:border-amber hover:bg-amber-soft"
+                    >
+                      <span>待补时区</span>
+                    </button>
+                  </MossTooltip>
+                )}
+
+                {/* Optional Evolving MBTI Badge */}
+                {person.mbti && (
+                  <MossTooltip content={mbtiTooltip}>
+                    <button
+                      type="button"
+                      data-slot="colleague-mbti-pill"
+                      data-inferred={mbtiInferred ? 'true' : 'false'}
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className={[
+                        'inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-semibold transition-colors',
+                        mbtiInferred
+                          ? 'border-dashed border-indigo-border/80 bg-indigo-soft/45 text-indigo-ink hover:border-indigo hover:bg-indigo-soft'
+                          : 'border-indigo-border bg-indigo-soft text-indigo-ink hover:border-indigo',
+                      ].join(' ')}
+                    >
+                      <span className="font-mono">{person.mbti}</span>
+                      {mbtiInferred && <span className="font-normal opacity-85">· 推测</span>}
+                    </button>
+                  </MossTooltip>
+                )}
+
+                {/* Custom Tags with clean +N truncation */}
+                {visibleTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    data-slot="colleague-custom-tag"
+                    onClick={() => setEditingProfileUid(person.uid)}
+                    className="inline-flex h-5.5 max-w-[116px] cursor-pointer items-center truncate rounded-full border border-border bg-background px-2 text-[10.5px] text-muted-foreground transition-colors hover:border-primary-border hover:text-foreground"
+                  >
+                    <span className="truncate">{tag}</span>
+                  </button>
+                ))}
+                {overflowTags.length > 0 && (
+                  <MossTooltip content={`更多标签：${overflowTags.join(' · ')}`}>
+                    <button
+                      type="button"
+                      data-slot="colleague-custom-tag-more"
+                      onClick={() => setEditingProfileUid(person.uid)}
+                      className="inline-flex h-5.5 cursor-pointer items-center rounded-full border border-border bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-primary-border hover:text-foreground"
+                    >
+                      +{overflowTags.length}
+                    </button>
+                  </MossTooltip>
+                )}
               </div>
 
               {/* Subtle 1-Line Footer */}
@@ -994,6 +1213,16 @@ export function ContactsDirectoryView({
           if (!nextOpen) setRoleModalChannelId(null)
         }}
         onSave={handleSaveRolesInternal}
+      />
+
+      {/* Colleague Profile & Tags Drawer */}
+      <ContactProfileDrawer
+        person={activeProfilePerson}
+        open={Boolean(activeProfilePerson)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setEditingProfileUid(null)
+        }}
+        onSaved={handleProfileSaved}
       />
     </div>
   )

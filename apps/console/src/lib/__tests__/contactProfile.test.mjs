@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { demoApi } from '../demo-fallback.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const contactsPagePath = resolve(here, '../../pages/Contacts/ContactsPage.tsx')
+const drawerPath = resolve(here, '../../pages/Contacts/ContactProfileDrawer.tsx')
+
+test('demoApi.getContacts includes presence, required tags, live local_time, MBTI, and missing_required_tags', () => {
+  const res = demoApi.getContacts()
+  assert.ok(res.colleagues.length >= 6)
+
+  const owner = res.colleagues.find((c) => c.uid === 'U001')
+  assert.ok(owner)
+  assert.equal(owner.presence, 'active')
+  assert.equal(owner.language, 'zh')
+  assert.equal(owner.timezone, 'Asia/Shanghai')
+  assert.equal(owner.tz_offset_secs, 8 * 3600)
+  assert.equal(owner.local_time?.offset_label, 'UTC+8')
+  assert.equal(owner.mbti, 'INTJ-A')
+  assert.equal(owner.mbti_confidence, 'confirmed')
+  assert.deepEqual(owner.missing_required_tags, [])
+
+  const qa = res.colleagues.find((c) => c.uid === 'U006')
+  assert.ok(qa)
+  assert.deepEqual(qa.missing_required_tags, ['timezone'])
+
+  const incomplete = res.colleagues.find((c) => c.uid === 'U007')
+  assert.ok(incomplete)
+  assert.deepEqual(incomplete.missing_required_tags, ['language', 'timezone'])
+})
+
+test('demoApi.updateContactProfile persists language, timezone, MBTI, tags, and clears MBTI cleanly', () => {
+  const saved = demoApi.updateContactProfile('U007', {
+    language: '日本語',
+    timezone: 'Asia/Tokyo',
+    mbti: 'infj-a',
+    mbti_notes: '沟通清晰、重视边界条件',
+    tags: ['开发', 'frontend', '开发'],
+    role: '高级前端工程师',
+  })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.contact.language, 'ja')
+  assert.equal(saved.contact.timezone, 'Asia/Tokyo')
+  assert.equal(saved.contact.tz_offset_secs, 9 * 3600)
+  assert.equal(saved.contact.local_time?.offset_label, 'UTC+9')
+  assert.equal(saved.contact.mbti, 'INFJ-A')
+  assert.equal(saved.contact.mbti_confidence, 'confirmed')
+  assert.equal(saved.contact.mbti_notes, '沟通清晰、重视边界条件')
+  assert.deepEqual(saved.contact.tags, ['开发', 'frontend'])
+  assert.equal(saved.contact.role, '高级前端工程师')
+  assert.deepEqual(saved.contact.missing_required_tags, [])
+
+  const inferred = demoApi.updateContactProfile('U007', {
+    mbti: 'ENFP-T',
+    mbti_confidence: 'medium',
+  })
+  assert.equal(inferred.contact.mbti, 'ENFP-T')
+  assert.equal(inferred.contact.mbti_confidence, 'medium')
+
+  assert.throws(
+    () => demoApi.updateContactProfile('U007', { mbti: 'INVALID' }),
+    /无效的 MBTI 类型/,
+  )
+
+  const cleared = demoApi.updateContactProfile('U007', { mbti: null })
+  assert.equal(cleared.contact.mbti, null)
+  assert.equal(cleared.contact.mbti_confidence, null)
+  assert.equal(cleared.contact.mbti_notes, null)
+  assert.equal(cleared.contact.language, 'ja')
+  assert.equal(cleared.contact.timezone, 'Asia/Tokyo')
+  assert.deepEqual(cleared.contact.tags, ['开发', 'frontend'])
+})
+
+test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailSheet, and network freeze guard', () => {
+  const drawerSrc = readFileSync(drawerPath, 'utf8')
+  const pageSrc = readFileSync(contactsPagePath, 'utf8')
+
+  assert.ok(drawerSrc.includes('DetailSheet'), 'drawer must use LarryUI DetailSheet')
+  assert.ok(drawerSrc.includes('useNetworkFreeze'), 'drawer must respect useNetworkFreeze')
+  assert.ok(drawerSrc.includes('isNetworkFrozenError'), 'drawer must guard NetworkFrozenError')
+  assert.ok(drawerSrc.includes('contact-profile-saved'), 'drawer must emit deduped success toast')
+  assert.ok(drawerSrc.includes('agent:chief'), 'drawer must include agent quick tags')
+  assert.ok(drawerSrc.includes('timezone-live-preview'), 'drawer must show live local time preview')
+
+  assert.ok(pageSrc.includes('colleague-presence-dot'), 'contacts card must render presence dot')
+  assert.ok(pageSrc.includes('待补语言'), 'contacts card must show missing language prompt')
+  assert.ok(pageSrc.includes('待补时区'), 'contacts card must show missing timezone prompt')
+  assert.ok(pageSrc.includes('colleague-mbti-pill'), 'contacts card must render MBTI badge')
+  assert.ok(pageSrc.includes('ContactProfileDrawer'), 'contacts page must mount ContactProfileDrawer')
+
+  for (const [name, src] of [
+    ['ContactProfileDrawer.tsx', drawerSrc],
+    ['ContactsPage.tsx', pageSrc],
+  ]) {
+    assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(src), `${name} must not contain hardcoded hex colors`)
+    assert.ok(!/\btransition-all\b/.test(src), `${name} must not use transition-all`)
+    assert.ok(!/<select(?:\s|>|$)/.test(src), `${name} must not use native <select>`)
+    assert.ok(
+      !/\bdisabled:pointer-events-none\b/.test(src),
+      `${name} must not use disabled:pointer-events-none`,
+    )
+  }
+})

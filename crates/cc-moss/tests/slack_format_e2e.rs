@@ -1167,9 +1167,10 @@ fn failed_delivery_state_clears_indicators_immediately_without_timeout() {
         });
         let noticed = snap.iter().any(|r| {
             is_top_level_dm_post(r)
-                && r.json_body()["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("paste failed"))
+                && r.json_body()["text"].as_str().is_some_and(|t| {
+                    (t.contains("刚才没接上这条") || t.contains("Hit a snag"))
+                        && !t.contains("paste failed")
+                })
         });
         (rm && clr && noticed).then_some(())
     });

@@ -1137,7 +1137,7 @@ fn thread_commands_enforce_owner_for_approve_and_deny() {
     wait_until(Duration::from_secs(10), || {
         mock_http.snapshot().into_iter().find(|r| {
             r.path == "/chat.postMessage"
-                && r.body.contains("Only the workspace Owner")
+                && (r.body.contains("Only the owner") || r.body.contains("只有本人"))
                 && r.body.contains(CHAN_ONE_ID)
         })
     });

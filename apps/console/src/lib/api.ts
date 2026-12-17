@@ -10,6 +10,8 @@ import type {
   AuthSession,
   ChannelRolesInput,
   ChannelRolesResponse,
+  ContactProfileUpdateInput,
+  ContactProfileUpdateResponse,
   ContactsResponse,
   CreateTodoInput,
   CronJobItem,
@@ -526,6 +528,19 @@ export const api = {
     return requestJson<{ ok: boolean; uid: string; followed: boolean }>(
       `/api/v1/contacts/${encodeURIComponent(uid)}/follow`,
       { method: 'POST', body: { followed } },
+    )
+  },
+
+  async updateContactProfile(
+    uid: string,
+    input: ContactProfileUpdateInput,
+  ): Promise<ContactProfileUpdateResponse> {
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).updateContactProfile(uid, input)
+    }
+    return requestJson<ContactProfileUpdateResponse>(
+      `/api/v1/contacts/${encodeURIComponent(uid)}/profile`,
+      { method: 'POST', body: input },
     )
   },
 

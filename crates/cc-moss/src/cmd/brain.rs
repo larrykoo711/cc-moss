@@ -50,19 +50,27 @@ pub enum Action {
     },
 }
 
+pub struct ContactUpsertArgs {
+    pub user_id: String,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub role: Option<String>,
+    pub language: Option<String>,
+    pub timezone: Option<String>,
+    pub mbti: Option<String>,
+    pub mbti_confidence: Option<String>,
+    pub mbti_notes: Option<String>,
+    pub tags: Vec<String>,
+    pub clear_mbti: bool,
+    pub preferences: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub note: Option<String>,
+    pub private_note: Option<String>,
+    pub json: bool,
+}
+
 pub enum ContactAction {
-    Upsert {
-        user_id: String,
-        username: Option<String>,
-        display_name: Option<String>,
-        role: Option<String>,
-        timezone: Option<String>,
-        preferences: Option<String>,
-        last_seen_at: Option<String>,
-        note: Option<String>,
-        private_note: Option<String>,
-        json: bool,
-    },
+    Upsert(Box<ContactUpsertArgs>),
     Get {
         user_id: String,
         scope: String,
@@ -707,18 +715,25 @@ fn cmd_recall(query: &str, scope_raw: &str, limit: usize, as_json: bool) -> Resu
 
 fn cmd_contact(sub: ContactAction) -> Result<()> {
     match sub {
-        ContactAction::Upsert {
-            user_id,
-            username,
-            display_name,
-            role,
-            timezone,
-            preferences,
-            last_seen_at,
-            note,
-            private_note,
-            json: as_json,
-        } => {
+        ContactAction::Upsert(args) => {
+            let ContactUpsertArgs {
+                user_id,
+                username,
+                display_name,
+                role,
+                language,
+                timezone,
+                mbti,
+                mbti_confidence,
+                mbti_notes,
+                tags,
+                clear_mbti,
+                preferences,
+                last_seen_at,
+                note,
+                private_note,
+                json: as_json,
+            } = *args;
             refuse_subtask("upsert workspace contacts")?;
             let ceiling = effective_ceiling()?;
             if let Some(ref c) = ceiling {
@@ -729,18 +744,51 @@ fn cmd_contact(sub: ContactAction) -> Result<()> {
                     );
                 }
             }
+            let validated_language = match language {
+                Some(ref raw) => match moss_core::brain::contacts::normalize_language(raw) {
+                    Some(norm) => Some(norm),
+                    None => bail!("invalid --language `{raw}` (expected e.g. zh, en, ja)"),
+                },
+                None => None,
+            };
+            let validated_mbti = match mbti {
+                Some(ref raw) => match moss_core::brain::contacts::normalize_mbti(raw) {
+                    Some(norm) => Some(norm),
+                    None => bail!(
+                        "invalid --mbti `{raw}` (expected 4-letter type like INFJ-A, INTJ, ENFP-T)"
+                    ),
+                },
+                None => None,
+            };
+            let validated_mbti_confidence = match mbti_confidence {
+                Some(ref raw) => match moss_core::brain::contacts::normalize_mbti_confidence(raw) {
+                    Some(norm) => Some(norm),
+                    None => bail!(
+                        "invalid --mbti-confidence `{raw}` (expected low, medium, high, or confirmed)"
+                    ),
+                },
+                None => None,
+            };
+            let parsed_tags = (!tags.is_empty()).then(|| split_tags(&tags));
             let brain = open_brain()?;
             let card = brain.upsert_contact(&ContactUpdate {
                 user_id,
                 username,
                 display_name,
                 role,
+                language: validated_language,
                 timezone,
+                mbti: validated_mbti,
+                mbti_confidence: validated_mbti_confidence,
+                mbti_notes,
+                tags: parsed_tags,
+                clear_mbti,
                 preferences,
                 last_seen_at: last_seen_at.or_else(|| Some(rfc3339(now_ms()))),
                 notes: note,
                 private_notes: private_note,
                 followed: None,
+                ..Default::default()
             })?;
             let output_scope = ceiling.unwrap_or(CallerScope::OwnerPrivate);
             let card = sanitize_contact_for_scope(card, &output_scope);
@@ -1552,5 +1600,52 @@ mod tests {
             Some(CallerScope::Shared)
         );
         assert!(resolve_subtask_ceiling(Some("channel:C0123456789"), Some("owner")).is_err());
+    }
+
+    #[test]
+    fn contact_upsert_cli_flags_validate_and_persist_extended_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Brain::open(&dir.path().join("moss")).unwrap();
+        brain.init().unwrap();
+
+        let saved = brain
+            .upsert_contact(&ContactUpdate {
+                user_id: "U0777777777".into(),
+                display_name: Some("Alex".into()),
+                language: moss_core::brain::contacts::normalize_language("zh-CN"),
+                mbti: moss_core::brain::contacts::normalize_mbti("infj-a"),
+                mbti_confidence: moss_core::brain::contacts::normalize_mbti_confidence("confirmed"),
+                mbti_notes: Some("Prefers concise bullet summaries".into()),
+                tags: Some(split_tags(&["backend,sre".into(), "oncall".into()])),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.language.as_deref(), Some("zh"));
+        assert_eq!(saved.mbti.as_deref(), Some("INFJ-A"));
+        assert_eq!(saved.mbti_confidence.as_deref(), Some("confirmed"));
+        assert_eq!(
+            saved.mbti_notes.as_deref(),
+            Some("Prefers concise bullet summaries")
+        );
+        assert_eq!(
+            saved.tags,
+            vec![
+                "backend".to_string(),
+                "sre".to_string(),
+                "oncall".to_string()
+            ]
+        );
+
+        let cleared = brain
+            .upsert_contact(&ContactUpdate {
+                user_id: "U0777777777".into(),
+                clear_mbti: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.mbti, None);
+        assert_eq!(cleared.mbti_confidence, None);
+        assert_eq!(cleared.mbti_notes, None);
+        assert_eq!(cleared.language.as_deref(), Some("zh"));
     }
 }

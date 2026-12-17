@@ -9,7 +9,11 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use moss_core::brain::channels::{get_channel_meta, upsert_channel_roles};
-use moss_core::brain::contacts::{get_contact, list_contacts, upsert_contact, ContactUpdate};
+use moss_core::brain::contacts::{
+    compute_local_time, get_contact, infer_tz_offset_secs, list_contacts, normalize_language,
+    normalize_mbti, normalize_mbti_confidence, normalize_tags, upsert_contact, ContactCard,
+    ContactUpdate,
+};
 use moss_core::brain::scope::{
     effective_scope, infer_title, parse_frontmatter, CallerScope, DocScope,
 };
@@ -1204,99 +1208,21 @@ pub fn handle_contacts(ctx: &WebContext) -> WebResponse {
         .map(str::to_string);
 
     let cards = list_contacts(&home, &CallerScope::OwnerPrivate).unwrap_or_default();
+    let now_secs = now_ms() / 1000;
     let mut contact_summaries: HashMap<String, (u8, String, Value)> = HashMap::new();
     let mut ranked: Vec<(u8, String, Value)> = cards
         .into_iter()
         .map(|c| {
-            let name = c
-                .display_name
-                .clone()
-                .or_else(|| c.username.clone())
-                .unwrap_or_else(|| c.user_id.clone());
-            let clean_name = scrub_secrets(&name, &tok);
-            let username = c
-                .username
-                .as_deref()
-                .map(|u| scrub_secrets(u.trim().trim_start_matches('@'), &tok))
-                .filter(|u| !u.is_empty());
-            let initials = compute_initials(&clean_name);
-            let has_private_notes = c
-                .private_notes
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let public_summary = c
-                .notes
-                .as_deref()
-                .or(c.preferences.as_deref())
-                .map(|s| scrub_secrets(s.trim(), &tok))
-                .unwrap_or_default();
-            let is_owner = owner_uid.as_deref() == Some(c.user_id.as_str());
-            let member_kind = detect_member_kind(&c, is_owner);
-            let is_whitelisted = is_owner
-                || cfg
-                    .slack
-                    .allowed_user_ids
-                    .iter()
-                    .any(|allowed| allowed == &c.user_id);
-            let has_avatar =
-                moss_core::slack::find_cached_user_avatar(&ctx.state_dir, &c.user_id).is_some();
-            let avatar_url = has_avatar.then(|| format!("/api/v1/contacts/{}/avatar", c.user_id));
-            let clean_role = scrub_secrets(c.role.as_deref().unwrap_or("团队成员"), &tok);
-            let member_rank = if is_owner {
-                0
-            } else if member_kind == "human" {
-                1
-            } else {
-                2
-            };
-            contact_summaries.insert(
-                c.user_id.clone(),
-                (
-                    member_rank,
-                    clean_name.to_lowercase(),
-                    json!({
-                        "uid": c.user_id,
-                        "name": clean_name,
-                        "username": username,
-                        "initials": initials,
-                        "member_kind": member_kind,
-                        "is_owner": is_owner,
-                        "role": clean_role,
-                        "has_avatar": has_avatar,
-                        "avatar_url": avatar_url,
-                    }),
-                ),
+            let (rank, member_rank, sort_key, row, summary) = build_contact_colleague_json(
+                &c,
+                &ctx.state_dir,
+                &tok,
+                &cfg,
+                slack_team.as_deref(),
+                owner_uid.as_deref(),
+                now_secs,
             );
-            let rank = if is_owner {
-                0
-            } else if c.followed {
-                1
-            } else if is_whitelisted {
-                2
-            } else {
-                3
-            };
-            let sort_key = clean_name.to_lowercase();
-            let row = json!({
-                "uid": c.user_id,
-                "name": clean_name,
-                "username": username,
-                "slack_team": slack_team,
-                "member_kind": member_kind,
-                "is_owner": is_owner,
-                "is_whitelisted": is_whitelisted,
-                "followed": c.followed,
-                "dm_locked": !is_whitelisted,
-                "has_avatar": has_avatar,
-                "avatar_url": avatar_url,
-                "initials": initials,
-                "role": clean_role,
-                "primary_channel": "-",
-                "last_seen": c.last_seen_at.unwrap_or_else(|| "未知".to_string()),
-                "activity_7d": [0, 0, 0, 0, 0, 0, 0],
-                "has_private_notes": has_private_notes,
-                "public_summary": public_summary,
-            });
+            contact_summaries.insert(c.user_id.clone(), (member_rank, sort_key.clone(), summary));
             (rank, sort_key, row)
         })
         .collect();
@@ -1582,6 +1508,367 @@ pub fn handle_contacts_follow(ctx: &WebContext, uid: &str, body: &[u8]) -> WebRe
         "ok": true,
         "uid": updated.user_id,
         "followed": updated.followed,
+    }))
+}
+
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ContactProfileUpdateRequest {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    mbti: Option<Value>,
+    #[serde(default)]
+    mbti_confidence: Option<String>,
+    #[serde(default)]
+    mbti_notes: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+fn build_contact_colleague_json(
+    c: &ContactCard,
+    state_dir: &Path,
+    tok: &str,
+    cfg: &Config,
+    slack_team: Option<&str>,
+    owner_uid: Option<&str>,
+    now_secs: i64,
+) -> (u8, u8, String, Value, Value) {
+    let name = c
+        .display_name
+        .clone()
+        .or_else(|| c.username.clone())
+        .unwrap_or_else(|| c.user_id.clone());
+    let clean_name = scrub_secrets(&name, tok);
+    let username = c
+        .username
+        .as_deref()
+        .map(|u| scrub_secrets(u.trim().trim_start_matches('@'), tok))
+        .filter(|u| !u.is_empty());
+    let initials = compute_initials(&clean_name);
+    let has_private_notes = c
+        .private_notes
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let public_summary = c
+        .notes
+        .as_deref()
+        .or(c.preferences.as_deref())
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .unwrap_or_default();
+    let is_owner = owner_uid == Some(c.user_id.as_str());
+    let member_kind = detect_member_kind(c, is_owner);
+    let is_whitelisted = is_owner
+        || cfg
+            .slack
+            .allowed_user_ids
+            .iter()
+            .any(|allowed| allowed == &c.user_id);
+    let has_avatar = moss_core::slack::find_cached_user_avatar(state_dir, &c.user_id).is_some();
+    let avatar_url = has_avatar.then(|| format!("/api/v1/contacts/{}/avatar", c.user_id));
+    let clean_role = scrub_secrets(c.role.as_deref().unwrap_or("团队成员"), tok);
+    let language = c
+        .language
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .filter(|s| !s.is_empty());
+    let timezone = c
+        .timezone
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .filter(|s| !s.is_empty());
+    let tz_offset_secs = c
+        .tz_offset_secs
+        .or_else(|| timezone.as_deref().and_then(infer_tz_offset_secs));
+    let local_time = compute_local_time(tz_offset_secs, timezone.as_deref(), now_secs);
+    let presence = c.presence.clone();
+    let presence_updated_at = c.presence_updated_at.clone();
+    let status_emoji = c
+        .status_emoji
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .filter(|s| !s.is_empty());
+    let status_text = c
+        .status_text
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .filter(|s| !s.is_empty());
+    let mbti = c.mbti.clone();
+    let mbti_confidence = c.mbti_confidence.clone();
+    let mbti_notes = c
+        .mbti_notes
+        .as_deref()
+        .map(|s| scrub_secrets(s.trim(), tok))
+        .filter(|s| !s.is_empty());
+    let tags: Vec<String> = c
+        .tags
+        .iter()
+        .map(|t| scrub_secrets(t.trim(), tok))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut missing_required_tags: Vec<&'static str> = Vec::new();
+    if language.is_none() {
+        missing_required_tags.push("language");
+    }
+    if timezone.is_none() {
+        missing_required_tags.push("timezone");
+    }
+
+    let member_rank = if is_owner {
+        0
+    } else if member_kind == "human" {
+        1
+    } else {
+        2
+    };
+    let summary = json!({
+        "uid": c.user_id,
+        "name": clean_name,
+        "username": username,
+        "initials": initials,
+        "member_kind": member_kind,
+        "is_owner": is_owner,
+        "role": clean_role,
+        "has_avatar": has_avatar,
+        "avatar_url": avatar_url,
+    });
+    let rank = if is_owner {
+        0
+    } else if c.followed {
+        1
+    } else if is_whitelisted {
+        2
+    } else {
+        3
+    };
+    let sort_key = clean_name.to_lowercase();
+    let row = json!({
+        "uid": c.user_id,
+        "name": clean_name,
+        "username": username,
+        "slack_team": slack_team,
+        "member_kind": member_kind,
+        "is_owner": is_owner,
+        "is_whitelisted": is_whitelisted,
+        "followed": c.followed,
+        "dm_locked": !is_whitelisted,
+        "has_avatar": has_avatar,
+        "avatar_url": avatar_url,
+        "initials": initials,
+        "role": clean_role,
+        "primary_channel": "-",
+        "last_seen": c.last_seen_at.clone().unwrap_or_else(|| "未知".to_string()),
+        "activity_7d": [0, 0, 0, 0, 0, 0, 0],
+        "has_private_notes": has_private_notes,
+        "public_summary": public_summary,
+        "language": language,
+        "timezone": timezone,
+        "tz_offset_secs": tz_offset_secs,
+        "local_time": local_time,
+        "presence": presence,
+        "presence_updated_at": presence_updated_at,
+        "status_emoji": status_emoji,
+        "status_text": status_text,
+        "mbti": mbti,
+        "mbti_confidence": mbti_confidence,
+        "mbti_notes": mbti_notes,
+        "tags": tags,
+        "missing_required_tags": missing_required_tags,
+    });
+    (rank, member_rank, sort_key, row, summary)
+}
+
+/// `POST /api/v1/contacts/:uid/profile`
+///
+/// Updates colleague language, timezone, evolving MBTI profile, custom tags, role, and
+/// public notes via `upsert_contact`. Returns `{ "ok": true, "contact": <updated_item_json> }`.
+pub fn handle_contacts_profile_update(ctx: &WebContext, uid: &str, body: &[u8]) -> WebResponse {
+    let valid_uid = match validate_user_id(uid) {
+        Ok(u) if !u.eq_ignore_ascii_case("index") => u,
+        Ok(_) => {
+            return ctx.json_error(
+                400,
+                "invalid_uid",
+                "contact user_id `INDEX` is reserved for the index file",
+            );
+        }
+        Err(e) => return ctx.json_error(400, "invalid_uid", &format!("{e:#}")),
+    };
+    let req: ContactProfileUpdateRequest = if body.is_empty() {
+        ContactProfileUpdateRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("invalid body: {e}")),
+        }
+    };
+
+    let language = match req.language.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match normalize_language(raw) {
+            Some(norm) => Some(norm),
+            None => {
+                return ctx.json_error(
+                    400,
+                    "invalid_language",
+                    &format!("无效的语言标签：`{raw}`（请使用 zh / en / ja / ko / zh-TW 等短码）"),
+                );
+            }
+        },
+    };
+
+    let timezone = match req.timezone.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            if raw.len() > 64 || raw.chars().any(char::is_control) {
+                return ctx.json_error(400, "invalid_timezone", "时区格式无效或长度超限");
+            }
+            Some(raw.to_string())
+        }
+    };
+    let tz_offset_secs = timezone.as_deref().and_then(infer_tz_offset_secs);
+
+    let mut clear_mbti = false;
+    let mut mbti: Option<String> = None;
+    if let Some(raw_mbti) = req.mbti {
+        match raw_mbti {
+            Value::Null => {
+                clear_mbti = true;
+            }
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    clear_mbti = true;
+                } else {
+                    match normalize_mbti(trimmed) {
+                        Some(norm) => mbti = Some(norm),
+                        None => {
+                            return ctx.json_error(
+                                400,
+                                "invalid_mbti",
+                                &format!(
+                                    "无效的 MBTI 类型：`{trimmed}`（示例：INFJ-A、INTJ、ENFP-T）"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {
+                return ctx.json_error(
+                    400,
+                    "invalid_mbti",
+                    "mbti 字段必须为字符串（如 INFJ-A）或 null",
+                );
+            }
+        }
+    }
+
+    let mbti_confidence = if clear_mbti {
+        None
+    } else {
+        match req.mbti_confidence.as_deref().map(str::trim) {
+            None | Some("") => mbti.as_ref().map(|_| "confirmed".to_string()),
+            Some(raw) => match normalize_mbti_confidence(raw) {
+                Some(norm) => Some(norm),
+                None => {
+                    return ctx.json_error(
+                        400,
+                        "invalid_mbti_confidence",
+                        &format!(
+                            "无效的 MBTI 置信度：`{raw}`（仅支持 low / medium / high / confirmed）"
+                        ),
+                    );
+                }
+            },
+        }
+    };
+
+    let mbti_notes = if clear_mbti { None } else { req.mbti_notes };
+    let tags = req.tags.map(|list| normalize_tags(&list));
+
+    let home = ctx.moss_home();
+    let updated = match upsert_contact(
+        &home,
+        &ContactUpdate {
+            user_id: valid_uid.to_string(),
+            role: req.role,
+            language,
+            timezone,
+            tz_offset_secs,
+            mbti,
+            mbti_confidence,
+            mbti_notes,
+            tags,
+            notes: req.notes,
+            clear_mbti,
+            ..ContactUpdate::default()
+        },
+    ) {
+        Ok(c) => c,
+        Err(e) => return ctx.json_error(500, "contact_write_failed", &format!("{e:#}")),
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "update_contact_profile",
+        "args": [valid_uid],
+        "outcome": "done",
+        "message": format!("在控制台更新同事 {valid_uid} 的语言、时区与画像标签"),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    let tok = ctx.current_token_snapshot();
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let slack_status = moss_core::slack::read_status(&ctx.state_dir);
+    let slack_team = slack_status
+        .as_ref()
+        .and_then(|s| s.workspace_name.as_deref())
+        .map(|s| scrub_secrets(s.trim(), &tok))
+        .filter(|s| !s.is_empty());
+    let owner_uid = cfg
+        .slack
+        .owner_user_id
+        .as_deref()
+        .or_else(|| {
+            slack_status
+                .as_ref()
+                .and_then(|s| s.owner_user_id.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let now_secs = now_ms() / 1000;
+    let (_, _, _, contact_json, _) = build_contact_colleague_json(
+        &updated,
+        &ctx.state_dir,
+        &tok,
+        &cfg,
+        slack_team.as_deref(),
+        owner_uid.as_deref(),
+        now_secs,
+    );
+
+    ctx.json_ok(json!({
+        "ok": true,
+        "contact": contact_json,
     }))
 }
 
@@ -1889,5 +2176,116 @@ mod tests {
         assert_eq!(bad.status, 400);
         let bad_json: Value = serde_json::from_slice(&bad.body).unwrap();
         assert_eq!(bad_json["code"], "invalid_preset");
+    }
+
+    #[test]
+    fn contact_profile_update_persists_language_timezone_mbti_and_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = make_test_web_ctx(tmp.path());
+        let home = ctx.moss_home();
+
+        // Seed two contacts: one complete after update, one missing required tags
+        upsert_contact(
+            &home,
+            &ContactUpdate {
+                user_id: "U001ALICE".to_string(),
+                username: Some("alice".to_string()),
+                display_name: Some("Alice Lin".to_string()),
+                presence: Some("active".to_string()),
+                status_emoji: Some(":laptop:".to_string()),
+                status_text: Some("Deep work".to_string()),
+                ..ContactUpdate::default()
+            },
+        )
+        .unwrap();
+        upsert_contact(
+            &home,
+            &ContactUpdate {
+                user_id: "U002BOB".to_string(),
+                display_name: Some("Bob Wu".to_string()),
+                ..ContactUpdate::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Update Alice's profile with required language/timezone + MBTI (defaults to confirmed) + custom tags
+        let resp = handle_contacts_profile_update(
+            &ctx,
+            "U001ALICE",
+            r#"{"language":"中文","timezone":"Asia/Tokyo","mbti":"infj-a","mbti_notes":"结论先行、注重协同","tags":["backend","决策人","backend"],"role":"Staff Engineer","notes":"核心评审人"}"#.as_bytes(),
+        );
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["ok"], true);
+        let c = &body["contact"];
+        assert_eq!(c["uid"], "U001ALICE");
+        assert_eq!(c["language"], "zh");
+        assert_eq!(c["timezone"], "Asia/Tokyo");
+        assert_eq!(c["tz_offset_secs"], 9 * 3600);
+        assert_eq!(c["local_time"]["offset_label"], "UTC+9");
+        assert_eq!(c["presence"], "active");
+        assert_eq!(c["status_emoji"], ":laptop:");
+        assert_eq!(c["status_text"], "Deep work");
+        assert_eq!(c["mbti"], "INFJ-A");
+        assert_eq!(c["mbti_confidence"], "confirmed");
+        assert_eq!(c["mbti_notes"], "结论先行、注重协同");
+        assert_eq!(c["tags"], json!(["backend", "决策人"]));
+        assert_eq!(c["role"], "Staff Engineer");
+        assert_eq!(c["public_summary"], "核心评审人");
+        assert_eq!(c["missing_required_tags"], json!([]));
+
+        // 2. GET /api/v1/contacts exposes persisted fields & flags missing required tags for Bob
+        let list_resp = handle_contacts(&ctx);
+        assert_eq!(list_resp.status, 200);
+        let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+        let colleagues = list_json["colleagues"].as_array().unwrap();
+        let alice = colleagues.iter().find(|r| r["uid"] == "U001ALICE").unwrap();
+        assert_eq!(alice["language"], "zh");
+        assert_eq!(alice["timezone"], "Asia/Tokyo");
+        assert_eq!(alice["mbti"], "INFJ-A");
+        assert_eq!(alice["mbti_confidence"], "confirmed");
+        assert_eq!(alice["missing_required_tags"], json!([]));
+        let bob = colleagues.iter().find(|r| r["uid"] == "U002BOB").unwrap();
+        assert!(bob["language"].is_null());
+        assert!(bob["timezone"].is_null());
+        assert_eq!(
+            bob["missing_required_tags"],
+            json!(["language", "timezone"])
+        );
+
+        // 3. Explicit confidence override is honored
+        let conf_resp = handle_contacts_profile_update(
+            &ctx,
+            "U001ALICE",
+            br#"{"mbti":"INTJ-T","mbti_confidence":"medium"}"#,
+        );
+        assert_eq!(conf_resp.status, 200);
+        let conf_json: Value = serde_json::from_slice(&conf_resp.body).unwrap();
+        assert_eq!(conf_json["contact"]["mbti"], "INTJ-T");
+        assert_eq!(conf_json["contact"]["mbti_confidence"], "medium");
+
+        // 4. Malformed non-empty MBTI returns 400
+        let bad_mbti = handle_contacts_profile_update(&ctx, "U001ALICE", br#"{"mbti":"XXXX"}"#);
+        assert_eq!(bad_mbti.status, 400);
+        let bad_json: Value = serde_json::from_slice(&bad_mbti.body).unwrap();
+        assert_eq!(bad_json["code"], "invalid_mbti");
+
+        // 5. Clearing MBTI with null or empty string clears mbti/confidence/notes while preserving language/timezone/tags
+        let clear_null = handle_contacts_profile_update(&ctx, "U001ALICE", br#"{"mbti":null}"#);
+        assert_eq!(clear_null.status, 200);
+        let cleared: Value = serde_json::from_slice(&clear_null.body).unwrap();
+        assert!(cleared["contact"]["mbti"].is_null());
+        assert!(cleared["contact"]["mbti_confidence"].is_null());
+        assert!(cleared["contact"]["mbti_notes"].is_null());
+        assert_eq!(cleared["contact"]["language"], "zh");
+        assert_eq!(cleared["contact"]["timezone"], "Asia/Tokyo");
+        assert_eq!(cleared["contact"]["tags"], json!(["backend", "决策人"]));
+
+        let re_set = handle_contacts_profile_update(&ctx, "U001ALICE", br#"{"mbti":"ENFP"}"#);
+        assert_eq!(re_set.status, 200);
+        let clear_empty = handle_contacts_profile_update(&ctx, "U001ALICE", br#"{"mbti":""}"#);
+        assert_eq!(clear_empty.status, 200);
+        let cleared2: Value = serde_json::from_slice(&clear_empty.body).unwrap();
+        assert!(cleared2["contact"]["mbti"].is_null());
     }
 }

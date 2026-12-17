@@ -654,12 +654,17 @@ pub fn envelope_tag(msg: &SlotMessage) -> String {
 pub fn format_delivery_envelope(msg: &SlotMessage) -> String {
     let tag = envelope_tag(msg);
     let hhmm = format_hhmm(msg.created_at_ms);
+    let relation = if msg.from_slot_id.as_deref() == Some(crate::team::MOSS_ROOT_ID)
+        && msg.from_relation == SenderRelation::Superior
+    {
+        "chief · superior"
+    } else {
+        msg.from_relation.as_str()
+    };
     let header = match msg.kind {
-        SlotMessageKind::Chat | SlotMessageKind::Callback | SlotMessageKind::Interrupt => format!(
-            "{tag} · from {} ({}) · {hhmm}]",
-            msg.from_name,
-            msg.from_relation.as_str()
-        ),
+        SlotMessageKind::Chat | SlotMessageKind::Callback | SlotMessageKind::Interrupt => {
+            format!("{tag} · from {} ({relation}) · {hhmm}]", msg.from_name)
+        }
         SlotMessageKind::HookEvent | SlotMessageKind::Cron => {
             format!("{tag} · {} · {hhmm}]", msg.from_name)
         }
@@ -916,6 +921,45 @@ mod tests {
         let cron = format_delivery_envelope(&msg);
         assert!(cron.starts_with("[cc-moss cron #8A2F · nightly-ci · "));
         assert!(cron.ends_with("]\nPlease run tests."));
+    }
+
+    #[test]
+    fn format_delivery_envelope_labels_moss_root_superior_as_chief() {
+        let now = 1_700_000_000_000i64;
+        let mut msg = sample_msg(
+            "slot-env",
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Normal,
+            now,
+            "Please check the build.",
+        );
+        msg.id = "01JEXAMPLE0000000000009B3C".to_string();
+        msg.from_slot_id = Some(crate::team::MOSS_ROOT_ID.to_string());
+        msg.from_name = "Moss".to_string();
+        msg.from_relation = SenderRelation::Superior;
+
+        let chat = format_delivery_envelope(&msg);
+        assert!(
+            chat.starts_with("[cc-moss msg #9B3C · from Moss (chief · superior) · "),
+            "{chat}"
+        );
+        assert!(chat.ends_with("]\nPlease check the build."));
+
+        msg.kind = SlotMessageKind::Interrupt;
+        let intr = format_delivery_envelope(&msg);
+        assert!(
+            intr.starts_with("[cc-moss INTERRUPT #9B3C · from Moss (chief · superior) · "),
+            "{intr}"
+        );
+
+        // Non-superior relation from moss (if any) keeps its raw relation label.
+        msg.kind = SlotMessageKind::Chat;
+        msg.from_relation = SenderRelation::Owner;
+        let owner = format_delivery_envelope(&msg);
+        assert!(
+            owner.starts_with("[cc-moss msg #9B3C · from Moss (owner) · "),
+            "{owner}"
+        );
     }
 
     #[test]

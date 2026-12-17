@@ -275,6 +275,10 @@ pub(super) fn upsert_contact_lossless_direct(
     let desired_display =
         clean_directory_text(user.display_name.as_deref().or(user.real_name.as_deref()));
     let desired_tz = clean_directory_text(user.timezone.as_deref());
+    let desired_tz_offset = user.tz_offset;
+    let desired_status_emoji = clean_directory_text(user.status_emoji.as_deref());
+    let desired_status_text = clean_directory_text(user.status_text.as_deref());
+    let clear_status = desired_status_emoji.is_none() && desired_status_text.is_none();
     let desired_role = if existing.as_ref().and_then(|c| c.role.as_ref()).is_some() {
         None
     } else {
@@ -285,7 +289,20 @@ pub(super) fn upsert_contact_lossless_direct(
         let username_same = desired_username.is_none() || ex.username == desired_username;
         let display_same = desired_display.is_none() || ex.display_name == desired_display;
         let tz_same = desired_tz.is_none() || ex.timezone == desired_tz;
-        if username_same && display_same && tz_same && desired_role.is_none() {
+        let tz_offset_same = desired_tz_offset.is_none() || ex.tz_offset_secs == desired_tz_offset;
+        let status_same = if clear_status {
+            ex.status_emoji.is_none() && ex.status_text.is_none()
+        } else {
+            (desired_status_emoji.is_none() || ex.status_emoji == desired_status_emoji)
+                && (desired_status_text.is_none() || ex.status_text == desired_status_text)
+        };
+        if username_same
+            && display_same
+            && tz_same
+            && tz_offset_same
+            && status_same
+            && desired_role.is_none()
+        {
             return Ok(false);
         }
     }
@@ -298,11 +315,16 @@ pub(super) fn upsert_contact_lossless_direct(
             display_name: desired_display,
             role: desired_role,
             timezone: desired_tz,
+            tz_offset_secs: desired_tz_offset,
+            status_emoji: desired_status_emoji,
+            status_text: desired_status_text,
+            clear_status,
             preferences: None,
             last_seen_at: None,
             notes: None,
             private_notes: None,
             followed: None,
+            ..Default::default()
         },
     )?;
     Ok(true)

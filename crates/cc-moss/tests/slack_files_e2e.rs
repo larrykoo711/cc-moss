@@ -751,8 +751,14 @@ fn missing_scope_degrades_gracefully_with_reinstall_hint() {
     assert_eq!(parsed["channel"], OWNER_DM_ID);
     assert_eq!(parsed["thread_ts"], "1733000200.000100");
     let text = parsed["text"].as_str().unwrap();
-    assert!(text.contains("files:write"), "{text}");
-    assert!(text.contains("Reinstall App"), "{text}");
+    assert!(
+        text.contains("reinstall") || text.contains("重新安装"),
+        "missing reinstall guidance: {text}"
+    );
+    assert!(
+        !text.contains("files:write"),
+        "raw OAuth scope jargon must not leak to Slack: {text}"
+    );
 
     // Bridge stays alive and continues delivering normal messages without retry-looping.
     tx_ws

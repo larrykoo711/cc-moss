@@ -2,7 +2,7 @@
 //!
 //! CRITICAL SLACK PROTOCOL RULE:
 //! - `auth.test`, `apps.connections.open`, `conversations.open`, `users.info`,
-//!   `users.list`, `conversations.list`, `conversations.info`,
+//!   `users.list`, `users.getPresence`, `conversations.list`, `conversations.info`,
 //!   `conversations.history`, `conversations.replies`, and `files.getUploadURLExternal`
 //!   MUST be sent with `Content-Type: application/x-www-form-urlencoded` (Slack rejects
 //!   JSON bodies on these endpoints!).
@@ -82,20 +82,33 @@ pub struct ConversationOpenResponse {
 }
 
 /// Result of `users.info`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserInfoResponse {
     pub id: String,
     pub username: Option<String>,
     pub display_name: Option<String>,
     pub real_name: Option<String>,
     pub avatar_url: Option<String>,
+    pub tz: Option<String>,
+    pub tz_offset: Option<i32>,
+    pub status_emoji: Option<String>,
+    pub status_text: Option<String>,
+}
+
+/// Result of `users.getPresence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceResponse {
+    pub presence: String,
+    pub online: Option<bool>,
+    pub auto_away: Option<bool>,
+    pub manual_away: Option<bool>,
 }
 
 /// Hard size cap when caching the Slack bot avatar locally (2 MiB).
 pub const BOT_AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// One Slack workspace member returned by `users.list`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceUser {
     pub id: String,
     pub username: Option<String>,
@@ -103,6 +116,9 @@ pub struct WorkspaceUser {
     pub real_name: Option<String>,
     pub title: Option<String>,
     pub timezone: Option<String>,
+    pub tz_offset: Option<i32>,
+    pub status_emoji: Option<String>,
+    pub status_text: Option<String>,
     pub avatar_url: Option<String>,
     pub is_bot: bool,
     pub deleted: bool,
@@ -430,6 +446,15 @@ pub trait SlackApi: Send + Sync {
         _bot_token: &str,
         _cursor: Option<&str>,
     ) -> Result<UsersListResponse, SlackApiError> {
+        Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+    }
+    /// Query live presence (`active` | `away`) for a workspace user (`users.getPresence`,
+    /// form-urlencoded + Bearer).
+    fn users_get_presence(
+        &self,
+        _bot_token: &str,
+        _user_id: &str,
+    ) -> Result<PresenceResponse, SlackApiError> {
         Err(SlackApiError::SlackErrorCode("unimplemented".into()))
     }
     fn conversations_list(
@@ -1019,6 +1044,20 @@ fn parse_workspace_user(user: &Value) -> Option<WorkspaceUser> {
     .or_else(|| real_name.clone());
     let title = clean_opt(profile.and_then(|p| p.get("title")).and_then(Value::as_str));
     let timezone = clean_opt(user.get("tz").and_then(Value::as_str));
+    let tz_offset = user
+        .get("tz_offset")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+    let status_emoji = clean_opt(
+        profile
+            .and_then(|p| p.get("status_emoji"))
+            .and_then(Value::as_str),
+    );
+    let status_text = clean_opt(
+        profile
+            .and_then(|p| p.get("status_text"))
+            .and_then(Value::as_str),
+    );
     let avatar_url = profile.and_then(|p| {
         ["image_192", "image_72", "image_512"]
             .into_iter()
@@ -1040,6 +1079,9 @@ fn parse_workspace_user(user: &Value) -> Option<WorkspaceUser> {
         real_name,
         title,
         timezone,
+        tz_offset,
+        status_emoji,
+        status_text,
         avatar_url,
         is_bot,
         deleted,
@@ -1261,6 +1303,21 @@ impl SlackApi for HttpSlackApi {
                 .into_iter()
                 .find_map(|key| clean_opt(p.get(key).and_then(Value::as_str)))
         });
+        let tz = clean_opt(user.get("tz").and_then(Value::as_str));
+        let tz_offset = user
+            .get("tz_offset")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let status_emoji = clean_opt(
+            profile
+                .and_then(|p| p.get("status_emoji"))
+                .and_then(Value::as_str),
+        );
+        let status_text = clean_opt(
+            profile
+                .and_then(|p| p.get("status_text"))
+                .and_then(Value::as_str),
+        );
         Ok(UserInfoResponse {
             id: clean_opt(user.get("id").and_then(Value::as_str))
                 .unwrap_or_else(|| user_id.to_string()),
@@ -1268,6 +1325,10 @@ impl SlackApi for HttpSlackApi {
             display_name,
             real_name,
             avatar_url,
+            tz,
+            tz_offset,
+            status_emoji,
+            status_text,
         })
     }
 
@@ -1291,6 +1352,25 @@ impl SlackApi for HttpSlackApi {
         Ok(UsersListResponse {
             members,
             next_cursor: parse_next_cursor(&v),
+        })
+    }
+
+    fn users_get_presence(
+        &self,
+        bot_token: &str,
+        user_id: &str,
+    ) -> Result<PresenceResponse, SlackApiError> {
+        let v = self.post_form("users.getPresence", bot_token, &[("user", user_id)])?;
+        let presence = clean_opt(v.get("presence").and_then(Value::as_str))
+            .ok_or_else(|| SlackApiError::Decode("users.getPresence missing presence".into()))?;
+        let online = v.get("online").and_then(Value::as_bool);
+        let auto_away = v.get("auto_away").and_then(Value::as_bool);
+        let manual_away = v.get("manual_away").and_then(Value::as_bool);
+        Ok(PresenceResponse {
+            presence,
+            online,
+            auto_away,
+            manual_away,
         })
     }
 
@@ -3693,5 +3773,112 @@ mod tests {
 
         let _ = done_tx.send(());
         let _ = server.join();
+    }
+
+    #[test]
+    fn users_info_and_users_list_parse_tz_offset_and_status_fields() {
+        let token = concat!("xox", "b-1234567890-abcdef12345");
+
+        let (base, h) = spawn_capturing_server(
+            r#"{
+                "ok": true,
+                "user": {
+                    "id": "U0123456789",
+                    "name": "alice",
+                    "tz": "Asia/Shanghai",
+                    "tz_offset": 28800,
+                    "real_name": "Alice Demo",
+                    "profile": {
+                        "display_name": "Alice",
+                        "status_emoji": ":palm_tree:",
+                        "status_text": "On vacation"
+                    }
+                }
+            }"#,
+        );
+        let api = HttpSlackApi::new(base);
+        let info = api.users_info(token, "U0123456789").unwrap();
+        assert_eq!(info.tz.as_deref(), Some("Asia/Shanghai"));
+        assert_eq!(info.tz_offset, Some(28_800));
+        assert_eq!(info.status_emoji.as_deref(), Some(":palm_tree:"));
+        assert_eq!(info.status_text.as_deref(), Some("On vacation"));
+        let _ = h.join().unwrap();
+
+        let (base, h) = spawn_capturing_server(
+            r#"{
+                "ok": true,
+                "members": [
+                    {
+                        "id": "U0222222222",
+                        "name": "bob",
+                        "deleted": false,
+                        "is_bot": false,
+                        "tz": "America/Los_Angeles",
+                        "tz_offset": -25200,
+                        "profile": {
+                            "display_name": "Bob",
+                            "status_emoji": ":calendar:",
+                            "status_text": "In a meeting"
+                        }
+                    },
+                    {
+                        "id": "U0333333333",
+                        "name": "carol",
+                        "deleted": false,
+                        "is_bot": false,
+                        "tz": "UTC",
+                        "tz_offset": 0,
+                        "profile": {
+                            "display_name": "Carol",
+                            "status_emoji": "",
+                            "status_text": "   "
+                        }
+                    }
+                ]
+            }"#,
+        );
+        let api = HttpSlackApi::new(base);
+        let list = api.users_list(token, None).unwrap();
+        assert_eq!(list.members.len(), 2);
+        assert_eq!(
+            list.members[0].timezone.as_deref(),
+            Some("America/Los_Angeles")
+        );
+        assert_eq!(list.members[0].tz_offset, Some(-25_200));
+        assert_eq!(list.members[0].status_emoji.as_deref(), Some(":calendar:"));
+        assert_eq!(list.members[0].status_text.as_deref(), Some("In a meeting"));
+        assert_eq!(list.members[1].tz_offset, Some(0));
+        assert_eq!(list.members[1].status_emoji, None);
+        assert_eq!(list.members[1].status_text, None);
+        let _ = h.join().unwrap();
+    }
+
+    #[test]
+    fn users_get_presence_sends_form_encoded_and_parses_fields() {
+        let token = concat!("xox", "b-1234567890-abcdef12345");
+        let (base, h) = spawn_capturing_server(
+            r#"{
+                "ok": true,
+                "presence": "active",
+                "online": true,
+                "auto_away": false,
+                "manual_away": false
+            }"#,
+        );
+        let api = HttpSlackApi::new(base);
+        let resp = api.users_get_presence(token, "U0123456789").unwrap();
+        assert_eq!(resp.presence, "active");
+        assert_eq!(resp.online, Some(true));
+        assert_eq!(resp.auto_away, Some(false));
+        assert_eq!(resp.manual_away, Some(false));
+        let (line, ct, auth, body) = h.join().unwrap();
+        assert!(line.contains("/users.getPresence"), "{line}");
+        assert!(
+            ct.to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded"),
+            "users.getPresence MUST use form encoding: {ct}"
+        );
+        assert!(auth.contains(token), "{auth}");
+        assert_eq!(body, "user=U0123456789");
     }
 }

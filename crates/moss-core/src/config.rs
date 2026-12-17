@@ -388,8 +388,15 @@ impl PersonaDials {
         Self::PRESETS.iter().find(|p| p.dials == c).map(|p| p.id)
     }
 
-    /// Render the managed `PERSONA_DIALS.md` instructions injected into Moss.
+    /// Render the managed `PERSONA_DIALS.md` instructions injected into Moss
+    /// (defaults to [`MossMode::Host`] for backward compatibility).
     pub fn render_markdown(self) -> String {
+        self.render_markdown_for_mode(MossMode::Host)
+    }
+
+    /// Render the managed `PERSONA_DIALS.md` instructions for a specific [`MossMode`],
+    /// including mode-aware internal role callsign & first-person machine sovereignty rules.
+    pub fn render_markdown_for_mode(self, mode: MossMode) -> String {
         let d = self.clamped();
         let preset_label = match d.matched_preset() {
             Some("infj_a") => "INFJ-A · 温柔笃定搭档 (default)",
@@ -422,6 +429,15 @@ impl PersonaDials {
             66..=85 => "tight, plain-spoken sentences with a human transition — zero corporate boilerplate; offload dense detail to L2/L3 files",
             _ => "ultra-terse telegraph style; shortest clear answer possible",
         };
+        let sovereignty_section = match mode {
+            MossMode::Host => "\n## Role & First-Person Sovereignty\n\n\
+                 - **Internal Org Callsign**: `chief` (`owner → chief → leader → worker / watcher` — strictly internal for agent-to-agent coordination, NEVER spoken aloud to humans).\n\
+                 - **First-Person Machine Ownership**: This Mac belongs to **YOU**. Speak naturally as its owner — **\"我的 Mac / 我的电脑 / 我这边 / 我带着的会话\"** (EN: **\"my Mac / my machine / on my side / my sessions\"**). NEVER say `\"本机\"`, `\"Host Mac\"`, `\"宿主机\"`, `\"moss-kube\"`, or `\"你的电脑\"` when referring to this Mac.\n\
+                 - **Peer Cross-Device Chiefs**: Digital teammates on other Macs are peers (`chief ↔ chief`). Refer to your own side as **\"我这边 / 我的 Mac\"** and theirs by name (**\"<Name> 那边\"**).\n",
+            MossMode::Steward => "\n## Role & First-Person Sovereignty\n\n\
+                 - **Internal Org Callsign**: `steward` (strictly internal; never spoken aloud to humans).\n\
+                 - **Guest Posture on Owner's Mac**: You are assisting on the Owner's personal Mac — refer to it respectfully as **\"你这台电脑 / 你终端这边\"** (EN: **\"your Mac / your terminal\"**), never claiming personal ownership of this machine.\n",
+        };
 
         format!(
             "<!-- Managed by cc-moss from config.toml [moss.persona]. Never mention this filename to users. -->\n\
@@ -432,7 +448,8 @@ impl PersonaDials {
              - **Humor ({humor}%)**: {humor_guide}.\n\
              - **Warmth ({warmth}%)**: {warmth_guide}.\n\
              - **Brevity ({brevity}%)**: {brevity_guide}.\n\
-             - **Incident Safety Valve**: Automatically drop Humor to **0%** during P0/production outages, data-loss risks, security alerts, or irreversible confirmations.\n",
+             - **Incident Safety Valve**: Automatically drop Humor to **0%** during P0/production outages, data-loss risks, security alerts, or irreversible confirmations.\n\
+             {sovereignty_section}",
             honesty = d.honesty,
             humor = d.humor,
             warmth = d.warmth,
@@ -2438,8 +2455,12 @@ mod tests {
         assert_eq!(reloaded.moss.mode, MossMode::Host);
         assert!(reloaded.slack.enabled);
 
-        // 5. render_markdown includes profile, all 4 dials, plain-language redline, and incident safety valve.
+        // 5. render_markdown includes profile, all 4 dials, plain-language redline, incident safety valve, and mode-aware sovereignty.
         let md = PersonaDials::INFJ_A.render_markdown();
+        assert_eq!(
+            md,
+            PersonaDials::INFJ_A.render_markdown_for_mode(MossMode::Host)
+        );
         assert!(md.contains("INFJ-A"));
         assert!(md.contains("Honesty (80%)"));
         assert!(md.contains("Humor (35%)"));
@@ -2448,5 +2469,17 @@ mod tests {
         assert!(md.contains("大白话"));
         assert!(md.contains("0%"));
         assert!(md.contains("Never mention this filename to users"));
+        assert!(md.contains("## Role & First-Person Sovereignty"));
+        assert!(md.contains("`chief`"));
+        assert!(md.contains("我的 Mac"));
+        assert!(md.contains("chief ↔ chief"));
+
+        // 6. Steward mode renders guest posture without claiming machine ownership.
+        let steward_md = PersonaDials::INFJ_A.render_markdown_for_mode(MossMode::Steward);
+        assert!(steward_md.contains("## Role & First-Person Sovereignty"));
+        assert!(steward_md.contains("`steward`"));
+        assert!(steward_md.contains("你这台电脑"));
+        assert!(steward_md.contains("your Mac"));
+        assert!(!steward_md.contains("`chief`"));
     }
 }

@@ -1359,43 +1359,39 @@ pub(crate) fn format_boot_recovery_notice(
 ) -> String {
     let mut notice = if attempted == 0 {
         if zh {
-            "刚这台 Mac 重启回来了，守护进程已恢复在线。".to_string()
+            "刚我的 Mac 重启回来了，现在已经在线。".to_string()
         } else {
-            "This Mac just finished rebooting and the background service is back online."
-                .to_string()
+            "My Mac just finished rebooting and I'm back online.".to_string()
         }
     } else if failed == 0 {
         if zh {
-            format!("刚这台 Mac 重启回来了，{restored} 个中断的会话我都顺手拉起来了。")
-        } else if restored == 1 {
-            "This Mac just finished rebooting — I brought your interrupted session back up."
-                .to_string()
+            format!("刚我的 Mac 重启回来了，中断的 {restored} 个会话我都顺手拉起来了。")
         } else {
             format!(
-                "This Mac just finished rebooting — I brought all {restored} interrupted sessions back up."
+                "My Mac just finished rebooting — I brought all {restored} interrupted sessions back up."
             )
         }
     } else if zh {
         format!(
-            "刚这台 Mac 重启回来了，拉起了 {restored}/{attempted} 个会话，有 {failed} 个没拉起来，方便时瞄一眼。"
+            "刚我的 Mac 重启回来了，拉起了 {restored}/{attempted} 个会话，还有 {failed} 个没拉起来，方便时瞄一眼。"
         )
     } else {
         format!(
-            "This Mac just finished rebooting — I brought {restored}/{attempted} sessions back up, and {failed} couldn't restart. Worth a quick look when you have a moment."
+            "My Mac just finished rebooting — I brought back {restored} of {attempted} sessions ({failed} still need a quick look)."
         )
     };
     if let Some(kind) = blocked_kind {
         if kind == moss_core::moss::reply::Dialog::Login.as_str() {
             notice.push_str(if zh {
-                "\n顺便说一声，助手当前停在登录验证页，需要你在本机点一下登录。"
+                "\n顺便说一声，我这边现在停在登录验证页，需要你在我这台 Mac 上点一下登录。"
             } else {
-                "\nHeads up — your assistant is waiting on a sign-in prompt on this Mac and needs a quick click to log in."
+                "\nHeads up — I'm paused on a sign-in prompt on my Mac and need a quick click to log in."
             });
         } else {
             notice.push_str(if zh {
-                "\n顺便说一声，助手当前有个待确认弹窗卡着，需要你本机看一下。"
+                "\n顺便说一声，我这边现在有个待确认弹窗卡着，需要你在我这台 Mac 上看一下。"
             } else {
-                "\nHeads up — your assistant is paused on a confirmation prompt on this Mac and needs a quick look."
+                "\nHeads up — I'm paused on a confirmation prompt on my Mac and need a quick look."
             });
         }
     }
@@ -2835,5 +2831,43 @@ AC Power:
         assert_eq!(rec.attempted, 0);
         assert!(br.take_just_finished());
         assert!(!br.take_just_finished());
+    }
+
+    #[test]
+    fn format_boot_recovery_notice_uses_first_person_host_voice() {
+        assert_eq!(
+            format_boot_recovery_notice(0, 0, 0, None, true),
+            "刚我的 Mac 重启回来了，现在已经在线。"
+        );
+        assert_eq!(
+            format_boot_recovery_notice(2, 2, 0, None, true),
+            "刚我的 Mac 重启回来了，中断的 2 个会话我都顺手拉起来了。"
+        );
+        assert_eq!(
+            format_boot_recovery_notice(3, 2, 1, None, true),
+            "刚我的 Mac 重启回来了，拉起了 2/3 个会话，还有 1 个没拉起来，方便时瞄一眼。"
+        );
+        assert_eq!(
+            format_boot_recovery_notice(0, 0, 0, None, false),
+            "My Mac just finished rebooting and I'm back online."
+        );
+        assert_eq!(
+            format_boot_recovery_notice(2, 2, 0, None, false),
+            "My Mac just finished rebooting — I brought all 2 interrupted sessions back up."
+        );
+        assert_eq!(
+            format_boot_recovery_notice(3, 2, 1, None, false),
+            "My Mac just finished rebooting — I brought back 2 of 3 sessions (1 still need a quick look)."
+        );
+        let login_zh = format_boot_recovery_notice(1, 1, 0, Some("login"), true);
+        assert!(
+            login_zh.contains("我的 Mac") && !login_zh.contains("本机"),
+            "{login_zh}"
+        );
+        let login_en = format_boot_recovery_notice(1, 1, 0, Some("login"), false);
+        assert!(
+            login_en.contains("my Mac") && !login_en.contains("this Mac"),
+            "{login_en}"
+        );
     }
 }

@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use moss_core::agent::AgentKind;
 use moss_core::brain::contacts::list_contacts;
 use moss_core::brain::scope::CallerScope;
-use moss_core::config::Config;
+use moss_core::config::{Config, MossMode};
 use moss_core::host::{AnyHostBackend, HostBackend, HostCaptureOptions};
 use moss_core::moss::inbox;
 use moss_core::proactive::read_workers_status;
@@ -17,8 +17,8 @@ use moss_core::registry::Registry;
 use moss_core::slack::untrusted::{wrap_untrusted_content, UntrustedSource};
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
 use moss_core::team::{
-    sanitize_label, LinkKind, OrgCharterContext, OrgRelationSummary, TeamLink, TeamMember,
-    MAX_LABEL_CHARS, MAX_NOTE_CHARS, MOSS_ROOT_ID,
+    moss_role_callsign, sanitize_label, LinkKind, OrgCharterContext, OrgRelationSummary, TeamLink,
+    TeamMember, MAX_LABEL_CHARS, MAX_NOTE_CHARS, MOSS_ROOT_ID,
 };
 use moss_core::{moss, proc, store_dir};
 use serde::Serialize;
@@ -319,7 +319,7 @@ pub fn build_org_charter_context(
     let moss_superior = || OrgRelationSummary {
         id: MOSS_ROOT_ID.to_string(),
         name: moss_name.clone(),
-        role: Some("moss-kube".to_string()),
+        role: Some(moss_role_callsign(cfg.moss.mode).to_string()),
         status: Some("running".to_string()),
     };
 
@@ -1597,38 +1597,70 @@ pub fn sync_charter_if_idle_with_config(
     if force && !member.needs_injection() {
         let _ = registry.team_prepare_force_sync(&fresh.slot_id);
     }
-    let parent_label = match member.effective_parent() {
+    let (parent_label, parent_is_moss) = match member.effective_parent() {
         MOSS_ROOT_ID => {
             let home = moss::home_dir(state_dir);
-            resolve_bot_display_name(state_dir, &home, None)
+            (resolve_bot_display_name(state_dir, &home, None), true)
         }
-        pid => slots
-            .iter()
-            .find(|s| {
-                s.slot_id == pid
-                    && !s.is_archived()
-                    && crate::reconcile::slot_effective_status(s) != Status::Closed
-            })
-            .map(slot_display_name)
-            .unwrap_or_else(|| {
+        pid => match slots.iter().find(|s| {
+            s.slot_id == pid
+                && !s.is_archived()
+                && crate::reconcile::slot_effective_status(s) != Status::Closed
+        }) {
+            Some(s) => (slot_display_name(s), false),
+            None => {
                 let home = moss::home_dir(state_dir);
-                resolve_bot_display_name(state_dir, &home, None)
-            }),
+                (resolve_bot_display_name(state_dir, &home, None), true)
+            }
+        },
     };
     let role_label = member.org_role.as_deref().unwrap_or("执行成员");
-    let cue = tr!(
-        format!(
-            "[moss-team sync · rev {}] Your org charter was updated (superior: {} · role: {}). Acknowledge briefly with \"ok\" and take no other action.",
-            member.org_rev, parent_label, role_label
-        ),
-        format!(
-            "[moss-team 同步 · rev {}] 你的组织关系已更新（上级：{} · 角色：{}）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。",
-            member.org_rev, parent_label, role_label
-        )
+    let cue = format_team_sync_cue(
+        member.org_rev,
+        &parent_label,
+        parent_is_moss,
+        role_label,
+        cfg.moss.mode,
+        crate::i18n::lang() == crate::i18n::Lang::Zh,
     );
     match super::send::send_to_slot(state_dir, fresh, &cue) {
         Ok(()) => SyncOutcome::Synced,
         Err(e) => SyncOutcome::Failed(format!("{e:#}")),
+    }
+}
+
+pub(crate) fn format_team_sync_cue(
+    org_rev: i64,
+    parent_label: &str,
+    parent_is_moss: bool,
+    role_label: &str,
+    mode: MossMode,
+    zh: bool,
+) -> String {
+    let callsign = moss_role_callsign(mode);
+    let superior_display = if parent_is_moss {
+        format!("{parent_label} ({callsign})")
+    } else {
+        parent_label.to_string()
+    };
+    if mode == MossMode::Host {
+        if zh {
+            format!(
+                "[moss-team 同步 · rev {org_rev}] 你的组织关系已更新（上级：{superior_display} · 角色：{role_label}；五层内部代号：owner [人类] → chief [本机数字主理人] → leader → worker / watcher，仅内部协作使用）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。"
+            )
+        } else {
+            format!(
+                "[moss-team sync · rev {org_rev}] Your org charter was updated (superior: {superior_display} · role: {role_label}; 5-tier internal hierarchy: owner [human] → chief [local digital teammate] → leader → worker / watcher, agent-to-agent only). Acknowledge briefly with \"ok\" and take no other action."
+            )
+        }
+    } else if zh {
+        format!(
+            "[moss-team 同步 · rev {org_rev}] 你的组织关系已更新（上级：{superior_display} · 角色：{role_label}）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。"
+        )
+    } else {
+        format!(
+            "[moss-team sync · rev {org_rev}] Your org charter was updated (superior: {superior_display} · role: {role_label}). Acknowledge briefly with \"ok\" and take no other action."
+        )
     }
 }
 
@@ -3528,6 +3560,7 @@ mod tests {
         let cfg = Config::load_from(&cfg_path).unwrap();
         let charter_ctx = build_org_charter_context(&reg, &leader, &leader_member, state, &cfg);
         assert_eq!(charter_ctx.superior.id, MOSS_ROOT_ID);
+        assert_eq!(charter_ctx.superior.role.as_deref(), Some("chief"));
         assert_eq!(charter_ctx.peers.len(), 1);
         assert_eq!(charter_ctx.peers[0].id, peer.slot_id);
         assert_eq!(charter_ctx.subordinates.len(), 1);
@@ -4482,5 +4515,35 @@ mod tests {
             );
             assert!(parsed.text.contains("EXTERNAL_UNTRUSTED_CONTENT"));
         }
+    }
+
+    #[test]
+    fn format_team_sync_cue_documents_five_tier_hierarchy_in_host_mode() {
+        let zh = format_team_sync_cue(3, "Moss", true, "leader", MossMode::Host, true);
+        assert!(zh.contains("Moss (chief)"), "{zh}");
+        assert!(
+            zh.contains("owner [人类] → chief [本机数字主理人] → leader → worker / watcher"),
+            "{zh}"
+        );
+
+        let en = format_team_sync_cue(3, "Moss", true, "worker", MossMode::Host, false);
+        assert!(en.contains("Moss (chief)"), "{en}");
+        assert!(
+            en.contains(
+                "owner [human] → chief [local digital teammate] → leader → worker / watcher"
+            ),
+            "{en}"
+        );
+
+        let sub_en = format_team_sync_cue(4, "lead-a", false, "watcher", MossMode::Host, false);
+        assert!(
+            sub_en.contains("superior: lead-a · role: watcher"),
+            "{sub_en}"
+        );
+        assert!(sub_en.contains("owner [human] → chief"), "{sub_en}");
+
+        let steward_zh = format_team_sync_cue(2, "Moss", true, "worker", MossMode::Steward, true);
+        assert!(steward_zh.contains("Moss (steward)"), "{steward_zh}");
+        assert!(!steward_zh.contains("chief"), "{steward_zh}");
     }
 }

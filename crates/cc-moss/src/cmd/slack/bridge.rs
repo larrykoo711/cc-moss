@@ -762,6 +762,16 @@ pub(super) fn run_bridge_with_network(
                         &active_cfg.slack.allowed_channel_ids,
                         now,
                     );
+                    if !network_offline.load(Ordering::Relaxed) {
+                        let _ = st.context_cache.refresh_presence_if_due(
+                            api,
+                            &tokens.bot_token,
+                            idle_brain.as_ref(),
+                            active_cfg.slack.owner_user_id.as_deref(),
+                            &active_cfg.slack.allowed_user_ids,
+                            now,
+                        );
+                    }
                     if now.saturating_duration_since(last_avatar_sync)
                         >= moss_core::slack::context::USERS_SYNC_INTERVAL
                     {

@@ -18,9 +18,10 @@ const MAX_BACKFILLED_THREADS_BYTES: u64 = 256 * 1024;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::brain::contacts::normalize_presence;
 use crate::brain::scope::parse_frontmatter;
 use crate::brain::{validate_user_id, Brain, CallerScope, ChannelMeta, ContactUpdate};
-use crate::slack::api::{ChannelSummary, SlackApi, UserInfoResponse, WorkspaceUser};
+use crate::slack::api::{ChannelSummary, SlackApi, SlackApiError, UserInfoResponse, WorkspaceUser};
 use crate::slack::policy::{ChannelKind, InboundMessage};
 use crate::slack::redact_text;
 use crate::slack::untrusted::{
@@ -30,6 +31,12 @@ use crate::slot::{now_ms, rfc3339};
 
 /// Periodic interval for refreshing the workspace roster via `users.list` (30 minutes).
 pub const USERS_SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Periodic interval for refreshing colleague live presence via `users.getPresence` (5 minutes).
+pub const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Maximum number of users queried for live presence per refresh cycle (stays well under Slack Tier 3 limits).
+pub const MAX_PRESENCE_REFRESH_PER_CYCLE: usize = 20;
+/// Maximum recently seen speakers retained in memory for presence refresh priority.
+const MAX_RECENT_SPEAKERS: usize = 32;
 /// TTL for in-memory `conversations.info` channel metadata cache (10 minutes).
 pub const CHANNEL_META_TTL: Duration = Duration::from_secs(10 * 60);
 /// Maximum `users.list` pages fetched in a single sync cycle.
@@ -73,7 +80,7 @@ const JOIN_INTRO_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MAX_BACKFILLED_THREADS: usize = 1024;
 
 /// Cached workspace member profile used for speaker labels and thread history attribution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedUser {
     pub id: String,
     pub username: Option<String>,
@@ -81,6 +88,9 @@ pub struct CachedUser {
     pub real_name: Option<String>,
     pub title: Option<String>,
     pub timezone: Option<String>,
+    pub tz_offset: Option<i32>,
+    pub status_emoji: Option<String>,
+    pub status_text: Option<String>,
     pub avatar_url: Option<String>,
 }
 
@@ -157,6 +167,9 @@ impl From<WorkspaceUser> for CachedUser {
             real_name: u.real_name,
             title: u.title,
             timezone: u.timezone,
+            tz_offset: u.tz_offset,
+            status_emoji: u.status_emoji,
+            status_text: u.status_text,
             avatar_url: u.avatar_url,
         }
     }
@@ -170,7 +183,10 @@ impl From<UserInfoResponse> for CachedUser {
             display_name: u.display_name,
             real_name: u.real_name,
             title: None,
-            timezone: None,
+            timezone: u.tz,
+            tz_offset: u.tz_offset,
+            status_emoji: u.status_emoji,
+            status_text: u.status_text,
             avatar_url: u.avatar_url,
         }
     }
@@ -205,6 +221,8 @@ struct CachedChannel {
 pub struct WorkspaceContextCache {
     users: HashMap<String, CachedUser>,
     last_users_sync: Option<Instant>,
+    last_presence_refresh: Option<Instant>,
+    recent_speakers: VecDeque<String>,
     channels: HashMap<String, CachedChannel>,
     channel_fetch_failures: HashMap<String, Instant>,
     lazy_queue: VecDeque<String>,
@@ -250,6 +268,129 @@ impl WorkspaceContextCache {
         self.users.insert(user.id.clone(), user);
     }
 
+    /// Record a recently active speaker so periodic presence sync prioritizes them.
+    pub fn note_recent_speaker(&mut self, user_id: &str) {
+        let uid = user_id.trim();
+        if uid.is_empty() || uid.eq_ignore_ascii_case("USLACKBOT") || validate_user_id(uid).is_err()
+        {
+            return;
+        }
+        self.recent_speakers.retain(|u| u != uid);
+        self.recent_speakers.push_front(uid.to_string());
+        while self.recent_speakers.len() > MAX_RECENT_SPEAKERS {
+            self.recent_speakers.pop_back();
+        }
+    }
+
+    /// Throttled periodic refresh of live Slack presence (`users.getPresence`) every
+    /// [`PRESENCE_REFRESH_INTERVAL`] (5 minutes) for prioritized colleagues:
+    /// 1. Owner (`owner_user_id`)
+    /// 2. Followed contacts (`followed == true`)
+    /// 3. Whitelisted users (`allowed_user_ids`)
+    /// 4. Recently seen speakers (in-memory `recent_speakers` + contacts with `last_seen_at` desc)
+    ///
+    /// Capped at [`MAX_PRESENCE_REFRESH_PER_CYCLE`] (20) users per cycle and stops immediately on
+    /// [`SlackApiError::RateLimited`] or fatal auth errors. Returns the number of contacts updated.
+    pub fn refresh_presence_if_due(
+        &mut self,
+        api: &dyn SlackApi,
+        bot_token: &str,
+        brain: Option<&Brain>,
+        owner_user_id: Option<&str>,
+        allowed_user_ids: &[String],
+        now: Instant,
+    ) -> usize {
+        if self
+            .last_presence_refresh
+            .is_some_and(|t| now.saturating_duration_since(t) < PRESENCE_REFRESH_INTERVAL)
+        {
+            return 0;
+        }
+        let Some(brain) = brain else {
+            return 0;
+        };
+        self.last_presence_refresh = Some(now);
+
+        let contacts = brain
+            .list_contacts(&CallerScope::OwnerPrivate)
+            .unwrap_or_default();
+
+        let mut targets: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_target = |raw: &str| {
+            if targets.len() >= MAX_PRESENCE_REFRESH_PER_CYCLE {
+                return;
+            }
+            let uid = raw.trim();
+            if uid.is_empty()
+                || uid.eq_ignore_ascii_case("USLACKBOT")
+                || validate_user_id(uid).is_err()
+                || !seen.insert(uid.to_string())
+            {
+                return;
+            }
+            targets.push(uid.to_string());
+        };
+
+        // Priority 1: Owner
+        if let Some(owner) = owner_user_id {
+            push_target(owner);
+        }
+        // Priority 2: Followed contacts
+        for c in contacts.iter().filter(|c| c.followed) {
+            push_target(&c.user_id);
+        }
+        // Priority 3: Whitelisted users
+        for uid in allowed_user_ids {
+            push_target(uid);
+        }
+        // Priority 4: Recently seen speakers (in-memory most-recent-first, then Brain `last_seen_at` desc)
+        let recent_snapshot: Vec<String> = self.recent_speakers.iter().cloned().collect();
+        for uid in &recent_snapshot {
+            push_target(uid);
+        }
+        let mut by_last_seen: Vec<&crate::brain::ContactCard> = contacts
+            .iter()
+            .filter(|c| c.last_seen_at.is_some())
+            .collect();
+        by_last_seen.sort_by(|a, b| {
+            b.last_seen_at
+                .as_deref()
+                .cmp(&a.last_seen_at.as_deref())
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+        for c in by_last_seen {
+            push_target(&c.user_id);
+        }
+
+        let mut refreshed = 0usize;
+        for uid in targets {
+            match api.users_get_presence(bot_token, &uid) {
+                Ok(resp) => {
+                    let Some(pres) = normalize_presence(&resp.presence) else {
+                        continue;
+                    };
+                    let updated_at = rfc3339(now_ms());
+                    if brain
+                        .upsert_contact(&ContactUpdate {
+                            user_id: uid,
+                            presence: Some(pres),
+                            presence_updated_at: Some(updated_at),
+                            ..Default::default()
+                        })
+                        .is_ok()
+                    {
+                        refreshed += 1;
+                    }
+                }
+                Err(SlackApiError::RateLimited { .. }) => break,
+                Err(e) if e.is_fatal_auth() => break,
+                Err(_) => continue,
+            }
+        }
+        refreshed
+    }
+
     /// Look up cached channel metadata without performing any network call.
     pub fn cached_channel(&self, channel_id: &str) -> Option<&ChannelMeta> {
         self.channels.get(channel_id).map(|c| &c.meta)
@@ -288,10 +429,7 @@ impl WorkspaceContextCache {
                     id: contact.user_id,
                     username: contact.username,
                     display_name: contact.display_name,
-                    real_name: None,
-                    title: None,
-                    timezone: None,
-                    avatar_url: None,
+                    ..CachedUser::default()
                 };
                 out.push(synthesized.roster_entry());
             }
@@ -1312,9 +1450,11 @@ pub fn load_backfilled_threads(state: &Path, moss_epoch: &str) -> Vec<(String, S
 }
 
 /// Losslessly sync a Slack user profile into `contacts/<uid>.md`:
-/// - Updates `username`, `display_name`, and `timezone`.
+/// - Updates `username`, `display_name`, `timezone`, `tz_offset_secs`, `status_emoji`, and `status_text`.
+/// - Clears stale `status_emoji`/`status_text` when Slack reports an empty status (`clear_status: true`).
 /// - Sets `role` from Slack `profile.title` ONLY when the contact has no existing `role`.
-/// - NEVER overwrites existing human-curated `role`, `preferences`, `notes`, or `## Private Notes`.
+/// - NEVER overwrites existing human-curated `role`, `language`, `mbti`, `tags`, `preferences`,
+///   `notes`, or `## Private Notes`.
 pub fn sync_user_lossless(brain: &Brain, user: &CachedUser) -> Result<bool> {
     let existing = brain.get_contact(&user.id, &CallerScope::OwnerPrivate)?;
     let desired_username = user
@@ -1329,6 +1469,15 @@ pub fn sync_user_lossless(brain: &Brain, user: &CachedUser) -> Result<bool> {
         .or(user.real_name.as_deref())
         .and_then(sanitize_inline);
     let desired_tz = user.timezone.as_deref().and_then(sanitize_inline);
+    let desired_tz_offset = user.tz_offset;
+    let desired_status_emoji = user.status_emoji.as_deref().and_then(sanitize_inline);
+    let desired_status_text = user
+        .status_text
+        .as_deref()
+        .map(redact_text)
+        .as_deref()
+        .and_then(sanitize_inline);
+    let clear_status = desired_status_emoji.is_none() && desired_status_text.is_none();
     let desired_role = if existing.as_ref().and_then(|c| c.role.as_ref()).is_some() {
         None
     } else {
@@ -1339,7 +1488,20 @@ pub fn sync_user_lossless(brain: &Brain, user: &CachedUser) -> Result<bool> {
         let username_same = desired_username.is_none() || ex.username == desired_username;
         let display_same = desired_display.is_none() || ex.display_name == desired_display;
         let tz_same = desired_tz.is_none() || ex.timezone == desired_tz;
-        if username_same && display_same && tz_same && desired_role.is_none() {
+        let tz_offset_same = desired_tz_offset.is_none() || ex.tz_offset_secs == desired_tz_offset;
+        let status_same = if clear_status {
+            ex.status_emoji.is_none() && ex.status_text.is_none()
+        } else {
+            (desired_status_emoji.is_none() || ex.status_emoji == desired_status_emoji)
+                && (desired_status_text.is_none() || ex.status_text == desired_status_text)
+        };
+        if username_same
+            && display_same
+            && tz_same
+            && tz_offset_same
+            && status_same
+            && desired_role.is_none()
+        {
             return Ok(false);
         }
     }
@@ -1350,11 +1512,16 @@ pub fn sync_user_lossless(brain: &Brain, user: &CachedUser) -> Result<bool> {
         display_name: desired_display,
         role: desired_role,
         timezone: desired_tz,
+        tz_offset_secs: desired_tz_offset,
+        status_emoji: desired_status_emoji,
+        status_text: desired_status_text,
+        clear_status,
         preferences: None,
         last_seen_at: None,
         notes: None,
         private_notes: None,
         followed: None,
+        ..Default::default()
     })?;
     Ok(true)
 }
@@ -1962,6 +2129,9 @@ mod tests {
                         real_name: Some("Alice Chen".into()),
                         title: Some("Slack Title That Must Not Overwrite".into()),
                         timezone: Some("Asia/Tokyo".into()),
+                        tz_offset: Some(32_400),
+                        status_emoji: Some(":palm_tree:".into()),
+                        status_text: Some("Out of office".into()),
                         avatar_url: None,
                         is_bot: false,
                         deleted: false,
@@ -1973,6 +2143,9 @@ mod tests {
                         real_name: Some("Bob Demo".into()),
                         title: Some("SRE".into()),
                         timezone: Some("America/Los_Angeles".into()),
+                        tz_offset: Some(-28_800),
+                        status_emoji: None,
+                        status_text: None,
                         avatar_url: None,
                         is_bot: false,
                         deleted: false,
@@ -1981,34 +2154,21 @@ mod tests {
                         id: "U0BOT999999".into(),
                         username: Some("ci".into()),
                         display_name: Some("CI Bot".into()),
-                        real_name: None,
-                        title: None,
-                        timezone: None,
-                        avatar_url: None,
                         is_bot: true,
-                        deleted: false,
+                        ..WorkspaceUser::default()
                     },
                     WorkspaceUser {
                         id: "USLACKBOT".into(),
                         username: Some("slackbot".into()),
                         display_name: Some("Slackbot".into()),
-                        real_name: None,
-                        title: None,
-                        timezone: None,
-                        avatar_url: None,
-                        is_bot: false,
-                        deleted: false,
+                        ..WorkspaceUser::default()
                     },
                     WorkspaceUser {
                         id: "U0999999999".into(),
                         username: Some("deleted_user".into()),
                         display_name: Some("Gone".into()),
-                        real_name: None,
-                        title: None,
-                        timezone: None,
-                        avatar_url: None,
-                        is_bot: false,
                         deleted: true,
+                        ..WorkspaceUser::default()
                     },
                 ],
                 next_cursor: None,
@@ -2063,7 +2223,11 @@ mod tests {
                 username: Some("charlie".into()),
                 display_name: Some("Charlie".into()),
                 real_name: Some("Charlie Demo".into()),
-                avatar_url: None,
+                tz: Some("Asia/Shanghai".into()),
+                tz_offset: Some(28_800),
+                status_emoji: Some(":headphones:".into()),
+                status_text: Some("Deep work".into()),
+                ..UserInfoResponse::default()
             },
         );
         let api = MockCtxApi {
@@ -2109,9 +2273,7 @@ mod tests {
             username: Some("alice".into()),
             display_name: Some("Alice".into()),
             real_name: Some("Alice Demo".into()),
-            title: None,
-            timezone: None,
-            avatar_url: None,
+            ..CachedUser::default()
         });
 
         let api = MockCtxApi {
@@ -3016,10 +3178,7 @@ mod tests {
                 id: uid.clone(),
                 username: Some(format!("user{idx}")),
                 display_name: Some(format!("Member {idx}")),
-                real_name: None,
-                title: None,
-                timezone: None,
-                avatar_url: None,
+                ..CachedUser::default()
             });
             member_ids.push(uid);
         }
@@ -3091,6 +3250,212 @@ mod tests {
         assert!(
             !dm_prompt.contains("[Channel Members]"),
             "DM prompts must not render [Channel Members]: {dm_prompt}"
+        );
+    }
+
+    #[test]
+    fn sync_user_lossless_updates_tz_offset_status_and_clears_stale_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Brain::open(&dir.path().join("moss")).unwrap();
+        brain.init().unwrap();
+
+        let user_busy = CachedUser {
+            id: "U0123456789".into(),
+            username: Some("alice".into()),
+            display_name: Some("Alice".into()),
+            timezone: Some("Asia/Shanghai".into()),
+            tz_offset: Some(28_800),
+            status_emoji: Some(":calendar:".into()),
+            status_text: Some("In a meeting".into()),
+            ..CachedUser::default()
+        };
+        assert!(sync_user_lossless(&brain, &user_busy).unwrap());
+        // Identical second sync is a no-op.
+        assert!(!sync_user_lossless(&brain, &user_busy).unwrap());
+
+        let card = brain
+            .get_contact("U0123456789", &CallerScope::OwnerPrivate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.tz_offset_secs, Some(28_800));
+        assert_eq!(card.status_emoji.as_deref(), Some(":calendar:"));
+        assert_eq!(card.status_text.as_deref(), Some("In a meeting"));
+
+        // When Slack clears status, stale vacation/meeting status clears cleanly.
+        let user_clear = CachedUser {
+            status_emoji: None,
+            status_text: None,
+            ..user_busy
+        };
+        assert!(sync_user_lossless(&brain, &user_clear).unwrap());
+        let cleared = brain
+            .get_contact("U0123456789", &CallerScope::OwnerPrivate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.status_emoji, None);
+        assert_eq!(cleared.status_text, None);
+        assert_eq!(cleared.tz_offset_secs, Some(28_800));
+        // Already cleared -> no-op.
+        assert!(!sync_user_lossless(&brain, &user_clear).unwrap());
+    }
+
+    #[test]
+    fn refresh_presence_if_due_throttles_caps_at_20_and_stops_on_rate_limit() {
+        use crate::slack::api::PresenceResponse;
+        use std::sync::Mutex;
+
+        struct PresenceMockApi {
+            calls: Mutex<Vec<String>>,
+            rate_limit_on: Option<String>,
+        }
+        impl SlackApi for PresenceMockApi {
+            fn auth_test(&self, _: &str) -> Result<AuthTestResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn apps_connections_open(
+                &self,
+                _: &str,
+            ) -> Result<ConnectionsOpenResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn conversations_open(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<ConversationOpenResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn users_info(&self, _: &str, _: &str) -> Result<UserInfoResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn users_get_presence(
+                &self,
+                _: &str,
+                user_id: &str,
+            ) -> Result<PresenceResponse, SlackApiError> {
+                self.calls.lock().unwrap().push(user_id.to_string());
+                if self.rate_limit_on.as_deref() == Some(user_id) {
+                    return Err(SlackApiError::RateLimited {
+                        retry_after_secs: 30,
+                    });
+                }
+                Ok(PresenceResponse {
+                    presence: if user_id.ends_with('1') {
+                        "active".into()
+                    } else {
+                        "away".into()
+                    },
+                    online: Some(user_id.ends_with('1')),
+                    auto_away: Some(false),
+                    manual_away: Some(false),
+                })
+            }
+            fn chat_post_message(
+                &self,
+                _: &str,
+                _: &PostMessageRequest,
+            ) -> Result<PostMessageResponse, SlackApiError> {
+                unimplemented!()
+            }
+            fn chat_update(&self, _: &str, _: &UpdateMessageRequest) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+            fn views_open(&self, _: &str, _: &str, _: &Value) -> Result<(), SlackApiError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let brain = Brain::open(&dir.path().join("moss")).unwrap();
+        brain.init().unwrap();
+
+        // Seed 25 contacts (owner + followed + recent) to test priority & 20-user cap.
+        for i in 1..=25 {
+            let uid = format!("U000000{i:03}");
+            brain
+                .upsert_contact(&ContactUpdate {
+                    user_id: uid,
+                    display_name: Some(format!("Member {i}")),
+                    followed: Some(i <= 5),
+                    last_seen_at: Some(format!("2026-12-17T00:{i:02}:00Z")),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let api = PresenceMockApi {
+            calls: Mutex::new(Vec::new()),
+            rate_limit_on: None,
+        };
+        let mut cache = WorkspaceContextCache::new();
+        cache.note_recent_speaker("U000000025");
+        let t0 = Instant::now();
+        let allowed = vec!["U000000010".to_string()];
+
+        let updated = cache.refresh_presence_if_due(
+            &api,
+            concat!("xox", "b-test"),
+            Some(&brain),
+            Some("U000000001"),
+            &allowed,
+            t0,
+        );
+        assert_eq!(updated, MAX_PRESENCE_REFRESH_PER_CYCLE);
+        let calls = api.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), MAX_PRESENCE_REFRESH_PER_CYCLE);
+        assert_eq!(calls[0], "U000000001", "owner must be first");
+        assert!(calls[1..=5].contains(&"U000000002".to_string()));
+        assert!(
+            calls.contains(&"U000000010".to_string()),
+            "whitelisted included"
+        );
+        assert!(
+            calls.contains(&"U000000025".to_string()),
+            "recent speaker included"
+        );
+
+        let owner_card = brain
+            .get_contact("U000000001", &CallerScope::OwnerPrivate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_card.presence.as_deref(), Some("active"));
+        assert!(owner_card.presence_updated_at.is_some());
+
+        // Throttled within PRESENCE_REFRESH_INTERVAL (5 minutes): zero additional calls.
+        let skipped = cache.refresh_presence_if_due(
+            &api,
+            concat!("xox", "b-test"),
+            Some(&brain),
+            Some("U000000001"),
+            &allowed,
+            t0 + Duration::from_secs(60),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            api.calls.lock().unwrap().len(),
+            MAX_PRESENCE_REFRESH_PER_CYCLE
+        );
+
+        // After 5 minutes, runs again and stops immediately on RateLimited.
+        let rl_api = PresenceMockApi {
+            calls: Mutex::new(Vec::new()),
+            rate_limit_on: Some("U000000002".into()),
+        };
+        let rl_updated = cache.refresh_presence_if_due(
+            &rl_api,
+            concat!("xox", "b-test"),
+            Some(&brain),
+            Some("U000000001"),
+            &allowed,
+            t0 + PRESENCE_REFRESH_INTERVAL + Duration::from_secs(1),
+        );
+        assert_eq!(
+            rl_updated, 1,
+            "must stop immediately when RateLimited is returned"
+        );
+        assert_eq!(
+            *rl_api.calls.lock().unwrap(),
+            vec!["U000000001".to_string(), "U000000002".to_string()]
         );
     }
 }

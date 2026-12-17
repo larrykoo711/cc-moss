@@ -365,29 +365,41 @@ pub fn write_generated(home: &Path, name: &str, text: &str) -> io::Result<bool> 
 }
 
 /// Atomically write the managed `PERSONA_DIALS.md` (`0o600`, no-follow) inside
-/// `home` only when its content differs. Returns `true` when content changed.
-pub fn sync_persona_dials_file(
+/// `home` for a specific [`crate::config::MossMode`] only when its content differs.
+/// Returns `true` when content changed.
+pub fn sync_persona_dials_file_for_mode(
     home: &Path,
     dials: crate::config::PersonaDials,
+    mode: crate::config::MossMode,
 ) -> io::Result<bool> {
     real_dir(home, home, &mut Outcome::default())?;
     let target = home.join(PERSONA_DIALS_FILE);
     if is_real_dir(&target) {
         std::fs::remove_dir_all(&target)?;
     }
-    write_if_changed(&target, &dials.render_markdown())
+    write_if_changed(&target, &dials.render_markdown_for_mode(mode))
 }
 
-/// Hot-sync `PERSONA_DIALS.md` into OwnerMain `moss_home` AND every active
-/// Plane B channel worker directory (`<state>/moss/workers/<cid>/`).
-/// Returns the number of homes whose `PERSONA_DIALS.md` changed.
-pub fn sync_persona_dials_everywhere(
+/// Atomically write the managed `PERSONA_DIALS.md` (`0o600`, no-follow) inside
+/// `home` (defaults to [`crate::config::MossMode::Host`] for backward compatibility).
+pub fn sync_persona_dials_file(
+    home: &Path,
+    dials: crate::config::PersonaDials,
+) -> io::Result<bool> {
+    sync_persona_dials_file_for_mode(home, dials, crate::config::MossMode::Host)
+}
+
+/// Hot-sync `PERSONA_DIALS.md` for a specific [`crate::config::MossMode`] into
+/// OwnerMain `moss_home` AND every active Plane B channel worker directory
+/// (`<state>/moss/workers/<cid>/`). Returns the number of homes changed.
+pub fn sync_persona_dials_everywhere_for_mode(
     state_dir: &Path,
     dials: crate::config::PersonaDials,
+    mode: crate::config::MossMode,
 ) -> io::Result<usize> {
     let mut updated = 0usize;
     let owner_home = crate::moss::home_dir(state_dir);
-    if sync_persona_dials_file(&owner_home, dials)? {
+    if sync_persona_dials_file_for_mode(&owner_home, dials, mode)? {
         updated += 1;
     }
 
@@ -402,13 +414,23 @@ pub fn sync_persona_dials_everywhere(
             if !std::fs::symlink_metadata(&worker_home).is_ok_and(|m| m.file_type().is_dir()) {
                 continue;
             }
-            if sync_persona_dials_file(&worker_home, dials)? {
+            if sync_persona_dials_file_for_mode(&worker_home, dials, mode)? {
                 updated += 1;
             }
         }
     }
 
     Ok(updated)
+}
+
+/// Hot-sync `PERSONA_DIALS.md` into OwnerMain `moss_home` AND every active
+/// Plane B channel worker directory (`<state>/moss/workers/<cid>/`)
+/// (defaults to [`crate::config::MossMode::Host`] for backward compatibility).
+pub fn sync_persona_dials_everywhere(
+    state_dir: &Path,
+    dials: crate::config::PersonaDials,
+) -> io::Result<usize> {
+    sync_persona_dials_everywhere_for_mode(state_dir, dials, crate::config::MossMode::Host)
 }
 
 /// `<home>/<sub>` as a real folder: a link or file there is replaced by a
@@ -1559,5 +1581,19 @@ mod tests {
 
         // Second sync with identical dials is a no-op.
         assert_eq!(sync_persona_dials_everywhere(&state, dials).unwrap(), 0);
+
+        // Mode-aware sync switches cleanly to Steward posture across Owner + workers.
+        let steward_updated =
+            sync_persona_dials_everywhere_for_mode(&state, dials, crate::config::MossMode::Steward)
+                .unwrap();
+        assert_eq!(steward_updated, 3);
+        for h in [&owner_home, &worker_c, &worker_g] {
+            let body = std::fs::read_to_string(h.join(PERSONA_DIALS_FILE)).unwrap();
+            assert_eq!(
+                body,
+                dials.render_markdown_for_mode(crate::config::MossMode::Steward)
+            );
+            assert!(body.contains("`steward`"));
+        }
     }
 }

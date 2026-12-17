@@ -1133,6 +1133,7 @@ pub(super) fn handle_socket_frame_full(
             // "先响应、后建档": read from in-memory roster cache only; queue unknown speakers
             // for lazy `users.info` enrichment on the idle loop so inbound dispatch never blocks.
             let cached_speaker = inbound.user_id.as_deref().and_then(|uid| {
+                context_cache.note_recent_speaker(uid);
                 if let Some(u) = context_cache.get_user(uid).cloned() {
                     Some(u)
                 } else {
@@ -2610,12 +2611,32 @@ pub(super) fn flush_due_bursts(
             message_ts: (!meta.inbound.ts.trim().is_empty()).then(|| meta.inbound.ts.clone()),
             channel_members,
         };
-        let (framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
+        let (mut framed, taint_sources) = context::build_enriched_slack_prompt_with_taint(
             &meta.inbound,
             meta.from_owner,
             &prompt_body,
             &prompt_ctx,
         );
+        if let Some(uid) = meta
+            .inbound
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let contact_scope = if matches!(plane, ExecutionPlane::OwnerMain) {
+                moss_core::brain::CallerScope::OwnerPrivate
+            } else {
+                moss_core::brain::CallerScope::Shared
+            };
+            if let Ok(Some(card)) =
+                moss_core::brain::contacts::get_contact(&moss::home_dir(state), uid, &contact_scope)
+            {
+                if let Some(cue) = format_speaker_profile_cue(&card, now_ms() / 1000) {
+                    inject_speaker_profile_cue(&mut framed, &cue);
+                }
+            }
+        }
         let pending_chat_key = ChatKey::new(
             &flushed.key.chat_key.team_id,
             &channel_id,
@@ -2998,5 +3019,125 @@ pub(super) fn sanitize_mimetype(raw: Option<&str>) -> String {
         "application/octet-stream".to_string()
     } else {
         trimmed.chars().take(128).collect()
+    }
+}
+
+fn sanitize_cue_fragment(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    moss_core::slack::untrusted::neutralize_boundary_markers(&collapsed)
+}
+
+fn truncate_cue_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    text.chars().take(keep).chain(['…']).collect()
+}
+
+/// Format a compact, single-line internal colleague profile cue for Moss's inbound prompt
+/// envelope from a locally cached [`moss_core::brain::ContactCard`] (zero network calls,
+/// never includes `private_notes`). Returns `None` when no profile cues are populated.
+pub(super) fn format_speaker_profile_cue(
+    card: &moss_core::brain::ContactCard,
+    now_unix_secs: i64,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(lang) = card
+        .language
+        .as_deref()
+        .map(sanitize_cue_fragment)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("lang={lang}"));
+    }
+    if let Some(local) = moss_core::brain::contacts::compute_local_time(
+        card.tz_offset_secs,
+        card.timezone.as_deref(),
+        now_unix_secs,
+    ) {
+        parts.push(format!("local={} ({})", local.hhmm, local.period));
+    } else if let Some(tz) = card
+        .timezone
+        .as_deref()
+        .map(sanitize_cue_fragment)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("tz={tz}"));
+    }
+    if let Some(pres) = card
+        .presence
+        .as_deref()
+        .map(sanitize_cue_fragment)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(pres);
+    }
+    if let Some(st) = card
+        .status_text
+        .as_deref()
+        .map(|raw| sanitize_cue_fragment(&truncate_cue_chars(&redact_text(raw), 60)))
+        .filter(|s| !s.is_empty())
+    {
+        let emoji_prefix = card
+            .status_emoji
+            .as_deref()
+            .map(sanitize_cue_fragment)
+            .filter(|e| !e.is_empty())
+            .map(|e| format!("{e} "))
+            .unwrap_or_default();
+        parts.push(format!("status={emoji_prefix}{st}"));
+    }
+    if let Some(mbti) = card
+        .mbti
+        .as_deref()
+        .map(sanitize_cue_fragment)
+        .filter(|s| !s.is_empty())
+    {
+        let conf = card
+            .mbti_confidence
+            .as_deref()
+            .map(sanitize_cue_fragment)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        parts.push(format!("MBTI={mbti}{conf}"));
+    }
+    if !card.tags.is_empty() {
+        let tags: Vec<String> = card
+            .tags
+            .iter()
+            .take(6)
+            .map(|t| sanitize_cue_fragment(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tags.is_empty() {
+            parts.push(format!("tags={}", tags.join(",")));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("speaker profile: {}", parts.join(" · ")))
+    }
+}
+
+/// Insert the single-line speaker profile cue directly after the `[Slack ...]` header line.
+pub(super) fn inject_speaker_profile_cue(framed: &mut String, cue: &str) {
+    let clean = cue.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Some(pos) = framed.find('\n') {
+        framed.insert_str(pos + 1, &format!("{clean}\n"));
+    } else {
+        framed.push('\n');
+        framed.push_str(clean);
     }
 }

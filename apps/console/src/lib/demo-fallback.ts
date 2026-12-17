@@ -5,6 +5,12 @@ import type {
   ChannelMemberInfo,
   ChannelRolesInput,
   ChannelRolesResponse,
+  ContactColleague,
+  ContactLocalTime,
+  ContactMbtiConfidence,
+  ContactProfileUpdateInput,
+  ContactProfileUpdateResponse,
+  ContactRequiredTag,
   ContactsResponse,
   CreateTodoInput,
   DeliverablesResponse,
@@ -505,6 +511,459 @@ let demoSlackColleagues: TeamSlackColleague[] = [
 ]
 
 const demoFollowedSet = new Set<string>(['U002', 'U003'])
+
+const DEMO_KNOWN_TZ_OFFSETS: Readonly<Record<string, number>> = {
+  UTC: 0,
+  'Etc/UTC': 0,
+  GMT: 0,
+  'Europe/London': 0,
+  'Europe/Paris': 3600,
+  'Europe/Berlin': 3600,
+  'Europe/Amsterdam': 3600,
+  'Europe/Zurich': 3600,
+  'Europe/Helsinki': 2 * 3600,
+  'Europe/Athens': 2 * 3600,
+  'Europe/Moscow': 3 * 3600,
+  'Asia/Riyadh': 3 * 3600,
+  'Asia/Dubai': 4 * 3600,
+  'Asia/Kolkata': 5 * 3600 + 1800,
+  'Asia/Calcutta': 5 * 3600 + 1800,
+  'Asia/Bangkok': 7 * 3600,
+  'Asia/Ho_Chi_Minh': 7 * 3600,
+  'Asia/Jakarta': 7 * 3600,
+  'Asia/Shanghai': 8 * 3600,
+  'Asia/Chongqing': 8 * 3600,
+  'Asia/Hong_Kong': 8 * 3600,
+  'Asia/Taipei': 8 * 3600,
+  'Asia/Singapore': 8 * 3600,
+  'Asia/Kuala_Lumpur': 8 * 3600,
+  'Asia/Manila': 8 * 3600,
+  'Australia/Perth': 8 * 3600,
+  'Asia/Tokyo': 9 * 3600,
+  'Asia/Seoul': 9 * 3600,
+  'Australia/Sydney': 10 * 3600,
+  'Australia/Melbourne': 10 * 3600,
+  'Pacific/Auckland': 12 * 3600,
+  'America/Los_Angeles': -8 * 3600,
+  'America/Vancouver': -8 * 3600,
+  'US/Pacific': -8 * 3600,
+  'America/Denver': -7 * 3600,
+  'US/Mountain': -7 * 3600,
+  'America/Chicago': -6 * 3600,
+  'US/Central': -6 * 3600,
+  'America/New_York': -5 * 3600,
+  'America/Toronto': -5 * 3600,
+  'US/Eastern': -5 * 3600,
+  'America/Sao_Paulo': -3 * 3600,
+}
+
+function inferDemoTzOffsetSecs(tz: string | null | undefined): number | null {
+  if (!tz) return null
+  const trimmed = tz.trim()
+  if (!trimmed) return null
+  if (Object.prototype.hasOwnProperty.call(DEMO_KNOWN_TZ_OFFSETS, trimmed)) {
+    return DEMO_KNOWN_TZ_OFFSETS[trimmed]!
+  }
+  const upper = trimmed.toUpperCase()
+  const rest = upper.startsWith('UTC')
+    ? upper.slice(3)
+    : upper.startsWith('GMT')
+      ? upper.slice(3)
+      : null
+  if (rest === null) return null
+  if (rest === '') return 0
+  const m = /^([+-])(\d{1,2})(?::(\d{2}))?$/.exec(rest)
+  if (!m) return null
+  const sign = m[1] === '-' ? -1 : 1
+  const hours = Number.parseInt(m[2]!, 10)
+  const mins = m[3] ? Number.parseInt(m[3], 10) : 0
+  if (hours > 14 || mins > 59) return null
+  return sign * (hours * 3600 + mins * 60)
+}
+
+function formatDemoUtcOffset(offsetSecs: number): string {
+  if (offsetSecs === 0) return 'UTC'
+  const sign = offsetSecs >= 0 ? '+' : '-'
+  const abs = Math.abs(offsetSecs)
+  const h = Math.floor(abs / 3600)
+  const m = Math.floor((abs % 3600) / 60)
+  return m === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(m).padStart(2, '0')}`
+}
+
+function computeDemoLocalTime(
+  tzOffsetSecs: number | null | undefined,
+  timezone: string | null | undefined,
+  nowUnixSecs = Math.floor(Date.now() / 1000),
+): ContactLocalTime | null {
+  const offset = tzOffsetSecs ?? inferDemoTzOffsetSecs(timezone)
+  if (offset === null || offset === undefined) return null
+  const secsInDay = (((nowUnixSecs + offset) % 86400) + 86400) % 86400
+  const hour = Math.floor(secsInDay / 3600)
+  const minute = Math.floor((secsInDay % 3600) / 60)
+  const minsTotal = hour * 60 + minute
+  const period =
+    minsTotal >= 9 * 60 && minsTotal < 19 * 60
+      ? 'working'
+      : minsTotal >= 19 * 60 && minsTotal < 22 * 60 + 30
+        ? 'evening'
+        : 'off_hours'
+  return {
+    hhmm: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    offset_label: formatDemoUtcOffset(offset),
+    period,
+    hour,
+  }
+}
+
+function normalizeDemoLanguage(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 24) return null
+  const lower = trimmed.toLowerCase()
+  const map: Record<string, string> = {
+    zh: 'zh',
+    'zh-cn': 'zh',
+    zh_cn: 'zh',
+    chinese: 'zh',
+    中文: 'zh',
+    简体中文: 'zh',
+    'zh-tw': 'zh-TW',
+    zh_tw: 'zh-TW',
+    'zh-hk': 'zh-TW',
+    繁体中文: 'zh-TW',
+    繁體: 'zh-TW',
+    en: 'en',
+    'en-us': 'en',
+    'en-gb': 'en',
+    english: 'en',
+    英文: 'en',
+    英语: 'en',
+    ja: 'ja',
+    jp: 'ja',
+    japanese: 'ja',
+    日本語: 'ja',
+    日文: 'ja',
+    日语: 'ja',
+    ko: 'ko',
+    kr: 'ko',
+    korean: 'ko',
+    한국어: 'ko',
+    韩文: 'ko',
+    韩语: 'ko',
+    fr: 'fr',
+    french: 'fr',
+    法语: 'fr',
+    de: 'de',
+    german: 'de',
+    德语: 'de',
+    es: 'es',
+    spanish: 'es',
+    西班牙语: 'es',
+  }
+  if (map[lower]) return map[lower]!
+  return /^[a-zA-Z0-9_-]+$/.test(trimmed) ? trimmed : null
+}
+
+function normalizeDemoMbti(raw: string): string | null {
+  const up = raw.trim().toUpperCase().replaceAll('_', '-')
+  if (!up) return null
+  const match = /^([IE][NS][FT][JP])(?:-(A|T))?$/.exec(up)
+  if (!match) return null
+  return match[2] ? `${match[1]}-${match[2]}` : match[1]!
+}
+
+function normalizeDemoTags(tags: readonly string[]): string[] {
+  const out: string[] = []
+  for (const raw of tags) {
+    const cleaned = raw.replace(/[\r\n,]/g, ' ').trim().slice(0, 32).trim()
+    if (!cleaned) continue
+    if (!out.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {
+      out.push(cleaned)
+      if (out.length >= 16) break
+    }
+  }
+  return out
+}
+
+function computeMissingRequiredTags(
+  language: string | null | undefined,
+  timezone: string | null | undefined,
+): ContactRequiredTag[] {
+  const missing: ContactRequiredTag[] = []
+  if (!language?.trim()) missing.push('language')
+  if (!timezone?.trim()) missing.push('timezone')
+  return missing
+}
+
+const DEMO_COLLEAGUE_SEED: ContactColleague[] = [
+  {
+    uid: 'U001',
+    name: 'Alex Chen',
+    username: 'alex.chen',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: true,
+    is_whitelisted: true,
+    followed: false,
+    dm_locked: false,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'AC',
+    role: '后端架构',
+    primary_channel: '#eng-release',
+    last_seen: '12 分钟前',
+    activity_7d: [2, 4, 3, 5, 6, 4, 7],
+    has_private_notes: true,
+    public_summary: '关注发布稳定性与回滚手册',
+    language: 'zh',
+    timezone: 'Asia/Shanghai',
+    tz_offset_secs: 8 * 3600,
+    presence: 'active',
+    presence_updated_at: '2026-12-17T04:50:00Z',
+    status_emoji: ':laptop:',
+    status_text: '深度架构评审中',
+    mbti: 'INTJ-A',
+    mbti_confidence: 'confirmed',
+    mbti_notes: '偏爱结论先行、直接列出权衡项与实测数据',
+    tags: ['决策人', '开发', 'backend'],
+  },
+  {
+    uid: 'U002',
+    name: 'Maya Lin',
+    username: 'maya.lin',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: true,
+    followed: true,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'ML',
+    role: '设计负责人',
+    primary_channel: '#eng-release',
+    last_seen: '1 小时前',
+    activity_7d: [1, 3, 5, 4, 3, 6, 5],
+    has_private_notes: true,
+    public_summary: '关注原型还原度与视觉一致性',
+    language: 'zh',
+    timezone: 'Asia/Tokyo',
+    tz_offset_secs: 9 * 3600,
+    presence: 'active',
+    presence_updated_at: '2026-12-17T04:42:00Z',
+    status_emoji: ':art:',
+    status_text: '视觉走查中',
+    mbti: 'INFJ-A',
+    mbti_confidence: 'high',
+    mbti_notes: '重视交互语义与细节一致性，沟通细腻',
+    tags: ['设计', 'design-system'],
+  },
+  {
+    uid: 'U003',
+    name: 'Release-Bot',
+    username: 'release.bot',
+    slack_team: 'demo-workspace',
+    member_kind: 'agent',
+    is_owner: false,
+    is_whitelisted: true,
+    followed: true,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'RB',
+    role: '发布协作 Agent',
+    primary_channel: '#eng-release',
+    last_seen: '28 分钟前',
+    activity_7d: [3, 2, 4, 4, 5, 3, 6],
+    has_private_notes: false,
+    public_summary: '在 #eng-release 协助同步构建产物与回归检查状态',
+    language: 'en',
+    timezone: 'UTC',
+    tz_offset_secs: 0,
+    presence: 'active',
+    presence_updated_at: '2026-12-17T04:52:00Z',
+    status_emoji: null,
+    status_text: null,
+    mbti: null,
+    mbti_confidence: null,
+    mbti_notes: null,
+    tags: ['agent:worker', 'release'],
+  },
+  {
+    uid: 'U004',
+    name: 'Sam Wu',
+    username: 'sam.wu',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: false,
+    followed: false,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'SW',
+    role: '值班 SRE',
+    primary_channel: '#ops-alerts',
+    last_seen: '3 小时前',
+    activity_7d: [0, 1, 2, 1, 3, 2, 2],
+    has_private_notes: false,
+    public_summary: '负责夜间告警分诊与故障升级协调',
+    language: 'en',
+    timezone: 'America/Los_Angeles',
+    tz_offset_secs: -8 * 3600,
+    presence: 'away',
+    presence_updated_at: '2026-12-17T03:10:00Z',
+    status_emoji: ':crescent_moon:',
+    status_text: '值班轮休中',
+    mbti: 'ISTJ-T',
+    mbti_confidence: 'medium',
+    mbti_notes: '回复简短偏清单式，关注确定性恢复步骤',
+    tags: ['sre', 'oncall'],
+  },
+  {
+    uid: 'U005',
+    name: 'Elena Ross',
+    username: 'elena.ross',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: true,
+    followed: false,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'ER',
+    role: '产品经理',
+    primary_channel: '#eng-release',
+    last_seen: '45 分钟前',
+    activity_7d: [2, 2, 4, 3, 4, 2, 5],
+    has_private_notes: false,
+    public_summary: '负责迭代优先级排期与发布验收同步',
+    language: 'en',
+    timezone: 'America/New_York',
+    tz_offset_secs: -5 * 3600,
+    presence: 'active',
+    presence_updated_at: '2026-12-17T04:40:00Z',
+    status_emoji: null,
+    status_text: null,
+    mbti: 'ENFP-A',
+    mbti_confidence: 'low',
+    mbti_notes: '初步互动观察：发散快，偏好可视化原型对齐',
+    tags: ['产品', 'roadmap'],
+  },
+  {
+    uid: 'U006',
+    name: 'QA-Sentinel',
+    username: 'qa.sentinel',
+    slack_team: 'demo-workspace',
+    member_kind: 'agent',
+    is_owner: false,
+    is_whitelisted: false,
+    followed: false,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'QS',
+    role: '回归巡检 Agent',
+    primary_channel: '#ops-alerts',
+    last_seen: '2 小时前',
+    activity_7d: [1, 1, 2, 3, 2, 3, 4],
+    has_private_notes: false,
+    public_summary: '自动汇总端到端回归测试与接口稳定性基线',
+    language: 'zh',
+    timezone: null,
+    tz_offset_secs: null,
+    presence: 'active',
+    presence_updated_at: '2026-12-17T04:15:00Z',
+    status_emoji: null,
+    status_text: null,
+    mbti: null,
+    mbti_confidence: null,
+    mbti_notes: null,
+    tags: ['agent:watcher', 'qa'],
+  },
+  {
+    uid: 'U007',
+    name: 'Devon Park',
+    username: 'devon.park',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: false,
+    followed: false,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'DP',
+    role: '前端工程师',
+    primary_channel: '#eng-release',
+    last_seen: '4 小时前',
+    activity_7d: [1, 2, 1, 2, 2, 1, 3],
+    has_private_notes: false,
+    public_summary: '负责控制台组件库、交互性能与无障碍适配',
+    language: null,
+    timezone: null,
+    tz_offset_secs: null,
+    presence: 'offline',
+    presence_updated_at: null,
+    status_emoji: null,
+    status_text: null,
+    mbti: null,
+    mbti_confidence: null,
+    mbti_notes: null,
+    tags: ['开发', 'frontend'],
+  },
+  {
+    uid: 'U008',
+    name: 'Noah Kim',
+    username: 'noah.kim',
+    slack_team: 'demo-workspace',
+    member_kind: 'human',
+    is_owner: false,
+    is_whitelisted: false,
+    followed: false,
+    dm_locked: true,
+    has_avatar: false,
+    avatar_url: null,
+    initials: 'NK',
+    role: '安全工程师',
+    primary_channel: '#ops-alerts',
+    last_seen: '昨天',
+    activity_7d: [0, 1, 1, 0, 2, 1, 1],
+    has_private_notes: false,
+    public_summary: '负责依赖安全审计、权限最小化与出站脱敏复核',
+    language: 'ko',
+    timezone: 'Asia/Seoul',
+    tz_offset_secs: 9 * 3600,
+    presence: 'away',
+    presence_updated_at: '2026-12-16T14:20:00Z',
+    status_emoji: null,
+    status_text: null,
+    mbti: 'INTP-A',
+    mbti_confidence: 'confirmed',
+    mbti_notes: '关注威胁模型与边界条件，偏好精确规范',
+    tags: ['security', 'audit'],
+  },
+]
+
+let demoColleagues: ContactColleague[] = DEMO_COLLEAGUE_SEED.map((c) => ({
+  ...c,
+  activity_7d: [...c.activity_7d],
+  tags: [...(c.tags ?? [])],
+}))
+
+function hydrateDemoColleague(c: ContactColleague): ContactColleague {
+  const tzOffset = c.tz_offset_secs ?? inferDemoTzOffsetSecs(c.timezone)
+  const localTime = computeDemoLocalTime(tzOffset, c.timezone)
+  return {
+    ...c,
+    followed: c.is_owner ? false : demoFollowedSet.has(c.uid),
+    activity_7d: [...c.activity_7d],
+    tz_offset_secs: tzOffset,
+    local_time: localTime,
+    tags: [...(c.tags ?? [])],
+    missing_required_tags: computeMissingRequiredTags(c.language, c.timezone),
+  }
+}
 
 const DEMO_CHANNEL_ROLES: Record<string, { members: string[]; reviewers: string[] }> = {
   C001: { members: ['U002', 'U003'], reviewers: ['U005'] },
@@ -1169,168 +1628,7 @@ export const demoApi = {
       slack_connected: true,
       slack_team: 'demo-workspace',
       dm_policy: 'owner_only_deflect',
-      colleagues: [
-        {
-          uid: 'U001',
-          name: 'Alex Chen',
-          username: 'alex.chen',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: true,
-          is_whitelisted: true,
-          followed: false,
-          dm_locked: false,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'AC',
-          role: '后端架构',
-          primary_channel: '#eng-release',
-          last_seen: '12 分钟前',
-          activity_7d: [2, 4, 3, 5, 6, 4, 7],
-          has_private_notes: true,
-          public_summary: '关注发布稳定性与回滚手册',
-        },
-        {
-          uid: 'U002',
-          name: 'Maya Lin',
-          username: 'maya.lin',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: false,
-          is_whitelisted: true,
-          followed: demoFollowedSet.has('U002'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'ML',
-          role: '设计负责人',
-          primary_channel: '#eng-release',
-          last_seen: '1 小时前',
-          activity_7d: [1, 3, 5, 4, 3, 6, 5],
-          has_private_notes: true,
-          public_summary: '关注原型还原度与视觉一致性',
-        },
-        {
-          uid: 'U003',
-          name: 'Release-Bot',
-          username: 'release.bot',
-          slack_team: 'demo-workspace',
-          member_kind: 'agent',
-          is_owner: false,
-          is_whitelisted: true,
-          followed: demoFollowedSet.has('U003'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'RB',
-          role: '发布协作 Agent',
-          primary_channel: '#eng-release',
-          last_seen: '28 分钟前',
-          activity_7d: [3, 2, 4, 4, 5, 3, 6],
-          has_private_notes: false,
-          public_summary: '在 #eng-release 协助同步构建产物与回归检查状态',
-        },
-        {
-          uid: 'U004',
-          name: 'Sam Wu',
-          username: 'sam.wu',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: false,
-          is_whitelisted: false,
-          followed: demoFollowedSet.has('U004'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'SW',
-          role: '值班 SRE',
-          primary_channel: '#ops-alerts',
-          last_seen: '3 小时前',
-          activity_7d: [0, 1, 2, 1, 3, 2, 2],
-          has_private_notes: false,
-          public_summary: '负责夜间告警分诊与故障升级协调',
-        },
-        {
-          uid: 'U005',
-          name: 'Elena Ross',
-          username: 'elena.ross',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: false,
-          is_whitelisted: true,
-          followed: demoFollowedSet.has('U005'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'ER',
-          role: '产品经理',
-          primary_channel: '#eng-release',
-          last_seen: '45 分钟前',
-          activity_7d: [2, 2, 4, 3, 4, 2, 5],
-          has_private_notes: false,
-          public_summary: '负责迭代优先级排期与发布验收同步',
-        },
-        {
-          uid: 'U006',
-          name: 'QA-Sentinel',
-          username: 'qa.sentinel',
-          slack_team: 'demo-workspace',
-          member_kind: 'agent',
-          is_owner: false,
-          is_whitelisted: false,
-          followed: demoFollowedSet.has('U006'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'QS',
-          role: '回归巡检 Agent',
-          primary_channel: '#ops-alerts',
-          last_seen: '2 小时前',
-          activity_7d: [1, 1, 2, 3, 2, 3, 4],
-          has_private_notes: false,
-          public_summary: '自动汇总端到端回归测试与接口稳定性基线',
-        },
-        {
-          uid: 'U007',
-          name: 'Devon Park',
-          username: 'devon.park',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: false,
-          is_whitelisted: false,
-          followed: demoFollowedSet.has('U007'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'DP',
-          role: '前端工程师',
-          primary_channel: '#eng-release',
-          last_seen: '4 小时前',
-          activity_7d: [1, 2, 1, 2, 2, 1, 3],
-          has_private_notes: false,
-          public_summary: '负责控制台组件库、交互性能与无障碍适配',
-        },
-        {
-          uid: 'U008',
-          name: 'Noah Kim',
-          username: 'noah.kim',
-          slack_team: 'demo-workspace',
-          member_kind: 'human',
-          is_owner: false,
-          is_whitelisted: false,
-          followed: demoFollowedSet.has('U008'),
-          dm_locked: true,
-          has_avatar: false,
-          avatar_url: null,
-          initials: 'NK',
-          role: '安全工程师',
-          primary_channel: '#ops-alerts',
-          last_seen: '昨天',
-          activity_7d: [0, 1, 1, 0, 2, 1, 1],
-          has_private_notes: false,
-          public_summary: '负责依赖安全审计、权限最小化与出站脱敏复核',
-        },
-      ],
+      colleagues: demoColleagues.map(hydrateDemoColleague),
       channels: [
         {
           id: 'C001',
@@ -1414,6 +1712,88 @@ export const demoApi = {
       c.uid === uid && !c.is_owner ? { ...c, followed } : c,
     )
     return { ok: true, uid, followed }
+  },
+
+  updateContactProfile(
+    uid: string,
+    input: ContactProfileUpdateInput,
+  ): ContactProfileUpdateResponse {
+    const idx = demoColleagues.findIndex((c) => c.uid === uid)
+    if (idx < 0) {
+      throw new Error(`contact \`${uid}\` not found`)
+    }
+    const existing = demoColleagues[idx]!
+    let nextLanguage = existing.language ?? null
+    if (input.language !== undefined && input.language.trim() !== '') {
+      const norm = normalizeDemoLanguage(input.language)
+      if (!norm) throw new Error(`无效的语言标签：${input.language}`)
+      nextLanguage = norm
+    }
+
+    let nextTimezone = existing.timezone ?? null
+    let nextTzOffset = existing.tz_offset_secs ?? null
+    if (input.timezone !== undefined && input.timezone.trim() !== '') {
+      nextTimezone = input.timezone.trim()
+      nextTzOffset = inferDemoTzOffsetSecs(nextTimezone)
+    }
+
+    let nextMbti = existing.mbti ?? null
+    let nextMbtiConf = existing.mbti_confidence ?? null
+    let nextMbtiNotes = existing.mbti_notes ?? null
+    if (Object.prototype.hasOwnProperty.call(input, 'mbti')) {
+      if (input.mbti === null || input.mbti === undefined || input.mbti.trim() === '') {
+        nextMbti = null
+        nextMbtiConf = null
+        nextMbtiNotes = null
+      } else {
+        const norm = normalizeDemoMbti(input.mbti)
+        if (!norm) throw new Error(`无效的 MBTI 类型：${input.mbti}`)
+        nextMbti = norm
+        const validConf: readonly ContactMbtiConfidence[] = ['low', 'medium', 'high', 'confirmed']
+        if (input.mbti_confidence && validConf.includes(input.mbti_confidence)) {
+          nextMbtiConf = input.mbti_confidence
+        } else {
+          nextMbtiConf = 'confirmed'
+        }
+        if (input.mbti_notes !== undefined) {
+          nextMbtiNotes = input.mbti_notes.trim() || null
+        }
+      }
+    } else {
+      if (input.mbti_confidence) {
+        nextMbtiConf = input.mbti_confidence
+      }
+      if (input.mbti_notes !== undefined) {
+        nextMbtiNotes = input.mbti_notes.trim() || null
+      }
+    }
+
+    const nextTags =
+      input.tags !== undefined ? normalizeDemoTags(input.tags) : [...(existing.tags ?? [])]
+    const nextRole =
+      input.role !== undefined && input.role.trim() !== '' ? input.role.trim() : existing.role
+    const nextNotes =
+      input.notes !== undefined && input.notes.trim() !== ''
+        ? input.notes.trim()
+        : existing.public_summary
+
+    const updated: ContactColleague = {
+      ...existing,
+      language: nextLanguage,
+      timezone: nextTimezone,
+      tz_offset_secs: nextTzOffset,
+      mbti: nextMbti,
+      mbti_confidence: nextMbtiConf,
+      mbti_notes: nextMbtiNotes,
+      tags: nextTags,
+      role: nextRole,
+      public_summary: nextNotes,
+    }
+    demoColleagues = demoColleagues.map((c, i) => (i === idx ? updated : c))
+    return {
+      ok: true,
+      contact: hydrateDemoColleague(updated),
+    }
   },
 
   teamTopology(): TeamTopologyResponse {

@@ -321,6 +321,7 @@ fn daemon_boot_recovery_restores_once_per_boot_respects_limit_and_queues_slack_n
     let notice = fs::read_to_string(&notice_path).expect("pending-boot-notice.txt exists");
     assert!(
         (notice.contains("all 2") || notice.contains("2 个"))
+            && (notice.contains("My Mac") || notice.contains("我的 Mac"))
             && !notice.contains("Host Mac reboot recovery"),
         "{notice}"
     );

@@ -2021,41 +2021,62 @@ enum BrainCommand {
     },
 }
 
+#[derive(clap::Args)]
+struct BrainContactUpsertArgs {
+    /// Slack user ID (e.g. U0123456789).
+    #[arg(long)]
+    user_id: String,
+    /// Slack username handle (with or without leading @).
+    #[arg(long)]
+    username: Option<String>,
+    /// Display name.
+    #[arg(long)]
+    display_name: Option<String>,
+    /// Person's role or title.
+    #[arg(long)]
+    role: Option<String>,
+    /// Preferred communication language (e.g. zh, en, ja).
+    #[arg(long)]
+    language: Option<String>,
+    /// Timezone (e.g. Asia/Tokyo).
+    #[arg(long)]
+    timezone: Option<String>,
+    /// Optional MBTI profile (e.g. INFJ-A, INTJ, ENFP-T).
+    #[arg(long)]
+    mbti: Option<String>,
+    /// Confidence of MBTI assessment (low, medium, high, confirmed).
+    #[arg(long)]
+    mbti_confidence: Option<String>,
+    /// Brief communication cues supporting the MBTI observation.
+    #[arg(long)]
+    mbti_notes: Option<String>,
+    /// Custom colleague tag (repeatable; replaces stored tags when provided).
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// Clear stored MBTI fields (mbti, mbti_confidence, mbti_notes).
+    #[arg(long)]
+    clear_mbti: bool,
+    /// Communication preferences.
+    #[arg(long)]
+    preferences: Option<String>,
+    /// Last seen timestamp (RFC 3339; defaults to now).
+    #[arg(long)]
+    last_seen_at: Option<String>,
+    /// Public notes (visible in shared scope).
+    #[arg(long)]
+    note: Option<String>,
+    /// Owner-only private notes (stripped in channel scope).
+    #[arg(long)]
+    private_note: Option<String>,
+    /// Machine-readable output (schema 1).
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum BrainContactCommand {
     /// Create or merge a contact card without overwriting existing human-curated fields.
-    Upsert {
-        /// Slack user ID (e.g. U0123456789).
-        #[arg(long)]
-        user_id: String,
-        /// Slack username handle (with or without leading @).
-        #[arg(long)]
-        username: Option<String>,
-        /// Display name.
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Person's role or title.
-        #[arg(long)]
-        role: Option<String>,
-        /// Timezone (e.g. Asia/Tokyo).
-        #[arg(long)]
-        timezone: Option<String>,
-        /// Communication preferences.
-        #[arg(long)]
-        preferences: Option<String>,
-        /// Last seen timestamp (RFC 3339; defaults to now).
-        #[arg(long)]
-        last_seen_at: Option<String>,
-        /// Public notes (visible in shared scope).
-        #[arg(long)]
-        note: Option<String>,
-        /// Owner-only private notes (stripped in channel scope).
-        #[arg(long)]
-        private_note: Option<String>,
-        /// Machine-readable output (schema 1).
-        #[arg(long)]
-        json: bool,
-    },
+    Upsert(Box<BrainContactUpsertArgs>),
     /// Show one contact card under the specified caller scope.
     Get {
         /// Slack user ID (e.g. U0123456789).
@@ -2872,29 +2893,44 @@ fn main() -> std::process::ExitCode {
                     json,
                 },
                 BrainCommand::Contact { action } => cmd::brain::Action::Contact(match action {
-                    BrainContactCommand::Upsert {
-                        user_id,
-                        username,
-                        display_name,
-                        role,
-                        timezone,
-                        preferences,
-                        last_seen_at,
-                        note,
-                        private_note,
-                        json,
-                    } => cmd::brain::ContactAction::Upsert {
-                        user_id,
-                        username,
-                        display_name,
-                        role,
-                        timezone,
-                        preferences,
-                        last_seen_at,
-                        note,
-                        private_note,
-                        json,
-                    },
+                    BrainContactCommand::Upsert(args) => {
+                        let BrainContactUpsertArgs {
+                            user_id,
+                            username,
+                            display_name,
+                            role,
+                            language,
+                            timezone,
+                            mbti,
+                            mbti_confidence,
+                            mbti_notes,
+                            tags,
+                            clear_mbti,
+                            preferences,
+                            last_seen_at,
+                            note,
+                            private_note,
+                            json,
+                        } = *args;
+                        cmd::brain::ContactAction::Upsert(Box::new(cmd::brain::ContactUpsertArgs {
+                            user_id,
+                            username,
+                            display_name,
+                            role,
+                            language,
+                            timezone,
+                            mbti,
+                            mbti_confidence,
+                            mbti_notes,
+                            tags,
+                            clear_mbti,
+                            preferences,
+                            last_seen_at,
+                            note,
+                            private_note,
+                            json,
+                        }))
+                    }
                     BrainContactCommand::Get {
                         user_id,
                         scope,
