@@ -16,6 +16,8 @@ import { CcMossIcon } from './components/CcMossIcon'
 import { ConsoleSpotlight, HeaderSpotlightTrigger } from './components/ConsoleSpotlight'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { PageChromeProvider, usePageChromeState } from './components/HeaderSlotContext'
+import { NetworkProvider, useNetworkFreeze } from './components/NetworkContext'
+import { NetworkFreezeBanner } from './components/NetworkFreezeBanner'
 import { PageSearchProvider } from './components/PageSearchContext'
 import {
   ConsoleShell,
@@ -34,6 +36,7 @@ import { RuntimeSwitchesSheet } from './components/RuntimeSwitchesSheet'
 import { StatusCapsule } from './components/StatusCapsule'
 import { api, subscribeCsrfTokenChange } from './lib/api'
 import { prefetchAuditRoute } from './lib/auditPrefetch'
+import { isNetworkFrozenError } from './lib/networkState'
 import { notify } from './lib/notify'
 import { useMossEvents, useMossEventStream } from './lib/sse'
 import { useTheme } from './lib/theme'
@@ -205,6 +208,19 @@ async function runDirectionalViewTransition(
       delete root.dataset.navDir
     }
   }
+}
+
+function HeaderRefreshWithFreeze() {
+  const { isFrozen } = useNetworkFreeze()
+  return (
+    <HeaderRefresh
+      intervals={[10, 30, 60, 300]}
+      defaultInterval={30}
+      defaultEnabled
+      externalOffline={isFrozen}
+      storageKey="cc-moss:auto-refresh"
+    />
+  )
 }
 
 function ConsoleAppInner() {
@@ -700,17 +716,31 @@ function ConsoleAppInner() {
       await api.openKnowledgeFinder()
       notify.success(`已打开 ${botName} 家目录`, { description: '已在 macOS Finder 中定位目录' })
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error('打开 Finder 失败', {
         description: err instanceof Error ? err.message : '请检查本地文件系统访问权限',
       })
     }
   }, [botName])
 
+  const handleProbeOverview = useCallback(async () => {
+    await loadOverview({ silent: true })
+  }, [loadOverview])
+
+  const handleNetworkUnfrozen = useCallback(() => {
+    scheduleSilentOverviewRefresh()
+    setRecoverySeq((seq) => seq + 1)
+  }, [scheduleSilentOverviewRefresh])
+
   const showAvatarImage = identity.has_avatar && !avatarFailed
   const { refreshing: globalRefreshing, hasHandler: hasGlobalRefresh } = useDashboardRefreshState()
 
   return (
-    <>
+    <NetworkProvider
+      daemonNetwork={overview?.network}
+      onProbe={handleProbeOverview}
+      onUnfrozen={handleNetworkUnfrozen}
+    >
       <ConsoleShell
         variant="inset"
         sidebarSize="compact"
@@ -725,6 +755,7 @@ function ConsoleAppInner() {
         loading={globalRefreshing || (route.path === '/' && overviewLoading)}
         loadingVariant="beam"
         loadingPreset="brand"
+        topBanner={<NetworkFreezeBanner />}
         sidebarHeader={({ collapsed }) => {
           const brandButton = (
             <button
@@ -890,12 +921,7 @@ function ConsoleAppInner() {
               <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             )}
             <div className="flex items-center">
-              <HeaderRefresh
-                intervals={[10, 30, 60, 300]}
-                defaultInterval={30}
-                defaultEnabled
-                storageKey="cc-moss:auto-refresh"
-              />
+              <HeaderRefreshWithFreeze />
             </div>
             <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:inline-block" aria-hidden="true" />
             <StatusCapsule
@@ -991,7 +1017,7 @@ function ConsoleAppInner() {
       />
       <ConsoleSpotlight currentPath={route.path} onNavigate={navigate} />
       <MossToaster theme={theme} />
-    </>
+    </NetworkProvider>
   )
 }
 

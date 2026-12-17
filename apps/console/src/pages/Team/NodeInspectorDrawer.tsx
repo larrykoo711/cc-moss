@@ -19,6 +19,7 @@ import {
 } from '@remixicon/react'
 import { useEffect, useMemo, useState } from 'react'
 import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from '../../components/larry-ui'
 import { copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
@@ -121,7 +122,7 @@ export function NodeInspectorDrawer({
   open,
   nodeId,
   data,
-  mutating,
+  mutating: mutatingProp,
   onClose,
   onSelectNode,
   onEnroll,
@@ -133,6 +134,8 @@ export function NodeInspectorDrawer({
   onSyncCharter,
   onToggleStopMute,
 }: Readonly<NodeInspectorDrawerProps>) {
+  const { isFrozen } = useNetworkFreeze()
+  const mutating = mutatingProp || isFrozen
   const sessionBySlot = useMemo(() => {
     const map = new Map<string, TeamSessionNode>()
     for (const n of data.nodes) map.set(n.slot_id, n)

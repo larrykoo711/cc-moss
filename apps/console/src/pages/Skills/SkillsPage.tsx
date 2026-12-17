@@ -26,7 +26,9 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
@@ -310,6 +312,7 @@ function isActionableSkill(item: SkillItem): boolean {
 }
 
 export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [view, setView] = usePersistedState<SkillViewFilter>('skills.view', 'all', {
     validate: isSkillViewFilter,
   })
@@ -483,6 +486,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
 
   const handleCheckUpdates = useCallback(async () => {
     if (checkingUpdates || checkCooldown.active) return
+    if (!guardAction('检查技能更新')) return
     setCheckingUpdates(true)
     const pending = notify.loading('正在核查第三方技能上游版本…', {
       id: 'moss-skills-check',
@@ -499,16 +503,21 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
       }
       await loadSkills(undefined, true)
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('检查第三方技能更新失败', {
         description: err instanceof Error ? err.message : '请检查网络连接后重试',
       })
     } finally {
       setCheckingUpdates(false)
     }
-  }, [checkingUpdates, checkCooldown, loadSkills])
+  }, [checkingUpdates, checkCooldown, guardAction, loadSkills])
 
   const handleDispatchUpgrade = useCallback(async () => {
     if (dispatchingUpgrade || upgradeCooldown.active) return
+    if (!guardAction('派发技能升级')) return
     setDispatchingUpgrade(true)
     const pending = notify.loading('正在派发技能升级指令…', {
       id: 'moss-skills-upgrade',
@@ -520,6 +529,10 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
         description: `指令：${res.command}`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('派发技能升级指令失败', {
         description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
       })
@@ -527,7 +540,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
     } finally {
       setDispatchingUpgrade(false)
     }
-  }, [dispatchingUpgrade, upgradeCooldown])
+  }, [dispatchingUpgrade, upgradeCooldown, guardAction])
 
   const updatesAvailableCount = counts.updates_available ?? 0
   const driftCount = counts.drift ?? 0
@@ -706,7 +719,7 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
                   </span>
                   <button
                     type="button"
-                    disabled={checkingUpdates || checkCooldown.active}
+                    disabled={checkingUpdates || checkCooldown.active || isFrozen}
                     onClick={() => void handleCheckUpdates()}
                     className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -731,64 +744,74 @@ export function SkillsPage({ onSkillsCountChange }: Readonly<SkillsPageProps>) {
             confirmingLabel="派发中…"
             onConfirm={handleDispatchUpgrade}
             trigger={
-              <button
-                type="button"
-                data-slot="skills-primary-action-btn"
-                aria-label={`升级 ${actionableTotal} 项技能`}
-                disabled={dispatchingUpgrade || upgradeCooldown.active}
-                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
-              >
-                {dispatchingUpgrade ? (
-                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
-                  {dispatchingUpgrade
-                    ? '派发中…'
-                    : upgradeCooldown.active
-                      ? `已派发 ${upgradeCooldown.remainingSec}s`
-                      : `升级 ${actionableTotal} 项`}
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    data-slot="skills-primary-action-btn"
+                    aria-label={`升级 ${actionableTotal} 项技能`}
+                    disabled={dispatchingUpgrade || upgradeCooldown.active || isFrozen}
+                    className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+                  >
+                    {dispatchingUpgrade ? (
+                      <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                      {dispatchingUpgrade
+                        ? '派发中…'
+                        : upgradeCooldown.active
+                          ? `已派发 ${upgradeCooldown.remainingSec}s`
+                          : `升级 ${actionableTotal} 项`}
+                    </span>
+                  </button>
                 </span>
-              </button>
+              </MossTooltip>
             }
           />
         ) : (
           <MossTooltip
             content={
-              checkCooldown.active
-                ? `上游版本已核查，请 ${checkCooldown.remainingSec} 秒后再试`
-                : '核查第三方技能上游更新（内置托管技能随重启自动对齐）'
+              isFrozen
+                ? freezeTooltip
+                : checkCooldown.active
+                  ? `上游版本已核查，请 ${checkCooldown.remainingSec} 秒后再试`
+                  : '核查第三方技能上游更新（内置托管技能随重启自动对齐）'
             }
           >
-            <button
-              type="button"
-              data-slot="skills-primary-action-btn"
-              aria-label="检查技能更新"
-              disabled={checkingUpdates || checkCooldown.active || upgradeCooldown.active}
-              onClick={() => void handleCheckUpdates()}
-              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
-            >
-              {checkingUpdates ? (
-                <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-              ) : (
-                <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
-                {checkingUpdates
-                  ? '检查中…'
-                  : upgradeCooldown.active
-                    ? `已派发 ${upgradeCooldown.remainingSec}s`
-                    : checkCooldown.active
-                      ? `已检查 ${checkCooldown.remainingSec}s`
-                      : '检查更新'}
-              </span>
-            </button>
+            <span className="inline-flex">
+              <button
+                type="button"
+                data-slot="skills-primary-action-btn"
+                aria-label="检查技能更新"
+                disabled={checkingUpdates || checkCooldown.active || upgradeCooldown.active || isFrozen}
+                onClick={() => void handleCheckUpdates()}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+              >
+                {checkingUpdates ? (
+                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                  {checkingUpdates
+                    ? '检查中…'
+                    : upgradeCooldown.active
+                      ? `已派发 ${upgradeCooldown.remainingSec}s`
+                      : checkCooldown.active
+                        ? `已检查 ${checkCooldown.remainingSec}s`
+                        : '检查更新'}
+                </span>
+              </button>
+            </span>
           </MossTooltip>
         )}
       </div>
     ),
     [
+      isFrozen,
+      freezeTooltip,
       guard,
       setGuard,
       hasActiveFilters,

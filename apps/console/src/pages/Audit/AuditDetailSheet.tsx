@@ -12,6 +12,7 @@ import {
   RiTimeLine,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import {
   DetailSheet,
   MossTooltip,
@@ -21,6 +22,7 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { copyToClipboard } from '../../lib/clipboard'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import type { AuditRow } from '../../lib/types'
@@ -112,6 +114,7 @@ export function AuditDetailSheet({
   const [rawExpanded, setRawExpanded] = useState(false)
   const [copiedPrompt, setCopiedPrompt] = useState(false)
   const [copiedJson, setCopiedJson] = useState(false)
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [triaging, setTriaging] = useState(false)
   const triageCooldown = useActionCooldown(`audit-triage:${row?.id ?? 'none'}`, 45)
   const promptTimerRef = useRef<number | null>(null)
@@ -219,6 +222,7 @@ export function AuditDetailSheet({
   }
 
   const handleDispatchTriage = async () => {
+    if (!guardAction('派发事件排查')) return
     setTriaging(true)
     const pending = notify.loading('正在派发事件排查给分身…', {
       id: `moss-audit-triage-${row.id}`,
@@ -231,6 +235,10 @@ export function AuditDetailSheet({
         description: `任务已入队 (${res.id})，仅传递已脱敏只读上下文`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('派发排查失败', {
         description: err instanceof Error ? err.message : '请确认本地分身在线后重试',
       })
@@ -301,26 +309,30 @@ export function AuditDetailSheet({
             confirmingLabel="派发中…"
             onConfirm={handleDispatchTriage}
             trigger={
-              <button
-                type="button"
-                aria-label="让分身排查此事件"
-                data-slot="audit-dispatch-triage-btn"
-                disabled={triaging || triageCooldown.active}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                {triaging ? (
-                  <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span className="hidden sm:inline font-mono tabular-nums">
-                  {triaging
-                    ? '派发中…'
-                    : triageCooldown.active
-                      ? `已派发 ${triageCooldown.remainingSec}s`
-                      : '让分身排查此事件'}
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    aria-label="让分身排查此事件"
+                    data-slot="audit-dispatch-triage-btn"
+                    disabled={triaging || triageCooldown.active || isFrozen}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {triaging ? (
+                      <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden sm:inline font-mono tabular-nums">
+                      {triaging
+                        ? '派发中…'
+                        : triageCooldown.active
+                          ? `已派发 ${triageCooldown.remainingSec}s`
+                          : '让分身排查此事件'}
+                    </span>
+                  </button>
                 </span>
-              </button>
+              </MossTooltip>
             }
           />
         </div>

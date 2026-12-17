@@ -6,6 +6,7 @@ import {
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   CloudDriveExplorer,
@@ -25,6 +26,7 @@ import type {
 import { api, isDemoMode } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { formatShortTimestamp } from '../../lib/format'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
 import type { DeliverableItem, InboxResponse } from '../../lib/types'
@@ -489,9 +491,11 @@ export function SpacePage({
     [driveModel.metaById],
   )
 
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const cleanupCooldown = useActionCooldown('space:cleanup-inbox-cache', 60)
 
   const handleCleanupInboxCache = useCallback(async () => {
+    if (!guardAction('整理资料箱缓存')) return
     const toastHandle = notify.loading(`正在通知 ${botName} 整理资料箱缓存…`, {
       id: 'space-inbox-cleanup',
     })
@@ -502,12 +506,16 @@ export function SpacePage({
         description: ack.message || '旧入站缓存将生成清理建议并同步至 Slack 私信',
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        toastHandle.dismiss()
+        return
+      }
       toastHandle.settle.error('派发整理指令失败', {
         description: err instanceof Error ? err.message : '请确认本地守护进程在线',
       })
       throw err
     }
-  }, [botName, cleanupCooldown])
+  }, [botName, cleanupCooldown, guardAction])
 
   const handleOpenLocalFinder = useCallback(async () => {
     const subdir =
@@ -697,24 +705,30 @@ export function SpacePage({
           confirmingLabel="派发中…"
           onConfirm={handleCleanupInboxCache}
           trigger={
-            <button
-              type="button"
-              disabled={cleanupCooldown.active}
-              aria-label="让分身整理资料箱旧缓存"
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
-            >
-              <RiDeleteBin6Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="hidden font-mono tabular-nums xl:inline">
-                {cleanupCooldown.active
-                  ? `已派发 ${cleanupCooldown.remainingSec}s`
-                  : '整理缓存'}
+            <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+              <span className="inline-flex">
+                <button
+                  type="button"
+                  disabled={cleanupCooldown.active || isFrozen}
+                  aria-label="让分身整理资料箱旧缓存"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50 sm:px-2.5"
+                >
+                  <RiDeleteBin6Line className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="hidden font-mono tabular-nums xl:inline">
+                    {cleanupCooldown.active
+                      ? `已派发 ${cleanupCooldown.remainingSec}s`
+                      : '整理缓存'}
+                  </span>
+                </button>
               </span>
-            </button>
+            </MossTooltip>
           }
         />
       </div>
     ),
     [
+      isFrozen,
+      freezeTooltip,
       activeTopSection,
       botName,
       cleanupCooldown.active,

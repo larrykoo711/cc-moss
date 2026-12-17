@@ -50,6 +50,7 @@ import { CHART_OUTLINE_RESET_CLASS } from '../../larry-ui/console/data-display-p
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { formatBytes, formatRelativeTime } from '../../lib/format'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type {
@@ -377,6 +378,7 @@ export function MemoryMasonry({
           res.message || `已交由 ${res.bot_name || botName} 清理冗余条目并精简 MEMORY.md / USER.md`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error('派发记忆整理失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -428,9 +430,11 @@ export function MemoryMasonry({
       notify.success('记忆文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
       onDocSaved?.()
     } catch (err) {
-      notify.error('保存记忆文档失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
-      })
+      if (!isNetworkFrozenError(err)) {
+        notify.error('保存记忆文档失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
+      }
     } finally {
       setSaving(false)
     }

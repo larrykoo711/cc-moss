@@ -119,6 +119,42 @@ fn try_auto_attach_long_reply(
     }
 }
 
+/// Detect raw backend / Go transport / model API error strings that must never
+/// leak verbatim to Owner Slack DMs (suppress completely on non-user turns, and
+/// replace with a friendly bilingual notice on direct user turns).
+pub(super) fn is_raw_backend_api_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("api error (attempt ") {
+        return true;
+    }
+    if lower.contains("request failed: post \"https://")
+        || lower.contains("request failed: get \"https://")
+    {
+        return true;
+    }
+    if lower.contains("dial tcp")
+        && (lower.contains("i/o timeout")
+            || lower.contains("no such host")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset"))
+    {
+        return true;
+    }
+    if text.contains("⚠ NOT_FOUND (code ") || lower.contains("streamgeneratecontent") {
+        return true;
+    }
+    false
+}
+
+/// Friendly bilingual replacement for raw backend API errors on direct user turns.
+pub(super) fn backend_api_error_fallback(zh: bool) -> &'static str {
+    if zh {
+        "刚才模型接口网络波动超时了，我缓一下再接着处理。"
+    } else {
+        "Hit a brief upstream network timeout — give me a moment and I'll pick this back up."
+    }
+}
+
 /// Strip any accidental literal `NO_REPLY` token/line from an outbound Slack reply,
 /// and scrub internal leaks (persona filenames, `.snapshots/` paths, ULIDs) whenever
 /// a `.snapshots/` path appears in the outbound text.
@@ -584,9 +620,13 @@ pub(super) fn flush_moss_replies_with_context(
             let allow_reactions = match target.origin {
                 // User turns may pair `[[silent]]` with `[[react:<emoji>]]` to acknowledge
                 // via emoji without posting a text bubble; Internal turns remain strictly
-                // gated on an explicit whitelisted `[[say:<chatKey>]]`.
+                // gated on an explicit whitelisted `[[say:<chatKey>]]` and must never react
+                // on suppressed raw backend API errors.
                 TurnOrigin::User => true,
-                TurnOrigin::Internal => matches!(verdict, OutboundVerdict::Deliver { .. }),
+                TurnOrigin::Internal => {
+                    matches!(verdict, OutboundVerdict::Deliver { .. })
+                        && !is_raw_backend_api_error(raw_text)
+                }
             };
             if allow_reactions {
                 if let Some(ts) = target.source_ts.as_deref().filter(|s| !s.is_empty()) {
@@ -651,6 +691,42 @@ pub(super) fn flush_moss_replies_with_context(
                         text
                     };
                     outbound_text = sanitize_outbound_reply_for_slack(&outbound_text);
+                    if is_raw_backend_api_error(&outbound_text) {
+                        if target.origin != TurnOrigin::User {
+                            log_daemon(
+                                paths,
+                                &format!(
+                                    "suppressed raw backend API error on non-user turn {msg_id}"
+                                ),
+                            );
+                            moss_core::debug::DebugEvent::builder(
+                                moss_core::debug::DebugLevel::Warn,
+                                "slack",
+                                "suppressed_backend_api_error",
+                            )
+                            .trace_id(msg_id.clone())
+                            .decision("suppress")
+                            .reason("non_user_turn_raw_api_error")
+                            .emit();
+                            done.push(msg_id.clone());
+                            dirty = true;
+                            continue;
+                        }
+                        log_daemon(
+                            paths,
+                            &format!("sanitized raw backend API error on user turn {msg_id}"),
+                        );
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Warn,
+                            "slack",
+                            "suppressed_backend_api_error",
+                        )
+                        .trace_id(msg_id.clone())
+                        .decision("sanitize")
+                        .reason("user_turn_raw_api_error")
+                        .emit();
+                        outbound_text = backend_api_error_fallback(zh).to_string();
+                    }
                     if outbound_text.is_empty() {
                         done.push(msg_id.clone());
                         dirty = true;
@@ -1163,5 +1239,193 @@ pub(super) fn flush_moss_replies_with_context(
     }
     if dirty {
         persist_pending_replies(state, pending_replies);
+    }
+}
+
+#[cfg(test)]
+mod raw_api_error_tests {
+    use super::*;
+    use moss_core::slack::api::{
+        AuthTestResponse, ConnectionsOpenResponse, ConversationOpenResponse, PostMessageResponse,
+        UserInfoResponse,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CaptureApi {
+        posted: Mutex<Vec<PostMessageRequest>>,
+    }
+
+    impl SlackApi for CaptureApi {
+        fn auth_test(&self, _bot_token: &str) -> Result<AuthTestResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+        fn apps_connections_open(
+            &self,
+            _app_token: &str,
+        ) -> Result<ConnectionsOpenResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+        fn conversations_open(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<ConversationOpenResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+        fn users_info(
+            &self,
+            _bot_token: &str,
+            _user_id: &str,
+        ) -> Result<UserInfoResponse, SlackApiError> {
+            Err(SlackApiError::SlackErrorCode("unimplemented".into()))
+        }
+        fn chat_post_message(
+            &self,
+            _bot_token: &str,
+            req: &PostMessageRequest,
+        ) -> Result<PostMessageResponse, SlackApiError> {
+            self.posted.lock().unwrap().push(req.clone());
+            Ok(PostMessageResponse {
+                ts: "1700000000.000100".into(),
+                channel: req.channel.clone(),
+            })
+        }
+        fn chat_update(
+            &self,
+            _bot_token: &str,
+            _req: &UpdateMessageRequest,
+        ) -> Result<(), SlackApiError> {
+            Ok(())
+        }
+        fn views_open(
+            &self,
+            _bot_token: &str,
+            _trigger_id: &str,
+            _view: &Value,
+        ) -> Result<(), SlackApiError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn is_raw_backend_api_error_detects_all_patterns() {
+        assert!(is_raw_backend_api_error(
+            "API error (attempt 1): transient failure"
+        ));
+        assert!(is_raw_backend_api_error(
+            "api error (attempt 3): context deadline exceeded"
+        ));
+        assert!(is_raw_backend_api_error(
+            "request failed: Post \"https://example.invalid/v1/stream\": EOF"
+        ));
+        assert!(is_raw_backend_api_error(
+            "request failed: Get \"https://example.invalid/models\": timeout"
+        ));
+        assert!(is_raw_backend_api_error(
+            "dial tcp 198.51.100.1:443: i/o timeout"
+        ));
+        assert!(is_raw_backend_api_error(
+            "dial tcp: lookup example.invalid: no such host"
+        ));
+        assert!(is_raw_backend_api_error(
+            "dial tcp 127.0.0.1:443: connection refused"
+        ));
+        assert!(is_raw_backend_api_error(
+            "dial tcp 198.51.100.2:443: connection reset by peer"
+        ));
+        assert!(is_raw_backend_api_error("⚠ NOT_FOUND (code 404): model"));
+        assert!(is_raw_backend_api_error(
+            "error calling streamGenerateContent endpoint"
+        ));
+
+        assert!(!is_raw_backend_api_error("All tests passed cleanly."));
+        assert!(!is_raw_backend_api_error(
+            "The API returned 200 OK for our healthcheck."
+        ));
+    }
+
+    fn enqueue_reply_line(home: &Path, msg_id: &str, text: &str) {
+        std::fs::create_dir_all(home).unwrap();
+        let line = serde_json::json!({
+            "schema": 1,
+            "id": format!("reply-{msg_id}"),
+            "at": rfc3339(now_ms()),
+            "from": chat::FROM_MOSS,
+            "reply_to": msg_id,
+            "text": text,
+        });
+        std::fs::write(home.join("chat.jsonl"), format!("{line}\n")).unwrap();
+    }
+
+    fn make_pending(home: PathBuf, origin: TurnOrigin) -> PendingReply {
+        let now = now_ms();
+        PendingReply {
+            worker_home: home,
+            chat_key: ChatKey {
+                team_id: "T000TEST".into(),
+                channel_id: "D000OWNER".into(),
+                thread_ts: None,
+            },
+            origin,
+            channel: "D000OWNER".into(),
+            thread_ts: String::new(),
+            top_level_dm: true,
+            source_ts: Some("1700000000.000001".into()),
+            eyes_attached: false,
+            status_active: false,
+            queued_at: Instant::now(),
+            queued_at_ms: now,
+            sla: SlaTracker::new(now),
+        }
+    }
+
+    #[test]
+    fn raw_backend_api_error_suppressed_on_non_user_turn_and_sanitized_on_user_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let paths = Paths::new(state);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let home = moss::home_dir(state);
+        let raw_err = "API error (attempt 2): request failed: Post \"https://api.example.invalid/v1:streamGenerateContent\": dial tcp 198.51.100.10:443: i/o timeout";
+
+        // 1. Non-user (Internal) turn with explicit `[[say:D000OWNER]]`: MUST be suppressed completely.
+        enqueue_reply_line(
+            &home,
+            "msg-internal",
+            &format!("[[say:D000OWNER]] {raw_err}"),
+        );
+        let api = CaptureApi::default();
+        let mut pending = HashMap::new();
+        pending.insert(
+            "msg-internal".to_string(),
+            make_pending(home.clone(), TurnOrigin::Internal),
+        );
+        flush_moss_replies(&paths, &api, "xoxb-test", &mut pending);
+        assert!(pending.is_empty());
+        assert!(
+            api.posted.lock().unwrap().is_empty(),
+            "non-user turn raw backend API error must never post to Slack"
+        );
+
+        // 2. Direct User turn: MUST NOT leak URLs/IPs/Go errors; must post friendly fallback.
+        enqueue_reply_line(&home, "msg-user", raw_err);
+        let api_user = CaptureApi::default();
+        let mut pending_user = HashMap::new();
+        pending_user.insert("msg-user".to_string(), make_pending(home, TurnOrigin::User));
+        flush_moss_replies(&paths, &api_user, "xoxb-test", &mut pending_user);
+        assert!(pending_user.is_empty());
+        let posted = api_user.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        let text = &posted[0].text;
+        assert!(!text.contains("https://"));
+        assert!(!text.contains("198.51.100.10"));
+        assert!(!text.contains("dial tcp"));
+        assert!(!text.contains("API error"));
+        assert!(
+            text.contains("刚才模型接口网络波动超时了")
+                || text.contains("brief upstream network timeout"),
+            "unexpected fallback text: {text}"
+        );
     }
 }

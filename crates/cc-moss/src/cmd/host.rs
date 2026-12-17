@@ -30,7 +30,7 @@ use moss_core::registry::Registry;
 use moss_core::restore::{plan_with_policy, Verdict};
 use moss_core::slot::{now_ms, rfc3339, Slot, Status};
 use moss_core::team::TeamMember;
-use moss_core::tmux::Socket as TmuxSocket;
+use moss_core::tmux::{CaptureOptions, Socket as TmuxSocket, Tmux};
 use serde::{Deserialize, Serialize};
 
 use super::{app, daemon, install};
@@ -1117,7 +1117,10 @@ pub struct BootRecovery {
     prev_heartbeat_ms: Option<i64>,
     stop: Arc<AtomicBool>,
     triggered: bool,
+    deferred_offline_logged: bool,
+    just_finished: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    heal_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BootRecovery {
@@ -1136,31 +1139,61 @@ impl BootRecovery {
             prev_heartbeat_ms,
             stop,
             triggered: false,
+            deferred_offline_logged: false,
+            just_finished: Arc::new(AtomicBool::new(false)),
             worker: None,
+            heal_worker: None,
         }
     }
 
+    #[allow(dead_code)]
     pub fn tick(&mut self, now: Instant, log: &impl Fn(&str)) {
+        self.tick_with_network(now, false, log);
+    }
+
+    pub fn tick_with_network(&mut self, now: Instant, is_offline: bool, log: &impl Fn(&str)) {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+        if self.heal_worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.heal_worker.take() {
+                let _ = w.join();
+            }
+        }
+
         if self.triggered {
             return;
         }
         if now.saturating_duration_since(self.started_at) < self.delay {
             return;
         }
-        self.triggered = true;
 
         let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
         if !cfg.host.auto_restore_on_boot {
+            self.triggered = true;
             return;
         }
         let Some(boot_ms) = current_boot_time_ms() else {
+            self.triggered = true;
             return;
         };
         let last_boot_ms = read_boot_recovery(&self.daemon_dir).map(|r| r.boot_ms);
         if !should_run_boot_recovery(boot_ms, last_boot_ms, self.prev_heartbeat_ms) {
+            self.triggered = true;
             return;
         }
 
+        if is_offline {
+            if !self.deferred_offline_logged {
+                self.deferred_offline_logged = true;
+                log("host: reboot detected; deferring boot auto-recovery until network is online");
+            }
+            return;
+        }
+
+        self.triggered = true;
         log(&format!(
             "host: reboot detected (boot_ms={boot_ms}); starting boot auto-recovery (limit={})",
             cfg.host.auto_restore_limit
@@ -1169,10 +1202,12 @@ impl BootRecovery {
         let state = self.state.clone();
         let daemon_dir = self.daemon_dir.clone();
         let stop = Arc::clone(&self.stop);
+        let just_finished = Arc::clone(&self.just_finished);
         let handle = std::thread::Builder::new()
             .name("cc-moss-boot-recovery".into())
             .spawn(move || {
                 run_boot_recovery(&state, &daemon_dir, &cfg, boot_ms, &stop);
+                just_finished.store(true, Ordering::Release);
             });
         match handle {
             Ok(h) => self.worker = Some(h),
@@ -1182,9 +1217,54 @@ impl BootRecovery {
         }
     }
 
+    /// Returns `true` once when a boot auto-recovery background pass has just completed.
+    pub fn take_just_finished(&self) -> bool {
+        self.just_finished.swap(false, Ordering::AcqRel)
+    }
+
+    /// Dedicated `NetworkRestore` hook invoked when connectivity recovers:
+    /// runs any deferred boot recovery and scans running `agy` tmux slots for
+    /// stale `Select login method` dialogs to restart them automatically when a
+    /// local AGY OAuth token is present.
+    pub fn on_network_recovered(&mut self, now: Instant, log: &impl Fn(&str)) {
+        if !self.triggered {
+            self.tick_with_network(now, false, log);
+        }
+        self.spawn_agy_login_heal(log);
+    }
+
+    /// Spawn the bounded background scan that heals login-blocked `agy` sessions.
+    pub fn spawn_agy_login_heal(&mut self, log: &impl Fn(&str)) {
+        if self.heal_worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.heal_worker.take() {
+                let _ = w.join();
+            }
+        }
+        if self.heal_worker.is_some() {
+            return;
+        }
+        let state = self.state.clone();
+        let daemon_dir = self.daemon_dir.clone();
+        let cfg_path = self.cfg_path.clone();
+        let stop = Arc::clone(&self.stop);
+        match std::thread::Builder::new()
+            .name("cc-moss-net-restore".into())
+            .spawn(move || {
+                heal_login_blocked_agy_sessions(&state, &daemon_dir, &cfg_path, &stop);
+            }) {
+            Ok(h) => self.heal_worker = Some(h),
+            Err(e) => log(&format!(
+                "host: failed to spawn network-restore agy heal thread: {e}"
+            )),
+        }
+    }
+
     pub fn join(&mut self) {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(heal) = self.heal_worker.take() {
+            let _ = heal.join();
         }
     }
 }
@@ -1254,7 +1334,8 @@ fn run_boot_recovery(
     );
 
     if cfg.slack.enabled && cfg.slack.owner_user_id.is_some() && attempted > 0 {
-        let notice = if failed == 0 {
+        let moss_blocked = moss_core::moss::read_blocked(state);
+        let mut notice = if failed == 0 {
             format!(
                 "Host Mac reboot recovery: restored {restored}/{attempted} interrupted session(s)."
             )
@@ -1263,11 +1344,164 @@ fn run_boot_recovery(
                 "Host Mac reboot recovery: restored {restored}/{attempted} interrupted session(s), {failed} failed."
             )
         };
+        if let Some(blocked) = moss_blocked {
+            if blocked.kind == moss_core::moss::reply::Dialog::Login.as_str() {
+                notice.push_str(
+                    " Moss is currently blocked on login authentication and needs attention.",
+                );
+            } else {
+                notice.push_str(&format!(
+                    " Moss currently needs attention (blocked: {}).",
+                    blocked.kind
+                ));
+            }
+        }
         let _ = write_private_atomically(
             &daemon_dir.join(PENDING_BOOT_NOTICE_FILE),
             format!("{notice}\n").as_bytes(),
         );
     }
+}
+
+/// Scan `Running` non-Moss `agy` tmux slots (up to `auto_restore_limit`): if any
+/// pane is stuck on a `Select login method` dialog while a local AGY OAuth token
+/// exists on disk, restart that slot cleanly via `cc-moss restart --yes --json --now`.
+fn heal_login_blocked_agy_sessions(
+    state: &Path,
+    daemon_dir: &Path,
+    cfg_path: &Path,
+    stop: &Arc<AtomicBool>,
+) {
+    if !install::has_local_agy_token() {
+        return;
+    }
+    let db = state.join("registry.db");
+    if !db.exists() {
+        return;
+    }
+    let Ok(registry) = Registry::open_read_only(&db) else {
+        return;
+    };
+    let Ok(slots) = registry.slots() else {
+        return;
+    };
+    let cfg = Config::load_from(cfg_path).unwrap_or_default();
+    let limit = cfg.host.auto_restore_limit.clamp(1, 32) as usize;
+    let moss_sock_suffix = format!("/{}", moss_core::moss::SOCKET);
+    let candidates: Vec<Slot> = slots
+        .into_iter()
+        .filter(|s| {
+            !s.is_moss()
+                && !s.is_archived()
+                && s.agent == "agy"
+                && s.backend == BackendKind::Tmux
+                && s.tmux.as_ref().is_some_and(|t| {
+                    t.socket != moss_core::moss::SOCKET && !t.socket.ends_with(&moss_sock_suffix)
+                })
+                && crate::reconcile::slot_effective_status(s) == Status::Running
+        })
+        .take(limit)
+        .collect();
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let exe = std::env::current_exe().ok();
+    let mut scanned: u32 = 0;
+    let mut healed: u32 = 0;
+    let mut failed: u32 = 0;
+
+    for slot in candidates {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(ref loc) = slot.tmux else {
+            continue;
+        };
+        scanned += 1;
+        let tmux = Tmux::with_timeout(
+            TmuxSocket::from_config(Some(&loc.socket)),
+            Duration::from_secs(2),
+        );
+        let Ok(screen) = tmux.capture_pane(
+            &loc.pane_id,
+            CaptureOptions {
+                escape_sequences: false,
+                start_line: Some(-40),
+            },
+        ) else {
+            continue;
+        };
+        if moss_core::moss::reply::blocking_dialog(&screen)
+            != Some(moss_core::moss::reply::Dialog::Login)
+        {
+            continue;
+        }
+        let Some(ref bin) = exe else {
+            failed += 1;
+            continue;
+        };
+        match restart_slot_via_cli(bin, &slot.slot_id, stop) {
+            Ok(()) => {
+                healed += 1;
+                log_daemon_line(
+                    daemon_dir,
+                    &format!(
+                        "network-restore: restarted login-blocked agy slot {}",
+                        slot.slot_id
+                    ),
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                log_daemon_line(
+                    daemon_dir,
+                    &format!(
+                        "network-restore: failed to restart login-blocked agy slot {}: {e}",
+                        slot.slot_id
+                    ),
+                );
+            }
+        }
+    }
+
+    if healed > 0 || failed > 0 {
+        log_daemon_line(
+            daemon_dir,
+            &format!("network-restore: healed {healed} login-blocked agy session(s)"),
+        );
+    }
+    DebugEvent::builder(DebugLevel::Info, "host", "network_restore")
+        .decision(if healed > 0 { "heal" } else { "noop" })
+        .data(serde_json::json!({
+            "scanned_agy_sessions": scanned,
+            "healed_agy_sessions": healed,
+            "failed_agy_sessions": failed,
+        }))
+        .emit();
+}
+
+fn restart_slot_via_cli(
+    exe: &Path,
+    slot_id: &str,
+    stop: &Arc<AtomicBool>,
+) -> std::result::Result<(), String> {
+    let out = run_with_timeout_and_stop(
+        Command::new(exe).args(["restart", "--yes", "--json", "--now", "--", slot_id]),
+        RESTORE_TIMEOUT,
+        stop,
+    )
+    .map_err(|e| format!("restart did not finish: {e:?}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("exit {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
 }
 
 /// Topological priority sort key for batch session auto-recovery:
@@ -2520,5 +2754,51 @@ AC Power:
             cooldown
         ));
         assert_eq!(state.consecutive_timeouts(), 2);
+    }
+
+    #[test]
+    fn boot_recovery_defers_while_offline_and_runs_once_online() {
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let daemon_dir = DaemonPaths::new(&state).dir;
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "[host]\nauto_restore_on_boot = true\n").unwrap();
+
+        // Use a prev_heartbeat strictly before any real OS boot time (epoch 1_000 ms).
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut br = BootRecovery::new(&state, cfg_path, Some(1_000), stop);
+        br.delay = Duration::ZERO;
+
+        let logs = Mutex::new(Vec::<String>::new());
+        let log_fn = |line: &str| logs.lock().unwrap().push(line.to_string());
+        let now = Instant::now();
+
+        // While offline: must NOT trigger and must NOT write last-boot-recovery.json.
+        br.tick_with_network(now, true, &log_fn);
+        assert!(!br.triggered);
+        assert!(read_boot_recovery(&daemon_dir).is_none());
+        assert_eq!(logs.lock().unwrap().len(), 1);
+        assert!(logs.lock().unwrap()[0]
+            .contains("deferring boot auto-recovery until network is online"));
+
+        // Repeated offline tick does not spam logs or trigger.
+        br.tick_with_network(now + Duration::from_secs(1), true, &log_fn);
+        assert!(!br.triggered);
+        assert_eq!(logs.lock().unwrap().len(), 1);
+        assert!(read_boot_recovery(&daemon_dir).is_none());
+
+        // Once online: triggers and persists last-boot-recovery.json.
+        br.tick_with_network(now + Duration::from_secs(2), false, &log_fn);
+        br.join();
+        assert!(br.triggered);
+        let rec = read_boot_recovery(&daemon_dir)
+            .expect("boot recovery record written once network came online");
+        assert_eq!(rec.attempted, 0);
+        assert!(br.take_just_finished());
+        assert!(!br.take_just_finished());
     }
 }

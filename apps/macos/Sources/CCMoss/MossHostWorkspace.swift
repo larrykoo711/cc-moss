@@ -20,11 +20,15 @@ struct MossHostWorkspace: View {
 
     private var card: MossHostCard {
         let counts = MossHostCard.sessionCounts(from: model.sessions)
+        // Reference `interactionFreezeReason` so the Host card re-evaluates right when
+        // the 5-second post-recovery settle cooldown expires.
+        _ = model.interactionFreezeReason
         return MossHostCard.make(
             status: status,
             liveSessions: counts.live,
             busySessions: counts.working + counts.waiting,
-            waitingSessions: counts.waiting
+            waitingSessions: counts.waiting,
+            networkStatus: model.networkStatus
         )
     }
 
@@ -141,16 +145,23 @@ private struct MossKubeHeroCard: View {
     }
 
     private var headerTint: Color {
+        if card.networkBanner?.phase == .recovering {
+            return Color.blue.opacity(scheme == .dark ? 0.10 : 0.05)
+        }
         switch card.tone {
-        case .warn: Theme.amber.opacity(scheme == .dark ? 0.08 : 0.06)
-        case .error: Theme.red.opacity(scheme == .dark ? 0.09 : 0.06)
-        default: .clear
+        case .warn: return Theme.amber.opacity(scheme == .dark ? 0.08 : 0.06)
+        case .error: return Theme.red.opacity(scheme == .dark ? 0.09 : 0.06)
+        default: return .clear
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if let banner = card.networkBanner {
+                Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
+                MossNetworkStatusStrip(banner: banner)
+            }
             Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
             metricsStrip
         }
@@ -292,6 +303,126 @@ private struct MossKubeHeroCard: View {
         case .busy: Theme.brand
         case .ok, .off: .primary
         }
+    }
+}
+
+/// Subtle, HIG-native status row rendered inside `MossKubeHeroCard` (and reused in
+/// `MossPage` for Steward mode) whenever the daemon is offline-hibernating or recovering.
+struct MossNetworkStatusStrip: View {
+    let banner: MossHostCard.NetworkBanner
+    var rounded = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var accentInk: Color {
+        switch banner.phase {
+        case .recovering:
+            return scheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1.0) : Color(red: 0.09, green: 0.38, blue: 0.78)
+        case .offlineHibernating, .online:
+            return Theme.amberText(scheme)
+        }
+    }
+
+    private var stripFill: Color {
+        switch banner.phase {
+        case .recovering:
+            return Color.blue.opacity(scheme == .dark ? 0.14 : 0.07)
+        case .offlineHibernating, .online:
+            return Theme.amber.opacity(scheme == .dark ? 0.14 : 0.09)
+        }
+    }
+
+    private var stripBorder: Color {
+        switch banner.phase {
+        case .recovering:
+            return Color.blue.opacity(scheme == .dark ? 0.28 : 0.20)
+        case .offlineHibernating, .online:
+            return Theme.amber.opacity(scheme == .dark ? 0.28 : 0.24)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: banner.icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(accentInk)
+                .accessibilityHidden(true)
+            Text(banner.message)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(accentInk)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, rounded ? 11 : 14)
+        .padding(.vertical, rounded ? 7.5 : 8)
+        .background {
+            if rounded {
+                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(stripFill)
+            } else {
+                stripFill
+            }
+        }
+        .overlay {
+            if rounded {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(stripBorder, lineWidth: 1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Compact, HIG-native status capsule shown in panel headers while offline-hibernating,
+/// recovering, or completing the 5-second post-recovery settle window.
+struct NetworkStatusCapsule: View {
+    let reason: NetworkFreezeReason
+    @Environment(\.colorScheme) private var scheme
+
+    private var accentInk: Color {
+        switch reason {
+        case .offlineHibernating:
+            return Theme.amberText(scheme)
+        case .recovering, .postRecoveryCooldown:
+            return scheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1.0) : Color(red: 0.09, green: 0.38, blue: 0.78)
+        }
+    }
+
+    private var capsuleFill: Color {
+        switch reason {
+        case .offlineHibernating:
+            return Theme.amber.opacity(scheme == .dark ? 0.16 : 0.11)
+        case .recovering, .postRecoveryCooldown:
+            return Color.blue.opacity(scheme == .dark ? 0.16 : 0.09)
+        }
+    }
+
+    private var capsuleBorder: Color {
+        switch reason {
+        case .offlineHibernating:
+            return Theme.amber.opacity(scheme == .dark ? 0.30 : 0.25)
+        case .recovering, .postRecoveryCooldown:
+            return Color.blue.opacity(scheme == .dark ? 0.30 : 0.22)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: reason.icon)
+                .font(.system(size: 9.5, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(reason.capsuleLabel())
+                .font(.system(size: 10.5, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(accentInk)
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(capsuleFill))
+        .overlay(Capsule().strokeBorder(capsuleBorder, lineWidth: 0.75))
+        .fixedSize()
+        .help(reason.hint())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(reason.hint())
     }
 }
 

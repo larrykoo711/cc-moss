@@ -34,6 +34,9 @@ pub const TAIL_CHARS: usize = 12;
 /// How long a paste has to show up.
 pub const SETTLE: Duration = Duration::from_millis(300);
 
+/// How long to wait after pressing Enter before verifying that the input box cleared.
+const ENTER_SETTLE: Duration = Duration::from_millis(120);
+
 /// One message waiting for Moss: `<inbox>/<id>.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -833,7 +836,8 @@ pub fn type_exactly(pane: &mut dyn Pane, text: &str) -> Typed {
             "the input held something else; nothing was sent".into(),
         );
     }
-    enter(pane, 1)
+    let tail = tail(text);
+    enter(pane, 1, Some(&tail))
 }
 
 /// `text` without control characters (escape sequences, bells), keeping
@@ -842,6 +846,23 @@ pub fn printable(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
         .collect()
+}
+
+fn scrollback_tail_count(screen: &str, tail: &str) -> usize {
+    if tail.is_empty() {
+        return 0;
+    }
+    let plain_screen = plain(screen);
+    let lines: Vec<String> = plain_screen.lines().map(String::from).collect();
+    let Some(top) = input_box_top(&lines) else {
+        return 0;
+    };
+    let scrollback = squeeze(&lines[..top].join("\n"));
+    scrollback.matches(tail).count()
+}
+
+fn already_submitted(screen: &str, tail: &str, pre_scrollback_hits: usize) -> bool {
+    super::reply::working(screen) || scrollback_tail_count(screen, tail) > pre_scrollback_hits
 }
 
 /// Paste `text` and submit it: paste, look; paste again, look; Esc, paste,
@@ -854,12 +875,23 @@ pub fn type_in(pane: &mut dyn Pane, text: &str) -> Typed {
     if tail.is_empty() {
         return Typed::Failed("the message is empty".into());
     }
+    let pre_scrollback_hits = pane
+        .screen()
+        .ok()
+        .map_or(0, |s| scrollback_tail_count(&s, &tail));
     let error = 'tries: {
         for attempt in 1..=3u32 {
             if attempt > 1 {
-                // Not seen, but landed all the same: no second copy.
-                if pane.screen().is_ok_and(|s| input_has_text(&s)) {
-                    return enter(pane, attempt - 1);
+                if let Ok(s) = pane.screen() {
+                    if already_submitted(&s, &tail, pre_scrollback_hits) {
+                        return Typed::Sent {
+                            pastes: attempt - 1,
+                        };
+                    }
+                    // Not seen, but landed all the same: no second copy.
+                    if input_has_text(&s) {
+                        return enter(pane, attempt - 1, Some(&tail));
+                    }
                 }
             }
             if attempt == 3 {
@@ -871,8 +903,13 @@ pub fn type_in(pane: &mut dyn Pane, text: &str) -> Typed {
                 break 'tries format!("tmux: {e}");
             }
             pane.wait(SETTLE);
-            if pane.screen().is_ok_and(|s| shows(&s, &tail)) {
-                return enter(pane, attempt);
+            if let Ok(s) = pane.screen() {
+                if shows(&s, &tail) {
+                    return enter(pane, attempt, Some(&tail));
+                }
+                if already_submitted(&s, &tail, pre_scrollback_hits) {
+                    return Typed::Sent { pastes: attempt };
+                }
             }
         }
         "the message did not show up in Moss's input after three pastes".to_string()
@@ -880,11 +917,23 @@ pub fn type_in(pane: &mut dyn Pane, text: &str) -> Typed {
     clear_after_failure(pane, error)
 }
 
-fn enter(pane: &mut dyn Pane, pastes: u32) -> Typed {
-    match pane.key("Enter") {
-        Ok(()) => Typed::Sent { pastes },
-        Err(e) => clear_after_failure(pane, format!("tmux: {e}")),
+fn enter(pane: &mut dyn Pane, pastes: u32, tail: Option<&str>) -> Typed {
+    if let Err(e) = pane.key("Enter") {
+        return clear_after_failure(pane, format!("tmux: {e}"));
     }
+    if let Some(tail) = tail {
+        pane.wait(ENTER_SETTLE);
+        if pane
+            .screen()
+            .is_ok_and(|s| input_has_text(&s) && shows(&s, tail))
+        {
+            if let Err(e) = pane.key("Enter") {
+                return clear_after_failure(pane, format!("tmux: {e}"));
+            }
+            pane.wait(ENTER_SETTLE);
+        }
+    }
+    Typed::Sent { pastes }
 }
 
 fn clear_after_failure(pane: &mut dyn Pane, error: String) -> Typed {
@@ -1223,6 +1272,12 @@ pub(crate) mod fake {
         pub rows: Option<usize>,
         /// Whether a terminal is attached to Moss's tmux (`None`: unknown).
         pub attached: Option<bool>,
+        /// The next this many Enter keys are swallowed (input remains unsubmitted).
+        pub swallow_enter: u32,
+        /// Simulate a TUI that immediately auto-submits pasted text into scrollback/working.
+        pub auto_submit_working: bool,
+        /// Simulate a TUI that immediately auto-submits pasted text into scrollback above an empty prompt.
+        pub auto_submit_scrollback: bool,
     }
 
     impl FakePane {
@@ -1260,6 +1315,17 @@ pub(crate) mod fake {
                 self.swallow -= 1;
                 return Ok(());
             }
+            if self.auto_submit_working {
+                self.submitted.push(text.to_string());
+                self.history
+                    .push_str(&format!("> {text}\n✢ Working… (esc to interrupt)\n"));
+                return Ok(());
+            }
+            if self.auto_submit_scrollback {
+                self.submitted.push(text.to_string());
+                self.history.push_str(&format!("> {text}\n"));
+                return Ok(());
+            }
             self.input.push_str(text);
             if self.blind > 0 {
                 self.blind -= 1;
@@ -1292,6 +1358,10 @@ pub(crate) mod fake {
             self.calls.push(format!("key {key}"));
             match key {
                 "Enter" => {
+                    if self.swallow_enter > 0 {
+                        self.swallow_enter -= 1;
+                        return Ok(());
+                    }
                     let typed = std::mem::take(&mut self.input);
                     if let Some((_, panel)) = self.panels.iter().find(|(c, _)| *c == typed) {
                         self.showing = Some(panel.clone());
@@ -2252,5 +2322,66 @@ mod tests {
         .unwrap();
         assert!(!legacy.route_owner_dm);
         assert_eq!(legacy.approved_step_up_digest, None);
+    }
+
+    #[test]
+    fn type_in_retries_enter_once_when_first_enter_is_swallowed_without_repasting() {
+        let mut pane = FakePane {
+            swallow_enter: 1,
+            ..FakePane::default()
+        };
+        assert_eq!(
+            type_in(&mut pane, "ship release 51"),
+            Typed::Sent { pastes: 1 }
+        );
+        assert_eq!(
+            pane.calls,
+            ["paste ship release 51", "key Enter", "key Enter"]
+        );
+        assert_eq!(pane.submitted, ["ship release 51"]);
+    }
+
+    #[test]
+    fn type_in_does_not_repaste_when_screen_already_submitted() {
+        let mut working_pane = FakePane {
+            auto_submit_working: true,
+            ..FakePane::default()
+        };
+        assert_eq!(
+            type_in(&mut working_pane, "line 1\nline 2"),
+            Typed::Sent { pastes: 1 }
+        );
+        assert_eq!(working_pane.calls, ["paste line 1\nline 2"]);
+        assert_eq!(working_pane.submitted, ["line 1\nline 2"]);
+
+        let mut scrollback_pane = FakePane {
+            auto_submit_scrollback: true,
+            ..FakePane::default()
+        };
+        assert_eq!(
+            type_in(&mut scrollback_pane, "check status now"),
+            Typed::Sent { pastes: 1 }
+        );
+        assert_eq!(scrollback_pane.calls, ["paste check status now"]);
+        assert_eq!(scrollback_pane.submitted, ["check status now"]);
+
+        // Historical scrollback with the same text must not mask a truly swallowed paste.
+        let mut hist_pane = FakePane {
+            history: "> check status now\n".into(),
+            swallow: 1,
+            ..FakePane::default()
+        };
+        assert_eq!(
+            type_in(&mut hist_pane, "check status now"),
+            Typed::Sent { pastes: 2 }
+        );
+        assert_eq!(
+            hist_pane.calls,
+            [
+                "paste check status now",
+                "paste check status now",
+                "key Enter"
+            ]
+        );
     }
 }

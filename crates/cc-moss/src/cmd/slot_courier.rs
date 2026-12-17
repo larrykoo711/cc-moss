@@ -2,6 +2,10 @@
 //! `CompactWatchdog` for detecting hung `/compact` turns (>90s).
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -215,9 +219,87 @@ fn screen_confirms_paste(screen: &str, payload: &str) -> bool {
     squeezed.contains(&tail) || squeezed.contains("[Pastedtext")
 }
 
-/// Attempt to deliver a single [`SlotMessage`] into `slot` using `ops` (assuming
-/// the 4 safety gates already passed). Persists status transitions atomically.
-fn deliver_one_message(
+/// Detect whether a paste has already been submitted by the target TUI (e.g.
+/// the agent is already working on the turn, or the message's unique envelope
+/// tag already appears in non-input scrollback above the input box).
+fn screen_shows_already_submitted(screen: &str, msg: &SlotMessage, payload: &str) -> bool {
+    if moss_reply::working(screen) {
+        return true;
+    }
+    let tag = slot_inbox::envelope_tag(msg);
+    if !payload.starts_with(&tag) {
+        return false;
+    }
+    let plain = moss_inbox::plain(screen);
+    let lines: Vec<String> = plain.lines().map(String::from).collect();
+    let Some(top) = moss_inbox::input_box_top(&lines) else {
+        return false;
+    };
+    let scrollback = lines[..top].join("\n");
+    moss_inbox::squeeze(&scrollback).contains(&moss_inbox::squeeze(&tag))
+}
+
+/// RAII guard releasing the per-slot non-blocking delivery `flock` on drop.
+struct DeliverLockGuard {
+    file: File,
+}
+
+impl Drop for DeliverLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` holds an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Try to acquire the non-blocking per-slot delivery lock
+/// (`<state>/inboxes/<slot_id>/.deliver.lock`).
+///
+/// Returns `Ok(None)` when another process (e.g. CLI fast-path vs daemon tick)
+/// is already delivering to this slot so the second caller can cleanly defer
+/// instead of colliding on the tmux pane.
+fn try_acquire_deliver_lock(state_dir: &Path, slot_id: &str) -> Result<Option<DeliverLockGuard>> {
+    let lock_path = slot_inbox::deliver_lock_path(state_dir, slot_id)?;
+    ensure_private_dir(&slot_inbox::inbox_root(state_dir))?;
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is a valid open file descriptor for the duration of this call.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(DeliverLockGuard { file }));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+}
+
+/// Attempt to deliver a single already-claimed [`SlotMessage`] into `slot` using
+/// `ops` (assuming the per-slot delivery lock is held, the 4 safety gates already
+/// passed, and `msg` was atomically claimed via `slot_inbox::claim_*`).
+/// Persists terminal/retry status transitions atomically.
+fn deliver_claimed_message(
     state_dir: &Path,
     slot: &Slot,
     msg: &mut SlotMessage,
@@ -225,9 +307,6 @@ fn deliver_one_message(
     ops: &dyn SlotPaneOps,
 ) -> Result<bool> {
     let payload = payload_for_delivery(msg);
-    msg.status = SlotMessageStatus::Delivering;
-    msg.attempts = msg.attempts.saturating_add(1);
-    slot_inbox::update_message(state_dir, msg)?;
 
     let started = std::time::Instant::now();
     let attempt_res = (|| -> Result<()> {
@@ -235,30 +314,65 @@ fn deliver_one_message(
         let settle = if payload.contains('\n')
             || (slot.agent == "agy" && payload.trim_start().starts_with('/'))
         {
-            Duration::from_millis(150)
+            Duration::from_millis(180)
         } else {
             Duration::from_millis(75)
         };
         ops.sleep(settle);
 
-        // Brief readback confirmation so we do not hit Enter on a dropped paste.
+        // Brief readback confirmation so we do not hit Enter on a dropped paste,
+        // while recognizing pastes that already submitted so we never retry-paste duplicates.
         let mut confirmed = false;
+        let mut already_submitted = false;
         if let Ok(screen) = ops.capture_screen(slot) {
-            if screen_confirms_paste(&screen, &payload) {
+            if screen_shows_already_submitted(&screen, msg, &payload) {
+                already_submitted = true;
+            } else if screen_confirms_paste(&screen, &payload) {
                 confirmed = true;
             } else {
-                ops.sleep(Duration::from_millis(180));
+                ops.sleep(Duration::from_millis(220));
                 if let Ok(screen2) = ops.capture_screen(slot) {
-                    confirmed = screen_confirms_paste(&screen2, &payload);
+                    if screen_shows_already_submitted(&screen2, msg, &payload) {
+                        already_submitted = true;
+                    } else if screen_confirms_paste(&screen2, &payload) {
+                        confirmed = true;
+                    }
                 }
             }
         }
+
+        if already_submitted {
+            if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Info,
+                    "courier",
+                    "paste_already_submitted",
+                )
+                .trace_id(msg.id.clone())
+                .slot_id(slot.slot_id.clone())
+                .decision("deliver")
+                .emit();
+            }
+            return Ok(());
+        }
+
         if !confirmed {
             bail!("paste_readback_unconfirmed");
         }
 
         ops.send_key(slot, "Enter")?;
-        ops.sleep(Duration::from_millis(60));
+        ops.sleep(Duration::from_millis(120));
+        // Post-Enter verification: if the TUI swallowed Enter while settling and
+        // our pasted payload is still sitting in the input box, send ONE retry Enter
+        // without ever re-pasting the text.
+        if let Ok(after_enter) = ops.capture_screen(slot) {
+            if moss_inbox::input_has_text(&after_enter)
+                && screen_confirms_paste(&after_enter, &payload)
+            {
+                ops.send_key(slot, "Enter")?;
+                ops.sleep(Duration::from_millis(120));
+            }
+        }
         Ok(())
     })();
 
@@ -266,6 +380,7 @@ fn deliver_one_message(
         Ok(()) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             msg.status = SlotMessageStatus::Delivered;
+            msg.delivering_since_ms = None;
             msg.delivered_at_ms = Some(now_ms);
             msg.last_error = None;
             slot_inbox::update_message(state_dir, msg)?;
@@ -286,6 +401,7 @@ fn deliver_one_message(
         Err(err) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let reason = err.to_string();
+            msg.delivering_since_ms = None;
             if msg.attempts >= MAX_ATTEMPTS {
                 msg.status = SlotMessageStatus::Failed;
                 moss_core::debug::DebugEvent::builder(
@@ -329,6 +445,25 @@ pub fn try_deliver_one_with_ops(
     now_ms: i64,
     ops: &dyn SlotPaneOps,
 ) -> Result<SlotMessage> {
+    let Some(_deliver_guard) = try_acquire_deliver_lock(state_dir, &slot.slot_id)? else {
+        if moss_core::debug::should_record(moss_core::debug::DebugLevel::Debug, "courier") {
+            moss_core::debug::DebugEvent::builder(
+                moss_core::debug::DebugLevel::Debug,
+                "courier",
+                "gate_deferred",
+            )
+            .trace_id(msg_id.to_string())
+            .slot_id(slot.slot_id.clone())
+            .decision("defer")
+            .reason("delivery_in_progress")
+            .emit();
+        }
+        let Some(msg) = slot_inbox::get_message(state_dir, msg_id)? else {
+            bail!("message `{msg_id}` not found");
+        };
+        return Ok(msg);
+    };
+
     let Some(mut msg) = slot_inbox::get_message(state_dir, msg_id)? else {
         bail!("message `{msg_id}` not found");
     };
@@ -338,14 +473,20 @@ pub fn try_deliver_one_with_ops(
     match evaluate_gates(slot, ops) {
         GateVerdict::FailTargetClosed(reason) => {
             msg.status = SlotMessageStatus::Failed;
+            msg.delivering_since_ms = None;
             msg.last_error = Some(reason.to_string());
             slot_inbox::update_message(state_dir, &msg)?;
             Ok(msg)
         }
         GateVerdict::Defer(_) => Ok(msg),
         GateVerdict::Ready => {
-            let _ = deliver_one_message(state_dir, slot, &mut msg, now_ms, ops)?;
-            Ok(msg)
+            let Some(mut claimed) =
+                slot_inbox::claim_message_for_delivery(state_dir, &slot.slot_id, msg_id, now_ms)?
+            else {
+                return Ok(slot_inbox::get_message(state_dir, msg_id)?.unwrap_or(msg));
+            };
+            let _ = deliver_claimed_message(state_dir, slot, &mut claimed, now_ms, ops)?;
+            Ok(claimed)
         }
     }
 }
@@ -419,12 +560,39 @@ impl SlotCourier {
                 // Slot no longer exists in registry -> fail all queued messages immediately.
                 for mut m in pending_msgs {
                     m.status = SlotMessageStatus::Failed;
+                    m.delivering_since_ms = None;
                     m.last_error = Some("target_closed".to_string());
                     if slot_inbox::update_message(&self.state_dir, &m).is_ok() {
                         report.failed += 1;
                     }
                 }
                 continue;
+            };
+
+            let _deliver_guard = match try_acquire_deliver_lock(&self.state_dir, &slot_id) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    report.deferred += 1;
+                    if moss_core::debug::should_record(
+                        moss_core::debug::DebugLevel::Debug,
+                        "courier",
+                    ) {
+                        moss_core::debug::DebugEvent::builder(
+                            moss_core::debug::DebugLevel::Debug,
+                            "courier",
+                            "gate_deferred",
+                        )
+                        .slot_id(slot_id.clone())
+                        .decision("defer")
+                        .reason("delivery_in_progress")
+                        .emit();
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    report.deferred += 1;
+                    continue;
+                }
             };
 
             let normal_paused = self
@@ -436,6 +604,7 @@ impl SlotCourier {
                 GateVerdict::FailTargetClosed(reason) => {
                     for mut m in pending_msgs {
                         m.status = SlotMessageStatus::Failed;
+                        m.delivering_since_ms = None;
                         m.last_error = Some(reason.to_string());
                         if slot_inbox::update_message(&self.state_dir, &m).is_ok() {
                             report.failed += 1;
@@ -477,16 +646,18 @@ impl SlotCourier {
                 GateVerdict::Ready => {}
             }
 
-            // Pick strictly 1 eligible message (already sorted Urgent first, FIFO within tier).
-            let Some(mut candidate) = pending_msgs.into_iter().find(|m| {
-                m.next_attempt_at_ms <= now_ms
-                    && (!normal_paused || m.priority == SlotMessagePriority::Urgent)
-            }) else {
+            // Atomically claim strictly 1 eligible message (sorted Urgent first, FIFO within tier).
+            let Ok(Some(mut candidate)) = slot_inbox::claim_next_deliverable(
+                &self.state_dir,
+                &slot_id,
+                now_ms,
+                normal_paused,
+            ) else {
                 report.deferred += 1;
                 continue;
             };
 
-            match deliver_one_message(&self.state_dir, slot, &mut candidate, now_ms, ops) {
+            match deliver_claimed_message(&self.state_dir, slot, &mut candidate, now_ms, ops) {
                 Ok(true) => {
                     report.delivered += 1;
                     log(&format!(
@@ -793,6 +964,9 @@ mod tests {
         sent_texts: RefCell<Vec<String>>,
         sent_keys: RefCell<Vec<String>>,
         echo_on_send: bool,
+        swallow_enter: RefCell<u32>,
+        auto_submit_working: bool,
+        auto_submit_scrollback: bool,
     }
 
     impl FakeOps {
@@ -803,6 +977,9 @@ mod tests {
                 sent_texts: RefCell::new(Vec::new()),
                 sent_keys: RefCell::new(Vec::new()),
                 echo_on_send: true,
+                swallow_enter: RefCell::new(0),
+                auto_submit_working: false,
+                auto_submit_scrollback: false,
             }
         }
     }
@@ -814,7 +991,13 @@ mod tests {
 
         fn send_text(&self, _slot: &Slot, _state_dir: &Path, text: &str) -> Result<()> {
             self.sent_texts.borrow_mut().push(text.to_string());
-            if self.echo_on_send {
+            if self.auto_submit_working {
+                *self.screen.borrow_mut() = format!(
+                    "> {text}\n✢ Working… (esc to interrupt)\n──────────\n❯ \n──────────\n"
+                );
+            } else if self.auto_submit_scrollback {
+                *self.screen.borrow_mut() = format!("> {text}\n──────────\n❯ \n──────────\n");
+            } else if self.echo_on_send {
                 *self.screen.borrow_mut() = format!("──────────\n❯ {text}\n──────────\n");
             }
             Ok(())
@@ -822,6 +1005,14 @@ mod tests {
 
         fn send_key(&self, _slot: &Slot, key: &str) -> Result<()> {
             self.sent_keys.borrow_mut().push(key.to_string());
+            if key == "Enter" {
+                let mut sw = self.swallow_enter.borrow_mut();
+                if *sw > 0 {
+                    *sw -= 1;
+                } else {
+                    *self.screen.borrow_mut() = "──────────\n❯ \n──────────\n".to_string();
+                }
+            }
             Ok(())
         }
 
@@ -1022,5 +1213,144 @@ mod tests {
         assert_eq!(alerts[0].routed_to, "moss");
         let moss_waiting = moss_inbox::waiting(&moss_core::moss::home_dir(tmp.path()));
         assert_eq!(moss_waiting.len(), 1);
+    }
+
+    #[test]
+    fn deliver_lock_defers_concurrent_tick_and_fast_path_without_double_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let msg = slot_inbox::enqueue(
+            tmp.path(),
+            SlotMessage::new(
+                "worker-lock",
+                Some("leader-a".into()),
+                "leader-a",
+                SenderRelation::Superior,
+                SlotMessageKind::Chat,
+                SlotMessagePriority::Normal,
+                "single delivery only",
+            ),
+        )
+        .unwrap();
+
+        let now = moss_core::slot::now_ms();
+        let slot = make_slot("worker-lock", Status::Running, false, None);
+        let slots = vec![slot.clone()];
+        let ops = FakeOps::idle();
+        let mut courier = SlotCourier::new(tmp.path().to_path_buf());
+
+        // Hold the per-slot delivery lock (simulating another process mid-delivery).
+        let guard = try_acquire_deliver_lock(tmp.path(), "worker-lock")
+            .unwrap()
+            .expect("first lock acquisition succeeds");
+
+        let report = courier.tick_with_ops(&slots, now + 10, &ops, &|_| {});
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(ops.sent_texts.borrow().is_empty());
+
+        let fast = try_deliver_one_with_ops(tmp.path(), &slot, &msg.id, now + 10, &ops).unwrap();
+        assert_eq!(fast.status, SlotMessageStatus::Queued);
+        assert!(ops.sent_texts.borrow().is_empty());
+
+        // Release lock: fast-path delivers once; subsequent tick sees Delivered and sends nothing.
+        drop(guard);
+        let delivered =
+            try_deliver_one_with_ops(tmp.path(), &slot, &msg.id, now + 20, &ops).unwrap();
+        assert_eq!(delivered.status, SlotMessageStatus::Delivered);
+        assert_eq!(delivered.delivering_since_ms, None);
+        assert_eq!(delivered.attempts, 1);
+        assert_eq!(ops.sent_texts.borrow().len(), 1);
+
+        let r2 = courier.tick_with_ops(&slots, now + 50, &ops, &|_| {});
+        assert_eq!(r2.delivered, 0);
+        assert_eq!(ops.sent_texts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn swallowed_enter_retries_enter_once_without_repasting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let msg = slot_inbox::enqueue(
+            tmp.path(),
+            SlotMessage::new(
+                "worker-enter",
+                Some("leader-a".into()),
+                "leader-a",
+                SenderRelation::Superior,
+                SlotMessageKind::Chat,
+                SlotMessagePriority::Normal,
+                "line one\nline two",
+            ),
+        )
+        .unwrap();
+
+        let now = moss_core::slot::now_ms();
+        let slot = make_slot("worker-enter", Status::Running, false, None);
+        let ops = FakeOps::idle();
+        *ops.swallow_enter.borrow_mut() = 1;
+
+        let delivered =
+            try_deliver_one_with_ops(tmp.path(), &slot, &msg.id, now + 10, &ops).unwrap();
+        assert_eq!(delivered.status, SlotMessageStatus::Delivered);
+        assert_eq!(ops.sent_texts.borrow().len(), 1);
+        assert_eq!(ops.sent_keys.borrow().as_slice(), &["Enter", "Enter"]);
+    }
+
+    #[test]
+    fn already_submitted_paste_marks_delivered_without_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = moss_core::slot::now_ms();
+
+        // Case 1: screen shows `working` right after paste -> Delivered, no Enter, no retry.
+        let m_work = slot_inbox::enqueue(
+            tmp.path(),
+            SlotMessage::new(
+                "worker-work",
+                Some("leader-a".into()),
+                "leader-a",
+                SenderRelation::Superior,
+                SlotMessageKind::Chat,
+                SlotMessagePriority::Normal,
+                "first\nsecond",
+            ),
+        )
+        .unwrap();
+        let slot_work = make_slot("worker-work", Status::Running, false, None);
+        let mut ops_work = FakeOps::idle();
+        ops_work.auto_submit_working = true;
+        let res_work =
+            try_deliver_one_with_ops(tmp.path(), &slot_work, &m_work.id, now + 10, &ops_work)
+                .unwrap();
+        assert_eq!(res_work.status, SlotMessageStatus::Delivered);
+        assert_eq!(ops_work.sent_texts.borrow().len(), 1);
+        assert!(ops_work.sent_keys.borrow().is_empty());
+
+        // Case 2: non-input scrollback shows envelope tag above empty prompt -> Delivered, no retry.
+        let m_scroll = slot_inbox::enqueue(
+            tmp.path(),
+            SlotMessage::new(
+                "worker-scroll",
+                Some("leader-a".into()),
+                "leader-a",
+                SenderRelation::Superior,
+                SlotMessageKind::Chat,
+                SlotMessagePriority::Normal,
+                "alpha\nbeta",
+            ),
+        )
+        .unwrap();
+        let slot_scroll = make_slot("worker-scroll", Status::Running, false, None);
+        let mut ops_scroll = FakeOps::idle();
+        ops_scroll.auto_submit_scrollback = true;
+        let res_scroll = try_deliver_one_with_ops(
+            tmp.path(),
+            &slot_scroll,
+            &m_scroll.id,
+            moss_core::slot::now_ms() + 10,
+            &ops_scroll,
+        )
+        .unwrap();
+        assert_eq!(res_scroll.status, SlotMessageStatus::Delivered);
+        assert_eq!(ops_scroll.sent_texts.borrow().len(), 1);
+        assert!(ops_scroll.sent_keys.borrow().is_empty());
     }
 }

@@ -135,6 +135,54 @@ public struct MossHostCard: Equatable, Sendable {
         }
     }
 
+    /// Concise, non-intrusive status strip shown when the daemon is offline-hibernating or recovering.
+    public struct NetworkBanner: Equatable, Sendable {
+        public let phase: NetworkPhase
+        public let icon: String
+        public let message: String
+        public let tone: Tone
+
+        public init(phase: NetworkPhase, icon: String, message: String, tone: Tone) {
+            self.phase = phase
+            self.icon = icon
+            self.message = message
+            self.tone = tone
+        }
+
+        public static func from(_ status: NetworkStatus, now: Date = Date(), lang: Lang = L.lang) -> NetworkBanner? {
+            switch status.phase {
+            case .offlineHibernating:
+                guard let message = status.statusText(lang: lang) else { return nil }
+                return NetworkBanner(phase: .offlineHibernating, icon: "wifi.slash", message: message, tone: .warn)
+            case .recovering:
+                guard let message = status.statusText(lang: lang) else { return nil }
+                return NetworkBanner(phase: .recovering, icon: "arrow.triangle.2.circlepath", message: message, tone: .busy)
+            case .online:
+                guard let reason = status.freezeReason(now: now) else { return nil }
+                return from(reason, lang: lang)
+            }
+        }
+
+        public static func from(_ reason: NetworkFreezeReason, lang: Lang = L.lang) -> NetworkBanner {
+            switch reason {
+            case .offlineHibernating:
+                return NetworkBanner(
+                    phase: .offlineHibernating,
+                    icon: reason.icon,
+                    message: reason.hint(lang: lang),
+                    tone: .warn
+                )
+            case .recovering, .postRecoveryCooldown:
+                return NetworkBanner(
+                    phase: .recovering,
+                    icon: reason.icon,
+                    message: reason.hint(lang: lang),
+                    tone: .busy
+                )
+            }
+        }
+    }
+
     public let title: String
     public let botAvatarPath: String?
     public let tone: Tone
@@ -142,6 +190,7 @@ public struct MossHostCard: Equatable, Sendable {
     public let headline: String
     public let detail: String
     public let uptime: String?
+    public let networkBanner: NetworkBanner?
     public let metrics: [Metric]
     public let sessionGauge: SessionGauge
     public let rhythm: Rhythm?
@@ -153,6 +202,7 @@ public struct MossHostCard: Equatable, Sendable {
         liveSessions: Int,
         busySessions: Int,
         waitingSessions: Int = 0,
+        networkStatus: NetworkStatus = .online,
         now: Date = L.clock(),
         lang: Lang = L.lang
     ) -> MossHostCard {
@@ -168,7 +218,32 @@ public struct MossHostCard: Equatable, Sendable {
               "已运行 \(DaemonStatus.span(from: $0, to: now, lang: lang))")
         } : nil
 
+        let networkBanner = NetworkBanner.from(networkStatus, now: now, lang: lang)
+
         let (tone, breathing, headline, detail): (Tone, Bool, String, String) = {
+            // When the daemon detected a network outage and is hibernating or recovering,
+            // replace outage-induced offline / login-blocked / Slack-disconnected alerts
+            // with calm hibernation copy instead of falsely blaming login or backend errors.
+            if status.enabled,
+               let netHeadline = networkStatus.shortHeadline(lang: lang),
+               let netDetail = networkStatus.statusText(lang: lang) {
+                let outageInducedState: Bool = switch status.activity {
+                case .offline:
+                    status.daemonRunning
+                case .blocked:
+                    status.blocked?.kind == .login
+                case .idle:
+                    kube.map { $0.slackEnabled && !$0.slackConnected && !$0.slackKeychainLocked } ?? false
+                default:
+                    false
+                }
+                if outageInducedState {
+                    let netTone: Tone = networkStatus.phase == .recovering ? .busy : .warn
+                    let netBreathing = networkStatus.phase == .recovering
+                    return (netTone, netBreathing, netHeadline, netDetail)
+                }
+            }
+
             switch status.activity {
             case .off:
                 return (.off, false,
@@ -278,7 +353,13 @@ public struct MossHostCard: Equatable, Sendable {
         ]
 
         let rhythm = buildRhythm(kube: kube, now: now, lang: lang)
-        let signals = buildSignals(status: status, kube: kube, liveSessions: liveSessions, lang: lang)
+        let signals = buildSignals(
+            status: status,
+            kube: kube,
+            liveSessions: liveSessions,
+            networkStatus: networkStatus,
+            lang: lang
+        )
 
         let guide: Guide = if status.running {
             Guide(
@@ -306,6 +387,7 @@ public struct MossHostCard: Equatable, Sendable {
             headline: headline,
             detail: detail,
             uptime: uptime,
+            networkBanner: networkBanner,
             metrics: metrics,
             sessionGauge: sessionGauge,
             rhythm: rhythm,
@@ -335,7 +417,13 @@ public struct MossHostCard: Equatable, Sendable {
         return Rhythm(hours: hours, currentHour: currentHour, totalEvents: total, peakEvents: peak, summary: summary)
     }
 
-    private static func buildSignals(status: MossStatus, kube: MossKubeStatus?, liveSessions: Int, lang: Lang) -> [Signal] {
+    private static func buildSignals(
+        status: MossStatus,
+        kube: MossKubeStatus?,
+        liveSessions: Int,
+        networkStatus: NetworkStatus,
+        lang: Lang
+    ) -> [Signal] {
         let t = { (en: String, zh: String) in lang == .zh ? zh : en }
         guard let k = kube else {
             return [
@@ -383,6 +471,18 @@ public struct MossHostCard: Equatable, Sendable {
                               primary: t("Keychain locked", "钥匙串已锁"),
                               summary: t("Unlock macOS Keychain", "解锁系统钥匙串以恢复"),
                               trailing: t("Locked", "需解锁"), tone: .error)
+            }
+            if networkStatus.phase == .offlineHibernating {
+                return Signal(id: "slack", icon: icon, name: t("Slack", "Slack 通道"),
+                              primary: k.slackWorkspace ?? t("Hibernating", "已休眠"),
+                              summary: t("Paused while offline", "离线休眠待命中"),
+                              trailing: t("Standby", "休眠"), tone: .warn)
+            }
+            if networkStatus.phase == .recovering {
+                return Signal(id: "slack", icon: icon, name: t("Slack", "Slack 通道"),
+                              primary: k.slackWorkspace ?? t("Reconnecting", "重连中"),
+                              summary: t("Reconnecting after outage…", "联网后正在恢复连接…"),
+                              trailing: t("Recovering", "恢复中"), tone: .busy)
             }
             return Signal(id: "slack", icon: icon, name: t("Slack", "Slack 通道"),
                           primary: k.slackWorkspace ?? t("Reconnecting", "重连中"),

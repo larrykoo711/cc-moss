@@ -16,7 +16,9 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ErrorBoundary } from '../../components/ErrorBoundary'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import {
   AdaptiveTabSwitch,
@@ -127,6 +129,7 @@ export function TeamPage({
   refreshSeq = 0,
   onTabChange,
 }: Readonly<TeamPageProps>) {
+  const { isFrozen } = useNetworkFreeze()
   const [persistedTab, setPersistedTab] = usePersistedState<TeamTab>('team.tab', 'org', {
     validate: isTeamTab,
   })
@@ -315,9 +318,11 @@ export function TeamPage({
           !isTeamTopologyResponse(res) && res.sync_message ? res.sync_message : undefined
         notify.success('已收编入队', { description: syncDesc })
       } catch (err) {
-        notify.error('收编会话失败', {
-          description: err instanceof Error ? err.message : '请稍后重试',
-        })
+        if (!isNetworkFrozenError(err)) {
+          notify.error('收编会话失败', {
+            description: err instanceof Error ? err.message : '请稍后重试',
+          })
+        }
       } finally {
         if (mountedRef.current) {
           setMutating(false)
@@ -907,7 +912,7 @@ export function TeamPage({
         >
           <OrgTopologyCanvas
             data={topology}
-            mutating={mutating}
+            mutating={mutating || isFrozen}
             enrollingSlotIds={enrollingSlotIds}
             onEnroll={handleEnroll}
             onEnrollSelected={handleEnrollSelected}

@@ -74,12 +74,30 @@ pub(super) fn compute_status(state: &Path, cfg: &Config, store: &dyn SecretStore
         }
     }
 
+    let daemon_authoritative_connected = cfg.slack.enabled
+        && status.connected
+        && !status.keychain_locked
+        && status
+            .daemon_pid
+            .is_some_and(|pid| pid > 0 && moss_core::proc::is_alive(pid, None))
+        && status
+            .updated_at_ms
+            .is_some_and(|ts| ts > 0 && now_ms().saturating_sub(ts) <= 5 * 60 * 1000);
+
     match keychain::load_tokens(store) {
         Ok(_) => {
             status.keychain_locked = false;
             if !cfg.slack.enabled {
                 status.connected = false;
             }
+        }
+        Err(SecretError::Locked) if daemon_authoritative_connected => {
+            // Headless SSH CLI sessions on macOS cannot access the Aqua GUI
+            // login Keychain (`exit 36`) even when the LaunchAgent daemon
+            // running in the Aqua session is live and connected. Trust the
+            // live daemon's fresh `slack-status.json` rather than clobbering
+            // it with a false Keychain-locked error.
+            status.keychain_locked = false;
         }
         Err(SecretError::Locked) => {
             // CRITICAL: preserve saved metadata & tokens; report locked explicitly.
@@ -920,4 +938,57 @@ pub(super) fn cmd_directory(refresh: bool, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod status_cli_tests {
+    use super::*;
+
+    struct LockedStore;
+
+    impl SecretStore for LockedStore {
+        fn get(&self, _account: &str) -> Result<String, SecretError> {
+            Err(SecretError::Locked)
+        }
+
+        fn set(&self, _account: &str, _secret: &str) -> Result<(), SecretError> {
+            Err(SecretError::Locked)
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), SecretError> {
+            Err(SecretError::Locked)
+        }
+    }
+
+    #[test]
+    fn compute_status_trusts_live_daemon_over_headless_ssh_keychain_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let mut cfg = Config::default();
+        cfg.slack.enabled = true;
+
+        // 1. Live daemon with fresh `connected=true, keychain_locked=false`:
+        // headless SSH `SecretError::Locked` must NOT clobber live connected status.
+        let live = SlackStatus {
+            connected: true,
+            keychain_locked: false,
+            daemon_pid: Some(std::process::id()),
+            updated_at_ms: Some(now_ms()),
+            ..Default::default()
+        };
+        slack::write_status(state, &live).unwrap();
+
+        let computed = compute_status(state, &cfg, &LockedStore);
+        assert!(computed.connected);
+        assert!(!computed.keychain_locked);
+
+        // 2. Stale / disconnected daemon: `SecretError::Locked` MUST be surfaced.
+        let mut stale = live;
+        stale.connected = false;
+        slack::write_status(state, &stale).unwrap();
+
+        let computed_stale = compute_status(state, &cfg, &LockedStore);
+        assert!(!computed_stale.connected);
+        assert!(computed_stale.keychain_locked);
+    }
 }

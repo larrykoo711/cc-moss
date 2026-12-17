@@ -9,7 +9,8 @@ import {
   RiStethoscopeLine,
 } from '@remixicon/react'
 import { AgentIcon } from '../../components/AgentIcon'
-import { DetailSheet, PopConfirm, StatusPill } from '../../components/larry-ui'
+import { useNetworkFreeze } from '../../components/NetworkContext'
+import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from '../../components/larry-ui'
 import { cn } from '../../lib/cn'
 import type {
   OverviewClone,
@@ -122,6 +123,7 @@ export function OverviewStationSheet({
   onOpenAudit,
   onNavigate,
 }: Readonly<OverviewStationSheetProps>) {
+  const { isFrozen, freezeTooltip } = useNetworkFreeze()
   const stationBanner = station ? healthBannerMeta(station.health) : null
   const stationIsAlert =
     station !== null && (station.health === 'warn' || station.health === 'err')
@@ -168,24 +170,28 @@ export function OverviewStationSheet({
               confirmingLabel="派发中…"
               onConfirm={() => onDiagnose(station)}
               trigger={
-                <button
-                  type="button"
-                  data-slot="station-diagnose-btn"
-                  disabled={diagnoseCooldownActive}
-                  className={cn(
-                    'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                    stationIsAlert
-                      ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
-                      : 'border border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-                  )}
-                >
-                  <RiStethoscopeLine className="size-3.5" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">
-                    {diagnoseCooldownActive
-                      ? `已派发 ${diagnoseCooldownSec}s`
-                      : '让分身诊断此节点'}
+                <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                  <span className="inline-flex">
+                    <button
+                      type="button"
+                      data-slot="station-diagnose-btn"
+                      disabled={diagnoseCooldownActive || isFrozen}
+                      className={cn(
+                        'inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                        stationIsAlert
+                          ? 'bg-primary text-primary-foreground shadow-[var(--shadow-sm)] hover:bg-primary-hover'
+                          : 'border border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                      )}
+                    >
+                      <RiStethoscopeLine className="size-3.5" aria-hidden="true" />
+                      <span className="font-mono tabular-nums">
+                        {diagnoseCooldownActive
+                          ? `已派发 ${diagnoseCooldownSec}s`
+                          : '让分身诊断此节点'}
+                      </span>
+                    </button>
                   </span>
-                </button>
+                </MossTooltip>
               }
             />
 

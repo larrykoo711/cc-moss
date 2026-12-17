@@ -385,8 +385,12 @@ struct PanelView: View {
                     } else if menu != nil {
                         runMenuItem()
                     } else if model.page == .sessions, case let .noMatch(q)? = model.listItems.first {
-                        // Nothing found: Return asks Moss.
-                        model.askMossToFind(q)
+                        // Nothing found: Return asks Moss (blocked quietly while interaction is frozen).
+                        if model.interactionFrozen {
+                            if let hint = model.networkFreezeHint { model.say(hint) }
+                        } else {
+                            model.askMossToFind(q)
+                        }
                     } else {
                         perform(primaryAction)
                     }
@@ -399,6 +403,10 @@ struct PanelView: View {
                     return .handled
                 }
                 .onKeyPress(phases: .down) { press in shortcut(press) }
+            if let freezeReason = model.interactionFreezeReason {
+                NetworkStatusCapsule(reason: freezeReason)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
             if model.refreshing {
                 ProgressView().controlSize(.small).scaleEffect(0.7)
             }

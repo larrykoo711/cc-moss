@@ -25,7 +25,15 @@ struct MossPage: View {
         VStack(spacing: 0) {
             MossStatusBar(model: model, settings: settings)
             Rectangle().fill(Theme.hairline(scheme)).frame(height: 1)
-            if let notice = desk.status?.blockedNotice() {
+            if hostStatus == nil,
+               let freezeReason = model.interactionFreezeReason {
+                MossNetworkStatusStrip(banner: MossHostCard.NetworkBanner.from(freezeReason), rounded: true)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+            }
+            if let status = desk.status,
+               !status.shouldSuppressBlockedBanner(networkStatus: model.networkStatus),
+               let notice = status.blockedNotice() {
                 MossBlockedBanner(notice: notice) { model.openMossWindow() }
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
@@ -36,7 +44,7 @@ struct MossPage: View {
                 MossHostWorkspace(model: model, status: hostStatus, settings: settings)
             } else {
                 if desk.messages.isEmpty {
-                    MossIntro(enabled: desk.canTalk, muted: desk.activity == .off) { model.doMoss($0) }
+                    MossIntro(enabled: desk.canTalk && !model.interactionFrozen, muted: desk.activity == .off) { model.doMoss($0) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .safeAreaInset(edge: .bottom, spacing: 0) { MossGuessInset(model: model) }
                 } else {
@@ -268,20 +276,45 @@ private struct MossStatusBar: View {
                     if let status {
                         MossIdentityPill(backend: status.backend, mode: status.mode)
                     }
+                    if let freezeReason = model.interactionFreezeReason {
+                        NetworkStatusCapsule(reason: freezeReason)
+                    }
                 }
+                let line = status?.effectiveActivityLine(networkStatus: model.networkStatus)
+                let dotColor: Color = {
+                    if status?.enabled == true {
+                        switch model.networkStatus.phase {
+                        case .offlineHibernating: return Theme.amber
+                        case .recovering: return .blue
+                        case .online: break
+                        }
+                    }
+                    return status?.inputBusy == true && status?.activity.canTalk == true
+                        ? Theme.amber
+                        : MossTone.color(status?.activity)
+                }()
+                let dotBreathing: Bool = {
+                    if status?.enabled == true {
+                        switch model.networkStatus.phase {
+                        case .offlineHibernating: return false
+                        case .recovering: return true
+                        case .online: break
+                        }
+                    }
+                    return status?.activity == .thinking && status?.inputBusy != true
+                }()
                 HStack(alignment: .top, spacing: 6) {
-                    MossDot(color: status?.inputBusy == true && status?.activity.canTalk == true ? Theme.amber : MossTone.color(status?.activity),
-                            breathing: status?.activity == .thinking && status?.inputBusy != true)
+                    MossDot(color: dotColor, breathing: dotBreathing)
                         .padding(.top, 4.5)
                     // A long reason (stuck input, a failed start) takes a second line.
-                    Text(status?.activityLine() ?? L.t("Checking…", "正在查看…"))
+                    Text(line ?? L.t("Checking…", "正在查看…"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .tip(status?.activityLine() ?? "")
+                .tip(line ?? "")
             }
             Spacer(minLength: 8)
             if status?.mode == .host {
@@ -1715,10 +1748,23 @@ private struct MossInputBar: View {
 
     private var desk: MossDesk { model.mossDesk }
     private var blocked: String? { desk.status?.inputBlocked() }
+    private var frozen: Bool { model.interactionFrozen }
+    private var freezeHint: String? { model.networkFreezeHint }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let blocked {
+            if let freezeReason = model.interactionFreezeReason {
+                let tint: Color = freezeReason == .offlineHibernating
+                    ? Theme.amberText(scheme)
+                    : (scheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1.0) : Color(red: 0.09, green: 0.38, blue: 0.78))
+                HStack(spacing: 5) {
+                    Image(systemName: freezeReason.icon)
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(freezeReason.hint()).lineLimit(2)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint)
+            } else if let blocked {
                 HStack(spacing: 5) {
                     Image(systemName: desk.activity == .off ? "moon.zzz" : "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))
@@ -1727,10 +1773,11 @@ private struct MossInputBar: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             }
-            if model.mossTyping && blocked == nil {
+            // Keep the text field mounted while frozen so any in-progress draft is never lost.
+            if model.mossTyping && (blocked == nil || frozen) {
                 typing
             } else {
-                if blocked == nil && MossGuide.explainsQuickBar(uses: model.quickUses) {
+                if blocked == nil && !frozen && MossGuide.explainsQuickBar(uses: model.quickUses) {
                     // F3: what the row below is for, until it's used once.
                     Text(L.t("Tap one to ask Moss, or type your own question.",
                              "点一个试试，Moss 会接着办；也可以直接打字问它。"))
@@ -1749,14 +1796,16 @@ private struct MossInputBar: View {
     }
 
     private var actions: some View {
-        HStack(spacing: 6) {
-            MossQuickRow(model: model, enabled: blocked == nil)
+        let canAct = blocked == nil && !frozen
+        return HStack(spacing: 6) {
+            MossQuickRow(model: model, enabled: canAct)
+                .help(freezeHint ?? "")
             MossIconButton(symbol: "keyboard",
-                           tip: suggestion.map { L.t("Moss's guess: \($0)", "Moss 猜你想说：\($0)") } ?? L.t("Type a message", "打字")) {
+                           tip: freezeHint ?? suggestion.map { L.t("Moss's guess: \($0)", "Moss 猜你想说：\($0)") } ?? L.t("Type a message", "打字")) {
                 model.mossTyping = true
             }
-                .disabled(blocked != nil)
-                .opacity(blocked == nil ? 1 : 0.45)
+                .disabled(blocked != nil && !frozen)
+                .opacity((blocked == nil || frozen) ? 1 : 0.45)
         }
     }
 
@@ -1818,7 +1867,8 @@ private struct MossInputBar: View {
                         // A line break where the cursor is, the way AppKit's own fields do it.
                         NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
                     } else if let command = litCommand {
-                        // A command picked from the list: Return sends it.
+                        // A command picked from the list: Return sends it unless frozen.
+                        guard !frozen else { return .handled }
                         model.sayToMoss(command.name)
                         text = ""
                     } else {
@@ -1845,13 +1895,15 @@ private struct MossInputBar: View {
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 28, height: 28)
-                    .background(Circle().fill(empty ? Color.secondary.opacity(0.35) : Theme.brand))
+                    .background(Circle().fill((empty || frozen) ? Color.secondary.opacity(0.35) : Theme.brand))
             }
             .buttonStyle(PressStyle())
             .focusable(false)
-            .disabled(empty)
-            .tip(L.t("Send  ↵", "发送  ↵"))
-            .accessibilityLabel(L.t("Send", "发送"))
+            .disabled(empty || frozen)
+            .opacity(frozen ? 0.55 : 1)
+            .help(freezeHint ?? L.t("Send  ↵", "发送  ↵"))
+            .tip(freezeHint ?? L.t("Send  ↵", "发送  ↵"))
+            .accessibilityLabel(freezeHint ?? L.t("Send", "发送"))
             .padding(.bottom, 1)
             MossIconButton(symbol: "square.grid.2x2", tip: L.t("Back to actions", "回到常用操作")) { model.mossTyping = false }
                 .padding(.bottom, 1)
@@ -1897,7 +1949,7 @@ private struct MossInputBar: View {
     }
 
     private func send() {
-        guard !empty else { return }
+        guard !empty, !frozen else { return }
         model.sayToMoss(text)
         text = ""
         // A fresh field: Moss's next guess may fill it.

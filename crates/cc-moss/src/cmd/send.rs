@@ -575,7 +575,14 @@ fn execute_send(target: &str, text: &str, opts: &SendOptions) -> Result<SendOutc
         opts.priority,
         text,
     );
-    let queued = slot_inbox::enqueue(&state_dir, msg)?;
+    let dedup_key = auto_send_dedup_key(
+        msg.from_slot_id.as_deref(),
+        &msg.from_name,
+        &msg.target_slot_id,
+        msg.created_at_ms,
+        text,
+    );
+    let queued = slot_inbox::enqueue(&state_dir, msg.with_dedup_key(dedup_key))?;
     if moss_core::debug::should_record(moss_core::debug::DebugLevel::Info, "courier") {
         moss_core::debug::DebugEvent::builder(
             moss_core::debug::DebugLevel::Info,
@@ -759,6 +766,35 @@ pub fn send_to_slot(state_dir: &Path, slot: &Slot, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.
+/// Stable across processes and platforms (unlike `std::collections::hash_map::DefaultHasher`).
+fn fnv1a_64_hex(s: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Bucketed 30-second deduplication key for accidental duplicate `cc-moss send`
+/// invocations with identical sender, target, and text.
+fn auto_send_dedup_key(
+    from_slot_id: Option<&str>,
+    from_name: &str,
+    target_slot_id: &str,
+    now_ms: i64,
+    text: &str,
+) -> String {
+    let sender = from_slot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(from_name);
+    let bucket = now_ms.max(0) / 30_000;
+    let short_hash = &fnv1a_64_hex(text)[..12];
+    format!("send:{sender}:{target_slot_id}:{bucket}:{short_hash}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +812,23 @@ mod tests {
         assert!(validate_text("hello\nworld").is_ok());
         assert!(validate_text("   \n  ").is_err());
         assert!(validate_text("stop\x03now").is_err());
+    }
+
+    #[test]
+    fn auto_send_dedup_key_buckets_by_30s_and_distinguishes_inputs() {
+        let k1 = auto_send_dedup_key(Some("slot-from"), "alice", "slot-to", 60_000, "run tests");
+        let k2 = auto_send_dedup_key(Some("slot-from"), "alice", "slot-to", 89_999, "run tests");
+        let k_next_bucket =
+            auto_send_dedup_key(Some("slot-from"), "alice", "slot-to", 90_000, "run tests");
+        let k_diff_text =
+            auto_send_dedup_key(Some("slot-from"), "alice", "slot-to", 60_000, "run clippy");
+        let k_owner = auto_send_dedup_key(None, "owner", "slot-to", 60_000, "run tests");
+
+        assert_eq!(k1, k2);
+        assert!(k1.starts_with("send:slot-from:slot-to:2:"));
+        assert_ne!(k1, k_next_bucket);
+        assert_ne!(k1, k_diff_text);
+        assert!(k_owner.starts_with("send:owner:slot-to:2:"));
+        assert_ne!(k1, k_owner);
     }
 }

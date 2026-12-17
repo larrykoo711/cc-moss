@@ -797,10 +797,12 @@ impl<R: Runner> Tmux<R> {
             .map(drop)
     }
 
-    /// Paste tmux buffer `buffer` into `target` with bracketed paste (`-p`)
-    /// and delete it on success (`-d`).
+    /// Paste tmux buffer `buffer` into `target` with bracketed paste (`-p`),
+    /// delete it on success (`-d`), and preserve LF line endings (`-r`) so
+    /// multi-line pastes are not converted to CR (`\r`) and prematurely
+    /// submitted by TUIs such as Antigravity CLI.
     pub fn paste_buffer(&self, target: &str, buffer: &str) -> Result<()> {
-        self.run(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", target])
+        self.run(&["paste-buffer", "-p", "-d", "-r", "-b", buffer, "-t", target])
             .map(drop)
     }
 

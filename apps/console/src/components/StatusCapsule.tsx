@@ -16,11 +16,13 @@ import {
   RiSparkling2Line,
   RiTerminalBoxLine,
   RiTimeLine,
+  RiWifiOffLine,
 } from '@remixicon/react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useRef, useState, type ReactNode } from 'react'
 import { formatClockTime } from '../lib/format'
 import type { MossSseStatus, OverviewResponse, SignalHealth } from '../lib/types'
+import { useNetworkFreeze } from './NetworkContext'
 import { MossTooltip, StatusPill, type StatusPillTone } from './larry-ui'
 
 export interface StatusCapsuleProps {
@@ -85,6 +87,7 @@ export function StatusCapsule({
 }: Readonly<StatusCapsuleProps>) {
   const [open, setOpen] = useState(false)
   const contentRef = useRef<HTMLDivElement>(null)
+  const network = useNetworkFreeze()
 
   const signals = overview?.signals ?? []
   const activeSignals = signals.filter((s) => s.health !== 'off')
@@ -95,33 +98,64 @@ export function StatusCapsule({
   const deliverablesToday = overview?.hubs.deliverables_today ?? 0
 
   const verdictLevel = overview?.verdict.level ?? 'ok'
-  const isCritical = sseStatus === 'offline' || verdictLevel === 'critical'
-  const isReconnecting = !isCritical && sseStatus === 'reconnecting'
-  const isPending = !isCritical && !isReconnecting && slackPendingCount > 0
+  const isNetworkOffline = network.isOffline
+  const isNetworkRecovering = network.isRecovering || network.isSettling
+  const isCritical = !network.isFrozen && (sseStatus === 'offline' || verdictLevel === 'critical')
+  const isReconnecting = !isCritical && !network.isFrozen && sseStatus === 'reconnecting'
+  const isPending =
+    !isCritical && !isReconnecting && !network.isFrozen && slackPendingCount > 0
   const isWarn = !isCritical && (isReconnecting || isPending || verdictLevel === 'warn')
 
-  const capsuleToneClass = isCritical
-    ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:border-crimson'
-    : isWarn
-      ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
-      : 'border-moss-border/75 bg-moss-soft/85 text-moss-ink hover:border-moss-border hover:bg-moss-soft'
+  const capsuleToneClass = isNetworkOffline
+    ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
+    : isNetworkRecovering
+      ? 'border-indigo-border bg-indigo-soft text-indigo-ink hover:border-indigo'
+      : isCritical
+        ? 'border-crimson-border bg-crimson-soft text-crimson-ink hover:border-crimson'
+        : isWarn
+          ? 'border-amber-border bg-amber-soft text-amber-ink hover:border-amber'
+          : 'border-moss-border/75 bg-moss-soft/85 text-moss-ink hover:border-moss-border hover:bg-moss-soft'
 
-  const dotColor = isCritical
-    ? 'var(--crimson)'
-    : isWarn
-      ? 'var(--amber)'
-      : 'var(--moss)'
+  const dotColor = isNetworkOffline
+    ? 'var(--amber)'
+    : isNetworkRecovering
+      ? 'var(--indigo)'
+      : isCritical
+        ? 'var(--crimson)'
+        : isWarn
+          ? 'var(--amber)'
+          : 'var(--moss)'
 
-  const shouldPulse = sseStatus === 'connected' || sseStatus === 'reconnecting' || isPending
+  const shouldPulse =
+    isNetworkRecovering || sseStatus === 'connected' || sseStatus === 'reconnecting' || isPending
 
   const sseMeta = SSE_META[sseStatus]
-  const tooltipSummary = isCritical
-    ? `${botName} 异常 · 点击排查`
-    : isReconnecting
-      ? `${botName} 实时通道重连中…`
-      : isPending
-        ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
-        : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
+  const networkPillLabel =
+    network.phase === 'daemon_unreachable'
+      ? '服务离线'
+      : network.phase === 'offline_hibernating'
+        ? '离线休眠'
+        : network.isRecovering
+          ? '恢复中'
+          : network.isSettling
+            ? `冷却 ${Math.max(1, network.countdownSecs)}s`
+            : null
+
+  const tooltipSummary = isNetworkOffline
+    ? network.phase === 'daemon_unreachable'
+      ? `本地守护进程暂不可达${network.offlineDurationText ? ` · 已持续 ${network.offlineDurationText}` : ''} · 写操作已冻结`
+      : `网络离线休眠中${network.offlineDurationText ? ` · 已离线 ${network.offlineDurationText}` : ''} · 写操作已冻结`
+    : network.isRecovering
+      ? '网络已恢复 · 正在自动恢复与重连，操作暂时冻结'
+      : network.isSettling
+        ? `网络刚恢复 · 冷却保护中（${Math.max(1, network.countdownSecs)}s）`
+        : isCritical
+          ? `${botName} 异常 · 点击排查`
+          : isReconnecting
+            ? `${botName} 实时通道重连中…`
+            : isPending
+              ? `${slackPendingCount} 项待 Slack Owner 批复${stepUpSec ? ` · 剩 ${stepUpSec}s` : ''}`
+              : `${botName} 正常 · 线路 ${okSignals}/${totalSignals} · ${sseMeta.label}`
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
@@ -136,7 +170,15 @@ export function StatusCapsule({
               capsuleToneClass,
             ].join(' ')}
           >
-            {isCritical ? (
+            {isNetworkOffline ? (
+              <RiWifiOffLine className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : isNetworkRecovering ? (
+              <span
+                aria-hidden="true"
+                className="dot-live"
+                style={{ backgroundColor: dotColor }}
+              />
+            ) : isCritical ? (
               <RiErrorWarningFill className="size-3.5 shrink-0" aria-hidden="true" />
             ) : isReconnecting ? (
               <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
@@ -153,7 +195,11 @@ export function StatusCapsule({
               </>
             )}
 
-            {isCritical ? (
+            {networkPillLabel ? (
+              <span className="whitespace-nowrap font-mono text-[11.5px] tabular-nums">
+                {networkPillLabel}
+              </span>
+            ) : isCritical ? (
               <span className="whitespace-nowrap">异常</span>
             ) : isReconnecting ? (
               <span className="whitespace-nowrap">重连</span>
@@ -198,9 +244,20 @@ export function StatusCapsule({
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              <StatusPill tone={sseMeta.tone} size="xs" dot pulse={sseMeta.pulse}>
-                {sseMeta.label}
-              </StatusPill>
+              {networkPillLabel ? (
+                <StatusPill
+                  tone={isNetworkOffline ? 'amber' : 'indigo'}
+                  size="xs"
+                  dot
+                  pulse={isNetworkRecovering}
+                >
+                  {networkPillLabel}
+                </StatusPill>
+              ) : (
+                <StatusPill tone={sseMeta.tone} size="xs" dot pulse={sseMeta.pulse}>
+                  {sseMeta.label}
+                </StatusPill>
+              )}
               <MossTooltip side="bottom" content="刷新状态">
                 <button
                   type="button"

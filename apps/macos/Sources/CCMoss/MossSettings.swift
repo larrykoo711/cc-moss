@@ -38,7 +38,13 @@ struct MossSettings: View {
                    "登录自启，停止后自动拉起。")
     }
 
+    private var isFrozen: Bool { demo == nil && mossDemo == nil && model.interactionFrozen }
+    private var freezeHint: String { (demo == nil && mossDemo == nil) ? (model.networkFreezeHint ?? "") : "" }
+
     var body: some View {
+        if demo == nil, mossDemo == nil, let reason = model.interactionFreezeReason {
+            MossNetworkStatusStrip(banner: MossHostCard.NetworkBanner.from(reason), rounded: true)
+        }
         MossCard(model: model, demo: mossDemo, onModeChange: { liveMode = $0 })
         HostReadinessCard(model: model, mode: currentMode, demo: demo != nil || mossDemo != nil)
         MossCheckupCard(model: model, demo: demo != nil || mossDemo != nil)
@@ -87,7 +93,9 @@ struct MossSettings: View {
             .accessibilityElement(children: .combine)
         } else if shown.status != nil {
             SoftButton(title: L.t("Start", "启动"), icon: "play.fill", prominent: true) { start() }
-                .disabled(model.client == nil || demo != nil)
+                .disabled(model.client == nil || demo != nil || isFrozen)
+                .opacity(isFrozen ? 0.5 : 1)
+                .help(freezeHint)
         }
     }
 
@@ -173,6 +181,8 @@ private struct MossCard: View {
     private var shown: MossCheck { demo ?? check }
     private var currentBackend: AgentKind { demo?.status?.backend ?? backend }
     private var currentMode: MossMode { demo?.status?.mode ?? mode }
+    private var isFrozen: Bool { demo == nil && model.interactionFrozen }
+    private var freezeHint: String { demo == nil ? (model.networkFreezeHint ?? "") : "" }
 
     private var statusDetail: String {
         if let problem { return problem }
@@ -212,7 +222,7 @@ private struct MossCard: View {
         Binding(
             get: { currentBackend },
             set: { next in
-                guard demo == nil, !switchingBackend, !checkingBackend,
+                guard demo == nil, !isFrozen, !switchingBackend, !checkingBackend,
                       MossSwitchPolicy.backendSwitchRequiresRestart(from: currentBackend, to: next) else { return }
                 prepareBackendSwitch(to: next)
             }
@@ -223,7 +233,7 @@ private struct MossCard: View {
         Binding(
             get: { currentMode },
             set: { next in
-                guard demo == nil, !savingMode, next != currentMode else { return }
+                guard demo == nil, !isFrozen, !savingMode, next != currentMode else { return }
                 if MossSwitchPolicy.modeSwitchRequiresConfirmation(from: currentMode, to: next) {
                     HostModeSetupWindow.show(model: model) { _, _ in
                         mode = .host
@@ -290,9 +300,14 @@ private struct MossCard: View {
                             SoftButton(title: L.t("Sign In", "去登录"), icon: "terminal", prominent: true) {
                                 model.openAgentLogin(agent)
                             }
+                            .disabled(isFrozen)
+                            .opacity(isFrozen ? 0.5 : 1)
+                            .help(freezeHint)
                         }
                         AgentSlidingSwitch(selection: backendBinding, style: .compact)
-                            .disabled(model.client == nil && demo == nil)
+                            .disabled((model.client == nil && demo == nil) || isFrozen)
+                            .opacity(isFrozen ? 0.55 : 1)
+                            .help(freezeHint)
                     }
                 }
             }
@@ -370,7 +385,9 @@ private struct MossCard: View {
                              "下次启动时，Moss 会改用 \(target.displayName)，历史记忆与档案都会保留。"))
                 }
             }
-        if let notice = shown.status?.blockedNotice() {
+        if let status = shown.status,
+           !status.shouldSuppressBlockedBanner(networkStatus: demo == nil ? model.networkStatus : .online),
+           let notice = status.blockedNotice() {
             MossSettingsBlockedBanner(notice: notice, demo: demo != nil) {
                 model.openMossWindow()
             }
@@ -411,9 +428,11 @@ private struct MossCard: View {
                         .cursor(.pointingHand)
                         .labelsHidden()
                         .controlSize(.small)
-                        .disabled(model.client == nil || shown.status == nil)
+                        .disabled(model.client == nil || shown.status == nil || isFrozen)
+                        .opacity(isFrozen ? 0.5 : 1)
+                        .help(freezeHint)
                         .onChange(of: on) { _, value in
-                            if value != shown.status?.enabled { set(value) }
+                            if !isFrozen, value != shown.status?.enabled { set(value) }
                         }
                 }
             }
@@ -449,7 +468,9 @@ private struct MossCard: View {
                     ProgressView().controlSize(.small)
                 } else {
                     MossModeSlidingSwitch(selection: modeBinding)
-                        .disabled(model.client == nil && demo == nil)
+                        .disabled((model.client == nil && demo == nil) || isFrozen)
+                        .opacity(isFrozen ? 0.55 : 1)
+                        .help(freezeHint)
                 }
             }
             .padding(12)
@@ -926,10 +947,14 @@ private struct HostReadinessCard: View {
             if startingDaemon {
                 ProgressView().controlSize(.small)
             } else {
+                let frozen = !demo && model.interactionFrozen
+                let hint = !demo ? (model.networkFreezeHint ?? "") : ""
                 SoftButton(title: L.t("Start", "启动"), icon: "play.fill", prominent: true) {
                     startDaemon()
                 }
-                .disabled(model.client == nil || demo)
+                .disabled(model.client == nil || demo || frozen)
+                .opacity(frozen ? 0.5 : 1)
+                .help(hint)
             }
 
         case .copyPowerCommand(let cmd):

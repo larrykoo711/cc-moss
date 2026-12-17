@@ -387,7 +387,7 @@ fn paste_text_writes_0600_loads_pastes_and_cleans_up_on_error() {
     );
     assert_eq!(
         ok_calls[1],
-        ["paste-buffer", "-p", "-d", "-b", "buf-ok", "-t", "%7"]
+        ["paste-buffer", "-p", "-d", "-r", "-b", "buf-ok", "-t", "%7"]
     );
     assert_eq!(ok_calls.len(), 2);
 

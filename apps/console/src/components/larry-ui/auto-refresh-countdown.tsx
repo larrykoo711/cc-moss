@@ -410,6 +410,8 @@ export interface AutoRefreshCountdownProps {
   showQuota?: AutoRefreshQuotaDisplay
   pauseWhenHidden?: boolean
   pauseWhenOffline?: boolean
+  /** External offline/hibernating signal (e.g. daemon network freeze) that pauses auto-polling cleanly. */
+  externalOffline?: boolean
   refreshOnReturn?: boolean
   storageKey?: string
   lastRefreshedAt?: number | Date | null
@@ -444,6 +446,7 @@ export function AutoRefreshCountdown({
   showQuota = 'auto',
   pauseWhenHidden: defaultPauseWhenHidden = true,
   pauseWhenOffline = true,
+  externalOffline = false,
   refreshOnReturn = true,
   storageKey,
   lastRefreshedAt,
@@ -514,6 +517,7 @@ export function AutoRefreshCountdown({
   const isHiddenRef = useRef(isHidden)
   const pauseHiddenRef = useRef(pauseHidden)
   const isOnlineRef = useRef(isOnline)
+  const externalOfflineRef = useRef(externalOffline)
   const pauseOfflineRef = useRef(pauseWhenOffline)
   const refreshOnReturnRef = useRef(refreshOnReturn)
   const hiddenAtMsRef = useRef<number | null>(null)
@@ -544,6 +548,7 @@ export function AutoRefreshCountdown({
   isHiddenRef.current = isHidden
   pauseHiddenRef.current = pauseHidden
   isOnlineRef.current = isOnline
+  externalOfflineRef.current = externalOffline
   pauseOfflineRef.current = pauseWhenOffline
   refreshOnReturnRef.current = refreshOnReturn
   maxCountRef.current = safeMaxCount
@@ -814,7 +819,7 @@ export function AutoRefreshCountdown({
           errorTripped: errorTrippedRef.current,
           pauseWhenHidden: pauseHiddenRef.current,
           refreshOnReturn: refreshOnReturnRef.current,
-          isOnline: isOnlineRef.current,
+          isOnline: isOnlineRef.current && !externalOfflineRef.current,
           pauseWhenOffline: pauseOfflineRef.current,
           hiddenAtMs: hiddenAt,
           nowMs: Date.now(),
@@ -850,7 +855,7 @@ export function AutoRefreshCountdown({
       if (refreshingRef.current) return
       if (errorTrippedRef.current || cappedRef.current || !enabledRef.current) return
       if (isHiddenRef.current && pauseHiddenRef.current) return
-      if (!isOnlineRef.current && pauseOfflineRef.current) return
+      if ((!isOnlineRef.current || externalOfflineRef.current) && pauseOfflineRef.current) return
 
       const next = remainingRef.current - 1
       if (next > 0) {
@@ -927,7 +932,7 @@ export function AutoRefreshCountdown({
     consecutiveErrors,
     isHidden,
     pauseWhenHidden: pauseHidden,
-    isOnline,
+    isOnline: isOnline && !externalOffline,
     pauseWhenOffline,
     count,
     maxCount: safeMaxCount,
@@ -1441,6 +1446,7 @@ export interface HeaderRefreshProps {
   variant?: AutoRefreshVariant
   size?: AutoRefreshSize
   storageKey?: string
+  externalOffline?: boolean
   onError?: (error: unknown, meta: AutoRefreshErrorMeta) => void
   className?: string
 }
@@ -1464,6 +1470,7 @@ export function HeaderRefresh({
   variant = 'split',
   size = 'md',
   storageKey = 'cc-moss:auto-refresh',
+  externalOffline = false,
   onError,
   className,
 }: Readonly<HeaderRefreshProps> = {}) {
@@ -1520,6 +1527,7 @@ export function HeaderRefresh({
         variant={variant}
         size={size}
         storageKey={storageKey}
+        externalOffline={externalOffline}
         onError={onError}
       />
     </div>

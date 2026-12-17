@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
 import { useDashboardRefresh } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type {
   AuditRow,
@@ -136,6 +137,7 @@ export function OverviewPage({
           description: res.message || `已交由 ${res.bot_name || '分身'} 检查节点状态并回报结论`,
         })
       } catch (err) {
+        if (isNetworkFrozenError(err)) return
         notify.error('派发节点诊断失败', {
           description: err instanceof Error ? err.message : '请稍后重试',
         })

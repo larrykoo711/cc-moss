@@ -458,14 +458,50 @@ fn classify_agy_models_output(success: bool, stdout: &str, stderr: &str) -> Opti
     None
 }
 
-/// Fast, zero-network local credential check for Antigravity CLI:
-/// modern `antigravity-cli` stores its OAuth token at
-/// `~/.gemini/antigravity-cli/antigravity-oauth-token`.
-fn has_local_agy_token(home: &Path) -> bool {
-    let token_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+/// Fast, zero-network local credential check for Antigravity CLI inside a specific
+/// home directory (`<home>/.gemini/antigravity-cli/antigravity-oauth-token`).
+fn has_local_agy_token_in_data_dir(data_dir: &Path) -> bool {
+    let token_path = data_dir.join("antigravity-oauth-token");
     std::fs::metadata(&token_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
+}
+
+fn has_local_agy_token_in(home: &Path) -> bool {
+    has_local_agy_token_in_data_dir(&home.join(".gemini/antigravity-cli"))
+}
+
+/// Fast, zero-network local credential check for Antigravity CLI:
+/// checks `moss_core::agent::agy::data_dir()` (respecting `GEMINI_CONFIG_DIR`),
+/// `[agy] config_dir` in `config.toml`, and `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+pub(crate) fn has_local_agy_token() -> bool {
+    if let Some(data_dir) = moss_core::agent::agy::data_dir() {
+        if has_local_agy_token_in_data_dir(&data_dir) {
+            return true;
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    if let Some(cfg_dir) = moss_core::config::Config::load()
+        .ok()
+        .and_then(|c| c.agy.config_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = match (cfg_dir.strip_prefix('~'), home.as_deref()) {
+            (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+                h.join(rest.trim_start_matches('/'))
+            }
+            _ => PathBuf::from(cfg_dir),
+        };
+        if resolved.is_absolute()
+            && has_local_agy_token_in_data_dir(&resolved.join("antigravity-cli"))
+        {
+            return true;
+        }
+    }
+    home.as_deref().is_some_and(has_local_agy_token_in)
 }
 
 fn is_truthy_flag(raw: &str) -> bool {
@@ -615,41 +651,57 @@ fn probe_claude_logged_in(bin: &Path) -> Option<bool> {
     verdict
 }
 
-fn probe_agy_logged_in(bin: &Path) -> Option<bool> {
+#[cfg(target_os = "macos")]
+fn probe_agy_keychain_status() -> Option<i32> {
+    let mut kc = std::process::Command::new("/usr/bin/security");
+    kc.args(["find-generic-password", "-s", "gemini", "-a", "antigravity"]);
+    run_probe_command(kc, std::time::Duration::from_secs(1)).and_then(|res| res.status_code)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_agy_keychain_status() -> Option<i32> {
+    None
+}
+
+fn probe_agy_logged_in_inner(
+    bin: &Path,
+    local_token: bool,
+    keychain_status: Option<i32>,
+) -> Option<bool> {
     // 1. Zero-latency local OAuth token check (avoids 5s+ network flakiness and
     //    works offline; modern `antigravity-cli` writes this file on `agy login`).
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        if has_local_agy_token(&home) {
-            return Some(true);
-        }
+    if local_token {
+        return Some(true);
     }
     // 2. Legacy macOS Keychain check (metadata-only, never `-w`). Only treat
-    //    exit 0 as confirmed signed-in; exit 44 is NOT conclusive because modern
-    //    `antigravity-cli` stores tokens on disk rather than this Keychain entry.
-    #[cfg(target_os = "macos")]
-    {
-        let mut kc = std::process::Command::new("/usr/bin/security");
-        kc.args(["find-generic-password", "-s", "gemini", "-a", "antigravity"]);
-        if let Some(res) = run_probe_command(kc, std::time::Duration::from_secs(1)) {
-            if res.status_code == Some(0) {
-                return Some(true);
-            }
-        }
+    //    exit 0 as confirmed signed-in; exit 36 (Keychain locked) is indeterminate
+    //    (`None`); exit 44 is NOT conclusive because modern `antigravity-cli`
+    //    stores tokens on disk rather than this Keychain entry.
+    if keychain_status == Some(0) {
+        return Some(true);
+    }
+    if keychain_status == Some(36) {
+        return None;
     }
     // 3. Live CLI fallback when no local credential was found.
+    //    Only return `Some(false)` when `classify_agy_models_output` explicitly
+    //    identifies a login-required error; offline/timeout/unknown failures
+    //    return `None` (matching `probe_claude_logged_in`).
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("models")
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_TTY");
-    if let Some(res) = run_probe_command(cmd, AGY_MODELS_PROBE_TIMEOUT) {
-        if let Some(verdict) = classify_agy_models_output(res.success, &res.stdout, &res.stderr) {
-            return Some(verdict);
-        }
+    run_probe_command(cmd, AGY_MODELS_PROBE_TIMEOUT)
+        .and_then(|res| classify_agy_models_output(res.success, &res.stdout, &res.stderr))
+}
+
+fn probe_agy_logged_in(bin: &Path) -> Option<bool> {
+    let local_token = has_local_agy_token();
+    if local_token {
+        return Some(true);
     }
-    // No local token file, no legacy Keychain entry, and live `agy models` did
-    // not list any models: treat as not signed in.
-    Some(false)
+    probe_agy_logged_in_inner(bin, false, probe_agy_keychain_status())
 }
 
 fn detect_agents_json() -> Vec<serde_json::Value> {
@@ -1314,7 +1366,7 @@ mod tests {
     #[test]
     fn local_agy_token_and_claude_api_auth_detect_credentials() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!has_local_agy_token(dir.path()));
+        assert!(!has_local_agy_token_in(dir.path()));
 
         let token_file = dir
             .path()
@@ -1322,12 +1374,12 @@ mod tests {
         std::fs::create_dir_all(token_file.parent().unwrap()).unwrap();
         std::fs::write(&token_file, "").unwrap();
         assert!(
-            !has_local_agy_token(dir.path()),
+            !has_local_agy_token_in(dir.path()),
             "empty token file is not signed in"
         );
 
         std::fs::write(&token_file, "opaque-token-placeholder").unwrap();
-        assert!(has_local_agy_token(dir.path()));
+        assert!(has_local_agy_token_in(dir.path()));
 
         let claude_dir = dir.path().join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
@@ -1369,5 +1421,64 @@ mod tests {
         )
         .unwrap();
         assert!(has_local_claude_api_auth(&claude_dir, dir.path()));
+    }
+
+    #[test]
+    fn probe_agy_logged_in_returns_none_when_offline_or_keychain_locked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let offline_bin = make_script(
+            "agy-offline",
+            "echo 'dial tcp: lookup oauth2.googleapis.com: no such host' >&2; exit 1",
+        );
+        let login_req_bin = make_script(
+            "agy-login-req",
+            "echo 'Error: Please sign in to view available models.' >&2; exit 1",
+        );
+        let ok_bin = make_script("agy-ok", "echo 'gemini-4-neon-high\tGemini 4 Neon (High)'");
+
+        // Local token present -> immediately Some(true).
+        assert_eq!(
+            probe_agy_logged_in_inner(&offline_bin, true, None),
+            Some(true)
+        );
+        // Keychain exit 0 -> Some(true).
+        assert_eq!(
+            probe_agy_logged_in_inner(&offline_bin, false, Some(0)),
+            Some(true)
+        );
+        // Keychain exit 36 (locked) -> indeterminate None (never Some(false)).
+        assert_eq!(
+            probe_agy_logged_in_inner(&login_req_bin, false, Some(36)),
+            None
+        );
+        // Offline / DNS error from `agy models` -> indeterminate None (never Some(false)).
+        assert_eq!(
+            probe_agy_logged_in_inner(&offline_bin, false, Some(44)),
+            None
+        );
+        // Missing binary -> indeterminate None.
+        assert_eq!(
+            probe_agy_logged_in_inner(&dir.path().join("no-such-bin"), false, None),
+            None
+        );
+        // Explicit login-required message -> Some(false).
+        assert_eq!(
+            probe_agy_logged_in_inner(&login_req_bin, false, Some(44)),
+            Some(false)
+        );
+        // Live models listed -> Some(true).
+        assert_eq!(
+            probe_agy_logged_in_inner(&ok_bin, false, Some(44)),
+            Some(true)
+        );
     }
 }

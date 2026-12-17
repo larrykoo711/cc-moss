@@ -783,10 +783,14 @@ private struct ToolkitSkillRow: View {
                     if updating {
                         ProgressView().controlSize(.small)
                     } else {
+                        let frozen = demo == nil && model.interactionFrozen
+                        let hint = demo == nil ? (model.networkFreezeHint ?? "") : ""
                         SoftButton(title: ToolkitSkillStatus.updateButtonTitle(), icon: Icons.update, prominent: true) {
                             update()
                         }
-                        .disabled(model.client == nil && demo == nil)
+                        .disabled((model.client == nil && demo == nil) || frozen)
+                        .opacity(frozen ? 0.5 : 1)
+                        .help(hint)
                     }
                 }
             case .custom:
@@ -1140,7 +1144,9 @@ struct AboutSettings: View {
             ) {
                 SoftButton(title: aligning ? L.t("Updating…", "正在升级…") : L.t("Update Terminal Tool", "升级终端组件"),
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.cliOlder) }
-                    .disabled(aligning)
+                    .disabled(aligning || model.interactionFrozen)
+                    .opacity(model.interactionFrozen ? 0.5 : 1)
+                    .help(model.networkFreezeHint ?? "")
             }
         case .appOlder:
             CardRow(
@@ -1150,7 +1156,9 @@ struct AboutSettings: View {
             ) {
                 SoftButton(title: aligning ? L.t("Updating…", "正在更新…") : L.t("Update App", "更新 App"),
                            icon: "exclamationmark.triangle.fill", prominent: true) { align(.appOlder) }
-                    .disabled(aligning)
+                    .disabled(aligning || model.interactionFrozen)
+                    .opacity(model.interactionFrozen ? 0.5 : 1)
+                    .help(model.networkFreezeHint ?? "")
             }
         case .same, .unknown:
             EmptyView()
@@ -1209,10 +1217,15 @@ struct AboutSettings: View {
                 SoftButton(title: L.t("Update in Terminal", "在终端里升级"), icon: Icons.update, prominent: true) {
                     runUpdate()
                 }
+                .disabled(model.interactionFrozen)
+                .opacity(model.interactionFrozen ? 0.5 : 1)
+                .help(model.networkFreezeHint ?? "")
             }
         default:
             SoftButton(title: L.t("Check Now", "立即检查"), icon: Icons.refresh) { Task { await check() } }
-                .disabled(model.client == nil)
+                .disabled(model.client == nil || model.interactionFrozen)
+                .opacity(model.interactionFrozen ? 0.5 : 1)
+                .help(model.networkFreezeHint ?? "")
         }
     }
 

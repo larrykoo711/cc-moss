@@ -68,10 +68,23 @@ interface OverviewRecentDeliverable {
   summary: string
 }
 
+export type DaemonNetworkPhase = 'online' | 'offline_hibernating' | 'recovering'
+
+export interface DaemonNetworkStatus {
+  schema?: number
+  phase: DaemonNetworkPhase
+  since_ms: number
+  updated_at_ms: number
+  reason: string | null
+  offline_count: number
+  last_recovery_at_ms: number | null
+}
+
 export interface OverviewResponse {
   updated_at: string
   slack_enabled?: boolean
   slack_connected?: boolean
+  network?: DaemonNetworkStatus
   verdict: {
     level: VerdictLevel
     headline: string

@@ -173,6 +173,30 @@ pub(super) fn flush_progress_says(
                 retries.remove(&retry_key);
             };
 
+            if replies::is_raw_backend_api_error(&item.text) {
+                log_daemon(
+                    paths,
+                    &format!(
+                        "suppressed raw backend API error in progress-say {} (route_owner_dm={})",
+                        item.id, item.route_owner_dm
+                    ),
+                );
+                moss_core::debug::DebugEvent::builder(
+                    moss_core::debug::DebugLevel::Warn,
+                    "slack",
+                    "suppressed_backend_api_error",
+                )
+                .decision("suppress")
+                .reason("raw_backend_api_error_progress_say")
+                .data(serde_json::json!({
+                    "item_id": item.id,
+                    "route_owner_dm": item.route_owner_dm,
+                }))
+                .emit();
+                drop_item(retries);
+                continue;
+            }
+
             let auto_owner_dm =
                 is_owner_main && item.route_owner_dm && item.channel_id.trim().is_empty();
             let (effective_channel, is_owner_dm) = if auto_owner_dm {
@@ -481,10 +505,55 @@ pub(super) fn flush_boot_notice(
     {
         return;
     }
-    let text = String::from_utf8_lossy(&raw).trim().to_string();
+    let mut text = String::from_utf8_lossy(&raw).trim().to_string();
     if text.is_empty() {
         let _ = std::fs::remove_file(&notice_path);
         return;
+    }
+    let state = paths.dir.parent().unwrap_or(&paths.dir);
+    if let Some(blocked) = moss::read_blocked(state) {
+        // Give NetworkRestore a brief window (up to 15s from notice creation) to auto-heal
+        // a login-blocked Moss before sending an alarm to Owner DM.
+        let notice_age_secs = stat
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        if blocked.kind == moss_core::moss::reply::Dialog::Login.as_str() && notice_age_secs < 15 {
+            return;
+        }
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("blocked") && !lower.contains("attention") && !text.contains("需要关注")
+        {
+            let note = if blocked.kind == moss_core::moss::reply::Dialog::Login.as_str() {
+                if crate::i18n::lang() == crate::i18n::Lang::Zh {
+                    "\n⚠️ 注意：Moss 当前停在登录认证界面，可能需要运行 `cc-moss moss attach` 或 `agy login` 处理。"
+                } else {
+                    "\n⚠️ Note: Moss is currently waiting on login authentication — run `cc-moss moss attach` or `agy login` to complete sign-in."
+                }
+            } else if crate::i18n::lang() == crate::i18n::Lang::Zh {
+                "\n⚠️ 注意：Moss 当前仍有阻塞弹窗需要关注，可运行 `cc-moss moss status` 查看。"
+            } else {
+                "\n⚠️ Note: Moss currently needs attention (blocked on an interactive prompt) — run `cc-moss moss status` to inspect."
+            };
+            text.push_str(note);
+        }
+    }
+    if let Some(rec) = crate::cmd::host::read_boot_recovery(&paths.dir) {
+        if rec.failed > 0 && !text.contains("failed") && !text.contains("失败") {
+            if crate::i18n::lang() == crate::i18n::Lang::Zh {
+                text.push_str(&format!(
+                    "\n⚠️ 其中有 {} 个会话恢复失败，请检查。",
+                    rec.failed
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n⚠️ {} session(s) failed to restore and need attention.",
+                    rec.failed
+                ));
+            }
+        }
     }
     *last_try = Some(Instant::now());
     let dm_channel = match owner_dm_cache {

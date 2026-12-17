@@ -261,6 +261,76 @@ pub(crate) fn enqueue_web_console_dispatch(
 
 // ---------------------------------------------------------------- 01 Overview
 
+#[derive(Debug, Deserialize)]
+struct PersistedNetworkStatus {
+    #[serde(default = "default_network_schema")]
+    schema: u32,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    since_ms: i64,
+    #[serde(default)]
+    updated_at_ms: i64,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    offline_count: u64,
+    #[serde(default)]
+    last_recovery_at_ms: Option<i64>,
+}
+
+fn default_network_schema() -> u32 {
+    1
+}
+
+/// Read `<state>/daemon/network-status.json` directly and normalize to the additive
+/// `/api/v1/overview` `network` payload. Falls back to `online` defaults when absent
+/// or unreadable so older daemons remain 100% compatible.
+fn read_network_status_json(state_dir: &Path, tok: &str) -> Value {
+    let path = state_dir.join("daemon").join("network-status.json");
+    let Some(raw) = read_regular_text_no_follow(&path, 16 * 1024) else {
+        return json!({
+            "schema": 1,
+            "phase": "online",
+            "since_ms": 0,
+            "updated_at_ms": 0,
+            "reason": Value::Null,
+            "offline_count": 0,
+            "last_recovery_at_ms": Value::Null,
+        });
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedNetworkStatus>(&raw) else {
+        return json!({
+            "schema": 1,
+            "phase": "online",
+            "since_ms": 0,
+            "updated_at_ms": 0,
+            "reason": Value::Null,
+            "offline_count": 0,
+            "last_recovery_at_ms": Value::Null,
+        });
+    };
+    let phase = match parsed.phase.as_str() {
+        "offline_hibernating" => "offline_hibernating",
+        "recovering" => "recovering",
+        _ => "online",
+    };
+    let sanitized_reason = parsed
+        .reason
+        .map(|r| scrub_secrets(&r, tok))
+        .filter(|r| !r.trim().is_empty());
+
+    json!({
+        "schema": parsed.schema,
+        "phase": phase,
+        "since_ms": parsed.since_ms,
+        "updated_at_ms": parsed.updated_at_ms,
+        "reason": sanitized_reason,
+        "offline_count": parsed.offline_count,
+        "last_recovery_at_ms": parsed.last_recovery_at_ms,
+    })
+}
+
 /// `GET /api/v1/overview`
 pub fn handle_overview(ctx: &WebContext) -> WebResponse {
     let now = now_ms();
@@ -288,6 +358,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
     let bot_name = resolve_bot_display_name(&ctx.state_dir, &home, slack_status.as_ref());
     let patrol_status = read_patrol_status(&ctx.state_dir);
     let workers_status = read_workers_status(&ctx.state_dir).unwrap_or_default();
+    let network_status = read_network_status_json(&ctx.state_dir, &tok);
 
     // 4. Registry live sessions — MUST use `crate::reconcile::slot_effective_status`
     //    so liveness matches `cc-moss ls` and the macOS client 100%, and Overview ONLY
@@ -699,6 +770,7 @@ pub fn handle_overview(ctx: &WebContext) -> WebResponse {
         "updated_at": rfc3339(now),
         "slack_enabled": slack_enabled,
         "slack_connected": slack_connected,
+        "network": network_status,
         "verdict": {
             "level": verdict_level,
             "headline": verdict_headline,
@@ -2236,5 +2308,50 @@ mod tests {
             ..empty_status
         };
         assert_eq!(compute_index_coverage_pct(dir.path(), Some(&partial)), 75.0);
+    }
+
+    #[test]
+    fn read_network_status_json_defaults_and_parses_phases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file -> online default
+        let missing = read_network_status_json(dir.path(), "");
+        assert_eq!(missing["phase"], "online");
+        assert_eq!(missing["since_ms"], 0);
+        assert_eq!(missing["updated_at_ms"], 0);
+        assert!(missing["reason"].is_null());
+        assert_eq!(missing["offline_count"], 0);
+        assert!(missing["last_recovery_at_ms"].is_null());
+
+        // Malformed JSON -> online default
+        let daemon_dir = dir.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let status_file = daemon_dir.join("network-status.json");
+        std::fs::write(&status_file, "{not-valid-json").unwrap();
+        let invalid = read_network_status_json(dir.path(), "");
+        assert_eq!(invalid["phase"], "online");
+
+        // Valid offline_hibernating payload
+        std::fs::write(
+            &status_file,
+            r#"{
+                "schema": 1,
+                "phase": "offline_hibernating",
+                "since_ms": 1797476700000,
+                "updated_at_ms": 1797476715000,
+                "reason": "dns_probe_failed",
+                "offline_count": 3,
+                "last_recovery_at_ms": 1797476600000
+            }"#,
+        )
+        .unwrap();
+        let offline = read_network_status_json(dir.path(), "");
+        assert_eq!(offline["schema"], 1);
+        assert_eq!(offline["phase"], "offline_hibernating");
+        assert_eq!(offline["since_ms"], 1797476700000i64);
+        assert_eq!(offline["updated_at_ms"], 1797476715000i64);
+        assert_eq!(offline["reason"], "dns_probe_failed");
+        assert_eq!(offline["offline_count"], 3);
+        assert_eq!(offline["last_recovery_at_ms"], 1797476600000i64);
     }
 }

@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { CcMossIcon } from '../../components/CcMossIcon'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   DetailSheet,
@@ -36,6 +37,7 @@ import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { cn } from '../../lib/cn'
 import { formatClockTime, formatRelativeTime } from '../../lib/format'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type { RuntimeItem, RuntimeWatchResponse, WatchModuleStatus } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
@@ -302,6 +304,7 @@ type WatchSnapshot = RuntimeWatchResponse & { disable_agy_autoupdater?: boolean 
 let cachedWatchSnapshot: WatchSnapshot | null = null
 
 export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPageProps>) {
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [data, setData] = useState<WatchSnapshot | null>(() => cachedWatchSnapshot)
   const [loading, setLoading] = useState(() => cachedWatchSnapshot === null)
   const [checking, setChecking] = useState(false)
@@ -375,6 +378,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
 
   const handleCheckUpdates = useCallback(async () => {
     if (checking || checkCooldown.active) return
+    if (!guardAction('检查上游版本')) return
     setChecking(true)
     const pending = notify.loading('正在核查上游版本与巡检状态…', { id: 'moss-watch-check' })
     try {
@@ -392,16 +396,21 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         description: res.message,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('检查更新失败', {
         description: err instanceof Error ? err.message : undefined,
       })
     } finally {
       setChecking(false)
     }
-  }, [checking, checkCooldown, onAlertCountChange])
+  }, [checking, checkCooldown, guardAction, onAlertCountChange])
 
   const handleReconcile = useCallback(async () => {
     if (reconciling || reconcileCooldown.active) return
+    if (!guardAction('修复环境配置')) return
     setReconciling(true)
     const pending = notify.loading('正在执行环境对账…', { id: 'moss-watch-reconcile' })
     try {
@@ -410,6 +419,10 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
       pending.settle.success('环境对账完成', { description: res.message })
       await loadWatch(true)
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('环境对账失败', {
         description: err instanceof Error ? err.message : undefined,
       })
@@ -417,11 +430,12 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
     } finally {
       setReconciling(false)
     }
-  }, [reconciling, reconcileCooldown, loadWatch])
+  }, [reconciling, reconcileCooldown, guardAction, loadWatch])
 
   const handleDispatchUpgrade = useCallback(
     async (target: 'all' | 'claude' | 'agy' = 'all') => {
       if (dispatchingTarget !== null) return
+      if (!guardAction('派发运行时升级')) return
       setDispatchingTarget(target)
       const pending = notify.loading(`正在向 ${botName} 派发升级指令…`, {
         id: `moss-watch-upgrade-${target}`,
@@ -441,6 +455,10 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
           description: res.message || `已交给 ${botName} 执行安全升级与空闲会话重启`,
         })
       } catch (err) {
+        if (isNetworkFrozenError(err)) {
+          pending.dismiss()
+          return
+        }
         pending.settle.error('派发升级指令失败', {
           description: err instanceof Error ? err.message : undefined,
         })
@@ -449,7 +467,14 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
         setDispatchingTarget(null)
       }
     },
-    [dispatchingTarget, botName, upgradeAllCooldown, upgradeClaudeCooldown, upgradeAgyCooldown],
+    [
+      dispatchingTarget,
+      guardAction,
+      botName,
+      upgradeAllCooldown,
+      upgradeClaudeCooldown,
+      upgradeAgyCooldown,
+    ],
   )
 
   const handleCopyPath = useCallback((path: string, label: string) => {
@@ -478,26 +503,30 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             confirmingLabel="修复中…"
             onConfirm={handleReconcile}
             trigger={
-              <button
-                type="button"
-                data-slot="watch-reconcile-btn"
-                aria-label="修复环境配置"
-                disabled={reconciling || reconcileCooldown.active}
-                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:bg-amber hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[104px]"
-              >
-                {reconciling ? (
-                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RiToolsLine className="size-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
-                  {reconciling
-                    ? '修复中…'
-                    : reconcileCooldown.active
-                      ? `已修复 ${reconcileCooldown.remainingSec}s`
-                      : `修复 ${hygieneIssueCount} 项`}
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    data-slot="watch-reconcile-btn"
+                    aria-label="修复环境配置"
+                    disabled={reconciling || reconcileCooldown.active || isFrozen}
+                    className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-amber-border bg-amber-soft px-2.5 text-xs font-semibold text-amber-ink transition-colors hover:bg-amber hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[104px]"
+                  >
+                    {reconciling ? (
+                      <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RiToolsLine className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                      {reconciling
+                        ? '修复中…'
+                        : reconcileCooldown.active
+                          ? `已修复 ${reconcileCooldown.remainingSec}s`
+                          : `修复 ${hygieneIssueCount} 项`}
+                    </span>
+                  </button>
                 </span>
-              </button>
+              </MossTooltip>
             }
           />
         )}
@@ -536,7 +565,7 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                   <span>核查于 {formatCheckedRelative(data?.checked_at)}</span>
                   <button
                     type="button"
-                    disabled={checking || checkCooldown.active}
+                    disabled={checking || checkCooldown.active || isFrozen}
                     onClick={() => void handleCheckUpdates()}
                     className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground transition-colors hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -559,65 +588,75 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
             confirmingLabel="派发中…"
             onConfirm={() => handleDispatchUpgrade('all')}
             trigger={
-              <button
-                type="button"
-                data-slot="watch-primary-action-btn"
-                aria-label="升级运行时"
-                disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
-                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
-              >
-                {dispatchingTarget === 'all' ? (
-                  <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
-                  {dispatchingTarget === 'all'
-                    ? '派发中…'
-                    : upgradeAllCooldown.active
-                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
-                      : '升级运行时'}
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    data-slot="watch-primary-action-btn"
+                    aria-label="升级运行时"
+                    disabled={dispatchingTarget !== null || upgradeAllCooldown.active || isFrozen}
+                    className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground shadow-2xs transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+                  >
+                    {dispatchingTarget === 'all' ? (
+                      <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                      {dispatchingTarget === 'all'
+                        ? '派发中…'
+                        : upgradeAllCooldown.active
+                          ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                          : '升级运行时'}
+                    </span>
+                  </button>
                 </span>
-              </button>
+              </MossTooltip>
             }
           />
         ) : (
           <MossTooltip
             content={
-              checkCooldown.active
-                ? `复检冷却中，请 ${checkCooldown.remainingSec} 秒后再试`
-                : '实时核查上游 Claude / AGY 版本与本机巡检快照'
+              isFrozen
+                ? freezeTooltip
+                : checkCooldown.active
+                  ? `复检冷却中，请 ${checkCooldown.remainingSec} 秒后再试`
+                  : '实时核查上游 Claude / AGY 版本与本机巡检快照'
             }
           >
-            <button
-              type="button"
-              data-slot="watch-primary-action-btn"
-              aria-label="检查更新"
-              disabled={checking || checkCooldown.active || upgradeAllCooldown.active}
-              onClick={() => void handleCheckUpdates()}
-              className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
-            >
-              <RiRefreshLine
-                className={['size-3.5 shrink-0 text-muted-foreground', checking && 'animate-spin']
-                  .filter(Boolean)
-                  .join(' ')}
-                aria-hidden="true"
-              />
-              <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
-                {checking
-                  ? '检查中…'
-                  : upgradeAllCooldown.active
-                    ? `已派发 ${upgradeAllCooldown.remainingSec}s`
-                    : checkCooldown.active
-                      ? `已检查 ${checkCooldown.remainingSec}s`
-                      : '检查更新'}
-              </span>
-            </button>
+            <span className="inline-flex">
+              <button
+                type="button"
+                data-slot="watch-primary-action-btn"
+                aria-label="检查更新"
+                disabled={checking || checkCooldown.active || upgradeAllCooldown.active || isFrozen}
+                onClick={() => void handleCheckUpdates()}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-[var(--r-control)] border border-border bg-card px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-55 sm:min-w-[116px]"
+              >
+                <RiRefreshLine
+                  className={['size-3.5 shrink-0 text-muted-foreground', checking && 'animate-spin']
+                    .filter(Boolean)
+                    .join(' ')}
+                  aria-hidden="true"
+                />
+                <span className="hidden whitespace-nowrap font-mono tabular-nums sm:inline">
+                  {checking
+                    ? '检查中…'
+                    : upgradeAllCooldown.active
+                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                      : checkCooldown.active
+                        ? `已检查 ${checkCooldown.remainingSec}s`
+                        : '检查更新'}
+                </span>
+              </button>
+            </span>
           </MossTooltip>
         )}
       </div>
     ),
     [
+      isFrozen,
+      freezeTooltip,
       checking,
       reconciling,
       dispatchingTarget,
@@ -912,31 +951,35 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
                           confirmingLabel="派发中…"
                           onConfirm={() => handleDispatchUpgrade(item.id as 'claude' | 'agy')}
                           trigger={
-                            <button
-                              type="button"
-                              data-slot={`watch-upgrade-${item.id}-btn`}
-                              aria-label={`升级 ${item.label}`}
-                              disabled={isDispatching || itemCooldown.active}
-                              className={[
-                                'inline-flex h-8 min-w-[94px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                                item.update_available || item.unlinked_sessions > 0
-                                  ? 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground'
-                                  : 'border-border bg-surface-stage text-muted-foreground hover:border-border-control hover:text-foreground',
-                              ].join(' ')}
-                            >
-                              {isDispatching ? (
-                                <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
-                              )}
-                              <span className="whitespace-nowrap font-mono tabular-nums">
-                                {isDispatching
-                                  ? '派发中'
-                                  : itemCooldown.active
-                                    ? `已派 ${itemCooldown.remainingSec}s`
-                                    : '升级'}
+                            <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                              <span className="inline-flex">
+                                <button
+                                  type="button"
+                                  data-slot={`watch-upgrade-${item.id}-btn`}
+                                  aria-label={`升级 ${item.label}`}
+                                  disabled={isDispatching || itemCooldown.active || isFrozen}
+                                  className={[
+                                    'inline-flex h-8 min-w-[94px] cursor-pointer items-center justify-center gap-1 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                                    item.update_available || item.unlinked_sessions > 0
+                                      ? 'border-primary-border bg-primary-soft text-primary-ink hover:bg-primary hover:text-primary-foreground'
+                                      : 'border-border bg-surface-stage text-muted-foreground hover:border-border-control hover:text-foreground',
+                                  ].join(' ')}
+                                >
+                                  {isDispatching ? (
+                                    <RiLoader4Line className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <RiArrowUpCircleLine className="size-3.5 shrink-0" aria-hidden="true" />
+                                  )}
+                                  <span className="whitespace-nowrap font-mono tabular-nums">
+                                    {isDispatching
+                                      ? '派发中'
+                                      : itemCooldown.active
+                                        ? `已派 ${itemCooldown.remainingSec}s`
+                                        : '升级'}
+                                  </span>
+                                </button>
                               </span>
-                            </button>
+                            </MossTooltip>
                           }
                         />
                       )}
@@ -1110,18 +1153,22 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               confirmingLabel="对账中…"
               onConfirm={handleReconcile}
               trigger={
-                <button
-                  type="button"
-                  disabled={reconciling || reconcileCooldown.active}
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <RiToolsLine className="size-3.5" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">
-                    {reconcileCooldown.active
-                      ? `已对账 ${reconcileCooldown.remainingSec}s`
-                      : '一键对账'}
+                <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                  <span className="inline-flex">
+                    <button
+                      type="button"
+                      disabled={reconciling || reconcileCooldown.active || isFrozen}
+                      className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <RiToolsLine className="size-3.5" aria-hidden="true" />
+                      <span className="font-mono tabular-nums">
+                        {reconcileCooldown.active
+                          ? `已对账 ${reconcileCooldown.remainingSec}s`
+                          : '一键对账'}
+                      </span>
+                    </button>
                   </span>
-                </button>
+                </MossTooltip>
               }
             />
           ) : selectedWatch.id === 'runtime_binary' ? (
@@ -1135,18 +1182,22 @@ export function WatchPage({ botName, onAlertCountChange }: Readonly<WatchPagePro
               confirmingLabel="派发中…"
               onConfirm={() => handleDispatchUpgrade('all')}
               trigger={
-                <button
-                  type="button"
-                  disabled={dispatchingTarget !== null || upgradeAllCooldown.active}
-                  className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">
-                    {upgradeAllCooldown.active
-                      ? `已派发 ${upgradeAllCooldown.remainingSec}s`
-                      : '派发升级'}
+                <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                  <span className="inline-flex">
+                    <button
+                      type="button"
+                      disabled={dispatchingTarget !== null || upgradeAllCooldown.active || isFrozen}
+                      className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <RiArrowUpCircleLine className="size-3.5" aria-hidden="true" />
+                      <span className="font-mono tabular-nums">
+                        {upgradeAllCooldown.active
+                          ? `已派发 ${upgradeAllCooldown.remainingSec}s`
+                          : '派发升级'}
+                      </span>
+                    </button>
                   </span>
-                </button>
+                </MossTooltip>
               }
             />
           ) : null)

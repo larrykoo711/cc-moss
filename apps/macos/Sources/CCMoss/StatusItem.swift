@@ -19,6 +19,7 @@ final class StatusItemController {
     private let item: NSStatusItem
     private let icon: MenuBarIcon
     private var onboardingPending = false
+    private var networkFreezeReason: NetworkFreezeReason?
 
     init(model: AppModel) {
         icon = model.icon
@@ -39,14 +40,27 @@ final class StatusItemController {
     private func show(_ image: NSImage) {
         guard let button = item.button else { return }
         button.image = image
-        let label = onboardingPending
-            ? L.t("cc-moss: Finish setup", "cc-moss：完成初始设置")
-            : ("cc-moss: " + icon.state.label)
+        let label: String
+        if onboardingPending {
+            label = L.t("cc-moss: Finish setup", "cc-moss：完成初始设置")
+        } else if let capsule = networkFreezeReason?.capsuleLabel() {
+            label = "cc-moss: \(capsule) — \(icon.state.label)"
+        } else {
+            label = "cc-moss: " + icon.state.label
+        }
         if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
+        let tooltip: String? = networkFreezeReason.map { "cc-moss · \($0.hint())" }
+        if button.toolTip != tooltip { button.toolTip = tooltip }
     }
 
     func setOnboardingPending(_ pending: Bool) {
         onboardingPending = pending
+        show(icon.image)
+    }
+
+    func setNetworkFreezeReason(_ reason: NetworkFreezeReason?) {
+        guard networkFreezeReason != reason else { return }
+        networkFreezeReason = reason
         show(icon.image)
     }
 
@@ -482,6 +496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         status.setOnboardingPending(FirstRunLaunchGate.isLocked(.standard))
+        status.setNetworkFreezeReason(model.interactionFreezeReason)
+        model.onNetworkStatusChange = { [weak status] _, reason in
+            status?.setNetworkFreezeReason(reason)
+        }
         statusItem = status
         // The global shortcut does what a click on the icon does (or tests
         // itself on Step 5 of Welcome, never opening the panel while locked).
@@ -587,6 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // An update can take Accessibility away; the panel says so.
         PermissionCenter.shared.checkAtLaunch(terminals: model.terminals, client: model.client)
         startSlackPresence()
+        startNetworkMonitor()
         if openPendingLink, let link = pendingLink {
             pendingLink = nil
             linkLog.debug("pending link handled")
@@ -646,6 +665,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let cfg = await client.slackConfig()
             SlackPresenceMonitor.shared.update(enabled: cfg.enabled && cfg.presenceRoute, awayAfterMinutes: cfg.awayAfterMinutes)
         }
+    }
+
+    /// Watches macOS network reachability (`NWPathMonitor`) and publishes fresh hints for daemon offline hibernation.
+    private func startNetworkMonitor() {
+        NetworkMonitor.shared.start(
+            stateDirProvider: { [weak self] in self?.model.effectiveStateDir },
+            onPathChange: { [weak self] _, _ in
+                self?.model.reloadNetworkStatus()
+            }
+        )
     }
 
     /// Opened again (Spotlight, `open -a cc-moss`, the Dock icon when it
@@ -802,6 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !duplicateInstance {
             SlackPresenceMonitor.shared.stop()
+            NetworkMonitor.shared.stop()
         }
     }
 
@@ -915,6 +945,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.syncBackgroundAlerts()
                 self.events?.resume()
                 SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
+                NetworkMonitor.shared.handleWake()
+                self.model.reloadNetworkStatus()
             }
         })
         defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in

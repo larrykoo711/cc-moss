@@ -152,6 +152,10 @@ extension AppModel {
     /// background (never popping open Terminal) and surfaces Moss's reply /
     /// confirmation buttons in a native panel card as soon as Moss answers.
     func handOffToMoss(_ text: String, needsConfirmation: Bool = false) {
+        guard !interactionFrozen else {
+            if let hint = networkFreezeHint { say(hint) }
+            return
+        }
         if isMossHostMode {
             // Host mode skips startup `mossChat`, so prime the reply watch before sending
             // so even a fast reply on the first fetch surfaces to the confirmation card.
@@ -190,6 +194,10 @@ extension AppModel {
     /// Send something to Moss; the conversation is read again once cc-moss
     /// has it, so the message shows as logged.
     func sayToMoss(_ text: String) {
+        guard !interactionFrozen else {
+            if let hint = networkFreezeHint { say(hint) }
+            return
+        }
         noteQuickUse(text)
         // The guess was for what you'd say now; you've said something, and
         // an answer still on its way is for the old turn.
@@ -202,6 +210,10 @@ extension AppModel {
     }
 
     func chooseForMoss(_ reply: String, on message: String) {
+        guard !interactionFrozen else {
+            if let hint = networkFreezeHint { say(hint) }
+            return
+        }
         noteQuickUse(reply)
         Task {
             await mossDesk.choose(reply, on: message)

@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { cn } from '../lib/cn'
 import { formatRelativeTime, formatShortTimestamp } from '../lib/format'
+import { isNetworkFrozenError } from '../lib/networkState'
 import { notify } from '../lib/notify'
 import { useMossEvents } from '../lib/sse'
 import type {
@@ -25,6 +26,7 @@ import { useActionCooldown } from '../lib/useActionCooldown'
 import { CronEditorSheet } from './CronEditorSheet'
 import { MossTooltip, PopConfirm, StatusPill } from './larry-ui'
 import { MossSwitch } from './MossSwitch'
+import { useNetworkFreeze } from './NetworkContext'
 
 export interface CronManagerPanelProps {
   botName?: string
@@ -36,10 +38,12 @@ export interface CronManagerPanelProps {
 function CronRunNowButton({
   job,
   disabled,
+  freezeTooltip,
   onRunNow,
 }: Readonly<{
   job: CronJobItem
   disabled: boolean
+  freezeTooltip?: string
   onRunNow: (job: CronJobItem) => Promise<void>
 }>) {
   const cooldown = useActionCooldown(`cron:run:${job.id}`, 20)
@@ -59,24 +63,27 @@ function CronRunNowButton({
   return (
     <MossTooltip
       content={
-        cooldown.active
+        freezeTooltip ||
+        (cooldown.active
           ? `已触发执行，${cooldown.remainingSec}s 后可再次手动运行`
-          : `立即运行「${job.name}」`
+          : `立即运行「${job.name}」`)
       }
     >
-      <button
-        type="button"
-        data-slot={`cron-run-${job.id}`}
-        aria-label={`立即运行 ${job.name}`}
-        disabled={disabled || running || cooldown.active}
-        onClick={() => void handleClick()}
-        className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <RiPlayFill className="size-3 shrink-0" aria-hidden="true" />
-        <span className="font-mono tabular-nums">
-          {running ? '触发中' : cooldown.active ? `${cooldown.remainingSec}s` : '运行'}
-        </span>
-      </button>
+      <span className="inline-flex">
+        <button
+          type="button"
+          data-slot={`cron-run-${job.id}`}
+          aria-label={`立即运行 ${job.name}`}
+          disabled={disabled || running || cooldown.active}
+          onClick={() => void handleClick()}
+          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-border bg-surface-stage px-2 text-[11px] font-medium text-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <RiPlayFill className="size-3 shrink-0" aria-hidden="true" />
+          <span className="font-mono tabular-nums">
+            {running ? '触发中' : cooldown.active ? `${cooldown.remainingSec}s` : '运行'}
+          </span>
+        </button>
+      </span>
     </MossTooltip>
   )
 }
@@ -101,6 +108,7 @@ export function CronManagerPanel({
   externalJobs,
   onJobsChanged,
 }: Readonly<CronManagerPanelProps>) {
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [internalJobs, setInternalJobs] = useState<CronJobItem[]>([])
   const [loading, setLoading] = useState(externalJobs === undefined)
   const [sessions, setSessions] = useState<TeamSessionNode[]>([])
@@ -183,6 +191,7 @@ export function CronManagerPanel({
   }
 
   const handleSubmitEditor = async (payload: CronJobMutationInput, editingId: string | null) => {
+    if (!guardAction(editingId ? '更新定时任务' : '创建定时任务')) return
     setMutating(true)
     try {
       if (editingId) {
@@ -196,6 +205,7 @@ export function CronManagerPanel({
       setEditingJob(null)
       await loadJobs(true)
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error(editingId ? '更新定时任务失败' : '创建定时任务失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -206,6 +216,7 @@ export function CronManagerPanel({
 
   const handleToggleEnabled = async (job: CronJobItem, nextEnabled: boolean) => {
     if (mutating) return
+    if (!guardAction(nextEnabled ? '启用定时任务' : '暂停定时任务')) return
     setMutating(true)
     if (externalJobs === undefined) {
       setInternalJobs((prev) =>
@@ -217,9 +228,11 @@ export function CronManagerPanel({
       notify.success(nextEnabled ? `已启用「${job.name}」` : `已暂停「${job.name}」`)
       await loadJobs(true)
     } catch (err) {
-      notify.error('更新定时任务状态失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
-      })
+      if (!isNetworkFrozenError(err)) {
+        notify.error('更新定时任务状态失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
+      }
       await loadJobs(true)
     } finally {
       setMutating(false)
@@ -227,6 +240,7 @@ export function CronManagerPanel({
   }
 
   const handleRunNow = async (job: CronJobItem) => {
+    if (!guardAction(`运行定时任务「${job.name}」`)) return
     const pending = notify.loading(`正在立即触发「${job.name}」…`, {
       id: `moss-cron-run-${job.id}`,
     })
@@ -237,6 +251,10 @@ export function CronManagerPanel({
       })
       await loadJobs(true)
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error(`触发「${job.name}」失败`, {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -245,12 +263,14 @@ export function CronManagerPanel({
   }
 
   const handleDelete = async (job: CronJobItem) => {
+    if (!guardAction('删除定时任务')) return
     setMutating(true)
     try {
       await api.deleteCronJob(job.id)
       notify.info(`已删除定时任务「${job.name}」`)
       await loadJobs(true)
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error('删除定时任务失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -281,16 +301,20 @@ export function CronManagerPanel({
               {enabledCount}/{jobs.length} 启用
             </StatusPill>
           </div>
-          <button
-            type="button"
-            data-slot="cron-create-btn"
-            disabled={mutating}
-            onClick={handleOpenCreate}
-            className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <RiAddLine className="size-3.5" aria-hidden="true" />
-            <span>新建任务</span>
-          </button>
+          <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+            <span className="inline-flex">
+              <button
+                type="button"
+                data-slot="cron-create-btn"
+                disabled={mutating || isFrozen}
+                onClick={handleOpenCreate}
+                className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] border border-primary bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RiAddLine className="size-3.5" aria-hidden="true" />
+                <span>新建任务</span>
+              </button>
+            </span>
+          </MossTooltip>
         </div>
 
         {/* Jobs List */}
@@ -413,20 +437,23 @@ export function CronManagerPanel({
                   <div className="flex shrink-0 items-center justify-end gap-1.5">
                     <CronRunNowButton
                       job={job}
-                      disabled={mutating}
+                      disabled={mutating || isFrozen}
+                      freezeTooltip={isFrozen ? freezeTooltip : undefined}
                       onRunNow={handleRunNow}
                     />
 
-                    <MossTooltip content={`编辑「${job.name}」`}>
-                      <button
-                        type="button"
-                        aria-label={`编辑 ${job.name}`}
-                        disabled={mutating}
-                        onClick={() => handleOpenEdit(job)}
-                        className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <RiEditLine className="size-3.5" aria-hidden="true" />
-                      </button>
+                    <MossTooltip content={isFrozen ? freezeTooltip : `编辑「${job.name}」`}>
+                      <span className="inline-flex">
+                        <button
+                          type="button"
+                          aria-label={`编辑 ${job.name}`}
+                          disabled={mutating || isFrozen}
+                          onClick={() => handleOpenEdit(job)}
+                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <RiEditLine className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </span>
                     </MossTooltip>
 
                     <PopConfirm
@@ -440,21 +467,25 @@ export function CronManagerPanel({
                       confirmingLabel="删除中…"
                       onConfirm={() => handleDelete(job)}
                       trigger={
-                        <button
-                          type="button"
-                          aria-label={`删除 ${job.name}`}
-                          disabled={mutating}
-                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
-                        </button>
+                        <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                          <span className="inline-flex">
+                            <button
+                              type="button"
+                              aria-label={`删除 ${job.name}`}
+                              disabled={mutating || isFrozen}
+                              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-control-sm)] border border-border bg-card text-muted-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <RiDeleteBin6Line className="size-3.5" aria-hidden="true" />
+                            </button>
+                          </span>
+                        </MossTooltip>
                       }
                     />
 
                     <div className="ml-1 pl-1.5 border-l border-border/70">
                       <MossSwitch
                         checked={job.enabled}
-                        disabled={mutating || isCompletedOnce}
+                        disabled={mutating || isCompletedOnce || isFrozen}
                         ariaLabel={`切换 ${job.name} 启用状态`}
                         onCheckedChange={(next) => void handleToggleEnabled(job, next)}
                       />

@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { cn } from '../lib/cn'
 import { formatClockTime } from '../lib/format'
+import { isNetworkFrozenError } from '../lib/networkState'
 import { notify } from '../lib/notify'
 import { reconnectMossEvents, useMossEvents } from '../lib/sse'
 import type { SwitchesResponse } from '../lib/types'
@@ -19,6 +20,7 @@ import { useActionCooldown } from '../lib/useActionCooldown'
 import { CronManagerPanel } from './CronManagerPanel'
 import { DetailSheet, MossTooltip, PopConfirm, StatusPill } from './larry-ui'
 import { MossSwitch } from './MossSwitch'
+import { useNetworkFreeze } from './NetworkContext'
 
 export interface RuntimeSwitchesSheetProps {
   botName?: string
@@ -38,6 +40,7 @@ export function RuntimeSwitchesSheet({
   open,
   onOpenChange,
 }: Readonly<RuntimeSwitchesSheetProps>) {
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [data, setData] = useState<SwitchesResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -110,6 +113,7 @@ export function RuntimeSwitchesSheet({
 
   const handleToggleJoinIntro = async (nextVal: boolean) => {
     if (!data || savingRef.current) return
+    if (!guardAction('切换入群自我介绍')) return
     const prev = data
     savingRef.current = true
     loadSeqRef.current += 1
@@ -122,9 +126,11 @@ export function RuntimeSwitchesSheet({
       notify.success(nextVal ? '已开启新进群自我介绍' : '已关闭新进群自我介绍')
     } catch (err) {
       setData(prev)
-      notify.error('更新入群开关失败', {
-        description: err instanceof Error ? err.message : '变更已自动回滚',
-      })
+      if (!isNetworkFrozenError(err)) {
+        notify.error('更新入群开关失败', {
+          description: err instanceof Error ? err.message : '变更已自动回滚',
+        })
+      }
     } finally {
       savingRef.current = false
       setSaving(false)
@@ -135,6 +141,7 @@ export function RuntimeSwitchesSheet({
 
   const handleRotateToken = async () => {
     if (savingRef.current || rotateCooldown.active) return
+    if (!guardAction('轮换本地访问令牌')) return
     savingRef.current = true
     loadSeqRef.current += 1
     loadAbortRef.current?.abort()
@@ -153,6 +160,10 @@ export function RuntimeSwitchesSheet({
       })
       await loadSwitches({ silent: true, force: true })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('轮换本地访问令牌失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -284,7 +295,7 @@ export function RuntimeSwitchesSheet({
                 ) : (
                   <MossSwitch
                     checked={data.slack_join_intro}
-                    disabled={saving || rotating}
+                    disabled={saving || rotating || isFrozen}
                     ariaLabel="切换新进群自我介绍"
                     onCheckedChange={(next) => void handleToggleJoinIntro(next)}
                   />
@@ -337,20 +348,24 @@ export function RuntimeSwitchesSheet({
                   confirmingLabel="轮换中…"
                   onConfirm={handleRotateToken}
                   trigger={
-                    <button
-                      type="button"
-                      disabled={rotating || saving || loading || rotateCooldown.active}
-                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <RiKey2Line className="size-3.5" aria-hidden="true" />
-                      <span className="font-mono tabular-nums">
-                        {rotating
-                          ? '轮换中…'
-                          : rotateCooldown.active
-                            ? `已轮换 ${rotateCooldown.remainingSec}s`
-                            : '轮换'}
+                    <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                      <span className="inline-flex">
+                        <button
+                          type="button"
+                          disabled={rotating || saving || loading || rotateCooldown.active || isFrozen}
+                          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-border-control bg-card-soft px-2.5 text-xs font-semibold text-foreground transition-colors hover:border-crimson-border hover:bg-crimson-soft hover:text-crimson-ink disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <RiKey2Line className="size-3.5" aria-hidden="true" />
+                          <span className="font-mono tabular-nums">
+                            {rotating
+                              ? '轮换中…'
+                              : rotateCooldown.active
+                                ? `已轮换 ${rotateCooldown.remainingSec}s`
+                                : '轮换'}
+                          </span>
+                        </button>
                       </span>
-                    </button>
+                    </MossTooltip>
                   }
                 />
               </div>

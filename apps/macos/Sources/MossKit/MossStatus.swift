@@ -358,6 +358,40 @@ extension MossStatus {
         if let lastError { return t("Last try: \(lastError)", "上次尝试：\(lastError)") }
         return nil
     }
+
+    /// Network-aware version of `problem(lang:)`: while the daemon reports
+    /// offline hibernation or post-outage recovery, surface that calm status
+    /// instead of false login prompts or stale backend errors.
+    public func effectiveProblem(
+        networkStatus: NetworkStatus = .online,
+        lang: Lang = L.lang
+    ) -> String? {
+        guard enabled else { return nil }
+        if let networkText = networkStatus.statusText(lang: lang) {
+            return networkText
+        }
+        return problem(lang: lang)
+    }
+
+    /// Network-aware version of `activityLine(now:lang:)`: suppresses misleading
+    /// login or restart messages while the daemon is hibernating or recovering.
+    public func effectiveActivityLine(
+        networkStatus: NetworkStatus = .online,
+        now: Date = L.clock(),
+        lang: Lang = L.lang
+    ) -> String {
+        if enabled, let networkText = networkStatus.statusText(lang: lang) {
+            return networkText
+        }
+        return activityLine(now: now, lang: lang)
+    }
+
+    /// Suppress false "Sign in to <backend> first" banners while offline or recovering
+    /// from a network outage so the user sees the calm hibernation indicator instead.
+    public func shouldSuppressBlockedBanner(networkStatus: NetworkStatus) -> Bool {
+        guard networkStatus.isOfflineOrRecovering, activity == .blocked else { return false }
+        return blocked?.kind == .login
+    }
 }
 
 /// What the Moss card knows: not asked yet, the answer, or why there is none.

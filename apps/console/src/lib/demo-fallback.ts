@@ -653,8 +653,18 @@ export const demoApi = {
 
   getOverview(): OverviewResponse {
     const counts = computeCounts(demoTodos)
+    const nowMs = Date.now()
     return {
-      updated_at: new Date().toISOString(),
+      updated_at: new Date(nowMs).toISOString(),
+      network: {
+        schema: 1,
+        phase: 'online',
+        since_ms: nowMs,
+        updated_at_ms: nowMs,
+        reason: null,
+        offline_count: 0,
+        last_recovery_at_ms: null,
+      },
       verdict: {
         level: 'warn',
         headline: 'Moss 运转平稳 · 2 项待 Slack 批复',

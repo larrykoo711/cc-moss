@@ -32,6 +32,7 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { IdentityDriftInfo, IdentityInfo, KnowledgePersonaCard } from '../../lib/types'
@@ -226,6 +227,7 @@ export function PersonaMasonry({
         onDocSaved?.()
       }
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error('同步人格身份失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -241,6 +243,7 @@ export function PersonaMasonry({
         description: res.message || `已交由 ${res.bot_name || botName} 审阅并润色 IDENTITY.md 与 SOUL.md`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) return
       notify.error('派发人设润色失败', {
         description: err instanceof Error ? err.message : '请稍后重试',
       })
@@ -261,9 +264,11 @@ export function PersonaMasonry({
       notify.success('文档已保存', { description: `${res.rel_path} · 已刷新本地索引` })
       onDocSaved?.()
     } catch (err) {
-      notify.error('保存 Markdown 失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
-      })
+      if (!isNetworkFrozenError(err)) {
+        notify.error('保存 Markdown 失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
+      }
     } finally {
       setSaving(false)
     }

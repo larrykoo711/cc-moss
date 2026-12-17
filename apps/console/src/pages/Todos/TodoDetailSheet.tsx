@@ -9,13 +9,16 @@ import {
 } from '@remixicon/react'
 import { useEffect, useState } from 'react'
 import { AgentIcon, agentDisplayName } from '../../components/AgentIcon'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import {
   DetailSheet,
+  MossTooltip,
   PopConfirm,
   StatusPill,
   useComposingKeyGuard,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import type { TodoColumn, TodoItem, TodoStep } from '../../lib/types'
 import { useActionCooldown } from '../../lib/useActionCooldown'
@@ -145,6 +148,7 @@ export function TodoDetailSheet({
   onNavigate,
 }: Readonly<TodoDetailSheetProps>) {
   const [newStepText, setNewStepText] = useState('')
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const [busy, setBusy] = useState(false)
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>('advance')
   const ime = useComposingKeyGuard()
@@ -222,6 +226,7 @@ export function TodoDetailSheet({
 
   const handleDispatchToAgent = async () => {
     if (dispatchCooldown.active) return
+    if (!guardAction('派发任务给分身')) return
     const modeLabel = dispatchMode === 'decompose' ? '拆解子步骤' : '推进当前进度'
     const toastHandle = notify.loading(`正在交给 ${botName} ${modeLabel}…`, {
       id: `todo-dispatch-${todo.id}`,
@@ -234,6 +239,10 @@ export function TodoDetailSheet({
         description: ack.message || `${todo.id} 将按「${modeLabel}」自动更新看板`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        toastHandle.dismiss()
+        return
+      }
       toastHandle.settle.error(`派发给 ${botName} 失败`, {
         description: err instanceof Error ? err.message : '请确认分身会话在线',
       })
@@ -279,21 +288,25 @@ export function TodoDetailSheet({
             confirmingLabel="派发中…"
             onConfirm={handleDispatchToAgent}
             trigger={
-              <button
-                type="button"
-                disabled={busy || dispatchCooldown.active}
-                aria-label="让分身拆解或推进任务"
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RiSparkling2Line className="size-3.5" aria-hidden="true" />
-                <span className="hidden font-mono tabular-nums sm:inline">
-                  {dispatchCooldown.active
-                    ? `已派发 ${dispatchCooldown.remainingSec}s`
-                    : todo.steps.length === 0
-                      ? '让分身拆解'
-                      : '让分身推进'}
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    disabled={busy || dispatchCooldown.active || isFrozen}
+                    aria-label="让分身拆解或推进任务"
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border border-primary-border bg-primary-soft px-2.5 text-xs font-semibold text-primary-ink transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiSparkling2Line className="size-3.5" aria-hidden="true" />
+                    <span className="hidden font-mono tabular-nums sm:inline">
+                      {dispatchCooldown.active
+                        ? `已派发 ${dispatchCooldown.remainingSec}s`
+                        : todo.steps.length === 0
+                          ? '让分身拆解'
+                          : '让分身推进'}
+                    </span>
+                  </button>
                 </span>
-              </button>
+              </MossTooltip>
             }
           >
             <div className="grid grid-cols-2 gap-1.5 pt-0.5">
@@ -346,14 +359,18 @@ export function TodoDetailSheet({
             confirmingLabel="删除中…"
             onConfirm={handleDeleteConfirm}
             trigger={
-              <button
-                type="button"
-                disabled={busy}
-                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RiDeleteBinLine className="size-3.5" aria-hidden="true" />
-                <span>删除任务</span>
-              </button>
+              <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                <span className="inline-flex">
+                  <button
+                    type="button"
+                    disabled={busy || isFrozen}
+                    className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[var(--r-control)] border border-crimson-border bg-crimson-soft px-3 text-xs font-semibold text-crimson-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RiDeleteBinLine className="size-3.5" aria-hidden="true" />
+                    <span>删除任务</span>
+                  </button>
+                </span>
+              </MossTooltip>
             }
           />
         </>
@@ -378,7 +395,7 @@ export function TodoDetailSheet({
               <button
                 key={opt.id}
                 type="button"
-                disabled={busy || active}
+                disabled={busy || active || isFrozen}
                 onClick={() => void handleMoveColumn(opt.id)}
                 className={[
                   'inline-flex h-8 cursor-pointer items-center rounded-[var(--r-control-sm)] border px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed',

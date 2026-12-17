@@ -81,6 +81,8 @@ export interface ConsoleShellProps {
   headerLeft?: ReactNode
   headerCenter?: ReactNode
   headerRight?: ReactNode
+  /** Optional slim banner mounted flush below header across both scroll and fixed layouts. */
+  topBanner?: ReactNode
   headerVariant?: ShellHeaderVariant
   sidebarCollapsible?: SidebarCollapseMode
   sidebarOpen?: boolean
@@ -150,6 +152,7 @@ export function ConsoleShell({
   headerLeft,
   headerCenter,
   headerRight,
+  topBanner,
   headerVariant,
   sidebarCollapsible = 'icon',
   sidebarOpen: controlledSidebarOpen,
@@ -644,6 +647,8 @@ export function ConsoleShell({
             <div className="flex shrink-0 items-center gap-1.5">{headerRight}</div>
           )}
         </header>
+
+        {topBanner}
 
         <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <main

@@ -19,8 +19,10 @@ public enum StateChange {
         public static let asks = Scope(rawValue: 1 << 1)
         /// Moss conversation log changed (`moss/chat.jsonl`).
         public static let mossChat = Scope(rawValue: 1 << 2)
+        /// Daemon network hibernation status changed (`daemon/network-status.json`).
+        public static let networkStatus = Scope(rawValue: 1 << 3)
         /// Full rescan when FSEvents drops events.
-        public static let all: Scope = [.registry, .asks, .mossChat]
+        public static let all: Scope = [.registry, .asks, .mossChat, .networkStatus]
     }
 
     /// Which channel a single changed path belongs to, or empty if ignored.
@@ -34,6 +36,7 @@ public enum StateChange {
         // the database itself may not change until SQLite folds its log in.
         if rel == "registry.changed" { return .registry }
         if rel == "moss/chat.jsonl" { return .mossChat }
+        if rel == "daemon/network-status.json" { return .networkStatus }
         if rel == "registry.db" { return announced ? [] : .registry }
         // A question written, answered or withdrawn; not who's listening.
         if rel.hasPrefix("asks/") && !rel.hasPrefix("asks/takers/") && rel.hasSuffix(".json") { return .asks }
@@ -66,7 +69,7 @@ public enum StateChange {
     /// when a question is written, answered or withdrawn.
     public static func polledFiles(in stateDir: String) -> [String] {
         let base = stateDir.hasSuffix("/") ? stateDir : stateDir + "/"
-        return ["registry.changed", "registry.db", "moss/chat.jsonl", "asks"].map { base + $0 }
+        return ["registry.changed", "registry.db", "moss/chat.jsonl", "daemon/network-status.json", "asks"].map { base + $0 }
     }
 
     /// Channel for one entry returned by `polledFiles(in:)`.

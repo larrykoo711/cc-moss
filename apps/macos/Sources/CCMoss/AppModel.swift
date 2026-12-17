@@ -115,6 +115,23 @@ final class AppModel {
     @ObservationIgnored private var watchedDir: String?
     /// The cc-moss state directory learned from the latest snapshot.
     var stateDir: String? { watchedDir }
+    /// Resolved state directory, falling back to the standard Rust daemon default
+    /// (`$CC_MOSS_STATE_DIR` > `$XDG_STATE_HOME/cc-moss` > `~/.local/state/cc-moss`)
+    /// before the first snapshot completes.
+    var effectiveStateDir: String { watchedDir ?? NetworkStatusStore.defaultStateDir() }
+    /// Live network hibernation status published by the daemon (`<stateDir>/daemon/network-status.json`).
+    var networkStatus: NetworkStatus = .online {
+        didSet { syncInteractionFreezeState() }
+    }
+    /// Active freeze reason while offline-hibernating, recovering, or in the 5s post-recovery settle window.
+    var interactionFreezeReason: NetworkFreezeReason? = nil
+    /// True while mutating / network-dependent UI controls must remain frozen.
+    var interactionFrozen: Bool { interactionFreezeReason != nil }
+    /// Bilingual freeze hint for tooltips and disabled control feedback (`nil` when interactive).
+    var networkFreezeHint: String? { interactionFreezeReason?.hint() }
+    @ObservationIgnored private var freezeCooldownTimer: Timer?
+    /// Notifies `StatusItemController` when network hibernation / freeze state changes.
+    @ObservationIgnored var onNetworkStatusChange: ((NetworkStatus, NetworkFreezeReason?) -> Void)?
     /// Stands in for the watcher while FSEvents doesn't answer.
     @ObservationIgnored private var poller: StatePoller?
     @ObservationIgnored private var timer: Timer?
@@ -434,6 +451,7 @@ final class AppModel {
             if panelShown && !oldValue {
                 panelOpeningMossSync = true
                 PanelOpenedMark.touchIfShown(true, stateDir: watchedDir)
+                reloadNetworkStatus()
             }
             // The "what's new" card: on the first open after an upgrade, for that open only.
             if panelShown && !oldValue { showWhatsNewIfNew() }
@@ -678,6 +696,7 @@ final class AppModel {
             }
         }
         refresh()
+        reloadNetworkStatus()
         Task {
             await loadDefaultAgent()
             await loadDefaultEffort()
@@ -750,6 +769,10 @@ final class AppModel {
 
     /// Toggle the default coding assistant between Claude Code and Antigravity.
     func switchDefaultAgent() {
+        guard !interactionFrozen else {
+            if let hint = networkFreezeHint { say(hint) }
+            return
+        }
         guard client != nil, !switchingDefaultAgent else { return }
         let next: AgentKind = defaultAgent == .claude ? .agy : .claude
         switchingDefaultAgent = true
@@ -766,6 +789,10 @@ final class AppModel {
 
     /// Update built-in assistant skills via `cc-moss setup --skills-only --yes` without overwriting custom ones.
     func syncToolkitSkills() {
+        guard !interactionFrozen else {
+            if let hint = networkFreezeHint { say(hint) }
+            return
+        }
         guard let client, !syncingToolkitSkills else { return }
         let expectedPath = cliPath
         syncingToolkitSkills = true
@@ -804,10 +831,52 @@ final class AppModel {
         Task { await flight.request() }
     }
 
+    /// Reloads `<stateDir>/daemon/network-status.json` off the main actor.
+    func reloadNetworkStatus() {
+        let dir = effectiveStateDir
+        Task.detached(priority: .utility) { [weak self] in
+            let loaded = NetworkStatusStore.read(stateDir: dir)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.networkStatus != loaded {
+                    self.networkStatus = loaded
+                } else {
+                    self.syncInteractionFreezeState()
+                }
+            }
+        }
+    }
+
+    /// Recomputes `interactionFreezeReason` and arms a one-shot timer when in the
+    /// 5-second post-recovery settle cooldown so controls unfreeze automatically.
+    func syncInteractionFreezeState(now: Date = Date()) {
+        let reason = networkStatus.freezeReason(now: now)
+        let changed = interactionFreezeReason != reason
+        if changed {
+            interactionFreezeReason = reason
+        }
+        freezeCooldownTimer?.invalidate()
+        freezeCooldownTimer = nil
+        if let remaining = networkStatus.remainingFreezeCooldown(now: now) {
+            let timer = Timer(timeInterval: remaining + 0.05, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncInteractionFreezeState()
+                }
+            }
+            timer.tolerance = 0.05
+            RunLoop.main.add(timer, forMode: .common)
+            freezeCooldownTimer = timer
+        }
+        onNetworkStatusChange?(networkStatus, reason)
+    }
+
     /// Something worth seeing changed: route by channel so Slack writing
     /// `moss/chat.jsonl` stays on the Moss channel and never triggers an
     /// unrelated `cc-moss ls` + `ask list` refresh.
     private func changed(_ scopes: StateChange.Scope) {
+        if scopes.contains(.networkStatus) {
+            reloadNetworkStatus()
+        }
         if scopes.contains(.mossChat) {
             markMossChatDirty()
         }
@@ -949,8 +1018,10 @@ final class AppModel {
         }
         // Opened before the folder was known (a cold launch by a link): mark it now.
         PanelOpenedMark.touchIfShown(panelShown, stateDir: dir)
-        // Presence monitor may have started before the state directory was known.
+        // Presence and network monitors may have started before the state directory was known.
         SlackPresenceMonitor.shared.evaluateNow(forceWrite: true)
+        NetworkMonitor.shared.publishNow()
+        reloadNetworkStatus()
     }
 
     /// The watcher started off the main thread: kept if the folder is still

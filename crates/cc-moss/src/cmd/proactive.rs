@@ -189,6 +189,7 @@ pub struct ProactiveRunner {
     state: PathBuf,
     cfg_path: PathBuf,
     daemon_stop: Option<Arc<AtomicBool>>,
+    network_offline: Option<Arc<AtomicBool>>,
     engine: PatrolEngine,
     dedup: SemanticDedupCache,
     last_patrol_tick: Option<Instant>,
@@ -225,6 +226,7 @@ pub struct ProactiveSupervisor {
     state: PathBuf,
     cfg_path: PathBuf,
     daemon_stop: Arc<AtomicBool>,
+    network_offline: Arc<AtomicBool>,
     worker_stop: Option<Arc<AtomicBool>>,
     handle: Option<std::thread::JoinHandle<()>>,
     spawned_at: Option<Instant>,
@@ -244,6 +246,7 @@ impl ProactiveSupervisor {
             state,
             cfg_path,
             daemon_stop,
+            network_offline: Arc::new(AtomicBool::new(false)),
             worker_stop: None,
             handle: None,
             spawned_at: None,
@@ -251,6 +254,12 @@ impl ProactiveSupervisor {
             next_check: Instant::now(),
             was_enabled: None,
         }
+    }
+
+    /// Attach daemon-owned network offline flag so agent-backed cron dispatch and
+    /// upstream runtime/skill network checks pause cleanly while offline.
+    pub fn set_network_offline(&mut self, flag: Arc<AtomicBool>) {
+        self.network_offline = flag;
     }
 
     pub fn tick(&mut self, now: Instant, log_fn: &dyn Fn(&str)) {
@@ -305,6 +314,7 @@ impl ProactiveSupervisor {
             self.cfg_path.clone(),
             Arc::clone(&self.daemon_stop),
             Arc::clone(&worker_stop),
+            Arc::clone(&self.network_offline),
         ) {
             Ok(handle) => {
                 self.worker_stop = Some(worker_stop);
@@ -349,6 +359,7 @@ fn worker_with_config(
     cfg_path: PathBuf,
     daemon_stop: Arc<AtomicBool>,
     worker_stop: Arc<AtomicBool>,
+    network_offline: Arc<AtomicBool>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("cc-moss-proactive".into())
@@ -359,8 +370,12 @@ fn worker_with_config(
                 let stamped = format!("{} {line}", rfc3339(now_ms()));
                 let _ = moss_core::daemon::append_log(&paths.log, &stamped);
             };
-            let mut runner =
-                ProactiveRunner::with_config(state, cfg_path.clone(), Arc::clone(&daemon_stop));
+            let mut runner = ProactiveRunner::with_config_and_network(
+                state,
+                cfg_path.clone(),
+                Arc::clone(&daemon_stop),
+                network_offline,
+            );
             let should_stop =
                 || daemon_stop.load(Ordering::Relaxed) || worker_stop.load(Ordering::Relaxed);
             while !should_stop() {
@@ -385,20 +400,41 @@ fn worker_with_config(
 #[allow(dead_code)]
 pub fn worker(state: PathBuf, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
     let cfg_path = moss_core::config::config_path();
-    worker_with_config(state, cfg_path, Arc::clone(&stop), stop)
+    worker_with_config(
+        state,
+        cfg_path,
+        Arc::clone(&stop),
+        stop,
+        Arc::new(AtomicBool::new(false)),
+    )
 }
 
 impl ProactiveRunner {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(state: PathBuf) -> Self {
-        Self::new_inner(state, moss_core::config::config_path(), None)
+        Self::new_inner(state, moss_core::config::config_path(), None, None)
     }
 
+    #[allow(dead_code)]
     pub fn with_config(state: PathBuf, cfg_path: PathBuf, daemon_stop: Arc<AtomicBool>) -> Self {
-        Self::new_inner(state, cfg_path, Some(daemon_stop))
+        Self::new_inner(state, cfg_path, Some(daemon_stop), None)
     }
 
-    fn new_inner(state: PathBuf, cfg_path: PathBuf, daemon_stop: Option<Arc<AtomicBool>>) -> Self {
+    pub fn with_config_and_network(
+        state: PathBuf,
+        cfg_path: PathBuf,
+        daemon_stop: Arc<AtomicBool>,
+        network_offline: Arc<AtomicBool>,
+    ) -> Self {
+        Self::new_inner(state, cfg_path, Some(daemon_stop), Some(network_offline))
+    }
+
+    fn new_inner(
+        state: PathBuf,
+        cfg_path: PathBuf,
+        daemon_stop: Option<Arc<AtomicBool>>,
+        network_offline: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let prev = read_patrol_status(&state);
         let (nudged_count, archived_count, hourly_activity) = prev
             .map(|s| (s.nudged_count, s.archived_count, s.hourly_activity))
@@ -407,6 +443,7 @@ impl ProactiveRunner {
             state,
             cfg_path,
             daemon_stop,
+            network_offline,
             engine: PatrolEngine::new(PatrolConfig::default()),
             dedup: SemanticDedupCache::default(),
             last_patrol_tick: None,
@@ -782,7 +819,13 @@ impl ProactiveRunner {
             // third-party skills `git ls-remote` probes) onto separate low-priority
             // background threads so the patrol thread stays responsive and daemon
             // shutdown never blocks past launchd's 20s timeout.
+            // Skip both upstream network checks while the daemon is in offline hibernation.
+            let is_offline = self
+                .network_offline
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed));
             if !test_isolated
+                && !is_offline
                 && !self.is_stopped(stop)
                 && self.upstream_runtime_job.is_none()
                 && self
@@ -831,6 +874,7 @@ impl ProactiveRunner {
                 }
             }
             if !test_isolated
+                && !is_offline
                 && !self.is_stopped(stop)
                 && self.skills_cache_job.is_none()
                 && self
@@ -922,7 +966,11 @@ impl ProactiveRunner {
                     .as_deref()
                     .and_then(|raw| QuietHours::parse(raw).ok());
                 let now_dt = CronDateTime::from_local_unix_ms(now_ms);
-                match run_cron_tick_at_with_stop(
+                let is_offline = self
+                    .network_offline
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed));
+                match run_cron_tick_at_with_stop_and_network(
                     &self.state,
                     &mut self.dedup,
                     &mut self.last_heartbeat_slot,
@@ -931,6 +979,7 @@ impl ProactiveRunner {
                     quiet.as_ref(),
                     cfg.slack.home_channel_id.as_deref(),
                     stop,
+                    is_offline,
                     say,
                 ) {
                     Ok(report) => {
@@ -2860,13 +2909,44 @@ pub fn run_cron_tick_at_with_stop(
     stop: Option<&AtomicBool>,
     say: &dyn Fn(&str),
 ) -> Result<CronTickReport> {
+    run_cron_tick_at_with_stop_and_network(
+        state,
+        dedup,
+        last_heartbeat_slot,
+        now_ms,
+        now_dt,
+        quiet_hours,
+        home_channel_id,
+        stop,
+        false,
+        say,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cron_tick_at_with_stop_and_network(
+    state: &Path,
+    dedup: &mut SemanticDedupCache,
+    last_heartbeat_slot: &mut Option<i64>,
+    now_ms: i64,
+    now_dt: CronDateTime,
+    quiet_hours: Option<&QuietHours>,
+    home_channel_id: Option<&str>,
+    stop: Option<&AtomicBool>,
+    network_offline: bool,
+    say: &dyn Fn(&str),
+) -> Result<CronTickReport> {
     let mut report = CronTickReport::default();
     let moss_home = moss::home_dir(state);
     let slot = minute_slot(now_ms);
 
     // 1. HEARTBEAT.md (every 30-minute boundary: minute == 0 or 30, exact minute-slot dedup).
     // Errors reading HEARTBEAT.md are logged and skipped so CronStore jobs are NEVER blocked.
-    if (now_dt.minute == 0 || now_dt.minute == 30) && *last_heartbeat_slot != Some(slot) {
+    // Paused while network is offline (requires LLM agent turn).
+    if !network_offline
+        && (now_dt.minute == 0 || now_dt.minute == 30)
+        && *last_heartbeat_slot != Some(slot)
+    {
         *last_heartbeat_slot = Some(slot);
         match read_heartbeat_md_no_follow(&moss_home) {
             Ok(Some(md)) => {
@@ -2918,7 +2998,8 @@ pub fn run_cron_tick_at_with_stop(
     }
 
     // 1.5. Low-priority periodic memory flush (cooldown-guarded, quiet-hours-aware, idle-only).
-    if maybe_enqueue_memory_flush(state, now_ms, now_dt, quiet_hours, say) {
+    // Paused while network is offline (requires LLM agent turn).
+    if !network_offline && maybe_enqueue_memory_flush(state, now_ms, now_dt, quiet_hours, say) {
         report.memory_flush_enqueued = true;
     }
 
@@ -2953,6 +3034,9 @@ pub fn run_cron_tick_at_with_stop(
         let mut to_run = Vec::new();
         for job in list.iter_mut() {
             if !due_ids.contains(&job.id) || !job.enabled {
+                continue;
+            }
+            if network_offline && matches!(job.mode, CronMode::Agent { .. }) {
                 continue;
             }
             match &mut job.trigger {
@@ -3956,6 +4040,7 @@ fn deliver_to_rolling_worker_tmux(
     let scratch = daemon_paths.dir.join("moss-cron-worker-paste.txt");
     tmux.paste_text(&pane_target, "cc-moss-cron-worker", &scratch, &light_prompt)
         .with_context(|| format!("paste prompt into `{ROLLING_WORKER_SESSION}`"))?;
+    std::thread::sleep(Duration::from_millis(150));
     tmux.send_key(&pane_target, "Enter")
         .with_context(|| format!("send Enter to `{ROLLING_WORKER_SESSION}`"))?;
 

@@ -1,3 +1,5 @@
+import { networkState } from './networkState'
+import { notify } from './notify'
 import { isTelemetryEndpoint, reportClientEvent, sanitizeErrorReason } from './telemetry'
 import type {
   AgentDispatchAck,
@@ -144,6 +146,14 @@ function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError')
 }
 
+networkState.registerNotifier((title, description, dedupeId) => {
+  notify.info(title, {
+    id: dedupeId,
+    description,
+    duration: 3500,
+  })
+})
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -155,6 +165,9 @@ async function requestJson<T>(
 ): Promise<T> {
   const method = options.method ?? 'GET'
   const isMutation = method !== 'GET'
+  if (isMutation) {
+    networkState.assertMutationAllowed()
+  }
   const startedAt = Date.now()
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -181,22 +194,27 @@ async function requestJson<T>(
       signal: options.signal,
     })
   } catch (err) {
-    if (!options.signal?.aborted && !isAbortError(err) && !isTelemetryEndpoint(path)) {
-      const cleanPath = stripQuery(path)
-      reportClientEvent({
-        level: 'error',
-        event: 'api_request_failed',
-        reason: `${method} ${cleanPath}: ${sanitizeErrorReason(err, 'network_error')}`,
-        duration_ms: Date.now() - startedAt,
-        data: {
-          method,
-          path: cleanPath,
-          kind: 'network',
-        },
-      })
+    if (!options.signal?.aborted && !isAbortError(err)) {
+      networkState.recordFetchNetworkError()
+      if (!isTelemetryEndpoint(path)) {
+        const cleanPath = stripQuery(path)
+        reportClientEvent({
+          level: 'error',
+          event: 'api_request_failed',
+          reason: `${method} ${cleanPath}: ${sanitizeErrorReason(err, 'network_error')}`,
+          duration_ms: Date.now() - startedAt,
+          data: {
+            method,
+            path: cleanPath,
+            kind: 'network',
+          },
+        })
+      }
     }
     throw err
   }
+
+  networkState.recordFetchSuccess()
 
   if (!res.ok) {
     const apiErr = await parseErrorResponse(res)
@@ -270,7 +288,11 @@ export const api = {
 
   async getOverview(signal?: AbortSignal): Promise<OverviewResponse> {
     if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getOverview()
-    return requestJson<OverviewResponse>('/api/v1/overview', { signal })
+    const res = await requestJson<OverviewResponse>('/api/v1/overview', { signal })
+    if (res.network) {
+      networkState.updateDaemonStatus(res.network)
+    }
+    return res
   },
 
   async dispatchOverviewDiagnose(

@@ -3682,6 +3682,7 @@ fn is_executable(path: &Path) -> bool {
 /// the daemon; it decides itself when to read the switch and ask tmux.
 pub struct Looker {
     keeper: Keeper,
+    keeper_steps: Vec<Duration>,
     talk: super::moss_talk::Talk,
     /// The Claude Code account kind and when it was read.
     account: Option<(moss::account::Account, Instant)>,
@@ -3735,6 +3736,8 @@ pub struct Looker {
     url_told: bool,
     /// Active sentinel drain state: `(sentinel_id, drain_started_instant)`.
     sentinel_drain_started: Option<(String, Instant)>,
+    /// Logged once per offline window when deferring Moss cold start.
+    offline_start_deferred_logged: bool,
 }
 
 /// How often the switch in config.toml is read.
@@ -3933,7 +3936,8 @@ impl Looker {
         // Replies the daemon before this one was still waiting on are lost.
         talk.recover(log);
         Some(Looker {
-            keeper: Keeper::new(steps),
+            keeper: Keeper::new(steps.clone()),
+            keeper_steps: steps,
             talk,
             account: None,
             digest: true,
@@ -3966,10 +3970,19 @@ impl Looker {
             dialog: None,
             url_told: false,
             sentinel_drain_started: None,
+            offline_start_deferred_logged: false,
         })
     }
 
+    #[allow(dead_code)]
     pub fn tick(&mut self, now: Instant, log: &dyn Fn(&str)) {
+        self.tick_with_network(now, false, log);
+    }
+
+    pub fn tick_with_network(&mut self, now: Instant, is_offline: bool, log: &dyn Fn(&str)) {
+        if !is_offline {
+            self.offline_start_deferred_logged = false;
+        }
         if now >= self.next_config {
             self.next_config = now + CONFIG_EVERY;
             match switches() {
@@ -4036,18 +4049,28 @@ impl Looker {
             // The switch, read again right before a start: `moss stop` turns
             // it off and then ends Moss, and a start on a switch read before
             // that would bring Moss straight back.
-            Action::Start => match switches() {
-                Ok(moss) if !moss.enabled => {
-                    self.enabled = Some(false);
-                    let _ = self.keeper.tick(now, false, None);
+            Action::Start => {
+                if is_offline && liveness(&self.socket) != Liveness::Alive {
+                    if !self.offline_start_deferred_logged {
+                        self.offline_start_deferred_logged = true;
+                        log("moss: deferring cold start while network is offline");
+                    }
+                } else {
+                    self.offline_start_deferred_logged = false;
+                    match switches() {
+                        Ok(moss) if !moss.enabled => {
+                            self.enabled = Some(false);
+                            let _ = self.keeper.tick(now, false, None);
+                        }
+                        Ok(moss) => {
+                            self.backend = moss.backend;
+                            self.mode = moss.mode;
+                            self.start(now, log);
+                        }
+                        Err(_) => self.start(now, log),
+                    }
                 }
-                Ok(moss) => {
-                    self.backend = moss.backend;
-                    self.mode = moss.mode;
-                    self.start(now, log);
-                }
-                Err(_) => self.start(now, log),
-            },
+            }
             Action::Stop => {
                 let _lock = lifecycle_lock(&self.state).ok();
                 match end_moss(&self.state, "moss-stopped") {
@@ -4143,6 +4166,48 @@ impl Looker {
     /// Drain any in-flight background `Hands` worker cleanly on daemon shutdown.
     pub fn shutdown(&mut self, log: &dyn Fn(&str)) {
         self.hands.shutdown(log);
+    }
+
+    /// Dedicated `NetworkRestore` hook invoked when connectivity recovers or right
+    /// after cold-boot recovery finishes: resets any backed-off `RestartLadder` and
+    /// restarts Moss if it was stuck on a login prompt while a local AGY OAuth token
+    /// exists on disk (so `agy` refreshes its token cleanly online).
+    pub fn on_network_recovered(&mut self, now: Instant, log: &dyn Fn(&str)) {
+        self.offline_start_deferred_logged = false;
+        if self.enabled != Some(true) {
+            return;
+        }
+        let blocked_login = self
+            .dialog
+            .is_some_and(|(d, _, _)| d == reply::Dialog::Login)
+            || moss::read_blocked(&self.state)
+                .is_some_and(|b| b.kind == reply::Dialog::Login.as_str());
+        let has_agy_token = super::install::has_local_agy_token();
+        let backed_off = self.keeper.failures() > 0;
+        if (blocked_login && has_agy_token) || backed_off {
+            log("network-restore: restarting login-blocked/backed-off Moss after network recovery");
+            moss_core::debug::DebugEvent::builder(
+                moss_core::debug::DebugLevel::Info,
+                "moss",
+                "network_restore",
+            )
+            .decision("restart")
+            .data(serde_json::json!({
+                "blocked_login": blocked_login,
+                "has_agy_token": has_agy_token,
+                "backed_off_failures": self.keeper.failures(),
+            }))
+            .emit();
+            self.keeper = Keeper::new(self.keeper_steps.clone());
+            let _ = self.keeper.tick(now, true, None);
+            self.clear_blocked(log);
+            self.talk.blocked = false;
+            let _lock = lifecycle_lock(&self.state).ok();
+            let _ = end_moss(&self.state, "network-restore");
+            self.running_backend = None;
+            self.running_mode = None;
+            self.start_unlocked(now, log);
+        }
     }
 
     /// Inspect `<state>/daemon/restart-sentinel.json` and run the drained

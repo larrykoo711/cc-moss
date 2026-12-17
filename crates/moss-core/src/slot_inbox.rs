@@ -24,6 +24,10 @@ pub const MAX_QUEUED_PER_SLOT: usize = 50;
 /// Default time-to-live for queued slot messages (24 hours).
 pub const DEFAULT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// Lease duration for an in-flight `Delivering` message before another process
+/// may reclaim it (e.g. if the original delivery process crashed mid-flight).
+pub const DELIVERING_LEASE_MS: i64 = 15_000;
+
 /// Retention window for terminal (`Delivered` / `Expired` / `Failed`) records
 /// after expiry before disk cleanup removes the JSON file (24 hours).
 const TERMINAL_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
@@ -166,6 +170,8 @@ pub struct SlotMessage {
     pub next_attempt_at_ms: i64,
     pub status: SlotMessageStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivering_since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -200,9 +206,28 @@ impl SlotMessage {
             attempts: 0,
             next_attempt_at_ms: now,
             status: SlotMessageStatus::Queued,
+            delivering_since_ms: None,
             delivered_at_ms: None,
             last_error: None,
             dedup_key: None,
+        }
+    }
+
+    /// Whether this message may be claimed for delivery at `now_ms`.
+    ///
+    /// - `Queued` messages are claimable once `next_attempt_at_ms <= now_ms`.
+    /// - `Delivering` messages are only re-claimable once their lease expires
+    ///   (`delivering_since_ms` is absent or at least [`DELIVERING_LEASE_MS`] old).
+    /// - Terminal (`Delivered` / `Expired` / `Failed`) messages are never claimable.
+    pub fn is_claimable(&self, now_ms: i64) -> bool {
+        match self.status {
+            SlotMessageStatus::Queued => self.next_attempt_at_ms <= now_ms,
+            SlotMessageStatus::Delivering => self
+                .delivering_since_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= DELIVERING_LEASE_MS),
+            SlotMessageStatus::Delivered
+            | SlotMessageStatus::Expired
+            | SlotMessageStatus::Failed => false,
         }
     }
 
@@ -244,6 +269,11 @@ fn slot_dir(state: &Path, slot_id: &str) -> Result<PathBuf> {
 
 fn lock_path(dir: &Path) -> PathBuf {
     dir.join(".inbox.lock")
+}
+
+/// Path to the per-slot non-blocking delivery lock (`<state>/inboxes/<slot_id>/.deliver.lock`).
+pub fn deliver_lock_path(state: &Path, slot_id: &str) -> Result<PathBuf> {
+    Ok(slot_dir(state, slot_id)?.join(".deliver.lock"))
 }
 
 fn msg_path(dir: &Path, msg_id: &str) -> PathBuf {
@@ -345,6 +375,7 @@ pub fn enqueue(state: &Path, mut msg: SlotMessage) -> Result<SlotMessage> {
             if item.status.is_pending() {
                 if item.expires_at_ms <= now {
                     item.status = SlotMessageStatus::Expired;
+                    item.delivering_since_ms = None;
                     item.last_error = Some("expired".to_string());
                     let bytes = serde_json::to_vec_pretty(&item)?;
                     let _ = write_atomic_private(&msg_path(&dir, &item.id), &bytes);
@@ -466,6 +497,80 @@ pub fn update_message(state: &Path, msg: &SlotMessage) -> Result<()> {
     })
 }
 
+/// Atomically claim a specific message for delivery under the slot's exclusive
+/// inbox lock.
+///
+/// Re-reads the message file from disk, verifies [`SlotMessage::is_claimable`],
+/// transitions `status` to [`SlotMessageStatus::Delivering`], records
+/// `delivering_since_ms = Some(now_ms)`, increments `attempts`, and persists
+/// atomically. Returns `Ok(None)` if the message does not exist, is already
+/// terminal, or is currently leased by another process.
+pub fn claim_message_for_delivery(
+    state: &Path,
+    slot_id: &str,
+    msg_id: &str,
+    now_ms: i64,
+) -> Result<Option<SlotMessage>> {
+    validate_path_token(slot_id, "slot_id")?;
+    validate_path_token(msg_id, "msg_id")?;
+    let dir = slot_dir(state, slot_id)?;
+    if !dir.exists() {
+        return Ok(None);
+    }
+    with_exclusive_lock(&lock_path(&dir), || {
+        let path = msg_path(&dir, msg_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = read_no_follow(&path, MAX_MESSAGE_BYTES)?;
+        let mut msg = serde_json::from_slice::<SlotMessage>(&bytes)?;
+        if !msg.is_claimable(now_ms) {
+            return Ok(None);
+        }
+        msg.status = SlotMessageStatus::Delivering;
+        msg.delivering_since_ms = Some(now_ms);
+        msg.attempts = msg.attempts.saturating_add(1);
+        let mut out = serde_json::to_vec_pretty(&msg)?;
+        out.push(b'\n');
+        write_atomic_private(&path, &out)?;
+        Ok(Some(msg))
+    })
+}
+
+/// Atomically claim the next deliverable message for `slot_id` under the slot's
+/// exclusive inbox lock (ordered `Urgent` before `Normal`, FIFO within tier).
+///
+/// When `urgent_only` is `true`, only [`SlotMessagePriority::Urgent`] messages
+/// are considered. Returns `Ok(None)` if no message is currently claimable.
+pub fn claim_next_deliverable(
+    state: &Path,
+    slot_id: &str,
+    now_ms: i64,
+    urgent_only: bool,
+) -> Result<Option<SlotMessage>> {
+    validate_path_token(slot_id, "slot_id")?;
+    let dir = slot_dir(state, slot_id)?;
+    if !dir.exists() {
+        return Ok(None);
+    }
+    with_exclusive_lock(&lock_path(&dir), || {
+        let mut msgs = read_dir_messages(&dir)?;
+        sort_messages(&mut msgs);
+        let Some(mut msg) = msgs.into_iter().find(|m| {
+            m.is_claimable(now_ms) && (!urgent_only || m.priority == SlotMessagePriority::Urgent)
+        }) else {
+            return Ok(None);
+        };
+        msg.status = SlotMessageStatus::Delivering;
+        msg.delivering_since_ms = Some(now_ms);
+        msg.attempts = msg.attempts.saturating_add(1);
+        let mut out = serde_json::to_vec_pretty(&msg)?;
+        out.push(b'\n');
+        write_atomic_private(&msg_path(&dir, &msg.id), &out)?;
+        Ok(Some(msg))
+    })
+}
+
 /// Mark expired pending messages as [`SlotMessageStatus::Expired`] and delete
 /// ancient terminal records past retention. Returns the number of newly expired
 /// messages.
@@ -501,6 +606,7 @@ pub fn prune_expired(state: &Path, now_ms: i64) -> Result<usize> {
             for mut msg in read_dir_messages(&dir)? {
                 if msg.status.is_pending() && msg.expires_at_ms <= now_ms {
                     msg.status = SlotMessageStatus::Expired;
+                    msg.delivering_since_ms = None;
                     msg.last_error = Some("expired".to_string());
                     let mut bytes = serde_json::to_vec_pretty(&msg)?;
                     bytes.push(b'\n');
@@ -524,6 +630,20 @@ pub fn prune_expired(state: &Path, now_ms: i64) -> Result<usize> {
     Ok(expired_count)
 }
 
+/// Short unique envelope header prefix for `msg` (e.g. `[cc-moss msg #8A2F`),
+/// used by the courier to recognize an already-submitted message in scrollback.
+pub fn envelope_tag(msg: &SlotMessage) -> String {
+    let short_id = short_msg_id(&msg.id);
+    match msg.kind {
+        SlotMessageKind::Chat | SlotMessageKind::Callback => {
+            format!("[cc-moss msg #{short_id}")
+        }
+        SlotMessageKind::Interrupt => format!("[cc-moss INTERRUPT #{short_id}"),
+        SlotMessageKind::HookEvent => format!("[cc-moss hook #{short_id}"),
+        SlotMessageKind::Cron => format!("[cc-moss cron #{short_id}"),
+    }
+}
+
 /// Format the delivery envelope injected into a target session's terminal.
 ///
 /// Formats:
@@ -532,24 +652,16 @@ pub fn prune_expired(state: &Path, now_ms: i64) -> Result<usize> {
 /// - `HookEvent`: `[cc-moss hook #<short_id> · <from_name> · HH:MM]\n<text>`
 /// - `Cron`: `[cc-moss cron #<short_id> · <from_name> · HH:MM]\n<text>`
 pub fn format_delivery_envelope(msg: &SlotMessage) -> String {
-    let short_id = short_msg_id(&msg.id);
+    let tag = envelope_tag(msg);
     let hhmm = format_hhmm(msg.created_at_ms);
     let header = match msg.kind {
-        SlotMessageKind::Chat | SlotMessageKind::Callback => format!(
-            "[cc-moss msg #{short_id} · from {} ({}) · {hhmm}]",
+        SlotMessageKind::Chat | SlotMessageKind::Callback | SlotMessageKind::Interrupt => format!(
+            "{tag} · from {} ({}) · {hhmm}]",
             msg.from_name,
             msg.from_relation.as_str()
         ),
-        SlotMessageKind::Interrupt => format!(
-            "[cc-moss INTERRUPT #{short_id} · from {} ({}) · {hhmm}]",
-            msg.from_name,
-            msg.from_relation.as_str()
-        ),
-        SlotMessageKind::HookEvent => {
-            format!("[cc-moss hook #{short_id} · {} · {hhmm}]", msg.from_name)
-        }
-        SlotMessageKind::Cron => {
-            format!("[cc-moss cron #{short_id} · {} · {hhmm}]", msg.from_name)
+        SlotMessageKind::HookEvent | SlotMessageKind::Cron => {
+            format!("{tag} · {} · {hhmm}]", msg.from_name)
         }
     };
     format!("{header}\n{}", msg.text)
@@ -604,6 +716,7 @@ mod tests {
             attempts: 0,
             next_attempt_at_ms: created_at_ms,
             status: SlotMessageStatus::Queued,
+            delivering_since_ms: None,
             delivered_at_ms: None,
             last_error: None,
             dedup_key: None,
@@ -803,5 +916,113 @@ mod tests {
         let cron = format_delivery_envelope(&msg);
         assert!(cron.starts_with("[cc-moss cron #8A2F · nightly-ci · "));
         assert!(cron.ends_with("]\nPlease run tests."));
+    }
+
+    #[test]
+    fn is_claimable_respects_backoff_and_delivering_lease() {
+        let t0 = 1_700_000_000_000i64;
+        let mut msg = sample_msg(
+            "slot-lease",
+            SlotMessageKind::Chat,
+            SlotMessagePriority::Normal,
+            t0,
+            "hello",
+        );
+        msg.next_attempt_at_ms = t0 + 2_000;
+        assert!(!msg.is_claimable(t0 + 1_999));
+        assert!(msg.is_claimable(t0 + 2_000));
+
+        // Active Delivering lease blocks re-claim until DELIVERING_LEASE_MS elapses.
+        msg.status = SlotMessageStatus::Delivering;
+        msg.delivering_since_ms = Some(t0 + 2_000);
+        assert!(!msg.is_claimable(t0 + 2_000));
+        assert!(!msg.is_claimable(t0 + 2_000 + DELIVERING_LEASE_MS - 1));
+        assert!(msg.is_claimable(t0 + 2_000 + DELIVERING_LEASE_MS));
+
+        // Legacy Delivering without timestamp is reclaimable.
+        msg.delivering_since_ms = None;
+        assert!(msg.is_claimable(t0 + 2_000));
+
+        // Terminal states are never claimable.
+        for terminal in [
+            SlotMessageStatus::Delivered,
+            SlotMessageStatus::Expired,
+            SlotMessageStatus::Failed,
+        ] {
+            msg.status = terminal;
+            assert!(!msg.is_claimable(t0 + 100_000));
+        }
+    }
+
+    #[test]
+    fn claim_helpers_prevent_double_claim_and_recover_after_lease_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = now_ms();
+
+        let normal = enqueue(
+            tmp.path(),
+            sample_msg(
+                "slot-race",
+                SlotMessageKind::Chat,
+                SlotMessagePriority::Normal,
+                now - 2_000,
+                "normal-task",
+            ),
+        )
+        .unwrap();
+        let urgent = enqueue(
+            tmp.path(),
+            sample_msg(
+                "slot-race",
+                SlotMessageKind::Interrupt,
+                SlotMessagePriority::Urgent,
+                now - 1_000,
+                "urgent-task",
+            ),
+        )
+        .unwrap();
+
+        // First claim succeeds and stamps Delivering + delivering_since_ms + attempts=1.
+        let claimed = claim_message_for_delivery(tmp.path(), "slot-race", &urgent.id, now)
+            .unwrap()
+            .expect("initial claim must succeed");
+        assert_eq!(claimed.status, SlotMessageStatus::Delivering);
+        assert_eq!(claimed.delivering_since_ms, Some(now));
+        assert_eq!(claimed.attempts, 1);
+
+        // Second concurrent claim on the same message before lease expiry returns None.
+        assert!(
+            claim_message_for_delivery(tmp.path(), "slot-race", &urgent.id, now + 500)
+                .unwrap()
+                .is_none()
+        );
+        // `claim_next_deliverable` with `urgent_only = true` also skips the leased urgent msg.
+        assert!(
+            claim_next_deliverable(tmp.path(), "slot-race", now + 500, true)
+                .unwrap()
+                .is_none()
+        );
+        // With `urgent_only = false`, it skips the leased urgent msg and claims `normal`.
+        let next = claim_next_deliverable(tmp.path(), "slot-race", now + 500, false)
+            .unwrap()
+            .expect("unleased normal message should be claimable");
+        assert_eq!(next.id, normal.id);
+        assert_eq!(next.attempts, 1);
+
+        // After DELIVERING_LEASE_MS elapses (simulating a crashed deliverer), urgent is reclaimable.
+        let reclaimed = claim_message_for_delivery(
+            tmp.path(),
+            "slot-race",
+            &urgent.id,
+            now + DELIVERING_LEASE_MS,
+        )
+        .unwrap()
+        .expect("expired lease must be reclaimable");
+        assert_eq!(reclaimed.id, urgent.id);
+        assert_eq!(reclaimed.attempts, 2);
+        assert_eq!(
+            reclaimed.delivering_since_ms,
+            Some(now + DELIVERING_LEASE_MS)
+        );
     }
 }

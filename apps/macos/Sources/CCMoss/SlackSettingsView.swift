@@ -143,7 +143,13 @@ struct SlackSettingsView: View {
         SlackPolicyGuard.canEnableHostCommands(ownerUserId: effectiveOwnerId, mossMode: shownMossMode)
     }
 
+    private var isFrozen: Bool { demo == nil && model.interactionFrozen }
+    private var freezeHint: String { demo == nil ? (model.networkFreezeHint ?? "") : "" }
+
     var body: some View {
+        if demo == nil, let reason = model.interactionFreezeReason {
+            MossNetworkStatusStrip(banner: MossHostCard.NetworkBanner.from(reason), rounded: true)
+        }
         if let saveError {
             saveErrorBanner(saveError)
         }
@@ -413,6 +419,9 @@ struct SlackSettingsView: View {
             SoftButton(title: L.t("Retry", "重试"), icon: Icons.refresh) {
                 if demo == nil { Task { await refreshStatus() } }
             }
+            .disabled(isFrozen)
+            .opacity(isFrozen ? 0.5 : 1)
+            .help(freezeHint)
         case .known(let status):
             if status.keychainLocked {
                 statusPill(
@@ -430,7 +439,9 @@ struct SlackSettingsView: View {
                 SoftButton(title: L.t("Connect…", "连接…"), icon: "link", prominent: true) {
                     openSetupWizard()
                 }
-                .disabled(model.client == nil && demo == nil)
+                .disabled((model.client == nil && demo == nil) || isFrozen)
+                .opacity(isFrozen ? 0.5 : 1)
+                .help(freezeHint)
             }
         }
     }
@@ -538,9 +549,15 @@ struct SlackSettingsView: View {
                     SoftButton(title: L.t("Test", "测试连接"), icon: "checkmark.seal") {
                         if demo == nil { runTest() }
                     }
+                    .disabled(isFrozen)
+                    .opacity(isFrozen ? 0.5 : 1)
+                    .help(freezeHint)
                     SoftButton(title: L.t("Disconnect", "断开"), icon: "xmark.circle") {
                         if demo == nil { confirmingDisconnect = true }
                     }
+                    .disabled(isFrozen)
+                    .opacity(isFrozen ? 0.5 : 1)
+                    .help(freezeHint)
                 }
             }
         }
@@ -563,7 +580,9 @@ struct SlackSettingsView: View {
             SoftButton(title: L.t("Start Setup", "开始连接"), icon: "link") {
                 openSetupWizard()
             }
-            .disabled((model.client == nil && demo == nil) || shownCheck == .checking)
+            .disabled((model.client == nil && demo == nil) || shownCheck == .checking || isFrozen)
+            .opacity(isFrozen ? 0.5 : 1)
+            .help(freezeHint)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

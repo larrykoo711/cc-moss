@@ -19,6 +19,9 @@ pub struct SlackSupervisor {
     pub(super) was_enabled: Option<bool>,
     pub(super) stale_first_seen: Option<(Instant, i64)>,
     pub(super) detached_stale_workers: u32,
+    pub(super) network_offline: Arc<AtomicBool>,
+    pub(super) network_recovered_wake: Arc<AtomicBool>,
+    pub(super) network_transport_nudge: Arc<AtomicBool>,
 }
 
 pub(super) const SLACK_SUPERVISOR_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -49,6 +52,30 @@ impl SlackSupervisor {
             was_enabled: None,
             stale_first_seen: None,
             detached_stale_workers: 0,
+            network_offline: Arc::new(AtomicBool::new(false)),
+            network_recovered_wake: Arc::new(AtomicBool::new(false)),
+            network_transport_nudge: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Attach daemon-owned network reachability signals so the Slack bridge
+    /// hibernates cleanly while offline, wakes immediately upon recovery, and
+    /// nudges the network monitor on DNS/connection transport errors.
+    pub fn set_network_signals(
+        &mut self,
+        network_offline: Arc<AtomicBool>,
+        network_recovered_wake: Arc<AtomicBool>,
+        network_transport_nudge: Arc<AtomicBool>,
+    ) {
+        self.network_offline = network_offline;
+        self.network_recovered_wake = network_recovered_wake;
+        self.network_transport_nudge = network_transport_nudge;
+    }
+
+    /// Wake the Slack bridge worker thread immediately (e.g. after network recovery).
+    pub fn wake_worker(&self) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.thread().unpark();
         }
     }
 
@@ -98,6 +125,9 @@ impl SlackSupervisor {
     }
 
     pub fn tick(&mut self, now: Instant, log_fn: &dyn Fn(&str)) {
+        if self.network_recovered_wake.load(Ordering::Relaxed) {
+            self.wake_worker();
+        }
         if now < self.next_check {
             return;
         }
@@ -130,7 +160,10 @@ impl SlackSupervisor {
                 if alive_for >= SLACK_HEALTHY_RESET_AFTER {
                     self.respawn_backoff = SLACK_RESPAWN_BACKOFF_MIN;
                 }
-                if alive_for >= Duration::from_millis(SLACK_STALE_HEARTBEAT_AFTER_MS as u64) {
+                if self.network_offline.load(Ordering::Relaxed) {
+                    self.stale_first_seen = None;
+                } else if alive_for >= Duration::from_millis(SLACK_STALE_HEARTBEAT_AFTER_MS as u64)
+                {
                     let status = slack::read_status(&self.state);
                     if let Some(age_secs) = self.evaluate_stale_heartbeat(
                         now,
@@ -219,6 +252,9 @@ impl SlackSupervisor {
         let cfg_path = self.cfg_path.clone();
         let daemon_stop = Arc::clone(&self.daemon_stop);
         let thread_stop = Arc::clone(&worker_stop);
+        let net_offline = Arc::clone(&self.network_offline);
+        let net_wake = Arc::clone(&self.network_recovered_wake);
+        let net_nudge = Arc::clone(&self.network_transport_nudge);
         let handle = std::thread::Builder::new()
             .name("cc-moss-slack".into())
             .spawn(move || {
@@ -242,7 +278,17 @@ impl SlackSupervisor {
                         }
                     });
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_bridge(&state, &cfg_path, &paths, &api, &*store, &combined_stop);
+                    run_bridge_with_network(
+                        &state,
+                        &cfg_path,
+                        &paths,
+                        &api,
+                        &*store,
+                        &combined_stop,
+                        &net_offline,
+                        &net_wake,
+                        &net_nudge,
+                    );
                 }));
                 combined_stop.store(true, Ordering::SeqCst);
                 if result.is_err() {
@@ -315,6 +361,40 @@ pub(super) fn record_latest_dm_inbound_ts(
     }
 }
 
+/// Sleep up to `dur` while breaking immediately on `stop`, `network_offline`, or
+/// `network_recovered_wake`. Returns `true` when woken early by `network_recovered_wake`.
+fn sleep_backoff_with_network(
+    stop: &Arc<AtomicBool>,
+    network_offline: &Arc<AtomicBool>,
+    network_recovered_wake: &Arc<AtomicBool>,
+    dur: Duration,
+) -> bool {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if network_recovered_wake.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        if network_offline.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::park_timeout(left.min(Duration::from_millis(250)));
+    }
+    false
+}
+
+/// Sleep 1-second hibernation slices while `network_offline` remains true.
+fn sleep_offline_slice(stop: &Arc<AtomicBool>, network_offline: &Arc<AtomicBool>) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !stop.load(Ordering::Relaxed)
+        && network_offline.load(Ordering::Relaxed)
+        && Instant::now() < deadline
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::park_timeout(left.min(Duration::from_millis(200)));
+    }
+}
+
 pub(super) fn run_bridge(
     state: &Path,
     cfg_path: &Path,
@@ -323,9 +403,30 @@ pub(super) fn run_bridge(
     store: &dyn SecretStore,
     stop: &Arc<AtomicBool>,
 ) {
+    let offline = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(AtomicBool::new(false));
+    let nudge = Arc::new(AtomicBool::new(false));
+    run_bridge_with_network(
+        state, cfg_path, paths, api, store, stop, &offline, &wake, &nudge,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_bridge_with_network(
+    state: &Path,
+    cfg_path: &Path,
+    paths: &Paths,
+    api: &dyn SlackApi,
+    store: &dyn SecretStore,
+    stop: &Arc<AtomicBool>,
+    network_offline: &Arc<AtomicBool>,
+    network_recovered_wake: &Arc<AtomicBool>,
+    network_transport_nudge: &Arc<AtomicBool>,
+) {
     let _status_guard = BridgeStatusDropGuard { state };
     let mut backoff = BACKOFF_MIN;
     let mut st = BridgeState::new(state, paths);
+    let mut hibernating = false;
 
     while !stop.load(Ordering::Relaxed) {
         let cfg = Config::load_from(cfg_path).unwrap_or_default();
@@ -335,9 +436,30 @@ pub(super) fn run_bridge(
                 update_bridge_disconnected(state, None);
             }
             st.fatal_auth_pause = None;
+            hibernating = false;
             backoff = BACKOFF_MIN;
             sleep_interruptible(stop, CONFIG_RELOAD_INTERVAL);
             continue;
+        }
+        if network_offline.load(Ordering::Relaxed) {
+            if !hibernating {
+                hibernating = true;
+                ask::Store::new(state).untake("slack");
+                update_bridge_hibernating(state);
+                log_daemon(
+                    paths,
+                    "entering offline hibernation (waiting for network recovery)",
+                );
+            }
+            sleep_offline_slice(stop, network_offline);
+            continue;
+        }
+        if hibernating || network_recovered_wake.swap(false, Ordering::AcqRel) {
+            if hibernating {
+                hibernating = false;
+                log_daemon(paths, "network recovered; waking Slack bridge immediately");
+            }
+            backoff = BACKOFF_MIN;
         }
         if let Some(ref pause) = st.fatal_auth_pause {
             if pause.should_resume(state, store) {
@@ -385,14 +507,25 @@ pub(super) fn run_bridge(
         let auth = match api.auth_test(&tokens.bot_token) {
             Ok(a) => a,
             Err(e) => {
+                if matches!(e, SlackApiError::Transport(_)) {
+                    network_transport_nudge.store(true, Ordering::Release);
+                }
                 update_bridge_error(state, &format!("auth.test failed: {e}"));
                 log_daemon(paths, &format!("auth.test failed: {e}"));
                 if e.is_fatal_auth() {
                     st.fatal_auth_pause = Some(FatalAuthPause::capture(state, Some(&tokens)));
                     continue;
                 }
-                sleep_interruptible(stop, jittered_backoff(backoff));
-                backoff = socket::next_backoff(backoff);
+                if sleep_backoff_with_network(
+                    stop,
+                    network_offline,
+                    network_recovered_wake,
+                    jittered_backoff(backoff),
+                ) {
+                    backoff = BACKOFF_MIN;
+                } else {
+                    backoff = socket::next_backoff(backoff);
+                }
                 continue;
             }
         };
@@ -400,14 +533,25 @@ pub(super) fn run_bridge(
         let conn = match api.apps_connections_open(&tokens.app_token) {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, SlackApiError::Transport(_)) {
+                    network_transport_nudge.store(true, Ordering::Release);
+                }
                 update_bridge_error(state, &format!("apps.connections.open failed: {e}"));
                 log_daemon(paths, &format!("apps.connections.open failed: {e}"));
                 if e.is_fatal_auth() {
                     st.fatal_auth_pause = Some(FatalAuthPause::capture(state, Some(&tokens)));
                     continue;
                 }
-                sleep_interruptible(stop, jittered_backoff(backoff));
-                backoff = socket::next_backoff(backoff);
+                if sleep_backoff_with_network(
+                    stop,
+                    network_offline,
+                    network_recovered_wake,
+                    jittered_backoff(backoff),
+                ) {
+                    backoff = BACKOFF_MIN;
+                } else {
+                    backoff = socket::next_backoff(backoff);
+                }
                 continue;
             }
         };
@@ -545,6 +689,9 @@ pub(super) fn run_bridge(
                     IdleAction::Continue
                 }
                 SocketEvent::Idle => {
+                    if network_offline.load(Ordering::Relaxed) {
+                        return IdleAction::Close;
+                    }
                     if last_cfg_check.elapsed() >= CONFIG_RELOAD_INTERVAL {
                         last_cfg_check = Instant::now();
                         if let Ok(fresh) = Config::load_from(cfg_path) {
@@ -828,10 +975,19 @@ pub(super) fn run_bridge(
                 .reason(clean.clone())
                 .emit();
                 update_bridge_error(state, &clean);
-                sleep_interruptible(stop, jittered_backoff(backoff));
-                backoff = socket::next_backoff(backoff);
+                if sleep_backoff_with_network(
+                    stop,
+                    network_offline,
+                    network_recovered_wake,
+                    jittered_backoff(backoff),
+                ) {
+                    backoff = BACKOFF_MIN;
+                } else {
+                    backoff = socket::next_backoff(backoff);
+                }
             }
             Err(err) => {
+                network_transport_nudge.store(true, Ordering::Release);
                 let clean = socket::strip_ws_query_strings(&err);
                 log_daemon(paths, &format!("socket connect error: {clean}"));
                 moss_core::debug::DebugEvent::builder(
@@ -843,8 +999,16 @@ pub(super) fn run_bridge(
                 .reason(clean.clone())
                 .emit();
                 update_bridge_error(state, &clean);
-                sleep_interruptible(stop, jittered_backoff(backoff));
-                backoff = socket::next_backoff(backoff);
+                if sleep_backoff_with_network(
+                    stop,
+                    network_offline,
+                    network_recovered_wake,
+                    jittered_backoff(backoff),
+                ) {
+                    backoff = BACKOFF_MIN;
+                } else {
+                    backoff = socket::next_backoff(backoff);
+                }
             }
         }
     }
@@ -877,4 +1041,17 @@ pub(super) fn update_bridge_disconnected(state: &Path, err: Option<&str>) {
 
 pub(super) fn update_bridge_error(state: &Path, err: &str) {
     update_bridge_disconnected(state, Some(err));
+}
+
+pub(super) fn update_bridge_hibernating(state: &Path) {
+    let mut prev = slack::read_status(state).unwrap_or(SlackStatus {
+        schema: STATUS_SCHEMA,
+        ..SlackStatus::default()
+    });
+    prev.connected = false;
+    prev.daemon_pid = Some(std::process::id());
+    prev.updated_at_ms = Some(now_ms());
+    prev.last_error = Some("network_offline_hibernating".to_string());
+    let prev = enrich_slack_status(state, prev);
+    let _ = slack::write_status(state, &prev);
 }

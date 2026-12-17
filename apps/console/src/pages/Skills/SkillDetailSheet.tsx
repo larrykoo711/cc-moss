@@ -20,10 +20,12 @@ import {
   RiSparkling2Fill,
 } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import {
   AdaptiveTabSwitch,
   DetailSheet,
   MarkdownView,
+  MossTooltip,
   PopConfirm,
   StatusPill,
   type AdaptiveTabItem,
@@ -31,6 +33,7 @@ import {
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { useActionCooldown } from '../../lib/useActionCooldown'
 import { notify } from '../../lib/notify'
 import type { SkillDetailResponse, SkillItem } from '../../lib/types'
@@ -287,6 +290,7 @@ export function SkillDetailSheet({
     }, 1800)
   }, [])
 
+  const { isFrozen, freezeTooltip, guardAction } = useNetworkFreeze()
   const skillUpgradeCooldown = useActionCooldown(
     `skills:single-upgrade:${activeItem?.name ?? 'none'}`,
     60,
@@ -295,6 +299,7 @@ export function SkillDetailSheet({
   const handleDispatchSingleUpgrade = useCallback(async () => {
     const name = activeItem?.name
     if (!name) return
+    if (!guardAction(`升级技能 ${name}`)) return
     setDispatchingUpgrade(true)
     const pending = notify.loading(`正在派发 ${name} 升级指令…`, {
       id: `moss-skill-upgrade-${name}`,
@@ -306,6 +311,10 @@ export function SkillDetailSheet({
         description: `指令：${res.command}`,
       })
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error('派发技能升级指令失败', {
         description: err instanceof Error ? err.message : '请确认 Moss 会话在线',
       })
@@ -313,11 +322,12 @@ export function SkillDetailSheet({
     } finally {
       setDispatchingUpgrade(false)
     }
-  }, [activeItem?.name, skillUpgradeCooldown])
+  }, [activeItem?.name, guardAction, skillUpgradeCooldown])
 
   const handleResetBuiltinOverride = useCallback(async () => {
     const name = activeItem?.name
     if (!name || resettingOverride) return
+    if (!guardAction(`恢复 ${name} 默认规则`)) return
     setResettingOverride(true)
     const pending = notify.loading(`正在恢复 ${name} 官方默认规则…`, {
       id: `moss-skill-override-reset-${name}`,
@@ -335,6 +345,10 @@ export function SkillDetailSheet({
       setRetryNonce((n) => n + 1)
       onOverrideReset?.()
     } catch (err) {
+      if (isNetworkFrozenError(err)) {
+        pending.dismiss()
+        return
+      }
       pending.settle.error(`恢复 ${name} 官方默认失败`, {
         description: err instanceof Error ? err.message : '请确认守护进程在线后重试',
       })
@@ -342,7 +356,7 @@ export function SkillDetailSheet({
     } finally {
       setResettingOverride(false)
     }
-  }, [activeItem?.name, onOverrideReset, resettingOverride])
+  }, [activeItem?.name, guardAction, onOverrideReset, resettingOverride])
 
   const markdownBody = detail?.body_markdown ?? ''
   const parsedMarkdown = useMemo(() => splitSkillFrontmatter(markdownBody), [markdownBody])
@@ -470,31 +484,35 @@ export function SkillDetailSheet({
               confirmingLabel="派发中…"
               onConfirm={handleDispatchSingleUpgrade}
               trigger={
-                <button
-                  type="button"
-                  aria-label="派发升级"
-                  data-slot="detail-dispatch-skill-upgrade-btn"
-                  disabled={dispatchingUpgrade || skillUpgradeCooldown.active}
-                  className={[
-                    'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
-                    needsUpgrade
-                      ? 'border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary-hover'
-                      : 'border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
-                  ].join(' ')}
-                >
-                  {dispatchingUpgrade ? (
-                    <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
-                  )}
-                  <span className="hidden sm:inline font-mono tabular-nums">
-                    {dispatchingUpgrade
-                      ? '派发中…'
-                      : skillUpgradeCooldown.active
-                        ? `已派发 ${skillUpgradeCooldown.remainingSec}s`
-                        : '派发升级'}
+                <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+                  <span className="inline-flex">
+                    <button
+                      type="button"
+                      aria-label="派发升级"
+                      data-slot="detail-dispatch-skill-upgrade-btn"
+                      disabled={dispatchingUpgrade || skillUpgradeCooldown.active || isFrozen}
+                      className={[
+                        'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--r-control-sm)] border px-2.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55',
+                        needsUpgrade
+                          ? 'border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary-hover'
+                          : 'border-border bg-card text-foreground hover:border-primary-border hover:bg-primary-soft hover:text-primary-ink',
+                      ].join(' ')}
+                    >
+                      {dispatchingUpgrade ? (
+                        <RiLoader4Line className="size-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RiSparkling2Fill className="size-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span className="hidden sm:inline font-mono tabular-nums">
+                        {dispatchingUpgrade
+                          ? '派发中…'
+                          : skillUpgradeCooldown.active
+                            ? `已派发 ${skillUpgradeCooldown.remainingSec}s`
+                            : '派发升级'}
+                      </span>
+                    </button>
                   </span>
-                </button>
+                </MossTooltip>
               }
             />
           )}

@@ -13,6 +13,7 @@ import {
 import { Popover as PopoverPrimitive } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { usePageChrome } from '../../components/HeaderSlotContext'
+import { useNetworkFreeze } from '../../components/NetworkContext'
 import { usePageSearch, type PageSearchItem } from '../../components/PageSearchContext'
 import {
   FacetedFilter,
@@ -21,6 +22,7 @@ import {
   type FacetedFilterOption,
 } from '../../components/larry-ui'
 import { api } from '../../lib/api'
+import { isNetworkFrozenError } from '../../lib/networkState'
 import { notify } from '../../lib/notify'
 import { useMossEvents } from '../../lib/sse'
 import type { TodoColumn, TodoItem, TodoPriority, TodoStep } from '../../lib/types'
@@ -53,6 +55,7 @@ export function TodosPage({
   onTodosCountChange,
   onNavigate,
 }: Readonly<TodosPageProps>) {
+  const { isFrozen, freezeTooltip } = useNetworkFreeze()
   const [todos, setTodos] = useState<TodoItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -252,9 +255,11 @@ export function TodosPage({
               : t,
           ),
         )
-        notify.error('移动任务失败', {
-          description: err instanceof Error ? err.message : '已自动回滚至原列',
-        })
+        if (!isNetworkFrozenError(err)) {
+          notify.error('移动任务失败', {
+            description: err instanceof Error ? err.message : '已自动回滚至原列',
+          })
+        }
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
         flushDeferredRefresh()
@@ -278,9 +283,11 @@ export function TodosPage({
         setTodos((curr) => curr.map((t) => (t.id === id ? updated : t)))
       } catch (err) {
         setTodos((curr) => curr.map((t) => (t.id === id ? { ...t, steps: prevSteps } : t)))
-        notify.error('更新子步骤失败', {
-          description: err instanceof Error ? err.message : '变更已回滚',
-        })
+        if (!isNetworkFrozenError(err)) {
+          notify.error('更新子步骤失败', {
+            description: err instanceof Error ? err.message : '变更已回滚',
+          })
+        }
         throw err
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
@@ -311,9 +318,11 @@ export function TodosPage({
           next.splice(insertAt, 0, prevItem)
           return next
         })
-        notify.error('删除任务失败', {
-          description: err instanceof Error ? err.message : '任务已恢复',
-        })
+        if (!isNetworkFrozenError(err)) {
+          notify.error('删除任务失败', {
+            description: err instanceof Error ? err.message : '任务已恢复',
+          })
+        }
         throw err
       } finally {
         pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
@@ -350,9 +359,13 @@ export function TodosPage({
           description: '拆解后的子任务会实时出现在看板中',
         })
       } catch (err) {
-        pending.settle.error(`派单给 ${botName} 失败`, {
-          description: err instanceof Error ? err.message : '请确认会话在线',
-        })
+        if (isNetworkFrozenError(err)) {
+          pending.dismiss()
+        } else {
+          pending.settle.error(`派单给 ${botName} 失败`, {
+            description: err instanceof Error ? err.message : '请确认会话在线',
+          })
+        }
       } finally {
         setCreating(false)
       }
@@ -382,9 +395,11 @@ export function TodosPage({
       setCreateOpen(false)
       notify.success('已新建待安排任务', { description: `${created.id} · ${trimmed}` })
     } catch (err) {
-      notify.error('新建任务失败', {
-        description: err instanceof Error ? err.message : '请稍后重试',
-      })
+      if (!isNetworkFrozenError(err)) {
+        notify.error('新建任务失败', {
+          description: err instanceof Error ? err.message : '请稍后重试',
+        })
+      }
     } finally {
       pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
       setCreating(false)
@@ -615,18 +630,25 @@ export function TodosPage({
           </PopoverPrimitive.Portal>
         </PopoverPrimitive.Root>
 
-        <button
-          type="button"
-          aria-label="新建任务"
-          onClick={() => setCreateOpen(true)}
-          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover"
-        >
-          <RiAddLine className="size-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">新建任务</span>
-        </button>
+        <MossTooltip content={isFrozen ? freezeTooltip : ''} disabled={!isFrozen}>
+          <span className="inline-flex">
+            <button
+              type="button"
+              aria-label="新建任务"
+              disabled={isFrozen}
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-control-sm)] bg-primary px-2.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              <RiAddLine className="size-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">新建任务</span>
+            </button>
+          </span>
+        </MossTooltip>
       </div>
     ),
     [
+      isFrozen,
+      freezeTooltip,
       priorityFilter,
       setPriorityFilter,
       onlyWithArtifacts,

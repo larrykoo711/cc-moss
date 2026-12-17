@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use moss_core::daemon::{self, lock, plist, status, Paths, LABEL};
 use moss_core::debug::{DebugEvent, DebugLevel};
+use moss_core::network::{NetworkMonitor, NetworkTransition};
 use moss_core::platform::Platform;
 use moss_core::proc;
 use moss_core::slot::{now_ms, rfc3339};
@@ -160,13 +161,20 @@ pub fn run() -> Result<bool> {
     let request_worker = super::api_failure::worker(Arc::clone(&stop));
     let search_worker = super::find::worker(Arc::clone(&stop));
     let say = |line: &str| log(&paths, line);
+    let mut network_monitor = NetworkMonitor::new(&state_dir);
     let mut slack_supervisor =
         super::slack::SlackSupervisor::new(state_dir.clone(), cfg_path.clone(), Arc::clone(&stop));
+    slack_supervisor.set_network_signals(
+        network_monitor.offline_flag(),
+        network_monitor.recovered_wake_flag(),
+        network_monitor.transport_failure_flag(),
+    );
     let mut proactive_supervisor = super::proactive::ProactiveSupervisor::new(
         state_dir.clone(),
         cfg_path.clone(),
         Arc::clone(&stop),
     );
+    proactive_supervisor.set_network_offline(network_monitor.offline_flag());
     let mut web_supervisor = super::web::WebConsoleSupervisor::new(
         state_dir.clone(),
         cfg_path.clone(),
@@ -203,8 +211,49 @@ pub fn run() -> Result<bool> {
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         let now = Instant::now();
+        match network_monitor.tick(now, now_ms()) {
+            NetworkTransition::None => {}
+            NetworkTransition::WentOffline { reason } => {
+                log(
+                    &paths,
+                    &format!("network: offline detected ({reason}); entering offline hibernation"),
+                );
+                DebugEvent::builder(DebugLevel::Warn, "daemon", "network_offline")
+                    .decision("hibernate")
+                    .reason(reason)
+                    .emit();
+            }
+            NetworkTransition::Recovering => {
+                log(
+                    &paths,
+                    "network: connectivity returned; verifying stability before recovery",
+                );
+            }
+            NetworkTransition::Recovered {
+                offline_duration_ms,
+            } => {
+                log(
+                    &paths,
+                    &format!(
+                        "network: connectivity recovered after {offline_duration_ms}ms; running NetworkRestore"
+                    ),
+                );
+                DebugEvent::builder(DebugLevel::Info, "daemon", "network_recovered")
+                    .decision("restore")
+                    .data(serde_json::json!({
+                        "offline_duration_ms": offline_duration_ms,
+                    }))
+                    .emit();
+                slack_supervisor.wake_worker();
+                if let Some(moss) = moss.as_mut() {
+                    moss.on_network_recovered(now, &say);
+                }
+                boot_recovery.on_network_recovered(now, &say);
+            }
+        }
+        let is_offline = network_monitor.is_offline();
         if let Some(moss) = moss.as_mut() {
-            moss.tick(now, &say);
+            moss.tick_with_network(now, is_offline, &say);
         }
         slack_supervisor.tick(now, &say);
         proactive_supervisor.tick(now, &say);
@@ -238,7 +287,13 @@ pub fn run() -> Result<bool> {
         tidy.tick(now, &say);
         provider.tick(now, &say);
         keep_awake.tick(now, &say);
-        boot_recovery.tick(now, &say);
+        boot_recovery.tick_with_network(now, is_offline, &say);
+        if boot_recovery.take_just_finished() {
+            if let Some(moss) = moss.as_mut() {
+                moss.on_network_recovered(now, &say);
+            }
+            boot_recovery.spawn_agy_login_heal(&say);
+        }
         tmux_loss_watcher.tick(now, &say);
         tmux_health_watch.tick(now, &say);
         if now >= next_slot_courier {

@@ -22,6 +22,7 @@ pub mod launch_args;
 pub mod managed_block;
 pub mod moss;
 pub mod naming;
+pub mod network;
 pub mod platform;
 pub mod proactive;
 pub mod proc;
