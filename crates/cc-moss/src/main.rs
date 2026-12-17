@@ -1194,6 +1194,87 @@ enum MossCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, configure, or run Moss Dream idle sleep-time consolidation & self-evolution.
+    Dream {
+        #[command(subcommand)]
+        action: Box<DreamCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DreamCommand {
+    /// Show Moss Dream configuration, run state, live idle-window eligibility, and latest report.
+    Status {
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a Moss Dream consolidation cycle now (deterministic Stage 1 plus optional isolated reflection).
+    Run {
+        /// Bypass active-turn / eligibility gates and run immediately.
+        #[arg(long)]
+        force: bool,
+        /// Audit only without modifying files, contacts, or state.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run Stage-1 deterministic collectors only without spawning isolated LLM reflection.
+        #[arg(long)]
+        no_llm: bool,
+        /// Restrict to one module: memory | voice | colleagues | ops.
+        #[arg(long, value_name = "MODULE")]
+        module: Option<String>,
+        /// Suppress Morning Digest delivery to Slack Owner DM for this run.
+        #[arg(long)]
+        no_digest: bool,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent Moss Dream run reports (newest first).
+    History {
+        /// Maximum number of recent runs to list (default 10).
+        #[arg(long, default_value_t = 10, value_name = "N")]
+        limit: usize,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist `[moss.dream]` schedule, quiet-idle threshold, digest, and per-module settings.
+    Config {
+        /// Enable scheduled Moss Dream cycles.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable scheduled Moss Dream cycles.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Local hour window in `START-END` form (e.g. `2-6` or `23-5`).
+        #[arg(long, value_name = "START-END")]
+        window: Option<String>,
+        /// Minimum quiet idle minutes since last human activity (5..=720).
+        #[arg(long, value_name = "MINS")]
+        min_idle: Option<u32>,
+        /// Minimum hours between scheduled Dream runs (1..=168).
+        #[arg(long, value_name = "HOURS")]
+        min_interval: Option<u32>,
+        /// Toggle Morning Digest delivery to Owner DM (`on` or `off`).
+        #[arg(long, value_name = "on|off")]
+        digest: Option<String>,
+        /// Toggle Memory & Space module (`on` or `off`).
+        #[arg(long, value_name = "on|off")]
+        module_memory: Option<String>,
+        /// Toggle Slack Voice module (`on` or `off`).
+        #[arg(long, value_name = "on|off")]
+        module_voice: Option<String>,
+        /// Toggle Colleague Intelligence module (`on` or `off`).
+        #[arg(long, value_name = "on|off")]
+        module_colleagues: Option<String>,
+        /// Toggle Fleet & Ops Retro module (`on` or `off`).
+        #[arg(long, value_name = "on|off")]
+        module_ops: Option<String>,
+        /// Machine-readable output (schema 1).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3364,6 +3445,52 @@ fn main() -> std::process::ExitCode {
                 remove,
                 json,
             } => cmd::moss_feedback::run_react(&channel, &ts, &emoji, remove, json),
+            MossCommand::Dream { action } => cmd::dream::run_cli(match *action {
+                DreamCommand::Status { json } => cmd::dream::DreamAction::Status { json },
+                DreamCommand::Run {
+                    force,
+                    dry_run,
+                    no_llm,
+                    module,
+                    no_digest,
+                    json,
+                } => cmd::dream::DreamAction::Run {
+                    force,
+                    dry_run,
+                    no_llm,
+                    module,
+                    no_digest,
+                    json,
+                },
+                DreamCommand::History { limit, json } => {
+                    cmd::dream::DreamAction::History { limit, json }
+                }
+                DreamCommand::Config {
+                    enable,
+                    disable,
+                    window,
+                    min_idle,
+                    min_interval,
+                    digest,
+                    module_memory,
+                    module_voice,
+                    module_colleagues,
+                    module_ops,
+                    json,
+                } => cmd::dream::DreamAction::Config {
+                    enable,
+                    disable,
+                    window,
+                    min_idle,
+                    min_interval,
+                    digest,
+                    module_memory,
+                    module_voice,
+                    module_colleagues,
+                    module_ops,
+                    json,
+                },
+            }),
             // Taken above.
             MossCommand::Act { .. } | MossCommand::ProviderKey => Ok(()),
         }),
@@ -4460,6 +4587,125 @@ mod tests {
                     "two-stage",
                     "--prompt",
                     "ping",
+                ])
+                .is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn moss_dream_cli_subcommands_parse_cleanly() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cli =
+                    Cli::try_parse_from(["cc-moss", "moss", "dream", "status", "--json"]).unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Dream { action }
+                    }) if matches!(*action, DreamCommand::Status { json: true })
+                ));
+
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "dream",
+                    "run",
+                    "--force",
+                    "--dry-run",
+                    "--no-llm",
+                    "--module",
+                    "voice",
+                    "--no-digest",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Dream { action }
+                    }) if matches!(
+                        *action,
+                        DreamCommand::Run {
+                            force: true,
+                            dry_run: true,
+                            no_llm: true,
+                            module: Some(ref m),
+                            no_digest: true,
+                            json: true,
+                        } if m == "voice"
+                    )
+                ));
+
+                let cli = Cli::try_parse_from([
+                    "cc-moss", "moss", "dream", "history", "--limit", "5", "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Dream { action }
+                    }) if matches!(*action, DreamCommand::History { limit: 5, json: true })
+                ));
+
+                let cli = Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "dream",
+                    "config",
+                    "--enable",
+                    "--window",
+                    "2-6",
+                    "--min-idle",
+                    "30",
+                    "--min-interval",
+                    "18",
+                    "--digest",
+                    "on",
+                    "--module-memory",
+                    "on",
+                    "--module-voice",
+                    "off",
+                    "--module-colleagues",
+                    "on",
+                    "--module-ops",
+                    "on",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Some(Command::Moss {
+                        action: MossCommand::Dream { action }
+                    }) if matches!(
+                        *action,
+                        DreamCommand::Config {
+                            enable: true,
+                            disable: false,
+                            window: Some(ref w),
+                            min_idle: Some(30),
+                            min_interval: Some(18),
+                            digest: Some(ref d),
+                            module_memory: Some(_),
+                            module_voice: Some(_),
+                            module_colleagues: Some(_),
+                            module_ops: Some(_),
+                            json: true,
+                        } if w == "2-6" && d == "on"
+                    )
+                ));
+
+                // --enable and --disable conflict
+                assert!(Cli::try_parse_from([
+                    "cc-moss",
+                    "moss",
+                    "dream",
+                    "config",
+                    "--enable",
+                    "--disable",
                 ])
                 .is_err());
             })

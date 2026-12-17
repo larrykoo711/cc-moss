@@ -77,6 +77,8 @@ const PATROL_STATUS_HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
 const CRON_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// Cadence for pruning expired ephemeral per-session grants.
 const GRANT_PRUNE_EVERY: Duration = Duration::from_secs(300);
+/// Cadence for evaluating Moss Dream idle-window eligibility.
+const DREAM_CHECK_EVERY: Duration = Duration::from_secs(300);
 /// Cadence for 0-Token runtime binary drift (`unlinked` / `outdated`) self-healing & alerting.
 const BINARY_DRIFT_EVERY: Duration = Duration::from_secs(60);
 /// Cadence for 0-Token environment hygiene (hooks / `t` alias / toolkit / TCC) watch.
@@ -196,6 +198,8 @@ pub struct ProactiveRunner {
     last_cron_tick: Option<Instant>,
     last_cron_minute_slot: Option<i64>,
     last_grant_prune: Option<Instant>,
+    last_dream_check: Option<Instant>,
+    dream_running: Arc<AtomicBool>,
     last_binary_drift_tick: Option<Instant>,
     last_env_hygiene_tick: Option<Instant>,
     last_disk_check_tick: Option<Instant>,
@@ -450,6 +454,8 @@ impl ProactiveRunner {
             last_cron_tick: None,
             last_cron_minute_slot: None,
             last_grant_prune: None,
+            last_dream_check: None,
+            dream_running: Arc::new(AtomicBool::new(false)),
             last_binary_drift_tick: None,
             last_env_hygiene_tick: None,
             last_disk_check_tick: None,
@@ -1016,6 +1022,116 @@ impl ProactiveRunner {
         {
             self.last_grant_prune = Some(now);
             let _ = GrantStore::prune_expired(&self.state, now_ms());
+        }
+
+        if self.is_stopped(stop) {
+            return;
+        }
+
+        // Moss Dream: flush pending Morning Digest once quiet hours end, then check
+        // idle-window eligibility on the 5-minute DREAM_CHECK_EVERY cadence.
+        let dream_store = moss_core::moss::dream::DreamStore::new(&self.state);
+        let is_offline = self
+            .network_offline
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
+        if !is_offline && dream_store.state_path().exists() {
+            let dream_state = dream_store.load_state();
+            if dream_state.pending_digest_run_id.is_some() {
+                let now_epoch = now_ms();
+                let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+                let now_dt = CronDateTime::from_local_unix_ms(now_epoch);
+                let quiet_hours_active = cfg
+                    .slack
+                    .quiet_hours
+                    .as_deref()
+                    .and_then(|raw| QuietHours::parse(raw).ok())
+                    .is_some_and(|qh| qh.contains_hhmm(now_dt.hour, now_dt.minute));
+                if !quiet_hours_active {
+                    let _ =
+                        super::dream::flush_pending_dream_digest(&self.state, &cfg, now_epoch, say);
+                }
+            }
+        }
+
+        if !self.dream_running.load(Ordering::Acquire)
+            && self
+                .last_dream_check
+                .is_none_or(|last| now.duration_since(last) >= DREAM_CHECK_EVERY)
+        {
+            self.last_dream_check = Some(now);
+            let now_epoch = now_ms();
+            let cfg = Config::load_from(&self.cfg_path).unwrap_or_default();
+            let dream_state = dream_store.load_state();
+            let gate =
+                super::dream::gather_dream_gate_input(&self.state, &cfg, is_offline, now_epoch);
+            let elig = moss_core::moss::dream::evaluate_dream_eligibility(
+                cfg.moss.dream,
+                &dream_state,
+                gate,
+            );
+            if elig.eligible
+                && self
+                    .dream_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let job_state = self.state.clone();
+                let job_cfg = cfg;
+                let running_flag = Arc::clone(&self.dream_running);
+                let spawn_res = std::thread::Builder::new()
+                    .name("moss-dream".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        struct DreamRunningGuard(Arc<AtomicBool>);
+                        impl Drop for DreamRunningGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _guard = DreamRunningGuard(running_flag);
+                        let paths = moss_core::daemon::Paths::new(&job_state);
+                        match super::dream::run_dream_cycle(
+                            &job_state,
+                            &job_cfg,
+                            super::dream::DreamRunOptions {
+                                trigger: Some(moss_core::moss::dream::DreamTrigger::Scheduled),
+                                force: false,
+                                dry_run: false,
+                                no_llm: false,
+                                only_module: None,
+                                deliver_digest_override: None,
+                            },
+                        ) {
+                            Ok(rep) => {
+                                let stamped = format!(
+                                    "{} proactive: Moss Dream {} finished ({}, {}, findings={}, actions={}, proposals={})",
+                                    rfc3339(now_ms()),
+                                    rep.run_id,
+                                    rep.status.as_str(),
+                                    rep.mode.as_str(),
+                                    rep.total_findings(),
+                                    rep.total_actions(),
+                                    rep.proposals_created.len()
+                                );
+                                let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                            }
+                            Err(e) => {
+                                let stamped = format!(
+                                    "{} proactive: Moss Dream scheduled cycle failed: {e:#}",
+                                    rfc3339(now_ms())
+                                );
+                                let _ = moss_core::daemon::append_log(&paths.log, &stamped);
+                            }
+                        }
+                    });
+                if let Err(e) = spawn_res {
+                    self.dream_running.store(false, Ordering::Release);
+                    say(&format!(
+                        "proactive: failed spawning moss-dream background thread: {e}"
+                    ));
+                }
+            }
         }
     }
 }

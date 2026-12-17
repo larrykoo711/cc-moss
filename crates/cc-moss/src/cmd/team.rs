@@ -1646,11 +1646,11 @@ pub(crate) fn format_team_sync_cue(
     if mode == MossMode::Host {
         if zh {
             format!(
-                "[moss-team 同步 · rev {org_rev}] 你的组织关系已更新（上级：{superior_display} · 角色：{role_label}；五层内部代号：owner [人类] → chief [本机数字主理人] → leader → worker / watcher，仅内部协作使用）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。"
+                "[moss-team 同步 · rev {org_rev}] 你的组织关系已更新（上级：{superior_display} · 角色：{role_label}；内部层级代号：owner [人类] → chief [本机数字主理人] → leader → worker / reviewer [严格只读] / watcher，仅内部协作使用）。最新任命书已随本轮注入，请仅简短回复「收到」确认知悉，无需执行其他操作。"
             )
         } else {
             format!(
-                "[moss-team sync · rev {org_rev}] Your org charter was updated (superior: {superior_display} · role: {role_label}; 5-tier internal hierarchy: owner [human] → chief [local digital teammate] → leader → worker / watcher, agent-to-agent only). Acknowledge briefly with \"ok\" and take no other action."
+                "[moss-team sync · rev {org_rev}] Your org charter was updated (superior: {superior_display} · role: {role_label}; internal role hierarchy: owner [human] → chief [local digital teammate] → leader → worker / reviewer [strict read-only] / watcher, agent-to-agent only). Acknowledge briefly with \"ok\" and take no other action."
             )
         }
     } else if zh {
@@ -4522,7 +4522,9 @@ mod tests {
         let zh = format_team_sync_cue(3, "Moss", true, "leader", MossMode::Host, true);
         assert!(zh.contains("Moss (chief)"), "{zh}");
         assert!(
-            zh.contains("owner [人类] → chief [本机数字主理人] → leader → worker / watcher"),
+            zh.contains(
+                "owner [人类] → chief [本机数字主理人] → leader → worker / reviewer [严格只读] / watcher"
+            ),
             "{zh}"
         );
 
@@ -4530,7 +4532,7 @@ mod tests {
         assert!(en.contains("Moss (chief)"), "{en}");
         assert!(
             en.contains(
-                "owner [human] → chief [local digital teammate] → leader → worker / watcher"
+                "owner [human] → chief [local digital teammate] → leader → worker / reviewer [strict read-only] / watcher"
             ),
             "{en}"
         );

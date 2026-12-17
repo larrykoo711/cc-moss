@@ -16,6 +16,7 @@ pub mod daemon;
 pub mod debug;
 pub mod deliver;
 pub mod doctor;
+pub mod dream;
 pub mod end;
 pub mod events;
 pub mod files;

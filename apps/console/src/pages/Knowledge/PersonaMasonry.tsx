@@ -31,6 +31,7 @@ import {
   type StatusPillTone,
 } from '../../components/larry-ui'
 import { PersonaDialsCard } from '../../components/PersonaDialsCard'
+import { DreamConsoleCard } from './DreamConsoleCard'
 import { api } from '../../lib/api'
 import { copyWithToast } from '../../lib/clipboard'
 import { isNetworkFrozenError } from '../../lib/networkState'
@@ -475,6 +476,7 @@ export function PersonaMasonry({
       <div className="space-y-4">
         {heroBanner}
         <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
+        <DreamConsoleCard botName={resolvedName} onDreamRan={onDocSaved} />
         <div className="flex flex-col items-center justify-center rounded-[var(--r-panel)] border border-dashed border-border-control bg-card px-6 py-14 text-center shadow-[var(--shadow-card)]">
           <span className="mb-3 inline-flex size-11 items-center justify-center rounded-full border border-primary-border bg-primary-soft text-primary-ink">
             <RiUserHeartLine className="size-5" aria-hidden="true" />
@@ -502,6 +504,8 @@ export function PersonaMasonry({
       {heroBanner}
 
       <PersonaDialsCard botName={resolvedName} dials={dials} onSaved={onDialsUpdated} />
+
+      <DreamConsoleCard botName={resolvedName} onDreamRan={onDocSaved} />
 
       {/* Responsive CSS Masonry Waterfall with Formatted Markdown Excerpts */}
       <div

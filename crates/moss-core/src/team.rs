@@ -9,14 +9,31 @@ use serde::{Deserialize, Serialize};
 /// Canonical parent sentinel denoting direct reporting to `moss-kube` (Host Moss).
 pub const MOSS_ROOT_ID: &str = "moss";
 
-/// Canonical 5-tier internal organization callsigns
-/// (`owner → chief → leader → worker / watcher`).
+/// Canonical 6-role internal organization callsigns
+/// (`owner → chief → leader → worker / reviewer / watcher`).
 /// Strictly internal for agent-to-agent coordination — never spoken aloud to humans.
 pub const ORG_ROLE_OWNER: &str = "owner";
 pub const ORG_ROLE_CHIEF: &str = "chief";
 pub const ORG_ROLE_LEADER: &str = "leader";
 pub const ORG_ROLE_WORKER: &str = "worker";
+pub const ORG_ROLE_REVIEWER: &str = "reviewer";
 pub const ORG_ROLE_WATCHER: &str = "watcher";
+
+/// Returns `true` when `role` is a strict read-only audit/review role (`reviewer`).
+pub fn is_reviewer_role(role: Option<&str>) -> bool {
+    role.map(str::trim)
+        .is_some_and(|r| r.eq_ignore_ascii_case(ORG_ROLE_REVIEWER))
+}
+
+/// Returns `true` when `role` is any non-mutating monitoring/review role
+/// (`reviewer`, `watcher`, or legacy alias `watchdog`).
+pub fn is_read_only_org_role(role: Option<&str>) -> bool {
+    role.map(str::trim).is_some_and(|r| {
+        r.eq_ignore_ascii_case(ORG_ROLE_REVIEWER)
+            || r.eq_ignore_ascii_case(ORG_ROLE_WATCHER)
+            || r.eq_ignore_ascii_case("watchdog")
+    })
+}
 
 /// Internal role callsign for Moss based on its operating mode:
 /// `"chief"` in Host mode, `"steward"` in Steward mode.
@@ -334,12 +351,23 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
             .join(", ")
     };
 
+    let reviewer_rule_zh = if is_reviewer_role(ctx.org_role.as_deref()) {
+        "\n- 只读红线（reviewer 角色）：你负责严格只读的审查、核验与风险分析，严禁修改代码/文件、执行写操作或擅自变更状态；发现问题请直接给出结构化结论并汇报上级。"
+    } else {
+        ""
+    };
+    let reviewer_rule_en = if is_reviewer_role(ctx.org_role.as_deref()) {
+        "\n- Read-only boundary (reviewer role): you are strictly read-only for code/config/ops review and verification — NEVER edit files, run mutating commands, or change state; report structured findings to your superior."
+    } else {
+        ""
+    };
+
     if zh {
         format!(
             "[moss-team 组织任命书 · rev {}]\n\
-             你已纳入本机主人模式数字主理人 {}（内部代号：chief）的五层金字塔组织架构管理：\n\
-             - 内部层级（仅 Agent 间协作使用，禁止对外向真人提及）：owner [人类] → chief [本机数字主理人：{}] → leader → worker / watcher\n\
-             - 你的身份：{}（角色：{} · 分组：{}）\n\
+             你已纳入本机主人模式数字主理人 {}（内部代号：chief）的组织架构管理：\n\
+             - 内部层级（仅 Agent 间协作使用，禁止对外向真人提及）：owner [人类] → chief [本机数字主理人：{}] → leader → worker / reviewer [严格只读] / watcher\n\
+             - 你的身份：{}（角色：{} · 分组：{}）{}\n\
              - 直属上级：{}\n\
              - 平级协作者：{}\n\
              - 下级会话：{}\n\
@@ -356,6 +384,7 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
             ctx.session_name,
             role_str,
             group_str,
+            reviewer_rule_zh,
             sup_str,
             peers_str,
             subs_str,
@@ -366,9 +395,9 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
     } else {
         format!(
             "[moss-team Org Charter · rev {}]\n\
-             You are enrolled under this device's Host digital teammate {} (internal callsign: chief) 5-tier pyramid hierarchy:\n\
-             - Internal hierarchy (agent-to-agent only, never spoken aloud to humans): owner [human] → chief [local digital teammate: {}] → leader → worker / watcher\n\
-             - Identity: {} (role: {} · group: {})\n\
+             You are enrolled under this device's Host digital teammate {} (internal callsign: chief) organization hierarchy:\n\
+             - Internal hierarchy (agent-to-agent only, never spoken aloud to humans): owner [human] → chief [local digital teammate: {}] → leader → worker / reviewer [strict read-only] / watcher\n\
+             - Identity: {} (role: {} · group: {}){}\n\
              - Superior: {}\n\
              - Authorized peers: {}\n\
              - Subordinates: {}\n\
@@ -385,6 +414,7 @@ pub fn render_org_charter(ctx: &OrgCharterContext, zh: bool) -> String {
             ctx.session_name,
             role_str,
             group_str,
+            reviewer_rule_en,
             sup_str,
             peers_str,
             subs_str,
@@ -446,13 +476,24 @@ mod tests {
         assert!(zh.contains("rust-core (backend)"));
         assert!(zh.contains("cc-moss team whoami --json"));
         assert!(zh.contains("owner [人类] → chief"));
-        assert!(zh.contains("leader → worker / watcher"));
+        assert!(zh.contains("leader → worker / reviewer [严格只读] / watcher"));
 
         let en = render_org_charter(&ctx, false);
         assert!(en.contains("[moss-team Org Charter · rev 2]"));
         assert!(en.contains("#dev"));
         assert!(en.contains("owner [human] → chief"));
-        assert!(en.contains("leader → worker / watcher"));
+        assert!(en.contains("leader → worker / reviewer [strict read-only] / watcher"));
+
+        // Reviewer role receives explicit read-only charter boundary.
+        let mut rev_ctx = ctx.clone();
+        rev_ctx.org_role = Some("reviewer".into());
+        let rev_zh = render_org_charter(&rev_ctx, true);
+        assert!(rev_zh.contains("只读红线（reviewer 角色）"), "{rev_zh}");
+        let rev_en = render_org_charter(&rev_ctx, false);
+        assert!(
+            rev_en.contains("Read-only boundary (reviewer role)"),
+            "{rev_en}"
+        );
     }
 
     #[test]
@@ -461,7 +502,15 @@ mod tests {
         assert_eq!(ORG_ROLE_CHIEF, "chief");
         assert_eq!(ORG_ROLE_LEADER, "leader");
         assert_eq!(ORG_ROLE_WORKER, "worker");
+        assert_eq!(ORG_ROLE_REVIEWER, "reviewer");
         assert_eq!(ORG_ROLE_WATCHER, "watcher");
+        assert!(is_reviewer_role(Some("reviewer")));
+        assert!(is_reviewer_role(Some("Reviewer")));
+        assert!(!is_reviewer_role(Some("worker")));
+        assert!(is_read_only_org_role(Some("reviewer")));
+        assert!(is_read_only_org_role(Some("watcher")));
+        assert!(is_read_only_org_role(Some("watchdog")));
+        assert!(!is_read_only_org_role(Some("worker")));
         assert_eq!(MOSS_ROOT_ID, "moss");
         assert_eq!(moss_role_callsign(crate::config::MossMode::Host), "chief");
         assert_eq!(

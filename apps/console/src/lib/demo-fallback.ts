@@ -14,6 +14,16 @@ import type {
   ContactsResponse,
   CreateTodoInput,
   DeliverablesResponse,
+  DreamConfig,
+  DreamConfigUpdatePayload,
+  DreamEligibility,
+  DreamModuleId,
+  DreamModuleSummary,
+  DreamPayload,
+  DreamReport,
+  DreamRunRequest,
+  DreamRunResponse,
+  DreamState,
   IdentityInfo,
   InboxResponse,
   KnowledgeMemoryResponse,
@@ -291,6 +301,187 @@ let demoSwitches: SwitchesResponse = {
 }
 
 const DEMO_NOW_MS = Date.now()
+
+const DEMO_DREAM_HOUR_MS = 3_600_000
+
+const DEFAULT_DEMO_DREAM_CONFIG: DreamConfig = {
+  enabled: true,
+  window_start_hour: 2,
+  window_end_hour: 6,
+  min_idle_mins: 25,
+  min_interval_hours: 20,
+  deliver_digest: true,
+  modules: {
+    memory_space: true,
+    slack_voice: true,
+    colleagues: true,
+    fleet_ops: true,
+  },
+}
+
+let demoDreamConfig: DreamConfig = {
+  ...DEFAULT_DEMO_DREAM_CONFIG,
+  modules: { ...DEFAULT_DEMO_DREAM_CONFIG.modules },
+}
+
+let demoDreamRuns: DreamReport[] = [
+  {
+    run_id: 'dream-20261217-0318',
+    started_at_ms: DEMO_NOW_MS - 6 * DEMO_DREAM_HOUR_MS,
+    finished_at_ms: DEMO_NOW_MS - 6 * DEMO_DREAM_HOUR_MS + 42_000,
+    trigger: 'scheduled',
+    mode: 'hybrid',
+    status: 'completed',
+    dry_run: false,
+    modules: [
+      {
+        module: 'memory_space',
+        enabled: true,
+        findings_count: 2,
+        actions_count: 2,
+        summary: '归并 2 条重复的网关排障笔记，清理 3 份过期临时草稿并完成索引校准。',
+        highlights: ['记忆核心占用率从 68% 降至 61%', '清理 14 天前已合入的临时交付草稿'],
+      },
+      {
+        module: 'slack_voice',
+        enabled: true,
+        findings_count: 1,
+        actions_count: 0,
+        summary: '抽检近 24 小时 18 条回复，语气与隐私边界全部达标，发现 1 处长列表可更精简。',
+        highlights: ['零内部路径或工具名泄漏'],
+      },
+      {
+        module: 'colleagues',
+        enabled: true,
+        findings_count: 1,
+        actions_count: 1,
+        summary: '为 1 位新协作同事补齐了时区与偏好语言标签，温和微调了 1 条沟通风格备注。',
+        highlights: ['核心协作同事语言/时区补全率达到 100%'],
+      },
+      {
+        module: 'fleet_ops',
+        enabled: true,
+        findings_count: 0,
+        actions_count: 0,
+        summary: '机队会话与 5 项巡检整体平稳，近 24 小时无重复异常告警。',
+      },
+    ],
+    actions_applied: [
+      '归并 2 条重复的网关超时排障记忆并刷新本地检索索引',
+      '清理 3 份过期临时草稿，释放空间缓存',
+      '补齐 1 位活跃同事的语言与时区标签',
+    ],
+    proposals_created: ['将「网关退避重试 3 步检查」沉淀为可复用自学习技能草稿'],
+    digest_markdown: [
+      '昨晚趁空闲顺手把我这边整理了一下：',
+      '- **记忆与空间整理**：归并了 2 条重复的网关排障笔记，清理了 3 份过期临时草稿，索引保持紧凑。',
+      '- **Slack 表达复盘**：抽检近 24 小时 18 条回复，结论先行和隐私边界都很稳，下次遇到长清单我会再压短一点。',
+      '- **同事画像演进**：帮 1 位常协作同事补齐了语言与时区标签，方便跨时区安排沟通。',
+      '- **待你拍板的进化建议**（1 项）：把这周反复用到的「网关退避重试 3 步检查」整理成一条轻量技能草稿，等你抽空看一眼。',
+    ].join('\n'),
+    digest_delivered: true,
+  },
+  {
+    run_id: 'dream-20261216-0912',
+    started_at_ms: DEMO_NOW_MS - 30 * DEMO_DREAM_HOUR_MS,
+    finished_at_ms: DEMO_NOW_MS - 30 * DEMO_DREAM_HOUR_MS + 3_200,
+    trigger: 'manual',
+    mode: 'deterministic_only',
+    status: 'completed',
+    dry_run: false,
+    modules: [
+      {
+        module: 'memory_space',
+        enabled: true,
+        findings_count: 1,
+        actions_count: 1,
+        summary: '完成本地记忆索引体检并清理 1 份过期缓存。',
+      },
+      {
+        module: 'slack_voice',
+        enabled: true,
+        findings_count: 0,
+        actions_count: 0,
+        summary: '近 24 小时回复表达干净简洁，未发现偏离。',
+      },
+      {
+        module: 'colleagues',
+        enabled: true,
+        findings_count: 0,
+        actions_count: 0,
+        summary: '同事基础档案完整，暂无待补字段。',
+      },
+      {
+        module: 'fleet_ops',
+        enabled: true,
+        findings_count: 1,
+        actions_count: 0,
+        summary: '记录到 1 次短时会话卡顿，已自动恢复无需人工介入。',
+      },
+    ],
+    actions_applied: ['清理 1 份过期索引缓存并校验空间健康度'],
+    proposals_created: [],
+    digest_markdown:
+      '刚手动快扫了一圈记忆、表达、同事档案和机队健康度：清理了 1 份过期缓存，记录到 1 次已自愈的会话短时卡顿，整体一切正常。',
+    digest_delivered: false,
+  },
+]
+
+let demoDreamState: DreamState = {
+  last_run_at_ms: demoDreamRuns[0]!.started_at_ms,
+  last_run_id: demoDreamRuns[0]!.run_id,
+  last_status: 'completed',
+  last_trigger: 'scheduled',
+  consecutive_failures: 0,
+  total_runs: 14,
+  pending_digest_run_id: null,
+}
+
+function clampDemoInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min
+  return Math.max(min, Math.min(max, Math.round(value)))
+}
+
+function isDemoHourInWindow(hour: number, start: number, end: number): boolean {
+  if (start === end) return true
+  if (start < end) return hour >= start && hour < end
+  return hour >= start || hour < end
+}
+
+function computeDemoDreamEligibility(cfg: DreamConfig, state: DreamState): DreamEligibility {
+  if (!cfg.enabled) {
+    return { eligible: false, reason: 'dream_disabled', next_eligible_at_ms: null }
+  }
+  const now = Date.now()
+  const localHour = new Date(now).getHours()
+  if (!isDemoHourInWindow(localHour, cfg.window_start_hour, cfg.window_end_hour)) {
+    const hh = (n: number) => String(n).padStart(2, '0')
+    return {
+      eligible: false,
+      reason: `outside_window_${hh(cfg.window_start_hour)}:00-${hh(cfg.window_end_hour)}:00`,
+      next_eligible_at_ms: null,
+    }
+  }
+  if (state.last_run_at_ms !== null) {
+    const nextAt = state.last_run_at_ms + cfg.min_interval_hours * DEMO_DREAM_HOUR_MS
+    if (now < nextAt) {
+      return { eligible: false, reason: 'interval_not_elapsed', next_eligible_at_ms: nextAt }
+    }
+  }
+  return { eligible: true, reason: 'ready', next_eligible_at_ms: null }
+}
+
+function cloneDreamReport(r: DreamReport): DreamReport {
+  return {
+    ...r,
+    modules: r.modules.map((m) => ({
+      ...m,
+      ...(m.highlights ? { highlights: [...m.highlights] } : {}),
+    })),
+    actions_applied: [...r.actions_applied],
+    proposals_created: [...r.proposals_created],
+  }
+}
 
 let demoTeamNodes: TeamSessionNode[] = [
   {
@@ -2262,5 +2453,162 @@ export const demoApi = {
       }
     }
     return demoApi.getSwitches()
+  },
+
+  getDream(): DreamPayload {
+    const config: DreamConfig = {
+      ...demoDreamConfig,
+      modules: { ...demoDreamConfig.modules },
+    }
+    const state: DreamState = { ...demoDreamState }
+    const recentRuns = demoDreamRuns.slice(0, 10).map(cloneDreamReport)
+    return {
+      host_mode_enabled: true,
+      config,
+      state,
+      eligibility: computeDemoDreamEligibility(config, state),
+      latest_report: recentRuns[0] ? cloneDreamReport(recentRuns[0]) : null,
+      recent_runs: recentRuns,
+    }
+  },
+
+  updateDreamConfig(patch: DreamConfigUpdatePayload): DreamPayload {
+    const nextModules = {
+      ...demoDreamConfig.modules,
+      ...(typeof patch.modules?.memory_space === 'boolean'
+        ? { memory_space: patch.modules.memory_space }
+        : {}),
+      ...(typeof patch.modules?.slack_voice === 'boolean'
+        ? { slack_voice: patch.modules.slack_voice }
+        : {}),
+      ...(typeof patch.modules?.colleagues === 'boolean'
+        ? { colleagues: patch.modules.colleagues }
+        : {}),
+      ...(typeof patch.modules?.fleet_ops === 'boolean'
+        ? { fleet_ops: patch.modules.fleet_ops }
+        : {}),
+    }
+    demoDreamConfig = {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : demoDreamConfig.enabled,
+      window_start_hour:
+        typeof patch.window_start_hour === 'number'
+          ? clampDemoInt(patch.window_start_hour, 0, 23)
+          : demoDreamConfig.window_start_hour,
+      window_end_hour:
+        typeof patch.window_end_hour === 'number'
+          ? clampDemoInt(patch.window_end_hour, 0, 23)
+          : demoDreamConfig.window_end_hour,
+      min_idle_mins:
+        typeof patch.min_idle_mins === 'number'
+          ? clampDemoInt(patch.min_idle_mins, 5, 720)
+          : demoDreamConfig.min_idle_mins,
+      min_interval_hours:
+        typeof patch.min_interval_hours === 'number'
+          ? clampDemoInt(patch.min_interval_hours, 1, 168)
+          : demoDreamConfig.min_interval_hours,
+      deliver_digest:
+        typeof patch.deliver_digest === 'boolean'
+          ? patch.deliver_digest
+          : demoDreamConfig.deliver_digest,
+      modules: nextModules,
+    }
+    return demoApi.getDream()
+  },
+
+  runDream(req: DreamRunRequest = {}): DreamRunResponse {
+    const now = Date.now()
+    const noLlm = req.no_llm ?? true
+    const dryRun = req.dry_run ?? false
+    const allModules: DreamModuleId[] = ['memory_space', 'slack_voice', 'colleagues', 'fleet_ops']
+    const selectedModules = req.module ? [req.module] : allModules
+
+    const moduleSummaries: DreamModuleSummary[] = selectedModules.map((mod) => {
+      const enabled = req.module ? true : demoDreamConfig.modules[mod]
+      if (!enabled) {
+        return {
+          module: mod,
+          enabled: false,
+          findings_count: 0,
+          actions_count: 0,
+          summary: '该模块当前已暂停，本次跳过。',
+        }
+      }
+      switch (mod) {
+        case 'memory_space':
+          return {
+            module: mod,
+            enabled: true,
+            findings_count: 1,
+            actions_count: dryRun ? 0 : 1,
+            summary: dryRun
+              ? '演练检查发现 1 份过期缓存可清理（未写入改动）。'
+              : '完成记忆去重扫描并清理 1 份过期缓存。',
+          }
+        case 'slack_voice':
+          return {
+            module: mod,
+            enabled: true,
+            findings_count: 0,
+            actions_count: 0,
+            summary: '抽检近期回复语气与边界，表达自然简洁，零泄漏。',
+          }
+        case 'colleagues':
+          return {
+            module: mod,
+            enabled: true,
+            findings_count: 1,
+            actions_count: 0,
+            summary: '识别到 1 位新互动同事待补充时区偏好。',
+          }
+        case 'fleet_ops':
+          return {
+            module: mod,
+            enabled: true,
+            findings_count: 0,
+            actions_count: 0,
+            summary: '所有受管会话与巡检指标运行正常。',
+          }
+      }
+    })
+
+    const actionsApplied =
+      !dryRun && moduleSummaries.some((m) => m.module === 'memory_space' && m.enabled)
+        ? ['清理 1 份过期空间缓存并校验检索索引']
+        : []
+
+    const report: DreamReport = {
+      run_id: `dream-manual-${now}`,
+      started_at_ms: now,
+      finished_at_ms: now + (noLlm ? 1_400 : 18_500),
+      trigger: 'manual',
+      mode: noLlm ? 'deterministic_only' : 'hybrid',
+      status: 'completed',
+      dry_run: dryRun,
+      modules: moduleSummaries,
+      actions_applied: actionsApplied,
+      proposals_created: [],
+      digest_markdown: dryRun
+        ? '本次为只读演练扫描：发现 1 份可清理的过期缓存与 1 位待补充时区的同事，未对工作区做任何改动。'
+        : '刚刚手动整理了一圈：清理了 1 份过期空间缓存并校验检索索引，表达与机队状态都很稳，另有 1 位新协作同事可后续补齐时区标签。',
+      digest_delivered: false,
+    }
+
+    if (!dryRun) {
+      demoDreamRuns = [report, ...demoDreamRuns].slice(0, 10)
+      demoDreamState = {
+        ...demoDreamState,
+        last_run_at_ms: report.started_at_ms,
+        last_run_id: report.run_id,
+        last_status: report.status,
+        last_trigger: report.trigger,
+        consecutive_failures: 0,
+        total_runs: demoDreamState.total_runs + 1,
+      }
+    }
+
+    return {
+      report: cloneDreamReport(report),
+      dream: demoApi.getDream(),
+    }
   },
 }

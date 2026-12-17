@@ -21,10 +21,16 @@ use moss_core::brain::{
     temporal_decay_factor, validate_channel_id, validate_user_id, Brain, DECAY_FLOOR,
     DECAY_HALF_LIFE_DAYS, EVERGREEN_DECAY_FLOOR, MEMORY_MD_MAX_CHARS, USER_MD_MAX_CHARS,
 };
-use moss_core::config::{save_persona_dials_to_path, Config, PersonaDials};
+use moss_core::config::{
+    save_dream_config_to_path, save_persona_dials_to_path, Config, DreamConfig, PersonaDials,
+};
 use moss_core::fs_atomic::write_atomic_private;
 use moss_core::moss::act::{append_audit, audit_path};
+use moss_core::moss::dream::{
+    evaluate_dream_eligibility, DreamGateInput, DreamModuleId, DreamStore,
+};
 use moss_core::moss::home::{workers_root_dir, USER_DIRS};
+use moss_core::network::{read_status as read_network_status, NetworkPhase};
 use moss_core::proactive::read_workers_status;
 use moss_core::slack::api::BOT_AVATAR_MAX_BYTES;
 use moss_core::slot::{now_ms, rfc3339};
@@ -599,6 +605,266 @@ pub fn handle_update_persona_dials(ctx: &WebContext, body: &[u8]) -> WebResponse
     ctx.json_ok(json!({
         "ok": true,
         "dials": persona_dials_json(saved),
+    }))
+}
+
+// ---------------------------------------------------------------- 03 Knowledge — Moss Dream
+
+fn current_local_hour() -> u8 {
+    let secs = (now_ms() / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` initializes `tm` via a valid stack out-pointer.
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return 0;
+    }
+    tm.tm_hour.clamp(0, 23) as u8
+}
+
+fn is_daemon_network_offline(state_dir: &Path) -> bool {
+    read_network_status(state_dir).is_some_and(|s| {
+        matches!(
+            s.phase,
+            NetworkPhase::OfflineHibernating | NetworkPhase::Recovering
+        )
+    })
+}
+
+fn build_dream_payload_json(ctx: &WebContext, cfg: &Config) -> Value {
+    let host_mode_enabled = cfg.moss.is_kube_enabled();
+    let dream_cfg = cfg.moss.dream.clamped();
+    let store = DreamStore::new(&ctx.state_dir);
+    let state = store.load_state();
+    let latest_report = store.latest_report();
+    let recent_runs = store.list_reports(10);
+    let eligibility = evaluate_dream_eligibility(
+        dream_cfg,
+        &state,
+        DreamGateInput {
+            host_mode_enabled,
+            network_offline: is_daemon_network_offline(&ctx.state_dir),
+            local_hour: current_local_hour(),
+            now_ms: now_ms(),
+            last_human_activity_ms: None,
+            owner_turn_active: false,
+        },
+    );
+
+    json!({
+        "host_mode_enabled": host_mode_enabled,
+        "config": dream_cfg,
+        "state": state,
+        "eligibility": eligibility,
+        "latest_report": latest_report,
+        "recent_runs": recent_runs,
+    })
+}
+
+/// `GET /api/v1/knowledge/dream`
+///
+/// Returns Moss Dream configuration, persisted state, live eligibility gate evaluation,
+/// latest report, and recent run history (up to 10 runs).
+pub fn handle_knowledge_dream_get(ctx: &WebContext) -> WebResponse {
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    ctx.json_ok(build_dream_payload_json(ctx, &cfg))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateDreamModulesInput {
+    #[serde(default)]
+    memory_space: Option<bool>,
+    #[serde(default)]
+    slack_voice: Option<bool>,
+    #[serde(default)]
+    colleagues: Option<bool>,
+    #[serde(default)]
+    fleet_ops: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateDreamConfigInput {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    window_start_hour: Option<i64>,
+    #[serde(default)]
+    window_end_hour: Option<i64>,
+    #[serde(default)]
+    min_idle_mins: Option<i64>,
+    #[serde(default)]
+    min_interval_hours: Option<i64>,
+    #[serde(default)]
+    deliver_digest: Option<bool>,
+    #[serde(default)]
+    modules: Option<UpdateDreamModulesInput>,
+}
+
+/// `POST /api/v1/knowledge/dream/config`
+///
+/// Persists partial or full `[moss.dream]` configuration to `config.toml` and returns
+/// the fresh `GET /api/v1/knowledge/dream` payload.
+pub fn handle_knowledge_dream_config(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: UpdateDreamConfigInput = if body.is_empty() {
+        UpdateDreamConfigInput::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+
+    let mut cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+    let mut next: DreamConfig = cfg.moss.dream.clamped();
+
+    if let Some(enabled) = input.enabled {
+        next.enabled = enabled;
+    }
+    if let Some(v) = input.window_start_hour {
+        next.window_start_hour = v.clamp(0, 23) as u8;
+    }
+    if let Some(v) = input.window_end_hour {
+        next.window_end_hour = v.clamp(0, 23) as u8;
+    }
+    if let Some(v) = input.min_idle_mins {
+        next.min_idle_mins = v.clamp(5, 720) as u32;
+    }
+    if let Some(v) = input.min_interval_hours {
+        next.min_interval_hours = v.clamp(1, 168) as u32;
+    }
+    if let Some(deliver) = input.deliver_digest {
+        next.deliver_digest = deliver;
+    }
+    if let Some(mods) = input.modules {
+        if let Some(v) = mods.memory_space {
+            next.modules.memory_space = v;
+        }
+        if let Some(v) = mods.slack_voice {
+            next.modules.slack_voice = v;
+        }
+        if let Some(v) = mods.colleagues {
+            next.modules.colleagues = v;
+        }
+        if let Some(v) = mods.fleet_ops {
+            next.modules.fleet_ops = v;
+        }
+    }
+
+    let saved = match save_dream_config_to_path(&ctx.cfg_path, next) {
+        Ok(d) => d,
+        Err(e) => {
+            return ctx.json_error(500, "save_failed", &format!("保存夜间整理配置失败：{e:#}"));
+        }
+    };
+    cfg.moss.dream = saved;
+
+    let window_label = format!(
+        "{:02}:00-{:02}:00",
+        saved.window_start_hour, saved.window_end_hour
+    );
+    let state_label = if saved.enabled { "enabled" } else { "paused" };
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "update_dream_config",
+        "args": [state_label, &window_label],
+        "outcome": "done",
+        "message": format!(
+            "在控制台更新 Moss Dream 配置（{} · 窗口 {} · 晨报推送：{}）",
+            if saved.enabled { "已开启" } else { "已暂停" },
+            window_label,
+            if saved.deliver_digest { "开" } else { "关" }
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(build_dream_payload_json(ctx, &cfg))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RunDreamInput {
+    #[serde(default)]
+    no_llm: Option<bool>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    module: Option<String>,
+}
+
+/// `POST /api/v1/knowledge/dream/run`
+///
+/// Triggers an immediate Moss Dream cycle (defaults to `no_llm: true` for fast responsive
+/// feedback unless the caller explicitly requests `no_llm: false`) and returns both the
+/// run report and the refreshed Dream payload.
+pub fn handle_knowledge_dream_run(ctx: &WebContext, body: &[u8]) -> WebResponse {
+    let input: RunDreamInput = if body.is_empty() {
+        RunDreamInput::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return ctx.json_error(400, "invalid_json", &format!("Invalid JSON: {e}")),
+        }
+    };
+
+    let only_module = match input
+        .module
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match DreamModuleId::parse(raw) {
+            Some(m) => Some(m),
+            None => {
+                return ctx.json_error(
+                    400,
+                    "invalid_module",
+                    &format!("未知整理模块：`{raw}`（仅支持 memory_space / slack_voice / colleagues / fleet_ops）"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let no_llm = input.no_llm.unwrap_or(true);
+    let dry_run = input.dry_run.unwrap_or(false);
+    let cfg = Config::load_from(&ctx.cfg_path).unwrap_or_default();
+
+    let report = match crate::cmd::dream::run_dream_from_web(
+        &ctx.state_dir,
+        &cfg,
+        no_llm,
+        dry_run,
+        only_module,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return ctx.json_error(500, "dream_run_failed", &format!("执行夜间整理失败：{e:#}"));
+        }
+    };
+
+    let audit_line = json!({
+        "schema": 1,
+        "at": rfc3339(now_ms()),
+        "by": "web-console",
+        "action": "run_dream_manual",
+        "args": [
+            &report.run_id,
+            report.mode.as_str(),
+            only_module.map(DreamModuleId::as_str).unwrap_or("all")
+        ],
+        "outcome": "done",
+        "message": format!(
+            "在控制台手动触发 Moss Dream（{} · 发现 {} 项 · 自动收口 {} 项）",
+            report.run_id,
+            report.total_findings(),
+            report.total_actions()
+        ),
+    });
+    let _ = append_audit(&audit_path(&ctx.state_dir), &audit_line.to_string());
+
+    ctx.json_ok(json!({
+        "report": report,
+        "dream": build_dream_payload_json(ctx, &cfg),
     }))
 }
 
@@ -2287,5 +2553,82 @@ mod tests {
         assert_eq!(clear_empty.status, 200);
         let cleared2: Value = serde_json::from_slice(&clear_empty.body).unwrap();
         assert!(cleared2["contact"]["mbti"].is_null());
+    }
+
+    #[test]
+    fn dream_api_get_config_persist_and_manual_run_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = make_test_web_ctx(tmp.path());
+        std::fs::create_dir_all(&ctx.state_dir).unwrap();
+        std::fs::write(&ctx.cfg_path, "[moss]\nenabled = true\nmode = \"host\"\n").unwrap();
+
+        // 1. GET /api/v1/knowledge/dream returns defaults + live eligibility + empty runs
+        let get_resp = handle_knowledge_dream_get(&ctx);
+        assert_eq!(get_resp.status, 200);
+        let get_json: Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["host_mode_enabled"], true);
+        assert_eq!(get_json["config"]["enabled"], true);
+        assert_eq!(get_json["config"]["window_start_hour"], 2);
+        assert_eq!(get_json["config"]["window_end_hour"], 6);
+        assert_eq!(get_json["config"]["deliver_digest"], true);
+        assert_eq!(get_json["config"]["modules"]["memory_space"], true);
+        assert_eq!(get_json["config"]["modules"]["slack_voice"], true);
+        assert_eq!(get_json["config"]["modules"]["colleagues"], true);
+        assert_eq!(get_json["config"]["modules"]["fleet_ops"], true);
+        assert!(get_json["latest_report"].is_null());
+        assert_eq!(get_json["recent_runs"].as_array().unwrap().len(), 0);
+        assert!(get_json["eligibility"]["reason"].is_string());
+
+        // 2. POST /api/v1/knowledge/dream/config persists partial updates & clamps bounds
+        let cfg_resp = handle_knowledge_dream_config(
+            &ctx,
+            br#"{"enabled":false,"window_start_hour":23,"window_end_hour":5,"min_idle_mins":45,"deliver_digest":false,"modules":{"colleagues":false}}"#,
+        );
+        assert_eq!(cfg_resp.status, 200);
+        let cfg_json: Value = serde_json::from_slice(&cfg_resp.body).unwrap();
+        assert_eq!(cfg_json["config"]["enabled"], false);
+        assert_eq!(cfg_json["config"]["window_start_hour"], 23);
+        assert_eq!(cfg_json["config"]["window_end_hour"], 5);
+        assert_eq!(cfg_json["config"]["min_idle_mins"], 45);
+        assert_eq!(cfg_json["config"]["deliver_digest"], false);
+        assert_eq!(cfg_json["config"]["modules"]["colleagues"], false);
+        assert_eq!(cfg_json["config"]["modules"]["memory_space"], true);
+        assert_eq!(cfg_json["eligibility"]["eligible"], false);
+        assert_eq!(cfg_json["eligibility"]["reason"], "dream_disabled");
+
+        let reloaded = Config::load_from(&ctx.cfg_path).unwrap();
+        assert!(!reloaded.moss.dream.enabled);
+        assert_eq!(reloaded.moss.dream.window_start_hour, 23);
+        assert_eq!(reloaded.moss.dream.window_end_hour, 5);
+        assert_eq!(reloaded.moss.dream.min_idle_mins, 45);
+        assert!(!reloaded.moss.dream.deliver_digest);
+        assert!(!reloaded.moss.dream.modules.colleagues);
+        assert!(reloaded.moss.dream.modules.memory_space);
+
+        // 3. POST /api/v1/knowledge/dream/run creates a report and refreshes GET payload
+        let run_resp = handle_knowledge_dream_run(&ctx, br#"{"no_llm":true,"dry_run":false}"#);
+        assert_eq!(run_resp.status, 200);
+        let run_json: Value = serde_json::from_slice(&run_resp.body).unwrap();
+        let run_id = run_json["report"]["run_id"]
+            .as_str()
+            .expect("report must have run_id");
+        assert!(!run_id.is_empty());
+        assert_eq!(run_json["report"]["trigger"], "manual");
+        assert_eq!(run_json["report"]["mode"], "deterministic_only");
+        assert_eq!(run_json["report"]["status"], "completed");
+        assert_eq!(run_json["dream"]["latest_report"]["run_id"], run_id);
+        assert!(
+            !run_json["dream"]["recent_runs"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "recent_runs should include newly persisted run"
+        );
+
+        // 4. Invalid module returns 400
+        let bad_mod = handle_knowledge_dream_run(&ctx, br#"{"module":"nonexistent_mod"}"#);
+        assert_eq!(bad_mod.status, 400);
+        let bad_json: Value = serde_json::from_slice(&bad_mod.body).unwrap();
+        assert_eq!(bad_json["code"], "invalid_module");
     }
 }

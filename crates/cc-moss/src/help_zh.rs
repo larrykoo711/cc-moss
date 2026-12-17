@@ -1477,6 +1477,103 @@ const TEXT: &[(&str, &str, &str)] = &[
         "机器可读的输出（schema 1）",
     ),
     (
+        "moss dream",
+        "",
+        "查看、配置或手动触发 Moss Dream 夜间空闲整理与自进化任务",
+    ),
+    (
+        "moss dream status",
+        "",
+        "查看 Moss Dream 配置、累计状态、当前运行资格与最近一次报告",
+    ),
+    ("moss dream status", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss dream run",
+        "",
+        "立即运行一次 Moss Dream 整理周期（阶段一确定性整理 + 可选隔离反思）",
+    ),
+    (
+        "moss dream run",
+        "force",
+        "忽略忙碌或调度门禁，立即强制运行",
+    ),
+    (
+        "moss dream run",
+        "dry_run",
+        "仅演练扫描与汇总，不改动任何文件、联系人或状态",
+    ),
+    (
+        "moss dream run",
+        "no_llm",
+        "仅运行阶段一确定性整理，不启动隔离 LLM 反思子进程",
+    ),
+    (
+        "moss dream run",
+        "module",
+        "仅运行单个模块：memory | voice | colleagues | ops",
+    ),
+    (
+        "moss dream run",
+        "no_digest",
+        "本次不向 Slack Owner DM 投递晨报摘要",
+    ),
+    ("moss dream run", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss dream history",
+        "",
+        "列出最近的 Moss Dream 运行历史（最新在前）",
+    ),
+    ("moss dream history", "limit", "最多列出最近多少条记录（默认 10）"),
+    ("moss dream history", "json", "机器可读的输出（schema 1）"),
+    (
+        "moss dream config",
+        "",
+        "修改并保存 `[moss.dream]` 定时窗口、空闲阈值、晨报与各模块开关",
+    ),
+    ("moss dream config", "enable", "开启定时 Moss Dream 整理"),
+    ("moss dream config", "disable", "关闭定时 Moss Dream 整理"),
+    (
+        "moss dream config",
+        "window",
+        "本地允许运行的小时窗口（如 `2-6` 或 `23-5`）",
+    ),
+    (
+        "moss dream config",
+        "min_idle",
+        "距上次人工交互的最少空闲分钟数（5..=720）",
+    ),
+    (
+        "moss dream config",
+        "min_interval",
+        "两次定时 Dream 之间的最短间隔小时数（1..=168）",
+    ),
+    (
+        "moss dream config",
+        "digest",
+        "开关晨报推送到 Slack Owner DM（`on` 或 `off`）",
+    ),
+    (
+        "moss dream config",
+        "module_memory",
+        "开关记忆与空间整理模块（`on` 或 `off`）",
+    ),
+    (
+        "moss dream config",
+        "module_voice",
+        "开关 Slack 表达复盘模块（`on` 或 `off`）",
+    ),
+    (
+        "moss dream config",
+        "module_colleagues",
+        "开关同事画像演进模块（`on` 或 `off`）",
+    ),
+    (
+        "moss dream config",
+        "module_ops",
+        "开关机队与运维复盘模块（`on` 或 `off`）",
+    ),
+    ("moss dream config", "json", "机器可读的输出（schema 1）"),
+    (
         "debug",
         "",
         "按需调试模式与结构化飞行记录器诊断（开关、实时追踪、报告、脱敏诊断包与多机汇总）",

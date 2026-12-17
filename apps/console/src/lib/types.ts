@@ -372,6 +372,102 @@ export interface SyncPersonaIdentityResponse {
   updated_files: string[]
 }
 
+/* ── 03b Moss Dream (Idle Sleep-Time Consolidation) ────────────────────── */
+
+export type DreamTrigger = 'scheduled' | 'manual'
+export type DreamMode = 'hybrid' | 'deterministic_only'
+export type DreamStatus = 'completed' | 'skipped' | 'failed'
+export type DreamModuleId = 'memory_space' | 'slack_voice' | 'colleagues' | 'fleet_ops'
+
+export interface DreamModulesConfig {
+  memory_space: boolean
+  slack_voice: boolean
+  colleagues: boolean
+  fleet_ops: boolean
+}
+
+export interface DreamConfig {
+  enabled: boolean
+  window_start_hour: number
+  window_end_hour: number
+  min_idle_mins: number
+  min_interval_hours: number
+  deliver_digest: boolean
+  modules: DreamModulesConfig
+}
+
+export interface DreamState {
+  last_run_at_ms: number | null
+  last_run_id: string | null
+  last_status: DreamStatus | null
+  last_trigger: DreamTrigger | null
+  consecutive_failures: number
+  total_runs: number
+  pending_digest_run_id: string | null
+}
+
+export interface DreamEligibility {
+  eligible: boolean
+  reason: string
+  next_eligible_at_ms: number | null
+}
+
+export interface DreamModuleSummary {
+  module: DreamModuleId
+  enabled: boolean
+  findings_count: number
+  actions_count: number
+  summary: string
+  highlights?: string[]
+}
+
+export interface DreamReport {
+  run_id: string
+  started_at_ms: number
+  finished_at_ms: number
+  trigger: DreamTrigger
+  mode: DreamMode
+  status: DreamStatus
+  skip_reason?: string | null
+  error?: string | null
+  dry_run: boolean
+  modules: DreamModuleSummary[]
+  actions_applied: string[]
+  proposals_created: string[]
+  digest_markdown: string
+  digest_delivered: boolean
+}
+
+export interface DreamPayload {
+  host_mode_enabled: boolean
+  config: DreamConfig
+  state: DreamState
+  eligibility: DreamEligibility
+  latest_report: DreamReport | null
+  recent_runs: DreamReport[]
+}
+
+export interface DreamConfigUpdatePayload {
+  enabled?: boolean
+  window_start_hour?: number
+  window_end_hour?: number
+  min_idle_mins?: number
+  min_interval_hours?: number
+  deliver_digest?: boolean
+  modules?: Partial<DreamModulesConfig>
+}
+
+export interface DreamRunRequest {
+  no_llm?: boolean
+  dry_run?: boolean
+  module?: DreamModuleId
+}
+
+export interface DreamRunResponse {
+  report: DreamReport
+  dream: DreamPayload
+}
+
 /* ── 04 Contacts ──────────────────────────────────────────────────────── */
 
 export type ContactPresence = 'active' | 'away' | 'offline'

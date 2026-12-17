@@ -841,6 +841,15 @@ fn route_api(
         (Method::Post, "/api/v1/knowledge/persona/dials") => {
             api_knowledge_contacts::handle_update_persona_dials(ctx, body)
         }
+        (Method::Get, "/api/v1/knowledge/dream") => {
+            api_knowledge_contacts::handle_knowledge_dream_get(ctx)
+        }
+        (Method::Post, "/api/v1/knowledge/dream/config") => {
+            api_knowledge_contacts::handle_knowledge_dream_config(ctx, body)
+        }
+        (Method::Post, "/api/v1/knowledge/dream/run") => {
+            api_knowledge_contacts::handle_knowledge_dream_run(ctx, body)
+        }
         (Method::Post, "/api/v1/knowledge/open-finder") => {
             api_knowledge_contacts::handle_knowledge_open_finder(ctx, body)
         }

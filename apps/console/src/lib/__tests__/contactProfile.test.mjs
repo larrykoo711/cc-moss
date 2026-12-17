@@ -82,15 +82,24 @@ test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailShe
   assert.ok(drawerSrc.includes('DetailSheet'), 'drawer must use LarryUI DetailSheet')
   assert.ok(drawerSrc.includes('useNetworkFreeze'), 'drawer must respect useNetworkFreeze')
   assert.ok(drawerSrc.includes('isNetworkFrozenError'), 'drawer must guard NetworkFrozenError')
+  assert.ok(drawerSrc.includes('useComposingKeyGuard'), 'drawer must guard CJK IME Enter keys')
+  assert.ok(drawerSrc.includes('overscroll-contain'), 'drawer scrollable picker must contain overscroll')
   assert.ok(drawerSrc.includes('contact-profile-saved'), 'drawer must emit deduped success toast')
   assert.ok(drawerSrc.includes('agent:chief'), 'drawer must include agent quick tags')
   assert.ok(drawerSrc.includes('timezone-live-preview'), 'drawer must show live local time preview')
+  assert.ok(drawerSrc.includes('mbti-confidence-btn'), 'drawer must expose 3-dot MBTI confidence meter')
+  assert.ok(drawerSrc.includes('mbti-grid-picker'), 'drawer must render collapsible 4-group MBTI grid')
+  assert.ok(
+    drawerSrc.includes('e.metaKey || e.ctrlKey'),
+    'drawer must support Cmd+S / Ctrl+S keyboard save',
+  )
 
   assert.ok(pageSrc.includes('colleague-presence-dot'), 'contacts card must render presence dot')
   assert.ok(pageSrc.includes('待补语言'), 'contacts card must show missing language prompt')
   assert.ok(pageSrc.includes('待补时区'), 'contacts card must show missing timezone prompt')
   assert.ok(pageSrc.includes('colleague-mbti-pill'), 'contacts card must render MBTI badge')
   assert.ok(pageSrc.includes('ContactProfileDrawer'), 'contacts page must mount ContactProfileDrawer')
+  assert.ok(pageSrc.includes('overscroll-contain'), 'contacts modal scroller must contain overscroll')
 
   for (const [name, src] of [
     ['ContactProfileDrawer.tsx', drawerSrc],
@@ -102,6 +111,14 @@ test('ContactProfileDrawer and ContactsPage adhere to larry-ui tokens, DetailShe
     assert.ok(
       !/\bdisabled:pointer-events-none\b/.test(src),
       `${name} must not use disabled:pointer-events-none`,
+    )
+    assert.ok(
+      !/from\s+['"](?:motion\/react|framer-motion|lucide-react)['"]/.test(src),
+      `${name} must not import banned motion/react or lucide-react packages`,
+    )
+    assert.ok(
+      !/<[a-zA-Z][^>]*\stitle\s*=(?!=)/.test(src),
+      `${name} must not use native title= attributes (use MossTooltip + aria-label)`,
     )
   }
 })

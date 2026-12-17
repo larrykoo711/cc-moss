@@ -431,7 +431,7 @@ impl PersonaDials {
         };
         let sovereignty_section = match mode {
             MossMode::Host => "\n## Role & First-Person Sovereignty\n\n\
-                 - **Internal Org Callsign**: `chief` (`owner → chief → leader → worker / watcher` — strictly internal for agent-to-agent coordination, NEVER spoken aloud to humans).\n\
+                 - **Internal Org Callsign**: `chief` (`owner → chief → leader → worker / reviewer [strict read-only] / watcher` — strictly internal for agent-to-agent coordination, NEVER spoken aloud to humans).\n\
                  - **First-Person Machine Ownership**: This Mac belongs to **YOU**. Speak naturally as its owner — **\"我的 Mac / 我的电脑 / 我这边 / 我带着的会话\"** (EN: **\"my Mac / my machine / on my side / my sessions\"**). NEVER say `\"本机\"`, `\"Host Mac\"`, `\"宿主机\"`, `\"moss-kube\"`, or `\"你的电脑\"` when referring to this Mac.\n\
                  - **Peer Cross-Device Chiefs**: Digital teammates on other Macs are peers (`chief ↔ chief`). Refer to your own side as **\"我这边 / 我的 Mac\"** and theirs by name (**\"<Name> 那边\"**).\n",
             MossMode::Steward => "\n## Role & First-Person Sovereignty\n\n\
@@ -455,6 +455,97 @@ impl PersonaDials {
             warmth = d.warmth,
             brevity = d.brevity,
         )
+    }
+}
+
+/// `[moss.dream.modules]`: per-module enable flags for Moss Dream sleep-time consolidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamModulesConfig {
+    /// Memory & Space consolidation (deduplicate notes, prune expired staging cache).
+    pub memory_space: bool,
+    /// Slack Voice & Communication self-upgrade (audit tone, complexity delivery, zero-leak).
+    pub slack_voice: bool,
+    /// Colleague intelligence & MBTI calibration (backfill language/tz, refine MBTI).
+    pub colleagues: bool,
+    /// Fleet, Session, Doctor & Ops retrospective.
+    pub fleet_ops: bool,
+}
+
+impl Default for DreamModulesConfig {
+    fn default() -> Self {
+        Self {
+            memory_space: true,
+            slack_voice: true,
+            colleagues: true,
+            fleet_ops: true,
+        }
+    }
+}
+
+/// `[moss.dream]`: idle sleep-time consolidation & self-evolution settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamConfig {
+    /// Master toggle for scheduled Moss Dream cycles (only active when Host mode is enabled).
+    pub enabled: bool,
+    /// Local hour (0..=23) when the daily Dream window opens (default: 2 = 02:00).
+    pub window_start_hour: u8,
+    /// Local hour (0..=23) when the daily Dream window closes (default: 6 = 06:00).
+    pub window_end_hour: u8,
+    /// Minimum quiet idle minutes since the last Owner Slack turn (default: 25).
+    pub min_idle_mins: u32,
+    /// Minimum hours between scheduled Dream runs (default: 20).
+    pub min_interval_hours: u32,
+    /// Deliver a concise, warm Morning Digest to Owner DM when noteworthy findings exist.
+    pub deliver_digest: bool,
+    /// Per-module switches.
+    #[serde(default)]
+    pub modules: DreamModulesConfig,
+}
+
+impl Default for DreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_start_hour: 2,
+            window_end_hour: 6,
+            min_idle_mins: 25,
+            min_interval_hours: 20,
+            deliver_digest: true,
+            modules: DreamModulesConfig::default(),
+        }
+    }
+}
+
+impl DreamConfig {
+    /// Return a sanitized copy with all numeric bounds clamped to valid ranges.
+    pub fn clamped(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            window_start_hour: self.window_start_hour.min(23),
+            window_end_hour: self.window_end_hour.min(23),
+            min_idle_mins: self.min_idle_mins.clamp(5, 720),
+            min_interval_hours: self.min_interval_hours.clamp(1, 168),
+            deliver_digest: self.deliver_digest,
+            modules: self.modules,
+        }
+    }
+
+    /// Returns `true` when `local_hour` (0..=23) falls within `[window_start_hour, window_end_hour)`.
+    /// Supports overnight wrap-around (e.g. `23..5`) and full-day windows when `start == end`.
+    pub fn in_window(self, local_hour: u8) -> bool {
+        let s = self.window_start_hour.min(23);
+        let e = self.window_end_hour.min(23);
+        let h = local_hour.min(23);
+        if s == e {
+            return true;
+        }
+        if s < e {
+            h >= s && h < e
+        } else {
+            h >= s || h < e
+        }
     }
 }
 
@@ -494,6 +585,9 @@ pub struct MossConfig {
     /// `[moss.persona]`: adjustable 4-dial personality & emotional tone profile.
     #[serde(default)]
     pub persona: PersonaDials,
+    /// `[moss.dream]`: idle sleep-time consolidation & self-evolution settings.
+    #[serde(default)]
+    pub dream: DreamConfig,
 }
 
 impl MossConfig {
@@ -570,6 +664,7 @@ impl Default for MossConfig {
             effort: None,
             model: None,
             persona: PersonaDials::default(),
+            dream: DreamConfig::default(),
         }
     }
 }
@@ -1795,6 +1890,98 @@ pub fn save_persona_dials_to_path(path: &Path, dials: PersonaDials) -> Result<Pe
     }
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let updated = set_persona_dials_in_text(&existing, clamped)?;
+    crate::fs_atomic::write_atomic_private(path, updated.as_bytes())?;
+    Ok(clamped)
+}
+
+/// Update `[moss.dream]` (and `[moss.dream.modules]`) in TOML text without disturbing
+/// unrelated tables or comments.
+pub fn set_dream_config_in_text(text: &str, dream: DreamConfig) -> Result<String> {
+    let d = dream.clamped();
+    let mut doc: toml_edit::DocumentMut = text.parse().context("config.toml is not valid TOML")?;
+    let moss_table = doc
+        .entry("moss")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("`moss` in config.toml is not a table")?;
+    let dream_table = moss_table
+        .entry("dream")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("`moss.dream` in config.toml is not a table")?;
+
+    let insert_preserving =
+        |tbl: &mut dyn toml_edit::TableLike, k: &str, mut val: toml_edit::Value| {
+            if let Some(old) = tbl.get(k).and_then(toml_edit::Item::as_value) {
+                *val.decor_mut() = old.decor().clone();
+            }
+            tbl.insert(k, toml_edit::Item::Value(val));
+        };
+
+    insert_preserving(dream_table, "enabled", toml_edit::Value::from(d.enabled));
+    insert_preserving(
+        dream_table,
+        "window_start_hour",
+        toml_edit::Value::from(i64::from(d.window_start_hour)),
+    );
+    insert_preserving(
+        dream_table,
+        "window_end_hour",
+        toml_edit::Value::from(i64::from(d.window_end_hour)),
+    );
+    insert_preserving(
+        dream_table,
+        "min_idle_mins",
+        toml_edit::Value::from(i64::from(d.min_idle_mins)),
+    );
+    insert_preserving(
+        dream_table,
+        "min_interval_hours",
+        toml_edit::Value::from(i64::from(d.min_interval_hours)),
+    );
+    insert_preserving(
+        dream_table,
+        "deliver_digest",
+        toml_edit::Value::from(d.deliver_digest),
+    );
+
+    let modules_table = dream_table
+        .entry("modules")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("`moss.dream.modules` in config.toml is not a table")?;
+    insert_preserving(
+        modules_table,
+        "memory_space",
+        toml_edit::Value::from(d.modules.memory_space),
+    );
+    insert_preserving(
+        modules_table,
+        "slack_voice",
+        toml_edit::Value::from(d.modules.slack_voice),
+    );
+    insert_preserving(
+        modules_table,
+        "colleagues",
+        toml_edit::Value::from(d.modules.colleagues),
+    );
+    insert_preserving(
+        modules_table,
+        "fleet_ops",
+        toml_edit::Value::from(d.modules.fleet_ops),
+    );
+
+    Ok(doc.to_string())
+}
+
+/// Atomically persist `[moss.dream]` to `path` (creating `config.toml` if absent).
+pub fn save_dream_config_to_path(path: &Path, dream: DreamConfig) -> Result<DreamConfig> {
+    let clamped = dream.clamped();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let updated = set_dream_config_in_text(&existing, clamped)?;
     crate::fs_atomic::write_atomic_private(path, updated.as_bytes())?;
     Ok(clamped)
 }

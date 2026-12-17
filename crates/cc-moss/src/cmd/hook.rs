@@ -1397,13 +1397,15 @@ fn log(event: &str, message: &str) {
     if !path.is_absolute() {
         return;
     }
-    moss_core::debug::DebugEvent::builder(
-        moss_core::debug::DebugLevel::Warn,
-        "hook",
-        format!("hook_error_{event}"),
-    )
-    .reason(message)
-    .emit();
+    if !message.starts_with("skipped:") {
+        moss_core::debug::DebugEvent::builder(
+            moss_core::debug::DebugLevel::Warn,
+            "hook",
+            format!("hook_error_{event}"),
+        )
+        .reason(message)
+        .emit();
+    }
     // One write per line so concurrent hooks do not interleave.
     let line = format!("{} {event} {message}\n", rfc3339(now_ms()));
     let _ = (|| -> std::io::Result<()> {

@@ -17,6 +17,10 @@ import type {
   CronJobItem,
   CronJobMutationInput,
   DeliverablesResponse,
+  DreamConfigUpdatePayload,
+  DreamPayload,
+  DreamRunRequest,
+  DreamRunResponse,
   IdentityInfo,
   InboxResponse,
   KnowledgeMemoryResponse,
@@ -446,6 +450,33 @@ export const api = {
     return requestJson<UpdatePersonaDialsResponse>('/api/v1/knowledge/persona/dials', {
       method: 'POST',
       body: input,
+    })
+  },
+
+  async getDream(signal?: AbortSignal): Promise<DreamPayload> {
+    if (import.meta.env.DEV && isDemoMode()) return (await loadDemoApi()).getDream()
+    return requestJson<DreamPayload>('/api/v1/knowledge/dream', { signal })
+  },
+
+  async updateDreamConfig(patch: DreamConfigUpdatePayload): Promise<DreamPayload> {
+    networkState.assertMutationAllowed('更新夜间整理设置')
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).updateDreamConfig(patch)
+    }
+    return requestJson<DreamPayload>('/api/v1/knowledge/dream/config', {
+      method: 'POST',
+      body: patch,
+    })
+  },
+
+  async runDream(req: DreamRunRequest = {}): Promise<DreamRunResponse> {
+    networkState.assertMutationAllowed('立即执行夜间整理')
+    if (import.meta.env.DEV && isDemoMode()) {
+      return (await loadDemoApi()).runDream(req)
+    }
+    return requestJson<DreamRunResponse>('/api/v1/knowledge/dream/run', {
+      method: 'POST',
+      body: req,
     })
   },
 

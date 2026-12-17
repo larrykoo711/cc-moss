@@ -92,7 +92,7 @@ export function getRoleVisual(role: string | null | undefined): RoleVisualMeta |
   if (lower === 'leader') return ROLE_VISUALS.leader
   if (lower === 'worker') return ROLE_VISUALS.worker
   if (lower === 'reviewer') return ROLE_VISUALS.reviewer
-  if (lower === 'watchdog') return ROLE_VISUALS.watchdog
+  if (lower === 'watchdog' || lower === 'watcher') return ROLE_VISUALS.watchdog
   return {
     key: 'custom',
     value: trimmed,
